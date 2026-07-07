@@ -217,10 +217,16 @@ data-landed/parity-not-yet-landed window.
   `Rc`/`Cell` bundle: the `ArrayCore`, executor, reactor, the `inflight`
   task counter (clean shutdown ⇔ mailbox drained ∧ inflight = 0 ∧ ring
   idle), plus the three extracted concerns: `ConfigManager` (single-flight
-  mirrored-config commits + committed-doc cache + member→path map),
-  `BackgroundJob<T>` ×3 (rebuild / scrub / idle-clear — each enforcing
-  at-most-one-running, publish-progress-*before*-acceptance-reply, and
-  outcome-recorded-*before*-progress-clears), and the `recovering` flag.
+  mirrored-config commits + committed-doc cache + member→path map) and
+  `BackgroundJob<O>` ×4 (recovery / rebuild / scrub / idle-clear — each
+  enforcing at-most-one-running, publish-progress-*before*-acceptance-reply,
+  and outcome-recorded-*before*-progress-clears). Progress is the core's
+  typed `Progress` value published verbatim from each step's report; the
+  recovery job is born running (`new_running`) and its `running()` IS the
+  recovery gate (there is no separate flag). The `Status` handler builds
+  the shared `ferraid_common::status::ArrayStatus` document inline — the
+  one place config identity, core health, and per-disk metrics join — and
+  every downstream layer (wire, CLI) carries that document as-is.
 - **`ArrayHandle`** (`array_target.rs`) — the process-level object: the
   coordinator join handle plus one ublk device thread per data member
   (`VdevInfo`). Its `stop()`/`Drop` owns the teardown ordering.
@@ -245,7 +251,7 @@ data-landed/parity-not-yet-landed window.
 3. The coordinator reports `AssembledInfo` back, spawns the **recovery
    driver** as an ordinary inflight-counted task (`loop { recover_step }`),
    and enters the service loop. `Status` answers (state `"recovering"`, a
-   `(done, total)` cursor) while this runs; `Fail`/`Replace`/`Scrub` are
+   typed recovery op in `ops`) while this runs; `Fail`/`Replace`/`Scrub` are
    rejected until it finishes. On a freshly-created array this pass *is* the
    initial parity sync (create marks every region dirty), so the first boot
    reports `was_clean=false`.
@@ -271,12 +277,13 @@ all. Then `ReplaceJob`: format the spare's intent log ALL-DIRTY →
 write its anchor → commit a `ReplacementMeta` row (crash-visibility: a crash
 mid-rebuild is discoverable at the next assembly; the commit supersedes any
 prior row for the same member) → `core.replace_disk` (if this backstop still
-rejects, the row is rolled back) → publish `(0, total)` progress → *then* the
-acceptance reply → drive `rebuild_step` to completion → the completing config
-commit atomically swaps the spare's GUID into the member slot and drops the
-row. A fatal spare error records a failed `RebuildOutcome`, and — because the
-spare self-marked Failed and the core dropped the dead rebuild state — a
-fresh `replace` is immediately accepted.
+rejects, the row is rolled back) → publish the zero-cursor progress → *then*
+the acceptance reply → drive `rebuild_step` to completion (each step's
+`RebuildReport` is published verbatim) → the completing config commit
+atomically swaps the spare's GUID into the member slot and drops the row.
+A fatal spare error records an error-bearing `RebuildSummary` (embedding the
+high-water report), and — because the spare self-marked Failed and the core
+dropped the dead rebuild state — a fresh `replace` is immediately accepted.
 
 ### 4.4 Shutdown flow (`ArrayHandle::stop`, also its `Drop`)
 

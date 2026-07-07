@@ -199,17 +199,30 @@ start tank` under your process supervisor of choice.
 ### 4. Day-2 operations
 
 ```sh
-ferraidd status tank    # health, rebuild progress, IO counters, per-member guids
-ferraidd scrub  tank    # full consistency pass, polls progress until done
-ferraidd stop   tank    # unmount filesystems first!
+ferraidd status tank           # the full operator view (below)
+ferraidd status tank --json    # the same document as JSON, for scripts
+ferraidd scrub  tank           # full consistency pass, watches until done
+ferraidd stop   tank           # unmount filesystems first!
 ```
 
-`scrub` kicks the pass off in the background and the CLI polls, printing
-`scrub: X/Y granules (NN%)` until it finishes and prints the summary; pass
-`--no-wait` to just start it and return immediately. `status` always shows
-whatever's in flight: an `ops:` section lists each running operation
-(recovery, rebuild, scrub) with its own progress percentage, and the last
-scrub's summary persists there after it completes.
+`status <pool>` prints the whole operator view: a header (state, uptime,
+config seqno, layout), a **disks** table (per-member health, size,
+read/write counters, IO errors, guid, device path), a **volumes** table
+(ublk node + mountpoint), an **operations** section (every in-flight
+recovery/rebuild/scrub with a progress bar, average rate, and ETA), the
+lifetime IO/error counters, and a **recent** section with the last
+recovery/scrub/rebuild summaries — including WHERE a scrub repaired parity
+and any error a failed operation recorded. The exit code is a monitoring
+contract: **0** healthy, **2** needs attention (degraded, failed member, or
+a recorded operation error), so `ferraidd status tank || alert` works in
+cron without parsing text.
+
+`scrub` kicks the pass off in the background and the CLI watches it — an
+in-place progress bar with rate and ETA on a terminal, plain periodic
+`scrub: X/Y granules (NN%)` lines when piped — then prints the summary;
+pass `--no-wait` to just start it and return immediately. `replace` and
+`reattach` watch their rebuild the same way (Ctrl-C detaches; the work
+keeps running in the daemon).
 
 `ferraidd status` with **no pool name** scans and lists every pool found
 (members vs. devices present, whether a daemon answers), useful when you
@@ -226,7 +239,7 @@ GUID off `status`):
 ```sh
 ferraidd fail    tank --disk d1
 ferraidd replace tank --old d1 --new /dev/disk/by-id/ata-NEWDISK
-watch ferraidd status tank      # rebuild progress: cursor/total granules
+                                 # watches the rebuild: bar, rate, ETA
 ferraidd scrub   tank            # consistency-check the rebuilt array
 ```
 

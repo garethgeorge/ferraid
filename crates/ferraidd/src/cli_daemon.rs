@@ -181,14 +181,32 @@ pub fn cmd_start(
     if let Ok(snap) = boot.handle.status()
         && let Some(op) = snap.op(OpKind::Recovery)
     {
+        // total == 0 is the pre-first-step placeholder (the driver hasn't
+        // sized the dirty-region work list yet).
+        let extent = if op.progress.total > 0 {
+            format!(
+                "{}/{} regions to sync",
+                op.progress.cursor, op.progress.total
+            )
+        } else {
+            "sizing the dirty-region work list".to_string()
+        };
         println!(
-            "recovery started: {}/{} regions to sync — reporting progress every 5s \
-             (Ctrl-C stops cleanly; recovery resumes on the next start)",
-            op.progress.cursor, op.progress.total
+            "recovery started: {extent} — reporting progress \
+             (Ctrl-C stops cleanly; recovery resumes on the next start)"
         );
     }
+    let mut reporter: Option<crate::render::ProgressReporter> = None;
     let outcome = loop {
-        match boot.waiter.wait_timeout(Duration::from_secs(5)) {
+        // On a TTY the reporter rewrites one line in place (1s polls); on a
+        // pipe it prints the historical periodic "recovering: N/M regions"
+        // lines (5s polls).
+        let poll = if crate::render::stdout_is_tty() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        match boot.waiter.wait_timeout(poll) {
             Some(Ok(outcome)) => break outcome,
             Some(Err(e)) => {
                 server.shutdown()?;
@@ -198,6 +216,9 @@ pub fn cmd_start(
             }
             None => {
                 if SIGNALLED.load(Ordering::Relaxed) || stop_requested.load(Ordering::Relaxed) {
+                    if let Some(r) = reporter.as_mut() {
+                        r.finish();
+                    }
                     println!("stopping during recovery...");
                     server.shutdown()?;
                     abort_boot(boot);
@@ -208,18 +229,19 @@ pub fn cmd_start(
                 if let Ok(snap) = boot.handle.status()
                     && let Some(op) = snap.op(OpKind::Recovery)
                 {
-                    let p = op.progress;
-                    println!(
-                        "recovering: {}/{} regions ({}%)",
-                        p.cursor,
-                        p.total,
-                        p.pct()
-                    );
+                    reporter
+                        .get_or_insert_with(|| {
+                            crate::render::ProgressReporter::new("recovering", snap.region_size)
+                        })
+                        .update(op.progress);
                 }
             }
         }
     };
 
+    if let Some(r) = reporter.as_mut() {
+        r.finish();
+    }
     let handle = array_target::attach_vdevs(boot, outcome)?;
     println!(
         "array '{}' online (guid {}, config seqno {}, recovery: clean={} regions={})",

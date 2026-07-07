@@ -12,4 +12,5 @@ pub mod passthrough;
 pub mod pool_admin;
 pub mod pool_create;
 pub mod ramdisk;
+pub(crate) mod render;
 pub mod uring_dev;

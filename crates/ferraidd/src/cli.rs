@@ -84,6 +84,9 @@ pub enum Command {
         /// Control socket path (default: the pool's conventional socket).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Print the raw status document as JSON (requires a pool name).
+        #[arg(long)]
+        json: bool,
     },
     /// Administratively fail a member disk.
     Fail {
@@ -233,7 +236,25 @@ pub enum TestPassthroughAction {
 }
 
 /// Route a parsed command line to its implementation module.
-pub fn dispatch(cli: Cli) -> Result<()> {
+/// Run one CLI command. `Ok(code)` is the process exit code: 0 for success,
+/// 2 for "`status` succeeded but the array needs attention" — errors exit 1
+/// via `main`'s `Err` path as before.
+pub fn dispatch(cli: Cli) -> Result<u8> {
+    // `status <pool>` is the one verb with a non-boolean outcome (exit 2 =
+    // needs attention); everything else maps success to 0.
+    if let Command::Status {
+        pool: Some(pool),
+        socket,
+        json,
+        ..
+    } = cli.command
+    {
+        return crate::cli_control::cmd_status_pool(&resolve_socket(&pool, socket), json);
+    }
+    dispatch_unit(cli).map(|()| 0)
+}
+
+fn dispatch_unit(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Create {
             pool,
@@ -252,13 +273,16 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             crate::cli_control::cmd_stop(&resolve_socket(&pool, socket))
         }
         Command::Status {
-            pool,
+            pool: _,
             scan_dir,
-            socket,
-        } => match pool {
-            Some(pool) => crate::cli_control::cmd_status_pool(&resolve_socket(&pool, socket)),
-            None => crate::cli_control::cmd_status_offline(scan_dir),
-        },
+            json,
+            ..
+        } => {
+            // A named pool was already routed in `dispatch`; only the
+            // offline listing reaches here.
+            anyhow::ensure!(!json, "--json requires a pool name");
+            crate::cli_control::cmd_status_offline(scan_dir)
+        }
         Command::Fail { pool, disk, socket } => {
             crate::cli_control::cmd_fail(&resolve_socket(&pool, socket), &disk)
         }

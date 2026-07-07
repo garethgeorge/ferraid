@@ -437,7 +437,8 @@ is actually a socket (never a real file).
 | `Stop` | — | clean shutdown |
 | `Fail` | `{ disk: String }` | administratively fail a member (by config name) |
 | `Replace` | `{ disk: String, path: String }` | swap failed member, start background rebuild |
-| `Scrub` | — | full scrub, blocks until complete |
+| `Reattach` | `{ disk: String }` | rebuild a failed member onto its own recorded device |
+| `Scrub` | — | start a background scrub (replies `Ok` on acceptance; poll `Status`) |
 
 ### `RpcResponse`
 
@@ -446,51 +447,66 @@ is actually a socket (never a real file).
 | `Pong` | — | reply to `Ping` |
 | `Status` | `StatusInfo` | reply to `Status` |
 | `Stopping` | — | `Stop` accepted |
-| `Ok` | — | no-payload success (Fail/Replace) |
-| `ScrubDone` | `ScrubSummary` | scrub completed |
+| `Ok` | — | no-payload success (Fail/Replace/Reattach/Scrub acceptance) |
 | `Error` | `{ message: String }` | request could not be handled |
 
 ### Payload structs
 
-`StatusInfo { version: String, array_name: String, uuid: String (32 hex),
-state: String, vdevs: Vec<VdevInfo>, dirty_regions: u64, stats: ArrayStats,
-members: Vec<MemberHealth> [serde(default)], rebuild: Option<RebuildInfo>
-[serde(default)] }`
+`StatusInfo` is a thin wrapper over the ONE shared status document,
+`ferraid_common::status::ArrayStatus` — the same serde value type the
+coordinator builds inline in its `Status` handler and the CLI renders.
+There is no daemon-internal snapshot type and no wire mirror; the wrapper
+adds only the process/OS facts the daemon alone knows:
+
+`StatusInfo { version: String, uptime_secs: u64, status: ArrayStatus,
+vdevs: Vec<VdevInfo>, vdev_mounts: Vec<String> }` — `vdevs` is the
+published ublk node list (empty until recovery completes) and
+`vdev_mounts` its best-effort mountpoints from `/proc/self/mounts`
+(parallel to `vdevs`, empty string = not mounted).
 
 `VdevInfo { name: String, bdev_path: String (empty for internal parity, no ublk
 node), size_bytes: u64 }`
 
-`ArrayStats { reads: u64, writes: u64, degraded_reads: u64 [default],
-reconstructed_granules: u64 [default], disks_failed: u64 [default] }`
+`ArrayStatus { array_name, array_guid: Guid (64 hex), config_seqno: u64,
+state: ArrayState ("healthy"|"degraded"|"rebuilding"|"recovering"),
+stats: ArrayStats, dirty_regions: u64, members: Vec<MemberStatus>,
+ops: Vec<OpProgress>, last_rebuild/last_scrub/last_recovery/last_idle_clear:
+Option<*Summary>, granule_size, region_size, parity_cover: u64 }` (see
+`crates/ferraid-common/src/status.rs`).
 
-`MemberHealth { name: String, role: String ("data"|"parity"), health: String
-("healthy"|"failed"|"rebuilding"), guid: String [default] (64 hex, empty
-from old daemons), state: String [default] ("ok"|"failed", the durable
-config state, empty from old daemons), dev_path: String [default] (the
-device path the member was opened from; empty for a missing failed member or
-an old daemon) }`
+`ArrayStats` is the CORE struct carried verbatim (`reads, writes,
+degraded_reads, reconstructed_granules, disks_failed, read_errors,
+write_errors: u64`) — sums of every member's own `DiskMetrics`.
 
-`RebuildInfo { cursor_granules: u64, total_granules: u64 }`
+`MemberStatus { name, guid: Guid, role: MemberRole, state: MemberState (the
+durable config state), dref: DiskRef, dev_path: String (empty for a missing
+failed member's stand-in), health: DiskHealth (live RAM health),
+size_bytes: u64, metrics: DiskMetrics }`.
 
-`ScrubSummary { total_granules, clean, repaired_parity: u64 }` (all `u64`,
-struct `Default`; mirrors the core's `ScrubReport` minus cursor/done). There
-is no attribution field (`adopted`/`repaired_data`/`unrecoverable`) — those
+`OpProgress { progress: Progress, elapsed_ms: u64 }` where `Progress { kind:
+"recovery"|"rebuild"|"scrub"|"idle_clear", unit: "granules"|"regions",
+cursor, total: u64, done: bool }` is the core's own typed progress value,
+published verbatim from each step's report.
+
+Each `*Summary` embeds the core's report struct whole plus the facts only
+the daemon can stamp: `ScrubSummary { report: ScrubReport, duration_ms: u64,
+error: Option<String> }`, `RebuildSummary { disk, dev_path: String, report:
+RebuildReport, duration_ms, error }`, `RecoverySummary { report:
+RecoveryReport, duration_ms, error }`, `IdleClearSummary { cleared_regions,
+duration_ms, error }`. A failed operation records an error-BEARING summary
+(never a bare log line); `ScrubReport.repairs` is a bounded sample of the
+granule indices scrub rewrote, so status can say WHERE. There is no
+attribution field (`adopted`/`repaired_data`/`unrecoverable`) — those
 verdicts don't exist without content hashes (docs/01 §3).
-
-`StatusInfo` additionally carries `array_guid: String [default]` (64 hex,
-empty from old daemons), `config_seqno: u64 [default]` (the committed
-mirrored-config seqno, 0 from old daemons), and `vdev_mounts: Vec<String>
-[default]` (best-effort mountpoint per vdev from `/proc/self/mounts`,
-parallel to `vdevs`, empty string = not mounted).
 
 ### Additive-evolution convention
 
 Payloads are **named structs, never bare tuples**, so fields can be added over
-time. Fields added after v1 carry `#[serde(default)]` (e.g. `ArrayStats`'s
-`degraded_reads`/`reconstructed_granules`/`disks_failed`, `StatusInfo`'s
-`members`/`rebuild`/`array_guid`/`config_seqno`/`vdev_mounts`,
-`MemberHealth`'s `guid`/`state`/`dev_path`) so an old peer's message missing
-them still deserializes. Enum variants are externally tagged: sending a
+time. New fields added to a released wire struct carry `#[serde(default)]`
+so an old peer's message missing them still deserializes. (Pre-release the
+project ships CLI+daemon together and has restructured the wire freely —
+the `ArrayStatus` consolidation dropped the v1 shims; the additive rule
+binds from the first release onward.) Enum variants are externally tagged: sending a
 **new request variant to an old daemon** fails to deserialize →
 `Error{message}` (forward-incompatible for the tag itself; only *field*
 additions are safe). There is no `Create`/`Add`/`Remove` request variant —

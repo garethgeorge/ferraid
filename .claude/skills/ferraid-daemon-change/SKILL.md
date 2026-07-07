@@ -65,8 +65,9 @@ acceptance, driver runs on). Follow their code paths exactly.
    correctness net.
 1. **Wire types** - `crates/ferraid-common/src/rpc.rs`:
    - Add an `RpcRequest` variant (payloads as named fields, e.g. `Frob { disk: String }`).
-   - Add an `RpcResponse` variant if the reply carries data (e.g. `FrobDone(FrobSummary)` with a named struct — existing model: `ScrubDone(ScrubSummary { total_granules, clean, repaired_parity })`); plain acks reuse `RpcResponse::Ok`.
-   - Evolution is **additive only**: never remove/rename existing variants; every field added to an existing response struct gets `#[serde(default)]` (see `ArrayStats.degraded_reads`, `StatusInfo.members`).
+   - Long-running verbs reply `RpcResponse::Ok` on ACCEPTANCE and serve progress + outcome via `Status` (the model: `Scrub` — its progress is a typed op in `ArrayStatus.ops`, its outcome an error-bearing `ScrubSummary` in `last_scrub`). Only add a response variant for data the status document cannot carry.
+   - Status data belongs in `ferraid_common::status::ArrayStatus` (the ONE shared document; `StatusInfo` only wraps it with daemon process facts). Per-op metrics belong in that op's core report struct, embedded whole in its `*Summary`.
+   - Evolution is **additive only** once released: never remove/rename existing variants; new fields on existing response structs get `#[serde(default)]`.
 2. **Coordinator message** - `crates/ferraidd/src/coordinator.rs`:
    - Add a `CoordMsg` variant carrying a `done: mpsc::Sender<Result<T, String>>`
      (or a bare `mpsc::Sender<T>` if the operation cannot fail, as in `Status`).

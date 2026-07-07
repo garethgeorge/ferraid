@@ -148,23 +148,34 @@ fn pool_cli_end_to_end() {
         // 4. status <pool> (socket resolved by name): members with short
         //    GUIDs + dev paths.
         let out = cli_ok(&binary, &[os("status"), os(POOL)]);
-        assert!(out.contains("state:   healthy"), "status:\n{out}");
+        assert!(out.contains("STATE   healthy"), "status:\n{out}");
         for member in ["d0", "d1", "p0"] {
-            // Whitespace-tolerant: the status members table column-aligns
-            // names, so "d0   [data]" (unlike the offline scan's "d0 [data]").
+            // Whitespace-tolerant: the disks table column-aligns names.
             assert!(
-                out.lines()
-                    .any(|l| l.trim_start().starts_with(member) && l.contains('[')),
-                "status missing member {member}:\n{out}"
+                out.lines().any(|l| l.trim_start().starts_with(member)
+                    && (l.contains(" data ") || l.contains(" parity "))),
+                "status missing member {member} in the disks table:\n{out}"
             );
         }
+        assert!(
+            out.contains("NAME") && out.contains("HEALTH") && out.contains("ERRORS"),
+            "status must render the disks table header:\n{out}"
+        );
         assert!(out.contains("guid"), "status should print guids:\n{out}");
         assert!(out.contains('…'), "guids print in short form:\n{out}");
         assert!(
             out.contains(&d0.display().to_string()),
             "status should print member dev paths:\n{out}"
         );
-        assert!(out.contains("[not mounted]"), "mount column:\n{out}");
+        assert!(out.contains("(not mounted)"), "mount column:\n{out}");
+
+        // 4a. --json: the machine-readable form parses back into the wire
+        // type and matches the human view's state.
+        let out = cli_ok(&binary, &[os("status"), os(POOL), os("--json")]);
+        let parsed: ferraid_common::rpc::StatusInfo =
+            serde_json::from_str(out.trim()).expect("status --json must parse as StatusInfo");
+        assert_eq!(parsed.status.state, ArrayState::Healthy);
+        assert_eq!(parsed.status.members.len(), 3);
 
         // 4b. scrub kicks off in the background: the RPC replies Ok
         // IMMEDIATELY (never the old blocking ScrubDone); progress and the
@@ -221,7 +232,7 @@ fn pool_cli_end_to_end() {
         assert!(out.contains("scrub started"), "cli scrub:\n{out}");
         assert!(out.contains("scrub complete:"), "cli scrub:\n{out}");
         assert!(
-            out.contains(&format!("total granules:    {expected_granules}")),
+            out.contains(&format!("checked:   {expected_granules} granules")),
             "cli scrub:\n{out}"
         );
         let out = cli_ok(&binary, &[os("scrub"), os(POOL), os("--no-wait")]);
@@ -408,6 +419,111 @@ fn pool_cli_end_to_end() {
     }
 }
 
+/// Exit codes as a monitoring contract: `status <pool>` exits 0 while the
+/// array is healthy and 2 once it needs operator attention (here: a failed
+/// member), so `ferraidd status <pool> || alert` works without parsing text.
+#[test]
+#[ignore]
+fn status_exit_codes() {
+    env_logger::try_init().ok();
+    const POOL3: &str = "codepool";
+
+    let dir = tempfile::Builder::new()
+        .prefix("ferraid-exitcode-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let socket = dir.path().join("ctl.sock");
+    for p in [&d0, &d1] {
+        create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
+    }
+    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
+        .expect("parity backing file");
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let region = RIG_REGION_SIZE.to_string();
+
+    cli_ok(
+        &binary,
+        &[
+            os("create"),
+            os(POOL3),
+            os("--data"),
+            d0.as_os_str(),
+            os("--data"),
+            d1.as_os_str(),
+            os("--parity"),
+            p0.as_os_str(),
+            os("--region-size"),
+            os(&region),
+        ],
+    );
+    let devices = [d0.clone(), d1.clone(), p0.clone()];
+    let daemon =
+        DaemonChild::spawn(&binary, POOL3, &devices, Some(&socket), 2).expect("spawn daemon");
+    wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon answers ping");
+
+    let run_status = || {
+        Command::new(&binary)
+            .args([os("status"), os(POOL3), os("--socket"), socket.as_os_str()])
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run status")
+    };
+    // Healthy: exit 0. (Recovery may still be finishing; state "recovering"
+    // also reads needs-attention, so wait for healthy first.)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let out = run_status();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.status.code() == Some(0) {
+            assert!(text.contains("STATE   healthy"), "exit 0 status:\n{text}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status never reached exit 0 (healthy): last exit {:?}\n{text}",
+            out.status.code()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Fail a member: status still succeeds but signals needs-attention.
+    cli_ok(
+        &binary,
+        &[
+            os("fail"),
+            os(POOL3),
+            os("--disk"),
+            os("d1"),
+            os("--socket"),
+            socket.as_os_str(),
+        ],
+    );
+    let out = run_status();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a degraded array must exit 2:\n{text}"
+    );
+    assert!(text.contains("STATE   degraded"), "status:\n{text}");
+
+    cli_ok(
+        &binary,
+        &[os("stop"), os(POOL3), os("--socket"), socket.as_os_str()],
+    );
+    daemon
+        .wait_exit(Duration::from_secs(30))
+        .expect("daemon exits");
+}
+
 /// P1: a second `start` for a pool already served by a live daemon must be
 /// refused cleanly — before it opens the member disks read-write from a second
 /// process — and daemon #1 must keep serving, untouched, its socket intact.
@@ -500,7 +616,7 @@ fn double_start_refused() {
         &[os("status"), os(POOL2), os("--socket"), socket.as_os_str()],
     );
     assert!(
-        out.contains("state:"),
+        out.contains("STATE"),
         "daemon #1 must still serve status:\n{out}"
     );
 
