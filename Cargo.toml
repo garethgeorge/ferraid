@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/ferraidd",
+    "crates/ferraid-common",
+    "crates/ferraid-sim",
+    "crates/ferraid-test",
+]
+# Host-buildable crates: bare `cargo build/test` on macOS covers these;
+# VM recipes use --workspace for the Linux-only crates.
+default-members = ["crates/ferraid-common", "crates/ferraid-sim"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+ferraid-common = { path = "crates/ferraid-common" }
+ferraid-sim = { path = "crates/ferraid-sim" }
+ferraidd = { path = "crates/ferraidd" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libublk = "0.4"
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+io-uring = "0.7"
+proptest = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+reed-solomon-simd = "3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+sha2 = "0.10"
+tempfile = "3"
+smol = "2"

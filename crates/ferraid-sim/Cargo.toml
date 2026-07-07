@@ -1,0 +1,13 @@
+[package]
+name = "ferraid-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferraid-common = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[features]
+canary-skip-intent = ["ferraid-common/canary-skip-intent"]

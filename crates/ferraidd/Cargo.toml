@@ -1,0 +1,17 @@
+[package]
+name = "ferraidd"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferraid-common = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+libublk = { workspace = true }
+io-uring = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+smol = { workspace = true }

@@ -1,0 +1,376 @@
+//! The ublk array shell: one pass-through-style ublk device per data disk,
+//! all IO forwarded to the coordinator.
+//!
+//! Each vdev's queue thread runs the proven libublk pattern (per-tag smol
+//! tasks + `wait_and_handle_io_events`). Instead of touching disks, a tag
+//! task packages its op as a [`CoordMsg::Io`] (copying write payloads into
+//! an `AlignedBuf`), rings the coordinator's doorbell, and parks on a
+//! per-tag future. A per-queue **pump task** keeps an eventfd read armed on
+//! the queue's own ring; when the coordinator completes ops into the
+//! queue's [`QueueBridge`], the eventfd CQE wakes the pump, which routes
+//! results to tags and wakes them.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use ferraid_common::blockdev::AlignedBuf;
+use ferraid_common::blocksum::DiskRef;
+use ferraid_common::config::ArrayConfig;
+use io_uring::{opcode, types};
+use libublk::ctrl::UblkCtrl;
+use libublk::helpers::IoBuf;
+use libublk::io::{UblkDev, UblkQueue};
+use libublk::uring_async::ublk_submit_sqe_async;
+use libublk::{BufDesc, UblkError, UblkFlags};
+
+use crate::coordinator::{self, CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp};
+
+/// Queue-thread-local completion router: per-tag parked wakers + results.
+struct ReplyRouter {
+    results: RefCell<Vec<Option<IoReply>>>,
+    wakers: RefCell<Vec<Option<Waker>>>,
+}
+
+impl ReplyRouter {
+    fn new(depth: usize) -> Rc<Self> {
+        Rc::new(Self {
+            results: RefCell::new((0..depth).map(|_| None).collect()),
+            wakers: RefCell::new((0..depth).map(|_| None).collect()),
+        })
+    }
+
+    fn deliver(&self, reply: IoReply) {
+        let tag = reply.tag as usize;
+        self.results.borrow_mut()[tag] = Some(reply);
+        if let Some(w) = self.wakers.borrow_mut()[tag].take() {
+            w.wake();
+        }
+    }
+}
+
+struct TagReply<'a> {
+    router: &'a ReplyRouter,
+    tag: u16,
+}
+
+impl Future for TagReply<'_> {
+    type Output = IoReply;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<IoReply> {
+        if let Some(r) = self.router.results.borrow_mut()[self.tag as usize].take() {
+            return Poll::Ready(r);
+        }
+        self.router.wakers.borrow_mut()[self.tag as usize] = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+async fn vd_io_task(
+    q: &UblkQueue<'_>,
+    tag: u16,
+    vdev: usize,
+    coord: &CoordHandle,
+    bridge: &Arc<QueueBridge>,
+    router: &ReplyRouter,
+) -> Result<(), UblkError> {
+    let mut buf = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
+
+    q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf))
+        .await?;
+
+    loop {
+        let iod = q.get_iod(tag);
+        let op = iod.op_flags & 0xff;
+        let off = iod.start_sector << 9;
+        let bytes = iod.nr_sectors << 9;
+
+        let vop = match op {
+            libublk::sys::UBLK_IO_OP_READ => Some(VdevOp::Read { off, len: bytes }),
+            libublk::sys::UBLK_IO_OP_WRITE => {
+                let mut data = AlignedBuf::new(bytes as usize);
+                data.as_mut_slice()
+                    .copy_from_slice(&buf.as_slice()[..bytes as usize]);
+                Some(VdevOp::Write { off, data })
+            }
+            libublk::sys::UBLK_IO_OP_FLUSH => Some(VdevOp::Flush),
+            _ => None,
+        };
+
+        let res = match vop {
+            None => {
+                log::warn!("unsupported ublk op: {op}");
+                -libc::EINVAL
+            }
+            Some(vop) => {
+                coord.send(CoordMsg::Io {
+                    vdev,
+                    tag,
+                    op: vop,
+                    reply: bridge.clone(),
+                });
+                let reply = TagReply { router, tag }.await;
+                if let Some(data) = &reply.data {
+                    buf.as_mut_slice()[..data.len()].copy_from_slice(data.as_slice());
+                }
+                reply.result
+            }
+        };
+
+        q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
+            .await?;
+    }
+}
+
+/// Pump: keep an eventfd read armed on this queue's ring; on completion,
+/// route everything the coordinator delivered and re-arm.
+async fn vd_pump_task(bridge: Arc<QueueBridge>, router: Rc<ReplyRouter>) {
+    let mut counter = Box::new(0u64);
+    loop {
+        let sqe = opcode::Read::new(
+            types::Fd(bridge.eventfd_raw()),
+            &mut *counter as *mut u64 as *mut u8,
+            8,
+        )
+        .build();
+        let res = ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await;
+        match res {
+            Ok(8) => {
+                for reply in bridge.drain() {
+                    router.deliver(reply);
+                }
+            }
+            other => {
+                log::warn!("queue pump eventfd read ended: {other:?}");
+                return;
+            }
+        }
+    }
+}
+
+fn vd_queue_fn(qid: u16, dev: &UblkDev, vdev: usize, coord: CoordHandle, bridge: Arc<QueueBridge>) {
+    let depth = dev.dev_info.queue_depth;
+    let q_rc = Rc::new(UblkQueue::new(qid, dev).unwrap());
+    let exe_rc = Rc::new(smol::LocalExecutor::new());
+    let exe = exe_rc.clone();
+    let router = ReplyRouter::new(depth as usize);
+    let mut f_vec = Vec::new();
+
+    for tag in 0..depth {
+        let q = q_rc.clone();
+        let coord = coord.clone();
+        let bridge = bridge.clone();
+        let router = router.clone();
+        f_vec.push(exe.spawn(async move {
+            match vd_io_task(&q, tag, vdev, &coord, &bridge, &router).await {
+                Err(UblkError::QueueIsDown) | Ok(_) => {}
+                Err(e) => log::error!("vd_io_task failed for tag {}: {}", tag, e),
+            }
+        }));
+    }
+    // The pump never finishes on its own; it is dropped with the executor.
+    exe.spawn(vd_pump_task(bridge, router)).detach();
+
+    smol::block_on(exe_rc.run(async move {
+        let run_ops = || while exe.try_tick() {};
+        let done = || f_vec.iter().all(|task| task.is_finished());
+
+        if let Err(e) = libublk::wait_and_handle_io_events(&q_rc, Some(20), run_ops, done).await {
+            log::error!("wait_and_handle_io_events failed: {}", e);
+        }
+    }));
+}
+
+pub struct VdevInfo {
+    pub name: String,
+    pub dev_id: i32,
+    pub bdev_path: std::path::PathBuf,
+    pub size_bytes: u64,
+}
+
+/// A running array: the coordinator plus one ublk device per data disk.
+pub struct ArrayHandle {
+    coord: CoordHandle,
+    coord_join: Option<JoinHandle<Result<()>>>,
+    vdevs: Vec<VdevInfo>,
+    dev_threads: Vec<JoinHandle<()>>,
+    pub recovered_regions: u64,
+    pub was_clean: bool,
+}
+
+impl ArrayHandle {
+    pub fn vdevs(&self) -> &[VdevInfo] {
+        &self.vdevs
+    }
+
+    pub fn coord(&self) -> &CoordHandle {
+        &self.coord
+    }
+
+    /// Current array/coordinator status snapshot.
+    pub fn status(&self) -> Result<coordinator::StatusSnapshot> {
+        self.coord.status()
+    }
+
+    /// Administratively fail member `disk`.
+    pub fn fail(&self, disk: DiskRef) -> Result<()> {
+        self.coord.fail(disk)
+    }
+
+    /// Replace failed member `disk` with a fresh backing device at `path`;
+    /// the rebuild runs in the background (poll [`status`](Self::status)).
+    pub fn replace(&self, disk: DiskRef, path: &std::path::Path) -> Result<()> {
+        self.coord.replace(disk, path.to_path_buf())
+    }
+
+    /// Run a scrub, blocking until it completes; returns its summary.
+    pub fn scrub(&self) -> Result<ferraid_common::rpc::ScrubSummary> {
+        self.coord.scrub()
+    }
+
+    /// Clean stop: tear down the ublk devices (guest IO drains), settle the
+    /// array (flush + clear intent + clean-shutdown flag), stop the
+    /// coordinator.
+    pub fn stop(mut self) -> Result<()> {
+        self.do_stop()
+    }
+
+    fn do_stop(&mut self) -> Result<()> {
+        for v in &self.vdevs {
+            if let Ok(ctrl) = UblkCtrl::new_simple(v.dev_id) {
+                let _ = ctrl.kill_dev();
+            }
+        }
+        for t in self.dev_threads.drain(..) {
+            let _ = t.join();
+        }
+        if let Some(join) = self.coord_join.take() {
+            self.coord.settle().context("settle on stop")?;
+            self.coord.shutdown();
+            join.join()
+                .map_err(|_| anyhow::anyhow!("coordinator panicked"))?
+                .context("coordinator error")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ArrayHandle {
+    fn drop(&mut self) {
+        if let Err(e) = self.do_stop() {
+            log::error!("error stopping array: {e:#}");
+        }
+    }
+}
+
+/// Assemble and start the array described by `cfg`: coordinator (with crash
+/// recovery) first, then one ublk device per data disk.
+pub fn start_array(cfg: &ArrayConfig) -> Result<ArrayHandle> {
+    let boot = coordinator::spawn(cfg.clone())?;
+
+    let mut vdevs = Vec::new();
+    let mut dev_threads = Vec::new();
+
+    for (i, disk) in cfg.data_disks.iter().enumerate() {
+        let size = boot.vdev_sizes[i];
+        let bridge = QueueBridge::new()?;
+        let coord = boot.handle.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<i32, String>>();
+
+        let thread = std::thread::Builder::new()
+            .name(format!("ferraid-vd{i}"))
+            .spawn(move || {
+                if let Err(e) = run_vdev_device(i, size, coord, bridge, &ready_tx) {
+                    log::error!("vdev {i} failed: {e:#}");
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                }
+            })
+            .context("spawn vdev thread")?;
+
+        let dev_id = ready_rx
+            .recv()
+            .context("vdev thread died before ready")?
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        vdevs.push(VdevInfo {
+            name: disk.name.clone(),
+            dev_id,
+            bdev_path: std::path::PathBuf::from(format!("/dev/ublkb{dev_id}")),
+            size_bytes: size,
+        });
+        dev_threads.push(thread);
+    }
+
+    log::info!(
+        "array online: {} vdevs, recovery clean={} regions={}",
+        vdevs.len(),
+        boot.was_clean,
+        boot.recovered_regions
+    );
+
+    Ok(ArrayHandle {
+        coord: boot.handle,
+        coord_join: Some(boot.join),
+        vdevs,
+        dev_threads,
+        recovered_regions: boot.recovered_regions,
+        was_clean: boot.was_clean,
+    })
+}
+
+fn run_vdev_device(
+    vdev: usize,
+    size: u64,
+    coord: CoordHandle,
+    bridge: Arc<QueueBridge>,
+    ready_tx: &mpsc::Sender<Result<i32, String>>,
+) -> Result<()> {
+    let ctrl = libublk::ctrl::UblkCtrlBuilder::default()
+        .name("ferraid")
+        .id(-1)
+        .nr_queues(1u16)
+        .depth(64u16)
+        .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+        .build()
+        .context("build ublk control device")?;
+
+    let tgt_init = move |dev: &mut UblkDev| {
+        let tgt = &mut dev.tgt;
+        tgt.dev_size = size;
+        tgt.params = libublk::sys::ublk_params {
+            types: libublk::sys::UBLK_PARAM_TYPE_BASIC,
+            basic: libublk::sys::ublk_param_basic {
+                logical_bs_shift: 9,
+                physical_bs_shift: 12,
+                io_opt_shift: 12,
+                io_min_shift: 9,
+                max_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+                dev_sectors: size >> 9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Ok(())
+    };
+
+    let ready = ready_tx.clone();
+    let device_fn = move |ctrl: &UblkCtrl| {
+        let dev_id = ctrl.dev_info().dev_id as i32;
+        log::info!("vdev {} online as ublk device {}", vdev, dev_id);
+        let _ = ready.send(Ok(dev_id));
+    };
+
+    let q_handler = move |qid: u16, dev: &UblkDev| {
+        vd_queue_fn(qid, dev, vdev, coord.clone(), bridge.clone());
+    };
+
+    ctrl.run_target(tgt_init, q_handler, device_fn)
+        .context("run_target")?;
+    Ok(())
+}

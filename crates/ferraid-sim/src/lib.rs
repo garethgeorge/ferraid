@@ -1,0 +1,18 @@
+//! Deterministic simulation harness for ferraid.
+//!
+//! Provides in-memory mock block devices with fault injection (`SimDev`), a
+//! seeded single-threaded deterministic executor (`SimExecutor`), and seed
+//! utilities. The fuzz workload generator and oracle build on these later.
+//!
+//! Determinism rules: no wall clock, no OS entropy, no thread pools. All
+//! randomness flows from a master seed through labeled sub-streams
+//! (ChaCha8Rng); `SmallRng` is banned in this crate.
+
+pub mod dev;
+pub mod exec;
+pub mod fuzz;
+pub mod seed;
+
+pub use dev::{CorruptionRecord, DEFAULT_ATOMIC_UNIT, FaultAction, OpKind, SimDev};
+pub use exec::{RunOutcome, SimExecutor, StepOutcome, TaskId, YieldNow, yield_now};
+pub use seed::substream;

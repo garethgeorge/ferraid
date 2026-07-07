@@ -1,0 +1,14 @@
+[package]
+name = "ferraid-test"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferraidd = { workspace = true }
+ferraid-common = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,65 @@
+# ferraid build automation
+# All builds and tests run inside a Lima VM (Linux 6.0+ with ublk_drv)
+
+vm := "ferraid"
+run := "limactl shell " + vm + " -- bash -lc"
+
+# VM lifecycle
+
+vm-start:
+    limactl start --name={{vm}} lima/ferraid.yaml
+
+vm-stop:
+    limactl stop {{vm}}
+
+vm-delete:
+    limactl delete {{vm}}
+
+vm-shell:
+    limactl shell {{vm}}
+
+# Host build and test (runs locally; default-members covers ferraid-common + ferraid-sim)
+
+host-test *args:
+    cargo test {{args}}
+
+# Build and test (inside VM, whole workspace)
+
+build *args:
+    {{run}} 'cd {{justfile_directory()}} && cargo build --workspace {{args}}'
+
+test *args:
+    {{run}} 'cd {{justfile_directory()}} && cargo test --workspace {{args}}'
+
+clippy *args:
+    {{run}} 'cd {{justfile_directory()}} && cargo clippy --workspace {{args}}'
+
+fmt:
+    {{run}} 'cd {{justfile_directory()}} && cargo fmt --check'
+
+fmt-fix:
+    {{run}} 'cd {{justfile_directory()}} && cargo fmt'
+
+conformance *args:
+    {{run}} 'cd {{justfile_directory()}} && sudo -E $(which cargo) test -p ferraid-test -- --ignored {{args}}'
+
+# Nightly-tier device-mapper fault conformance (dm-flakey / dm-dust); timing-dependent
+conformance-faults *args:
+    {{run}} 'cd {{justfile_directory()}} && sudo -E $(which cargo) test -p ferraid-test -- --ignored dm_ {{args}}'
+
+ci: fmt
+    {{run}} 'cd {{justfile_directory()}} && cargo build --workspace && cargo test --workspace && cargo clippy --workspace -- -D warnings'
+
+# Fuzzing (host-native; see crates/ferraid-sim/src/fuzz.rs)
+
+fuzz *args:
+    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- {{args}}
+
+fuzz-repro seed:
+    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --seed {{seed}} --iters 1
+
+soak iters="50000":
+    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --config adversarial --iters {{iters}}
+
+fuzz-canary:
+    cargo test -p ferraid-sim --release --features canary-skip-intent --test fuzz_canary

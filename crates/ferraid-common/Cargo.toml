@@ -1,0 +1,21 @@
+[package]
+name = "ferraid-common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reed-solomon-simd = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+# Deliberate bugs for fuzz-harness validation ("canaries"): the harness MUST
+# catch these. Never enable outside the canary tests.
+canary-skip-intent = []
