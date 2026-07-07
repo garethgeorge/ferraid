@@ -21,7 +21,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-use ferraid_common::blockdev::AlignedBuf;
+use ferraid_common::blockdev::ScratchPool;
 use ferraid_common::meta::ArrayMeta;
 use io_uring::{opcode, types};
 use libublk::ctrl::UblkCtrl;
@@ -79,6 +79,7 @@ async fn vd_io_task(
     coord: &CoordHandle,
     bridge: &Arc<QueueBridge>,
     router: &ReplyRouter,
+    pool: &RefCell<ScratchPool>,
 ) -> Result<(), UblkError> {
     let mut buf = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
 
@@ -94,7 +95,10 @@ async fn vd_io_task(
         let vop = match op {
             libublk::sys::UBLK_IO_OP_READ => Some(VdevOp::Read { off, len: bytes }),
             libublk::sys::UBLK_IO_OP_WRITE => {
-                let mut data = AlignedBuf::new(bytes as usize);
+                // Draw the data-in copy from this queue thread's pool (contents
+                // undefined; the copy below fully overwrites it) — write replies
+                // return the buffer here for reuse (see below).
+                let mut data = pool.borrow_mut().get(bytes as usize);
                 data.as_mut_slice()
                     .copy_from_slice(&buf.as_slice()[..bytes as usize]);
                 Some(VdevOp::Write { off, data })
@@ -109,6 +113,7 @@ async fn vd_io_task(
                 -libc::EINVAL
             }
             Some(vop) => {
+                let is_write = matches!(vop, VdevOp::Write { .. });
                 coord.send(CoordMsg::Io {
                     vdev,
                     tag,
@@ -116,8 +121,18 @@ async fn vd_io_task(
                     reply: bridge.clone(),
                 });
                 let reply = TagReply { router, tag }.await;
-                if let Some(data) = &reply.data {
-                    buf.as_mut_slice()[..data.len()].copy_from_slice(data.as_slice());
+                match reply.data {
+                    // A write's reply carries its data-in copy back: reclaim it
+                    // into this thread's pool for the next write, rather than
+                    // dropping it (the buffer was allocated on THIS thread and
+                    // dies here, so the round-trip is a true return channel).
+                    Some(data) if is_write => pool.borrow_mut().put(data),
+                    // A read's reply carries the fetched data: copy it into the
+                    // ublk buffer for commit.
+                    Some(data) => {
+                        buf.as_mut_slice()[..data.len()].copy_from_slice(data.as_slice());
+                    }
+                    None => {}
                 }
                 reply.result
             }
@@ -160,6 +175,10 @@ fn vd_queue_fn(qid: u16, dev: &UblkDev, vdev: usize, coord: CoordHandle, bridge:
     let exe_rc = Rc::new(smol::LocalExecutor::new());
     let exe = exe_rc.clone();
     let router = ReplyRouter::new(depth as usize);
+    // Per-queue-thread free-list for the write data-in copies. Single-threaded
+    // executor, so a shared `Rc<RefCell<..>>` is safe; write replies return
+    // their buffer here (capacity ~queue depth bounds held memory).
+    let pool = Rc::new(RefCell::new(ScratchPool::new(depth as usize)));
     let mut f_vec = Vec::new();
 
     for tag in 0..depth {
@@ -167,8 +186,9 @@ fn vd_queue_fn(qid: u16, dev: &UblkDev, vdev: usize, coord: CoordHandle, bridge:
         let coord = coord.clone();
         let bridge = bridge.clone();
         let router = router.clone();
+        let pool = pool.clone();
         f_vec.push(exe.spawn(async move {
-            match vd_io_task(&q, tag, vdev, &coord, &bridge, &router).await {
+            match vd_io_task(&q, tag, vdev, &coord, &bridge, &router, &pool).await {
                 Err(UblkError::QueueIsDown) | Ok(_) => {}
                 Err(e) => log::error!("vd_io_task failed for tag {}: {}", tag, e),
             }

@@ -768,13 +768,22 @@ async fn handle_io(core: &Core, vdev: usize, op: VdevOp) -> (i32, Option<Aligned
                 }
             }
         }
-        VdevOp::Write { off, data } => match core.write(vdev, off, &data).await {
-            Ok(()) => (data.len() as i32, None),
-            Err(e) => {
-                log::warn!("write vdev {vdev} off {off}: {e}");
-                (err_to_result(&e), None)
-            }
-        },
+        VdevOp::Write { off, data } => {
+            let result = match core.write(vdev, off, &data).await {
+                Ok(()) => data.len() as i32,
+                Err(e) => {
+                    log::warn!("write vdev {vdev} off {off}: {e}");
+                    err_to_result(&e)
+                }
+            };
+            // Hand the data-in copy back to the originating queue thread so it
+            // can recycle the `AlignedBuf` for its next write. This reuses the
+            // IoReply return channel that already exists (reads use it to carry
+            // data back), so no new cross-thread machinery is needed. The queue
+            // thread reclaims it into a per-thread pool; see
+            // `array_target::vd_io_task`.
+            (result, Some(data))
+        }
         VdevOp::Flush => match core.flush(vdev).await {
             Ok(()) => (0, None),
             Err(e) => {
