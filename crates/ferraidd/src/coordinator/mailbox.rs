@@ -136,8 +136,22 @@ impl QueueBridge {
     }
 
     pub(crate) fn complete(&self, reply: IoReply) {
-        self.incoming.lock().unwrap().push_back(reply);
-        self.doorbell.ring();
+        // Edge-triggered doorbell — same argument as `CoordHandle::send`
+        // below: the queue pump (`drain`) empties the whole `VecDeque` to
+        // empty under this lock on every wakeup, so a reply pushed while the
+        // queue is already non-empty is covered by the wake the
+        // empty->non-empty push already scheduled. Ring only on that
+        // transition, decided UNDER THE SAME LOCK as the push so it cannot
+        // race the pump's drain.
+        let was_empty = {
+            let mut incoming = self.incoming.lock().unwrap();
+            let was_empty = incoming.is_empty();
+            incoming.push_back(reply);
+            was_empty
+        };
+        if was_empty {
+            self.doorbell.ring();
+        }
     }
 }
 
@@ -246,8 +260,30 @@ impl CoordHandle {
     }
 
     pub fn send(&self, msg: CoordMsg) {
-        self.mailbox.lock().unwrap().push_back(msg);
-        self.doorbell.ring();
+        // Edge-triggered doorbell: ring only when this push takes the mailbox
+        // from empty to non-empty. The reader (coordinator loop) drains the
+        // WHOLE mailbox to empty under this same lock (`take_all`) on every
+        // wakeup, so a message pushed while the mailbox is already non-empty
+        // is already covered by the wake the empty->non-empty push scheduled.
+        //
+        // The empty-check is made UNDER THE SAME LOCK as the push so it cannot
+        // race the reader's drain: relative to `take_all`'s locked drain this
+        // push is atomic — either it lands first (then `take_all` drains it and
+        // its wake is still pending/consumed by the reader before it blocks) or
+        // it observes the post-drain empty mailbox and rings. Deciding
+        // `was_empty` OUTSIDE the lock would let a drain slip between the push
+        // and the check and consume the only wake, stranding the message —
+        // violating the liveness rule that every non-empty queue has a pending
+        // doorbell wake (docs/02 §4, docs/03 §ring/liveness).
+        let was_empty = {
+            let mut mailbox = self.mailbox.lock().unwrap();
+            let was_empty = mailbox.is_empty();
+            mailbox.push_back(msg);
+            was_empty
+        };
+        if was_empty {
+            self.doorbell.ring();
+        }
     }
 
     pub fn settle(&self) -> Result<()> {
