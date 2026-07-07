@@ -255,7 +255,9 @@ pub fn request_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_common::rpc::{ArrayStats, StatusInfo};
+    use ferraid_common::array::ArrayStats;
+    use ferraid_common::rpc::StatusInfo;
+    use ferraid_common::status::{ArrayState, ArrayStatus};
     use std::sync::atomic::AtomicU64;
 
     /// A short, unique socket path in the canonical temp dir (honors $TMPDIR).
@@ -279,30 +281,30 @@ mod tests {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => RpcResponse::Status(StatusInfo {
                 version: "test".into(),
-                array_name: "arr".into(),
-                uuid: "0".repeat(32),
-                state: "healthy".into(),
-                vdevs: Vec::new(),
-                dirty_regions: 3,
-                stats: ArrayStats {
-                    reads: 10,
-                    writes: 5,
-                    ..Default::default()
-                },
-                members: Vec::new(),
-                rebuild: None,
-                array_guid: "0".repeat(64),
-                config_seqno: 1,
-                vdev_mounts: Vec::new(),
-                scrub: None,
-                last_scrub: None,
-                ops: Vec::new(),
-                last_rebuild: None,
-                last_recovery: None,
                 uptime_secs: 0,
-                granule_size: 0,
-                region_size: 0,
-                parity_cover_bytes: 0,
+                status: ArrayStatus {
+                    array_name: "arr".into(),
+                    array_guid: ferraid_common::meta::Guid([0u8; 32]),
+                    config_seqno: 1,
+                    state: ArrayState::Healthy,
+                    stats: ArrayStats {
+                        reads: 10,
+                        writes: 5,
+                        ..Default::default()
+                    },
+                    dirty_regions: 3,
+                    members: Vec::new(),
+                    ops: Vec::new(),
+                    last_rebuild: None,
+                    last_scrub: None,
+                    last_recovery: None,
+                    last_idle_clear: None,
+                    granule_size: 0,
+                    region_size: 0,
+                    parity_cover: 0,
+                },
+                vdevs: Vec::new(),
+                vdev_mounts: Vec::new(),
             }),
             RpcRequest::Stop => RpcResponse::Stopping,
             other => RpcResponse::Error {
@@ -322,9 +324,9 @@ mod tests {
         }
         match request(&path, &RpcRequest::Status).unwrap() {
             RpcResponse::Status(info) => {
-                assert_eq!(info.array_name, "arr");
-                assert_eq!(info.dirty_regions, 3);
-                assert_eq!(info.stats.reads, 10);
+                assert_eq!(info.status.array_name, "arr");
+                assert_eq!(info.status.dirty_regions, 3);
+                assert_eq!(info.status.stats.reads, 10);
             }
             other => panic!("expected Status, got {other:?}"),
         }

@@ -26,8 +26,25 @@ use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberRole};
 use ferraid_common::meta_region::MetaGeometry;
 
-use super::mailbox::MemberStatus;
+use ferraid_common::meta::MemberState;
+
 use crate::uring_dev::UringDev;
+
+/// One config member as the committed document records it (identity + dev
+/// path only — live health and per-disk metrics are joined in by the status
+/// handler, which owns the core).
+pub(crate) struct ConfigMember {
+    pub(crate) name: String,
+    pub(crate) guid: Guid,
+    pub(crate) role: MemberRole,
+    pub(crate) state: MemberState,
+    /// The member's array-wide position (role-local index), derived from the
+    /// document's canonical order via `ArrayMeta::members_with_refs`.
+    pub(crate) dref: DiskRef,
+    /// Device path the member was opened from (empty when unknown — e.g. a
+    /// missing failed disk served by a stand-in).
+    pub(crate) dev_path: String,
+}
 
 /// The config mirror over the live member disks. Admin updates are kept
 /// single-flight without holding a `RefCell` borrow across an await: an
@@ -163,12 +180,12 @@ impl ConfigManager {
     /// the one authority for the config-order -> role-local-position map) and
     /// its device path (empty when unknown — e.g. a missing failed disk
     /// served by a stand-in).
-    pub(crate) fn member_statuses(&self) -> Vec<MemberStatus> {
+    pub(crate) fn member_statuses(&self) -> Vec<ConfigMember> {
         let cache = self.cache.borrow();
         let doc = &cache.0;
         let paths = self.dev_paths.borrow();
         doc.members_with_refs()
-            .map(|(m, dref)| MemberStatus {
+            .map(|(m, dref)| ConfigMember {
                 name: m.name.clone(),
                 guid: m.guid,
                 role: m.role,

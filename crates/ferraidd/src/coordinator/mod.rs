@@ -49,8 +49,12 @@ use ferraid_common::array::{
 };
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::dev_adapters::WindowedDev;
+use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{Guid, MemberState};
-use ferraid_common::rpc::{RebuildSummary, RecoverySummary, ScrubSummary};
+use ferraid_common::status::{
+    ArrayState, ArrayStatus, IdleClearSummary, MemberStatus, OpProgress, RebuildSummary,
+    RecoverySummary, ScrubSummary,
+};
 
 use crate::uring_dev::{UringDev, UringReactor};
 
@@ -65,9 +69,7 @@ use boot::{AssembledInfo, assemble_core};
 pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome};
 use config::ConfigManager;
 use jobs::{BackgroundJob, run_scrub};
-pub use mailbox::{
-    CoordHandle, CoordMsg, IoReply, MemberStatus, QueueBridge, StatusSnapshot, VdevOp,
-};
+pub use mailbox::{CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp};
 use replace::ReplaceJob;
 
 type Dev = WindowedDev<UringDev>;
@@ -163,9 +165,10 @@ struct CoordState {
     /// suppressed, and guest IO cannot arrive; the driver's `finish` records
     /// the [`RecoverySummary`] outcome.
     recovery: Rc<BackgroundJob<RecoverySummary>>,
-    /// The dwell-based idle-clear driver: at-most-one in flight (progress and
-    /// last outcome unused).
-    idle_clear: Rc<BackgroundJob<()>>,
+    /// The dwell-based idle-clear driver: at-most-one in flight (no
+    /// meaningful progress; the last outcome surfaces failures in status
+    /// instead of only the log).
+    idle_clear: Rc<BackgroundJob<IdleClearSummary>>,
     /// Mirror of the loop's `shutting_down`, observed by the recovery driver.
     shutdown_flag: Rc<Cell<bool>>,
     /// Each data member's USABLE length, in `DiskRef::Data` order (for
@@ -251,26 +254,75 @@ impl CoordState {
         });
     }
 
-    /// Lock-free `Status` snapshot from the cached doc + core getters. Served
-    /// inline (never spawned) so it answers even while recovery runs.
-    fn on_status(&self, done: mpsc::Sender<StatusSnapshot>) {
+    /// Lock-free `Status`: builds the shared [`ArrayStatus`] document inline
+    /// (never spawned, no IO) so it answers even while recovery runs. This is
+    /// the ONE place config identity, core health, and per-disk metrics are
+    /// joined; everything downstream (wire, CLI) carries the document as-is.
+    fn on_status(&self, done: mpsc::Sender<ArrayStatus>) {
         let (doc, seqno) = self.config.current();
-        let members = self.config.member_statuses();
-        let _ = done.send(StatusSnapshot {
-            stats: self.core.stats(),
-            dirty_regions: self.core.dirty_region_union().count_ones(),
-            vdev_sizes: self.vdev_sizes.clone(),
-            health: self.core.health(),
-            rebuild: self.rebuild.progress(),
-            recovery: self.recovery.progress(),
-            scrub: self.scrub.progress(),
-            last_scrub: self.scrub.last(),
-            last_rebuild: self.rebuild.last(),
-            last_recovery: self.recovery.last(),
+        let health = self.core.health();
+        let disk_metrics = self.core.disk_metrics();
+        let members: Vec<MemberStatus> = self
+            .config
+            .member_statuses()
+            .into_iter()
+            .map(|m| {
+                // A dref the core doesn't know (config/core divergence
+                // mid-commit) reads Failed — the conservative answer.
+                let h = health
+                    .iter()
+                    .find(|&&(d, _)| d == m.dref)
+                    .map(|&(_, h)| h)
+                    .unwrap_or(DiskHealth::Failed);
+                let metrics = disk_metrics
+                    .iter()
+                    .find(|&&(d, _)| d == m.dref)
+                    .map(|&(_, mm)| mm)
+                    .unwrap_or_default();
+                let size_bytes = match m.dref {
+                    DiskRef::Data(i) => self.vdev_sizes.get(i as usize).copied().unwrap_or(0),
+                    DiskRef::Parity(_) => self.parity_cover,
+                };
+                MemberStatus {
+                    name: m.name,
+                    guid: m.guid,
+                    role: m.role,
+                    state: m.state,
+                    dref: m.dref,
+                    dev_path: m.dev_path,
+                    health: h,
+                    size_bytes,
+                    metrics,
+                }
+            })
+            .collect();
+        let ops: Vec<OpProgress> = [
+            (self.recovery.progress(), self.recovery.elapsed_ms()),
+            (self.rebuild.progress(), self.rebuild.elapsed_ms()),
+            (self.scrub.progress(), self.scrub.elapsed_ms()),
+        ]
+        .into_iter()
+        .filter_map(|(p, elapsed_ms)| {
+            p.map(|progress| OpProgress {
+                progress,
+                elapsed_ms,
+            })
+        })
+        .collect();
+        let state = ArrayState::derive(self.recovery.running(), members.iter().map(|m| m.health));
+        let _ = done.send(ArrayStatus {
             array_name: doc.array_name.clone(),
             array_guid: doc.array_guid,
-            seqno,
+            config_seqno: seqno,
+            state,
+            stats: self.core.stats(),
+            dirty_regions: self.core.dirty_region_union().count_ones(),
             members,
+            ops,
+            last_rebuild: self.rebuild.last(),
+            last_scrub: self.scrub.last(),
+            last_recovery: self.recovery.last(),
+            last_idle_clear: self.idle_clear.last(),
             granule_size: self.core.layout().granule_size(),
             region_size: self.core.layout().region_size(),
             parity_cover: self.parity_cover,
@@ -444,29 +496,27 @@ impl CoordState {
         let _ = done.send(Ok(()));
         let core = self.core.clone();
         let scrub = self.scrub.clone();
-        let started = std::time::Instant::now();
+        let total = self.scrub_total_granules;
         self.spawn(async move {
-            match run_scrub(&core, &scrub).await {
-                Ok(report) => {
-                    log::info!("scrub complete: {report:?}");
-                    // `finish` records the summary BEFORE clearing progress, so
-                    // "progress gone" implies "outcome visible". The wire
-                    // summary is the core report + the daemon-stamped wall
-                    // clock (the only fact the core cannot own).
-                    scrub.finish(Some(ScrubSummary {
-                        total_granules: report.progress.total,
-                        clean: report.clean,
-                        repaired_parity: report.repaired_parity,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    }));
-                }
-                Err(e) => {
-                    // No summary for a failed scrub: `finish(None)` clears any
-                    // stale one so status readers see the miss.
-                    log::error!("scrub failed: {e}");
-                    scrub.finish(None);
-                }
+            let (report, err) = run_scrub(&core, &scrub).await;
+            // The summary is the core's own report (the final one, or the
+            // high-water snapshot if the sweep died — synthesized zero report
+            // if it died before the first step) + the daemon-stamped wall
+            // clock and error. `finish` records it BEFORE clearing progress,
+            // so "progress gone" implies "outcome visible".
+            let report = report.unwrap_or_else(|| empty_scrub_report(total));
+            let error = err.map(|e| {
+                log::error!("scrub failed: {e}");
+                e.to_string()
+            });
+            if error.is_none() {
+                log::info!("scrub complete: {report:?}");
             }
+            scrub.finish(Some(ScrubSummary {
+                report,
+                duration_ms: scrub.elapsed_ms(),
+                error,
+            }));
         });
     }
 
@@ -485,12 +535,24 @@ impl CoordState {
         let core = self.core.clone();
         let idle_clear = self.idle_clear.clone();
         self.spawn(async move {
-            match core.clear_idle(now_ms, DWELL_MS).await {
-                Ok(0) => {}
-                Ok(n) => log::debug!("cleared {n} idle intent region(s)"),
-                Err(e) => log::warn!("clear_idle failed: {e}"),
-            }
-            idle_clear.finish(None);
+            let (cleared_regions, error) = match core.clear_idle(now_ms, DWELL_MS).await {
+                Ok(0) => (0, None),
+                Ok(n) => {
+                    log::debug!("cleared {n} idle intent region(s)");
+                    (n, None)
+                }
+                Err(e) => {
+                    // Retried on a later tick; the error also surfaces in
+                    // status (`last_idle_clear`) instead of only this log.
+                    log::warn!("clear_idle failed: {e}");
+                    (0, Some(e.to_string()))
+                }
+            };
+            idle_clear.finish(Some(IdleClearSummary {
+                cleared_regions,
+                duration_ms: idle_clear.elapsed_ms(),
+                error,
+            }));
         });
     }
 
@@ -692,7 +754,6 @@ fn run(
         let recovery = state.recovery.clone();
         let shutdown_flag = state.shutdown_flag.clone();
         let ready_tx = ready_tx.clone();
-        let started = std::time::Instant::now();
         state.spawn(async move {
             match run_recovery(&core, &recovery, &shutdown_flag).await {
                 Ok(Some(r)) => {
@@ -702,19 +763,20 @@ fn run(
                         r.progress.total,
                         r.granules_rewritten
                     );
-                    // `finish` records the outcome, clears progress, and drops
-                    // the recovery gate (`running()` goes false) in the same
-                    // order every other job uses.
-                    recovery.finish(Some(RecoverySummary {
-                        was_clean: r.was_clean,
-                        regions_recovered: r.progress.total,
-                        granules_rewritten: r.granules_rewritten,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    }));
-                    let _ = ready_tx.send(Ok(RecoveryOutcome {
+                    let outcome = RecoveryOutcome {
                         recovered_regions: r.progress.total,
                         was_clean: r.was_clean,
+                    };
+                    // `finish` records the outcome, clears progress, and drops
+                    // the recovery gate (`running()` goes false) in the same
+                    // order every other job uses. The summary is the core's
+                    // report + the daemon-stamped wall clock.
+                    recovery.finish(Some(RecoverySummary {
+                        report: r,
+                        duration_ms: recovery.elapsed_ms(),
+                        error: None,
                     }));
+                    let _ = ready_tx.send(Ok(outcome));
                 }
                 Ok(None) => {
                     // Shutdown observed between steps: the regions stay
@@ -772,6 +834,23 @@ fn run(
                 &mut *doorbell_buf as *mut u64 as *mut u8,
             )?;
         }
+    }
+}
+
+/// A zero scrub report over `total` granules, for a sweep that died before
+/// its first step produced one.
+fn empty_scrub_report(total: u64) -> ferraid_common::array::ScrubReport {
+    ferraid_common::array::ScrubReport {
+        progress: Progress {
+            kind: OpKind::Scrub,
+            unit: OpUnit::Granules,
+            cursor: 0,
+            total,
+            done: false,
+        },
+        clean: 0,
+        repaired_parity: 0,
+        repairs: Default::default(),
     }
 }
 

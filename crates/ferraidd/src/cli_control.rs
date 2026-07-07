@@ -5,7 +5,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_common::rpc::{RebuildInfo, RpcRequest, RpcResponse, ScrubInfo};
+use ferraid_common::array::{DiskHealth, OpKind};
+use ferraid_common::meta::{MemberRole, MemberState};
+use ferraid_common::rpc::{RpcRequest, RpcResponse};
+use ferraid_common::status::OpProgress;
 
 use crate::cli::{guid_short, resolve_socket, role_str, scan_dir_or_default, state_str};
 use crate::{discovery, ipc};
@@ -70,70 +73,76 @@ pub fn cmd_status_pool(socket: &Path) -> Result<()> {
         RpcResponse::Error { message } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     };
+    let st = &info.status;
     println!(
         "array:   {} (guid {})",
-        info.array_name,
-        guid_short(&info.array_guid)
+        st.array_name,
+        guid_short(&st.array_guid.to_hex())
     );
     println!(
         "state:   {} (daemon v{} up {}, config seqno {})",
-        info.state,
+        st.state.name(),
         info.version,
         human_duration_ms(info.uptime_secs * 1000),
-        info.config_seqno
+        st.config_seqno
     );
     println!("socket:  {}", socket.display());
-    let data = info.members.iter().filter(|m| m.role == "data").count();
-    let parity = info.members.len() - data;
+    let data = st
+        .members
+        .iter()
+        .filter(|m| m.role == MemberRole::Data)
+        .count();
+    let parity = st.members.len() - data;
     println!(
         "layout:  {data} data + {parity} parity; {} granules, {} intent regions, {} parity cover",
-        human_bytes(info.granule_size),
-        human_bytes(info.region_size),
-        human_bytes(info.parity_cover_bytes)
+        human_bytes(st.granule_size),
+        human_bytes(st.region_size),
+        human_bytes(st.parity_cover)
     );
     println!(
         "dirty:   {} intent regions (auto-cleared once write-idle)",
-        info.dirty_regions
+        st.dirty_regions
     );
-    if info.ops.is_empty() {
+    if st.ops.is_empty() {
         println!("ops:     idle");
     } else {
         println!("ops:");
-        for op in &info.ops {
-            let unit = if op.kind == "recovery" {
-                "regions"
-            } else {
-                "granules"
-            };
+        for op in &st.ops {
+            let p = op.progress;
             println!(
-                "  {}: {}/{} {unit} ({}%)",
-                op.kind,
-                op.cursor,
-                op.total,
-                pct(op.cursor, op.total)
+                "  {}: {}/{} {} ({}%)",
+                p.kind.name(),
+                p.cursor,
+                p.total,
+                p.unit.name(),
+                p.pct()
             );
         }
     }
     println!("since daemon start:");
     println!(
         "  io:              {} reads, {} writes",
-        info.stats.reads, info.stats.writes
+        st.stats.reads, st.stats.writes
     );
     println!(
         "  degraded reads:  {} (reads answered via parity reconstruction)",
-        info.stats.degraded_reads
+        st.stats.degraded_reads
     );
     println!(
         "  reconstructed:   {} granules (degraded reads + rebuild + scrub repair)",
-        info.stats.reconstructed_granules
+        st.stats.reconstructed_granules
     );
-    let failed_now = info.members.iter().filter(|m| m.health == "failed").count();
+    let failed_now = st
+        .members
+        .iter()
+        .filter(|m| m.health == DiskHealth::Failed)
+        .count();
     println!(
         "  disk failures:   {} event(s) ({failed_now} member(s) currently failed)",
-        info.stats.disks_failed
+        st.stats.disks_failed
     );
-    if let Some(r) = &info.last_recovery {
-        if r.was_clean {
+    if let Some(r) = &st.last_recovery {
+        if r.report.was_clean {
             println!(
                 "last recovery:  clean shutdown, nothing to sync (checked in {})",
                 human_duration_ms(r.duration_ms)
@@ -141,58 +150,59 @@ pub fn cmd_status_pool(socket: &Path) -> Result<()> {
         } else {
             println!(
                 "last recovery:  synced {} dirty region(s), {} granule(s) rewritten, in {}",
-                r.regions_recovered,
-                r.granules_rewritten,
+                r.report.progress.cursor,
+                r.report.granules_rewritten,
                 human_duration_ms(r.duration_ms)
             );
         }
     }
-    if let Some(r) = &info.last_rebuild {
+    if let Some(r) = &st.last_rebuild {
+        let bytes = r.bytes_rebuilt(st.granule_size);
         match &r.error {
             Some(e) => println!(
                 "last rebuild:   {} onto {} — FAILED after {} ({} of {} granules): {e}",
                 r.disk,
                 r.dev_path,
                 human_duration_ms(r.duration_ms),
-                r.granules_rebuilt,
-                r.total_granules
+                r.report.progress.cursor,
+                r.report.progress.total
             ),
             None => println!(
                 "last rebuild:   {} onto {} — ok: {} in {} ({})",
                 r.disk,
                 r.dev_path,
-                human_bytes(r.bytes_rebuilt),
+                human_bytes(bytes),
                 human_duration_ms(r.duration_ms),
-                human_rate(r.bytes_rebuilt, r.duration_ms)
+                human_rate(bytes, r.duration_ms)
             ),
         }
     }
-    if let Some(s) = &info.last_scrub {
+    if let Some(s) = &st.last_scrub {
         println!(
             "last scrub:     {} granules checked, {} parity repaired, in {}",
-            s.total_granules,
-            s.repaired_parity,
+            s.report.progress.total,
+            s.report.repaired_parity,
             human_duration_ms(s.duration_ms)
         );
     }
     println!("members:");
-    for m in &info.members {
+    for m in &st.members {
         let mut notes = String::new();
-        if m.health == "rebuilding"
-            && let Some(r) = &info.rebuild
+        if m.health == DiskHealth::Rebuilding
+            && let Some(r) = st.op(OpKind::Rebuild)
         {
-            notes = format!(" ({}% rebuilt)", pct(r.cursor_granules, r.total_granules));
+            notes = format!(" ({}% rebuilt)", r.progress.pct());
         }
-        if m.state == "failed" && m.health != "failed" {
+        if m.state == MemberState::Failed && m.health != DiskHealth::Failed {
             notes.push_str(" [config: failed]");
         }
         println!(
             "  {:<4} {:<8} {:<10}{} guid {}{}",
             m.name,
-            format!("[{}]", m.role),
-            m.health,
+            format!("[{}]", role_str(m.role)),
+            m.health.name(),
             notes,
-            guid_short(&m.guid),
+            guid_short(&m.guid.to_hex()),
             if m.dev_path.is_empty() {
                 " (no device)".to_string()
             } else {
@@ -335,37 +345,38 @@ fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
     let s = crate::array_target::poll_rebuild_to_completion(
         std::time::Duration::from_secs(2),
         || match ipc::request(socket, &RpcRequest::Status)? {
-            RpcResponse::Status(info) => Ok((info.rebuild, info.last_rebuild)),
+            RpcResponse::Status(info) => Ok((
+                info.status.op(OpKind::Rebuild).copied(),
+                info.status.last_rebuild.clone(),
+            )),
             RpcResponse::Error { message } => anyhow::bail!("{message}"),
             other => anyhow::bail!("unexpected response: {other:?}"),
         },
-        |r: RebuildInfo| {
-            println!(
-                "rebuild: {}/{} granules ({}%)",
-                r.cursor_granules,
-                r.total_granules,
-                pct(r.cursor_granules, r.total_granules)
-            );
+        |r: OpProgress| {
+            let p = r.progress;
+            println!("rebuild: {}/{} granules ({}%)", p.cursor, p.total, p.pct());
         },
     )?;
+    // The rebuild's byte size derives from the granule size; fetch it from a
+    // fresh status snapshot (cheap, and only on completion).
+    let granule_size = match ipc::request(socket, &RpcRequest::Status)? {
+        RpcResponse::Status(info) => info.status.granule_size,
+        _ => 0,
+    };
+    let bytes = s.bytes_rebuilt(granule_size);
     println!("rebuild complete:");
     println!("  member:            {} (now on {})", s.disk, s.dev_path);
     println!(
         "  rebuilt:           {} granules, {}",
-        s.granules_rebuilt,
-        human_bytes(s.bytes_rebuilt)
+        s.report.progress.cursor,
+        human_bytes(bytes)
     );
     println!(
         "  took:              {} ({})",
         human_duration_ms(s.duration_ms),
-        human_rate(s.bytes_rebuilt, s.duration_ms)
+        human_rate(bytes, s.duration_ms)
     );
     Ok(())
-}
-
-/// Integer progress percentage (100 for an empty total).
-fn pct(cursor: u64, total: u64) -> u64 {
-    (cursor * 100).checked_div(total).unwrap_or(100)
 }
 
 pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
@@ -390,27 +401,26 @@ pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
     let summary = crate::array_target::poll_scrub_to_completion(
         std::time::Duration::from_secs(2),
         || match ipc::request(socket, &RpcRequest::Status)? {
-            RpcResponse::Status(info) => Ok((info.scrub, info.last_scrub)),
+            RpcResponse::Status(info) => Ok((
+                info.status.op(OpKind::Scrub).copied(),
+                info.status.last_scrub.clone(),
+            )),
             RpcResponse::Error { message } => anyhow::bail!("{message}"),
             other => anyhow::bail!("unexpected response: {other:?}"),
         },
-        |s: ScrubInfo| {
-            println!(
-                "scrub: {}/{} granules ({}%)",
-                s.cursor_granules,
-                s.total_granules,
-                pct(s.cursor_granules, s.total_granules)
-            );
+        |s: OpProgress| {
+            let p = s.progress;
+            println!("scrub: {}/{} granules ({}%)", p.cursor, p.total, p.pct());
         },
     )?;
     print_scrub_summary(&summary);
     Ok(())
 }
 
-fn print_scrub_summary(s: &ferraid_common::rpc::ScrubSummary) {
+fn print_scrub_summary(s: &ferraid_common::status::ScrubSummary) {
     println!("scrub complete:");
-    println!("  total granules:    {}", s.total_granules);
-    println!("  clean:             {}", s.clean);
-    println!("  repaired parity:   {}", s.repaired_parity);
+    println!("  total granules:    {}", s.report.progress.total);
+    println!("  clean:             {}", s.report.clean);
+    println!("  repaired parity:   {}", s.report.repaired_parity);
     println!("  took:              {}", human_duration_ms(s.duration_ms));
 }

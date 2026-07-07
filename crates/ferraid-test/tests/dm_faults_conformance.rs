@@ -117,7 +117,7 @@ fn dm_flakey_transient_eio() {
     pool_create::format_pool(
         "dmfault",
         &[d0.clone(), flakey_path.clone()],
-        &[p0.clone()],
+        std::slice::from_ref(&p0),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
     )
@@ -185,7 +185,10 @@ fn dm_flakey_transient_eio() {
     let summary = handle
         .scrub()
         .expect("scrub must complete after the flakey storm");
-    assert!(summary.total_granules > 0, "scrub covered no granules");
+    assert!(
+        summary.report.progress.total > 0,
+        "scrub covered no granules"
+    );
     log::info!("post-storm scrub: {summary:?}");
 
     handle.stop().expect("clean stop");
@@ -247,7 +250,7 @@ fn dm_dust_silent_bad_sectors() {
     pool_create::format_pool(
         "dmfault",
         &[d0.clone(), dust_path.clone()],
-        &[p0.clone()],
+        std::slice::from_ref(&p0),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
     )
@@ -294,7 +297,10 @@ fn dm_dust_silent_bad_sectors() {
     let summary = handle
         .scrub()
         .expect("scrub must complete over dust bad sectors");
-    assert!(summary.total_granules > 0, "scrub covered no granules");
+    assert!(
+        summary.report.progress.total > 0,
+        "scrub covered no granules"
+    );
     log::info!("post-dust scrub: {summary:?}");
 
     handle.stop().expect("clean stop #2");
@@ -364,7 +370,7 @@ fn dm_fallback_random_corruption_scrub() {
 
     let summary = handle.scrub().expect("scrub");
     assert!(
-        summary.repaired_parity >= 1,
+        summary.report.repaired_parity >= 1,
         "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
     );
 
@@ -386,7 +392,7 @@ fn dm_fallback_random_corruption_scrub() {
     // A second scrub finds the array consistent (parity now matches the data).
     let summary2 = handle.scrub().expect("second scrub");
     assert_eq!(
-        summary2.repaired_parity, 0,
+        summary2.report.repaired_parity, 0,
         "second scrub must find the array consistent, got {summary2:?}"
     );
 
@@ -464,7 +470,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     pool_create::format_pool(
         "dmerror",
         &[d0.clone(), d1.clone()],
-        &[dm_path.clone()],
+        std::slice::from_ref(&dm_path),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
     )
@@ -553,9 +559,9 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     wait_rebuild_done(&handle, par0, Duration::from_secs(180)).expect("rebuild completes");
     let snap = handle.status().expect("status after rebuild");
     assert!(
-        snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+        snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
         "all members must be healthy after reattach, got {:?}",
-        snap.health
+        snap.members
     );
     assert_eq!(
         read_dev(&vdevs[0], 0, MARK_LEN).expect("read marker back"),
@@ -563,9 +569,12 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         "the degraded-era write must survive the whole cycle"
     );
     let summary = handle.scrub().expect("scrub after reattach");
-    assert!(summary.total_granules > 0, "scrub covered no granules");
+    assert!(
+        summary.report.progress.total > 0,
+        "scrub covered no granules"
+    );
     assert_eq!(
-        summary.repaired_parity, 0,
+        summary.report.repaired_parity, 0,
         "rebuilt parity must already be consistent, got {summary:?}"
     );
     handle.stop().expect("clean stop");
@@ -703,10 +712,10 @@ fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
     handle
         .status()
         .ok()?
-        .health
+        .members
         .iter()
-        .find(|(d, _)| *d == disk)
-        .map(|(_, h)| *h)
+        .find(|m| m.dref == disk)
+        .map(|m| m.health)
 }
 
 /// Poll status until member `disk` is Healthy again (rebuild complete), or fail.

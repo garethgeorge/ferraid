@@ -28,10 +28,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::DiskHealth;
+use ferraid_common::array::{DiskHealth, OpKind};
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::MemberState;
 use ferraid_common::rpc::{RpcRequest, RpcResponse};
+use ferraid_common::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
@@ -268,12 +269,16 @@ fn array_unclean_restart_recovers() {
     wait_for_ping(rig.control_socket(), Duration::from_secs(15)).expect("daemon answered ping");
     match ipc::request(rig.control_socket(), &RpcRequest::Status).expect("status rpc") {
         RpcResponse::Status(info) => {
-            assert_eq!(info.state, "healthy", "array should be healthy");
+            assert_eq!(
+                info.status.state,
+                ArrayState::Healthy,
+                "array should be healthy"
+            );
             assert_eq!(info.vdevs.len(), 2, "status should report 2 vdevs");
             assert!(
-                info.stats.writes >= 1,
+                info.status.stats.writes >= 1,
                 "status should reflect the marker write, got {} writes",
-                info.stats.writes
+                info.status.stats.writes
             );
         }
         other => panic!("expected Status, got {other:?}"),
@@ -335,9 +340,9 @@ fn array_replace_healthy_member_rejected() {
         // (b) The daemon is still live and the array untouched.
         let snap = handle.status().expect("status after rejected replace");
         assert!(
-            snap.rebuild.is_none(),
+            snap.op(OpKind::Rebuild).is_none(),
             "no rebuild may be in flight after a rejection, got {:?}",
-            snap.rebuild
+            snap.ops
         );
         assert!(
             snap.last_rebuild.is_none(),
@@ -345,9 +350,9 @@ fn array_replace_healthy_member_rejected() {
             snap.last_rebuild
         );
         assert!(
-            snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+            snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
             "all members must stay healthy, got {:?}",
-            snap.health
+            snap.members
         );
         handle.stop().expect("clean stop #1");
     }
@@ -408,7 +413,7 @@ fn array_replace_while_rebuilding_rejected() {
     // see the rebuild op (never health=Rebuilding with no rebuild).
     let snap = handle.status().expect("status right after acceptance");
     assert!(
-        snap.rebuild.is_some(),
+        snap.op(OpKind::Rebuild).is_some(),
         "an accepted replace must be visible as in-flight rebuild progress"
     );
 
@@ -475,7 +480,7 @@ fn array_reattach_failed_member() {
         // not arrive before the rebuild op is visible in status.
         let snap = handle.status().expect("status right after acceptance");
         assert!(
-            snap.rebuild.is_some() || snap.last_rebuild.is_some(),
+            snap.op(OpKind::Rebuild).is_some() || snap.last_rebuild.is_some(),
             "an accepted reattach must be visible as rebuild progress"
         );
 
@@ -490,14 +495,17 @@ fn array_reattach_failed_member() {
             "the reattach rebuild's outcome must be a success, got {last:?}"
         );
         assert!(
-            snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+            snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
             "all members must be healthy after reattach, got {:?}",
-            snap.health
+            snap.members
         );
 
         // The rebuilt member serves real reads: a scrub completes clean.
         let summary = handle.scrub().expect("scrub after reattach");
-        assert!(summary.total_granules > 0, "scrub covered no granules");
+        assert!(
+            summary.report.progress.total > 0,
+            "scrub covered no granules"
+        );
         handle.stop().expect("clean stop");
     }
 
@@ -540,14 +548,14 @@ fn array_reattach_healthy_member_rejected() {
     );
     let snap = handle.status().expect("status after rejected reattach");
     assert!(
-        snap.rebuild.is_none(),
+        snap.op(OpKind::Rebuild).is_none(),
         "no rebuild may be in flight after a rejection, got {:?}",
-        snap.rebuild
+        snap.ops
     );
     assert!(
-        snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+        snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
         "all members must stay healthy, got {:?}",
-        snap.health
+        snap.members
     );
     handle.stop().expect("clean stop");
 }
@@ -591,9 +599,9 @@ fn array_replace_foreign_anchor_rejected() {
         // The daemon stays live; no rebuild started, no phantom outcome.
         let snap = handle.status().expect("status after rejected replace");
         assert!(
-            snap.rebuild.is_none(),
+            snap.op(OpKind::Rebuild).is_none(),
             "no rebuild may be in flight after a rejection, got {:?}",
-            snap.rebuild
+            snap.ops
         );
         assert!(
             snap.last_rebuild.is_none(),
@@ -663,17 +671,17 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
     loop {
         let snap = handle.status().context("status during rebuild")?;
         let health = snap
-            .health
+            .members
             .iter()
-            .find(|(d, _)| *d == disk)
-            .map(|&(_, h)| h);
+            .find(|m| m.dref == disk)
+            .map(|m| m.health);
         if health == Some(DiskHealth::Healthy) {
             return Ok(());
         }
         anyhow::ensure!(
             Instant::now() < deadline,
             "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
-            snap.rebuild
+            snap.op(OpKind::Rebuild)
         );
         std::thread::sleep(Duration::from_millis(100));
     }

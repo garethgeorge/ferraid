@@ -20,11 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{ArrayStats, DiskHealth, Progress};
 use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::{Guid, MemberRole, MemberState};
-use ferraid_common::rpc::{RebuildSummary, RecoverySummary, ScrubSummary};
+use ferraid_common::status::ArrayStatus;
 
 // Bounded round-trip waits for the `CoordHandle` verbs. Every verb is a sync
 // mpsc round-trip into the coordinator mailbox; if the coordinator thread is
@@ -161,11 +158,10 @@ pub enum CoordMsg {
     Settle {
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Sample current array state for the admin/CLI: core stats, dirty-region
-    /// count, per-member health, rebuild progress, and the cached committed
-    /// config document. A lock-free read that never blocks the loop; `done`
-    /// carries the snapshot.
-    Status { done: mpsc::Sender<StatusSnapshot> },
+    /// Sample current array state for the admin/CLI: the shared
+    /// [`ArrayStatus`] document, built inline from the cached committed
+    /// config + core getters. A lock-free read that never blocks the loop.
+    Status { done: mpsc::Sender<ArrayStatus> },
     /// Administratively fail a member disk (`disk` is a config member name
     /// or a >= 8-hex-char GUID prefix). Flips the core state AND durably
     /// records `state: failed` in the mirrored config; `done` fires after
@@ -221,58 +217,6 @@ pub enum CoordMsg {
     Shutdown,
 }
 
-/// One config member as reported by `Status` (from the committed document).
-#[derive(Debug, Clone)]
-pub struct MemberStatus {
-    pub name: String,
-    pub guid: Guid,
-    pub role: MemberRole,
-    pub state: MemberState,
-    /// The member's array-wide position (role-local index), derived from the
-    /// document's canonical order via `ArrayMeta::members_with_refs` — the
-    /// key for joining against the core's RAM `health` list.
-    pub dref: DiskRef,
-    /// Device path the member was opened from (empty when unknown — e.g. a
-    /// missing failed disk served by a stand-in).
-    pub dev_path: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct StatusSnapshot {
-    pub stats: ArrayStats,
-    pub dirty_regions: u64,
-    pub vdev_sizes: Vec<u64>,
-    /// Per-member RAM health, data disks then parity disks.
-    pub health: Vec<(DiskRef, DiskHealth)>,
-    /// In-flight rebuild progress (the core's typed value, verbatim).
-    pub rebuild: Option<Progress>,
-    /// In-flight crash-recovery progress; `Some` from boot until the
-    /// recovery driver finishes.
-    pub recovery: Option<Progress>,
-    /// In-flight scrub progress.
-    pub scrub: Option<Progress>,
-    /// Outcome of the most recently completed scrub (cleared if a later
-    /// scrub fails).
-    pub last_scrub: Option<ScrubSummary>,
-    /// Outcome of the most recently completed rebuild (success or failure;
-    /// `None` until one completes).
-    pub last_rebuild: Option<RebuildSummary>,
-    /// Outcome of this boot's recovery, once it completes.
-    pub last_recovery: Option<RecoverySummary>,
-    pub array_name: String,
-    pub array_guid: Guid,
-    /// Committed config seqno.
-    pub seqno: u64,
-    /// Members of the committed config document (canonical order).
-    pub members: Vec<MemberStatus>,
-    /// Stripe-lock / background-step granule size in bytes.
-    pub granule_size: u64,
-    /// Write-intent dirty-region size in bytes.
-    pub region_size: u64,
-    /// Bytes of each parity disk covering data (the parity extent).
-    pub parity_cover: u64,
-}
-
 #[derive(Clone)]
 pub struct CoordHandle {
     mailbox: Arc<Mutex<VecDeque<CoordMsg>>>,
@@ -312,7 +256,7 @@ impl CoordHandle {
         recv_reply(&rx, SETTLE_TIMEOUT, "settle")
     }
 
-    pub fn status(&self) -> Result<StatusSnapshot> {
+    pub fn status(&self) -> Result<ArrayStatus> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Status { done: tx });
         // Infallible reply payload, so this one skips `recv_reply`; the

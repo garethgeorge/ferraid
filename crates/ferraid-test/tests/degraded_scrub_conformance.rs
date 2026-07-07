@@ -103,17 +103,17 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
     loop {
         let snap = handle.status().context("status during rebuild")?;
         let health = snap
-            .health
+            .members
             .iter()
-            .find(|(d, _)| *d == disk)
-            .map(|(_, h)| *h);
+            .find(|m| m.dref == disk)
+            .map(|m| m.health);
         if health == Some(DiskHealth::Healthy) {
             return Ok(());
         }
         anyhow::ensure!(
             Instant::now() < deadline,
             "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
-            snap.rebuild
+            snap.op(ferraid_common::array::OpKind::Rebuild)
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -161,10 +161,10 @@ fn degraded_scrub_read_and_rebuild() {
     {
         let snap = handle.status().expect("status after fail");
         let h1 = snap
-            .health
+            .members
             .iter()
-            .find(|(d, _)| *d == dev1)
-            .map(|(_, h)| *h);
+            .find(|m| m.dref == dev1)
+            .map(|m| m.health);
         assert_eq!(h1, Some(DiskHealth::Failed), "d1 should be Failed");
     }
 
@@ -210,9 +210,12 @@ fn degraded_scrub_read_and_rebuild() {
     // A full scrub of the now-healthy array must complete and find every
     // stripe codeword-consistent (nothing for it to rewrite).
     let summary = handle.scrub().expect("scrub");
-    assert!(summary.total_granules > 0, "scrub covered no granules");
+    assert!(
+        summary.report.progress.total > 0,
+        "scrub covered no granules"
+    );
     assert_eq!(
-        summary.repaired_parity, 0,
+        summary.report.repaired_parity, 0,
         "scrub after rebuild must find the array consistent, got {summary:?}"
     );
 
@@ -283,8 +286,12 @@ fn degraded_scrub_adopts_backing_corruption() {
 
     let summary = handle.scrub().expect("scrub");
     assert!(
-        summary.repaired_parity >= 1,
+        summary.report.repaired_parity >= 1,
         "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
+    );
+    assert!(
+        !summary.report.repairs.items.is_empty(),
+        "the summary must say WHERE it repaired parity, got {summary:?}"
     );
 
     // The CORRUPTED bytes are served through vdev0: the data was adopted as
@@ -300,7 +307,7 @@ fn degraded_scrub_adopts_backing_corruption() {
     // adopted data).
     let summary2 = handle.scrub().expect("second scrub");
     assert_eq!(
-        summary2.repaired_parity, 0,
+        summary2.report.repaired_parity, 0,
         "second scrub must find the array consistent, got {summary2:?}"
     );
 

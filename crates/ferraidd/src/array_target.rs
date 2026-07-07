@@ -220,18 +220,26 @@ pub struct ArrayHandle {
 /// in-progress sample; `interval` is the gap between samples.
 pub(crate) fn poll_scrub_to_completion<P>(
     interval: std::time::Duration,
-    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::rpc::ScrubSummary>)>,
+    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::status::ScrubSummary>)>,
     mut on_progress: impl FnMut(P),
-) -> Result<ferraid_common::rpc::ScrubSummary> {
+) -> Result<ferraid_common::status::ScrubSummary> {
     loop {
         std::thread::sleep(interval);
         let (scrub, last) = fetch()?;
         match scrub {
             Some(p) => on_progress(p),
             None => {
-                return last.ok_or_else(|| {
-                    anyhow::anyhow!("scrub ended without a summary (failed; see the daemon log)")
-                });
+                let last = last.ok_or_else(|| {
+                    anyhow::anyhow!("scrub ended without a summary (see the daemon log)")
+                })?;
+                if let Some(e) = &last.error {
+                    anyhow::bail!(
+                        "scrub failed after {} of {} granules: {e}",
+                        last.report.progress.cursor,
+                        last.report.progress.total
+                    );
+                }
+                return Ok(last);
             }
         }
     }
@@ -245,9 +253,9 @@ pub(crate) fn poll_scrub_to_completion<P>(
 /// error) or ended without recording an outcome at all.
 pub(crate) fn poll_rebuild_to_completion<P>(
     interval: std::time::Duration,
-    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::rpc::RebuildSummary>)>,
+    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::status::RebuildSummary>)>,
     mut on_progress: impl FnMut(P),
-) -> Result<ferraid_common::rpc::RebuildSummary> {
+) -> Result<ferraid_common::status::RebuildSummary> {
     loop {
         std::thread::sleep(interval);
         let (rebuild, last) = fetch()?;
@@ -275,8 +283,8 @@ impl ArrayHandle {
         &self.coord
     }
 
-    /// Current array/coordinator status snapshot.
-    pub fn status(&self) -> Result<coordinator::StatusSnapshot> {
+    /// Current array status document.
+    pub fn status(&self) -> Result<ferraid_common::status::ArrayStatus> {
         self.coord.status()
     }
 
@@ -303,12 +311,15 @@ impl ArrayHandle {
     /// Wait for the in-flight rebuild (from [`replace`](Self::replace) or
     /// [`reattach`](Self::reattach)) to complete; returns its summary, or
     /// `Err` if the rebuild failed.
-    pub fn wait_rebuild(&self) -> Result<ferraid_common::rpc::RebuildSummary> {
+    pub fn wait_rebuild(&self) -> Result<ferraid_common::status::RebuildSummary> {
         poll_rebuild_to_completion(
             std::time::Duration::from_millis(50),
             || {
                 let snap = self.coord.status()?;
-                Ok((snap.rebuild, snap.last_rebuild))
+                Ok((
+                    snap.op(ferraid_common::array::OpKind::Rebuild).copied(),
+                    snap.last_rebuild,
+                ))
             },
             |_progress| {},
         )
@@ -324,13 +335,16 @@ impl ArrayHandle {
     /// Convenience: run a scrub to completion (kick off + poll status);
     /// returns its summary. Errors if the kick-off is rejected or the scrub
     /// dies mid-flight.
-    pub fn scrub(&self) -> Result<ferraid_common::rpc::ScrubSummary> {
+    pub fn scrub(&self) -> Result<ferraid_common::status::ScrubSummary> {
         self.scrub_start()?;
         poll_scrub_to_completion(
             std::time::Duration::from_millis(50),
             || {
                 let snap = self.coord.status()?;
-                Ok((snap.scrub, snap.last_scrub))
+                Ok((
+                    snap.op(ferraid_common::array::OpKind::Scrub).copied(),
+                    snap.last_scrub,
+                ))
             },
             |_progress| {},
         )

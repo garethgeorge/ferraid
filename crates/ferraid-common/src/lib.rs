@@ -17,4 +17,5 @@ pub mod meta_region;
 pub mod parity;
 pub mod range_lock;
 pub mod rpc;
+pub mod status;
 pub mod waiters;

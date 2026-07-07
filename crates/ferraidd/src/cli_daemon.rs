@@ -9,16 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use ferraid_common::array::DiskHealth;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::rpc::{
-    ArrayStats, MemberHealth, OpInfo, RebuildInfo, RpcRequest, RpcResponse, ScrubInfo, StatusInfo,
-    VdevInfo,
-};
+use ferraid_common::array::OpKind;
+use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo, VdevInfo};
+use ferraid_common::status::ArrayStatus;
 
 use crate::cli::{default_socket, locate_pool_devices};
-use crate::coordinator::StatusSnapshot;
-use crate::{array_target, coordinator, ipc, member_format};
+use crate::{array_target, coordinator, ipc};
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
@@ -55,104 +51,18 @@ fn vdev_mountpoints(vdevs: &[VdevInfo]) -> Vec<String> {
         .collect()
 }
 
-fn health_str(h: DiskHealth) -> &'static str {
-    match h {
-        DiskHealth::Healthy => "healthy",
-        DiskHealth::Failed => "failed",
-        DiskHealth::Rebuilding => "rebuilding",
-    }
-}
-
-/// Summarize per-member health into one array-level state word.
-fn state_from_health(health: &[(DiskRef, DiskHealth)]) -> String {
-    if health.iter().any(|&(_, h)| h == DiskHealth::Failed) {
-        "degraded".to_string()
-    } else if health.iter().any(|&(_, h)| h == DiskHealth::Rebuilding) {
-        "rebuilding".to_string()
-    } else {
-        "healthy".to_string()
-    }
-}
-
-/// Project a coordinator status snapshot onto the wire `StatusInfo`.
-/// `vdevs` is the published vdev list — empty while recovery still runs
-/// (the ublk devices are created only afterwards).
-fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo], uptime_secs: u64) -> StatusInfo {
-    // Join each config member with the core's RAM health by the `DiskRef`
-    // the coordinator snapshot attached (derived once from the document via
-    // `ArrayMeta::members_with_refs` — never re-derived here).
-    let members = snap
-        .members
-        .iter()
-        .map(|m| {
-            let health = snap
-                .health
-                .iter()
-                .find(|(d, _)| *d == m.dref)
-                .map(|&(_, h)| health_str(h))
-                .unwrap_or("unknown");
-            MemberHealth {
-                name: m.name.clone(),
-                role: crate::cli::role_str(m.role).to_string(),
-                health: health.to_string(),
-                guid: m.guid.to_hex(),
-                state: crate::cli::state_str(m.state).to_string(),
-                dev_path: m.dev_path.clone(),
-            }
-        })
-        .collect();
-    let rebuild = snap.rebuild.map(|p| RebuildInfo {
-        cursor_granules: p.cursor,
-        total_granules: p.total,
-    });
-    // The unified in-flight operations list, straight from the typed core
-    // progress values (recovery and a post-add resync are the same mechanism
-    // — both report as "recovery").
-    let ops = [snap.recovery, snap.rebuild, snap.scrub]
-        .into_iter()
-        .flatten()
-        .map(|p| OpInfo {
-            kind: p.kind.name().to_string(),
-            cursor: p.cursor,
-            total: p.total,
-        })
-        .collect();
-    let state = if snap.recovery.is_some() {
-        "recovering".to_string()
-    } else {
-        state_from_health(&snap.health)
-    };
+/// Wrap the shared [`ArrayStatus`] document in the wire `StatusInfo`,
+/// adding the process/OS facts only this daemon knows: its version and
+/// uptime, the published vdev list (empty while recovery still runs — the
+/// ublk devices are created only afterwards), and the vdevs' best-effort
+/// mountpoints.
+fn status_info(status: ArrayStatus, vdevs: &[VdevInfo], uptime_secs: u64) -> StatusInfo {
     StatusInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        array_name: snap.array_name.clone(),
-        uuid: member_format::hex16(snap.array_guid.uuid16()),
-        state,
+        uptime_secs,
+        status,
         vdev_mounts: vdev_mountpoints(vdevs),
         vdevs: vdevs.to_vec(),
-        dirty_regions: snap.dirty_regions,
-        stats: ArrayStats {
-            reads: snap.stats.reads,
-            writes: snap.stats.writes,
-            degraded_reads: snap.stats.degraded_reads,
-            reconstructed_granules: snap.stats.reconstructed_granules,
-            disks_failed: snap.stats.disks_failed,
-        },
-        members,
-        rebuild,
-        array_guid: snap.array_guid.to_hex(),
-        config_seqno: snap.seqno,
-        scrub: snap.scrub.map(|p| ScrubInfo {
-            cursor_granules: p.cursor,
-            total_granules: p.total,
-        }),
-        last_scrub: snap.last_scrub,
-        ops,
-        last_rebuild: snap.last_rebuild.clone(),
-        last_recovery: snap.last_recovery,
-        uptime_secs,
-        granule_size: snap.granule_size,
-        region_size: snap.region_size,
-        parity_cover_bytes: snap.parity_cover,
     }
 }
 
@@ -219,10 +129,10 @@ pub fn cmd_start(
         ipc::serve(&socket, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => match coord.status() {
-                Ok(snap) => {
+                Ok(status) => {
                     let vdevs = vdev_infos.lock().unwrap().clone();
                     RpcResponse::Status(status_info(
-                        &snap,
+                        status,
                         &vdevs,
                         daemon_started.elapsed().as_secs(),
                     ))
@@ -269,12 +179,12 @@ pub fn cmd_start(
     // reporting progress; Ctrl-C or a `stop` request aborts cleanly (the
     // recovery driver bails between steps and resumes on the next start).
     if let Ok(snap) = boot.handle.status()
-        && let Some(p) = snap.recovery
+        && let Some(op) = snap.op(OpKind::Recovery)
     {
         println!(
             "recovery started: {}/{} regions to sync — reporting progress every 5s \
              (Ctrl-C stops cleanly; recovery resumes on the next start)",
-            p.cursor, p.total
+            op.progress.cursor, op.progress.total
         );
     }
     let outcome = loop {
@@ -296,8 +206,9 @@ pub fn cmd_start(
                     return Ok(());
                 }
                 if let Ok(snap) = boot.handle.status()
-                    && let Some(p) = snap.recovery
+                    && let Some(op) = snap.op(OpKind::Recovery)
                 {
+                    let p = op.progress;
                     println!(
                         "recovering: {}/{} regions ({}%)",
                         p.cursor,

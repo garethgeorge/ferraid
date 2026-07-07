@@ -16,8 +16,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use ferraid_common::array::{OpKind, OpUnit};
 use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_common::meta::MemberRole;
 use ferraid_common::rpc::{RpcRequest, RpcResponse};
+use ferraid_common::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
@@ -49,7 +52,7 @@ fn cli_ok(binary: &Path, args: &[&std::ffi::OsStr]) -> String {
     text
 }
 
-fn os<'a>(s: &'a str) -> &'a std::ffi::OsStr {
+fn os(s: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(s)
 }
 
@@ -186,18 +189,19 @@ fn pool_cli_end_to_end() {
         let last = loop {
             match ipc::request(&conv_sock, &RpcRequest::Status).expect("status rpc") {
                 RpcResponse::Status(info) => {
-                    if let Some(s) = &info.scrub {
-                        // A running scrub must also appear in the unified
-                        // ops list.
-                        assert!(
-                            info.ops
-                                .iter()
-                                .any(|o| o.kind == "scrub" && o.total == s.total_granules),
-                            "ops must list the running scrub: {:?}",
-                            info.ops
+                    if let Some(s) = info.status.op(OpKind::Scrub) {
+                        // The typed op carries its unit and total.
+                        assert_eq!(s.progress.unit, OpUnit::Granules);
+                        assert_eq!(
+                            s.progress.total, expected_granules,
+                            "scrub op must cover the whole parity extent: {:?}",
+                            info.status.ops
                         );
                     } else {
-                        break info.last_scrub.expect("scrub finished without a summary");
+                        break info
+                            .status
+                            .last_scrub
+                            .expect("scrub finished without a summary");
                     }
                 }
                 other => panic!("expected Status, got {other:?}"),
@@ -206,9 +210,10 @@ fn pool_cli_end_to_end() {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert_eq!(
-            last.total_granules, expected_granules,
+            last.report.progress.total, expected_granules,
             "last_scrub must cover the whole parity extent"
         );
+        assert!(last.error.is_none(), "clean scrub must carry no error");
 
         // 4c. the CLI wrapper: default waits and prints the summary; with
         // --no-wait it returns right after the kick-off.
@@ -230,7 +235,7 @@ fn pool_cli_end_to_end() {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             match ipc::request(&conv_sock, &RpcRequest::Status).expect("status rpc") {
-                RpcResponse::Status(info) if info.scrub.is_none() => break,
+                RpcResponse::Status(info) if info.status.op(OpKind::Scrub).is_none() => break,
                 RpcResponse::Status(_) => {}
                 other => panic!("expected Status, got {other:?}"),
             }
@@ -321,12 +326,12 @@ fn pool_cli_end_to_end() {
                     match ipc::request(&socket, &RpcRequest::Status) {
                         Ok(RpcResponse::Status(info)) => {
                             answered = true;
-                            if info.state == "recovering" {
+                            if info.status.state == ArrayState::Recovering {
                                 saw_recovering = true;
-                                if !info.ops.iter().any(|o| o.kind == "recovery") {
+                                if info.status.op(OpKind::Recovery).is_none() {
                                     errors.push(format!(
                                         "recovering state without a recovery op: {:?}",
-                                        info.ops
+                                        info.status.ops
                                     ));
                                 }
                             }
@@ -373,9 +378,16 @@ fn pool_cli_end_to_end() {
         loop {
             match ipc::request(&socket, &RpcRequest::Status).expect("status rpc") {
                 RpcResponse::Status(info) => {
-                    let data_members = info.members.iter().filter(|m| m.role == "data").count();
+                    let data_members = info
+                        .status
+                        .members
+                        .iter()
+                        .filter(|m| m.role == MemberRole::Data)
+                        .count();
                     assert_eq!(data_members, 3, "config must list 3 data members");
-                    if info.state == "healthy" && info.rebuild.is_none() {
+                    if info.status.state == ArrayState::Healthy
+                        && info.status.op(OpKind::Rebuild).is_none()
+                    {
                         break;
                     }
                 }

@@ -72,7 +72,7 @@ use ferraid_common::intent::{IntentLog, IntentParams};
 use ferraid_common::meta::{Guid, MemberRole, MemberState, ReplacementMeta};
 use ferraid_common::meta_region::{MetaGeometry, probe_anchor};
 
-use ferraid_common::rpc::RebuildSummary;
+use ferraid_common::status::RebuildSummary;
 
 use super::config::ConfigManager;
 use super::jobs::BackgroundJob;
@@ -373,7 +373,6 @@ impl ReplaceJob {
     /// the completing config commit. See the module doc for the ordering
     /// contract and acceptance semantics.
     pub(crate) async fn run(self, done: mpsc::Sender<Result<(), String>>) {
-        let started = std::time::Instant::now();
         let geom = match self.prep_and_swap().await {
             Err(e) => {
                 // Release the rebuild slot `on_replace` claimed; `abort` (not
@@ -401,10 +400,21 @@ impl ReplaceJob {
             }
         };
         let (report, err) = self.drive_rebuild().await;
-        // The rebuild's high-water mark (== total on success) comes from the
-        // core's own report — never scraped back out of the progress cell.
-        let granules_rebuilt = report.map(|r| r.progress.cursor).unwrap_or(0);
-        let granule_size = self.core.layout().granule_size();
+        // The summary body is the core's own report (its cursor is the
+        // high-water mark, == total on success) — never scraped back out of
+        // the progress cell. A rebuild that died before its first step gets
+        // a synthesized zero report.
+        let report = report.unwrap_or(RebuildReport {
+            target: self.dref,
+            progress: Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Granules,
+                cursor: 0,
+                total: self.total_granules,
+                done: false,
+            },
+            read_errors: 0,
+        });
         // Consume the owned pieces the completion arms need (`dev` is moved
         // into the fan-out; `spare_path` into the dev-path map on success).
         let ReplaceJob {
@@ -415,7 +425,6 @@ impl ReplaceJob {
             spare_guid,
             dev,
             spare_path,
-            total_granules,
             ..
         } = self;
         let dev_path = spare_path.clone();
@@ -469,11 +478,9 @@ impl ReplaceJob {
         job.finish(Some(RebuildSummary {
             disk,
             dev_path,
+            report,
+            duration_ms: job.elapsed_ms(),
             error,
-            granules_rebuilt,
-            total_granules,
-            bytes_rebuilt: granules_rebuilt.saturating_mul(granule_size),
-            duration_ms: started.elapsed().as_millis() as u64,
         }));
     }
 }

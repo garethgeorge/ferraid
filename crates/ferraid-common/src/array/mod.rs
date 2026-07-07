@@ -298,6 +298,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
     }
 
+    /// Per-disk activity counters, data disks then parity disks (each owned
+    /// by the disk that produced them; this is the un-summed form of
+    /// [`Self::stats`], for per-member status).
+    pub fn disk_metrics(&self) -> Vec<(DiskRef, DiskMetrics)> {
+        self.all_disks().map(|d| (d.id(), d.metrics())).collect()
+    }
+
     /// Every disk (data then parity) as `&ManagedDisk`, for health and metric
     /// aggregation.
     fn all_disks(&self) -> impl Iterator<Item = &ManagedDisk<D>> {

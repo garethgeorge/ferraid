@@ -7,6 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::status::ArrayStatus;
+// Re-exported so wire consumers keep one import path for everything the
+// status RPC carries.
+pub use crate::status::{
+    ArrayState, IdleClearSummary, MemberStatus, OpProgress, RebuildSummary, RecoverySummary,
+    ScrubSummary,
+};
+
 /// Commands sent from the CLI to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RpcRequest {
@@ -45,192 +53,24 @@ pub struct VdevInfo {
     pub size_bytes: u64,
 }
 
-/// Running IO counters for the array.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArrayStats {
-    /// Read requests served.
-    pub reads: u64,
-    /// Write requests served.
-    pub writes: u64,
-    /// Reads served by reconstruction from a failed/rebuilding member.
-    #[serde(default)]
-    pub degraded_reads: u64,
-    /// Granules reconstructed (degraded reads + rebuild + scrub repair).
-    #[serde(default)]
-    pub reconstructed_granules: u64,
-    /// Members marked failed over the array's life.
-    #[serde(default)]
-    pub disks_failed: u64,
-}
-
-/// Health of one member disk, as reported in status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberHealth {
-    /// Member name from the config.
-    pub name: String,
-    /// `"data"` or `"parity"`.
-    pub role: String,
-    /// `"healthy"`, `"failed"`, or `"rebuilding"`.
-    pub health: String,
-    /// The member disk's GUID (64 hex characters); empty from old daemons.
-    #[serde(default)]
-    pub guid: String,
-    /// Durable config state: `"ok"` or `"failed"`; empty from old daemons.
-    #[serde(default)]
-    pub state: String,
-    /// The device path the member was opened from; empty from old daemons or
-    /// for a member with no attached device (e.g. a missing failed disk).
-    #[serde(default)]
-    pub dev_path: String,
-}
-
-/// Progress of an in-flight rebuild (granule cursor over the total).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RebuildInfo {
-    /// Granules rebuilt so far.
-    pub cursor_granules: u64,
-    /// Total granules to rebuild.
-    pub total_granules: u64,
-}
-
-/// Progress of an in-flight scrub (granule cursor over the total).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrubInfo {
-    /// Granule positions scrubbed so far.
-    pub cursor_granules: u64,
-    /// Total granule positions to scrub.
-    pub total_granules: u64,
-}
-
-/// One in-flight background operation, as reported in status. `kind` is
-/// `"recovery"` (crash recovery / initial or post-grow parity resync),
-/// `"rebuild"`, or `"scrub"`; `cursor`/`total` are in that operation's own
-/// unit (regions for recovery, granules otherwise).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpInfo {
-    pub kind: String,
-    pub cursor: u64,
-    pub total: u64,
-}
-
-/// Outcome of the most recently completed rebuild (from a replace or
-/// reattach). The daemon records it BEFORE clearing the in-flight `rebuild`
-/// progress, so a poller that sees `rebuild` go absent can read this as that
-/// rebuild's outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RebuildSummary {
-    /// The member spec the rebuild targeted (as given to replace/reattach).
-    pub disk: String,
-    /// Device path the member was rebuilt onto.
-    pub dev_path: String,
-    /// `None`: the rebuild completed and the member swap committed.
-    /// `Some(msg)`: the rebuild failed; re-run replace with a fresh device.
-    pub error: Option<String>,
-    /// Granules written to the new device (== `total_granules` on success;
-    /// the progress high-water mark on failure).
-    pub granules_rebuilt: u64,
-    /// Total granules the rebuild covered.
-    pub total_granules: u64,
-    /// Bytes reconstructed onto the new device.
-    pub bytes_rebuilt: u64,
-    /// Wall-clock duration of the whole replace (prep + rebuild + the
-    /// completing config commit), in milliseconds.
-    pub duration_ms: u64,
-}
-
-/// Outcome of a completed scrub (mirrors the core's `ScrubReport`, minus the
-/// resumable cursor/done bookkeeping).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrubSummary {
-    /// Total granule positions scrubbed.
-    pub total_granules: u64,
-    /// Codeword-consistent stripes.
-    pub clean: u64,
-    /// Inconsistent stripes where parity was rewritten from data.
-    pub repaired_parity: u64,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-}
-
-/// Outcome of the boot-time crash recovery (or initial/post-grow parity
-/// resync) this daemon most recently completed. Absent while recovery is
-/// still running (its progress is in `ops`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoverySummary {
-    /// True when the previous shutdown was clean (nothing needed resyncing).
-    pub was_clean: bool,
-    /// Dirty regions whose parity was recomputed.
-    pub regions_recovered: u64,
-    /// Granules whose parity was actually rewritten.
-    pub granules_rewritten: u64,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-}
-
-/// A snapshot of daemon/array state returned by [`RpcRequest::Status`].
+/// A snapshot of daemon/array state returned by [`RpcRequest::Status`]: the
+/// shared [`ArrayStatus`] document verbatim, plus the process/OS facts only
+/// the daemon can know (its version and uptime, the published ublk device
+/// nodes, and their best-effort mountpoints from /proc/self/mounts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
     /// Daemon binary version.
     pub version: String,
-    /// Array name from the config.
-    pub array_name: String,
-    /// Array UUID (32 hex characters).
-    pub uuid: String,
-    /// Array/health state as a human-readable string (e.g. "healthy",
-    /// "degraded", "recovering").
-    pub state: String,
-    /// Member devices.
-    pub vdevs: Vec<VdevInfo>,
-    /// Number of write-intent regions currently dirty.
-    pub dirty_regions: u64,
-    /// IO counters.
-    pub stats: ArrayStats,
-    /// Per-member health, data disks then parity disks.
-    #[serde(default)]
-    pub members: Vec<MemberHealth>,
-    /// In-flight rebuild progress, if a rebuild is running.
-    #[serde(default)]
-    pub rebuild: Option<RebuildInfo>,
-    /// The array's full 256-bit GUID (64 hex characters); empty from old
-    /// daemons.
-    #[serde(default)]
-    pub array_guid: String,
-    /// Committed on-disk config seqno; 0 from old daemons.
-    #[serde(default)]
-    pub config_seqno: u64,
-    /// Mountpoint of each vdev, parallel to `vdevs` (best-effort from
-    /// /proc/self/mounts; empty string = not mounted). Empty from old
-    /// daemons.
-    #[serde(default)]
-    pub vdev_mounts: Vec<String>,
-    /// In-flight scrub progress, if a scrub is running. Absent from old
-    /// daemons (which blocked on [`RpcRequest::Scrub`] instead).
-    #[serde(default)]
-    pub scrub: Option<ScrubInfo>,
-    /// Outcome of the most recently completed scrub in this daemon's
-    /// lifetime; cleared if a later scrub fails. Absent from old daemons.
-    #[serde(default)]
-    pub last_scrub: Option<ScrubSummary>,
-    /// Every in-flight background operation (recovery/rebuild/scrub) with
-    /// its progress; empty when the array is idle (and from old daemons).
-    /// The legacy `rebuild` field stays populated for compatibility.
-    #[serde(default)]
-    pub ops: Vec<OpInfo>,
-    /// Outcome of the most recently completed rebuild in this daemon's
-    /// lifetime; carries the error if it failed.
-    pub last_rebuild: Option<RebuildSummary>,
-    /// Outcome of this daemon's boot-time recovery, once it completes.
-    pub last_recovery: Option<RecoverySummary>,
     /// Seconds since this daemon started.
     pub uptime_secs: u64,
-    /// Stripe-lock / background-step granule size in bytes (the unit of
-    /// `reconstructed_granules` and rebuild/scrub cursors).
-    pub granule_size: u64,
-    /// Write-intent dirty-region size in bytes (the unit of
-    /// `dirty_regions`).
-    pub region_size: u64,
-    /// Bytes of each parity disk covering data (the parity extent).
-    pub parity_cover_bytes: u64,
+    /// The array-wide status document (see [`crate::status`]).
+    pub status: ArrayStatus,
+    /// Published data vdevs (empty until recovery completes and the ublk
+    /// devices exist).
+    pub vdevs: Vec<VdevInfo>,
+    /// Mountpoint of each vdev, parallel to `vdevs` (best-effort from
+    /// /proc/self/mounts; empty string = not mounted).
+    pub vdev_mounts: Vec<String>,
 }
 
 /// Responses sent from the daemon back to the CLI.

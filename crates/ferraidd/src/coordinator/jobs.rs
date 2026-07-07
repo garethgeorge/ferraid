@@ -26,6 +26,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::time::Instant;
 
 use ferraid_common::array::{ArrayError, Progress, ScrubReport};
 
@@ -44,6 +45,10 @@ pub(crate) struct BackgroundJob<O> {
     running: Cell<bool>,
     progress: Cell<Option<Progress>>,
     last: RefCell<Option<O>>,
+    /// When the current run was claimed/born — the tracker owns the
+    /// orchestration wall clock, so `Status` reports each op's elapsed time
+    /// and drivers stamp `duration_ms` from the same instant.
+    started: Cell<Option<Instant>>,
 }
 
 impl<O> BackgroundJob<O> {
@@ -52,6 +57,7 @@ impl<O> BackgroundJob<O> {
             running: Cell::new(false),
             progress: Cell::new(None),
             last: RefCell::new(None),
+            started: Cell::new(None),
         }
     }
 
@@ -66,6 +72,7 @@ impl<O> BackgroundJob<O> {
             running: Cell::new(true),
             progress: Cell::new(Some(initial)),
             last: RefCell::new(None),
+            started: Cell::new(Some(Instant::now())),
         }
     }
 
@@ -76,6 +83,7 @@ impl<O> BackgroundJob<O> {
             return false;
         }
         self.running.set(true);
+        self.started.set(Some(Instant::now()));
         true
     }
 
@@ -113,6 +121,15 @@ impl<O> BackgroundJob<O> {
     pub(crate) fn progress(&self) -> Option<Progress> {
         self.progress.get()
     }
+
+    /// Milliseconds since the current run was claimed (for `Status`'s
+    /// per-op elapsed time and for stamping a summary's `duration_ms`).
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.started
+            .get()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
 }
 
 impl<O: Clone> BackgroundJob<O> {
@@ -124,16 +141,26 @@ impl<O: Clone> BackgroundJob<O> {
 }
 
 /// Background scrub driver: step until the scrub reports done, publishing the
-/// latest progress to `job` after each step; returns the final report.
+/// latest progress to `job` after each step. Returns the last report the core
+/// produced (the final one on success; the high-water snapshot on a mid-flight
+/// failure) alongside the error, so a failure's summary still carries the
+/// report it got to.
 pub(crate) async fn run_scrub<O>(
     core: &Core,
     job: &BackgroundJob<O>,
-) -> Result<ScrubReport, ArrayError> {
+) -> (Option<ScrubReport>, Option<ArrayError>) {
+    let mut last: Option<ScrubReport> = None;
     loop {
-        let r = core.scrub_step(32).await?;
-        job.publish(r.progress);
-        if r.progress.done {
-            return Ok(r);
+        match core.scrub_step(32).await {
+            Ok(r) => {
+                job.publish(r.progress);
+                let done = r.progress.done;
+                last = Some(r);
+                if done {
+                    return (last, None);
+                }
+            }
+            Err(e) => return (last, Some(e)),
         }
     }
 }
