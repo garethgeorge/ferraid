@@ -27,6 +27,9 @@ fn fuzz_smoke_seeds_pass() {
         agg.demote_committed += sum.demote_committed;
         agg.committed_nonempty += sum.committed_nonempty;
         agg.cut_in_flight += sum.cut_in_flight;
+        agg.workload_scrubs += sum.workload_scrubs;
+        agg.degraded_crashes += sum.degraded_crashes;
+        agg.degraded_reads_raced += sum.degraded_reads_raced;
     };
     for k in 0..48u64 {
         let seed = 0xF422_0000 + k;
@@ -57,4 +60,20 @@ fn fuzz_smoke_seeds_pass() {
         "committed set never non-empty (exact-read-back oracle unexercised)"
     );
     assert!(agg.cut_in_flight > 0, "no power cut ever landed mid-flight");
+
+    // The workload phase's concurrent-scrub sub-branch actually ran to
+    // completion (it is a seeded ~25% draw and could otherwise die silently).
+    assert!(
+        agg.workload_scrubs > 0,
+        "no workload phase ever ran a concurrent scrub"
+    );
+
+    // The degraded-window crash phase ran, and its data-victim arm actually
+    // raced degraded reads of the failed vdev against the surviving writers
+    // (the reconstruct-vs-RMW stripe-lock hazard was genuinely exercised).
+    assert!(agg.degraded_crashes > 0, "no degraded-crash phases ran");
+    assert!(
+        agg.degraded_reads_raced > 0,
+        "no degraded read ever raced the surviving writers"
+    );
 }

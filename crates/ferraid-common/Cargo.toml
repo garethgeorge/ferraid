@@ -15,6 +15,16 @@ xxhash-rust = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }
 tempfile = { workspace = true }
+smol = { workspace = true }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[[bench]]
+name = "alloc_counts"
+harness = false
 
 [features]
 # Deliberate bugs for fuzz-harness validation ("canaries"): the harness MUST

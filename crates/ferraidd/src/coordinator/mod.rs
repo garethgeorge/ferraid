@@ -48,7 +48,7 @@ use ferraid_common::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::meta::{Guid, MemberState};
-use ferraid_common::rpc::ScrubSummary;
+use ferraid_common::rpc::{RebuildSummary, RecoverySummary, ScrubSummary};
 
 use crate::uring_dev::{UringDev, UringReactor};
 
@@ -64,8 +64,7 @@ pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome};
 use config::ConfigManager;
 use jobs::{BackgroundJob, run_scrub, scrub_summary};
 pub use mailbox::{
-    CoordHandle, CoordMsg, IoReply, MemberStatus, QueueBridge, RebuildOutcome, StatusSnapshot,
-    VdevOp,
+    CoordHandle, CoordMsg, IoReply, MemberStatus, QueueBridge, StatusSnapshot, VdevOp,
 };
 use replace::ReplaceJob;
 
@@ -152,10 +151,12 @@ struct CoordState {
     config: Rc<ConfigManager>,
     /// The rebuild job: at-most-one replace/rebuild running (a second
     /// concurrent replace is rejected on `try_begin`), in-flight progress,
-    /// and the last completed outcome ([`RebuildOutcome`]).
-    rebuild: Rc<BackgroundJob<RebuildOutcome>>,
+    /// and the last completed outcome ([`RebuildSummary`]).
+    rebuild: Rc<BackgroundJob<RebuildSummary>>,
     /// The scrub job: at-most-one-running, in-flight progress, last summary.
     scrub: Rc<BackgroundJob<ScrubSummary>>,
+    /// Outcome of this boot's recovery, recorded when the driver finishes.
+    last_recovery: Rc<Cell<Option<RecoverySummary>>>,
     /// The dwell-based idle-clear driver: at-most-one in flight (progress and
     /// last outcome unused).
     idle_clear: Rc<BackgroundJob<()>>,
@@ -267,10 +268,14 @@ impl CoordState {
             scrub: self.scrub.progress(),
             last_scrub: self.scrub.last(),
             last_rebuild: self.rebuild.last(),
+            last_recovery: self.last_recovery.get(),
             array_name: doc.array_name.clone(),
             array_guid: doc.array_guid,
             seqno,
             members,
+            granule_size: self.core.layout().granule_size(),
+            region_size: self.core.layout().region_size(),
+            parity_cover: self.parity_cover,
         });
     }
 
@@ -435,13 +440,16 @@ impl CoordState {
         let _ = done.send(Ok(()));
         let core = self.core.clone();
         let scrub = self.scrub.clone();
+        let started = std::time::Instant::now();
         self.spawn(async move {
             match run_scrub(&core, &scrub).await {
                 Ok(report) => {
                     log::info!("scrub complete: {report:?}");
                     // `finish` records the summary BEFORE clearing progress, so
                     // "progress gone" implies "outcome visible".
-                    scrub.finish(Some(scrub_summary(&report)));
+                    let mut summary = scrub_summary(&report);
+                    summary.duration_ms = started.elapsed().as_millis() as u64;
+                    scrub.finish(Some(summary));
                 }
                 Err(e) => {
                     // No summary for a failed scrub: `finish(None)` clears any
@@ -642,6 +650,7 @@ fn run(
         rebuild: Rc::new(BackgroundJob::new()),
         scrub: Rc::new(BackgroundJob::new()),
         idle_clear: Rc::new(BackgroundJob::new()),
+        last_recovery: Rc::new(Cell::new(None)),
         recovering: Rc::new(Cell::new(true)),
         shutdown_flag: Rc::new(Cell::new(false)),
         vdev_sizes,
@@ -665,8 +674,10 @@ fn run(
     {
         let core = state.core.clone();
         let recovering = state.recovering.clone();
+        let last_recovery = state.last_recovery.clone();
         let shutdown_flag = state.shutdown_flag.clone();
         let ready_tx = ready_tx.clone();
+        let started = std::time::Instant::now();
         state.spawn(async move {
             match run_recovery(&core, &shutdown_flag).await {
                 Ok(Some(p)) => {
@@ -676,6 +687,12 @@ fn run(
                         p.regions_total,
                         p.granules_rewritten
                     );
+                    last_recovery.set(Some(RecoverySummary {
+                        was_clean: p.was_clean,
+                        regions_recovered: p.regions_total,
+                        granules_rewritten: p.granules_rewritten,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }));
                     recovering.set(false);
                     let _ = ready_tx.send(Ok(RecoveryOutcome {
                         recovered_regions: p.regions_total,

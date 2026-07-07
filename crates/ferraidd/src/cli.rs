@@ -96,7 +96,8 @@ pub enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Replace a failed member disk with a fresh backing device and rebuild.
+    /// Replace a failed member disk with a fresh backing device and rebuild;
+    /// by default polls the rebuild's progress and prints its summary.
     Replace {
         /// Pool name.
         pool: String,
@@ -110,6 +111,10 @@ pub enum Command {
         /// Control socket path (default: the pool's conventional socket).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Return right after the rebuild is started (poll `status` for
+        /// progress and the outcome).
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Rebuild a FAILED member onto its own recorded device: a full rebuild
     /// onto the same device, for a disk that dropped (e.g. a bad cable) and
@@ -125,6 +130,10 @@ pub enum Command {
         /// Control socket path (default: the pool's conventional socket).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Return right after the rebuild is started (poll `status` for
+        /// progress and the outcome).
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Start a scrub pass; by default polls its progress and prints the
     /// report when it completes.
@@ -258,10 +267,14 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             old,
             new,
             socket,
-        } => crate::cli_control::cmd_replace(&resolve_socket(&pool, socket), &old, &new),
-        Command::Reattach { pool, disk, socket } => {
-            crate::cli_control::cmd_reattach(&resolve_socket(&pool, socket), &disk)
-        }
+            no_wait,
+        } => crate::cli_control::cmd_replace(&resolve_socket(&pool, socket), &old, &new, no_wait),
+        Command::Reattach {
+            pool,
+            disk,
+            socket,
+            no_wait,
+        } => crate::cli_control::cmd_reattach(&resolve_socket(&pool, socket), &disk, no_wait),
         Command::Scrub {
             pool,
             socket,

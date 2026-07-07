@@ -237,6 +237,35 @@ pub(crate) fn poll_scrub_to_completion<P>(
     }
 }
 
+/// Poll a rebuild to completion, on the same terminal invariant as
+/// [`poll_scrub_to_completion`]: the daemon records the outcome
+/// (`last_rebuild`) BEFORE clearing the in-flight `rebuild` progress, so
+/// once `rebuild` samples `None` a present `last_rebuild` is THIS rebuild's
+/// outcome. Returns `Err` when the rebuild failed (the outcome carries the
+/// error) or ended without recording an outcome at all.
+pub(crate) fn poll_rebuild_to_completion<P>(
+    interval: std::time::Duration,
+    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::rpc::RebuildSummary>)>,
+    mut on_progress: impl FnMut(P),
+) -> Result<ferraid_common::rpc::RebuildSummary> {
+    loop {
+        std::thread::sleep(interval);
+        let (rebuild, last) = fetch()?;
+        match rebuild {
+            Some(p) => on_progress(p),
+            None => {
+                let last = last.ok_or_else(|| {
+                    anyhow::anyhow!("rebuild ended without an outcome (see the daemon log)")
+                })?;
+                if let Some(e) = &last.error {
+                    anyhow::bail!("rebuild of {} failed: {e}", last.disk);
+                }
+                return Ok(last);
+            }
+        }
+    }
+}
+
 impl ArrayHandle {
     pub fn vdevs(&self) -> &[VdevInfo] {
         &self.vdevs
@@ -269,6 +298,20 @@ impl ArrayHandle {
     /// [`status`](Self::status)).
     pub fn reattach(&self, disk: &str) -> Result<()> {
         self.coord.reattach(disk.to_string())
+    }
+
+    /// Wait for the in-flight rebuild (from [`replace`](Self::replace) or
+    /// [`reattach`](Self::reattach)) to complete; returns its summary, or
+    /// `Err` if the rebuild failed.
+    pub fn wait_rebuild(&self) -> Result<ferraid_common::rpc::RebuildSummary> {
+        poll_rebuild_to_completion(
+            std::time::Duration::from_millis(50),
+            || {
+                let snap = self.coord.status()?;
+                Ok((snap.rebuild, snap.last_rebuild))
+            },
+            |_progress| {},
+        )
     }
 
     /// Start a background scrub; returns once it is accepted. Poll

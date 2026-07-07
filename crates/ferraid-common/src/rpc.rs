@@ -21,10 +21,9 @@ pub enum RpcRequest {
     /// Replace a failed member disk with a fresh backing device at `path`
     /// and start a background rebuild.
     Replace { disk: String, path: String },
-    /// Start a background scrub pass. New daemons reply [`RpcResponse::Ok`]
+    /// Start a background scrub pass. The daemon replies [`RpcResponse::Ok`]
     /// as soon as the scrub is accepted; progress and outcome are served via
-    /// [`RpcRequest::Status`] (`scrub` / `last_scrub`). Old daemons blocked
-    /// and replied [`RpcResponse::ScrubDone`] on completion.
+    /// [`RpcRequest::Status`] (`scrub` / `last_scrub`).
     Scrub,
     /// Rebuild a failed member onto its OWN recorded device (a full rebuild
     /// onto the same path — for a disk that dropped at runtime, e.g. a cable
@@ -117,31 +116,25 @@ pub struct OpInfo {
 /// Outcome of the most recently completed rebuild (from a replace or
 /// reattach). The daemon records it BEFORE clearing the in-flight `rebuild`
 /// progress, so a poller that sees `rebuild` go absent can read this as that
-/// rebuild's outcome. Absent from old daemons.
+/// rebuild's outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebuildSummary {
     /// The member spec the rebuild targeted (as given to replace/reattach).
     pub disk: String,
     /// Device path the member was rebuilt onto.
-    #[serde(default)]
     pub dev_path: String,
     /// `None`: the rebuild completed and the member swap committed.
     /// `Some(msg)`: the rebuild failed; re-run replace with a fresh device.
-    #[serde(default)]
     pub error: Option<String>,
     /// Granules written to the new device (== `total_granules` on success;
     /// the progress high-water mark on failure).
-    #[serde(default)]
     pub granules_rebuilt: u64,
     /// Total granules the rebuild covered.
-    #[serde(default)]
     pub total_granules: u64,
     /// Bytes reconstructed onto the new device.
-    #[serde(default)]
     pub bytes_rebuilt: u64,
     /// Wall-clock duration of the whole replace (prep + rebuild + the
     /// completing config commit), in milliseconds.
-    #[serde(default)]
     pub duration_ms: u64,
 }
 
@@ -155,14 +148,13 @@ pub struct ScrubSummary {
     pub clean: u64,
     /// Inconsistent stripes where parity was rewritten from data.
     pub repaired_parity: u64,
-    /// Wall-clock duration, in milliseconds. 0 from old daemons.
-    #[serde(default)]
+    /// Wall-clock duration, in milliseconds.
     pub duration_ms: u64,
 }
 
 /// Outcome of the boot-time crash recovery (or initial/post-grow parity
-/// resync) this daemon most recently completed. Absent from old daemons and
-/// while recovery is still running (its progress is in `ops`).
+/// resync) this daemon most recently completed. Absent while recovery is
+/// still running (its progress is in `ops`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySummary {
     /// True when the previous shutdown was clean (nothing needed resyncing).
@@ -170,10 +162,8 @@ pub struct RecoverySummary {
     /// Dirty regions whose parity was recomputed.
     pub regions_recovered: u64,
     /// Granules whose parity was actually rewritten.
-    #[serde(default)]
     pub granules_rewritten: u64,
     /// Wall-clock duration, in milliseconds.
-    #[serde(default)]
     pub duration_ms: u64,
 }
 
@@ -227,28 +217,19 @@ pub struct StatusInfo {
     #[serde(default)]
     pub ops: Vec<OpInfo>,
     /// Outcome of the most recently completed rebuild in this daemon's
-    /// lifetime; carries the error if it failed. Absent from old daemons.
-    #[serde(default)]
+    /// lifetime; carries the error if it failed.
     pub last_rebuild: Option<RebuildSummary>,
     /// Outcome of this daemon's boot-time recovery, once it completes.
-    /// Absent from old daemons.
-    #[serde(default)]
     pub last_recovery: Option<RecoverySummary>,
-    /// Seconds since this daemon started. 0 from old daemons.
-    #[serde(default)]
+    /// Seconds since this daemon started.
     pub uptime_secs: u64,
     /// Stripe-lock / background-step granule size in bytes (the unit of
-    /// `reconstructed_granules` and rebuild/scrub cursors). 0 from old
-    /// daemons.
-    #[serde(default)]
+    /// `reconstructed_granules` and rebuild/scrub cursors).
     pub granule_size: u64,
     /// Write-intent dirty-region size in bytes (the unit of
-    /// `dirty_regions`). 0 from old daemons.
-    #[serde(default)]
+    /// `dirty_regions`).
     pub region_size: u64,
-    /// Bytes of each parity disk covering data (the parity extent). 0 from
-    /// old daemons.
-    #[serde(default)]
+    /// Bytes of each parity disk covering data (the parity extent).
     pub parity_cover_bytes: u64,
 }
 
@@ -266,10 +247,6 @@ pub enum RpcResponse {
     Stopping,
     /// A command that carries no payload succeeded (Fail/Replace/Reattach).
     Ok,
-    /// Reply to [`RpcRequest::Scrub`] from OLD daemons, which blocked until
-    /// the scrub completed. New daemons reply [`RpcResponse::Ok`] and expose
-    /// the outcome as `StatusInfo::last_scrub`.
-    ScrubDone(ScrubSummary),
     /// The request could not be handled.
     Error { message: String },
 }

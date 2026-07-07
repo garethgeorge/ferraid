@@ -211,6 +211,52 @@ impl BufPool {
     }
 }
 
+/// Free-list of VARIABLE-length [`AlignedBuf`]s for a single thread's IO
+/// path (the coordinator in production, the SimExecutor in tests). Unlike
+/// [`BufPool`] (uniform pages), scratch requests vary with guest IO size:
+/// `get(len)` reuses any pooled buffer whose capacity fits (its visible
+/// length reset to `len`), else allocates fresh. `put` returns a buffer,
+/// dropping it when the pool is full so worst-case held memory stays
+/// bounded at `max_held` buffers of the largest sizes seen.
+///
+/// Contents of a reused buffer are UNDEFINED (not re-zeroed): every consumer
+/// must fully overwrite it — a full `read_at`, `read_zero_extended` (which
+/// zero-fills its own tail), a `copy_from_slice`, or a parity decode (both
+/// codec paths overwrite the whole output shard). Do not hand one to a
+/// partial writer.
+pub struct ScratchPool {
+    free: Vec<AlignedBuf>,
+    max_held: usize,
+}
+
+impl ScratchPool {
+    pub fn new(max_held: usize) -> Self {
+        Self {
+            free: Vec::new(),
+            max_held,
+        }
+    }
+
+    /// Take a buffer with `len() == len` (contents undefined). Reuses the
+    /// first pooled buffer whose capacity fits; the pool stays small
+    /// (`max_held`), so the linear scan is cheap.
+    pub fn get(&mut self, len: usize) -> AlignedBuf {
+        if let Some(pos) = self.free.iter().position(|b| b.capacity() >= len) {
+            let mut buf = self.free.swap_remove(pos);
+            buf.set_len(len);
+            return buf;
+        }
+        AlignedBuf::new(len)
+    }
+
+    /// Return a buffer to the pool (dropped if the pool is full).
+    pub fn put(&mut self, buf: AlignedBuf) {
+        if self.free.len() < self.max_held {
+            self.free.push(buf);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

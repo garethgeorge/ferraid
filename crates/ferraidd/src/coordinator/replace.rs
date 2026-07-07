@@ -51,7 +51,7 @@
 //! BEFORE any rebuild step runs. It follows the [`BackgroundJob`] orderings:
 //! "started" progress is published BEFORE the acceptance reply (a `Status`
 //! poll racing the acceptance never sees health `Rebuilding` with no rebuild
-//! op), and the outcome — success or failure, as a [`RebuildOutcome`] — is
+//! op), and the outcome — success or failure, as a [`RebuildSummary`] — is
 //! recorded via `finish` BEFORE the progress clears. A prep/record/swap
 //! failure sends `Err`, releases the rebuild slot (`abort`), and the task
 //! ends. A rebuild that fails mid-flight (the core self-marks a fatally
@@ -72,9 +72,10 @@ use ferraid_common::intent::{IntentLog, IntentParams};
 use ferraid_common::meta::{Guid, MemberRole, MemberState, ReplacementMeta};
 use ferraid_common::meta_region::{MetaGeometry, probe_anchor};
 
+use ferraid_common::rpc::RebuildSummary;
+
 use super::config::ConfigManager;
 use super::jobs::BackgroundJob;
-use super::mailbox::RebuildOutcome;
 use super::{Core, Dev};
 use crate::member_format::{
     data_geometry, format_parity_intent, parity_geometry, write_member_anchor,
@@ -94,7 +95,7 @@ pub(crate) struct ReplaceJob {
     /// per-step progress `(cursor_granule, total_granules)` for `Status`
     /// (tracked here because `ArrayCore` exposes no getter for in-flight
     /// progress) and releases the slot via `finish`/`abort`.
-    job: Rc<BackgroundJob<RebuildOutcome>>,
+    job: Rc<BackgroundJob<RebuildSummary>>,
     // Per-replacement state:
     /// The user's disk spec, kept for log messages and the outcome record.
     disk: String,
@@ -363,6 +364,7 @@ impl ReplaceJob {
     /// the completing config commit. See the module doc for the ordering
     /// contract and acceptance semantics.
     pub(crate) async fn run(self, done: mpsc::Sender<Result<(), String>>) {
+        let started = std::time::Instant::now();
         let geom = match self.prep_and_swap().await {
             Err(e) => {
                 // Release the rebuild slot `on_replace` claimed; `abort` (not
@@ -384,6 +386,10 @@ impl ReplaceJob {
             }
         };
         let res = self.drive_rebuild().await;
+        // The rebuild's high-water mark (== total on success), read before
+        // `finish` clears the progress cell.
+        let granules_rebuilt = self.job.progress().map(|(c, _)| c).unwrap_or(0);
+        let granule_size = self.core.layout().granule_size();
         // Consume the owned pieces the completion arms need (`dev` is moved
         // into the fan-out; `spare_path` into the dev-path map on success).
         let ReplaceJob {
@@ -394,8 +400,10 @@ impl ReplaceJob {
             spare_guid,
             dev,
             spare_path,
+            total_granules,
             ..
         } = self;
+        let dev_path = spare_path.clone();
         let error = match res {
             Ok(()) => {
                 // The completing config update IS the atomic "rebuild done"
@@ -443,6 +451,14 @@ impl ReplaceJob {
         // Record the outcome and release the slot; `finish` stores the
         // outcome BEFORE clearing progress, so "rebuild progress gone"
         // implies "outcome visible" to Status.
-        job.finish(Some(RebuildOutcome { disk, error }));
+        job.finish(Some(RebuildSummary {
+            disk,
+            dev_path,
+            error,
+            granules_rebuilt,
+            total_granules,
+            bytes_rebuilt: granules_rebuilt.saturating_mul(granule_size),
+            duration_ms: started.elapsed().as_millis() as u64,
+        }));
     }
 }

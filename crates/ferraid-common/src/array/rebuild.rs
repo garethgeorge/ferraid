@@ -3,7 +3,7 @@
 //! starts the rebuild) lives here too. State is RAM-only (`ArrayCore::rebuild`):
 //! a crash mid-rebuild restarts from zero.
 
-use crate::blockdev::{AlignedBuf, BlockDev};
+use crate::blockdev::BlockDev;
 use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 
@@ -147,22 +147,24 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let gstart = self.layout.granule_start(granule);
             {
                 let _guard = self.locks.lock(granule..granule + 1).await;
-                let rebuilt = self.reconstruct_missing(granule).await?;
-                let (_, content) = rebuilt
+                let mut rebuilt = self.reconstruct_missing(granule).await?;
+                let idx = rebuilt
                     .iter()
-                    .find(|(d, _)| *d == st.target)
+                    .position(|(d, _)| *d == st.target)
                     .ok_or(ArrayError::Geometry("rebuild target not missing"))?;
+                let (_, mut content) = rebuilt.swap_remove(idx);
 
-                // Write the granule, clamped to the device end for a data
-                // disk's tail granule.
+                // Write the reconstructed granule directly (no staging
+                // copy), its visible length clamped to the device end for a
+                // data disk's tail granule.
                 let write_len = match st.target {
                     DiskRef::Data(_) => (target.len() - gstart).min(g) as usize,
                     DiskRef::Parity(_) => g as usize,
                 };
-                let mut wbuf = AlignedBuf::new(write_len);
-                wbuf.as_mut_slice()
-                    .copy_from_slice(&content.as_slice()[..write_len]);
-                target.write_at(gstart, &wbuf).await?;
+                content.set_len(write_len);
+                target.write_at(gstart, &content).await?;
+                self.recycle_scratch(content);
+                self.recycle_reconstructed(rebuilt);
             }
             st.cursor += 1;
             *self.rebuild.borrow_mut() = Some(st);

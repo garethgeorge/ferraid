@@ -112,11 +112,13 @@ pub(crate) async fn run_scrub(
     }
 }
 
-/// Project a core `ScrubReport` onto the wire `ScrubSummary`.
+/// Project a core `ScrubReport` onto the wire `ScrubSummary`. The caller
+/// stamps `duration_ms` (wall clock stays with whoever owns the run).
 pub(crate) fn scrub_summary(r: &ScrubReport) -> ScrubSummary {
     ScrubSummary {
         total_granules: r.total_granules,
         clean: r.clean,
         repaired_parity: r.repaired_parity,
+        duration_ms: 0,
     }
 }

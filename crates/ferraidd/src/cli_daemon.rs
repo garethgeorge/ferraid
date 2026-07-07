@@ -77,7 +77,7 @@ fn state_from_health(health: &[(DiskRef, DiskHealth)]) -> String {
 /// Project a coordinator status snapshot onto the wire `StatusInfo`.
 /// `vdevs` is the published vdev list — empty while recovery still runs
 /// (the ublk devices are created only afterwards).
-fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo]) -> StatusInfo {
+fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo], uptime_secs: u64) -> StatusInfo {
     // Join each config member with the core's RAM health by the `DiskRef`
     // the coordinator snapshot attached (derived once from the document via
     // `ArrayMeta::members_with_refs` — never re-derived here).
@@ -159,6 +159,12 @@ fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo]) -> StatusInfo {
         }),
         last_scrub: snap.last_scrub,
         ops,
+        last_rebuild: snap.last_rebuild.clone(),
+        last_recovery: snap.last_recovery,
+        uptime_secs,
+        granule_size: snap.granule_size,
+        region_size: snap.region_size,
+        parity_cover_bytes: snap.parity_cover,
     }
 }
 
@@ -217,6 +223,7 @@ pub fn cmd_start(
     // devices exist; the RPC server serves status meanwhile.
     let vdev_infos: Arc<Mutex<Vec<VdevInfo>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let daemon_started = std::time::Instant::now();
     let server = {
         let coord = boot.handle.clone();
         let stop = stop_requested.clone();
@@ -226,7 +233,11 @@ pub fn cmd_start(
             RpcRequest::Status => match coord.status() {
                 Ok(snap) => {
                     let vdevs = vdev_infos.lock().unwrap().clone();
-                    RpcResponse::Status(status_info(&snap, &vdevs))
+                    RpcResponse::Status(status_info(
+                        &snap,
+                        &vdevs,
+                        daemon_started.elapsed().as_secs(),
+                    ))
                 }
                 Err(e) => RpcResponse::Error {
                     message: format!("{e:#}"),
@@ -269,6 +280,14 @@ pub fn cmd_start(
     // Wait out recovery (possibly a long initial/post-grow parity sync),
     // reporting progress; Ctrl-C or a `stop` request aborts cleanly (the
     // recovery driver bails between steps and resumes on the next start).
+    if let Ok(snap) = boot.handle.status()
+        && let Some((done, total)) = snap.recovery
+    {
+        println!(
+            "recovery started: {done}/{total} regions to sync — reporting progress every 5s \
+             (Ctrl-C stops cleanly; recovery resumes on the next start)"
+        );
+    }
     let outcome = loop {
         match boot.waiter.wait_timeout(Duration::from_secs(5)) {
             Some(Ok(outcome)) => break outcome,
@@ -309,6 +328,20 @@ pub fn cmd_start(
             v.bdev_path.display(),
             v.size_bytes
         );
+    }
+    // The parity members have no device node but operators should still see
+    // the full roster the daemon is serving.
+    if let Ok(snap) = handle.status() {
+        for m in &snap.members {
+            if m.role == ferraid_common::meta::MemberRole::Parity {
+                let at = if m.dev_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" at {}", m.dev_path)
+                };
+                println!("  {} -> (parity, daemon-internal){at}", m.name);
+            }
+        }
     }
     *vdev_infos.lock().unwrap() = handle
         .vdevs()

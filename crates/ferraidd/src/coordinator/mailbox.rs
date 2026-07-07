@@ -24,7 +24,7 @@ use ferraid_common::array::{ArrayStats, DiskHealth};
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{Guid, MemberRole, MemberState};
-use ferraid_common::rpc::{RebuildSummary, ScrubSummary};
+use ferraid_common::rpc::{RebuildSummary, RecoverySummary, ScrubSummary};
 
 // Bounded round-trip waits for the `CoordHandle` verbs. Every verb is a sync
 // mpsc round-trip into the coordinator mailbox; if the coordinator thread is
@@ -256,13 +256,21 @@ pub struct StatusSnapshot {
     pub last_scrub: Option<ScrubSummary>,
     /// Outcome of the most recently completed rebuild (success or failure;
     /// `None` until one completes).
-    pub last_rebuild: Option<RebuildOutcome>,
+    pub last_rebuild: Option<RebuildSummary>,
+    /// Outcome of this boot's recovery, once it completes.
+    pub last_recovery: Option<RecoverySummary>,
     pub array_name: String,
     pub array_guid: Guid,
     /// Committed config seqno.
     pub seqno: u64,
     /// Members of the committed config document (canonical order).
     pub members: Vec<MemberStatus>,
+    /// Stripe-lock / background-step granule size in bytes.
+    pub granule_size: u64,
+    /// Write-intent dirty-region size in bytes.
+    pub region_size: u64,
+    /// Bytes of each parity disk covering data (the parity extent).
+    pub parity_cover: u64,
 }
 
 #[derive(Clone)]
