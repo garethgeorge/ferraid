@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ferraid_common::array::DiskHealth;
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::MemberState;
+use ferraid_common::meta::{MemberRole, MemberState};
 use ferraid_common::rpc::{RpcRequest, RpcResponse};
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
@@ -616,6 +616,554 @@ fn array_replace_foreign_anchor_rejected() {
     handle_b.stop().expect("clean stop of pool B");
 }
 
+// ===========================================================================
+// Group 1 (#6): kill -9 mid-rebuild → ReplacementMeta crash-visibility.
+//
+// These drive the most choreographed crash-safety path the daemon has: a
+// replacement whose `ReplacementMeta` row is committed to the mirrored config
+// BEFORE the core swap, so a daemon that dies mid-rebuild leaves the half-done
+// replacement discoverable at the next assembly (docs/02 §4.3). They spawn the
+// REAL `ferraidd` binary (so it can be `kill -9`ed) and then re-assemble
+// in-process.
+// ===========================================================================
+
+/// What a kill-window poll observed before we could `kill -9` the daemon.
+enum RebuildWindow {
+    /// The rebuild was seen genuinely in flight (cursor advanced past 0) — the
+    /// window we want: `kill -9` now lands mid-rebuild.
+    InFlight,
+    /// The rebuild finished before we caught it progressing. The crash-window
+    /// premise is void; the caller logs and bails out gracefully (flake
+    /// budget: tolerate rebuild-already-done rather than fail).
+    AlreadyDone,
+}
+
+/// Poll the daemon's `Status` until the in-flight rebuild is seen with a
+/// cursor past 0 (`InFlight`) or has already completed (`AlreadyDone`).
+/// Gating the `kill -9` on OBSERVED progress dodges the flake of killing
+/// before any rebuild IO ran.
+fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindow> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match ipc::request(sock, &RpcRequest::Status).context("status during rebuild")? {
+            RpcResponse::Status(info) => match info.rebuild {
+                Some(rb) if rb.cursor_granules > 0 => return Ok(RebuildWindow::InFlight),
+                Some(_) => {} // accepted, no granule rebuilt yet — keep polling
+                None => {
+                    // No rebuild in flight: either it completed (success
+                    // recorded) or it never started. Only the success case is
+                    // "already done"; anything else is a real error.
+                    if info
+                        .last_rebuild
+                        .as_ref()
+                        .is_some_and(|r| r.error.is_none())
+                    {
+                        return Ok(RebuildWindow::AlreadyDone);
+                    }
+                }
+            },
+            RpcResponse::Error { message } => anyhow::bail!("status error: {message}"),
+            other => anyhow::bail!("unexpected status reply: {other:?}"),
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "rebuild never observed in flight (nor completed) within the window"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Send an admin RPC that replies [`RpcResponse::Ok`] on acceptance
+/// (Fail/Replace), erroring on anything else.
+fn admin_rpc(sock: &Path, req: &RpcRequest) -> Result<()> {
+    match ipc::request(sock, req).with_context(|| format!("{req:?} rpc"))? {
+        RpcResponse::Ok => Ok(()),
+        RpcResponse::Error { message } => anyhow::bail!("{req:?} rejected: {message}"),
+        other => anyhow::bail!("unexpected reply to {req:?}: {other:?}"),
+    }
+}
+
+/// A fresh zeroed spare the size of an existing backing file, dropped in the
+/// same scratch dir (so the rig's `Drop` cleans it). Used for parity spares,
+/// which `ArrayRig::make_spare` (data-only) does not cover.
+fn spare_like(existing: &Path, name: &str) -> Result<PathBuf> {
+    let len = std::fs::metadata(existing)
+        .with_context(|| format!("stat {}", existing.display()))?
+        .len();
+    let p = existing
+        .parent()
+        .context("backing file has no parent dir")?
+        .join(name);
+    create_sized_file(&p, len)?;
+    Ok(p)
+}
+
+/// Write `data` at `off` to a raw block device and FLUSH (sync_all → ublk
+/// FLUSH → array flush of data + parity), so the bytes are durable.
+fn write_durable_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .with_context(|| format!("open {} for marker write", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    f.write_all(data).context("write marker")?;
+    f.sync_all().context("sync_all (issues FLUSH)")?;
+    Ok(())
+}
+
+/// Read `len` bytes at `off` from a vdev block device, dropping the buffer
+/// cache first so the read genuinely reaches the array (not stale page cache).
+fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
+    let status = Command::new("blockdev")
+        .arg("--flushbufs")
+        .arg(dev)
+        .status()
+        .context("run blockdev --flushbufs")?;
+    anyhow::ensure!(
+        status.success(),
+        "blockdev --flushbufs failed on {}",
+        dev.display()
+    );
+    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).context("read")?;
+    Ok(buf)
+}
+
+const G1_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
+const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
+
+/// Group 1, parity leg. The choreographed crash-safety path, end to end:
+///
+/// 1. Real daemon: durable marker through vdev0, `fail p0` (recoverable
+///    parity), `replace p0` onto a spare, poll until the parity rebuild is
+///    observed in flight, `kill -9`.
+/// 2. In-process re-assembly with the ORIGINAL device list: the crashed
+///    replacement is visible (`meta.replacements` carries the row), p0 is
+///    still Failed, and discovery's in-flight-replacement warning fires.
+/// 3. Re-run `replace` with a FRESH spare → rebuild completes → scrub clean →
+///    the marker survived → a restart shows `meta.replacements` empty.
+///
+/// d1 is 256 MiB so the parity cover (and thus the parity rebuild) is wide
+/// enough that the poll reliably catches it mid-flight.
+#[test]
+#[ignore]
+fn array_kill9_mid_parity_rebuild_recovers() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
+    let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
+
+    // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
+    let dev_ids: Vec<i32> = {
+        let daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
+            .expect("spawn daemon");
+        let sock = rig.control_socket();
+        wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
+
+        // Durable marker straight through vdev0 (data disk d0). It must survive
+        // the crash + recovery + the whole re-replace below.
+        write_durable_marker(Path::new(&daemon.vdev_paths[0]), G1_MARK_OFF, &marker)
+            .expect("write marker through vdev0");
+
+        // Fail p0 (parity — the recoverable flavor: the array keeps serving),
+        // then replace it. The Replace RPC returns on ACCEPTANCE (the
+        // ReplacementMeta row is already durably committed), the rebuild runs
+        // in the background.
+        admin_rpc(sock, &RpcRequest::Fail { disk: "p0".into() }).expect("fail p0");
+        admin_rpc(
+            sock,
+            &RpcRequest::Replace {
+                disk: "p0".into(),
+                path: spare1.to_string_lossy().into_owned(),
+            },
+        )
+        .expect("replace p0 accepted");
+
+        match wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("observe rebuild") {
+            RebuildWindow::InFlight => {}
+            RebuildWindow::AlreadyDone => {
+                log::warn!(
+                    "parity rebuild completed before the kill window opened; \
+                     skipping the crash-visibility assertions (flake budget)"
+                );
+                return;
+            }
+        }
+
+        let dev_ids: Vec<i32> = daemon
+            .vdev_paths
+            .iter()
+            .filter_map(|p| dev_id_from_path(p))
+            .collect();
+        // Explicit kill -9 via the child; Drop would also do it, but we need
+        // the devices gone before the in-process restart below.
+        let mut daemon = daemon;
+        daemon.kill9().expect("kill daemon mid-rebuild");
+        dev_ids
+    };
+    wait_devices_gone(&dev_ids, Duration::from_secs(10));
+
+    // ---- Phase 2: in-process re-assembly sees the in-flight replacement ----
+    let handle = rig.start().expect("in-process restart after crash");
+    assert!(
+        !handle.meta.replacements.is_empty(),
+        "crash-visibility contract: a replacement in flight at kill time must \
+         survive in the config, got {:?}",
+        handle.meta.replacements
+    );
+    assert!(
+        handle
+            .meta
+            .replacements
+            .iter()
+            .any(|r| r.role == MemberRole::Parity),
+        "the surviving replacement row must be the parity leg: {:?}",
+        handle.meta.replacements
+    );
+    let p0 = handle
+        .meta
+        .members
+        .iter()
+        .find(|m| m.name == "p0")
+        .expect("p0 in config");
+    assert_eq!(
+        p0.state,
+        MemberState::Failed,
+        "p0 must still be Failed after the crash (the completing commit never ran)"
+    );
+    let snap = handle.status().expect("status after restart");
+    let p0_health = snap
+        .health
+        .iter()
+        .find(|(d, _)| *d == DiskRef::Parity(0))
+        .map(|&(_, h)| h);
+    assert_eq!(
+        p0_health,
+        Some(DiskHealth::Failed),
+        "p0's RAM health must be Failed after the crash restart, got {p0_health:?}"
+    );
+
+    // ---- Phase 3: re-run replace with a FRESH spare, to completion ---------
+    let spare2 = spare_like(&rig.parity_paths[0], "spare_p0_b.img").expect("parity spare #2");
+    handle
+        .replace("p0", &spare2)
+        .expect("re-run replace accepted");
+    let summary = handle.wait_rebuild().expect("re-run rebuild completes");
+    assert!(
+        summary.error.is_none(),
+        "the re-run rebuild must succeed, got {summary:?}"
+    );
+    // All members healthy now; a scrub must complete (freshly-rebuilt parity
+    // is consistent with the data).
+    let scrub = handle.scrub().expect("scrub after re-replace");
+    assert!(scrub.total_granules > 0, "scrub covered no granules");
+
+    // The durable marker on d0 survived the crash, recovery, and re-replace.
+    assert_eq!(
+        read_marker_flushed(
+            Path::new(&handle.vdevs()[0].bdev_path),
+            G1_MARK_OFF,
+            G1_MARK_LEN
+        )
+        .expect("read marker after re-replace"),
+        marker,
+        "the marker on d0 must survive the whole crash + re-replace choreography"
+    );
+    handle.stop().expect("clean stop after re-replace");
+
+    // A restart onto the post-replace member set (d0, d1, spare2) shows the
+    // replacement fully retired: no ReplacementMeta rows remain.
+    let devices = vec![
+        rig.data_paths[0].clone(),
+        rig.data_paths[1].clone(),
+        spare2.clone(),
+    ];
+    let handle =
+        ferraidd::array_target::start_array(&devices).expect("restart onto the rebuilt parity");
+    assert!(
+        handle.meta.replacements.is_empty(),
+        "a completed replace must leave no ReplacementMeta rows, got {:?}",
+        handle.meta.replacements
+    );
+    assert!(
+        handle
+            .meta
+            .members
+            .iter()
+            .all(|m| m.state == MemberState::Ok),
+        "all members must assemble Ok after the completed replace, got {:?}",
+        handle.meta.members
+    );
+    handle.stop().expect("final clean stop");
+}
+
+/// Group 1, DATA-member leg — the honest operational trap (docs/06 §1: the
+/// RAM-only replace gap + "recovery requires all data disks present").
+///
+/// Same choreography with d1 (a DATA member) as the victim: `fail d1`,
+/// `replace d1`, `kill -9` mid-rebuild. Then a restart with the ORIGINAL
+/// devices FAILS: the completing commit never ran, so d1 is still a Failed
+/// data member and discovery refuses to assemble ("replace the failed data
+/// disk before starting"). The crashed `ReplacementMeta` row is still on disk
+/// (an offline scan sees it), so the operator CAN re-run replace after a
+/// start — but they cannot start with the original devices first. The other
+/// escape (offline `remove` of the failed data member, which changes N and
+/// forces a full parity resync — the data-loss trap) is already pinned
+/// end-to-end by `pool_cli_conformance::remove_end_to_end`, so it is not
+/// duplicated here.
+#[test]
+#[ignore]
+fn array_kill9_mid_data_rebuild_traps_restart() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let spare = rig.make_spare(1).expect("data spare for d1");
+
+    // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
+    let dev_ids: Vec<i32> = {
+        let daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
+            .expect("spawn daemon");
+        let sock = rig.control_socket();
+        wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
+
+        admin_rpc(sock, &RpcRequest::Fail { disk: "d1".into() }).expect("fail d1");
+        admin_rpc(
+            sock,
+            &RpcRequest::Replace {
+                disk: "d1".into(),
+                path: spare.to_string_lossy().into_owned(),
+            },
+        )
+        .expect("replace d1 accepted");
+
+        match wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("observe rebuild") {
+            RebuildWindow::InFlight => {}
+            RebuildWindow::AlreadyDone => {
+                log::warn!(
+                    "data rebuild completed before the kill window opened; \
+                     skipping the crash-trap assertions (flake budget)"
+                );
+                return;
+            }
+        }
+
+        let dev_ids: Vec<i32> = daemon
+            .vdev_paths
+            .iter()
+            .filter_map(|p| dev_id_from_path(p))
+            .collect();
+        let mut daemon = daemon;
+        daemon.kill9().expect("kill daemon mid-rebuild");
+        dev_ids
+    };
+    wait_devices_gone(&dev_ids, Duration::from_secs(10));
+
+    // Crash-visibility contract: the interrupted replacement row is durably on
+    // disk. The `rig.start()` below cannot return a handle (it bails on the
+    // failed data member), so read the merged config offline. `open_pool` does
+    // the same highest-seqno mirror merge discovery does — a plain per-disk
+    // scan is unreliable here, since d1 was dropped from the config fan-out
+    // before the fail/replace commits and still holds a stale doc.
+    let lp = ferraidd::pool_admin::open_pool("rig", &rig.device_paths())
+        .expect("offline open of the crashed pool");
+    assert!(
+        lp.meta
+            .replacements
+            .iter()
+            .any(|r| r.role == MemberRole::Data),
+        "the interrupted DATA replacement must be recorded on disk: {:?}",
+        lp.meta.replacements
+    );
+
+    // ---- Phase 2: restart with the ORIGINAL devices must FAIL --------------
+    // (`ArrayHandle` is not `Debug`, so map the Ok away before `expect_err`.)
+    let err = rig
+        .start()
+        .map(|_| ())
+        .expect_err("assembly with a crashed-mid-rebuild failed data member must be refused");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("replace the failed data disk before starting"),
+        "the trap must name the failed-data-disk refusal, got: {msg}"
+    );
+}
+
+// ===========================================================================
+// Group 2 (#7): missing-member assembly.
+// ===========================================================================
+
+/// Group 2(a): a missing OK member is a hard error. Stop a healthy pool and
+/// re-assemble with one device path omitted → the refusal names the missing
+/// member; the original device set still starts fine afterwards.
+#[test]
+#[ignore]
+fn array_missing_ok_member_rejected() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
+    // First start runs the initial parity sync; clean stop so the re-assembly
+    // below is a clean one (the missing-member refusal is what we test, not
+    // recovery).
+    rig.start()
+        .expect("start #1")
+        .stop()
+        .expect("clean stop #1");
+
+    // Assemble with d1 (an OK data member) omitted → hard error.
+    let without_d1 = vec![rig.data_paths[0].clone(), rig.parity_paths[0].clone()];
+    let err = ferraidd::array_target::start_array(&without_d1)
+        .map(|_| ())
+        .expect_err("assembly without an ok member must be refused");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("missing") && msg.contains("d1"),
+        "the refusal must name the missing member d1, got: {msg}"
+    );
+
+    // The full device set still assembles cleanly.
+    let handle = rig.start().expect("restart with the full set");
+    assert!(handle.was_clean, "clean-stopped array must recover clean");
+    handle.stop().expect("clean stop #2");
+}
+
+const G2_MARK_OFF: u64 = 4 * 1024 * 1024; // 4 MiB (granule-aligned, region 0)
+const G2_MARK_LEN: usize = 128 * 1024; // 128 KiB (2 granules)
+
+/// Group 2(b): a missing FAILED parity member is served by an inert stand-in
+/// (`discovery::make_standin` — otherwise zero runtime coverage; its sole
+/// caller is discovery).
+///
+/// Two parity members (d0, d1, p0, p1). Fail p1, clean stop, then re-assemble
+/// WITHOUT p1's path: discovery attaches a sparse stand-in for the missing
+/// failed parity slot and the coordinator fails that member before recovery.
+/// With the stand-in in place:
+///   - status shows p1 failed with an empty dev path,
+///   - a guest write still acks (a marker written through a vdev),
+///   - reads verify (scrub is skipped — it requires an all-healthy array),
+///   - `replace p1` onto a FRESH device rebuilds the absent member to healthy,
+///   - the marker survived, and
+///   - a restart on the full new device set is clean.
+#[test]
+#[ignore]
+fn array_missing_failed_parity_standin() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 64], 2).expect("create rig (2 data + 2 parity)");
+    let marker: Vec<u8> = (0..G2_MARK_LEN).map(|i| (i as u8) ^ 0x71).collect();
+
+    // ---- Phase 1: fail p1, clean stop --------------------------------------
+    {
+        let handle = rig.start().expect("start #1");
+        handle.fail("p1").expect("fail p1");
+        handle.stop().expect("clean stop #1");
+    }
+
+    // ---- Phase 2: assemble WITHOUT p1 → the stand-in path fires ------------
+    let without_p1 = vec![
+        rig.data_paths[0].clone(),
+        rig.data_paths[1].clone(),
+        rig.parity_paths[0].clone(),
+    ];
+    {
+        let handle = ferraidd::array_target::start_array(&without_p1)
+            .expect("assemble with a missing FAILED parity member (stand-in)");
+
+        // Status shows p1 failed with no attached device (the stand-in has an
+        // empty recorded path).
+        let snap = handle.status().expect("status with stand-in");
+        let p1 = snap
+            .members
+            .iter()
+            .find(|m| m.name == "p1")
+            .expect("p1 in config");
+        assert_eq!(p1.state, MemberState::Failed, "p1 must be Failed");
+        assert!(
+            p1.dev_path.is_empty(),
+            "a stand-in parity member must have no recorded device path, got {:?}",
+            p1.dev_path
+        );
+        let p1_health = snap
+            .health
+            .iter()
+            .find(|(d, _)| *d == DiskRef::Parity(1))
+            .map(|&(_, h)| h);
+        assert_eq!(
+            p1_health,
+            Some(DiskHealth::Failed),
+            "p1's RAM health must be Failed (failed before recovery), got {p1_health:?}"
+        );
+
+        // Guest writes still ack with one parity down (P-1 parity survives):
+        // write a durable marker through vdev0 and read it back.
+        let vdev0 = handle.vdevs()[0].bdev_path.clone();
+        write_durable_marker(&vdev0, G2_MARK_OFF, &marker).expect("guest write acks with stand-in");
+        assert_eq!(
+            read_marker_flushed(&vdev0, G2_MARK_OFF, G2_MARK_LEN).expect("read back marker"),
+            marker,
+            "reads must verify the marker while a parity member is a stand-in"
+        );
+
+        // ---- Phase 3: replace the ABSENT p1 onto a fresh device ------------
+        let spare = spare_like(&rig.parity_paths[1], "spare_p1.img").expect("parity spare for p1");
+        handle
+            .replace("p1", &spare)
+            .expect("replace absent p1 accepted");
+        let summary = handle
+            .wait_rebuild()
+            .expect("rebuild of absent p1 completes");
+        assert!(
+            summary.error.is_none(),
+            "rebuild must succeed, got {summary:?}"
+        );
+        let snap = handle.status().expect("status after replace");
+        assert!(
+            snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+            "all members must be healthy after replacing the stand-in, got {:?}",
+            snap.health
+        );
+        // A scrub is now legal (all-healthy) and must complete clean.
+        let scrub = handle.scrub().expect("scrub after replace");
+        assert!(scrub.total_granules > 0, "scrub covered no granules");
+        assert_eq!(
+            read_marker_flushed(&vdev0, G2_MARK_OFF, G2_MARK_LEN)
+                .expect("read marker after replace"),
+            marker,
+            "the marker must survive the stand-in replace + rebuild"
+        );
+        handle.stop().expect("clean stop #2");
+    }
+
+    // ---- Phase 4: restart on the full NEW device set is clean --------------
+    let full = vec![
+        rig.data_paths[0].clone(),
+        rig.data_paths[1].clone(),
+        rig.parity_paths[0].clone(),
+        rig.parity_paths[1].parent().unwrap().join("spare_p1.img"),
+    ];
+    let handle = ferraidd::array_target::start_array(&full).expect("restart on the full new set");
+    assert!(
+        handle.was_clean,
+        "a clean-stopped fully-healed array must recover clean"
+    );
+    assert!(
+        handle.meta.replacements.is_empty(),
+        "no ReplacementMeta rows may survive the completed replace, got {:?}",
+        handle.meta.replacements
+    );
+    assert_eq!(
+        read_marker_flushed(&handle.vdevs()[0].bdev_path, G2_MARK_OFF, G2_MARK_LEN)
+            .expect("read marker after final restart"),
+        marker,
+        "the marker must survive the final clean restart"
+    );
+    handle.stop().expect("final clean stop");
+}
+
 /// SHA-256 of an entire backing file (streamed, so a sparse multi-hundred-MiB
 /// file costs little). Used to prove a rejected replace wrote nothing.
 fn file_sha256(path: &Path) -> [u8; 32] {
@@ -657,7 +1205,16 @@ fn assert_file_all_zero(path: &Path) {
     }
 }
 
-/// Poll status until member `disk` reports Healthy (rebuild done) or time out.
+/// Poll status until member `disk`'s rebuild has fully retired, or time out.
+///
+/// "Fully retired" = health `Healthy` AND the in-flight `rebuild` progress
+/// cleared. Keying on health alone races the outcome record: the core flips a
+/// member `Healthy` the instant the rebuild finishes, but `job.finish` records
+/// `last_rebuild` (and only THEN clears the `rebuild` progress) a moment later.
+/// Under heavy concurrent load that window is wide enough that a caller reading
+/// `last_rebuild` right after a health-only wait can find it still absent.
+/// Since `finish` records the outcome BEFORE clearing progress, waiting for
+/// `rebuild.is_none()` guarantees `last_rebuild` is populated.
 fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -667,7 +1224,7 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
             .iter()
             .find(|(d, _)| *d == disk)
             .map(|&(_, h)| h);
-        if health == Some(DiskHealth::Healthy) {
+        if health == Some(DiskHealth::Healthy) && snap.rebuild.is_none() {
             return Ok(());
         }
         anyhow::ensure!(
@@ -689,6 +1246,11 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
 struct DaemonChild {
     child: Child,
     vdev_paths: Vec<String>,
+    /// The control socket the daemon was started on. A `kill -9`'d daemon
+    /// cannot unlink its socket, so `Drop` removes it (matching
+    /// `pool_cli_conformance`'s `DaemonChild`) — otherwise a stale socket
+    /// file poisons the next run's offline scan.
+    socket_path: PathBuf,
 }
 
 impl DaemonChild {
@@ -747,7 +1309,11 @@ impl DaemonChild {
                 ),
             }
         }
-        Ok(Self { child, vdev_paths })
+        Ok(Self {
+            child,
+            vdev_paths,
+            socket_path: socket.to_path_buf(),
+        })
     }
 
     /// SIGKILL the child and reap it (`Child::kill` sends SIGKILL on Unix).
@@ -762,6 +1328,9 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // SIGKILL leaves the control socket behind; remove it so a panicking
+        // (or deliberately `kill -9`ed) test cannot poison the next run.
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 

@@ -9,7 +9,8 @@
 //! just conformance pool_cli
 //! ```
 
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -51,6 +52,98 @@ fn cli_ok(binary: &Path, args: &[&std::ffi::OsStr]) -> String {
 
 fn os<'a>(s: &'a str) -> &'a std::ffi::OsStr {
     std::ffi::OsStr::new(s)
+}
+
+/// Run the CLI binary with `args`, returning `(success, combined output)` —
+/// for cases where a NON-zero exit is the assertion (refusals).
+fn cli_run(binary: &Path, args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let out = Command::new(binary)
+        .args(args)
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run ferraidd");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+// ---- raw-marker data oracle (copied from degraded_scrub_conformance) --------
+
+/// Marker offset — granule-aligned (64 KiB granule), inside region 0, well
+/// within a 64 MiB data disk.
+const MARK_OFF: u64 = 8 * 1024 * 1024;
+/// Marker length — 2 whole 64 KiB granules.
+const MARK_LEN: usize = 128 * 1024;
+
+/// A deterministic marker byte pattern (never all-zero).
+fn marker(salt: u8) -> Vec<u8> {
+    (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0xA5).collect()
+}
+
+/// Write `data` at `off` to a raw block device and FLUSH it (sync_all issues a
+/// ublk FLUSH → array flush of data + parity, so the bytes are durable).
+fn write_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .with_context(|| format!("open {} for marker write", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    f.write_all(data).context("write marker")?;
+    f.sync_all().context("sync_all (issues FLUSH)")?;
+    Ok(())
+}
+
+/// Read `len` bytes at `off` from a raw block device, dropping the buffer cache
+/// first so the read genuinely reaches the array.
+fn read_marker(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
+    let status = Command::new("blockdev")
+        .arg("--flushbufs")
+        .arg(dev)
+        .status()
+        .context("run blockdev --flushbufs")?;
+    anyhow::ensure!(
+        status.success(),
+        "blockdev --flushbufs failed on {}",
+        dev.display()
+    );
+    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).context("read")?;
+    Ok(buf)
+}
+
+/// Extract the committed `config seqno N` from any CLI output that prints one
+/// (the offline listing header, a remove report, or a status block).
+fn parse_seqno(text: &str) -> u64 {
+    text.split("config seqno ")
+        .nth(1)
+        .and_then(|rest| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("no 'config seqno' in:\n{text}"))
+}
+
+/// Pull an 8-hex GUID prefix for member `name` out of a `status <pool>` block.
+/// The status members table prints each guid in short form (12 hex + `…`); we
+/// take the first 8, enough for `resolve_member_spec`'s GUID path.
+fn member_guid_prefix(status_text: &str, name: &str) -> String {
+    let line = status_text
+        .lines()
+        .find(|l| l.trim_start().starts_with(name) && l.contains("guid "))
+        .unwrap_or_else(|| panic!("no status member line for {name}:\n{status_text}"));
+    let after = line.split("guid ").nth(1).expect("guid token");
+    let prefix: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect();
+    assert_eq!(prefix.len(), 8, "short guid for {name} too short: {line}");
+    prefix
 }
 
 /// End-to-end pool CLI walk: create → offline listing → start (explicit
@@ -147,7 +240,13 @@ fn pool_cli_end_to_end() {
         let out = cli_ok(&binary, &[os("status"), os(POOL)]);
         assert!(out.contains("state:   healthy"), "status:\n{out}");
         for member in ["d0", "d1", "p0"] {
-            assert!(out.contains(&format!("{member} [")), "status:\n{out}");
+            // Whitespace-tolerant: the status members table column-aligns
+            // names, so "d0   [data]" (unlike the offline scan's "d0 [data]").
+            assert!(
+                out.lines()
+                    .any(|l| l.trim_start().starts_with(member) && l.contains('[')),
+                "status missing member {member}:\n{out}"
+            );
         }
         assert!(out.contains("guid"), "status should print guids:\n{out}");
         assert!(out.contains('…'), "guids print in short form:\n{out}");
@@ -231,6 +330,12 @@ fn pool_cli_end_to_end() {
             assert!(Instant::now() < deadline, "no-wait scrub did not finish");
             std::thread::sleep(Duration::from_millis(50));
         }
+
+        // Data oracle: write a durable marker straight through vdev0 (data
+        // disk d0). It must survive the offline `add` + the post-add full
+        // parity resync below — d0's data area is never rewritten by either.
+        write_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, &marker(0x4D))
+            .expect("write marker through vdev0");
 
         // Offline `add` must be refused while the daemon answers on the
         // pool's conventional socket (the guard, not a scan failure: the
@@ -379,6 +484,132 @@ fn pool_cli_end_to_end() {
             std::thread::sleep(Duration::from_millis(200));
         }
 
+        // Data oracle: the marker written before the offline `add` survived the
+        // geometry change + the full post-add parity resync.
+        assert_eq!(
+            read_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN)
+                .expect("read marker after resync"),
+            marker(0x4D),
+            "the pre-add marker must survive the post-add full resync"
+        );
+
+        // ---- fail / replace / reattach through the REAL control RPC --------
+        // These drive the Fail/Replace/Reattach handler arms + cli_control
+        // printing, which no other test reaches (the rest use ArrayHandle).
+        // 3 data + 1 parity: failing one data disk is degraded-but-serving.
+
+        // Daemon #2 runs on the explicit scratch socket, so every control
+        // command below passes it via --socket.
+        let sock = socket.as_os_str();
+
+        // (a) fail d1 by NAME.
+        let out = cli_ok(
+            &binary,
+            &[
+                os("fail"),
+                os(POOL),
+                os("--disk"),
+                os("d1"),
+                os("--socket"),
+                sock,
+            ],
+        );
+        assert!(out.contains("disk d1 marked failed"), "fail d1:\n{out}");
+
+        // (b) fail d1 AGAIN, this time by an 8-hex GUID prefix parsed out of
+        //     status — the resolve_member_spec GUID path, never otherwise
+        //     driven end to end (fail is idempotent, so this re-fails cleanly).
+        let status = cli_ok(&binary, &[os("status"), os(POOL), os("--socket"), sock]);
+        let prefix = member_guid_prefix(&status, "d1");
+        let out = cli_ok(
+            &binary,
+            &[
+                os("fail"),
+                os(POOL),
+                os("--disk"),
+                os(&prefix),
+                os("--socket"),
+                sock,
+            ],
+        );
+        assert!(
+            out.contains(&format!("disk {prefix} marked failed")),
+            "fail by guid prefix {prefix}:\n{out}"
+        );
+
+        // (c) replace d1 onto a fresh spare; the CLI waits for the rebuild and
+        //     prints its summary.
+        let spare = dir.path().join("spare1.img");
+        create_sized_file(&spare, data_backing_len(DATA_USABLE)).expect("spare backing file");
+        let out = cli_ok(
+            &binary,
+            &[
+                os("replace"),
+                os(POOL),
+                os("--old"),
+                os("d1"),
+                os("--new"),
+                spare.as_os_str(),
+                os("--socket"),
+                sock,
+            ],
+        );
+        assert!(
+            out.contains(&format!("rebuild of d1 onto {} started", spare.display())),
+            "replace start line:\n{out}"
+        );
+        assert!(out.contains("rebuild complete:"), "replace summary:\n{out}");
+        wait_for_status(&socket, Duration::from_secs(60), |info| {
+            info.state == "healthy" && info.rebuild.is_none()
+        })
+        .expect("array healthy after replace");
+
+        // (d) fail d1 once more, then REATTACH it onto its own recorded device
+        //     (the spare) — the self-replace path, via the real CLI.
+        let out = cli_ok(
+            &binary,
+            &[
+                os("fail"),
+                os(POOL),
+                os("--disk"),
+                os("d1"),
+                os("--socket"),
+                sock,
+            ],
+        );
+        assert!(out.contains("disk d1 marked failed"), "re-fail d1:\n{out}");
+        let out = cli_ok(
+            &binary,
+            &[
+                os("reattach"),
+                os(POOL),
+                os("--disk"),
+                os("d1"),
+                os("--socket"),
+                sock,
+            ],
+        );
+        assert!(
+            out.contains("full rebuild of d1 onto its recorded device started"),
+            "reattach start line:\n{out}"
+        );
+        assert!(
+            out.contains("rebuild complete:"),
+            "reattach summary:\n{out}"
+        );
+        wait_for_status(&socket, Duration::from_secs(60), |info| {
+            info.state == "healthy" && info.rebuild.is_none()
+        })
+        .expect("array healthy after reattach");
+
+        // The data oracle still holds after all the degraded-mode churn.
+        assert_eq!(
+            read_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN)
+                .expect("read marker after reattach"),
+            marker(0x4D),
+            "the marker must survive fail/replace/reattach"
+        );
+
         let out = cli_ok(
             &binary,
             &[os("stop"), os(POOL), os("--socket"), socket.as_os_str()],
@@ -495,6 +726,388 @@ fn double_start_refused() {
     daemon
         .wait_exit(Duration::from_secs(30))
         .expect("daemon #1 exits");
+}
+
+/// Task #5: `remove` end to end through the REAL binary. Covers BOTH remove
+/// branches — parity removal (no resync, wipe reminder) and failed-data
+/// removal (full parity resync) — plus the refusal of an ok data member, with
+/// a raw marker on d0 as the data oracle across every geometry change.
+#[test]
+#[ignore]
+fn remove_end_to_end() {
+    env_logger::try_init().ok();
+    const RPOOL: &str = "rmpool";
+
+    let dir = tempfile::Builder::new()
+        .prefix("ferraid-remove-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let p1 = dir.path().join("p1.img");
+    let socket = dir.path().join("ctl.sock");
+    for p in [&d0, &d1] {
+        create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
+    }
+    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    for p in [&p0, &p1] {
+        create_sized_file(p, parity_backing_len(pcover, RIG_REGION_SIZE))
+            .expect("parity backing file");
+    }
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let region = RIG_REGION_SIZE.to_string();
+    let mark = marker(0x7C);
+
+    // 1. create a 2-data + 2-parity pool.
+    cli_ok(
+        &binary,
+        &[
+            os("create"),
+            os(RPOOL),
+            os("--data"),
+            d0.as_os_str(),
+            os("--data"),
+            d1.as_os_str(),
+            os("--parity"),
+            p0.as_os_str(),
+            os("--parity"),
+            p1.as_os_str(),
+            os("--region-size"),
+            os(&region),
+        ],
+    );
+
+    // 2. start (initial parity sync), write a durable marker straight through
+    //    vdev0 (data disk d0), clean stop.
+    {
+        let devices = [d0.clone(), d1.clone(), p0.clone(), p1.clone()];
+        let daemon =
+            DaemonChild::spawn(&binary, RPOOL, &devices, Some(&socket), 2).expect("spawn daemon");
+        wait_for_ping(&socket, Duration::from_secs(30)).expect("daemon answers ping");
+        write_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, &mark)
+            .expect("write marker through vdev0");
+        let out = cli_ok(
+            &binary,
+            &[os("stop"), os(RPOOL), os("--socket"), socket.as_os_str()],
+        );
+        assert!(out.contains("stopped"), "stop:\n{out}");
+        daemon
+            .wait_exit(Duration::from_secs(30))
+            .expect("daemon exits");
+    }
+
+    // 3. offline baseline scan: all 4 members, not running, capture the seqno.
+    let out = cli_ok(
+        &binary,
+        &[os("status"), os("--scan-dir"), dir.path().as_os_str()],
+    );
+    for m in ["d0", "d1", "p0", "p1"] {
+        assert!(
+            out.lines()
+                .any(|l| l.trim_start().starts_with(m) && l.contains("guid ")),
+            "baseline listing missing {m}:\n{out}"
+        );
+    }
+    assert!(
+        out.contains("not running"),
+        "no daemon before remove:\n{out}"
+    );
+    let seqno0 = parse_seqno(&out);
+
+    // 4. remove p1 (an ok PARITY member): allowed, no resync, wipe reminder.
+    let out = cli_ok(
+        &binary,
+        &[
+            os("remove"),
+            os(RPOOL),
+            os("--disk"),
+            os("p1"),
+            os("--device"),
+            d0.as_os_str(),
+            os("--device"),
+            d1.as_os_str(),
+            os("--device"),
+            p0.as_os_str(),
+            os("--device"),
+            p1.as_os_str(),
+        ],
+    );
+    assert!(
+        out.contains("removed parity member p1"),
+        "remove p1:\n{out}"
+    );
+    assert!(
+        out.contains("Wipe it"),
+        "parity removal must remind to wipe the stale anchor:\n{out}"
+    );
+    assert!(
+        !out.contains("FULL parity resync"),
+        "removing a parity member needs no resync:\n{out}"
+    );
+    let seqno1 = parse_seqno(&out);
+    assert!(
+        seqno1 > seqno0,
+        "remove must bump the config seqno ({seqno0} -> {seqno1})"
+    );
+
+    // 5. offline scan again: exactly 3 members now, seqno matches the commit.
+    let out = cli_ok(
+        &binary,
+        &[os("status"), os("--scan-dir"), dir.path().as_os_str()],
+    );
+    for m in ["d0", "d1", "p0"] {
+        assert!(
+            out.lines()
+                .any(|l| l.trim_start().starts_with(m) && l.contains("guid ")),
+            "listing missing {m} after remove:\n{out}"
+        );
+    }
+    let member_lines = out
+        .lines()
+        .filter(|l| l.contains("guid ") && !l.trim_start().starts_with("pool"))
+        .count();
+    assert_eq!(
+        member_lines, 3,
+        "config must list exactly 3 members after removing p1:\n{out}"
+    );
+    assert_eq!(
+        parse_seqno(&out),
+        seqno1,
+        "the scan's seqno must match the remove commit:\n{out}"
+    );
+
+    // 6. restart on the surviving 3 members: parity removal ⇒ NO resync (clean
+    //    recovery), and the marker on d0 is intact.
+    {
+        let devices = [d0.clone(), d1.clone(), p0.clone()];
+        let daemon = DaemonChild::spawn(&binary, RPOOL, &devices, Some(&socket), 2)
+            .expect("spawn daemon after parity removal");
+        assert!(
+            daemon.online_line.contains("clean=true"),
+            "parity removal needs no resync; restart must be clean: {}",
+            daemon.online_line
+        );
+        wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");
+        assert_eq!(
+            read_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN).expect("read marker"),
+            mark,
+            "marker on d0 intact after parity removal"
+        );
+        let out = cli_ok(
+            &binary,
+            &[os("stop"), os(RPOOL), os("--socket"), socket.as_os_str()],
+        );
+        assert!(out.contains("stopped"), "stop:\n{out}");
+        daemon
+            .wait_exit(Duration::from_secs(30))
+            .expect("daemon exits");
+    }
+
+    // 7. remove d0 (an OK DATA member) must be REFUSED (would orphan its data).
+    let (ok, text) = cli_run(
+        &binary,
+        &[
+            os("remove"),
+            os(RPOOL),
+            os("--disk"),
+            os("d0"),
+            os("--device"),
+            d0.as_os_str(),
+            os("--device"),
+            d1.as_os_str(),
+            os("--device"),
+            p0.as_os_str(),
+        ],
+    );
+    assert!(!ok, "removing an ok data member must be refused:\n{text}");
+    assert!(
+        text.contains("orphan"),
+        "refusal must explain the orphan-data risk:\n{text}"
+    );
+
+    // 8. fail d1 through the RUNNING daemon's RPC, then clean stop.
+    {
+        let devices = [d0.clone(), d1.clone(), p0.clone()];
+        let daemon = DaemonChild::spawn(&binary, RPOOL, &devices, Some(&socket), 2)
+            .expect("spawn daemon to fail d1");
+        wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");
+        let out = cli_ok(
+            &binary,
+            &[
+                os("fail"),
+                os(RPOOL),
+                os("--disk"),
+                os("d1"),
+                os("--socket"),
+                socket.as_os_str(),
+            ],
+        );
+        assert!(out.contains("disk d1 marked failed"), "fail d1:\n{out}");
+        let out = cli_ok(
+            &binary,
+            &[os("stop"), os(RPOOL), os("--socket"), socket.as_os_str()],
+        );
+        assert!(out.contains("stopped"), "stop after fail:\n{out}");
+        daemon
+            .wait_exit(Duration::from_secs(30))
+            .expect("daemon exits");
+    }
+
+    // 9. remove d1 (now a FAILED data member): allowed, and it changes N ⇒ full
+    //    parity resync warning.
+    let out = cli_ok(
+        &binary,
+        &[
+            os("remove"),
+            os(RPOOL),
+            os("--disk"),
+            os("d1"),
+            os("--device"),
+            d0.as_os_str(),
+            os("--device"),
+            p0.as_os_str(),
+        ],
+    );
+    assert!(
+        out.contains("removed data member d1"),
+        "remove failed d1:\n{out}"
+    );
+    assert!(
+        out.contains("FULL parity resync"),
+        "removing a data member must warn about the full resync:\n{out}"
+    );
+    let seqno2 = parse_seqno(&out);
+    assert!(
+        seqno2 > seqno1,
+        "remove d1 must bump the seqno again ({seqno1} -> {seqno2})"
+    );
+
+    // 10. restart on d0 + p0: data removal ⇒ the resync ran (NOT clean), 1 data
+    //     + 1 parity member, marker on d0 still intact.
+    {
+        let devices = [d0.clone(), p0.clone()];
+        let daemon = DaemonChild::spawn(&binary, RPOOL, &devices, Some(&socket), 1)
+            .expect("spawn daemon after data removal");
+        assert!(
+            daemon.online_line.contains("clean=false"),
+            "data removal invalidates parity; restart must resync: {}",
+            daemon.online_line
+        );
+        assert_eq!(
+            daemon.vdev_paths.len(),
+            1,
+            "one data vdev after removing d1"
+        );
+        wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");
+        assert_eq!(
+            read_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN).expect("read marker"),
+            mark,
+            "marker on d0 intact after data removal + full resync"
+        );
+        wait_for_status(&socket, Duration::from_secs(30), |info| {
+            let data = info.members.iter().filter(|m| m.role == "data").count();
+            let parity = info.members.iter().filter(|m| m.role == "parity").count();
+            data == 1 && parity == 1 && info.state == "healthy"
+        })
+        .expect("status settles to 1 data + 1 parity, healthy");
+        let out = cli_ok(
+            &binary,
+            &[os("stop"), os(RPOOL), os("--socket"), socket.as_os_str()],
+        );
+        assert!(out.contains("stopped"), "final stop:\n{out}");
+        daemon
+            .wait_exit(Duration::from_secs(30))
+            .expect("daemon exits");
+    }
+}
+
+/// Task #8(c): the offline `add`/`remove` custom-`--socket` guard. A daemon on
+/// a NON-conventional socket is invisible to the two conventional probes, so
+/// `add --socket <same>` must still be refused by the explicit-socket check.
+#[test]
+#[ignore]
+fn add_custom_socket_guard() {
+    env_logger::try_init().ok();
+    const SPOOL: &str = "sockpool";
+
+    let dir = tempfile::Builder::new()
+        .prefix("ferraid-sockguard-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let d2 = dir.path().join("d2.img");
+    let p0 = dir.path().join("p0.img");
+    // A deliberately non-conventional socket path (not /run/ferraid/... nor
+    // /tmp/ferraid-...): the conventional liveness probes cannot see it.
+    let socket = dir.path().join("nonconventional.sock");
+    for p in [&d0, &d1, &d2] {
+        create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
+    }
+    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
+        .expect("parity backing file");
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let region = RIG_REGION_SIZE.to_string();
+
+    cli_ok(
+        &binary,
+        &[
+            os("create"),
+            os(SPOOL),
+            os("--data"),
+            d0.as_os_str(),
+            os("--data"),
+            d1.as_os_str(),
+            os("--parity"),
+            p0.as_os_str(),
+            os("--region-size"),
+            os(&region),
+        ],
+    );
+
+    let devices = [d0.clone(), d1.clone(), p0.clone()];
+    let daemon =
+        DaemonChild::spawn(&binary, SPOOL, &devices, Some(&socket), 2).expect("spawn daemon");
+    wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon answers ping");
+
+    // `add` WITH the matching --socket must be refused by the running-daemon
+    // guard (the explicit socket makes the off-convention daemon detectable).
+    let (ok, text) = cli_run(
+        &binary,
+        &[
+            os("add"),
+            os(SPOOL),
+            os("--data"),
+            d2.as_os_str(),
+            os("--device"),
+            d0.as_os_str(),
+            os("--device"),
+            d1.as_os_str(),
+            os("--device"),
+            p0.as_os_str(),
+            os("--socket"),
+            socket.as_os_str(),
+        ],
+    );
+    assert!(
+        !ok,
+        "add against a live pool via its custom --socket must be refused:\n{text}"
+    );
+    assert!(
+        text.contains("stop the pool first"),
+        "refusal must come from the running-daemon guard:\n{text}"
+    );
+
+    let out = cli_ok(
+        &binary,
+        &[os("stop"), os(SPOOL), os("--socket"), socket.as_os_str()],
+    );
+    assert!(out.contains("stopped"), "stop:\n{out}");
+    daemon
+        .wait_exit(Duration::from_secs(30))
+        .expect("daemon exits");
 }
 
 /// Pull `N` out of `... recovery: clean=false regions=N)` in the online line.
@@ -649,6 +1262,12 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A SIGKILL'd daemon cannot unlink its control socket; remove it here
+        // so a panicking test cannot poison the NEXT run's offline status
+        // scan ("socket present but not answering").
+        if let Some(p) = &self.socket_path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -686,6 +1305,25 @@ fn ferraidd_binary() -> Result<PathBuf> {
         bin.display()
     );
     Ok(bin)
+}
+
+/// Poll `Status` until `pred` holds (e.g. healthy + no rebuild) or `timeout`.
+fn wait_for_status(
+    sock: &Path,
+    timeout: Duration,
+    pred: impl Fn(&ferraid_common::rpc::StatusInfo) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match ipc::request(sock, &RpcRequest::Status)? {
+            RpcResponse::Status(info) if pred(&info) => return Ok(()),
+            RpcResponse::Status(_) => {}
+            RpcResponse::Error { message } => anyhow::bail!("status error: {message}"),
+            other => anyhow::bail!("unexpected status reply: {other:?}"),
+        }
+        anyhow::ensure!(Instant::now() < deadline, "status predicate never held");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Poll the control socket with `Ping` until it answers `Pong` or `timeout`.
