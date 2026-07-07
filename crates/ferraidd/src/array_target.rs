@@ -476,6 +476,19 @@ fn run_vdev_device(
         tgt.params = libublk::sys::ublk_params {
             types: libublk::sys::UBLK_PARAM_TYPE_BASIC,
             basic: libublk::sys::ublk_param_basic {
+                // Advertise a volatile write cache (libublk's
+                // `set_default_params` sets this too; this custom params
+                // block previously dropped it). Without it the kernel marks
+                // the queue write-through and SILENTLY DISCARDS every guest
+                // flush at the block layer: `UBLK_IO_OP_FLUSH` never reaches
+                // the daemon, so the docs/01 §4 durability contract (guest
+                // FLUSH -> fdatasync of data + parity) was unreachable from
+                // a real guest even though the whole flush path below
+                // implements it. Found by the dm_soak conformance fuzzer:
+                // a parity member on an all-error dm table stayed "healthy"
+                // through 20k+ guest fsyncs because none of them ever
+                // arrived.
+                attrs: libublk::sys::UBLK_ATTR_VOLATILE_CACHE,
                 logical_bs_shift: 9,
                 physical_bs_shift: 12,
                 io_opt_shift: 12,

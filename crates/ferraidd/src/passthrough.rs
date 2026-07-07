@@ -257,6 +257,12 @@ impl PassthroughDevice {
             tgt.params = libublk::sys::ublk_params {
                 types: libublk::sys::UBLK_PARAM_TYPE_BASIC,
                 basic: libublk::sys::ublk_param_basic {
+                    // Volatile-cache attr: without it the kernel treats the
+                    // device as write-through and never forwards guest
+                    // flushes, so the FLUSH -> fdatasync path (and the
+                    // durability smoke's premise) is unreachable. See the
+                    // matching comment in array_target.rs.
+                    attrs: libublk::sys::UBLK_ATTR_VOLATILE_CACHE,
                     logical_bs_shift: geo.logical_bs_shift,
                     physical_bs_shift: geo.physical_bs_shift,
                     io_opt_shift: 12,
