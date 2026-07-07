@@ -12,10 +12,14 @@
 //!
 //! which expands to `sudo -E cargo test -p ferraid-test -- --ignored dm_`.
 //!
-//! The shared correctness contract these tests assert is **never serve WRONG
-//! data**: under transient EIO or bad sectors the array may fail a member and
-//! run degraded, but after rebuild/scrub it must be self-consistent — a scrub
-//! reports **0 unrecoverable** and every verifiable byte reads back exactly.
+//! The shared correctness contract these tests assert is that a FAILED member
+//! (EIO) is reconstructed exactly from survivors: under transient EIO or bad
+//! sectors the array may fail a member and run degraded, but after
+//! rebuild/scrub it must be self-consistent (a scrub completes) and every
+//! verifiable byte on healthy/rebuilt members reads back exactly. SILENT
+//! backing-store corruption of a data disk is different by design: with no
+//! content hashes, data disks are always trusted, so scrub ADOPTS corrupt data
+//! and rewrites parity to match (see `dm_fallback_random_corruption_scrub`).
 //!
 //! Cleanup discipline: every `losetup`/`dmsetup` resource is owned by an RAII
 //! guard whose `Drop` tears it down (with retries) on *every* path, including
@@ -32,10 +36,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_common::array::DiskHealth;
-use ferraid_common::blocksum::DiskRef;
-use ferraid_common::config::{ArrayConfig, DiskSpec, VerifyModeCfg};
-use ferraid_common::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
-use ferraid_test::array_rig::ArrayRig;
+use ferraid_common::disk_ref::DiskRef;
+use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_test::array_rig::{ArrayRig, RIG_REGION_SIZE, data_backing_len, parity_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
 use ferraidd::array_target::{self, ArrayHandle};
@@ -45,9 +48,12 @@ use rand::{Rng, SeedableRng};
 
 /// One 64 KiB granule — the unit of the marker writes and corruption below.
 const GRAN: u64 = DEFAULT_GRANULE_SIZE;
-/// Data disk that must hold a real XFS filesystem (xfsprogs refuses < ~300 MB).
+/// USABLE (vdev-visible) size of a data disk that must hold a real XFS
+/// filesystem (xfsprogs refuses < ~300 MB). Backing files add the 64 MiB
+/// tail metadata reserve on top ([`data_backing_len`]).
 const FS_DISK: u64 = 400 << 20;
-/// Small data disk exercised only at the device level (raw markers / storm).
+/// USABLE size of a small data disk exercised only at the device level (raw
+/// markers / storm).
 const RAW_DISK: u64 = 64 << 20;
 
 // ---------------------------------------------------------------------------
@@ -62,7 +68,7 @@ const RAW_DISK: u64 = 64 << 20;
 /// flakey member getting marked `Failed` is EXPECTED and fine. The assertion is
 /// about **correctness, not availability**: after the storm the healthy fs must
 /// still verify, and once the disk is replaced + rebuilt (or if it survived) a
-/// full scrub must report 0 unrecoverable.
+/// full scrub must complete over the whole array.
 #[test]
 #[ignore]
 fn dm_flakey_transient_eio() {
@@ -83,34 +89,56 @@ fn dm_flakey_transient_eio() {
     let d0 = dir.join("data0.img"); // healthy, XFS-backed
     let d1_backing = dir.join("data1_flakey.img"); // behind the flakey target
     let p0 = dir.join("parity0.img");
-    make_sized_file(&d0, FS_DISK).expect("create data0");
-    make_sized_file(&d1_backing, RAW_DISK).expect("create data1 backing");
-    make_sized_file(&p0, FS_DISK).expect("create parity0"); // covers the max data len
+    make_sized_file(&d0, data_backing_len(FS_DISK)).expect("create data0");
+    make_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
+    // Covers the max usable data len + the tail metadata reserve (intent log).
+    make_sized_file(&p0, parity_backing_len(FS_DISK, RIG_REGION_SIZE)).expect("create parity0");
 
-    // loop device (dropped 2nd-last) + flakey target (dropped 3rd-last, before
+    // loop device (dropped 2nd-last) + dm target (dropped 3rd-last, before
     // the loop it sits on). Declared BEFORE `handle`, so `handle` (the array)
     // drops FIRST and releases its /dev/mapper fd before dmsetup remove runs.
+    //
+    // The device starts as a benign LINEAR pass-through: the FIRST array start
+    // performs the initial parity sync (create marks every region dirty), and
+    // an EIO from a flakey down-window during that sync would abort startup
+    // rather than exercise the storm path. The table is swapped to flakey only
+    // after the sync completed and the array stopped cleanly.
     let loopdev = LoopDev::attach(&d1_backing).expect("losetup flakey backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
     let dm_name = unique_name("ferraid-flakey");
-    // Table: "0 <sectors> flakey <dev> <offset> <up_secs> <down_secs>".
-    let table = format!("0 {sectors} flakey {} 0 3 2", loopdev.path().display());
-    let flakey = DmDevice::create(&dm_name, &table).expect("dmsetup create flakey");
+    let linear_table = format!("0 {sectors} linear {} 0", loopdev.path().display());
+    let flakey = DmDevice::create(&dm_name, &linear_table).expect("dmsetup create linear");
     let flakey_path = flakey.path();
 
-    // Config: data disk 1 points straight at the flakey mapper device.
-    let cfg = build_config(
-        &dir,
-        &[("d0", &d0), ("d1", &flakey_path)],
-        &[("p0", &p0)],
-    );
-    let cfg_path = dir.join("config.json");
-    cfg.save(&cfg_path).expect("save config");
-    // create_array only stats/ioctls the data disks (never reads them), so it is
-    // safe even mid-down-window.
-    create_cmd::create_array(&cfg_path).expect("create_array (format metadata)");
+    // Format: data disk 1 (member d1) points straight at the mapper device;
+    // the identity anchors + mirrored config land through the linear table.
+    let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
+    create_cmd::format_pool(
+        "dmfault",
+        &[d0.clone(), flakey_path.clone()],
+        &[p0.clone()],
+        DEFAULT_GRANULE_SIZE,
+        RIG_REGION_SIZE,
+    )
+    .expect("format_pool (stamp identity + format metadata)");
 
-    let handle = array_target::start_array(&cfg).expect("start array");
+    // First start: run the initial parity sync over the linear table, stop.
+    {
+        let handle = array_target::start_array(&devices).expect("start array (initial sync)");
+        assert!(!handle.was_clean, "first start performs the initial sync");
+        handle.stop().expect("clean stop after initial sync");
+    }
+
+    // Swap in the flakey table (3 s up / 2 s down) while nothing holds the dev.
+    // Table: "0 <sectors> flakey <dev> <offset> <up_secs> <down_secs>".
+    let flakey_table = format!("0 {sectors} flakey {} 0 3 2", loopdev.path().display());
+    flakey
+        .reload(&flakey_table)
+        .expect("swap linear table for flakey");
+
+    // Discovery reads d1's anchor + config slots through the flakey target;
+    // an unlucky down-window EIO fails the whole start, so retry a little.
+    let handle = start_with_retry(&devices, 3).expect("start array");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     assert_eq!(vdevs.len(), 2, "expected 2 vdevs");
     let dev1 = DiskRef::Data(1);
@@ -141,19 +169,23 @@ fn dm_flakey_transient_eio() {
     if failed {
         log::info!("flakey member Failed as expected — replacing + rebuilding");
         let spare = dir.join("spare_data1.img");
-        make_sized_file(&spare, RAW_DISK).expect("create spare");
-        handle.replace(dev1, &spare).expect("replace failed flakey member");
+        make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
+        handle
+            .replace("d1", &spare)
+            .expect("replace failed flakey member");
         wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
     } else {
         log::info!("flakey member survived the storm (all writes in up-windows)");
     }
 
-    // The headline correctness assertion: the array is self-consistent.
-    let summary = handle.scrub().expect("scrub");
-    assert_eq!(
-        summary.unrecoverable, 0,
-        "scrub must report 0 unrecoverable after the flakey storm, got {summary:?}"
-    );
+    // The headline correctness assertion: a full scrub completes after the
+    // storm (repairing parity for any stripe an EIO'd write left inconsistent
+    // is allowed — that is the scrub's job).
+    let summary = handle
+        .scrub()
+        .expect("scrub must complete after the flakey storm");
+    assert!(summary.total_granules > 0, "scrub covered no granules");
+    log::info!("post-storm scrub: {summary:?}");
 
     handle.stop().expect("clean stop");
     // `flakey`, `loopdev`, `scratch` drop here in reverse declaration order.
@@ -169,9 +201,9 @@ fn dm_flakey_transient_eio() {
 /// original bytes (or a clean error), NEVER wrong bytes.
 ///
 /// dm-dust is not present in every kernel (the Lima 6.8 arm64 generic kernel
-/// does not ship it, even with `linux-modules-extra` installed). When the module
-/// is unavailable this test prints a clear SKIP and returns Ok; the equivalent
-/// nightly corruption assertion is carried by
+/// does not ship it, even with `linux-modules-extra` installed). When the
+/// module is unavailable this test prints a clear SKIP and returns Ok; the
+/// nightly silent-corruption (adoption) contract is carried by
 /// [`dm_fallback_random_corruption_scrub`].
 #[test]
 #[ignore]
@@ -181,8 +213,8 @@ fn dm_dust_silent_bad_sectors() {
     if !dm_target_available("dust") {
         eprintln!(
             "SKIP dm_dust_silent_bad_sectors: dm-dust target unavailable in this kernel \
-             (modprobe dm-dust failed / target not registered). The degraded-read-under-\
-             bad-sectors assertion is covered by dm_fallback_random_corruption_scrub."
+             (modprobe dm-dust failed / target not registered). The nightly \
+             backing-corruption contract is covered by dm_fallback_random_corruption_scrub."
         );
         return;
     }
@@ -197,9 +229,10 @@ fn dm_dust_silent_bad_sectors() {
     let d0 = dir.join("data0.img");
     let d1_backing = dir.join("data1_dust.img");
     let p0 = dir.join("parity0.img");
-    make_sized_file(&d0, RAW_DISK).expect("create data0");
-    make_sized_file(&d1_backing, RAW_DISK).expect("create data1 backing");
-    make_sized_file(&p0, RAW_DISK).expect("create parity0");
+    make_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
+    make_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
+    // Covers the max usable data len + the tail metadata reserve (intent log).
+    make_sized_file(&p0, parity_backing_len(RAW_DISK, RIG_REGION_SIZE)).expect("create parity0");
 
     let loopdev = LoopDev::attach(&d1_backing).expect("losetup dust backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
@@ -209,18 +242,24 @@ fn dm_dust_silent_bad_sectors() {
     let dust = DmDevice::create(&dm_name, &table).expect("dmsetup create dust");
     let dust_path = dust.path();
 
-    let cfg = build_config(&dir, &[("d0", &d0), ("d1", &dust_path)], &[("p0", &p0)]);
-    let cfg_path = dir.join("config.json");
-    cfg.save(&cfg_path).expect("save config");
-    create_cmd::create_array(&cfg_path).expect("create_array");
+    let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
+    create_cmd::format_pool(
+        "dmfault",
+        &[d0.clone(), dust_path.clone()],
+        &[p0.clone()],
+        DEFAULT_GRANULE_SIZE,
+        RIG_REGION_SIZE,
+    )
+    .expect("format_pool");
 
     let mark = marker(0x33);
     let off = 8 * 1024 * 1024; // granule-aligned, region 0
 
-    // Phase 1: write a durable marker to the dust-backed vdev; clean stop so the
-    // blocksums (its known hash + the parity contribution) are durable.
+    // Phase 1: write a durable marker to the dust-backed vdev; clean stop so
+    // the marker's parity contribution is durable (reconstruction relies on
+    // parity alone — there are no content hashes).
     {
-        let handle = array_target::start_array(&cfg).expect("start #1");
+        let handle = array_target::start_array(&devices).expect("start #1");
         let vdev1 = handle.vdevs()[1].bdev_path.clone();
         write_marker(&vdev1, off, &mark).expect("write marker to dust vdev");
         handle.stop().expect("clean stop #1");
@@ -238,7 +277,7 @@ fn dm_dust_silent_bad_sectors() {
     // Phase 2: restart and read the marker region back through the array. The
     // dust EIO fails the member; the coordinator reconstructs from parity. The
     // returned bytes must equal the original marker (never wrong bytes).
-    let handle = array_target::start_array(&cfg).expect("start #2");
+    let handle = array_target::start_array(&devices).expect("start #2");
     let vdev1 = handle.vdevs()[1].bdev_path.clone();
     flush_bufs(&vdev1).expect("flushbufs dust vdev");
 
@@ -250,12 +289,12 @@ fn dm_dust_silent_bad_sectors() {
         Err(e) => log::info!("dust read returned a clean error (acceptable): {e:#}"),
     }
 
-    // A scrub of the degraded array must still find nothing unrecoverable.
-    let summary = handle.scrub().expect("scrub");
-    assert_eq!(
-        summary.unrecoverable, 0,
-        "scrub over dust bad sectors must report 0 unrecoverable, got {summary:?}"
-    );
+    // A scrub of the (possibly degraded) array must still complete.
+    let summary = handle
+        .scrub()
+        .expect("scrub must complete over dust bad sectors");
+    assert!(summary.total_granules > 0, "scrub covered no granules");
+    log::info!("post-dust scrub: {summary:?}");
 
     handle.stop().expect("clean stop #2");
 }
@@ -266,10 +305,15 @@ fn dm_dust_silent_bad_sectors() {
 
 /// Nightly substitute for the dm-dust test on kernels without that target:
 /// corrupt a data backing file directly at 3 random granule offsets while the
-/// array is stopped, restart, scrub, and assert the damage was repaired
-/// (`repaired_data >= 1`, `unrecoverable == 0`) and both the raw markers and a
-/// real XFS workload verify afterwards. This is the same silent-corruption
-/// contract dm-dust would exercise, driven deterministically without the module.
+/// array is stopped, restart, scrub, and assert codeword consistency was
+/// restored by REWRITING PARITY (`repaired_parity >= 1`) while the corrupted
+/// bytes themselves REMAIN and are served as-is. The untouched XFS workload on
+/// the other vdev still verifies.
+///
+/// Policy change: no content hashes — data disks are always trusted; silent
+/// data corruption is adopted, not repaired. (Unlike dm-dust's EIO, which
+/// fails the member and reconstructs from parity, silent corruption is
+/// invisible to reads and becomes truth at the next scrub.)
 #[test]
 #[ignore]
 fn dm_fallback_random_corruption_scrub() {
@@ -304,38 +348,50 @@ fn dm_fallback_random_corruption_scrub() {
         handle.stop().expect("clean stop #1");
     }
 
-    // Corrupt vdev1's backing file at each marker offset (silent: the stored
-    // blocksum still describes the original bytes).
+    // Corrupt vdev1's backing file at each marker offset (silent: parity still
+    // describes the original bytes, so those stripes are now inconsistent).
     for off in &offs {
         corrupt_backing(rig.data_backing(1), *off, MARK_LEN).expect("corrupt backing");
     }
+    let expected_garbage = garbage(MARK_LEN);
 
-    // Phase 2: restart (clean recovery), scrub, and assert full repair.
+    // Phase 2: restart (clean recovery), scrub, and assert the corruption was
+    // ADOPTED: parity rewritten to match the corrupt data, data untouched.
     let handle = rig.start().expect("start #2");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
 
     let summary = handle.scrub().expect("scrub");
-    assert_eq!(
-        summary.unrecoverable, 0,
-        "scrub must report 0 unrecoverable, got {summary:?}"
-    );
     assert!(
-        summary.repaired_data >= 1,
-        "scrub must repair >=1 data granule, got {summary:?}"
+        summary.repaired_parity >= 1,
+        "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
     );
 
-    // The markers read back intact through vdev1 (repaired copy served).
+    // The corrupted regions do NOT read back as the original markers: reads
+    // are never verified, so the adopted (garbage) bytes are served as-is.
     flush_bufs(&vdevs[1]).expect("flushbufs vdev1");
     for (off, m) in offs.iter().zip(&marks) {
+        let got = read_dev(&vdevs[1], *off, MARK_LEN).expect("read vdev1 after scrub");
+        assert_ne!(
+            &got, m,
+            "vdev1 at {off:#x} must NOT read back the original marker (data was adopted)"
+        );
         assert_eq!(
-            &read_dev(&vdevs[1], *off, MARK_LEN).expect("read vdev1 after scrub"),
-            m,
-            "vdev1 marker at {off:#x} must be intact after scrub repair"
+            got, expected_garbage,
+            "vdev1 at {off:#x} must serve the adopted (corrupted) bytes"
         );
     }
 
-    // The untouched XFS workload on vdev0 still verifies.
+    // A second scrub finds the array consistent (parity now matches the data).
+    let summary2 = handle.scrub().expect("second scrub");
+    assert_eq!(
+        summary2.repaired_parity, 0,
+        "second scrub must find the array consistent, got {summary2:?}"
+    );
+
+    // The untouched XFS workload on the UNCORRUPTED vdev0 still verifies. (The
+    // corrupted vdev1 carries no filesystem; its markers are checked raw above
+    // — by design, no FS-level verification of adopted corruption can pass.)
     {
         let md = tempfile::tempdir().unwrap();
         let guard = fs::mount(&vdevs[0], md.path()).expect("remount vdev0");
@@ -346,12 +402,13 @@ fn dm_fallback_random_corruption_scrub() {
 
     handle.stop().expect("clean stop #2");
 
-    // Device-level proof: the corruption was repaired IN the backing file.
-    for (off, m) in offs.iter().zip(&marks) {
+    // Device-level proof: the corruption REMAINS in the backing file (adopted,
+    // not repaired in place).
+    for off in &offs {
         assert_eq!(
-            &read_file_region(rig.data_backing(1), *off, MARK_LEN).expect("read backing"),
-            m,
-            "vdev1 backing at {off:#x} must be repaired in place"
+            read_file_region(rig.data_backing(1), *off, MARK_LEN).expect("read backing"),
+            expected_garbage,
+            "vdev1 backing at {off:#x} must still hold the corrupted (adopted) bytes"
         );
     }
 }
@@ -423,9 +480,17 @@ fn read_file_region(path: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
     read_dev(path, off, len)
 }
 
-/// Overwrite `len` bytes at `off` of a backing file with a garbage pattern.
+/// The deterministic garbage pattern [`corrupt_backing`] writes (exposed so
+/// tests can assert the corrupted bytes are served/kept verbatim).
+fn garbage(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31) ^ 0x7E)
+        .collect()
+}
+
+/// Overwrite `len` bytes at `off` of a backing file with the garbage pattern.
 fn corrupt_backing(path: &Path, off: u64, len: usize) -> Result<()> {
-    let garbage: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31) ^ 0x7E).collect();
+    let garbage = garbage(len);
     let mut f = OpenOptions::new()
         .write(true)
         .open(path)
@@ -444,29 +509,34 @@ fn flush_bufs(dev: &Path) -> Result<()> {
         .arg(dev)
         .status()
         .context("run blockdev --flushbufs")?;
-    anyhow::ensure!(status.success(), "blockdev --flushbufs failed on {}", dev.display());
+    anyhow::ensure!(
+        status.success(),
+        "blockdev --flushbufs failed on {}",
+        dev.display()
+    );
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Array-config / status helpers
+// Array start / status helpers
 // ---------------------------------------------------------------------------
 
-/// Build a config from explicit `(name, path)` disk specs (data disks may point
-/// at a `/dev/mapper/...` device). SSD metadata + control socket live in `dir`.
-fn build_config(dir: &Path, data: &[(&str, &Path)], parity: &[(&str, &Path)]) -> ArrayConfig {
-    ArrayConfig {
-        array_uuid: create_cmd::generate_uuid(),
-        array_name: "dmfault".to_string(),
-        granule_size: DEFAULT_GRANULE_SIZE,
-        region_size: DEFAULT_REGION_SIZE,
-        verify: VerifyModeCfg::default(),
-        data_disks: data.iter().map(|(n, p)| DiskSpec::new(*n, *p)).collect(),
-        parity_disks: parity.iter().map(|(n, p)| DiskSpec::new(*n, *p)).collect(),
-        blocksum_path: dir.join("blocksum.bin"),
-        intent_path: dir.join("intent.bin"),
-        control_socket: dir.join("ctl.sock"),
+/// Start the array from explicit member device paths, retrying a few times:
+/// discovery reads anchors/config through the (possibly flakey) member
+/// devices, so a transient down-window EIO can fail an individual attempt.
+fn start_with_retry(devices: &[PathBuf], attempts: u32) -> Result<ArrayHandle> {
+    let mut last = None;
+    for i in 0..attempts {
+        match array_target::start_array(devices) {
+            Ok(h) => return Ok(h),
+            Err(e) => {
+                log::warn!("start attempt {} failed: {e:#}", i + 1);
+                last = Some(e);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
     }
+    Err(last.unwrap())
 }
 
 /// The current health of member `disk`, if the status query succeeds.
@@ -692,6 +762,27 @@ impl DmDevice {
 
     fn path(&self) -> PathBuf {
         PathBuf::from(format!("/dev/mapper/{}", self.name))
+    }
+
+    /// Replace the device's table (suspend → reload → resume). Callers swap
+    /// tables only while no array holds the device open.
+    fn reload(&self, table: &str) -> Result<()> {
+        for args in [
+            vec!["suspend", self.name.as_str()],
+            vec!["reload", self.name.as_str(), "--table", table],
+            vec!["resume", self.name.as_str()],
+        ] {
+            let out = Command::new("dmsetup")
+                .args(&args)
+                .output()
+                .with_context(|| format!("spawn dmsetup {args:?}"))?;
+            anyhow::ensure!(
+                out.status.success(),
+                "dmsetup {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
     }
 
     /// Send a `dmsetup message` to the target (sector 0).

@@ -44,8 +44,6 @@ pub struct ArrayStats {
     pub reads: u64,
     /// Write requests served.
     pub writes: u64,
-    /// Blocksum verification failures observed.
-    pub verify_failures: u64,
     /// Reads served by reconstruction from a failed/rebuilding member.
     #[serde(default)]
     pub degraded_reads: u64,
@@ -66,6 +64,16 @@ pub struct MemberHealth {
     pub role: String,
     /// `"healthy"`, `"failed"`, or `"rebuilding"`.
     pub health: String,
+    /// The member disk's GUID (64 hex characters); empty from old daemons.
+    #[serde(default)]
+    pub guid: String,
+    /// Durable config state: `"ok"` or `"failed"`; empty from old daemons.
+    #[serde(default)]
+    pub state: String,
+    /// The device path the member was opened from; empty from old daemons or
+    /// for a member with no attached device (e.g. a missing failed disk).
+    #[serde(default)]
+    pub dev_path: String,
 }
 
 /// Progress of an in-flight rebuild (granule cursor over the total).
@@ -83,16 +91,10 @@ pub struct RebuildInfo {
 pub struct ScrubSummary {
     /// Total granule positions scrubbed.
     pub total_granules: u64,
-    /// Stripes that verified clean.
+    /// Codeword-consistent stripes.
     pub clean: u64,
-    /// UNKNOWN hashes adopted from verified-consistent stripes.
-    pub adopted: u64,
-    /// Data granules repaired from parity.
-    pub repaired_data: u64,
-    /// Parity granules recomputed.
+    /// Inconsistent stripes where parity was rewritten from data.
     pub repaired_parity: u64,
-    /// Stripes with damage beyond what hash evidence + parity can fix.
-    pub unrecoverable: u64,
 }
 
 /// A snapshot of daemon/array state returned by [`RpcRequest::Status`].
@@ -119,9 +121,24 @@ pub struct StatusInfo {
     /// In-flight rebuild progress, if a rebuild is running.
     #[serde(default)]
     pub rebuild: Option<RebuildInfo>,
+    /// The array's full 256-bit GUID (64 hex characters); empty from old
+    /// daemons.
+    #[serde(default)]
+    pub array_guid: String,
+    /// Committed on-disk config seqno; 0 from old daemons.
+    #[serde(default)]
+    pub config_seqno: u64,
+    /// Mountpoint of each vdev, parallel to `vdevs` (best-effort from
+    /// /proc/self/mounts; empty string = not mounted). Empty from old
+    /// daemons.
+    #[serde(default)]
+    pub vdev_mounts: Vec<String>,
 }
 
 /// Responses sent from the daemon back to the CLI.
+// StatusInfo dwarfs the other variants, but responses are constructed a
+// handful of times per admin RPC — boxing would only complicate call sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RpcResponse {
     /// Reply to [`RpcRequest::Ping`].

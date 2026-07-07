@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,8 +22,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::blocksum::DiskRef;
-use ferraid_common::config::ArrayConfig;
+use ferraid_common::meta::ArrayMeta;
 use io_uring::{opcode, types};
 use libublk::ctrl::UblkCtrl;
 use libublk::helpers::IoBuf;
@@ -202,6 +202,10 @@ pub struct ArrayHandle {
     dev_threads: Vec<JoinHandle<()>>,
     pub recovered_regions: u64,
     pub was_clean: bool,
+    /// The adopted config document at boot.
+    pub meta: ArrayMeta,
+    /// Its committed seqno at boot.
+    pub seqno: u64,
 }
 
 impl ArrayHandle {
@@ -218,15 +222,16 @@ impl ArrayHandle {
         self.coord.status()
     }
 
-    /// Administratively fail member `disk`.
-    pub fn fail(&self, disk: DiskRef) -> Result<()> {
-        self.coord.fail(disk)
+    /// Administratively fail the member named `disk`.
+    pub fn fail(&self, disk: &str) -> Result<()> {
+        self.coord.fail(disk.to_string())
     }
 
-    /// Replace failed member `disk` with a fresh backing device at `path`;
-    /// the rebuild runs in the background (poll [`status`](Self::status)).
-    pub fn replace(&self, disk: DiskRef, path: &std::path::Path) -> Result<()> {
-        self.coord.replace(disk, path.to_path_buf())
+    /// Replace the failed member named `disk` with a fresh backing device at
+    /// `path`; the rebuild runs in the background (poll
+    /// [`status`](Self::status)).
+    pub fn replace(&self, disk: &str, path: &std::path::Path) -> Result<()> {
+        self.coord.replace(disk.to_string(), path.to_path_buf())
     }
 
     /// Run a scrub, blocking until it completes; returns its summary.
@@ -269,15 +274,16 @@ impl Drop for ArrayHandle {
     }
 }
 
-/// Assemble and start the array described by `cfg`: coordinator (with crash
-/// recovery) first, then one ublk device per data disk.
-pub fn start_array(cfg: &ArrayConfig) -> Result<ArrayHandle> {
-    let boot = coordinator::spawn(cfg.clone())?;
+/// Assemble and start the array from the given member device paths (the
+/// disks carry the array's identity): coordinator (discovery + crash
+/// recovery) first, then one ublk device per data member.
+pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
+    let boot = coordinator::spawn(devices.to_vec())?;
 
     let mut vdevs = Vec::new();
     let mut dev_threads = Vec::new();
 
-    for (i, disk) in cfg.data_disks.iter().enumerate() {
+    for (i, name) in boot.vdev_names.iter().enumerate() {
         let size = boot.vdev_sizes[i];
         let bridge = QueueBridge::new()?;
         let coord = boot.handle.clone();
@@ -299,7 +305,7 @@ pub fn start_array(cfg: &ArrayConfig) -> Result<ArrayHandle> {
             .map_err(|e| anyhow::anyhow!(e))?;
 
         vdevs.push(VdevInfo {
-            name: disk.name.clone(),
+            name: name.clone(),
             dev_id,
             bdev_path: std::path::PathBuf::from(format!("/dev/ublkb{dev_id}")),
             size_bytes: size,
@@ -321,6 +327,8 @@ pub fn start_array(cfg: &ArrayConfig) -> Result<ArrayHandle> {
         dev_threads,
         recovered_regions: boot.recovered_regions,
         was_clean: boot.was_clean,
+        meta: boot.meta,
+        seqno: boot.seqno,
     })
 }
 

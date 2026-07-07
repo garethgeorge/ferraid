@@ -1,13 +1,12 @@
 //! The mdraid-style write-intent log: a durable dirty-region bitmap over the
 //! array's positional offset space.
 //!
-//! The array core marks a region (default 64 MiB) dirty — *durably* — before
-//! any data or parity write into that region is allowed to land. Crash
-//! recovery then recomputes parity + blocksums for exactly the dirty regions.
-//! Marking a clean region costs one page write + one flush; re-marking an
-//! already-durable-dirty region costs zero IO (the steady state). Clearing is
-//! lazy and batched by the caller once a region's data, parity, and blocksums
-//! are all durable.
+//! The array core marks a region dirty — *durably* — before any data or
+//! parity write into that region is allowed to land. Crash recovery then
+//! recomputes parity for exactly the dirty regions. Marking a clean region
+//! costs one page write + one flush; re-marking an already-durable-dirty
+//! region costs zero IO (the steady state). Clearing is lazy and batched by
+//! the caller once a region's data and parity are durable.
 //!
 //! # On-device layout
 //!
@@ -68,6 +67,21 @@
 //! - A **lost clear** reads back still-dirty — recovery recomputes that region
 //!   unnecessarily. Wasteful but never wrong. Safe.
 //!
+//! # Per-disk scope (not a mirror)
+//!
+//! In production one log lives in the tail metadata window of **each parity
+//! disk**, and it describes ONLY that disk's own consistency: region `r`
+//! clean in disk `j`'s log means "parity disk `j` is consistent with the
+//! data disks over region `r`". The array core marks a region on **every
+//! writable parity member's log** before writing (each `mark_dirty` returns
+//! only when durable on its own disk), and recovery recomputes each disk's
+//! own dirty regions. There is deliberately **no cross-disk reconciliation**:
+//! a parity disk that missed writes is Failed and rebuilt in full, so its
+//! stale bitmap never speaks for anyone else, and a disk whose log is
+//! unreadable is simply treated as all-dirty *for that disk*. With zero
+//! writable parity members the array has no parity to keep consistent and
+//! marks are vacuously unnecessary (the core skips them).
+//!
 //! # Concurrency
 //!
 //! Every method takes `&self`; all mutable state lives behind one `RefCell`.
@@ -114,7 +128,7 @@ const fn bits_len(region_count: u64) -> usize {
 }
 
 /// Minimum device length to hold header + all bitmap pairs.
-const fn device_len_required(region_count: u64) -> u64 {
+pub const fn device_len_required(region_count: u64) -> u64 {
     (2 + 2 * num_pairs(region_count)) * PAGE_SIZE as u64
 }
 
@@ -427,7 +441,185 @@ impl State {
     }
 }
 
-/// A write-intent log over an SSD [`BlockDev`].
+/// One device's decoded on-device image, as read by [`read_image`].
+struct IntentImage {
+    uuid: [u8; 16],
+    region_count: u64,
+    region_size: u64,
+    clean_shutdown: bool,
+    /// Flat bitmap (both-slots-invalid pairs already forced all-dirty, per
+    /// the conservative rule).
+    bits: Vec<u8>,
+    /// Newest-valid header slot (the next header write targets the other).
+    header_live: u8,
+    /// Newest-valid slot per bitmap pair (the next write targets the other —
+    /// REQUIRED so a torn write can only ever fall back to the state read
+    /// here, never to something older).
+    pair_live: Vec<u8>,
+    max_epoch: u64,
+    invalid_pairs: u64,
+}
+
+/// Read one device's full log image: newest valid header slot for geometry,
+/// then every bitmap pair (newest valid slot; both-invalid → all-dirty).
+/// `Ok(None)` means "no valid header" (torn/blank — the caller decides
+/// whether that is fatal); `Err` is a real device error.
+async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentError> {
+    let mut buf = AlignedBuf::new(PAGE_SIZE);
+
+    let mut hdr_slots: [Option<HeaderSlot>; 2] = [None, None];
+    for slot in 0..2u64 {
+        dev.read_at(header_page_no(slot as u8) * PAGE_SIZE as u64, &mut buf)
+            .await?;
+        let Ok((header, payload)) = svp::read_page(buf.as_slice()) else {
+            continue;
+        };
+        if header.role != PageRole::IntentLog.as_u8() {
+            continue;
+        }
+        let Ok((uuid, region_count, region_size, clean_shutdown)) =
+            decode_header(&header.uuid, payload)
+        else {
+            continue;
+        };
+        hdr_slots[slot as usize] = Some(HeaderSlot {
+            epoch: header.epoch,
+            uuid,
+            region_count,
+            region_size,
+            clean_shutdown,
+        });
+    }
+    let Some(live) = pick_newer(hdr_slots[0].map(|h| h.epoch), hdr_slots[1].map(|h| h.epoch))
+    else {
+        return Ok(None);
+    };
+    let hdr = hdr_slots[live as usize].unwrap();
+    let mut max_epoch = hdr.epoch;
+    let uuid = hdr.uuid;
+    let region_count = hdr.region_count;
+    if region_count == 0 || hdr.region_size == 0 {
+        return Err(IntentError::CorruptHeader);
+    }
+    if dev.len_bytes() < device_len_required(region_count) {
+        return Err(IntentError::DeviceTooSmall);
+    }
+
+    let np = num_pairs(region_count);
+    let mut bits = vec![0u8; bits_len(region_count)];
+    let mut pair_live = vec![0u8; np as usize];
+    let mut invalid_pairs = 0u64;
+
+    for k in 0..np {
+        let (start, end) = pair_byte_range(k, region_count);
+        let mut slots: [Option<(u64, Vec<u8>)>; 2] = [None, None];
+        for slot in 0..2u64 {
+            dev.read_at(bitmap_page_no(k, slot as u8) * PAGE_SIZE as u64, &mut buf)
+                .await?;
+            if let Ok((epoch, payload)) =
+                svp::open_page(PageRole::IntentBitmap, &uuid, buf.as_slice())
+            {
+                slots[slot as usize] = Some((epoch, payload.to_vec()));
+            }
+        }
+        match pick_newer(
+            slots[0].as_ref().map(|s| s.0),
+            slots[1].as_ref().map(|s| s.0),
+        ) {
+            Some(slot) => {
+                let (epoch, payload) = slots[slot as usize].take().unwrap();
+                max_epoch = max_epoch.max(epoch);
+                pair_live[k as usize] = slot;
+                let n = payload.len().min(end - start);
+                bits[start..start + n].copy_from_slice(&payload[..n]);
+            }
+            None => {
+                // Both slots invalid: conservatively all-dirty. Next write
+                // targets slot A.
+                invalid_pairs += 1;
+                pair_live[k as usize] = 1;
+                let region_start = k * REGIONS_PER_PAGE;
+                let region_end = ((k + 1) * REGIONS_PER_PAGE).min(region_count);
+                for r in region_start..region_end {
+                    let (byte, mask) = bit_index(r);
+                    bits[byte] |= mask;
+                }
+            }
+        }
+    }
+
+    Ok(Some(IntentImage {
+        uuid,
+        region_count,
+        region_size: hdr.region_size,
+        clean_shutdown: hdr.clean_shutdown,
+        bits,
+        header_live: live,
+        pair_live,
+        max_epoch,
+        invalid_pairs,
+    }))
+}
+
+/// Write a complete log image (BOTH slots of the header and of every bitmap
+/// pair) to the device, then flush it. Epochs are consumed from `epoch`
+/// upward; returns the next unused epoch. Used by [`IntentLog::create`].
+async fn write_full_image<D: BlockDev>(
+    dev: &D,
+    params: &IntentParams,
+    bits: &[u8],
+    clean_shutdown: bool,
+    mut epoch: u64,
+) -> Result<u64, IntentError> {
+    let np = num_pairs(params.region_count);
+    let mut buf = AlignedBuf::new(PAGE_SIZE);
+
+    // Header slots A then B: identical payload, distinct epochs so open
+    // deterministically prefers B.
+    let hdr = encode_header(
+        &params.array_uuid,
+        params.region_count,
+        params.region_size,
+        clean_shutdown,
+    );
+    for slot in 0..2u64 {
+        epoch += 1;
+        seal_page(
+            PageRole::IntentLog,
+            &params.array_uuid,
+            epoch,
+            &hdr,
+            buf.as_mut_slice(),
+        )
+        .map_err(|_| IntentError::CorruptHeader)?;
+        dev.write_at(header_page_no(slot as u8) * PAGE_SIZE as u64, &buf)
+            .await?;
+    }
+
+    for k in 0..np {
+        let (start, end) = pair_byte_range(k, params.region_count);
+        for slot in 0..2u64 {
+            epoch += 1;
+            seal_page(
+                PageRole::IntentBitmap,
+                &params.array_uuid,
+                epoch,
+                &bits[start..end],
+                buf.as_mut_slice(),
+            )
+            .expect("bitmap payload fits");
+            dev.write_at(bitmap_page_no(k, slot as u8) * PAGE_SIZE as u64, &buf)
+                .await?;
+        }
+    }
+
+    dev.flush().await?;
+    Ok(epoch)
+}
+
+/// A write-intent log over one [`BlockDev`] (in production: a
+/// [`crate::dev_adapters::WindowedDev`] over one parity disk's tail
+/// metadata window).
 pub struct IntentLog<D: BlockDev> {
     dev: D,
     params: IntentParams,
@@ -444,59 +636,16 @@ impl<D: BlockDev> IntentLog<D> {
         if params.region_count == 0 || params.region_size == 0 {
             return Err(IntentError::InvalidParams);
         }
-        let np = num_pairs(params.region_count);
         if dev.len_bytes() < params.device_len_required() {
             return Err(IntentError::DeviceTooSmall);
         }
 
-        let mut buf = AlignedBuf::new(PAGE_SIZE);
-        let mut epoch = 0u64;
+        let bits = vec![0u8; bits_len(params.region_count)];
+        let epoch = write_full_image(&dev, &params, &bits, true, 0).await?;
 
-        // Header slots A (epoch 1) then B (epoch 2): identical, distinct epochs
-        // so open deterministically prefers B.
-        let hdr = encode_header(
-            &params.array_uuid,
-            params.region_count,
-            params.region_size,
-            true,
-        );
-        for slot in 0..2u64 {
-            epoch += 1;
-            seal_page(
-                PageRole::IntentLog,
-                &params.array_uuid,
-                epoch,
-                &hdr,
-                buf.as_mut_slice(),
-            )
-            .map_err(|_| IntentError::CorruptHeader)?;
-            dev.write_at(header_page_no(slot as u8) * PAGE_SIZE as u64, &buf)
-                .await?;
-        }
-
-        // All-clean bitmap pairs (zero payload), slot A then B.
-        for k in 0..np {
-            let (start, end) = pair_byte_range(k, params.region_count);
-            let payload = vec![0u8; end - start];
-            for slot in 0..2u64 {
-                epoch += 1;
-                seal_page(
-                    PageRole::IntentBitmap,
-                    &params.array_uuid,
-                    epoch,
-                    &payload,
-                    buf.as_mut_slice(),
-                )
-                .expect("bitmap payload fits");
-                dev.write_at(bitmap_page_no(k, slot as u8) * PAGE_SIZE as u64, &buf)
-                    .await?;
-            }
-        }
-
-        dev.flush().await?;
-
+        let np = num_pairs(params.region_count);
         let state = State {
-            bits: vec![0u8; bits_len(params.region_count)],
+            bits,
             dirty_count: 0,
             clean_shutdown: true,
             header_live: 1,
@@ -519,104 +668,26 @@ impl<D: BlockDev> IntentLog<D> {
 
     /// Open an existing log: pick the newest valid header slot for geometry,
     /// then load every bitmap pair (newest valid slot; both-invalid → the
-    /// page's regions are treated as all dirty and counted).
+    /// page's regions are treated as all dirty and counted). A device with no
+    /// valid header at all is [`IntentError::NoValidHeader`] — the caller
+    /// (assembly) recreates the log all-dirty and recovers this disk in full.
     pub async fn open(dev: D) -> Result<Self, IntentError> {
         check_alignment(&dev)?;
-        let mut buf = AlignedBuf::new(PAGE_SIZE);
+        let img = read_image(&dev).await?.ok_or(IntentError::NoValidHeader)?;
+        let params = IntentParams::new(img.uuid, img.region_size, img.region_count);
 
-        // Header A/B.
-        let mut hdr_slots: [Option<HeaderSlot>; 2] = [None, None];
-        for slot in 0..2u64 {
-            dev.read_at(header_page_no(slot as u8) * PAGE_SIZE as u64, &mut buf)
-                .await?;
-            let Ok((header, payload)) = svp::read_page(buf.as_slice()) else {
-                continue;
-            };
-            if header.role != PageRole::IntentLog.as_u8() {
-                continue;
-            }
-            let Ok((uuid, region_count, region_size, clean_shutdown)) =
-                decode_header(&header.uuid, payload)
-            else {
-                continue;
-            };
-            hdr_slots[slot as usize] = Some(HeaderSlot {
-                epoch: header.epoch,
-                uuid,
-                region_count,
-                region_size,
-                clean_shutdown,
-            });
-        }
-        let header_live = pick_newer(hdr_slots[0].map(|h| h.epoch), hdr_slots[1].map(|h| h.epoch))
-            .ok_or(IntentError::NoValidHeader)?;
-        let hdr = hdr_slots[header_live as usize].unwrap();
-        let mut max_epoch = hdr.epoch;
-        let uuid = hdr.uuid;
-        let region_count = hdr.region_count;
-        let clean_shutdown = hdr.clean_shutdown;
-        let params = IntentParams::new(uuid, hdr.region_size, region_count);
-
-        let np = num_pairs(region_count);
-        if dev.len_bytes() < params.device_len_required() {
-            return Err(IntentError::DeviceTooSmall);
-        }
-
-        let mut bits = vec![0u8; bits_len(region_count)];
-        let mut pair_live = vec![0u8; np as usize];
-        let mut invalid_page_pairs_seen = 0u64;
-
-        for k in 0..np {
-            let (start, end) = pair_byte_range(k, region_count);
-            let mut slots: [Option<(u64, Vec<u8>)>; 2] = [None, None];
-            for slot in 0..2u64 {
-                dev.read_at(bitmap_page_no(k, slot as u8) * PAGE_SIZE as u64, &mut buf)
-                    .await?;
-                if let Ok((epoch, payload)) =
-                    svp::open_page(PageRole::IntentBitmap, &uuid, buf.as_slice())
-                {
-                    slots[slot as usize] = Some((epoch, payload.to_vec()));
-                }
-            }
-            match pick_newer(
-                slots[0].as_ref().map(|s| s.0),
-                slots[1].as_ref().map(|s| s.0),
-            ) {
-                Some(slot) => {
-                    let (epoch, payload) = slots[slot as usize].take().unwrap();
-                    max_epoch = max_epoch.max(epoch);
-                    pair_live[k as usize] = slot;
-                    let n = payload.len().min(end - start);
-                    bits[start..start + n].copy_from_slice(&payload[..n]);
-                }
-                None => {
-                    // Both slots invalid: conservatively mark all this page's
-                    // regions dirty. Next write targets slot A.
-                    invalid_page_pairs_seen += 1;
-                    pair_live[k as usize] = 1;
-                    let region_start = k * REGIONS_PER_PAGE;
-                    let region_end = ((k + 1) * REGIONS_PER_PAGE).min(region_count);
-                    for r in region_start..region_end {
-                        let (byte, mask) = bit_index(r);
-                        bits[byte] |= mask;
-                    }
-                }
-            }
-        }
-
-        let dirty_count: u64 = bits.iter().map(|b| b.count_ones() as u64).sum();
-
+        let dirty_count: u64 = img.bits.iter().map(|b| b.count_ones() as u64).sum();
         let state = State {
-            bits,
+            bits: img.bits,
             dirty_count,
-            clean_shutdown,
-            header_live,
-            pair_live,
-            next_epoch: max_epoch,
+            clean_shutdown: img.clean_shutdown,
+            header_live: img.header_live,
+            pair_live: img.pair_live,
+            next_epoch: img.max_epoch,
             persisting: false,
             waiters: BTreeMap::new(),
             next_waiter_id: 0,
-            invalid_page_pairs_seen,
+            invalid_page_pairs_seen: img.invalid_pairs,
             marks_persisted: 0,
             marks_elided: 0,
         };

@@ -1,8 +1,15 @@
 pub mod array_target;
+pub mod cli;
+pub mod cli_control;
+pub mod cli_daemon;
+pub mod cli_offline;
+pub mod cli_test;
 pub mod coordinator;
 pub mod coordinator_spike;
 pub mod create_cmd;
+pub mod discovery;
 pub mod ipc;
 pub mod passthrough;
+pub mod pool_admin;
 pub mod ramdisk;
 pub mod uring_dev;

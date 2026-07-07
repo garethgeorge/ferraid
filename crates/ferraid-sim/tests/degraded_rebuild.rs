@@ -5,16 +5,22 @@
 //!   vdevs keep working
 //! - kill >P disks: degraded reads fail cleanly — never wrong data
 //! - replace + rebuild restores a disk (data or parity) while live IO runs;
-//!   afterwards the full parity/blocksum audit passes
+//!   afterwards the parity codeword audit and a full read-back pass
+//!
+//! (The old hash-verification assertions are gone with the blocksum store:
+//! reconstruction is exact whenever the survivors are intact, and silent
+//! survivor corruption is undetectable by design.)
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, DiskHealth, VerifyMode};
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::blocksum::{BlocksumParams, BlocksumStore, DiskRef, hash_granule};
+use ferraid_common::array::{ArrayCore, DiskHealth};
+use ferraid_common::blockdev::{AlignedBuf, BlockDev};
+use ferraid_common::dev_adapters::WindowedDev;
+use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::intent::{IntentLog, IntentParams};
 use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_common::parity::ParityCode;
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -22,13 +28,66 @@ use rand::Rng;
 const GRANULE: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const LANE: u64 = 4096;
+const UUID: [u8; 16] = [3u8; 16];
+
+/// All members are windowed views over `SimDev`s (mirroring production):
+/// each parity disk's tail metadata window carries its own intent log.
+type Wdev = WindowedDev<SimDev>;
 
 fn granules(len: u64) -> u64 {
     len.div_ceil(GRANULE)
 }
 
+fn pcover(data_lens: &[u64]) -> u64 {
+    granules(data_lens.iter().copied().max().unwrap()) * GRANULE
+}
+
+/// Sim-scale tail-metadata params (production uses `MetaParams::default()`).
+fn small_meta() -> MetaParams {
+    MetaParams {
+        config_slot_bytes: 4096,
+        headroom: 0,
+        align: 4096,
+    }
+}
+
+/// Smallest parity SimDev length whose tail geometry leaves >= `pcover`
+/// usable parity bytes (converges immediately at sim scale).
+fn parity_dev_len(pcover: u64) -> u64 {
+    let mut len = pcover + 8 * 4096;
+    loop {
+        if let Ok(g) = MetaGeometry::parity(len, REGION, small_meta())
+            && g.usable() >= pcover
+        {
+            return len;
+        }
+        len += 4096;
+    }
+}
+
+/// The parity-data member view of one parity SimDev.
+fn parity_member(dev: &SimDev) -> Wdev {
+    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+    geom.parity_data(dev.clone()).unwrap()
+}
+
+/// Format a fresh intent log on `dev`'s tail window, optionally all-dirty
+/// (the parity-spare path).
+async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<Wdev> {
+    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+    let window = geom.intent_window(dev.clone()).unwrap();
+    let rc = pc.div_ceil(REGION);
+    let log = IntentLog::create(window, IntentParams::new(UUID, REGION, rc))
+        .await
+        .unwrap();
+    if all_dirty {
+        log.mark_dirty(0..rc).await.unwrap();
+    }
+    log
+}
+
 struct Rig {
-    core: Rc<ArrayCore<SimDev>>,
+    core: Rc<ArrayCore<Wdev>>,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
 }
@@ -42,46 +101,23 @@ async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
         .enumerate()
         .map(|(i, &l)| SimDev::new(l, substream(master, &format!("data{i}"))))
         .collect();
-    let max_len = data_lens.iter().copied().max().unwrap();
-    let pcover = granules(max_len) * GRANULE;
+    let pc = pcover(data_lens);
     let parity: Vec<SimDev> = (0..n_parity)
-        .map(|j| SimDev::new(pcover, substream(master, &format!("parity{j}"))))
+        .map(|j| SimDev::new(parity_dev_len(pc), substream(master, &format!("parity{j}"))))
         .collect();
 
-    let total_granules: u64 =
-        data_lens.iter().map(|&l| granules(l)).sum::<u64>() + n_parity as u64 * granules(pcover);
-    let ssd_sums = SimDev::new((16 + total_granules) * 4096, substream(master, "ssd-sums"));
-    let ssd_intent = SimDev::new(64 * 4096, substream(master, "ssd-intent"));
-
-    let mut disks = Vec::new();
-    for (i, &l) in data_lens.iter().enumerate() {
-        disks.push((DiskRef::Data(i as u32), granules(l)));
+    let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        intents.push(create_intent(dev, pc, false).await);
     }
-    for j in 0..n_parity {
-        disks.push((DiskRef::Parity(j), granules(pcover)));
-    }
-    let sums = BlocksumStore::create(
-        ssd_sums.clone(),
-        BlocksumParams::new([3u8; 16], master ^ 0xd15c, GRANULE, disks),
-    )
-    .await
-    .unwrap();
-    let intent = IntentLog::create(
-        ssd_intent.clone(),
-        IntentParams::new([3u8; 16], REGION, pcover.div_ceil(REGION)),
-    )
-    .await
-    .unwrap();
 
-    let core = ArrayCore::new(
-        layout,
-        data.clone(),
-        parity.clone(),
-        sums,
-        intent,
-        VerifyMode::Aligned,
-    )
-    .unwrap();
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+        .collect();
+    let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
+
+    let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
 
     Rig { core, data, parity }
 }
@@ -112,7 +148,7 @@ fn drive<T: 'static>(
 
 /// Write `lanes` deterministic lanes across the vdevs, updating `shadow`.
 async fn seed_writes(
-    core: &ArrayCore<SimDev>,
+    core: &ArrayCore<Wdev>,
     master: u64,
     data_lens: &[u64],
     shadow: &mut [Vec<u8>],
@@ -134,7 +170,7 @@ async fn seed_writes(
 }
 
 /// Read every vdev fully through the core and compare with the shadow.
-async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
+async fn verify_all(core: &ArrayCore<Wdev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
@@ -151,13 +187,15 @@ async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u
     }
 }
 
-/// Full parity + blocksum audit against durable snapshots (post-settle).
-fn audit(rig: &Rig, exe: &mut SimExecutor, data_lens: &[u64], n_parity: u32) {
+/// Parity codeword audit against durable snapshots (post-settle), over
+/// [0, pcover) only — above the usable prefix is the tail metadata window.
+fn audit(rig: &Rig, data_lens: &[u64], n_parity: u32) {
     let dsnaps: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
     let psnaps: Vec<Vec<u8>> = rig.parity.iter().map(|p| p.durable_snapshot()).collect();
     let gsize = GRANULE as usize;
+    let pc = pcover(data_lens) as usize;
     let mut code = ParityCode::new(data_lens.len(), n_parity as usize).unwrap();
-    for gpos in 0..psnaps[0].len() / gsize {
+    for gpos in 0..pc / gsize {
         let gs = gpos * gsize;
         let shards: Vec<Vec<u8>> = dsnaps
             .iter()
@@ -182,31 +220,6 @@ fn audit(rig: &Rig, exe: &mut SimExecutor, data_lens: &[u64], n_parity: u32) {
             );
         }
     }
-
-    // Blocksums: every non-UNKNOWN hash matches content.
-    let core = rig.core.clone();
-    let dl = data_lens.to_vec();
-    drive(exe, async move {
-        let seed = core.blocksums().params().array_seed();
-        for (i, &vlen) in dl.iter().enumerate() {
-            for g in 0..granules(vlen) {
-                let stored = core
-                    .blocksums()
-                    .get(DiskRef::Data(i as u32), g)
-                    .await
-                    .unwrap();
-                if stored == ferraid_common::blocksum::HASH_UNKNOWN {
-                    continue;
-                }
-                let gs = (g * GRANULE) as usize;
-                let mut content = vec![0u8; GRANULE as usize];
-                let snap = &dsnaps[i];
-                let n = (snap.len() - gs).min(GRANULE as usize);
-                content[..n].copy_from_slice(&snap[gs..gs + n]);
-                assert_eq!(hash_granule(seed, &content), stored, "data {i} granule {g}");
-            }
-        }
-    });
 }
 
 fn lens_3() -> Vec<u64> {
@@ -348,19 +361,34 @@ fn rebuild_case(master: u64, target: DiskRef) {
     }
 
     // Kill + administratively fail the target, then swap in a fresh spare.
+    // A parity spare is parity-shaped (usable prefix + tail metadata window)
+    // and MUST come with a fresh ALL-DIRTY intent log on its own tail (the
+    // old log died with the old disk).
+    let pc = pcover(&lens);
     let (old_dev, spare_len) = match target {
         DiskRef::Data(i) => (&rig.data[i as usize], lens[i as usize]),
-        DiskRef::Parity(j) => (
-            &rig.parity[j as usize],
-            rig.parity[0].durable_snapshot().len() as u64,
-        ),
+        DiskRef::Parity(j) => (&rig.parity[j as usize], parity_dev_len(pc)),
     };
     old_dev.kill();
     rig.core.fail_disk(target);
     let spare = SimDev::new(spare_len, substream(master, "spare"));
-    rig.core
-        .replace_disk(target, spare.clone())
-        .expect("replace");
+    match target {
+        DiskRef::Data(_) => {
+            let member = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+            rig.core
+                .replace_disk(target, member, None)
+                .expect("replace");
+        }
+        DiskRef::Parity(_) => {
+            let log = {
+                let sp = spare.clone();
+                drive(&mut exe, async move { create_intent(&sp, pc, true).await })
+            };
+            rig.core
+                .replace_disk(target, parity_member(&spare), Some(log))
+                .expect("replace");
+        }
+    }
 
     // Drive the rebuild interleaved with live writes to a healthy vdev.
     {
@@ -430,7 +458,37 @@ fn rebuild_case(master: u64, target: DiskRef) {
             verify_all(&core, &l, &sh).await;
         });
     }
-    audit(&rig, &mut exe, &lens, 2);
+    audit(&rig, &lens, 2);
+
+    // Rebuild completion does NOT clear the spare's all-dirty intent bits —
+    // they clear via settle (or dwell-based clearing). The settle above ran,
+    // so a crashless reopen of every parity disk's own log must now report a
+    // clean array (no dirty regions, clean shutdown recorded).
+    {
+        let data = rig.data.clone();
+        let parity = rig.parity.clone();
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
+            for dev in &parity {
+                let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+                let window = geom.intent_window(dev.clone()).unwrap();
+                intents.push(IntentLog::open(window).await.expect("crashless reopen"));
+            }
+            let data_members: Vec<Wdev> = data
+                .iter()
+                .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+                .collect();
+            let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
+            let layout = ArrayLayout::new(GRANULE, REGION, l.len() as u32, 2).unwrap();
+            let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
+            let report = core.recover().await.expect("recover");
+            assert!(
+                report.was_clean,
+                "post-rebuild settle + crashless reopen must be clean: {report:?}"
+            );
+        });
+    }
 }
 
 #[test]

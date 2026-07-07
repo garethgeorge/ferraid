@@ -1,21 +1,56 @@
 # ferraid
 
-A Linux userspace parity RAID built on [libublk](https://github.com/ublk-org/libublk-rs) (the ublk kernel interface). ferraid exposes **each data disk 1:1 as its own ublk device** (`/dev/ublkbN`) that you format and mount like any plain disk — there is **zero ferraid metadata on data disks**, so an ejected disk mounts normally anywhere. Redundancy lives in daemon-internal **parity disks** using positional XOR/Reed-Solomon parity (the parity byte at offset X is a codeword over byte X of every data disk), while SSDs hold XXH3-128 blocksums and a write-intent log for corruption detection and crash recovery. See [DESIGN.md](DESIGN.md) for the full architecture.
+A Linux userspace parity RAID with a twist: **your data disks stay plain
+disks**. ferraid exposes each data disk 1:1 as its own block device
+(`/dev/ublkbN`, via the kernel's [ublk](https://docs.kernel.org/block/ublk.html)
+interface) that you format and mount like any ordinary disk — ferraid writes
+**zero metadata** to data disks. Redundancy lives elsewhere:
 
-## Crates
+- **parity disks** (internal to the daemon) hold positional XOR/Reed-Solomon
+  parity — the parity byte at offset X is a codeword over byte X of every
+  data disk, so any P disks in the pool can fail without data loss;
+- each parity disk also reserves a few MiB at its tail for a **write-intent
+  log** (crash recovery with no parity write hole — an unclean shutdown
+  never needs a full-disk scan). No other device or metadata file is needed.
 
-| Crate | Description |
-|-------|-------------|
-| `ferraid-common` | Pure core library: the `BlockDev` trait, layout/parity math, blocksums, intent log, arbitration, and the array orchestrator — host-buildable, no Linux deps |
-| `ferraid-sim` | Deterministic host-only simulator (`SimDev` fault injection + seeded executor) and fuzz harness |
-| `ferraidd` | Linux daemon: the ublk shell that drives data-disk pass-through devices and the parity coordinator |
-| `ferraid-test` | VM conformance harness — mkfs/mount/workload against real filesystems |
+What that buys you, compared to striped RAID:
 
-## Requirements
+- **Eject-and-mount-anywhere.** Pull a data disk, plug it into any Linux
+  box, mount it. Its bytes are exactly what your filesystem wrote.
+- **Independent filesystems per disk.** Disks can differ in size; each
+  carries its own XFS/ext4. Losing more disks than parity tolerates loses
+  only *those* disks' filesystems — every survivor is still complete.
+- **Fast crash recovery.** The write-intent log means an unclean shutdown
+  recomputes parity only for regions with writes in flight — minutes, not
+  the hours-long full-parity check some systems need.
 
-The core (`ferraid-common`) and simulator (`ferraid-sim`) crates build and test **natively on any host, including macOS — no VM needed**. Only the ublk-facing crates (`ferraidd`, `ferraid-test`) require **Linux 6.0+** with the `ublk_drv` kernel module; those run inside a [Lima](https://lima-vm.io/) VM, so the same workflow works on macOS and Linux.
+The trust model is deliberately simple (UNRAID-style): **data disks are
+always ground truth**. Scrub detects stripe inconsistency (parity mismatch)
+and repairs it by rewriting parity from data; it cannot tell *which* member
+was silently corrupted, so a silently-corrupt data disk is adopted as truth.
+Whole-disk failures (the common case) are fully covered: failed members are
+reconstructed exactly from the survivors.
 
-### Install dependencies
+> **Status: experimental.** The full engine (parity, crash
+> recovery, degraded reads, rebuild, scrub) is implemented and heavily
+> tested — see [Testing](#running-the-tests) — but several operational
+> features are still missing. Read
+> [Operational cautions](#operational-cautions) before trusting it with
+> data you care about, and
+> [docs/06-footguns-and-future-work.md](docs/06-footguns-and-future-work.md)
+> for the complete list.
+
+Engineering documentation (architecture, on-disk formats, the simulation
+framework) lives in [docs/](docs/README.md).
+
+## Getting started
+
+### Requirements
+
+Running ferraid requires **Linux 6.0+** with the `ublk_drv` kernel module.
+Development works from macOS or Linux: the core logic builds and tests
+natively on any host, and everything kernel-facing runs inside a
+[Lima](https://lima-vm.io/) VM driven by [`just`](https://github.com/casey/just).
 
 **macOS:**
 
@@ -26,156 +61,277 @@ brew install lima just
 **Linux (Debian/Ubuntu):**
 
 ```sh
-# Lima
-curl -fsSL https://lima-vm.io/install | bash
-
-# just
-cargo install just
-# or: https://github.com/casey/just#installation
+curl -fsSL https://lima-vm.io/install | bash   # Lima
+cargo install just                              # just
 ```
 
-### Set up the VM
+### Set up the dev VM
 
 ```sh
 just vm-start    # boots Ubuntu 24.04, installs Rust + build tools + ublk_drv
+just vm-shell    # drop into a shell in the VM
 ```
 
-This takes a few minutes on first run. The VM mounts your home directory read-write, so edits on the host are immediately visible inside the VM.
+The VM mounts your home directory read-write, so edits on the host are
+immediately visible inside. `just vm-stop` / `just vm-delete` manage its
+lifecycle. To verify ublk works: `sudo modprobe ublk_drv && ls /dev/ublk-control`.
 
-## Building
-
-### Host tier (no VM)
-
-The core and sim crates are the workspace `default-members`, so a bare cargo run
-covers them natively on your host:
+### Build
 
 ```sh
-cargo test          # runs ferraid-common + ferraid-sim (seconds, no VM)
-just host-test      # same, plus proptest/crash-sweep/fuzz-smoke suites
-```
-
-Do most development here — it is fast and the core is fully exercised in
-simulation.
-
-### VM tier (ublk)
-
-```sh
-just build          # cargo build --workspace inside the VM
-just test           # cargo test --workspace
-just clippy         # cargo clippy --workspace
-just fmt            # cargo fmt --check
-just fmt-fix        # cargo fmt
-just ci             # fmt + build + test + clippy
-just conformance    # root-only VM conformance tests (ramdisk/passthrough/array/...)
-```
-
-Pass extra arguments through to cargo:
-
-```sh
+cargo build                  # host: core + simulator crates only
+just build                   # VM: the whole workspace, incl. the daemon
 just build --release
-just test -p ferraid-common
 ```
 
-### Recipe reference
+The daemon binary is `target/debug/ferraidd` (inside the VM).
 
-The test/fuzz recipes and the tier each belongs to (VM lifecycle helpers
-`vm-start` / `vm-stop` / `vm-shell` / `vm-delete`, and `build` / `clippy` /
-`fmt` / `fmt-fix`, also exist):
+## Using ferraid
 
-| Recipe | Tier | What it runs |
-|--------|------|--------------|
-| `just host-test [args]` | host (seconds, no VM) | Core unit + proptest, sim self-tests, array sim suites, the crash-point sweep, and a fuzz smoke run |
-| `just test [args]` | VM | `cargo test --workspace` — all host tests plus the ublk crates, inside the VM |
-| `just ci` | VM (gate) | `fmt` + build + test + `clippy -D warnings` across the whole workspace |
-| `just conformance [filter]` | VM + root | Real-filesystem conformance: ramdisk, passthrough, array, eject, kill-recover, degraded, scrub-repair |
-| `just conformance-faults [args]` | VM + root — **nightly** | Device-mapper fault injection (dm-flakey EIO storm, dm-dust bad sectors / corruption fallback); timing-dependent |
-| `just fuzz [args]` | host — **nightly** | Deterministic fault-injection fuzz runner (`--seed/--iters/--duration/--config`) |
-| `just fuzz-repro <seed>` | host | Replay a single fuzz seed (one iteration) for debugging |
-| `just soak [iters]` | host — **nightly** | Long adversarial fuzz soak (default 50 000 iterations) |
-| `just fuzz-canary` | host | Assert a deliberately-broken invariant (write-hole canary) is caught |
+All array operations go through `ferraidd` (run as root). There is **no
+config file of any kind**: every member disk carries its own identity
+(a write-once anchor page) plus a mirrored copy of the array's configuration
+document in a small reserved region at its tail, so the array is
+self-describing from the disks alone — `start`/`status` can find a pool by
+scanning `/dev/disk/by-id` for its anchors. Data disks stay otherwise
+metadata-free (only a small fixed tail reserve, no ferraid bytes in the
+area you mount).
 
-### VM management
+### 1. Pick your devices
+
+A pool is **N data disks + P parity disks** — nothing else. Any
+block device works as a member (a whole disk, a partition, or — mainly for
+testing — a regular file).
+
+First, find the disks and their *stable* identifiers:
 
 ```sh
-just vm-shell       # drop into a shell in the VM
-just vm-stop        # stop the VM (preserves state)
-just vm-start       # restart it
-just vm-delete      # remove the VM entirely
+lsblk -o NAME,SIZE,TYPE,MODEL,SERIAL,MOUNTPOINTS   # what's in the machine
+ls -l /dev/disk/by-id/ | grep -v -- -part          # stable id -> /dev/sdX map
 ```
 
-To verify ublk is working inside the VM:
+Always pass `/dev/disk/by-id/...` paths, never `/dev/sdX`: kernel names can
+shuffle across boots. Unlike earlier designs, a mis-wired disk is no longer
+silent — every member's anchor records which array and role it belongs to,
+so an unexpected disk is rejected at assembly (or excluded, with a warning,
+by a directory scan) instead of serving wrong bytes under a wrong name.
+
+Choosing roles:
+
+- **Data disks** — the disks whose contents you will mount. Each becomes its
+  own independent vdev; sizes may differ freely. The member `name` (`d0`,
+  `d1`, ...) is your handle for `status`/`fail`/`replace`, and `--data` order
+  at `create` determines it.
+- **Parity disks** — each must be at least as large as the **largest** data
+  disk plus a few MiB of tail metadata (`create` verifies this and refuses
+  otherwise). Tolerance is one whole-disk failure per parity disk: 1 parity
+  ≈ RAID5, 2 ≈ RAID6. Parity disks are wholly owned by ferraid and get
+  overwritten as the array is used; each carries its own write-intent log
+  plus the mirrored config in its tail region.
+
+Data disks may be empty or already contain data: the first `start` builds
+parity from whatever the data disks hold (initial sync).
+
+### 2. Create the pool
 
 ```sh
-just vm-shell
-sudo modprobe ublk_drv
-ls /dev/ublk-control
+ferraidd create tank \
+  --data   /dev/disk/by-id/ata-WDC_WD40EFRX-abc123 \
+  --data   /dev/disk/by-id/ata-WDC_WD40EFRX-def456 \
+  --parity /dev/disk/by-id/ata-WDC_WD40EFRX-ghi789
+#   pool 'tank' created:
+#     array guid: <64 hex chars>
+#     data disk d0 (.../ata-WDC_WD40EFRX-abc123): 4000787030016 usable bytes, 67108864 reserved for tail metadata
+#       guid <64 hex chars>
+#     data disk d1 (.../ata-WDC_WD40EFRX-def456): 4000787030016 usable bytes, 67108864 reserved for tail metadata
+#       guid <64 hex chars>
+#     parity disk p0 (.../ata-WDC_WD40EFRX-ghi789): ... usable bytes, ... reserved for tail metadata
+#       guid <64 hex chars>
+#     parity cover: 4000787030016 bytes
+#     N region(s) marked for initial parity sync (runs on first start)
 ```
 
-## Quickstart (inside the VM, as root)
+Optional flags: `--granule-size` (lock/step unit, default 64 KiB) and
+`--region-size` (crash-tracking unit, default 1 GiB). See
+[docs/01](docs/01-raid-scheme.md) for what those trade off.
 
-Write a config describing the array — data disks are exposed 1:1 and never
-carry ferraid metadata; parity disks and the SSD metadata files are wholly
-ferraid's:
+`create` stamps every member with an identity anchor and a mirrored config
+document, formats each parity disk's tail intent log with every region
+marked for sync, and **writes nothing to the data area**. The pool name
+(`tank`) lives in the mirrored config, not in any file on the host.
+
+### 3. Start it and make filesystems
 
 ```sh
-ferraidd gen-uuid   # paste into array_uuid below
-cat > array.json <<EOF
-{
-  "array_uuid": "<uuid>",
-  "array_name": "tank",
-  "data_disks":   [ {"name": "d0", "path": "/dev/disk/by-id/..."},
-                    {"name": "d1", "path": "/dev/disk/by-id/..."} ],
-  "parity_disks": [ {"name": "p0", "path": "/dev/disk/by-id/..."} ],
-  "blocksum_path": "/ssd/tank.sums",
-  "intent_path":   "/ssd/tank.intent",
-  "control_socket": "/run/ferraid-tank.sock"
-}
-EOF
-
-ferraidd create --config array.json   # formats SSD metadata; data disks untouched
-ferraidd start  --config array.json   # runs crash recovery, exposes /dev/ublkbN per data disk
-mkfs.xfs /dev/ublkb0 && mount /dev/ublkb0 /mnt/d0    # each vdev is an independent filesystem
-ferraidd status --config array.json
-ferraidd stop   --config array.json   # settles: flush, clear intent, clean-shutdown flag
+ferraidd start tank
+#   array 'tank' online (guid ..., config seqno 1, recovery: clean=false regions=N)
+#     d0 -> /dev/ublkb0 (4000787030016 bytes)
+#     d1 -> /dev/ublkb1 (4000787030016 bytes)
+#   control socket: /run/ferraid/tank.sock
 ```
 
-A data disk detached from the array mounts anywhere as plain XFS — its bytes
-are exactly what the guest filesystem wrote.
+With no `--device`, `start` scans `/dev/disk/by-id` (or `--scan-dir`) for
+`tank`'s members by anchor; pass explicit `--device` paths to skip the scan
+(every member must be listed). The control socket defaults to
+`/run/ferraid/tank.sock`, falling back to `/tmp/ferraid-tank.sock` when
+`/run/ferraid` isn't writable (e.g. not root); override with `--socket`.
 
-## Plan & status
+The **first** start performs the initial parity sync (reads every data disk
+in full — plan for that on big arrays); later starts of a cleanly-stopped
+array boot instantly (`clean=true regions=0`). `start` always runs crash
+recovery before exposing devices, then serves until stopped (SIGTERM/SIGINT,
+or `stop`). Each vdev is an independent block device:
 
-The project pivoted to this pass-through-data-disk + positional-parity scheme.
-[DESIGN.md](DESIGN.md) is the stable architecture reference, [PLAN.md](PLAN.md)
-holds the milestone roadmap, and [TASKS.md](TASKS.md) tracks per-milestone status.
+```sh
+mkfs.xfs /dev/ublkb0 && mount /dev/ublkb0 /mnt/d0
+mkfs.xfs /dev/ublkb1 && mount /dev/ublkb1 /mnt/d1
+```
 
-**All milestones M0–M10 are built and verified.** The array daemon runs end to
-end — `create / start / stop / status / scrub / fail / replace`, RMW parity,
-blocksums, intent-log crash recovery, degraded reads + rebuild, and a
-corruption-repairing scrub. It is verified by **host simulation** (unit +
-proptest, exhaustive crash-point sweeps, and thousands of adversarial
-fault-injection fuzz seeds with provably-caught canaries), by **VM conformance**
-against real filesystems (multi-device XFS, restart recovery, eject-and-mount-
-anywhere, kill-recover, degraded read + rebuild, scrub-repair), and by a
-**nightly device-mapper fault tier** (dm-flakey EIO storm; dm-dust bad sectors
-where the kernel ships that target, with a direct-corruption scrub fallback
-otherwise). See DESIGN.md's *Implementation status* for what is explicitly
-deferred (write-back journal, mirrored multi-SSD metadata, `UBLK_F_USER_RECOVERY`,
-persistent rebuild cursor, and others).
+Every write through a vdev updates parity transparently. Run `ferraidd
+start tank` under your process supervisor of choice.
+
+### 4. Day-2 operations
+
+```sh
+ferraidd status tank    # health, rebuild progress, IO counters, per-member guids
+ferraidd scrub  tank    # full consistency pass (blocks until done)
+ferraidd stop   tank    # unmount filesystems first!
+```
+
+`ferraidd status` with **no pool name** scans and lists every pool found
+(members vs. devices present, whether a daemon answers), useful when you
+don't remember what's assembled. Stop is clean: it drains IO, flushes
+everything, and marks a clean shutdown (next start skips recovery).
+
+**When a disk fails:** ferraid notices fatal IO errors on its own (the
+member is marked `failed`; reads of that vdev are served by reconstruction
+from the survivors; writes to that vdev return errors). You can also fail a
+member administratively, addressing it by name or by an unambiguous GUID
+hex prefix (≥ 8 characters, handy when a name collides or you're reading a
+GUID off `status`):
+
+```sh
+ferraidd fail    tank --disk d1
+ferraidd replace tank --old d1 --new /dev/disk/by-id/ata-NEWDISK
+watch ferraidd status tank      # rebuild progress: cursor/total granules
+ferraidd scrub   tank            # consistency-check the rebuilt array
+```
+
+`replace` swaps in the new device and rebuilds it in the background,
+coexisting with live IO. Works for parity members too.
+
+**After a crash** (power loss, daemon killed): just `start tank` again.
+Recovery reports `clean=false regions=N` and recomputes parity for exactly
+the regions that had writes in flight. Data disks are never modified by
+recovery — whatever your filesystems' journals expect to find is there.
+
+### Growing or shrinking a pool (offline)
+
+`add` and `remove` are **offline-only**: the daemon must not be serving the
+pool (both refuse with "stop the pool first" if it answers a ping on its
+conventional socket).
+
+```sh
+ferraidd add    tank --data /dev/disk/by-id/ata-NEWDISK4
+ferraidd remove tank --disk p1   # only a parity member, or any failed member
+```
+
+**Adding or removing a *data* disk changes N** (the data-disk count), and
+because RS parity coefficients depend on N, **that invalidates every byte of
+existing parity**: both commands mark every parity disk's intent log
+ALL-DIRTY before committing the new config, and the next `start` performs a
+full parity resync (reads every data disk in full) before serving IO —
+budget for that on large arrays. `remove` v1 only drops a parity member or an
+already-failed member outright; removing a healthy data member would orphan
+its contents, so `fail` it first if you accept losing them. A removed
+parity disk still carries its old anchor and parity bytes — wipe it before
+reusing it elsewhere (`ferraidd status` with no pool would otherwise still
+list it as a stale member of `tank`).
+
+### Ejecting a disk
+
+Stop the array (or fail the member), then mount the raw disk anywhere:
+
+```sh
+mount -o ro /dev/disk/by-id/ata-DISK0 /mnt/inspect   # plain XFS, as written
+```
+
+### Operational cautions
+
+These are real, current limitations — the full list with reasoning is in
+[docs/06](docs/06-footguns-and-future-work.md):
+
+- **No silent-corruption attribution.** There are no content checksums:
+  scrub can detect that a stripe is inconsistent but not which member is
+  wrong, and it resolves by trusting the data disks (a silently-corrupt
+  data disk is adopted as truth). Use filesystems with their own checksums
+  (or verify backups) if bit-rot detection matters to you.
+- **`replace` is not persisted until it completes.** If the daemon dies
+  mid-rebuild, restart and re-run `replace` — the config still names the old
+  disk until the rebuild finishes, so a crash mid-rebuild is safe, just
+  restarted from scratch.
+- **Ejected parity disks are not plain-anything.** Data disks stay mostly
+  metadata-free (a small fixed tail reserve), but parity disks carry a
+  ferraid tail region (write-intent log + mirrored config) in addition to
+  positional parity — don't repurpose one without wiping it. Losing a
+  parity disk loses only that disk's own log; the replacement is rebuilt in
+  full regardless.
+- **Kill -9 / crash with mounted filesystems**: mounted XFS on the dead
+  vdevs will shut down with IO errors (expected); unmount them, restart the
+  daemon (devices get *new* ublk ids), remount. Array state recovers cleanly.
+- **`add`/`remove` are offline-only (v1)** and a data-disk change always
+  triggers a full parity resync — there is no incremental grow/shrink yet.
+- Discard/TRIM through vdevs is not supported.
+
+## Running the tests
+
+Three tiers, from seconds to nightly. The complete inventory and a
+copy-pasteable validation walkthrough live in
+[docs/05-simulation-and-testing.md](docs/05-simulation-and-testing.md).
+
+| Command | Where | What |
+|---|---|---|
+| `cargo test` / `just host-test` | any host, seconds | The whole correctness surface under deterministic simulation: unit + property tests, crash-point sweeps, degraded/rebuild/scrub suites, fuzz smoke |
+| `just test` | VM | `cargo test --workspace` (host tests + daemon crates) |
+| `just ci` | VM | fmt + build + test + `clippy -D warnings` |
+| `just conformance` | VM, root | Real filesystems on real ublk devices: mkfs/mount/workload, restart recovery, eject, kill -9 crash recovery, degraded + rebuild, scrub consistency |
+| `just conformance-faults` | VM, root, **nightly** | Device-mapper fault injection (dm-flakey EIO storms, bad-sector tests) |
+| `just fuzz` / `just soak` | host, **nightly** | Deterministic fault-injection fuzzing: random arrays through crash/corrupt/fail-rebuild campaigns with full audits (~200 seeds/s) |
+| `just fuzz-repro <seed>` | host | Bit-identical replay of a failing fuzz seed |
+| `just fuzz-canary` | host | Prove the fuzzer catches a deliberately-introduced write hole |
+
+## Contributing
+
+Start with [docs/README.md](docs/README.md) — it has a reading order.
+Architecture and rationale: [docs/01](docs/01-raid-scheme.md) +
+[docs/02](docs/02-architecture.md). **Before changing anything**, read
+[docs/06-footguns-and-future-work.md](docs/06-footguns-and-future-work.md)
+(load-bearing invariants, plus a ranked list of missing features if you
+want something to pick up).
+
+House rules (enforced by review and, mostly, by the test suite):
+
+- Correctness logic lives in `ferraid-common` and must stay simulation-pure:
+  no `dyn Trait`, no spawning, no wall clock, no `HashMap`-order dependence
+  — this is what lets the fuzzer run thousands of deterministic
+  crash/recovery cycles per minute.
+- Core changes ship with a `ferraid-sim` test; daemon changes ship with a
+  conformance test. Write-path or recovery changes must pass the crash-point
+  sweep (including the `--ignored` exhaustive variant) and a fuzz run.
+- `just ci` must be green (`clippy -D warnings` included).
+- Agent/LLM contributors: see [AGENTS.md](AGENTS.md).
 
 ## Project layout
 
 ```
 ferraid/
-├── Cargo.toml          # workspace root (default-members = core + sim)
-├── justfile            # build recipes (VM tiers + host-test)
-├── DESIGN.md           # architecture reference
-├── PLAN.md             # milestone roadmap
-├── TASKS.md            # live status
-├── lima/
-│   └── ferraid.yaml    # Lima VM definition
+├── Cargo.toml          # workspace (default-members = core + sim → host `cargo test`)
+├── justfile            # build/test/fuzz recipes (host + Lima VM tiers)
+├── docs/               # engineering docs — source of truth
+├── lima/ferraid.yaml   # dev VM definition
 └── crates/
-    ├── ferraid-common/ # pure core library (host-buildable)
-    ├── ferraid-sim/    # deterministic simulator + fuzz harness (host)
-    ├── ferraidd/       # Linux ublk daemon
-    └── ferraid-test/   # VM conformance harness
+    ├── ferraid-common/ # pure core: parity, intent log, array engine
+    ├── ferraid-sim/    # deterministic simulator + fault-injection fuzzer
+    ├── ferraidd/       # the daemon: ublk devices, io_uring, CLI
+    └── ferraid-test/   # VM conformance harness (real filesystems, root)
 ```

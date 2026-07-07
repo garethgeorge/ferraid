@@ -1,7 +1,9 @@
-//! Array conformance test rig: build a complete, throwaway ferraid array under
-//! `/var/tmp` (backing files + SSD metadata + JSON config), format it with
-//! [`create_cmd::create_array`], and start/stop it through
-//! [`array_target::start_array`].
+//! Array conformance test rig: build a complete, throwaway ferraid pool under
+//! `/var/tmp` (backing files carrying their own on-disk identity), format it
+//! with [`create_cmd::format_pool`], and start/stop it through
+//! [`array_target::start_array`] with an explicit device list — exactly what
+//! `ferraidd create <pool>` / `ferraidd start <pool> --device ...` do. Rig
+//! pools are always named "rig".
 //!
 //! The rig owns its scratch directory: backing files survive an intentional
 //! stop/restart within a single test (only the `ArrayHandle` is torn down by
@@ -12,32 +14,66 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ferraid_common::config::{ArrayConfig, DiskSpec, VerifyModeCfg};
-use ferraid_common::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
+use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_common::meta::Guid;
+use ferraid_common::meta_region::{DATA_META_BYTES, MetaGeometry, MetaParams};
 use ferraidd::array_target::{self, ArrayHandle};
 use ferraidd::create_cmd;
+
+/// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB, and
+/// `MetaGeometry` requires a parity disk to keep at least one region of
+/// usable space below its tail metadata region — far larger than the
+/// MiB-scale disks conformance tests use. 64 MiB (the pre-M2 default) keeps
+/// rig arrays small while still exercising multi-region intent tracking.
+pub const RIG_REGION_SIZE: u64 = 64 << 20;
+
+/// Parity backing-file length for a given parity cover: `pcover` plus the
+/// production tail metadata reserve (`MetaParams::default()` comes to ~5 MiB
+/// at this scale; start at +8 MiB and let `MetaGeometry` confirm the length
+/// actually leaves `pcover` usable bytes).
+pub fn parity_backing_len(pcover: u64, region_size: u64) -> u64 {
+    let mut len = pcover + (8 << 20);
+    loop {
+        if let Ok(g) = MetaGeometry::parity(len, region_size, MetaParams::default())
+            && g.usable() >= pcover
+        {
+            return len;
+        }
+        len += 1 << 20;
+    }
+}
+
+/// Data backing-file length for a desired USABLE (vdev-visible) size: the
+/// usable area plus the fixed 64 MiB tail metadata reserve every data disk
+/// now carries (anchor + config slots).
+pub fn data_backing_len(usable: u64) -> u64 {
+    usable + DATA_META_BYTES
+}
 
 /// A formatted, ready-to-start throwaway array plus the paths needed to inspect
 /// or eject its members afterwards.
 pub struct ArrayRig {
-    /// Owns the scratch directory; its `Drop` removes every backing/metadata
-    /// file. Held (not `_`-discarded at construction) so cleanup runs on rig
+    /// Owns the scratch directory; its `Drop` removes every backing file.
+    /// Held (not `_`-discarded at construction) so cleanup runs on rig
     /// drop, after any `ArrayHandle` has been stopped.
     _dir: tempfile::TempDir,
-    /// The array configuration this rig created and formatted.
-    pub config: ArrayConfig,
-    /// Path to the saved JSON config (what `ferraidd start --config` consumes).
-    pub config_path: PathBuf,
-    /// Backing file for each data disk, in config order.
+    /// The pool's array GUID (from the format report).
+    pub array_guid: Guid,
+    /// Backing file for each data disk, in member order (d0, d1, ...).
     pub data_paths: Vec<PathBuf>,
-    /// Backing file for each parity disk, in config order.
+    /// Backing file for each parity disk, in member order (p0, p1, ...).
     pub parity_paths: Vec<PathBuf>,
+    /// Control socket path for child-daemon runs (`ferraidd start --socket`).
+    pub socket: PathBuf,
 }
 
 impl ArrayRig {
-    /// Build and format an array with the given data-disk byte sizes and
-    /// `parity_count` parity disks. Each parity disk is sized to the largest
-    /// data disk rounded up to a granule (the minimum `create_array` accepts).
+    /// Build and format an array whose data vdevs expose the given USABLE
+    /// byte sizes, with `parity_count` parity disks. Each data backing file
+    /// is the usable size plus the 64 MiB tail metadata reserve; each parity
+    /// disk is sized to the largest usable data length rounded up to a
+    /// granule PLUS the tail metadata reserve that holds the disk's own
+    /// write-intent log (the minimum `format_pool` accepts).
     pub fn create(data_sizes: &[u64], parity_count: usize) -> Result<Self> {
         anyhow::ensure!(!data_sizes.is_empty(), "rig needs at least one data disk");
         anyhow::ensure!(parity_count >= 1, "rig needs at least one parity disk");
@@ -49,79 +85,85 @@ impl ArrayRig {
             .tempdir_in("/var/tmp")
             .context("create array scratch dir under /var/tmp")?;
 
-        // Data backing files.
+        // Data backing files: usable size + the fixed tail reserve.
         let mut data_paths = Vec::with_capacity(data_sizes.len());
-        let mut data_specs = Vec::with_capacity(data_sizes.len());
         for (i, &size) in data_sizes.iter().enumerate() {
             let p = dir.path().join(format!("data{i}.img"));
-            create_sized_file(&p, size).with_context(|| format!("create data disk {i}"))?;
-            data_specs.push(DiskSpec::new(i.to_string(), &p));
+            create_sized_file(&p, data_backing_len(size))
+                .with_context(|| format!("create data disk {i}"))?;
             data_paths.push(p);
         }
 
-        // Parity as large as the biggest data disk, granule-aligned.
+        // Parity must cover the biggest USABLE data length (granule-aligned)
+        // PLUS its own tail metadata region (which carries that disk's
+        // intent log).
         let max_data = data_sizes.iter().copied().max().unwrap_or(0);
-        let parity_size = max_data
+        let pcover = max_data
             .div_ceil(DEFAULT_GRANULE_SIZE)
             .max(1)
             .saturating_mul(DEFAULT_GRANULE_SIZE);
+        let parity_size = parity_backing_len(pcover, RIG_REGION_SIZE);
         let mut parity_paths = Vec::with_capacity(parity_count);
-        let mut parity_specs = Vec::with_capacity(parity_count);
         for i in 0..parity_count {
             let p = dir.path().join(format!("parity{i}.img"));
             create_sized_file(&p, parity_size)
                 .with_context(|| format!("create parity disk {i}"))?;
-            parity_specs.push(DiskSpec::new(format!("p{i}"), &p));
             parity_paths.push(p);
         }
 
-        let config = ArrayConfig {
-            array_uuid: create_cmd::generate_uuid(),
-            array_name: "rig".to_string(),
-            granule_size: DEFAULT_GRANULE_SIZE,
-            region_size: DEFAULT_REGION_SIZE,
-            verify: VerifyModeCfg::default(),
-            data_disks: data_specs,
-            parity_disks: parity_specs,
-            blocksum_path: dir.path().join("blocksum.bin"),
-            intent_path: dir.path().join("intent.bin"),
-            control_socket: dir.path().join("ctl.sock"),
-        };
-        config
-            .validate()
-            .map_err(|e| anyhow::anyhow!("rig config invalid: {e}"))?;
+        // Format the pool: anchors + mirrored config on every member, and
+        // each parity disk's tail intent log (writes nothing to the data
+        // AREAS). This marks EVERY intent region dirty, so the FIRST `start`
+        // performs the initial parity sync (boots was_clean=false with
+        // recovered_regions == regions_to_sync); only subsequent clean
+        // restarts boot clean. Members are named d0, d1, ... / p0, p1, ...
+        let report = create_cmd::format_pool(
+            "rig",
+            &data_paths,
+            &parity_paths,
+            DEFAULT_GRANULE_SIZE,
+            RIG_REGION_SIZE,
+        )
+        .context("format_pool (stamp identity + format metadata)")?;
 
-        let config_path = dir.path().join("config.json");
-        config.save(&config_path).context("save rig config")?;
-
-        // Format the SSD metadata (writes nothing to the data disks).
-        create_cmd::create_array(&config_path).context("create_array (format metadata)")?;
-
+        let socket = dir.path().join("ctl.sock");
         Ok(Self {
             _dir: dir,
-            config,
-            config_path,
+            array_guid: report.array_guid,
             data_paths,
             parity_paths,
+            socket,
         })
     }
 
-    /// Convenience: data-disk sizes given in MiB.
+    /// Convenience: usable data-disk sizes given in MiB.
     pub fn create_mb(data_mb: &[u64], parity_count: usize) -> Result<Self> {
         let sizes: Vec<u64> = data_mb.iter().map(|m| m << 20).collect();
         Self::create(&sizes, parity_count)
+    }
+
+    /// Every member device path, data disks then parity disks — what
+    /// `ferraidd start rig --device ...` (and [`start`](Self::start))
+    /// consume.
+    pub fn device_paths(&self) -> Vec<PathBuf> {
+        self.data_paths
+            .iter()
+            .chain(self.parity_paths.iter())
+            .cloned()
+            .collect()
     }
 
     /// Assemble and start the array in-process (runs crash recovery first).
     /// The returned [`ArrayHandle`]'s `stop` performs a clean shutdown; its
     /// `Drop` tears the ublk devices down regardless.
     pub fn start(&self) -> Result<ArrayHandle> {
-        array_target::start_array(&self.config)
+        array_target::start_array(&self.device_paths())
     }
 
-    /// The control socket path the daemon binds (for child-process IPC checks).
+    /// The control socket path for child-daemon runs (for IPC checks; the
+    /// in-process [`start`](Self::start) does not serve RPC).
     pub fn control_socket(&self) -> &Path {
-        &self.config.control_socket
+        &self.socket
     }
 
     /// The backing file behind data disk `i` (for eject / direct inspection).
@@ -129,9 +171,9 @@ impl ArrayRig {
         &self.data_paths[i]
     }
 
-    /// Create a fresh, zeroed spare backing file the size of data disk `i`
-    /// (for `replace`). It lives in the rig's scratch dir so it is removed on
-    /// rig drop. Returns its path.
+    /// Create a fresh, zeroed spare backing file the size of data disk `i`'s
+    /// backing file (usable + tail reserve, for `replace`). It lives in the
+    /// rig's scratch dir so it is removed on rig drop. Returns its path.
     pub fn make_spare(&self, like_data: usize) -> Result<PathBuf> {
         let size = std::fs::metadata(&self.data_paths[like_data])
             .with_context(|| format!("stat data backing {like_data}"))?
@@ -144,7 +186,7 @@ impl ArrayRig {
 }
 
 /// Create (or truncate) a regular file and size it to exactly `len` bytes.
-fn create_sized_file(path: &Path, len: u64) -> Result<()> {
+pub fn create_sized_file(path: &Path, len: u64) -> Result<()> {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

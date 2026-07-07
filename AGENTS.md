@@ -1,19 +1,33 @@
 # Ferraid — Agent & Contributor Guide
 
 Ferraid is a userspace parity RAID on Linux ublk: each data disk is passed
-through 1:1 as its own ublk device (plain XFS, zero ferraid metadata), with
-redundancy in daemon-internal positional-parity disks and XXH3-128 blocksums +
-a write-intent log on SSDs.
+through 1:1 as its own ublk device (plain XFS, zero ferraid metadata in the
+mounted area), with redundancy in daemon-internal positional-parity disks.
+Every member disk carries a write-once identity anchor plus a mirrored copy
+of the array's config document in a reserved tail metadata region — there is
+no host config file of any kind; parity disks additionally carry their own
+write-intent log there (no SSD or separate metadata device). The CLI is
+pool-oriented (`ferraidd create <pool> --data ... --parity ...`, `start
+<pool>`, ...); see the root `README.md`. Trust model: data disks are always
+ground truth (no content hashes); scrub rewrites parity from data on
+inconsistency.
 
 ## Where truth lives
 
-- **DESIGN.md** — the stable architecture reference. Read it first.
-- **PLAN.md** — the milestone roadmap and locked decisions.
-- **TASKS.md** — live status. **Only the orchestrating session updates TASKS.md**;
-  worker agents do not edit it.
+- **`.claude/skills/`** — procedural skills for common tasks. Start every
+  session with `ferraid-onboarding` (it routes tasks to the right skill and
+  defines all jargon); the others cover validation, fuzz debugging, core /
+  daemon / format changes, VM conformance, and roadmap design briefs.
 
-Keep this file and DESIGN.md current when you change a module interface or add a
-crate.
+- **[docs/](docs/README.md)** — the engineering docs are the source of truth:
+  RAID scheme + correctness contracts (01), architecture/interfaces (02),
+  libublk/IO layer (03), on-disk formats (04), simulation & test guide (05),
+  and — read before changing anything — footguns/invariants/future work (06).
+- The former root `DESIGN.md` / `PLAN.md` / `TASKS.md` were removed; their
+  text is preserved in git history.
+
+Keep this file and the relevant `docs/` page current when you change a module
+interface, a format, or add a crate.
 
 ## Build & test by tier
 
@@ -46,7 +60,7 @@ workspace `default-members`; VM recipes use `--workspace`.
 ## Crate ownership map
 
 - `ferraid-common` — pure core library: `BlockDev`/`AlignedBuf`, layout, parity,
-  blocksums, intent log, arbitration, recovery, scrub, array orchestrator.
+  intent log, recovery, scrub, array orchestrator.
 - `ferraid-sim` — host-only deterministic simulator + fuzz harness (`SimDev`,
   `SimExecutor`, workloads, oracle).
 - `ferraidd` — Linux ublk shell: pass-through target, same-ring `BlockDev`,

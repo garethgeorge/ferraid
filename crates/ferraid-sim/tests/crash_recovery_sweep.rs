@@ -11,22 +11,19 @@
 //!    either its payload or untouched zeros (lanes are written at most once)
 //! 2. **parity** — data ⊕ parity form a valid codeword at every granule
 //!    position (recovery must close every write hole)
-//! 3. **blocksums** — every stored hash matches durable content; UNKNOWN
-//!    implies never-written (all-zero) content
-//! 4. **termination** — recovery completes within a step budget, and a
+//! 3. **termination** — recovery completes within a step budget, and a
 //!    second crash *during* recovery followed by another recovery still
 //!    converges (idempotence)
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, VerifyMode};
+use ferraid_common::array::ArrayCore;
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::blocksum::{
-    BlocksumParams, BlocksumStore, DiskRef, HASH_UNKNOWN, hash_granule,
-};
-use ferraid_common::intent::{IntentLog, IntentParams};
+use ferraid_common::dev_adapters::WindowedDev;
+use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_common::parity::ParityCode;
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -37,9 +34,70 @@ const REGION: u64 = 64 * 1024;
 const TASKS: usize = 2;
 const LANE: u64 = GRANULE / TASKS as u64; // 8 KiB, one write per (task, vdev, granule)
 const RECOVERY_BUDGET: u64 = 500_000;
+const UUID: [u8; 16] = [9u8; 16];
+
+/// All members are windowed views over `SimDev`s (mirroring production):
+/// data = zero-based full window; parity = the usable prefix of a disk whose
+/// tail metadata window carries that disk's own intent log. A power cut
+/// therefore tears parity data and its own log together.
+type Wdev = WindowedDev<SimDev>;
 
 fn granules(len: u64) -> u64 {
     len.div_ceil(GRANULE)
+}
+
+fn pcover(data_lens: &[u64]) -> u64 {
+    granules(data_lens.iter().copied().max().unwrap()) * GRANULE
+}
+
+/// Sim-scale tail-metadata params (production uses `MetaParams::default()`).
+fn small_meta() -> MetaParams {
+    MetaParams {
+        config_slot_bytes: 4096,
+        headroom: 0,
+        align: 4096,
+    }
+}
+
+/// Smallest parity SimDev length whose tail geometry leaves >= `pcover`
+/// usable parity bytes (converges immediately at sim scale).
+fn parity_dev_len(pcover: u64) -> u64 {
+    let mut len = pcover + 8 * 4096;
+    loop {
+        if let Ok(g) = MetaGeometry::parity(len, REGION, small_meta())
+            && g.usable() >= pcover
+        {
+            return len;
+        }
+        len += 4096;
+    }
+}
+
+/// The parity-data member view of one parity SimDev.
+fn parity_member(dev: &SimDev) -> Wdev {
+    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+    geom.parity_data(dev.clone()).unwrap()
+}
+
+/// Reopen one parity disk's own intent log, mirroring the daemon's open
+/// path: no valid header (torn beyond both A/B slots) => recreate ALL-DIRTY
+/// (full recovery for that disk — the safe direction).
+async fn open_or_recreate_intent(dev: &SimDev, pcover: u64) -> IntentLog<Wdev> {
+    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+    let window = geom.intent_window(dev.clone()).unwrap();
+    match IntentLog::open(window).await {
+        Ok(log) => log,
+        Err(IntentError::NoValidHeader) => {
+            let window = geom.intent_window(dev.clone()).unwrap();
+            let rc = pcover.div_ceil(REGION);
+            let log = IntentLog::create(window, IntentParams::new(UUID, REGION, rc))
+                .await
+                .expect("recreate intent");
+            log.mark_dirty(0..rc).await.expect("mark all dirty");
+            log
+        }
+        Err(e) => panic!("reopen intent: {e}"),
+    }
 }
 
 #[derive(Clone)]
@@ -58,11 +116,9 @@ enum Event {
 }
 
 struct Rig {
-    core: Rc<ArrayCore<SimDev>>,
+    core: Rc<ArrayCore<Wdev>>,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
-    ssd_sums: SimDev,
-    ssd_intent: SimDev,
 }
 
 async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
@@ -74,59 +130,33 @@ async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
         .enumerate()
         .map(|(i, &l)| SimDev::new(l, substream(master, &format!("data{i}"))))
         .collect();
-    let max_len = data_lens.iter().copied().max().unwrap();
-    let pcover = granules(max_len) * GRANULE;
+    let pc = pcover(data_lens);
     let parity: Vec<SimDev> = (0..n_parity)
-        .map(|j| SimDev::new(pcover, substream(master, &format!("parity{j}"))))
+        .map(|j| SimDev::new(parity_dev_len(pc), substream(master, &format!("parity{j}"))))
         .collect();
 
-    let total_granules: u64 =
-        data_lens.iter().map(|&l| granules(l)).sum::<u64>() + n_parity as u64 * granules(pcover);
-    let ssd_sums = SimDev::new((16 + total_granules) * 4096, substream(master, "ssd-sums"));
-    let ssd_intent = SimDev::new(64 * 4096, substream(master, "ssd-intent"));
-
-    let mut disks = Vec::new();
-    for (i, &l) in data_lens.iter().enumerate() {
-        disks.push((DiskRef::Data(i as u32), granules(l)));
+    // One clean intent log per parity disk, in its own tail window.
+    // `IntentLog::create` flushes, so creation is durable before the sweep
+    // starts cutting power (as `ferraid create` fsyncs at format time).
+    let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+        let window = geom.intent_window(dev.clone()).unwrap();
+        let log = IntentLog::create(window, IntentParams::new(UUID, REGION, pc.div_ceil(REGION)))
+            .await
+            .unwrap();
+        intents.push(log);
     }
-    for j in 0..n_parity {
-        disks.push((DiskRef::Parity(j), granules(pcover)));
-    }
-    let sums = BlocksumStore::create(
-        ssd_sums.clone(),
-        BlocksumParams::new([9u8; 16], master ^ 0x5eed, GRANULE, disks),
-    )
-    .await
-    .unwrap();
-    let intent = IntentLog::create(
-        ssd_intent.clone(),
-        IntentParams::new([9u8; 16], REGION, pcover.div_ceil(REGION)),
-    )
-    .await
-    .unwrap();
 
-    // Creation must be durable before the sweep starts cutting power (in
-    // production `ferraid create` fsyncs at format time).
-    ssd_sums.flush().await.unwrap();
-    ssd_intent.flush().await.unwrap();
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+        .collect();
+    let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
 
-    let core = ArrayCore::new(
-        layout,
-        data.clone(),
-        parity.clone(),
-        sums,
-        intent,
-        VerifyMode::Off,
-    )
-    .unwrap();
+    let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
 
-    Rig {
-        core,
-        data,
-        parity,
-        ssd_sums,
-        ssd_intent,
-    }
+    Rig { core, data, parity }
 }
 
 /// Deterministic per-task op plans: unique (vdev, granule) pairs per task,
@@ -274,29 +304,43 @@ fn committed_ops(events: &[Event], ops: &[OpRec]) -> Vec<usize> {
     committed
 }
 
-struct Recovered {
-    core: Rc<ArrayCore<SimDev>>,
+/// Reassemble the array from the (post-crash) devices: reopen each parity
+/// disk's own intent log (recreating all-dirty on a destroyed header) and
+/// build the core.
+async fn reopen_core(
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+    data_lens: &[u64],
+    n_parity: u32,
+) -> Rc<ArrayCore<Wdev>> {
+    let pc = pcover(data_lens);
+    let mut intents = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        intents.push(open_or_recreate_intent(dev, pc).await);
+    }
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+        .collect();
+    let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
+    let layout = ArrayLayout::new(GRANULE, REGION, data_lens.len() as u32, n_parity).unwrap();
+    ArrayCore::new(layout, data_members, parity_members, intents).unwrap()
 }
 
-/// Reopen the stores from the (post-crash) devices and run recovery to
+/// Reopen the intent logs from the (post-crash) devices and run recovery to
 /// completion within the budget.
-fn reopen_and_recover(seed: u64, rig: &Rig, data_lens: &[u64], n_parity: u32) -> Recovered {
+fn reopen_and_recover(seed: u64, rig: &Rig, data_lens: &[u64], n_parity: u32) {
     let mut exe = SimExecutor::from_seed(seed);
-    let out: Rc<RefCell<Option<Rc<ArrayCore<SimDev>>>>> = Rc::new(RefCell::new(None));
+    let out: Rc<RefCell<Option<()>>> = Rc::new(RefCell::new(None));
     {
-        let ssd_sums = rig.ssd_sums.clone();
-        let ssd_intent = rig.ssd_intent.clone();
         let data = rig.data.clone();
         let parity = rig.parity.clone();
-        let n_data = data_lens.len() as u32;
+        let dl = data_lens.to_vec();
         let out = out.clone();
         exe.spawn(async move {
-            let sums = BlocksumStore::open(ssd_sums).await.expect("reopen sums");
-            let intent = IntentLog::open(ssd_intent).await.expect("reopen intent");
-            let layout = ArrayLayout::new(GRANULE, REGION, n_data, n_parity).unwrap();
-            let core = ArrayCore::new(layout, data, parity, sums, intent, VerifyMode::Off).unwrap();
+            let core = reopen_core(data, parity, &dl, n_parity).await;
             core.recover().await.expect("recover");
-            *out.borrow_mut() = Some(core);
+            *out.borrow_mut() = Some(());
         });
     }
     let done = {
@@ -308,16 +352,16 @@ fn reopen_and_recover(seed: u64, rig: &Rig, data_lens: &[u64], n_parity: u32) ->
         matches!(res, RunOutcome::PredicateMet),
         "recovery did not terminate within budget: {res:?}"
     );
-    let core = out.borrow_mut().take().unwrap();
-    Recovered { core }
 }
 
-/// Audit the durable state after recovery against all invariants.
-fn audit(rig: &Rig, recovered: &Recovered, data_lens: &[u64], n_parity: u32, ctx: &str) {
+/// Audit the durable state after recovery against the parity invariant.
+/// Parity bytes are audited over [0, pcover) only — everything above the
+/// usable prefix is the disk's tail metadata window, not parity.
+fn audit(rig: &Rig, data_lens: &[u64], n_parity: u32, ctx: &str) {
     let dsnaps: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
     let psnaps: Vec<Vec<u8>> = rig.parity.iter().map(|p| p.durable_snapshot()).collect();
     let gsize = GRANULE as usize;
-    let pcover = psnaps[0].len();
+    let pcover = pcover(data_lens) as usize;
 
     // Invariant 2: parity codeword everywhere.
     let mut code = ParityCode::new(data_lens.len(), n_parity as usize).unwrap();
@@ -345,76 +389,6 @@ fn audit(rig: &Rig, recovered: &Recovered, data_lens: &[u64], n_parity: u32, ctx
                 "{ctx}: write hole — parity inconsistent at granule {gpos}, parity {j}"
             );
         }
-    }
-
-    // Invariant 3: blocksums (driven through the recovered core's store).
-    let mut exe = SimExecutor::from_seed(0x0b5e55);
-    let ok = Rc::new(RefCell::new(false));
-    {
-        let core = recovered.core.clone();
-        let dsnaps = dsnaps.clone();
-        let psnaps = psnaps.clone();
-        let dl = data_lens.to_vec();
-        let ok_task = ok.clone();
-        let ctx_task = ctx.to_string();
-        exe.spawn(async move {
-            let ctx = ctx_task;
-            let seed = core.blocksums().params().array_seed();
-            for (i, snap) in dsnaps.iter().enumerate() {
-                for g in 0..granules(dl[i]) {
-                    let gs = (g * GRANULE) as usize;
-                    let mut content = vec![0u8; GRANULE as usize];
-                    let n = (snap.len() - gs).min(GRANULE as usize);
-                    content[..n].copy_from_slice(&snap[gs..gs + n]);
-                    let stored = core
-                        .blocksums()
-                        .get(DiskRef::Data(i as u32), g)
-                        .await
-                        .expect("get");
-                    if stored == HASH_UNKNOWN {
-                        assert!(
-                            content.iter().all(|&b| b == 0),
-                            "{ctx}: data {i} granule {g}: UNKNOWN but non-zero"
-                        );
-                    } else {
-                        assert_eq!(
-                            hash_granule(seed, &content),
-                            stored,
-                            "{ctx}: data {i} granule {g}: hash mismatch"
-                        );
-                    }
-                }
-            }
-            for (j, snap) in psnaps.iter().enumerate() {
-                for g in 0..(snap.len() as u64 / GRANULE) {
-                    let gs = (g * GRANULE) as usize;
-                    let stored = core
-                        .blocksums()
-                        .get(DiskRef::Parity(j as u32), g)
-                        .await
-                        .expect("get");
-                    if stored == HASH_UNKNOWN {
-                        assert!(
-                            snap[gs..gs + GRANULE as usize].iter().all(|&b| b == 0),
-                            "{ctx}: parity {j} granule {g}: UNKNOWN but non-zero"
-                        );
-                    } else {
-                        assert_eq!(
-                            hash_granule(seed, &snap[gs..gs + GRANULE as usize]),
-                            stored,
-                            "{ctx}: parity {j} granule {g}: hash mismatch"
-                        );
-                    }
-                }
-            }
-            *ok_task.borrow_mut() = true;
-        });
-        let ok2 = ok.clone();
-        let res = exe.run_until(move || *ok2.borrow(), RECOVERY_BUDGET);
-        assert!(
-            matches!(res, RunOutcome::PredicateMet),
-            "{ctx}: audit stalled"
-        );
     }
 }
 
@@ -477,30 +451,23 @@ fn crash_at(
     let events = st.events.borrow().clone();
 
     // Power cut: every device loses a random subset of its volatile cache.
+    // Each parity disk's intent log is torn together with its parity data.
     for d in st.rig.data.iter().chain(st.rig.parity.iter()) {
         d.power_cut();
     }
-    st.rig.ssd_sums.power_cut();
-    st.rig.ssd_intent.power_cut();
     st.exe.clear_tasks();
     drop(st.exe);
 
     let ctx = format!("k={k}");
-    let recovered = if let Some(j) = recovery_crash_step {
+    if let Some(j) = recovery_crash_step {
         // Crash again mid-recovery, then recover fully (idempotence).
         let mut exe = SimExecutor::from_seed(master ^ 0xdead ^ k);
         {
-            let ssd_sums = st.rig.ssd_sums.clone();
-            let ssd_intent = st.rig.ssd_intent.clone();
             let data = st.rig.data.clone();
             let parity = st.rig.parity.clone();
-            let n_data = data_lens.len() as u32;
+            let dl = data_lens.to_vec();
             exe.spawn(async move {
-                let sums = BlocksumStore::open(ssd_sums).await.expect("reopen sums");
-                let intent = IntentLog::open(ssd_intent).await.expect("reopen intent");
-                let layout = ArrayLayout::new(GRANULE, REGION, n_data, n_parity).unwrap();
-                let core =
-                    ArrayCore::new(layout, data, parity, sums, intent, VerifyMode::Off).unwrap();
+                let core = reopen_core(data, parity, &dl, n_parity).await;
                 core.recover().await.expect("recover");
             });
         }
@@ -508,16 +475,12 @@ fn crash_at(
         for d in st.rig.data.iter().chain(st.rig.parity.iter()) {
             d.power_cut();
         }
-        st.rig.ssd_sums.power_cut();
-        st.rig.ssd_intent.power_cut();
         exe.clear_tasks();
         drop(exe);
-        reopen_and_recover(master ^ 0xbeef ^ k, &st.rig, data_lens, n_parity)
-    } else {
-        reopen_and_recover(master ^ 0xbeef ^ k, &st.rig, data_lens, n_parity)
-    };
+    }
+    reopen_and_recover(master ^ 0xbeef ^ k, &st.rig, data_lens, n_parity);
 
-    audit(&st.rig, &recovered, data_lens, n_parity, &ctx);
+    audit(&st.rig, data_lens, n_parity, &ctx);
     audit_durability(&st.rig, &st.ops, &events, &ctx);
 }
 
@@ -530,7 +493,12 @@ fn crash_sweep_xor_sampled() {
     let master = 0xc4a5;
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
-    assert!(total > 200, "workload too small to be a meaningful sweep");
+    // Floor re-baselined after blocksum removal: writes no longer do hash
+    // puts, so the same workload takes fewer executor steps (~192 today).
+    assert!(
+        total > 150,
+        "workload too small to be a meaningful sweep: {total}"
+    );
     let mut k = 0;
     while k <= total {
         crash_at(master, &lens, 1, 12, k, None);

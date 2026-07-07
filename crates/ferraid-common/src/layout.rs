@@ -5,12 +5,13 @@
 //! data disk. There is no striping to compute. What remains is bookkeeping
 //! for the two fixed-size units the array is quantized into:
 //!
-//! - **granule** — the unit an XXH3-128 blocksum covers (default 64 KiB). Any
-//!   write narrower than a granule must re-read the rest of the granule to
-//!   recompute its hash.
+//! - **granule** — the stripe-lock granularity and the step unit for
+//!   background sweeps (recovery, rebuild, scrub). Default 64 KiB. Parity is
+//!   bytewise, so granules never affect parity math — they bound how much
+//!   work one lock acquisition / one resumable step covers.
 //! - **region** — the write-intent dirty-region unit (default 64 MiB). A
-//!   region is marked dirty before a write into it lands and cleared once the
-//!   write's data, parity, and blocksums are durable.
+//!   region is marked dirty before a write into it lands and cleared once
+//!   the write's data and parity are durable.
 //!
 //! Every method here is pure integer arithmetic; ranges are returned as
 //! [`Range<u64>`] so callers iterate them without allocating.
@@ -19,11 +20,18 @@ use std::ops::Range;
 
 use crate::blockdev::BLOCK_ALIGN;
 
-/// Default granule size (64 KiB): the XXH3-128 blocksum unit.
+/// Default granule size (64 KiB): the stripe-lock / background-step unit.
 pub const DEFAULT_GRANULE_SIZE: u64 = 64 * 1024;
 
-/// Default region size (64 MiB): the write-intent dirty-region unit.
-pub const DEFAULT_REGION_SIZE: u64 = 64 * 1024 * 1024;
+/// Default region size (1 GiB): the write-intent dirty-region unit.
+///
+/// Sized for spinning rust: each clean→dirty transition costs a seek to the
+/// parity disk's tail metadata region + a page write + fsync, so bigger
+/// regions (plus the dwell before lazy clearing) directly bound how often
+/// the head is pulled away from the parity write stream. Recovery reads
+/// `region_size × data disks` per dirty region — seconds per region, still
+/// nowhere near a full-disk scan.
+pub const DEFAULT_REGION_SIZE: u64 = 1 << 30;
 
 /// Why an [`ArrayLayout`] failed validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,22 +250,6 @@ impl ArrayLayout {
         span_indices(offset, len, self.region_size)
     }
 
-    // ---- span expansion -------------------------------------------------
-
-    /// Expand the byte span `[offset, offset + len)` outward to granule
-    /// boundaries — the range that must be read to recompute the blocksums of
-    /// every granule the span touches (read-modify-rehash). Empty when
-    /// `len == 0`.
-    pub fn expand_to_granule(&self, offset: u64, len: u64) -> Range<u64> {
-        if len == 0 {
-            let start = self.align_down_granule(offset);
-            return start..start;
-        }
-        let start = self.align_down_granule(offset);
-        let end = self.align_up_granule(offset + len);
-        start..end
-    }
-
     // ---- alignment against the granule ----------------------------------
 
     /// Round `offset` down to a granule boundary.
@@ -319,11 +311,11 @@ mod tests {
     fn defaults_are_valid() {
         let l = ArrayLayout::with_defaults(8, 2).unwrap();
         assert_eq!(l.granule_size(), 65536);
-        assert_eq!(l.region_size(), 64 * 1024 * 1024);
+        assert_eq!(l.region_size(), 1 << 30);
         assert_eq!(l.num_data(), 8);
         assert_eq!(l.num_parity(), 2);
         assert_eq!(l.total_disks(), 10);
-        assert_eq!(l.granules_per_region(), 1024);
+        assert_eq!(l.granules_per_region(), 16384);
     }
 
     #[test]
@@ -457,30 +449,6 @@ mod tests {
         let l = layout();
         let touched: Vec<u64> = l.granule_indices(4096, 8193).collect();
         assert_eq!(touched, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn expand_to_granule_span() {
-        let l = layout();
-        // aligned, single granule -> unchanged
-        assert_eq!(l.expand_to_granule(0, 4096), 0..4096);
-        // sub-granule tail in the middle -> grows to full granule
-        assert_eq!(l.expand_to_granule(100, 200), 0..4096);
-        // crosses into granule 1 -> covers both granules fully
-        assert_eq!(l.expand_to_granule(4000, 200), 0..8192);
-        // partial tail granule: 4096..12290 -> expands to 4096..12288+?
-        assert_eq!(l.expand_to_granule(4096, 8194), 4096..12288 + 4096);
-        // already granule-aligned start and length
-        assert_eq!(l.expand_to_granule(8192, 4096), 8192..12288);
-    }
-
-    #[test]
-    fn expand_to_granule_empty() {
-        let l = layout();
-        let r = l.expand_to_granule(5000, 0);
-        assert!(r.is_empty());
-        // anchored at the containing granule's start
-        assert_eq!(r, 4096..4096);
     }
 
     #[test]

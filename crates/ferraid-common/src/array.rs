@@ -1,38 +1,55 @@
 //! The array core: multi-device write orchestration.
 //!
 //! One `ArrayCore` owns N data devices (each exposed 1:1 as a virtual
-//! device), P parity devices, the parity code, the blocksum store, and the
+//! device), P parity devices, the parity code, the write-intent log, and the
 //! stripe-range lock table. All methods take `&self` and are driven
 //! cooperatively on a single thread (the coordinator in production, the
 //! deterministic executor in simulation); interior mutability is `RefCell`
 //! and no borrow is held across an await.
 //!
+//! ## Trust model (UNRAID-style)
+//!
+//! Data disks are always ground truth. There are no per-granule content
+//! hashes: silent corruption is *detectable* (parity inconsistency, found by
+//! scrub) but not *attributable* — scrub trusts the data disks and rewrites
+//! parity to match them. Reconstruction (degraded reads, rebuild) is repair
+//! of *known* erasures (failed members) and is exact whenever the survivors
+//! are intact; it cannot detect a silently-corrupt survivor. What the design
+//! still guarantees absolutely: the write hole is closed (intent log), and
+//! an unclean shutdown recovers by recomputing only the dirty regions —
+//! never a full-disk scan.
+//!
 //! ## Write path (RMW)
 //! For a write to vdev `i` at `[off, off+len)`:
 //! 1. lock the covered granule range (stripe lock — serializes against
 //!    writes to the same granules on *any* vdev, which share parity bytes)
-//! 2. read old data over the granule-aligned expansion (needed both for the
-//!    parity delta and to re-hash partially-covered granules)
-//! 3. read old parity over the expansion from every parity device
+//! 2. durably mark the covered regions dirty in the intent log
+//! 3. read old data and old parity over the exact write range
 //! 4. `delta = old ⊕ new`; per-parity delta via linear RS; patch buffers
-//! 5. write new data (exact range) and new parity (exact range)
-//! 6. update blocksums for every touched granule on the data disk and all
-//!    parity disks (RAM cache; persisted at settle/flush-dirty time)
-//! 7. return (ack) — durability is `flush`'s job
+//! 5. write new data and new parity (exact range)
+//! 6. return (ack) — durability is `flush`'s job
 //!
 //! ## Zero-extension convention
-//! Parity and granule hashes are defined over granule-aligned content. A
-//! data disk whose length is not granule-aligned contributes implicit zeros
-//! from its end to the granule boundary; parity devices must cover
-//! `align_up(max data len, granule)`. Scrub/recovery must apply the same
-//! convention when re-hashing tail granules.
+//! Parity is defined over granule-aligned content. A data disk whose length
+//! is not granule-aligned (or which is shorter than the longest data disk)
+//! contributes implicit zeros up to `parity_cover`; parity devices must
+//! cover `align_up(max data len, granule)`. Recovery, reconstruction, and
+//! scrub must apply the same convention.
+//!
+//! ## Initial sync
+//! Freshly-created arrays have never-synced parity, and nothing else in the
+//! format records that. The formatter therefore marks EVERY region dirty at
+//! create time; the first `recover()` performs the initial parity sync using
+//! the ordinary dirty-region machinery. Never skip this: without it, a
+//! degraded read of never-written space would "reconstruct" garbage.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError};
-use crate::blocksum::{BlocksumError, BlocksumStore, DiskRef, hash_granule};
+use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::layout::ArrayLayout;
 use crate::parity::{ParityCode, ParityError};
@@ -46,15 +63,11 @@ pub enum ArrayError {
     NoSuchDevice,
     /// A backing device failed.
     Dev(DevError),
-    /// The blocksum store failed.
-    Blocksum(BlocksumError),
     /// The write-intent log failed.
     Intent(IntentError),
     /// The parity engine rejected the operation (a bug if reachable).
     Parity(ParityError),
-    /// A verified read found content that does not match its blocksum.
-    VerifyMismatch { vdev: usize, granule: u64 },
-    /// Geometry mismatch between layout, devices, and blocksum store.
+    /// Geometry mismatch between layout, devices, and intent log.
     Geometry(&'static str),
 }
 
@@ -64,12 +77,8 @@ impl std::fmt::Display for ArrayError {
             ArrayError::InvalidRequest => write!(f, "invalid offset/length"),
             ArrayError::NoSuchDevice => write!(f, "no such virtual device"),
             ArrayError::Dev(e) => write!(f, "device error: {e}"),
-            ArrayError::Blocksum(e) => write!(f, "blocksum error: {e}"),
             ArrayError::Intent(e) => write!(f, "intent log error: {e}"),
             ArrayError::Parity(e) => write!(f, "parity error: {e}"),
-            ArrayError::VerifyMismatch { vdev, granule } => {
-                write!(f, "blocksum mismatch on vdev {vdev} granule {granule}")
-            }
             ArrayError::Geometry(msg) => write!(f, "geometry mismatch: {msg}"),
         }
     }
@@ -80,11 +89,6 @@ impl std::error::Error for ArrayError {}
 impl From<DevError> for ArrayError {
     fn from(e: DevError) -> Self {
         ArrayError::Dev(e)
-    }
-}
-impl From<BlocksumError> for ArrayError {
-    fn from(e: BlocksumError) -> Self {
-        ArrayError::Blocksum(e)
     }
 }
 impl From<ParityError> for ArrayError {
@@ -98,22 +102,10 @@ impl From<IntentError> for ArrayError {
     }
 }
 
-/// Read-verification policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VerifyMode {
-    /// Never verify on the read path (scrub-only).
-    Off,
-    /// Verify granules the read fully covers — zero read amplification.
-    #[default]
-    Aligned,
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ArrayStats {
     pub reads: u64,
     pub writes: u64,
-    pub verified_granules: u64,
-    pub verify_failures: u64,
     pub degraded_reads: u64,
     pub reconstructed_granules: u64,
     pub disks_failed: u64,
@@ -236,19 +228,38 @@ struct RebuildState {
 
 pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     layout: ArrayLayout,
-    verify: VerifyMode,
     data: Vec<Member<D>>,
     parity: Vec<Member<D>>,
     /// Granule-aligned parity coverage: `align_up(max data len, granule)`.
     parity_cover: u64,
     code: RefCell<ParityCode>,
-    sums: BlocksumStore<M>,
-    intent: IntentLog<M>,
-    array_seed: u64,
+    /// One write-intent log PER parity member, index-aligned with `parity`.
+    /// Log `j` lives on parity disk `j`'s tail and describes only disk `j`'s
+    /// consistency (see `intent.rs` module docs). The `RefCell` exists so
+    /// `replace_parity_disk` can swap in a fresh log; the only `borrow_mut`
+    /// is gated on the member being Failed and uses `try_borrow_mut` (an
+    /// in-flight mark on the dying disk surfaces as a retryable error, never
+    /// a panic).
+    intents: Vec<RefCell<IntentLog<M>>>,
     locks: RangeLockTable,
     stats: RefCell<ArrayStats>,
     rebuild: RefCell<Option<RebuildState>>,
     scrub: RefCell<Option<ScrubState>>,
+    /// Caller-injected logical time (the daemon feeds a monotonic clock, the
+    /// sim feeds test-chosen ticks). Consumed by the dwell logic.
+    now_ticks: Cell<u64>,
+    /// Per-region tick of the most recent write, for dwell-based clearing.
+    /// Absent entry == "not written since open" (idle).
+    ///
+    /// Mostly informational: this map only *schedules* clearing (which
+    /// regions `clear_idle` considers, and the conservative skip of regions
+    /// re-stamped after its flush — sound because writes stamp under their
+    /// stripe lock before acking). Crash safety never rests on it — the
+    /// durable intent bitset is the source of truth: recovery recomputes
+    /// every region whose bit is set, and bits are only cleared after the
+    /// covering flush. Losing or over-stamping this map can only delay
+    /// clearing or cause extra recovery work, never a write hole.
+    last_write: RefCell<BTreeMap<u64, u64>>,
 }
 
 impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
@@ -256,15 +267,16 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         layout: ArrayLayout,
         data_devs: Vec<D>,
         parity_devs: Vec<D>,
-        sums: BlocksumStore<M>,
-        intent: IntentLog<M>,
-        verify: VerifyMode,
+        intents: Vec<IntentLog<M>>,
     ) -> Result<Rc<Self>, ArrayError> {
         if data_devs.len() != layout.num_data() as usize {
             return Err(ArrayError::Geometry("data device count != layout"));
         }
         if parity_devs.len() != layout.num_parity() as usize {
             return Err(ArrayError::Geometry("parity device count != layout"));
+        }
+        if intents.len() != parity_devs.len() {
+            return Err(ArrayError::Geometry("intent log count != parity count"));
         }
         let g = layout.granule_size();
         let max_data_len = data_devs.iter().map(|d| d.len_bytes()).max().unwrap_or(0);
@@ -276,12 +288,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
         let code =
             ParityCode::new(data_devs.len(), parity_devs.len()).map_err(ArrayError::Parity)?;
-        let array_seed = sums.params().array_seed();
-        if intent.params().region_size() != layout.region_size() {
-            return Err(ArrayError::Geometry("intent log region size != layout"));
-        }
-        if intent.params().region_count() < parity_cover.div_ceil(layout.region_size()) {
-            return Err(ArrayError::Geometry("intent log covers too few regions"));
+        for intent in &intents {
+            if intent.params().region_size() != layout.region_size() {
+                return Err(ArrayError::Geometry("intent log region size != layout"));
+            }
+            if intent.params().region_count() < parity_cover.div_ceil(layout.region_size()) {
+                return Err(ArrayError::Geometry("intent log covers too few regions"));
+            }
         }
 
         let data = data_devs.into_iter().map(Member::new).collect();
@@ -289,18 +302,17 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
         Ok(Rc::new(Self {
             layout,
-            verify,
             data,
             parity,
             parity_cover,
             code: RefCell::new(code),
-            sums,
-            intent,
-            array_seed,
+            intents: intents.into_iter().map(RefCell::new).collect(),
             locks: RangeLockTable::new(),
             stats: RefCell::new(ArrayStats::default()),
             rebuild: RefCell::new(None),
             scrub: RefCell::new(None),
+            now_ticks: Cell::new(0),
+            last_write: RefCell::new(BTreeMap::new()),
         }))
     }
 
@@ -316,12 +328,43 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         *self.stats.borrow()
     }
 
-    pub fn blocksums(&self) -> &BlocksumStore<M> {
-        &self.sums
+    /// Regions dirty on ANY writable parity member's log (the union), for
+    /// status reporting and as recovery's work list.
+    pub fn dirty_region_union(&self) -> Vec<u64> {
+        let mut set = BTreeSet::new();
+        for (j, p) in self.parity.iter().enumerate() {
+            if p.writable() {
+                set.extend(self.intents[j].borrow().dirty_regions());
+            }
+        }
+        set.into_iter().collect()
     }
 
-    pub fn intent(&self) -> &IntentLog<M> {
-        &self.intent
+    /// Durably mark `regions` dirty on every WRITABLE parity member's own
+    /// log, returning only when each mark is durable on its own disk. A
+    /// fatal log-IO error fails that parity member (its log shares the
+    /// disk); a transient error fails the request. Zero writable parity
+    /// members ⇒ nothing to protect, no IO (guest writes proceed exactly as
+    /// they did when parity write failures degraded redundancy).
+    // Shared intent borrows are held across awaits: single-threaded
+    // cooperative model, and the only borrow_mut (replace) is gated on
+    // Failed + try_borrow_mut. See `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
+    async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
+        for (j, p) in self.parity.iter().enumerate() {
+            if !p.writable() {
+                continue;
+            }
+            let res = self.intents[j].borrow().mark_dirty(regions.clone()).await;
+            match res {
+                Ok(()) => {}
+                Err(IntentError::Dev(e)) if is_fatal(&e) => {
+                    self.mark_failed(DiskRef::Parity(j as u32), &e);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     fn member(&self, disk: DiskRef) -> &Member<D> {
@@ -370,8 +413,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         Ok(())
     }
 
-    /// Read `buf.len()` bytes at `off` on vdev, zero-extended reads are not
-    /// needed here (requests never extend past the device).
+    /// Read `buf.len()` bytes at `off` on vdev. Healthy reads are plain
+    /// passthrough (no lock: readers never affect parity consistency, and
+    /// with no hashes there is no data-landed/hash-not-yet-updated window to
+    /// protect against). Unhealthy vdevs are served by reconstruction.
     pub async fn read(
         &self,
         vdev: usize,
@@ -381,84 +426,23 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.check_request(vdev, off, buf.len())?;
         self.stats.borrow_mut().reads += 1;
 
-        // Unhealthy vdevs are served by reconstruction.
         if !self.data[vdev].healthy() {
             return self.degraded_read(vdev, off, buf).await;
         }
 
-        let verify_whole = match self.verify {
-            VerifyMode::Off => false,
-            VerifyMode::Aligned => {
-                let g = self.layout.granule_size();
-                let end = off + buf.len() as u64;
-                off.is_multiple_of(g) && (end.is_multiple_of(g) || end == self.data[vdev].len)
-            }
-        };
-
-        if !verify_whole {
-            return match self.data[vdev].read_at(off, buf).await {
-                Ok(()) => Ok(()),
-                Err(e) if is_fatal(&e) => {
-                    self.mark_failed(DiskRef::Data(vdev as u32), &e);
-                    self.degraded_read(vdev, off, buf).await
-                }
-                Err(e) => Err(e.into()),
-            };
-        }
-
-        // Lock so we never race a write's data-write/hash-update gap; the
-        // degraded fallback reuses the held lock (non-reentrant).
-        let end = off + buf.len() as u64;
-        let range = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
-        let _guard = self.locks.lock(range.clone()).await;
         match self.data[vdev].read_at(off, buf).await {
-            Ok(()) => self.verify_granules(vdev, off, buf.as_slice(), range).await,
+            Ok(()) => Ok(()),
             Err(e) if is_fatal(&e) => {
                 self.mark_failed(DiskRef::Data(vdev as u32), &e);
-                self.degraded_read_locked(vdev, off, buf).await
+                self.degraded_read(vdev, off, buf).await
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn verify_granules(
-        &self,
-        vdev: usize,
-        off: u64,
-        content: &[u8],
-        granules: Range<u64>,
-    ) -> Result<(), ArrayError> {
-        let g = self.layout.granule_size() as usize;
-        let disk_len = self.data[vdev].len;
-        for granule in granules {
-            let gstart = self.layout.granule_start(granule);
-            let buf_off = (gstart - off) as usize;
-            let avail = content.len() - buf_off;
-            let stored = self.sums.get(DiskRef::Data(vdev as u32), granule).await?;
-            if stored == crate::blocksum::HASH_UNKNOWN {
-                continue; // never written (or metadata degraded) — nothing to check
-            }
-            let actual = if avail >= g {
-                hash_granule(self.array_seed, &content[buf_off..buf_off + g])
-            } else {
-                // Tail granule: hash with the zero-extension convention.
-                debug_assert_eq!(gstart + avail as u64, disk_len);
-                let mut tmp = vec![0u8; g];
-                tmp[..avail].copy_from_slice(&content[buf_off..]);
-                hash_granule(self.array_seed, &tmp)
-            };
-            self.stats.borrow_mut().verified_granules += 1;
-            if actual != stored {
-                self.stats.borrow_mut().verify_failures += 1;
-                return Err(ArrayError::VerifyMismatch { vdev, granule });
-            }
-        }
-        Ok(())
-    }
-
-    /// Write `data.len()` bytes at `off` on vdev, maintaining parity and
-    /// blocksums. Returns when data and parity writes have completed
-    /// (accepted, not durable — see `flush`).
+    /// Write `data.len()` bytes at `off` on vdev, maintaining parity.
+    /// Returns when data and parity writes have completed (accepted, not
+    /// durable — see `flush`).
     pub async fn write(&self, vdev: usize, off: u64, data: &AlignedBuf) -> Result<(), ArrayError> {
         self.check_request(vdev, off, data.len())?;
         let disk = &self.data[vdev];
@@ -469,45 +453,36 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
         let len = data.len();
         let end = off + len as u64;
-        let g = self.layout.granule_size();
 
         let granules = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
         let _guard = self.locks.lock(granules.clone()).await;
 
         // Write-hole protection: the covered regions must be durably marked
-        // dirty on the intent log BEFORE any data/parity write below lands.
-        // `mark_dirty` returns only once the marking is durable (already-
-        // durable regions cost no IO).
+        // dirty on every writable parity member's own log BEFORE any
+        // data/parity write below lands (already-durable regions cost no IO).
         let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+        // CANARY: the feature deliberately opens the write hole so the fuzz
+        // harness can prove it detects one. Never ships enabled.
         #[cfg(not(feature = "canary-skip-intent"))]
-        self.intent.mark_dirty(regions).await?;
-        // CANARY: deliberately opens the write hole so the fuzz harness can
-        // prove it detects one. Never ships enabled.
-        #[cfg(feature = "canary-skip-intent")]
-        drop(regions);
+        self.mark_regions_dirty(regions.clone()).await?;
 
-        // Granule-aligned expansion, the working extent for this op.
-        let exp_start = crate::layout::align_down(off, g);
-        let exp_end = crate::layout::align_up(end, g).min(self.parity_cover);
-        let exp_len = (exp_end - exp_start) as usize;
-        let sub = (off - exp_start) as usize; // write range within the extent
-
-        // Old data over the extent, zero-extended past the disk's end.
-        let mut old_data = AlignedBuf::new(exp_len);
-        if let Err(e) = disk.read_zero_extended(exp_start, &mut old_data).await {
+        // Old data over the exact write range (the request never extends
+        // past the vdev, so no zero-extension is needed here).
+        let mut old_data = AlignedBuf::new(len);
+        if let Err(e) = disk.read_at(off, &mut old_data).await {
             if is_fatal(&e) {
                 self.mark_failed(DiskRef::Data(vdev as u32), &e);
             }
             return Err(e.into());
         }
 
-        // Old parity over the extent, per healthy parity device (failed ones
-        // keep a zeroed placeholder and are skipped below).
+        // Old parity over the exact range, per healthy parity device (failed
+        // ones keep a zeroed placeholder and are skipped below).
         let mut old_parity: Vec<AlignedBuf> = Vec::with_capacity(self.parity.len());
         for (j, p) in self.parity.iter().enumerate() {
-            let mut buf = AlignedBuf::new(exp_len);
+            let mut buf = AlignedBuf::new(len);
             if p.writable()
-                && let Err(e) = p.read_at(exp_start, &mut buf).await
+                && let Err(e) = p.read_at(off, &mut buf).await
             {
                 if is_fatal(&e) {
                     self.mark_failed(DiskRef::Parity(j as u32), &e);
@@ -520,12 +495,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
         // delta = old ⊕ new over the written range.
         let mut delta = AlignedBuf::new(len);
-        delta
-            .as_mut_slice()
-            .copy_from_slice(&old_data.as_slice()[sub..sub + len]);
+        delta.as_mut_slice().copy_from_slice(old_data.as_slice());
         crate::parity::xor_into(delta.as_mut_slice(), data.as_slice());
 
-        // Per-parity deltas (linear RS on the sparse delta).
+        // Per-parity deltas (linear RS on the sparse delta), patched onto
+        // the old parity in place: old_parity[j] becomes the new parity.
         let mut pdeltas: Vec<AlignedBuf> = (0..self.parity.len())
             .map(|_| AlignedBuf::new(len))
             .collect();
@@ -534,20 +508,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let mut outs: Vec<&mut [u8]> = pdeltas.iter_mut().map(|b| b.as_mut_slice()).collect();
             code.encode_delta(vdev, delta.as_slice(), &mut outs)?;
         }
-
-        // Patch RAM copies to the new content (for hashing + parity writes).
-        old_data.as_mut_slice()[sub..sub + len].copy_from_slice(data.as_slice());
         for (j, pd) in pdeltas.iter().enumerate() {
-            crate::parity::xor_into(
-                &mut old_parity[j].as_mut_slice()[sub..sub + len],
-                pd.as_slice(),
-            );
+            crate::parity::xor_into(old_parity[j].as_mut_slice(), pd.as_slice());
         }
 
-        // Write new data (exact range) and new parity (exact range). A data
-        // write failure fails the disk and the request (nothing acked, old
-        // parity still consistent); a parity write failure degrades
-        // redundancy but the write still succeeds.
+        // Write new data and new parity (exact range). A data write failure
+        // fails the disk and the request (nothing acked, old parity still
+        // consistent); a FATAL parity write failure degrades redundancy but
+        // the write still succeeds.
         if let Err(e) = disk.write_at(off, data).await {
             self.mark_failed(DiskRef::Data(vdev as u32), &e);
             return Err(e.into());
@@ -556,10 +524,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             if !p.writable() {
                 continue;
             }
-            let mut pbuf = AlignedBuf::new(len);
-            pbuf.as_mut_slice()
-                .copy_from_slice(&old_parity[j].as_slice()[sub..sub + len]);
-            if let Err(e) = p.write_at(off, &pbuf).await {
+            if let Err(e) = p.write_at(off, &old_parity[j]).await {
                 if is_fatal(&e) {
                     self.mark_failed(DiskRef::Parity(j as u32), &e);
                 } else {
@@ -568,22 +533,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             }
         }
 
-        // Blocksums for every touched granule: data disk + healthy parity.
-        for granule in granules {
-            let goff = (self.layout.granule_start(granule) - exp_start) as usize;
-            let gsize = g as usize;
-            let dh = hash_granule(self.array_seed, &old_data.as_slice()[goff..goff + gsize]);
-            self.sums
-                .put(DiskRef::Data(vdev as u32), granule, dh)
-                .await?;
-            for (j, pb) in old_parity.iter().enumerate() {
-                if !self.parity[j].writable() {
-                    continue;
-                }
-                let ph = hash_granule(self.array_seed, &pb.as_slice()[goff..goff + gsize]);
-                self.sums
-                    .put(DiskRef::Parity(j as u32), granule, ph)
-                    .await?;
+        // Stamp the touched regions for dwell-based clearing (still under
+        // the stripe lock, so `clear_idle`'s under-lock re-check sees it).
+        {
+            let now = self.now_ticks.get();
+            let mut lw = self.last_write.borrow_mut();
+            for r in regions {
+                lw.insert(r, now);
             }
         }
 
@@ -617,14 +573,17 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 }
             }
         }
-        // Blocksum SSD state is deliberately NOT flushed here: crash
-        // recovery recomputes hashes for intent-dirty regions (M5).
+        // The intent log is deliberately NOT touched here: dirty regions are
+        // recovery's problem by construction, and guest fsyncs must not pay
+        // for metadata IO.
         Ok(())
     }
 
-    /// Full settle for clean shutdown: flush every device, persist the
-    /// blocksum cache, then clear the intent log and record a clean
-    /// shutdown. The caller guarantees quiescence (no in-flight writes).
+    /// Full settle for clean shutdown: flush every device, then clear every
+    /// writable parity member's log and record its clean shutdown. The
+    /// caller guarantees quiescence (no in-flight writes).
+    // Shared intent borrows across awaits: see `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
     pub async fn settle(&self) -> Result<(), ArrayError> {
         for d in &self.data {
             if d.writable() {
@@ -636,34 +595,124 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 p.flush().await?;
             }
         }
-        self.sums.flush_dirty().await?;
-        // Only after data+parity+blocksums are durable is it safe to stop
-        // considering these regions crash-suspect.
-        let dirty = self.intent.dirty_regions();
-        if !dirty.is_empty() {
-            self.intent.clear_dirty(&dirty).await?;
+        // Only after data+parity are durable is it safe to stop considering
+        // these regions crash-suspect. Each log clears its own bits.
+        for (j, p) in self.parity.iter().enumerate() {
+            if !p.writable() {
+                continue;
+            }
+            let intent = self.intents[j].borrow();
+            let dirty = intent.dirty_regions();
+            if !dirty.is_empty() {
+                intent.clear_dirty(&dirty).await?;
+            }
+            intent.set_clean_shutdown().await?;
         }
-        self.intent.set_clean_shutdown().await?;
+        self.last_write.borrow_mut().clear();
         Ok(())
+    }
+
+    /// Dwell-based lazy clearing: durably clear regions that have been
+    /// write-idle for at least `dwell_ticks`. `now_ticks` is caller-injected
+    /// logical time (the daemon passes a monotonic millisecond clock from
+    /// its periodic tick; the sim passes whatever it likes — no wall clock
+    /// in this crate); it also refreshes the clock used to stamp writes.
+    /// Bounds crash-recovery cost on long-running arrays without paying
+    /// intent IO on the hot path. Returns the number of regions cleared.
+    ///
+    /// Ordering per region (the settle rule, made concurrent-safe): flush
+    /// data + parity FIRST (once, for the whole batch), then re-check
+    /// idleness under the region's stripe lock (a write that landed after
+    /// the flush re-stamped it and is skipped), then clear. A torn clear
+    /// merely re-runs recovery for that region — the safe direction.
+    // Shared intent borrows across awaits: see `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
+    pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
+        self.now_ticks.set(now_ticks);
+        let now = now_ticks;
+        let is_idle = |lw: &BTreeMap<u64, u64>, r: u64| {
+            lw.get(&r)
+                .is_none_or(|&t| now.saturating_sub(t) >= dwell_ticks)
+        };
+
+        // Candidate pass (no locks): dirty on any writable log AND idle.
+        let candidates: Vec<u64> = {
+            let lw = self.last_write.borrow();
+            self.dirty_region_union()
+                .into_iter()
+                .filter(|&r| is_idle(&lw, r))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        // One whole-device flush pass covers every candidate's data+parity.
+        for d in &self.data {
+            if d.writable() {
+                d.flush().await?;
+            }
+        }
+        for p in &self.parity {
+            if p.writable() {
+                p.flush().await?;
+            }
+        }
+
+        let gpr = self.layout.granules_per_region();
+        let mut cleared = 0u64;
+        for r in candidates {
+            // One region at a time: the stripe lock is all-or-nothing over
+            // one contiguous range (no hold-and-wait ⇒ no deadlock).
+            let _guard = self.locks.lock(r * gpr..(r + 1) * gpr).await;
+            // Re-check under the lock: a write that landed after our flush
+            // re-stamped the region (its data may be unflushed — skip it).
+            if !is_idle(&self.last_write.borrow(), r) {
+                continue;
+            }
+            for (j, p) in self.parity.iter().enumerate() {
+                if !p.writable() {
+                    continue;
+                }
+                let intent = self.intents[j].borrow();
+                if intent.is_dirty(r) {
+                    intent.clear_dirty(&[r]).await?;
+                }
+            }
+            self.last_write.borrow_mut().remove(&r);
+            cleared += 1;
+        }
+        Ok(cleared)
     }
 
     /// Crash recovery, run once after assembly and before serving IO.
     ///
-    /// For every intent-dirty region: recompute parity from the durable data
-    /// disk contents and rewrite it, recompute the blocksums of every
-    /// touched granule (data and parity), then persist everything and clear
-    /// the log. Data disks are never modified — whatever data landed before
-    /// the crash is the truth; parity and hashes are rebuilt to match it.
-    /// Idempotent: a crash during recovery leaves the regions dirty and the
-    /// next recovery redoes them.
+    /// The work list is the RAM-level UNION of every writable parity
+    /// member's own dirty list (divergent per-disk bitmaps are normal —
+    /// torn marks/clears — and union-recompute is wasteful at worst, never
+    /// wrong). For every region in it: recompute parity from the durable
+    /// data disk contents and rewrite every writable parity member, flush
+    /// parity, then each log clears its own bits and records its own clean
+    /// shutdown. Data disks are never modified — whatever data landed before
+    /// the crash is the truth; parity is rebuilt to match it. Idempotent: a
+    /// crash during recovery leaves the regions dirty and the next recovery
+    /// redoes them. This same path performs the initial parity sync of a
+    /// fresh array (the formatter marks every region dirty at create).
+    // Shared intent borrows across awaits: see `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
     pub async fn recover(&self) -> Result<RecoveryReport, ArrayError> {
-        let dirty = self.intent.dirty_regions();
-        if self.intent.was_clean_shutdown() && dirty.is_empty() {
+        let dirty = self.dirty_region_union();
+        let all_clean = self
+            .parity
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.writable())
+            .all(|(j, _)| self.intents[j].borrow().was_clean_shutdown());
+        if all_clean && dirty.is_empty() {
             return Ok(RecoveryReport {
                 was_clean: true,
                 regions_recovered: 0,
                 granules_rewritten: 0,
-                hashes_healed: 0,
             });
         }
 
@@ -703,76 +752,41 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     }
                 }
 
-                // Recompute blocksums from the rebuilt truth.
-                let granule = self.layout.granule_index(gstart);
-                for (i, disk) in self.data.iter().enumerate() {
-                    if gstart < disk.len {
-                        let h = hash_granule(self.array_seed, shards[i].as_slice());
-                        self.sums.put(DiskRef::Data(i as u32), granule, h).await?;
-                    }
-                }
-                for (j, pb) in parity_out.iter().enumerate() {
-                    let h = hash_granule(self.array_seed, pb.as_slice());
-                    self.sums.put(DiskRef::Parity(j as u32), granule, h).await?;
-                }
-
                 granules_rewritten += 1;
                 gstart += g;
             }
         }
 
-        // Heal hash entries lost to torn table pages. Every stripe is now
-        // consistent (dirty regions recomputed, clean regions untouched by
-        // the crash), so disk content is trustworthy to hash directly.
-        let mut hashes_healed = 0u64;
-        let mut gbuf = AlignedBuf::new(self.layout.granule_size() as usize);
-        for (disk, range) in self.sums.scan_invalid().await? {
-            for granule in range {
-                let gstart = self.layout.granule_start(granule);
-                match disk {
-                    DiskRef::Data(i) => {
-                        let m = &self.data[i as usize];
-                        if gstart >= m.len {
-                            continue;
-                        }
-                        m.read_zero_extended(gstart, &mut gbuf).await?;
-                    }
-                    DiskRef::Parity(j) => {
-                        if gstart >= self.parity_cover {
-                            continue;
-                        }
-                        self.parity[j as usize].read_at(gstart, &mut gbuf).await?;
-                    }
-                }
-                let h = hash_granule(self.array_seed, gbuf.as_slice());
-                self.sums.put(disk, granule, h).await?;
-                hashes_healed += 1;
-            }
-        }
-
-        // Durability order: parity + blocksums first, then clear the log.
+        // Durability order: parity first, then each log clears its own bits.
         for p in &self.parity {
             if p.writable() {
                 p.flush().await?;
             }
         }
-        self.sums.flush_dirty().await?;
-        self.intent.clear_dirty(&dirty).await?;
-        self.intent.set_clean_shutdown().await?;
+        for (j, p) in self.parity.iter().enumerate() {
+            if !p.writable() {
+                continue;
+            }
+            let intent = self.intents[j].borrow();
+            let own_dirty = intent.dirty_regions();
+            if !own_dirty.is_empty() {
+                intent.clear_dirty(&own_dirty).await?;
+            }
+            intent.set_clean_shutdown().await?;
+        }
 
         Ok(RecoveryReport {
             was_clean: false,
             regions_recovered: dirty.len() as u64,
             granules_rewritten,
-            hashes_healed,
         })
     }
 
     /// Reconstruct the full granule contents of every non-healthy member at
-    /// `granule` from the healthy survivors. Each reconstructed granule is
-    /// verified against its stored blocksum (when known) — the blocksums are
-    /// what make reconstruction trustworthy. Fails cleanly if more than P
-    /// members are missing.
+    /// `granule` from the healthy survivors. Exact when the survivors are
+    /// intact (erasure repair of known-missing members); with no content
+    /// hashes there is no way to detect a silently-corrupt survivor. Fails
+    /// cleanly if more than P members are missing.
     async fn reconstruct_missing(
         &self,
         granule: u64,
@@ -854,34 +868,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             code.reconstruct(gsize, &present, &mut missing)?;
         }
 
-        // Verify every reconstruction against its stored blocksum. A failed
-        // disk's stored hash still describes its logical content: writes to
-        // other members never change it.
         let out: Vec<(DiskRef, AlignedBuf)> = missing_ids.into_iter().zip(missing_bufs).collect();
-        for (id, buf) in &out {
-            let granule_exists = match *id {
-                DiskRef::Data(i) => gstart < self.data[i as usize].len,
-                DiskRef::Parity(_) => true,
-            };
-            if !granule_exists {
-                continue;
-            }
-            let stored = self.sums.get(*id, granule).await?;
-            if stored != crate::blocksum::HASH_UNKNOWN
-                && hash_granule(self.array_seed, buf.as_slice()) != stored
-            {
-                self.stats.borrow_mut().verify_failures += 1;
-                return Err(ArrayError::VerifyMismatch {
-                    vdev: usize::MAX,
-                    granule,
-                });
-            }
-        }
         self.stats.borrow_mut().reconstructed_granules += out.len() as u64;
         Ok(out)
     }
 
-    /// Serve a read on an unhealthy vdev by reconstruction.
+    /// Serve a read on an unhealthy vdev by reconstruction. Takes the stripe
+    /// lock: reconstruction reads survivors + parity, and must not interleave
+    /// with a concurrent write's data-landed/parity-not-yet-landed window.
     async fn degraded_read(
         &self,
         vdev: usize,
@@ -925,7 +919,19 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Swap a fresh device in for a Failed member and begin rebuilding.
     /// Rebuild state is in-memory only: a crash mid-rebuild requires the
     /// operator to run replace again (rebuild restarts from zero).
-    pub fn replace_disk(&self, disk: DiskRef, new_dev: D) -> Result<(), ArrayError> {
+    ///
+    /// For a PARITY member the caller must supply `new_intent`: a freshly
+    /// formatted, ALL-DIRTY intent log on the spare's own tail window (the
+    /// old log died with the old disk and described nothing else). All-dirty
+    /// is what makes a crash mid-/post-rebuild safe: every region of the new
+    /// disk is recovery-suspect until the standard settle/dwell clearing
+    /// certifies it. `new_intent` must be `None` for a data member.
+    pub fn replace_disk(
+        &self,
+        disk: DiskRef,
+        new_dev: D,
+        new_intent: Option<IntentLog<M>>,
+    ) -> Result<(), ArrayError> {
         let m = self.member(disk);
         if m.health.get() != DiskHealth::Failed {
             return Err(ArrayError::Geometry("replace target is not failed"));
@@ -939,6 +945,35 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         };
         if new_dev.len_bytes() < required {
             return Err(ArrayError::Geometry("replacement device too small"));
+        }
+        match (disk, new_intent) {
+            (DiskRef::Data(_), None) => {}
+            (DiskRef::Data(_), Some(_)) => {
+                return Err(ArrayError::Geometry("data replace takes no intent log"));
+            }
+            (DiskRef::Parity(_), None) => {
+                return Err(ArrayError::Geometry(
+                    "parity replace requires an intent log",
+                ));
+            }
+            (DiskRef::Parity(j), Some(intent)) => {
+                if intent.params().region_size() != self.layout.region_size()
+                    || intent.params().region_count()
+                        < self.parity_cover.div_ceil(self.layout.region_size())
+                {
+                    return Err(ArrayError::Geometry("replacement intent log geometry"));
+                }
+                // The member is Failed, so `mark_regions_dirty` skips it —
+                // but a mark that was already mid-flight on the dying disk
+                // may still hold a borrow; surface that as a retryable
+                // error instead of panicking.
+                let Ok(mut slot) = self.intents[j as usize].try_borrow_mut() else {
+                    return Err(ArrayError::Geometry(
+                        "intent log busy (in-flight IO on the failed disk); retry",
+                    ));
+                };
+                *slot = intent;
+            }
         }
         // Safe: the member is Failed, so no IO holds a borrow on its dev.
         *m.dev.borrow_mut() = new_dev;
@@ -990,10 +1025,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 wbuf.as_mut_slice()
                     .copy_from_slice(&content.as_slice()[..write_len]);
                 target.write_at(gstart, &wbuf).await?;
-
-                // Hash covers the full granule (zero-extension convention).
-                let h = hash_granule(self.array_seed, content.as_slice());
-                self.sums.put(st.target, granule, h).await?;
             }
             st.cursor += 1;
             *self.rebuild.borrow_mut() = Some(st);
@@ -1002,7 +1033,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let done = st.cursor >= st.total;
         if done {
             target.flush().await?;
-            self.sums.flush_dirty().await?;
             target.health.set(DiskHealth::Healthy);
             *self.rebuild.borrow_mut() = None;
             log::info!(
@@ -1026,10 +1056,6 @@ pub struct RecoveryReport {
     pub was_clean: bool,
     pub regions_recovered: u64,
     pub granules_rewritten: u64,
-    /// Hash entries recomputed because their table page was torn by the
-    /// crash (a page spans many regions, so clean-region entries can be
-    /// collateral damage of a dirty-region page write).
-    pub hashes_healed: u64,
 }
 
 /// Cumulative scrub counters (also the progress report).
@@ -1038,14 +1064,10 @@ pub struct ScrubReport {
     pub cursor_granule: u64,
     pub total_granules: u64,
     pub done: bool,
+    /// Codeword-consistent granule positions.
     pub clean: u64,
-    /// UNKNOWN hashes adopted from verified-consistent stripes.
-    pub adopted: u64,
-    pub repaired_data: u64,
+    /// Inconsistent positions where parity was rewritten from data.
     pub repaired_parity: u64,
-    /// Stripes with damage beyond what hash evidence + parity can fix.
-    /// Never "repaired" — reported for operator attention.
-    pub unrecoverable: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1060,15 +1082,12 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Starts implicitly at position zero; resumable and executor-agnostic.
     /// Requires an all-healthy array (degraded arrays should rebuild first).
     ///
-    /// Per stripe, the arbitration policy (PLAN.md decision tree, healthy-
-    /// array subset):
-    /// - hashes verify + codeword consistent → clean; adopt UNKNOWN hashes
-    /// - ≤P members mismatch their hash → treat as erasures, reconstruct
-    ///   from verified members, require the reconstruction to match the
-    ///   stored hash, rewrite (repair)
-    /// - all hashes verify but the codeword is inconsistent → data (hash-
-    ///   verified) is trusted, parity is rewritten
-    /// - anything else → unrecoverable: reported, never guessed at
+    /// UNRAID-style policy: per granule position, check codeword consistency
+    /// (parity recomputed from data == stored parity). On mismatch, the data
+    /// disks are trusted and parity is rewritten to match them. With no
+    /// content hashes there is no attribution: a silently-corrupt DATA disk
+    /// is indistinguishable from stale parity, and scrub will adopt the
+    /// corrupt data as truth. This is the accepted trade of the design.
     pub async fn scrub_step(&self, max_granules: u64) -> Result<ScrubReport, ArrayError> {
         if self
             .data
@@ -1090,186 +1109,58 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             },
         });
 
+        let n = self.data.len();
+        let p = self.parity.len();
+        let mut shards: Vec<AlignedBuf> = (0..n).map(|_| AlignedBuf::new(gsize)).collect();
+        let mut stored_parity: Vec<AlignedBuf> = (0..p).map(|_| AlignedBuf::new(gsize)).collect();
+        let mut parity_out: Vec<AlignedBuf> = (0..p).map(|_| AlignedBuf::new(gsize)).collect();
+
         for _ in 0..max_granules {
             if st.cursor >= total {
                 break;
             }
             let granule = st.cursor;
             let gstart = self.layout.granule_start(granule);
+            // The lock serializes against live RMW writes over the same
+            // parity bytes; without it a read-check-rewrite could clobber a
+            // concurrent write's parity delta.
             let _guard = self.locks.lock(granule..granule + 1).await;
 
-            let n = self.data.len();
-            let p = self.parity.len();
-
-            // Read every member's granule and compare with stored hashes.
-            let mut contents: Vec<AlignedBuf> = Vec::with_capacity(n + p);
-            let mut ids: Vec<DiskRef> = Vec::with_capacity(n + p);
             for (i, m) in self.data.iter().enumerate() {
-                let mut buf = AlignedBuf::new(gsize);
                 if gstart < m.len {
-                    m.read_zero_extended(gstart, &mut buf).await?;
+                    m.read_zero_extended(gstart, &mut shards[i]).await?;
+                } else {
+                    shards[i].zero();
                 }
-                contents.push(buf);
-                ids.push(DiskRef::Data(i as u32));
             }
             for (j, m) in self.parity.iter().enumerate() {
-                let mut buf = AlignedBuf::new(gsize);
-                m.read_at(gstart, &mut buf).await?;
-                contents.push(buf);
-                ids.push(DiskRef::Parity(j as u32));
-            }
-
-            let mut verified: Vec<bool> = Vec::with_capacity(n + p);
-            let mut unknown: Vec<bool> = Vec::with_capacity(n + p);
-            for (id, content) in ids.iter().zip(contents.iter()) {
-                // A data granule wholly past its disk's end has no table
-                // entry; treat as verified zeros.
-                if let DiskRef::Data(i) = *id
-                    && gstart >= self.data[i as usize].len
-                {
-                    verified.push(true);
-                    unknown.push(false);
-                    continue;
-                }
-                let stored = self.sums.get(*id, granule).await?;
-                if stored == crate::blocksum::HASH_UNKNOWN {
-                    verified.push(false);
-                    unknown.push(true);
-                } else {
-                    verified.push(hash_granule(self.array_seed, content.as_slice()) == stored);
-                    unknown.push(false);
-                }
+                m.read_at(gstart, &mut stored_parity[j]).await?;
             }
 
             let codeword_ok = {
-                let refs: Vec<&[u8]> = contents[..n].iter().map(|b| b.as_slice()).collect();
-                let prefs: Vec<&[u8]> = contents[n..].iter().map(|b| b.as_slice()).collect();
+                let refs: Vec<&[u8]> = shards.iter().map(|b| b.as_slice()).collect();
+                let prefs: Vec<&[u8]> = stored_parity.iter().map(|b| b.as_slice()).collect();
                 let mut code = self.code.borrow_mut();
                 code.verify(&refs, &prefs)?
             };
 
-            let mismatched: Vec<usize> = (0..n + p)
-                .filter(|&k| !verified[k] && !unknown[k])
-                .collect();
-
-            if mismatched.is_empty() && codeword_ok {
-                // Clean stripe; adopt any UNKNOWN hashes from consistent
-                // content (heals blocksum-metadata loss).
-                let mut adopted_here = false;
-                for k in 0..n + p {
-                    if unknown[k] {
-                        let h = hash_granule(self.array_seed, contents[k].as_slice());
-                        self.sums.put(ids[k], granule, h).await?;
-                        adopted_here = true;
-                    }
-                }
-                if adopted_here {
-                    st.report.adopted += 1;
-                } else {
-                    st.report.clean += 1;
-                }
-            } else if mismatched.is_empty() {
-                // Every hash verifies but the codeword is inconsistent. If
-                // ALL data members are hash-verified the data is the truth:
-                // rewrite parity. Otherwise (UNKNOWNs in play) it is
-                // ambiguous.
-                if (0..n).all(|k| verified[k]) {
-                    log::warn!(
-                        "scrub: consistent-hash write hole at granule {granule}; rewriting parity"
-                    );
-                    let mut pout: Vec<AlignedBuf> =
-                        (0..p).map(|_| AlignedBuf::new(gsize)).collect();
-                    {
-                        let refs: Vec<&[u8]> = contents[..n].iter().map(|b| b.as_slice()).collect();
-                        let mut outs: Vec<&mut [u8]> =
-                            pout.iter_mut().map(|b| b.as_mut_slice()).collect();
-                        let mut code = self.code.borrow_mut();
-                        code.encode(&refs, &mut outs)?;
-                    }
-                    for (j, buf) in pout.iter().enumerate() {
-                        self.parity[j].write_at(gstart, buf).await?;
-                        let h = hash_granule(self.array_seed, buf.as_slice());
-                        self.sums.put(DiskRef::Parity(j as u32), granule, h).await?;
-                    }
-                    st.report.repaired_parity += 1;
-                } else {
-                    log::error!("scrub: unattributable inconsistency at granule {granule}");
-                    st.report.unrecoverable += 1;
-                }
-            } else if mismatched.len() <= p {
-                // Hash evidence locates the corruption: reconstruct the
-                // mismatched members as erasures. UNKNOWN-hash members may
-                // serve as present shards — every repair is still gated on
-                // the reconstruction matching the mismatched member's
-                // STORED hash, so a corrupt unknown shard poisons the
-                // reconstruction detectably (2^-128 false accept) and the
-                // stripe falls through to unrecoverable instead.
-                let to_shard = |d: DiskRef| match d {
-                    DiskRef::Data(i) => crate::parity::ShardId::Data(i as usize),
-                    DiskRef::Parity(j) => crate::parity::ShardId::Parity(j as usize),
-                };
-                let missing_idx: Vec<usize> = (0..n + p)
-                    .filter(|&k| !verified[k] && !unknown[k])
-                    .collect();
-                let mut rebuilt: Vec<AlignedBuf> =
-                    missing_idx.iter().map(|_| AlignedBuf::new(gsize)).collect();
-                {
-                    let present: Vec<(crate::parity::ShardId, &[u8])> = (0..n + p)
-                        .filter(|&k| verified[k] || unknown[k])
-                        .map(|k| (to_shard(ids[k]), contents[k].as_slice()))
-                        .collect();
-                    let mut missing: Vec<(crate::parity::ShardId, &mut [u8])> = missing_idx
-                        .iter()
-                        .zip(rebuilt.iter_mut())
-                        .map(|(&k, b)| (to_shard(ids[k]), b.as_mut_slice()))
-                        .collect();
-                    let mut code = self.code.borrow_mut();
-                    code.reconstruct(gsize, &present, &mut missing)?;
-                }
-
-                let mut evidence_holds = true;
-                for (&k, buf) in missing_idx.iter().zip(rebuilt.iter()) {
-                    let stored = self.sums.get(ids[k], granule).await?;
-                    if hash_granule(self.array_seed, buf.as_slice()) != stored {
-                        evidence_holds = false;
-                    }
-                }
-
-                if evidence_holds {
-                    for (&k, buf) in missing_idx.iter().zip(rebuilt.iter()) {
-                        let id = ids[k];
-                        let write_len = match id {
-                            DiskRef::Data(i) => {
-                                let dlen = self.data[i as usize].len;
-                                if gstart >= dlen {
-                                    continue;
-                                }
-                                (dlen - gstart).min(g) as usize
-                            }
-                            DiskRef::Parity(_) => gsize,
-                        };
-                        let mut wbuf = AlignedBuf::new(write_len);
-                        wbuf.as_mut_slice()
-                            .copy_from_slice(&buf.as_slice()[..write_len]);
-                        self.member(id).write_at(gstart, &wbuf).await?;
-                        match id {
-                            DiskRef::Data(_) => st.report.repaired_data += 1,
-                            DiskRef::Parity(_) => st.report.repaired_parity += 1,
-                        }
-                        log::warn!("scrub: repaired {id:?} at granule {granule}");
-                    }
-                } else {
-                    log::error!(
-                        "scrub: reconstruction contradicts stored hashes at granule {granule}"
-                    );
-                    st.report.unrecoverable += 1;
-                }
+            if codeword_ok {
+                st.report.clean += 1;
             } else {
-                log::error!(
-                    "scrub: damage beyond tolerance at granule {granule} ({} mismatched)",
-                    mismatched.len()
+                log::warn!(
+                    "scrub: inconsistent stripe at granule {granule}; rewriting parity from data"
                 );
-                st.report.unrecoverable += 1;
+                {
+                    let refs: Vec<&[u8]> = shards.iter().map(|b| b.as_slice()).collect();
+                    let mut outs: Vec<&mut [u8]> =
+                        parity_out.iter_mut().map(|b| b.as_mut_slice()).collect();
+                    let mut code = self.code.borrow_mut();
+                    code.encode(&refs, &mut outs)?;
+                }
+                for (j, m) in self.parity.iter().enumerate() {
+                    m.write_at(gstart, &parity_out[j]).await?;
+                }
+                st.report.repaired_parity += 1;
             }
 
             st.cursor += 1;
@@ -1279,11 +1170,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         st.report.cursor_granule = st.cursor;
         st.report.done = st.cursor >= total;
         if st.report.done {
-            // Make repairs and adopted hashes durable.
-            for m in self.data.iter().chain(self.parity.iter()) {
+            // Make repairs durable.
+            for m in self.parity.iter() {
                 m.flush().await?;
             }
-            self.sums.flush_dirty().await?;
             *self.scrub.borrow_mut() = None;
         } else {
             *self.scrub.borrow_mut() = Some(st);

@@ -59,20 +59,28 @@ pub const SVP_VERSION: u16 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PageRole {
-    /// A blocksum-file superblock (geometry + per-disk table offsets).
+    /// RETIRED (was: blocksum-file superblock). The discriminant is reserved
+    /// forever — never reuse it, or old pages would silently reinterpret.
     BlocksumSuperblock = 1,
-    /// A blocksum table page (a run of per-granule hashes).
+    /// RETIRED (was: blocksum table page). Reserved forever, never reuse.
     BlocksumTable = 2,
     /// Write-intent-log *header* page (array UUID, region geometry,
-    /// clean-shutdown flag). Stored in the A/B slots at pages 0 and 1 (M5).
+    /// clean-shutdown flag). Stored in the A/B slots at pages 0 and 1.
     IntentLog = 3,
-    /// Reserved: parity-disk superblock (M5).
+    /// Reserved, never written (a parity-disk superblock was planned but the
+    /// tail anchor page superseded it). Reserved forever, never reuse.
     ParitySuperblock = 4,
     /// Write-intent-log *bitmap* page: a run of dirty-region bits. Distinct
     /// from [`PageRole::IntentLog`] so a header page can never be mistaken for
-    /// a bitmap page (and vice versa) even if a device offset were confused
-    /// (M5).
+    /// a bitmap page (and vice versa) even if a device offset were confused.
     IntentBitmap = 5,
+    /// Tail metadata-region anchor page: array + disk GUIDs, region length,
+    /// role hint. Written once at format/adopt time, at a fixed offset from
+    /// the device end so discovery can find it knowing nothing else.
+    MetaAnchor = 6,
+    /// Config-slot header page: seqno + length + XXH3-128 of the raw JSON
+    /// blob that follows it inside the slot.
+    ConfigHeader = 7,
 }
 
 impl PageRole {
@@ -89,6 +97,8 @@ impl PageRole {
             3 => Some(PageRole::IntentLog),
             4 => Some(PageRole::ParitySuperblock),
             5 => Some(PageRole::IntentBitmap),
+            6 => Some(PageRole::MetaAnchor),
+            7 => Some(PageRole::ConfigHeader),
             _ => None,
         }
     }
@@ -368,10 +378,13 @@ mod tests {
             PageRole::IntentLog,
             PageRole::ParitySuperblock,
             PageRole::IntentBitmap,
+            PageRole::MetaAnchor,
+            PageRole::ConfigHeader,
         ] {
             assert_eq!(PageRole::from_u8(r.as_u8()), Some(r));
         }
         assert_eq!(PageRole::from_u8(0), None);
+        assert_eq!(PageRole::from_u8(8), None);
         assert_eq!(PageRole::from_u8(255), None);
     }
 }

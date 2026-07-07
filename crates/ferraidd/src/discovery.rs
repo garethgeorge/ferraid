@@ -1,0 +1,517 @@
+//! Pool discovery/assembly from explicit device paths: probe every disk's
+//! identity anchor, agree on the mirrored config document, and classify each
+//! config member against the disks actually present.
+//!
+//! Runs on the coordinator thread (before any IO is served): `UringDev` is
+//! thread-local (`Rc`-based), so a [`PoolAssembly`] never crosses threads.
+//! Anchor probes use a synchronous [`FileDev`] pass (create-style, exclusive,
+//! pre-serving); the returned member handles are `UringDev`s on the
+//! coordinator's reactor.
+//!
+//! v1 start policy (enforced here so the coordinator can trust the result):
+//!
+//! - Every given path must carry an anchor of ONE array. Extraneous member
+//!   paths (stale/ejected disks of this array) are warned about and excluded.
+//! - A `state: ok` member that is missing is a hard error (no implicit
+//!   degraded start).
+//! - A `state: failed` DATA member — present or not — is a hard error:
+//!   `recover()` reads every data disk directly, so a failed data member
+//!   cannot be started around yet ("replace before start").
+//! - A `state: failed` PARITY member may be missing: a sparse STAND-IN file
+//!   fills its slot (see [`make_standin`]) purely to satisfy the core's
+//!   positional geometry; the coordinator fails it before recovery, so the
+//!   core never issues IO to it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail};
+use ferraid_common::blockdev::BlockDev;
+use ferraid_common::config_store::{AssembleReport, ConfigMirror};
+use ferraid_common::file_dev::FileDev;
+use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
+use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
+
+use crate::create_cmd::config_slot_bytes;
+use crate::uring_dev::{UringDev, UringReactor};
+
+/// One assembled member slot: the config entry plus the open device serving
+/// it (or an inert stand-in for a missing failed parity member).
+pub struct MemberDisk {
+    pub member: MemberMeta,
+    pub dev: UringDev,
+    pub geom: MetaGeometry,
+    /// The device path the member was opened from (empty for a stand-in —
+    /// the real disk is absent).
+    pub path: PathBuf,
+    /// True when `dev` is a sparse stand-in file, NOT the real member. The
+    /// coordinator MUST fail this member before recovery so the core never
+    /// reads or writes it — the stand-in exists only because `ArrayCore`'s
+    /// member lists are positional and need a device in every slot.
+    pub standin: bool,
+}
+
+/// Everything the coordinator needs to boot an array from disks alone.
+pub struct PoolAssembly {
+    /// The adopted (highest-seqno) config document.
+    pub meta: ArrayMeta,
+    /// Its committed seqno.
+    pub seqno: u64,
+    /// What the config-mirror agreement pass found/rolled forward.
+    pub assemble_report: AssembleReport,
+    /// Data members in role-local config order (`DiskRef::Data(i)` order).
+    pub data: Vec<MemberDisk>,
+    /// Parity members in role-local config order (`DiskRef::Parity(j)` order).
+    pub parity: Vec<MemberDisk>,
+    /// The config mirror, already narrowed to the active (state ok, present,
+    /// non-stand-in) member disks. The coordinator owns it from here on.
+    pub mirror: ConfigMirror<UringDev>,
+}
+
+struct Probed {
+    path: PathBuf,
+    anchor: Anchor,
+    dev: UringDev,
+    geom: MetaGeometry,
+}
+
+/// Assemble a pool from explicit device paths (see the module docs for the
+/// v1 policy this enforces).
+pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembly> {
+    anyhow::ensure!(!paths.is_empty(), "no devices given");
+
+    // 1. Probe anchors synchronously (FileDev completes without awaiting).
+    let mut probed: Vec<Probed> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let fdev =
+            FileDev::open(path, false).with_context(|| format!("open {}", path.display()))?;
+        let anchor = smol::block_on(probe_anchor(&fdev))
+            .map_err(|e| anyhow::anyhow!("probe {}: {e}", path.display()))?;
+        let Some(anchor) = anchor else {
+            bail!(
+                "{} is not a ferraid member (no valid anchor page)",
+                path.display()
+            );
+        };
+        drop(fdev);
+        let dev = UringDev::open(path, reactor.clone())?;
+        let geom =
+            MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: anchor meta_len {} invalid: {e}",
+                        path.display(),
+                        anchor.meta_len
+                    )
+                })?;
+        probed.push(Probed {
+            path: path.clone(),
+            anchor,
+            dev,
+            geom,
+        });
+    }
+
+    // 2. All anchors must belong to one array.
+    {
+        let mut groups: BTreeMap<Guid, Vec<&Path>> = BTreeMap::new();
+        for p in &probed {
+            groups.entry(p.anchor.array_guid).or_default().push(&p.path);
+        }
+        if groups.len() > 1 {
+            let mut msg = String::from("the given devices belong to different arrays:");
+            for (guid, members) in &groups {
+                msg.push_str(&format!(
+                    "\n  array {}: {}",
+                    guid,
+                    members
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            bail!("{msg}");
+        }
+    }
+    let array_guid = probed[0].anchor.array_guid;
+
+    // 3./4. Config-mirror agreement over every probed disk (adopt the
+    // highest valid seqno, roll it forward to stale disks).
+    let mirror_input: Vec<(UringDev, MetaGeometry)> =
+        probed.iter().map(|p| (p.dev.clone(), p.geom)).collect();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let (mut mirror, assemble_report) =
+        crate::coordinator::drive_to_completion(&exe, reactor, async move {
+            ConfigMirror::assemble(mirror_input, Some(&array_guid)).await
+        })?
+        .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
+    if assemble_report.torn_adopted {
+        log::warn!(
+            "config seqno {} was not on every disk (torn admin update); rolled forward to disk(s) {:?}",
+            assemble_report.adopted_seqno,
+            assemble_report.repropagated
+        );
+    } else {
+        log::info!("adopted config seqno {}", assemble_report.adopted_seqno);
+    }
+    let meta = mirror.current();
+    let seqno = mirror.seqno();
+
+    let by_guid: BTreeMap<Guid, usize> = probed
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.anchor.disk_guid, i))
+        .collect();
+
+    // Cross-check anchors against the config (the config is the authority;
+    // the anchor role is a hint — disagreement is loud but not fatal).
+    for p in &probed {
+        if let Some(m) = meta.member(p.anchor.disk_guid)
+            && m.role != p.anchor.role
+        {
+            log::warn!(
+                "{}: anchor role hint {:?} disagrees with config role {:?} for member {}; \
+                 trusting the config",
+                p.path.display(),
+                p.anchor.role,
+                m.role,
+                m.name
+            );
+        }
+    }
+
+    // Probed disks that are neither members nor replacement spares are
+    // stale/ejected members of this array — warn and exclude.
+    for p in &probed {
+        let g = p.anchor.disk_guid;
+        let known =
+            meta.member(g).is_some() || meta.replacements.iter().any(|r| r.old == g || r.new == g);
+        if !known {
+            log::warn!(
+                "{}: carries this array's anchor but is not in the config \
+                 (stale/ejected disk?) — excluding it",
+                p.path.display()
+            );
+        }
+    }
+
+    // In-flight replacements: rebuild state is RAM-only, so a rebuild that
+    // was running when the daemon died must be re-run. v1 does NOT
+    // auto-resume onto the spare; the OLD member's classification stands.
+    // TODO(M4): auto-resume the rebuild onto a present replacement spare.
+    for r in &meta.replacements {
+        let spare_present = by_guid.contains_key(&r.new);
+        log::warn!(
+            "replacement of {} by {} ({:?}) was in progress; rebuild state is RAM-only, \
+             re-run `replace` after start{}",
+            r.old,
+            r.new,
+            r.role,
+            if spare_present {
+                " (the spare is attached but will not be auto-resumed)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // 5. Classify config members. Data first (their usable lengths size the
+    // parity cover any stand-in must satisfy).
+    let mut data: Vec<MemberDisk> = Vec::new();
+    for m in meta.members_of(MemberRole::Data) {
+        let present = by_guid.get(&m.guid).copied();
+        match (m.state, present) {
+            (MemberState::Failed, _) => bail!(
+                "data member {} ({}) is marked failed: replace the failed data disk before \
+                 starting; degraded start is future work (recovery must read every data disk)",
+                m.name,
+                m.guid
+            ),
+            (MemberState::Ok, None) => bail!(
+                "data member {} ({}) is missing from the given devices; \
+                 v1 refuses to assemble without every ok member",
+                m.name,
+                m.guid
+            ),
+            (MemberState::Ok, Some(i)) => data.push(MemberDisk {
+                member: m.clone(),
+                dev: probed[i].dev.clone(),
+                geom: probed[i].geom,
+                path: probed[i].path.clone(),
+                standin: false,
+            }),
+        }
+    }
+
+    let layout = meta
+        .to_layout()
+        .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
+    let parity_cover = layout.required_parity_len(data.iter().map(|d| d.geom.usable()));
+
+    let mut parity: Vec<MemberDisk> = Vec::new();
+    for m in meta.members_of(MemberRole::Parity) {
+        let present = by_guid.get(&m.guid).copied();
+        match (m.state, present) {
+            (MemberState::Ok, Some(i)) | (MemberState::Failed, Some(i)) => {
+                if m.state == MemberState::Failed {
+                    log::warn!(
+                        "parity member {} ({}) is marked failed; it will be attached but \
+                         held failed until replaced",
+                        m.name,
+                        m.guid
+                    );
+                }
+                parity.push(MemberDisk {
+                    member: m.clone(),
+                    dev: probed[i].dev.clone(),
+                    geom: probed[i].geom,
+                    path: probed[i].path.clone(),
+                    standin: false,
+                });
+            }
+            (MemberState::Ok, None) => bail!(
+                "parity member {} ({}) is missing from the given devices; \
+                 v1 refuses to assemble without every ok member",
+                m.name,
+                m.guid
+            ),
+            (MemberState::Failed, None) => {
+                // STAND-IN: the failed parity disk is gone, but ArrayCore's
+                // member lists are positional and need a device in every
+                // slot. We fill it with a sparse temp file that is NEVER
+                // read or written: the coordinator fails this member before
+                // recover(), and the core issues no IO to a failed member.
+                // The file is unlinked immediately after open, so it
+                // vanishes with the daemon.
+                log::warn!(
+                    "parity member {} ({}) is failed and absent; attaching an inert \
+                     stand-in until it is replaced",
+                    m.name,
+                    m.guid
+                );
+                let (dev, geom) = make_standin(&m.name, parity_cover, meta.region_size, reactor)?;
+                parity.push(MemberDisk {
+                    member: m.clone(),
+                    dev,
+                    geom,
+                    path: PathBuf::new(),
+                    standin: true,
+                });
+            }
+        }
+    }
+
+    // 6. Narrow the mirror to the active (ok, present) member disks: config
+    // updates fan out to exactly these; the next assembly rolls the newest
+    // doc forward to anything that missed one.
+    let active: Vec<(UringDev, MetaGeometry)> = data
+        .iter()
+        .chain(parity.iter())
+        .filter(|d| d.member.state == MemberState::Ok && !d.standin)
+        .map(|d| (d.dev.clone(), d.geom))
+        .collect();
+    anyhow::ensure!(
+        !active.is_empty(),
+        "no active member disks to mirror the config to"
+    );
+    mirror.set_disks(active);
+
+    Ok(PoolAssembly {
+        meta,
+        seqno,
+        assemble_report,
+        data,
+        parity,
+        mirror,
+    })
+}
+
+/// Default device-scan directory: stable-by-id symlinks to every disk.
+pub const DEFAULT_SCAN_DIR: &str = "/dev/disk/by-id";
+
+/// True for `/dev/disk/by-id`-style PARTITION entry names (`...-partN`) —
+/// ferraid members are whole devices; partitions are never probed.
+fn is_partition_name(name: &str) -> bool {
+    match name.rfind("-part") {
+        Some(i) => {
+            let digits = &name[i + "-part".len()..];
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Read-only device scan: probe every entry under `dir` (default
+/// [`DEFAULT_SCAN_DIR`]) for a ferraid member anchor. Never writes. Skips
+/// partition entries (`-partN`), dedupes symlinks by canonical target, and
+/// silently skips anything that is not a block device or regular file, or
+/// that cannot be opened/probed (logged at debug).
+pub fn scan(dir: &Path) -> Result<Vec<(PathBuf, Anchor)>> {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("scan directory {}", dir.display()))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut hits = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_partition_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            log::debug!("scan: cannot resolve {}", path.display());
+            continue;
+        };
+        if !seen.insert(canon.clone()) {
+            continue; // another name for a device we already probed
+        }
+        let Ok(md) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let ft = md.file_type();
+            // Whole block devices are the production target; regular files
+            // are accepted so file-backed test pools are scannable too.
+            if !ft.is_block_device() && !ft.is_file() {
+                continue;
+            }
+        }
+        let Ok(fdev) = FileDev::open(&canon, false) else {
+            log::debug!("scan: cannot open {}", canon.display());
+            continue;
+        };
+        match smol::block_on(probe_anchor(&fdev)) {
+            Ok(Some(anchor)) => hits.push((canon, anchor)),
+            Ok(None) => {}
+            Err(e) => log::debug!("scan: probe {}: {e}", canon.display()),
+        }
+    }
+    Ok(hits)
+}
+
+/// One pool found by [`scan_groups`]: the member paths carrying its anchors,
+/// plus a best-effort read of its mirrored config.
+pub struct ScanGroup {
+    /// Best config document found (from the first member disk yielding a
+    /// valid slot); `None` if no located disk holds a readable config.
+    pub meta: Option<ArrayMeta>,
+    /// The seqno of `meta` (0 when `meta` is `None`).
+    pub seqno: u64,
+    /// Member devices found, with their anchors.
+    pub members: Vec<(PathBuf, Anchor)>,
+}
+
+/// Scan `dir` and group the anchors found by array GUID, attaching each
+/// group's best-effort config document. Read-only.
+pub fn scan_groups(dir: &Path) -> Result<BTreeMap<Guid, ScanGroup>> {
+    let mut groups: BTreeMap<Guid, ScanGroup> = BTreeMap::new();
+    for (path, anchor) in scan(dir)? {
+        let group = groups
+            .entry(anchor.array_guid)
+            .or_insert_with(|| ScanGroup {
+                meta: None,
+                seqno: 0,
+                members: Vec::new(),
+            });
+        if group.meta.is_none()
+            && let Ok(fdev) = FileDev::open(&path, false)
+            && let Ok(geom) =
+                MetaGeometry::from_meta_len(fdev.len_bytes(), anchor.meta_len, config_slot_bytes())
+            && let Ok(Some(doc)) = smol::block_on(ferraid_common::config_store::read_best(
+                &fdev,
+                &geom,
+                Some(&anchor.array_guid),
+            ))
+        {
+            group.seqno = doc.seqno;
+            group.meta = Some(doc.meta);
+        }
+        group.members.push((path, anchor));
+    }
+    Ok(groups)
+}
+
+/// Scan `dir` and pick the one pool whose config `array_name` is `pool`.
+/// Errors list the available pools when absent, and demand explicit
+/// `--device` paths when two arrays carry the same name.
+pub fn select_pool(dir: &Path, pool: &str) -> Result<ScanGroup> {
+    let groups = scan_groups(dir)?;
+    let names: Vec<String> = groups
+        .iter()
+        .map(|(guid, g)| match &g.meta {
+            Some(m) => format!("{} ({}…)", m.array_name, &guid.to_hex()[..12]),
+            None => format!("<unreadable config> ({}…)", &guid.to_hex()[..12]),
+        })
+        .collect();
+    let mut matches: Vec<(Guid, ScanGroup)> = groups
+        .into_iter()
+        .filter(|(_, g)| g.meta.as_ref().is_some_and(|m| m.array_name == pool))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.pop().expect("len checked").1),
+        0 => {
+            if names.is_empty() {
+                bail!(
+                    "no pool named '{pool}' found (no ferraid members under {})",
+                    dir.display()
+                );
+            }
+            bail!(
+                "no pool named '{pool}' found under {}; available pools: {}",
+                dir.display(),
+                names.join(", ")
+            );
+        }
+        n => bail!(
+            "pool name '{pool}' is ambiguous: {n} distinct arrays carry it ({}); \
+             pass the member devices explicitly with --device",
+            matches
+                .iter()
+                .map(|(g, _)| format!("{}…", &g.to_hex()[..12]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Create the inert stand-in for a missing failed parity member: a sparse
+/// file under `/var/tmp`, sized so its tail geometry leaves at least
+/// `parity_cover` usable bytes (satisfying `ArrayCore`'s positional geometry
+/// checks), opened as a `UringDev` and immediately unlinked.
+fn make_standin(
+    member_name: &str,
+    parity_cover: u64,
+    region_size: u64,
+    reactor: &UringReactor,
+) -> Result<(UringDev, MetaGeometry)> {
+    let mut len = parity_cover + (8 << 20);
+    let geom = loop {
+        match MetaGeometry::parity(len, region_size, MetaParams::default()) {
+            Ok(g) if g.usable() >= parity_cover => break g,
+            _ => len += 1 << 20,
+        }
+    };
+    let path = PathBuf::from(format!(
+        "/var/tmp/ferraid-standin-{}-{}.img",
+        std::process::id(),
+        member_name
+    ));
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("create stand-in {}", path.display()))?;
+    f.set_len(len)
+        .with_context(|| format!("size stand-in {}", path.display()))?;
+    drop(f);
+    let dev = UringDev::open(&path, reactor.clone())
+        .with_context(|| format!("open stand-in {}", path.display()))?;
+    // Unlink now: the open fd keeps it alive; nothing outlives the daemon.
+    let _ = std::fs::remove_file(&path);
+    Ok((dev, geom))
+}

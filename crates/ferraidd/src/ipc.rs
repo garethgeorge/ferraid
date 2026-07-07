@@ -225,6 +225,9 @@ mod tests {
                 },
                 members: Vec::new(),
                 rebuild: None,
+                array_guid: "0".repeat(64),
+                config_seqno: 1,
+                vdev_mounts: Vec::new(),
             }),
             RpcRequest::Stop => RpcResponse::Stopping,
             other => RpcResponse::Error {

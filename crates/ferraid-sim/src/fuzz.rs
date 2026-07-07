@@ -8,15 +8,25 @@
 //!   random executor step mid-workload, reopen, recover, then check the
 //!   block-contract oracle: committed lanes read back exactly; uncommitted
 //!   lanes are per-sector either old or new; recovery closes every write
-//!   hole (full parity + blocksum audit)
-//! - **corrupt**: silent bit flips on a random disk, then a scrub that must
-//!   detect, attribute, and repair them
+//!   hole (full parity codeword audit)
+//! - **corrupt**: silent bit flips on a random PARITY disk, then a scrub
+//!   that must detect the inconsistency and rewrite parity from data
+//!   (UNRAID-style: data disks are trusted, there is no attribution)
 //! - **fail**: kill a disk mid-life, verify degraded reads against the
 //!   shadow, replace and rebuild to completion
 //!
 //! Every phase boundary re-verifies the full array against the shadow
 //! model, and the run ends with a settle + total audit. Determinism: a
 //! failing seed reproduces bit-identically.
+//!
+//! NOTE: oracle re-baselined twice; pre-refactor repro seeds are not
+//! comparable. First the blocksum removal (the blocksum store and its
+//! "ssd-sums" device are gone), then the M2 per-disk intent refactor: the
+//! write-intent log moved from a dedicated "ssd-intent" SimDev into the tail
+//! metadata window of EACH parity disk (one log per parity disk), so the
+//! same seed explores a different schedule and workload than pre-M2 runs.
+//! A power cut now tears a parity disk's data and its own intent log
+//! together — exactly the production failure mode.
 //!
 //! Lanes are written at most once per epoch (an epoch ends at every settle
 //! or recovery), which keeps the post-crash legal-state set per lane to
@@ -26,11 +36,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, VerifyMode};
+use ferraid_common::array::ArrayCore;
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::blocksum::{BlocksumParams, BlocksumStore, DiskRef, hash_granule};
-use ferraid_common::intent::{IntentLog, IntentParams};
+use ferraid_common::dev_adapters::WindowedDev;
+use ferraid_common::disk_ref::DiskRef;
+use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_common::parity::ParityCode;
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
@@ -127,12 +139,95 @@ fn pick_geometry(seed: u64) -> Geometry {
     }
 }
 
+/// All members are windowed views over `SimDev`s (mirroring production,
+/// where everything is `WindowedDev<UringDev>`): a data member is a
+/// zero-based full window; a parity member is the usable prefix of its disk,
+/// whose tail metadata window carries that disk's own intent log.
+type Wdev = WindowedDev<SimDev>;
+
+const FUZZ_UUID: [u8; 16] = [0xFA; 16];
+
+/// Sim-scale tail-metadata params (production uses `MetaParams::default()`;
+/// the geometry formula is the contract, the constants are scale).
+fn small_meta() -> MetaParams {
+    MetaParams {
+        config_slot_bytes: 4096,
+        headroom: 0,
+        align: 4096,
+    }
+}
+
+/// Smallest parity SimDev length whose tail metadata geometry leaves at
+/// least `pcover` usable parity bytes (converges immediately at sim scale).
+fn parity_dev_len(pcover: u64, region: u64) -> u64 {
+    let mut len = pcover + 8 * 4096;
+    loop {
+        if let Ok(g) = MetaGeometry::parity(len, region, small_meta())
+            && g.usable() >= pcover
+        {
+            return len;
+        }
+        len += 4096;
+    }
+}
+
+/// Format a fresh intent log on `dev`'s tail window; `all_dirty` marks every
+/// region (the spare-replacement / recreate-after-damage path).
+async fn create_intent(
+    dev: &SimDev,
+    region: u64,
+    pcover: u64,
+    all_dirty: bool,
+) -> Result<IntentLog<Wdev>, String> {
+    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
+        .map_err(|e| format!("meta geometry: {e}"))?;
+    let window = geom
+        .intent_window(dev.clone())
+        .map_err(|e| format!("intent window: {e}"))?;
+    let rc = pcover.div_ceil(region);
+    let log = IntentLog::create(window, IntentParams::new(FUZZ_UUID, region, rc))
+        .await
+        .map_err(|e| format!("intent create: {e}"))?;
+    if all_dirty {
+        log.mark_dirty(0..rc)
+            .await
+            .map_err(|e| format!("mark all dirty: {e}"))?;
+    }
+    Ok(log)
+}
+
+/// Reopen one parity disk's own intent log from its tail window, mirroring
+/// the daemon: a window with no valid header (torn beyond both A/B slots) is
+/// recreated ALL-DIRTY — full recovery for that disk, the safe direction.
+async fn open_or_recreate_intent(
+    dev: &SimDev,
+    region: u64,
+    pcover: u64,
+) -> Result<IntentLog<Wdev>, String> {
+    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
+        .map_err(|e| format!("meta geometry: {e}"))?;
+    let window = geom
+        .intent_window(dev.clone())
+        .map_err(|e| format!("intent window: {e}"))?;
+    match IntentLog::open(window).await {
+        Ok(log) => Ok(log),
+        Err(IntentError::NoValidHeader) => create_intent(dev, region, pcover, true).await,
+        Err(e) => Err(format!("intent open: {e}")),
+    }
+}
+
+/// The parity-data member view of one parity SimDev.
+fn parity_member(dev: &SimDev, region: u64) -> Result<Wdev, String> {
+    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
+        .map_err(|e| format!("meta geometry: {e}"))?;
+    geom.parity_data(dev.clone())
+        .map_err(|e| format!("parity window: {e}"))
+}
+
 struct Rig {
-    core: Rc<ArrayCore<SimDev>>,
+    core: Rc<ArrayCore<Wdev>>,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
-    ssd_sums: SimDev,
-    ssd_intent: SimDev,
 }
 
 struct Harness {
@@ -141,8 +236,6 @@ struct Harness {
     exe: SimExecutor,
     rig: Rig,
     shadow: Vec<Vec<u8>>,
-    /// Granule indices known to carry hashes (acked writes), per vdev.
-    written: Vec<std::collections::BTreeSet<u64>>,
     epoch: u64,
     summary: FuzzSummary,
 }
@@ -221,7 +314,10 @@ impl Harness {
         })
     }
 
-    /// Parity + blocksum audit on durable snapshots. Call only when settled.
+    /// Parity codeword audit on durable snapshots. Call only when settled.
+    /// Audits parity bytes [0, pcover) only: the parity-data window is based
+    /// at 0, and everything above `usable()` is the tail metadata window
+    /// (the intent log), which is not parity.
     fn audit_durable(&mut self, what: &str) -> Result<(), Failure> {
         let dsnaps: Vec<Vec<u8>> = self.rig.data.iter().map(|d| d.durable_snapshot()).collect();
         let psnaps: Vec<Vec<u8>> = self
@@ -231,9 +327,10 @@ impl Harness {
             .map(|p| p.durable_snapshot())
             .collect();
         let gsize = self.geo.granule as usize;
+        let pcover = self.pcover() as usize;
         let n_parity = self.geo.n_parity as usize;
         let mut code = ParityCode::new(self.geo.data_lens.len(), n_parity).unwrap();
-        for gpos in 0..psnaps[0].len() / gsize {
+        for gpos in 0..pcover / gsize {
             let gs = gpos * gsize;
             let shards: Vec<Vec<u8>> = dsnaps
                 .iter()
@@ -258,41 +355,7 @@ impl Harness {
                 );
             }
         }
-
-        // Blocksums vs durable content.
-        let core = self.rig.core.clone();
-        let lens = self.geo.data_lens.clone();
-        let granule = self.geo.granule;
-        let res = self.drive(
-            async move {
-                let seed = core.blocksums().params().array_seed();
-                for (i, snap) in dsnaps.iter().enumerate() {
-                    for g in 0..lens[i].div_ceil(granule) {
-                        let stored = match core.blocksums().get(DiskRef::Data(i as u32), g).await {
-                            Ok(s) => s,
-                            Err(e) => return Err(format!("sums get: {e}")),
-                        };
-                        let gs = (g * granule) as usize;
-                        let mut content = vec![0u8; granule as usize];
-                        let n = (snap.len() - gs).min(granule as usize);
-                        content[..n].copy_from_slice(&snap[gs..gs + n]);
-                        if stored == ferraid_common::blocksum::HASH_UNKNOWN {
-                            if content.iter().any(|&b| b != 0) {
-                                return Err(format!("data {i} granule {g}: UNKNOWN, nonzero"));
-                            }
-                        } else if hash_granule(seed, &content) != stored {
-                            return Err(format!("data {i} granule {g}: hash mismatch"));
-                        }
-                    }
-                }
-                Ok(())
-            },
-            what,
-        )?;
-        res.map_err(|context| Failure {
-            seed: self.seed,
-            context: format!("{what}: {context}"),
-        })
+        Ok(())
     }
 }
 
@@ -360,7 +423,7 @@ async fn build_rig_inner(
     n_parity: u32,
     granule: u64,
     region: u64,
-    devs: Option<(Vec<SimDev>, Vec<SimDev>, SimDev, SimDev)>,
+    devs: Option<(Vec<SimDev>, Vec<SimDev>)>,
 ) -> Result<Rig, String> {
     let n_data = geo_data.len() as u32;
     let layout =
@@ -368,8 +431,8 @@ async fn build_rig_inner(
     let max_len = geo_data.iter().copied().max().unwrap();
     let pcover = max_len.div_ceil(granule) * granule;
 
-    let (data, parity, ssd_sums, ssd_intent, fresh) = match devs {
-        Some((d, p, s, i)) => (d, p, s, i, false),
+    let (data, parity, fresh) = match devs {
+        Some((d, p)) => (d, p, false),
         None => {
             let data: Vec<SimDev> = geo_data
                 .iter()
@@ -377,66 +440,47 @@ async fn build_rig_inner(
                 .map(|(i, &l)| SimDev::new(l, substream(seed, &format!("data{i}"))))
                 .collect();
             let parity: Vec<SimDev> = (0..n_parity)
-                .map(|j| SimDev::new(pcover, substream(seed, &format!("parity{j}"))))
+                .map(|j| {
+                    SimDev::new(
+                        parity_dev_len(pcover, region),
+                        substream(seed, &format!("parity{j}")),
+                    )
+                })
                 .collect();
-            let total: u64 = geo_data.iter().map(|&l| l.div_ceil(granule)).sum::<u64>()
-                + n_parity as u64 * (pcover / granule);
-            let ssd_sums = SimDev::new((16 + total) * 4096, substream(seed, "ssd-sums"));
-            let ssd_intent = SimDev::new(64 * 4096, substream(seed, "ssd-intent"));
-            (data, parity, ssd_sums, ssd_intent, true)
+            (data, parity, true)
         }
     };
 
-    let (sums, intent) = if fresh {
-        let mut disks = Vec::new();
-        for (i, &l) in geo_data.iter().enumerate() {
-            disks.push((DiskRef::Data(i as u32), l.div_ceil(granule)));
-        }
-        for j in 0..n_parity {
-            disks.push((DiskRef::Parity(j), pcover / granule));
-        }
-        let sums = BlocksumStore::create(
-            ssd_sums.clone(),
-            BlocksumParams::new([0xFA; 16], seed ^ 0xF422, granule, disks),
-        )
-        .await
-        .map_err(|e| format!("sums create: {e}"))?;
-        let intent = IntentLog::create(
-            ssd_intent.clone(),
-            IntentParams::new([0xFA; 16], region, pcover.div_ceil(region)),
-        )
-        .await
-        .map_err(|e| format!("intent create: {e}"))?;
-        ssd_sums.flush().await.map_err(|e| format!("{e}"))?;
-        ssd_intent.flush().await.map_err(|e| format!("{e}"))?;
-        (sums, intent)
-    } else {
-        let sums = BlocksumStore::open(ssd_sums.clone())
-            .await
-            .map_err(|e| format!("sums open ({epoch_tag}): {e}"))?;
-        let intent = IntentLog::open(ssd_intent.clone())
-            .await
-            .map_err(|e| format!("intent open ({epoch_tag}): {e}"))?;
-        (sums, intent)
-    };
+    // One intent log per parity disk, on its own tail window. Fresh logs are
+    // clean (SimDevs are zeroed, so the codeword is trivially consistent —
+    // no initial sync needed); reopen mirrors the daemon's fallback.
+    let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        let log = if fresh {
+            create_intent(dev, region, pcover, false).await?
+        } else {
+            open_or_recreate_intent(dev, region, pcover)
+                .await
+                .map_err(|e| format!("({epoch_tag}) {e}"))?
+        };
+        intents.push(log);
+    }
 
-    let core = ArrayCore::new(
-        layout,
-        data.clone(),
-        parity.clone(),
-        sums,
-        intent,
-        VerifyMode::Aligned,
-    )
-    .map_err(|e| format!("assemble: {e}"))?;
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .map(|d| {
+            WindowedDev::new(d.clone(), 0, d.len_bytes()).map_err(|e| format!("data window: {e}"))
+        })
+        .collect::<Result<_, String>>()?;
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| parity_member(p, region))
+        .collect::<Result<_, String>>()?;
 
-    Ok(Rig {
-        core,
-        data,
-        parity,
-        ssd_sums,
-        ssd_intent,
-    })
+    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+        .map_err(|e| format!("assemble: {e}"))?;
+
+    Ok(Rig { core, data, parity })
 }
 
 pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
@@ -462,14 +506,12 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         .iter()
         .map(|&l| vec![0u8; l as usize])
         .collect();
-    let written = geo.data_lens.iter().map(|_| Default::default()).collect();
     let mut h = Harness {
         seed,
         geo,
         exe,
         rig,
         shadow,
-        written,
         epoch: 0,
         summary: FuzzSummary::default(),
     };
@@ -527,7 +569,6 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
     for l in &lanes {
         h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
             .copy_from_slice(&l.payload);
-        h.written[l.vdev].insert(l.off / h.geo.granule);
     }
     h.audit_durable("workload settle audit")
 }
@@ -580,20 +621,15 @@ fn crash_phase(h: &mut Harness, cfg: &FuzzConfig, rng: &mut ChaCha8Rng) -> Resul
     let _ = h.exe.run_until(|| false, cut);
     let events: Vec<Ev> = events.borrow().clone();
 
+    // The intent log lives ON each parity disk, so this tears parity data
+    // and its own log together — the real production failure mode.
     for d in h.rig.data.iter().chain(h.rig.parity.iter()) {
         d.power_cut();
     }
-    h.rig.ssd_sums.power_cut();
-    h.rig.ssd_intent.power_cut();
     h.exe.clear_tasks();
 
     // Reassemble + recover.
-    let devs = (
-        h.rig.data.clone(),
-        h.rig.parity.clone(),
-        h.rig.ssd_sums.clone(),
-        h.rig.ssd_intent.clone(),
-    );
+    let devs = (h.rig.data.clone(), h.rig.parity.clone());
     let (dl, np, g, r) = (
         h.geo.data_lens.clone(),
         h.geo.n_parity,
@@ -661,9 +697,6 @@ fn crash_phase(h: &mut Harness, cfg: &FuzzConfig, rng: &mut ChaCha8Rng) -> Resul
         }
         // Adopt the materialized outcome.
         h.shadow[l.vdev][l.off as usize..l.off as usize + got.len()].copy_from_slice(got);
-        if events.contains(&Ev::Acked { lane: k }) {
-            h.written[l.vdev].insert(l.off / h.geo.granule);
-        }
     }
 
     // Recovery must have closed every write hole.
@@ -676,7 +709,13 @@ fn crash_phase(h: &mut Harness, cfg: &FuzzConfig, rng: &mut ChaCha8Rng) -> Resul
     h.audit_durable("post-recovery audit")
 }
 
-/// Silent corruption then a scrub that must repair it.
+/// Silent PARITY corruption then a scrub that must restore consistency.
+///
+/// Data-disk corruption is no longer a recoverable event: with no content
+/// hashes scrub cannot attribute a mismatch, trusts data, and rewrites
+/// parity to match whatever the data disks hold (see the trust model in
+/// `ArrayCore`). Only parity corruption is a repairable fault, so that is
+/// the only arm this phase exercises.
 fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
     h.summary.corruptions += 1;
     let core = h.rig.core.clone();
@@ -689,42 +728,25 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
         context,
     })?;
 
-    // One victim disk, one range inside a granule that carries a hash —
-    // corruption of never-written (hash-UNKNOWN) space is legitimately
-    // unattributable, and scrub reporting it unrecoverable is correct.
-    let n = h.rig.data.len();
-    let mut candidates: Vec<(usize, u64)> = Vec::new();
-    for (v, set) in h.written.iter().enumerate() {
-        for &g in set {
-            candidates.push((v, g));
-        }
-    }
-    // Parity carries a hash wherever any vdev wrote.
-    let parity_granules: std::collections::BTreeSet<u64> =
-        h.written.iter().flatten().copied().collect();
-    for j in 0..h.rig.parity.len() {
-        for &g in &parity_granules {
-            candidates.push((n + j, g));
-        }
-    }
-    if candidates.is_empty() {
-        // Nothing hash-covered yet; corruption would be unattributable.
-        return workload_phase(h, &FuzzConfig::small());
-    }
-    let &(victim, granule) = candidates
-        .get(rng.random_range(0..candidates.len()))
-        .unwrap();
-    let dev = if victim < n {
-        &h.rig.data[victim]
-    } else {
-        &h.rig.parity[victim - n]
-    };
+    // Pick a range of PARITY DATA on one parity disk: offsets stay within
+    // [0, pcover), which the parity-data window maps at base 0 — never the
+    // tail metadata window (intent-log damage is a different fault, and
+    // corrupting it here would invalidate the scrub assertions below).
+    // After the settle above the codeword is consistent at every granule
+    // position, so flipping bits is guaranteed to differ from the
+    // recomputed parity.
+    let j = rng.random_range(0..h.rig.parity.len());
+    let dev = &h.rig.parity[j];
+    let granule = rng.random_range(0..h.pcover() / h.geo.granule);
     let gstart = granule * h.geo.granule;
-    let span = h.geo.granule.min(dev.len_bytes() - gstart);
+    let span = h.geo.granule;
     let len = rng.random_range(64..=span.min(2048));
     let off = gstart + rng.random_range(0..=(span - len));
     let mut crng = substream(h.seed, &format!("corrupt-{}", h.summary.corruptions));
     dev.corrupt_durable(off, len, &mut crng);
+
+    // Data disks must come through the scrub byte-identical.
+    let data_before: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
 
     let core = h.rig.core.clone();
     let report = h
@@ -743,10 +765,23 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
             seed: h.seed,
             context,
         })?;
+    // Deterministic (not a soft check): the array was settled-consistent
+    // before the bit flips, so the corrupted granule mismatches and scrub
+    // must have rewritten it.
     ensure!(
         h,
-        report.unrecoverable == 0,
-        "single-disk corruption must be recoverable: {report:?}"
+        report.repaired_parity >= 1,
+        "parity corruption not repaired by scrub: {report:?}"
+    );
+
+    // Post-scrub the durable codeword must be green again, and the data
+    // disks untouched (scrub only ever writes parity).
+    h.audit_durable("post-scrub audit")?;
+    let data_after: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
+    ensure!(
+        h,
+        data_before == data_after,
+        "scrub modified a data disk (must only rewrite parity)"
     );
     Ok(())
 }
@@ -769,7 +804,12 @@ fn fail_rebuild_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failu
     let (target, spare_len) = if victim < n {
         (DiskRef::Data(victim as u32), h.geo.data_lens[victim])
     } else {
-        (DiskRef::Parity((victim - n) as u32), h.pcover())
+        // A parity spare is a parity-shaped disk: usable prefix >= pcover
+        // plus its own tail metadata window.
+        (
+            DiskRef::Parity((victim - n) as u32),
+            parity_dev_len(h.pcover(), h.geo.region),
+        )
     };
     match target {
         DiskRef::Data(i) => h.rig.data[i as usize].kill(),
@@ -784,16 +824,49 @@ fn fail_rebuild_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failu
         spare_len,
         substream(h.seed, &format!("spare-{}", h.summary.fail_rebuilds)),
     );
-    h.rig
-        .core
-        .replace_disk(target, spare.clone())
-        .map_err(|e| Failure {
-            seed: h.seed,
-            context: format!("replace: {e}"),
-        })?;
     match target {
-        DiskRef::Data(i) => h.rig.data[i as usize] = spare,
-        DiskRef::Parity(j) => h.rig.parity[j as usize] = spare,
+        DiskRef::Data(i) => {
+            let member =
+                WindowedDev::new(spare.clone(), 0, spare.len_bytes()).map_err(|e| Failure {
+                    seed: h.seed,
+                    context: format!("spare window: {e}"),
+                })?;
+            h.rig
+                .core
+                .replace_disk(target, member, None)
+                .map_err(|e| Failure {
+                    seed: h.seed,
+                    context: format!("replace: {e}"),
+                })?;
+            h.rig.data[i as usize] = spare;
+        }
+        DiskRef::Parity(j) => {
+            // Parity spare: fresh ALL-DIRTY log on its own tail window (the
+            // old log died with the old disk).
+            let (region, pcover) = (h.geo.region, h.pcover());
+            let sp = spare.clone();
+            let log = h
+                .drive(
+                    async move { create_intent(&sp, region, pcover, true).await },
+                    "spare intent",
+                )?
+                .map_err(|context| Failure {
+                    seed: h.seed,
+                    context,
+                })?;
+            let member = parity_member(&spare, region).map_err(|context| Failure {
+                seed: h.seed,
+                context,
+            })?;
+            h.rig
+                .core
+                .replace_disk(target, member, Some(log))
+                .map_err(|e| Failure {
+                    seed: h.seed,
+                    context: format!("replace: {e}"),
+                })?;
+            h.rig.parity[j as usize] = spare;
+        }
     }
 
     let core = h.rig.core.clone();

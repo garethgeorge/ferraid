@@ -10,7 +10,10 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
+use ferraid_common::blockdev::BlockDev;
+use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
 const REGION_SIZE: u64 = 64 * 1024 * 1024;
@@ -329,6 +332,63 @@ fn write_error_leaves_region_clean_then_retry_succeeds() {
 
     // And it is durable.
     assert_eq!(open_dirty(master + 1, &dev), vec![3], "retry persisted");
+}
+
+/// Test 6b (M2): the exact create/mark/crash/reopen flow of tests 1–2, but
+/// over a `WindowedDev<SimDev>` tail metadata window laid out by
+/// [`MetaGeometry`] — where the log lives in production (one per parity
+/// disk). Proves offset-shifted operation is identical, that a power cut of
+/// the UNDERLYING disk tears the windowed log exactly like a dedicated
+/// device, and that the log never scribbles outside its window (the
+/// parity-data prefix stays untouched).
+#[test]
+fn windowed_tail_log_survives_underlying_power_cut() {
+    let master = 0x717A_11;
+    const REGION: u64 = 64 * 1024;
+
+    // A 1 MiB "parity disk" with a sim-scale tail metadata region.
+    let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
+    let meta = MetaParams {
+        config_slot_bytes: 4096,
+        headroom: 0,
+        align: 4096,
+    };
+    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, meta).unwrap();
+    let usable = geom.usable() as usize;
+    let params = IntentParams::new([0xA5; 16], REGION, 8);
+    assert!(geom.intent_window_len() >= params.device_len_required());
+
+    // Create + mark over the tail window.
+    {
+        let mut ex = SimExecutor::from_seed(master);
+        let window: WindowedDev<SimDev> = geom.intent_window(dev.clone()).unwrap();
+        let log = Rc::new(run_to(&mut ex, IntentLog::create(window, params.clone())).unwrap());
+        let l = log.clone();
+        run_to(&mut ex, async move {
+            l.mark_dirty(2..5).await.unwrap();
+        });
+    }
+
+    // Tear the UNDERLYING disk with a keep-none power cut: the windowed log
+    // must survive purely on its durable (flushed) pages, exactly as a
+    // dedicated device would.
+    dev.power_cut_deterministic(|_| false);
+
+    // The log never wrote below its window: the parity-data prefix is
+    // untouched (still zero).
+    let snap = dev.durable_snapshot();
+    assert!(
+        snap[..usable].iter().all(|&b| b == 0),
+        "intent log scribbled on the parity-data prefix"
+    );
+
+    // Reopen through a fresh window over the same disk.
+    let mut ex = SimExecutor::from_seed(master + 1);
+    let window: WindowedDev<SimDev> = geom.intent_window(dev.clone()).unwrap();
+    let log = run_to(&mut ex, IntentLog::open(window)).unwrap();
+    assert_eq!(log.dirty_regions(), vec![2, 3, 4], "dirty set survives");
+    assert_eq!(log.params(), &params, "geometry survives");
+    assert!(!log.was_clean_shutdown(), "mark cleared the clean flag");
 }
 
 /// Test 7: the same master seed reproduces the exact durable image; a different

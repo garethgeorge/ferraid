@@ -2,13 +2,15 @@
 
 pub mod array;
 pub mod blockdev;
-pub mod blocksum;
-pub mod config;
-pub mod device_id;
+pub mod config_store;
+pub mod dev_adapters;
+pub mod disk_ref;
 pub mod file_dev;
 pub mod format;
 pub mod intent;
 pub mod layout;
+pub mod meta;
+pub mod meta_region;
 pub mod parity;
 pub mod range_lock;
 pub mod rpc;

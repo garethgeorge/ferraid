@@ -94,6 +94,10 @@ fn array_xfs_multidev() {
 /// Same rig across two phases: write + verify with a clean stop, then restart
 /// (which must report a clean recovery) and re-verify the identical workload
 /// checksums, then clean stop again.
+///
+/// Note the first start is NOT clean: create marks every intent region dirty,
+/// so boot #1 performs the initial parity sync. Only the post-clean-stop
+/// restart is expected to boot clean.
 #[test]
 #[ignore]
 fn array_restart_reverify() {
@@ -111,10 +115,20 @@ fn array_restart_reverify() {
         },
     ];
 
-    // Phase 1: fresh array boots clean; write + verify both vdevs; clean stop.
+    // Phase 1: the FIRST start of a fresh array runs the initial parity sync
+    // (create marks all regions dirty), so it must NOT report clean; then
+    // write + verify both vdevs; clean stop.
     {
         let handle = rig.start().expect("start #1");
-        assert!(handle.was_clean, "fresh array should boot clean");
+        assert!(
+            !handle.was_clean,
+            "fresh array's first start must run the initial parity sync (was_clean=false)"
+        );
+        assert!(
+            handle.recovered_regions > 0,
+            "initial sync should recover (sync) >0 regions, got {}",
+            handle.recovered_regions
+        );
         let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
         for (i, path) in vdevs.iter().enumerate() {
             fs::mkfs(path, FsType::Xfs).expect("mkfs");
@@ -204,7 +218,9 @@ fn array_unclean_restart_recovers() {
     env_logger::try_init().ok();
 
     // 128 MiB data disks: the marker lands in region 0, so exactly one 64 MiB
-    // region needs recovering — quick, but genuinely non-clean.
+    // region needs recovering — quick, but genuinely non-clean. (The daemon's
+    // FIRST start below additionally performs the initial parity sync of all
+    // regions before it reports its vdevs; that is invisible to this test.)
     let rig = ArrayRig::create_mb(&[128, 128], 1).expect("create rig");
     let binary = ferraidd_binary().expect("locate/build ferraidd binary");
 
@@ -213,7 +229,8 @@ fn array_unclean_restart_recovers() {
     let marker: Vec<u8> = (0..MARK_LEN).map(|i| (i as u8) ^ 0x5A).collect();
 
     // Phase 1: run the real daemon and crash it.
-    let mut daemon = DaemonChild::spawn(&binary, &rig.config_path, 2).expect("spawn daemon");
+    let mut daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
+        .expect("spawn daemon");
     let dev_ids: Vec<i32> = daemon
         .vdev_paths
         .iter()
@@ -303,13 +320,18 @@ struct DaemonChild {
 }
 
 impl DaemonChild {
-    /// Spawn `binary start --config <config>` and wait (bounded) until it prints
-    /// `num_vdevs` vdev lines on stdout.
-    fn spawn(binary: &Path, config_path: &Path, num_vdevs: usize) -> Result<Self> {
-        let mut child = Command::new(binary)
-            .arg("start")
-            .arg("--config")
-            .arg(config_path)
+    /// Spawn `binary start <pool> --device <p>... --socket <sock>` and wait
+    /// (bounded) until it prints `num_vdevs` vdev lines on stdout. The rig
+    /// formats its pools with the name "rig".
+    fn spawn(binary: &Path, devices: &[PathBuf], socket: &Path, num_vdevs: usize) -> Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("start").arg("rig");
+        for d in devices {
+            cmd.arg("--device").arg(d);
+        }
+        let mut child = cmd
+            .arg("--socket")
+            .arg(socket)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

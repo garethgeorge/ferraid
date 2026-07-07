@@ -1,12 +1,10 @@
 //! M4 integration: `ArrayCore` over `SimDev`s under the deterministic
 //! executor. Seeded concurrent workloads — including cross-vdev writes to
 //! the same granule index, which contend on parity — followed by a full
-//! settle and three verifications on the durable images:
+//! settle and two verifications on the durable images:
 //!
-//! 1. read-back through the core (verified reads) matches a shadow model
+//! 1. read-back through the core matches a shadow model
 //! 2. parity bytes equal the RS/XOR codeword of the data at every granule
-//! 3. every stored blocksum matches the content it covers (UNKNOWN only for
-//!    never-written granules, whose content must still be all zeros)
 //!
 //! Per-task write lanes within a granule keep same-vdev shadow updates
 //! unambiguous while still hammering the stripe locks (same granule, any
@@ -15,13 +13,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, VerifyMode};
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::blocksum::{
-    BlocksumParams, BlocksumStore, DiskRef, HASH_UNKNOWN, hash_granule,
-};
+use ferraid_common::array::ArrayCore;
+use ferraid_common::blockdev::{AlignedBuf, BlockDev};
+use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::intent::{IntentLog, IntentParams};
 use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_common::parity::ParityCode;
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -32,16 +29,45 @@ const TASKS: usize = 4;
 const OPS_PER_TASK: usize = 60;
 const LANE: u64 = GRANULE / TASKS as u64; // 4 KiB write lane per task
 
+/// All members are windowed views over `SimDev`s (mirroring production):
+/// each parity disk's tail metadata window carries its own intent log.
+type Wdev = WindowedDev<SimDev>;
+
 fn granules(len: u64) -> u64 {
     len.div_ceil(GRANULE)
 }
 
+fn pcover(data_lens: &[u64]) -> u64 {
+    granules(data_lens.iter().copied().max().unwrap()) * GRANULE
+}
+
+/// Sim-scale tail-metadata params (production uses `MetaParams::default()`).
+fn small_meta() -> MetaParams {
+    MetaParams {
+        config_slot_bytes: 4096,
+        headroom: 0,
+        align: 4096,
+    }
+}
+
+/// Smallest parity SimDev length whose tail geometry leaves >= `pcover`
+/// usable parity bytes (converges immediately at sim scale).
+fn parity_dev_len(pcover: u64) -> u64 {
+    let mut len = pcover + 8 * 4096;
+    loop {
+        if let Ok(g) = MetaGeometry::parity(len, REGION, small_meta())
+            && g.usable() >= pcover
+        {
+            return len;
+        }
+        len += 4096;
+    }
+}
+
 struct Rig {
-    core: Rc<ArrayCore<SimDev>>,
+    core: Rc<ArrayCore<Wdev>>,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
-    ssd: SimDev,
-    ssd_intent: SimDev,
 }
 
 async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
@@ -53,50 +79,37 @@ async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
         .enumerate()
         .map(|(i, &l)| SimDev::new(l, substream(master, &format!("data{i}"))))
         .collect();
-    let max_len = data_lens.iter().copied().max().unwrap();
-    let pcover = granules(max_len) * GRANULE;
+    let pc = pcover(data_lens);
     let parity: Vec<SimDev> = (0..n_parity)
-        .map(|j| SimDev::new(pcover, substream(master, &format!("parity{j}"))))
+        .map(|j| SimDev::new(parity_dev_len(pc), substream(master, &format!("parity{j}"))))
         .collect();
 
-    let total_granules: u64 =
-        data_lens.iter().map(|&l| granules(l)).sum::<u64>() + n_parity as u64 * granules(pcover);
-    let ssd = SimDev::new((16 + total_granules) * 4096, substream(master, "ssd"));
-
-    let mut disks = Vec::new();
-    for (i, &l) in data_lens.iter().enumerate() {
-        disks.push((DiskRef::Data(i as u32), granules(l)));
+    let region_count = pc.div_ceil(REGION);
+    let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
+        let window = geom.intent_window(dev.clone()).unwrap();
+        let log = IntentLog::create(window, IntentParams::new([7u8; 16], REGION, region_count))
+            .await
+            .unwrap();
+        intents.push(log);
     }
-    for j in 0..n_parity {
-        disks.push((DiskRef::Parity(j), granules(pcover)));
-    }
-    let params = BlocksumParams::new([7u8; 16], master ^ 0xfeed_beef, GRANULE, disks);
-    let store = BlocksumStore::create(ssd.clone(), params).await.unwrap();
 
-    let ssd_intent = SimDev::new(64 * 4096, substream(master, "ssd-intent"));
-    let region_count = pcover.div_ceil(REGION);
-    let iparams = IntentParams::new([7u8; 16], REGION, region_count);
-    let intent = IntentLog::create(ssd_intent.clone(), iparams)
-        .await
-        .unwrap();
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+        .collect();
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| {
+            let geom = MetaGeometry::parity(p.len_bytes(), REGION, small_meta()).unwrap();
+            geom.parity_data(p.clone()).unwrap()
+        })
+        .collect();
 
-    let core = ArrayCore::new(
-        layout,
-        data.clone(),
-        parity.clone(),
-        store,
-        intent,
-        VerifyMode::Aligned,
-    )
-    .unwrap();
+    let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
 
-    Rig {
-        core,
-        data,
-        parity,
-        ssd,
-        ssd_intent,
-    }
+    Rig { core, data, parity }
 }
 
 fn op_payload(master: u64, task: usize, op: usize, len: usize) -> Vec<u8> {
@@ -172,7 +185,7 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
         );
     }
 
-    // Settle: flush everything, persist blocksums.
+    // Settle: flush everything, clear the intent log.
     let settled = Rc::new(RefCell::new(false));
     {
         let core = rig.core.clone();
@@ -185,12 +198,12 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
         let out = exe.run_until(move || *s.borrow(), 1_000_000);
         assert!(matches!(out, RunOutcome::PredicateMet), "settle: {out:?}");
         assert!(
-            rig.core.intent().dirty_regions().is_empty(),
-            "settle must clear every dirty region"
+            rig.core.dirty_region_union().is_empty(),
+            "settle must clear every dirty region on every parity log"
         );
     }
 
-    // (1) Read-back through the core (verified reads) vs the shadow model.
+    // (1) Read-back through the core vs the shadow model.
     let readback_ok = Rc::new(RefCell::new(false));
     {
         let core = rig.core.clone();
@@ -223,10 +236,12 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
         );
     }
 
-    // (2) Parity codeword consistency on the durable images.
+    // (2) Parity codeword consistency on the durable images, over
+    // [0, pcover) only (above the usable prefix is the tail metadata
+    // window, not parity).
     let dsnaps: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
     let psnaps: Vec<Vec<u8>> = rig.parity.iter().map(|p| p.durable_snapshot()).collect();
-    let pcover = psnaps[0].len();
+    let pcover = pcover(&data_lens) as usize;
     let mut code = ParityCode::new(data_lens.len(), n_parity as usize).unwrap();
     let gsize = GRANULE as usize;
     for gpos in 0..pcover / gsize {
@@ -255,72 +270,12 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
         }
     }
 
-    // (3) Blocksums match durable content; UNKNOWN only for never-written
-    // granules, whose content must still be all zeros.
-    let verified = Rc::new(RefCell::new(false));
-    {
-        let core = rig.core.clone();
-        let dsnaps = dsnaps.clone();
-        let psnaps = psnaps.clone();
-        let dl = data_lens.clone();
-        let ok = verified.clone();
-        exe.spawn(async move {
-            let seed = core.blocksums().params().array_seed();
-            let check = |content: &[u8], stored: [u8; 16], what: String| {
-                if stored == HASH_UNKNOWN {
-                    assert!(
-                        content.iter().all(|&b| b == 0),
-                        "{what}: UNKNOWN hash but non-zero content"
-                    );
-                } else {
-                    assert_eq!(hash_granule(seed, content), stored, "{what}: hash mismatch");
-                }
-            };
-            for (i, snap) in dsnaps.iter().enumerate() {
-                for g in 0..granules(dl[i]) {
-                    let gs = (g * GRANULE) as usize;
-                    let mut content = vec![0u8; GRANULE as usize];
-                    let n = (snap.len() - gs).min(GRANULE as usize);
-                    content[..n].copy_from_slice(&snap[gs..gs + n]);
-                    let stored = core
-                        .blocksums()
-                        .get(DiskRef::Data(i as u32), g)
-                        .await
-                        .expect("get");
-                    check(&content, stored, format!("data {i} granule {g}"));
-                }
-            }
-            for (j, snap) in psnaps.iter().enumerate() {
-                for g in 0..(snap.len() as u64 / GRANULE) {
-                    let gs = (g * GRANULE) as usize;
-                    let stored = core
-                        .blocksums()
-                        .get(DiskRef::Parity(j as u32), g)
-                        .await
-                        .expect("get");
-                    check(
-                        &snap[gs..gs + GRANULE as usize],
-                        stored,
-                        format!("parity {j} granule {g}"),
-                    );
-                }
-            }
-            *ok.borrow_mut() = true;
-        });
-        let ok = verified.clone();
-        let out = exe.run_until(move || *ok.borrow(), 10_000_000);
-        assert!(
-            matches!(out, RunOutcome::PredicateMet),
-            "blocksum verify: {out:?}"
-        );
-    }
-
+    // The parity snapshots include each disk's tail metadata window, so the
+    // intent-log bytes are part of the fingerprint automatically.
     let mut fingerprint = Vec::new();
     for s in dsnaps.iter().chain(psnaps.iter()) {
         fingerprint.extend_from_slice(s);
     }
-    fingerprint.extend_from_slice(&rig.ssd.durable_snapshot());
-    fingerprint.extend_from_slice(&rig.ssd_intent.durable_snapshot());
     fingerprint
 }
 

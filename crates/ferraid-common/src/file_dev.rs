@@ -45,9 +45,8 @@ impl FileDev {
     }
 
     /// Create (or truncate) a regular file and size it to exactly `len` bytes.
-    /// Used to format SSD metadata files (blocksum store, intent log) before
-    /// [`crate::blocksum::BlocksumStore::create`] / [`crate::intent::IntentLog::create`]
-    /// write into them.
+    /// Used to format the SSD intent-log file before
+    /// [`crate::intent::IntentLog::create`] writes into it.
     pub fn create_sized(path: &Path, len: u64) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)

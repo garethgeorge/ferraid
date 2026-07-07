@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_common::array::DiskHealth;
-use ferraid_common::blocksum::DiskRef;
+use ferraid_common::disk_ref::DiskRef;
 use ferraid_test::array_rig::ArrayRig;
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
@@ -156,8 +156,8 @@ fn degraded_scrub_read_and_rebuild() {
         "healthy vdev1 must return the marker"
     );
 
-    // Fail data disk 1.
-    handle.fail(dev1).expect("fail data disk 1");
+    // Fail data disk 1 (by its config member name).
+    handle.fail("d1").expect("fail data disk 1");
     {
         let snap = handle.status().expect("status after fail");
         let h1 = snap
@@ -204,14 +204,16 @@ fn degraded_scrub_read_and_rebuild() {
 
     // Replace d1 with a fresh backing file and let the rebuild run.
     let spare = rig.make_spare(1).expect("make spare");
-    handle.replace(dev1, &spare).expect("replace d1");
+    handle.replace("d1", &spare).expect("replace d1");
     wait_rebuild_done(&handle, dev1, Duration::from_secs(120)).expect("rebuild completes");
 
-    // A full scrub of the now-healthy array must find nothing unrecoverable.
+    // A full scrub of the now-healthy array must complete and find every
+    // stripe codeword-consistent (nothing for it to rewrite).
     let summary = handle.scrub().expect("scrub");
+    assert!(summary.total_granules > 0, "scrub covered no granules");
     assert_eq!(
-        summary.unrecoverable, 0,
-        "scrub after rebuild must report 0 unrecoverable, got {summary:?}"
+        summary.repaired_parity, 0,
+        "scrub after rebuild must find the array consistent, got {summary:?}"
     );
 
     handle.stop().expect("clean stop");
@@ -229,18 +231,22 @@ fn degraded_scrub_read_and_rebuild() {
 }
 
 /// M8: corrupt a data backing file behind ferraid's back, then scrub — the
-/// mismatch must be detected, attributed, and repaired in place (data intact).
+/// codeword mismatch must be detected and parity REWRITTEN from the (now
+/// corrupt) data, which is adopted as truth. The corrupted bytes stay.
+///
+/// Policy change: no content hashes — data disks are always trusted; silent
+/// data corruption is adopted, not repaired. (UNRAID-style scrub: parity is
+/// the only thing ever rewritten.)
 #[test]
 #[ignore]
-fn degraded_scrub_repairs_backing_corruption() {
+fn degraded_scrub_adopts_backing_corruption() {
     env_logger::try_init().ok();
 
     let rig = ArrayRig::create_mb(&[RAW_DISK_MB, RAW_DISK_MB], 1).expect("create rig");
 
     // Phase 1: write a known marker to BOTH data vdevs at the same offset (so
-    // every member of the marker stripe has a known blocksum — a prerequisite
-    // for the scrub to reconstruct the corrupted member), then clean stop so
-    // the blocksums are durable.
+    // the marker stripe has real, non-zero content on every member), then
+    // clean stop so parity is durable.
     let mark0 = marker(0x20);
     let mark1 = marker(0x21);
     {
@@ -253,12 +259,12 @@ fn degraded_scrub_repairs_backing_corruption() {
     }
 
     // Corrupt data disk 0's backing file in place, at the marker offset. The
-    // stored blocksum still describes the original bytes, so this is silent
-    // corruption the scrub must catch.
+    // parity still describes the original bytes, so the stripe is now
+    // codeword-inconsistent — silent corruption the scrub must catch.
+    let garbage: Vec<u8> = (0..MARK_LEN)
+        .map(|i| (i as u8).wrapping_mul(31) ^ 0x7E)
+        .collect();
     {
-        let garbage: Vec<u8> = (0..MARK_LEN)
-            .map(|i| (i as u8).wrapping_mul(31) ^ 0x7E)
-            .collect();
         assert_ne!(garbage, mark0, "garbage must differ from the marker");
         let mut f = OpenOptions::new()
             .write(true)
@@ -269,37 +275,43 @@ fn degraded_scrub_repairs_backing_corruption() {
         f.sync_all().expect("sync corruption");
     }
 
-    // Phase 2: restart (clean recovery), scrub, verify.
+    // Phase 2: restart (clean recovery), scrub, verify the adoption semantics.
     let handle = rig.start().expect("start #2");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
     let vdevs: Vec<std::path::PathBuf> =
         handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
 
     let summary = handle.scrub().expect("scrub");
-    assert_eq!(
-        summary.unrecoverable, 0,
-        "scrub must not report unrecoverable damage, got {summary:?}"
-    );
     assert!(
-        summary.repaired_data >= 1,
-        "scrub must repair >=1 data granule, got {summary:?}"
+        summary.repaired_parity >= 1,
+        "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
     );
 
-    // The marker reads back intact through vdev0 (repaired copy served).
+    // The CORRUPTED bytes are served through vdev0: the data was adopted as
+    // truth, never restored from parity.
     flush_bufs(&vdevs[0]).expect("flushbufs vdev0");
     assert_eq!(
         read_dev(&vdevs[0], MARK_OFF, MARK_LEN).expect("read vdev0 after scrub"),
-        mark0,
-        "vdev0 marker must be intact after scrub repair"
+        garbage,
+        "vdev0 must serve the adopted (corrupted) bytes after scrub"
+    );
+
+    // A second scrub finds the array fully consistent (parity now matches the
+    // adopted data).
+    let summary2 = handle.scrub().expect("second scrub");
+    assert_eq!(
+        summary2.repaired_parity, 0,
+        "second scrub must find the array consistent, got {summary2:?}"
     );
 
     handle.stop().expect("clean stop #2");
 
-    // Device-level proof: the corruption was repaired IN the backing file.
-    let repaired =
+    // Device-level proof: the corruption REMAINS in the backing file (adopted,
+    // not repaired in place).
+    let adopted =
         read_file_region(rig.data_backing(0), MARK_OFF, MARK_LEN).expect("read d0 backing");
     assert_eq!(
-        repaired, mark0,
-        "d0 backing file bytes must be repaired in place"
+        adopted, garbage,
+        "d0 backing file must still hold the corrupted (adopted) bytes"
     );
 }
