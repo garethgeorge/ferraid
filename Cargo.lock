@@ -660,6 +660,7 @@ dependencies = [
  "env_logger",
  "ferraid-common",
  "ferraidd",
+ "libc",
  "log",
  "rand",
  "sha2",
