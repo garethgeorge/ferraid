@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{ArrayStats, DiskHealth};
+use ferraid_common::array::{ArrayStats, DiskHealth, Progress};
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{Guid, MemberRole, MemberState};
@@ -244,13 +244,13 @@ pub struct StatusSnapshot {
     pub vdev_sizes: Vec<u64>,
     /// Per-member RAM health, data disks then parity disks.
     pub health: Vec<(DiskRef, DiskHealth)>,
-    /// In-flight rebuild progress `(cursor_granule, total_granules)`.
-    pub rebuild: Option<(u64, u64)>,
-    /// In-flight crash-recovery progress `(regions_done, regions_total)`;
-    /// `Some` from boot until the recovery driver finishes.
-    pub recovery: Option<(u64, u64)>,
-    /// In-flight scrub progress `(cursor_granule, total_granules)`.
-    pub scrub: Option<(u64, u64)>,
+    /// In-flight rebuild progress (the core's typed value, verbatim).
+    pub rebuild: Option<Progress>,
+    /// In-flight crash-recovery progress; `Some` from boot until the
+    /// recovery driver finishes.
+    pub recovery: Option<Progress>,
+    /// In-flight scrub progress.
+    pub scrub: Option<Progress>,
     /// Outcome of the most recently completed scrub (cleared if a later
     /// scrub fails).
     pub last_scrub: Option<ScrubSummary>,

@@ -101,34 +101,22 @@ fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo], uptime_secs: u64) -> S
             }
         })
         .collect();
-    let rebuild = snap.rebuild.map(|(c, t)| RebuildInfo {
-        cursor_granules: c,
-        total_granules: t,
+    let rebuild = snap.rebuild.map(|p| RebuildInfo {
+        cursor_granules: p.cursor,
+        total_granules: p.total,
     });
-    // The unified in-flight operations list (recovery and a post-add resync
-    // are the same mechanism — both report as "recovery").
-    let mut ops = Vec::new();
-    if let Some((c, t)) = snap.recovery {
-        ops.push(OpInfo {
-            kind: "recovery".to_string(),
-            cursor: c,
-            total: t,
-        });
-    }
-    if let Some((c, t)) = snap.rebuild {
-        ops.push(OpInfo {
-            kind: "rebuild".to_string(),
-            cursor: c,
-            total: t,
-        });
-    }
-    if let Some((c, t)) = snap.scrub {
-        ops.push(OpInfo {
-            kind: "scrub".to_string(),
-            cursor: c,
-            total: t,
-        });
-    }
+    // The unified in-flight operations list, straight from the typed core
+    // progress values (recovery and a post-add resync are the same mechanism
+    // — both report as "recovery").
+    let ops = [snap.recovery, snap.rebuild, snap.scrub]
+        .into_iter()
+        .flatten()
+        .map(|p| OpInfo {
+            kind: p.kind.name().to_string(),
+            cursor: p.cursor,
+            total: p.total,
+        })
+        .collect();
     let state = if snap.recovery.is_some() {
         "recovering".to_string()
     } else {
@@ -153,9 +141,9 @@ fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo], uptime_secs: u64) -> S
         rebuild,
         array_guid: snap.array_guid.to_hex(),
         config_seqno: snap.seqno,
-        scrub: snap.scrub.map(|(c, t)| ScrubInfo {
-            cursor_granules: c,
-            total_granules: t,
+        scrub: snap.scrub.map(|p| ScrubInfo {
+            cursor_granules: p.cursor,
+            total_granules: p.total,
         }),
         last_scrub: snap.last_scrub,
         ops,
@@ -281,11 +269,12 @@ pub fn cmd_start(
     // reporting progress; Ctrl-C or a `stop` request aborts cleanly (the
     // recovery driver bails between steps and resumes on the next start).
     if let Ok(snap) = boot.handle.status()
-        && let Some((done, total)) = snap.recovery
+        && let Some(p) = snap.recovery
     {
         println!(
-            "recovery started: {done}/{total} regions to sync — reporting progress every 5s \
-             (Ctrl-C stops cleanly; recovery resumes on the next start)"
+            "recovery started: {}/{} regions to sync — reporting progress every 5s \
+             (Ctrl-C stops cleanly; recovery resumes on the next start)",
+            p.cursor, p.total
         );
     }
     let outcome = loop {
@@ -307,10 +296,14 @@ pub fn cmd_start(
                     return Ok(());
                 }
                 if let Ok(snap) = boot.handle.status()
-                    && let Some((done, total)) = snap.recovery
+                    && let Some(p) = snap.recovery
                 {
-                    let pct = (done * 100).checked_div(total).unwrap_or(100);
-                    println!("recovering: {done}/{total} regions ({pct}%)");
+                    println!(
+                        "recovering: {}/{} regions ({}%)",
+                        p.cursor,
+                        p.total,
+                        p.pct()
+                    );
                 }
             }
         }

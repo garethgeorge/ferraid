@@ -297,6 +297,12 @@ mod tests {
                 scrub: None,
                 last_scrub: None,
                 ops: Vec::new(),
+                last_rebuild: None,
+                last_recovery: None,
+                uptime_secs: 0,
+                granule_size: 0,
+                region_size: 0,
+                parity_cover_bytes: 0,
             }),
             RpcRequest::Stop => RpcResponse::Stopping,
             other => RpcResponse::Error {

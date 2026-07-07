@@ -44,7 +44,9 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{ArrayCore, ArrayError, DiskHealth};
+use ferraid_common::array::{
+    ArrayCore, ArrayError, DiskHealth, OpKind, OpUnit, Progress, RecoveryReport,
+};
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::meta::{Guid, MemberState};
@@ -62,7 +64,7 @@ pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
 pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome};
 use config::ConfigManager;
-use jobs::{BackgroundJob, run_scrub, scrub_summary};
+use jobs::{BackgroundJob, run_scrub};
 pub use mailbox::{
     CoordHandle, CoordMsg, IoReply, MemberStatus, QueueBridge, StatusSnapshot, VdevOp,
 };
@@ -155,14 +157,15 @@ struct CoordState {
     rebuild: Rc<BackgroundJob<RebuildSummary>>,
     /// The scrub job: at-most-one-running, in-flight progress, last summary.
     scrub: Rc<BackgroundJob<ScrubSummary>>,
-    /// Outcome of this boot's recovery, recorded when the driver finishes.
-    last_recovery: Rc<Cell<Option<RecoverySummary>>>,
+    /// This boot's recovery as the same tracker shape as rebuild/scrub, born
+    /// running (`BackgroundJob::new_running`): while `running()`,
+    /// content-touching admin verbs are rejected, `Tick`'s dwell clearing is
+    /// suppressed, and guest IO cannot arrive; the driver's `finish` records
+    /// the [`RecoverySummary`] outcome.
+    recovery: Rc<BackgroundJob<RecoverySummary>>,
     /// The dwell-based idle-clear driver: at-most-one in flight (progress and
     /// last outcome unused).
     idle_clear: Rc<BackgroundJob<()>>,
-    /// True until the recovery driver finishes; while set, content-touching
-    /// admin verbs are rejected, `Tick` is ignored, and guest IO cannot arrive.
-    recovering: Rc<Cell<bool>>,
     /// Mirror of the loop's `shutting_down`, observed by the recovery driver.
     shutdown_flag: Rc<Cell<bool>>,
     /// Each data member's USABLE length, in `DiskRef::Data` order (for
@@ -217,7 +220,7 @@ impl CoordState {
     /// Guest data path: run one forwarded ublk op through `ArrayCore` and hand
     /// the result back via the originating queue's `QueueBridge`.
     fn on_io(&self, vdev: usize, tag: u16, op: VdevOp, reply: Arc<QueueBridge>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             // The ublk vdevs are created only after recovery completes, so
             // guest IO cannot arrive here.
             debug_assert!(false, "guest IO during recovery (no vdevs should exist)");
@@ -237,7 +240,7 @@ impl CoordState {
     }
 
     fn on_settle(&self, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
@@ -259,16 +262,11 @@ impl CoordState {
             vdev_sizes: self.vdev_sizes.clone(),
             health: self.core.health(),
             rebuild: self.rebuild.progress(),
-            // (0, 0) covers the instant before the driver's first step creates
-            // the core's recovery state.
-            recovery: self
-                .recovering
-                .get()
-                .then(|| self.core.recovery_progress().unwrap_or((0, 0))),
+            recovery: self.recovery.progress(),
             scrub: self.scrub.progress(),
             last_scrub: self.scrub.last(),
             last_rebuild: self.rebuild.last(),
-            last_recovery: self.last_recovery.get(),
+            last_recovery: self.recovery.last(),
             array_name: doc.array_name.clone(),
             array_guid: doc.array_guid,
             seqno,
@@ -280,7 +278,7 @@ impl CoordState {
     }
 
     fn on_fail(&self, disk: String, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
@@ -311,7 +309,7 @@ impl CoordState {
     }
 
     fn on_replace(&self, disk: String, path: PathBuf, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
@@ -366,7 +364,7 @@ impl CoordState {
     /// the completing config commit, with no second code path to keep
     /// correct.
     fn on_reattach(&self, disk: String, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
@@ -409,7 +407,7 @@ impl CoordState {
     }
 
     fn on_scrub(&self, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovering.get() {
+        if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
@@ -436,7 +434,13 @@ impl CoordState {
         }
         // Accept: publish "started" progress BEFORE replying so a status poll
         // never sees an accepted scrub as absent.
-        self.scrub.publish(0, self.scrub_total_granules);
+        self.scrub.publish(Progress {
+            kind: OpKind::Scrub,
+            unit: OpUnit::Granules,
+            cursor: 0,
+            total: self.scrub_total_granules,
+            done: false,
+        });
         let _ = done.send(Ok(()));
         let core = self.core.clone();
         let scrub = self.scrub.clone();
@@ -446,10 +450,15 @@ impl CoordState {
                 Ok(report) => {
                     log::info!("scrub complete: {report:?}");
                     // `finish` records the summary BEFORE clearing progress, so
-                    // "progress gone" implies "outcome visible".
-                    let mut summary = scrub_summary(&report);
-                    summary.duration_ms = started.elapsed().as_millis() as u64;
-                    scrub.finish(Some(summary));
+                    // "progress gone" implies "outcome visible". The wire
+                    // summary is the core report + the daemon-stamped wall
+                    // clock (the only fact the core cannot own).
+                    scrub.finish(Some(ScrubSummary {
+                        total_granules: report.progress.total,
+                        clean: report.clean,
+                        repaired_parity: report.repaired_parity,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }));
                 }
                 Err(e) => {
                     // No summary for a failed scrub: `finish(None)` clears any
@@ -466,7 +475,7 @@ impl CoordState {
         // (see its doc comment for why); only the dwell clearing below is
         // suppressed while recovery owns the intent state.
         self.reconcile_failed_members();
-        if self.recovering.get() {
+        if self.recovery.running() {
             return;
         }
         // Dwell-based lazy clearing; at most one driver in flight.
@@ -649,9 +658,16 @@ fn run(
         )),
         rebuild: Rc::new(BackgroundJob::new()),
         scrub: Rc::new(BackgroundJob::new()),
+        // Born running with a zero-total placeholder: a `Status` racing the
+        // driver's first step sees the recovery op, never a gap.
+        recovery: Rc::new(BackgroundJob::new_running(Progress {
+            kind: OpKind::Recovery,
+            unit: OpUnit::Regions,
+            cursor: 0,
+            total: 0,
+            done: false,
+        })),
         idle_clear: Rc::new(BackgroundJob::new()),
-        last_recovery: Rc::new(Cell::new(None)),
-        recovering: Rc::new(Cell::new(true)),
         shutdown_flag: Rc::new(Cell::new(false)),
         vdev_sizes,
         iparams: boot.iparams,
@@ -673,35 +689,38 @@ fn run(
     // bail.
     {
         let core = state.core.clone();
-        let recovering = state.recovering.clone();
-        let last_recovery = state.last_recovery.clone();
+        let recovery = state.recovery.clone();
         let shutdown_flag = state.shutdown_flag.clone();
         let ready_tx = ready_tx.clone();
         let started = std::time::Instant::now();
         state.spawn(async move {
-            match run_recovery(&core, &shutdown_flag).await {
-                Ok(Some(p)) => {
+            match run_recovery(&core, &recovery, &shutdown_flag).await {
+                Ok(Some(r)) => {
                     log::info!(
                         "recovery: clean={} regions={} granules={}",
-                        p.was_clean,
-                        p.regions_total,
-                        p.granules_rewritten
+                        r.was_clean,
+                        r.progress.total,
+                        r.granules_rewritten
                     );
-                    last_recovery.set(Some(RecoverySummary {
-                        was_clean: p.was_clean,
-                        regions_recovered: p.regions_total,
-                        granules_rewritten: p.granules_rewritten,
+                    // `finish` records the outcome, clears progress, and drops
+                    // the recovery gate (`running()` goes false) in the same
+                    // order every other job uses.
+                    recovery.finish(Some(RecoverySummary {
+                        was_clean: r.was_clean,
+                        regions_recovered: r.progress.total,
+                        granules_rewritten: r.granules_rewritten,
                         duration_ms: started.elapsed().as_millis() as u64,
                     }));
-                    recovering.set(false);
                     let _ = ready_tx.send(Ok(RecoveryOutcome {
-                        recovered_regions: p.regions_total,
-                        was_clean: p.was_clean,
+                        recovered_regions: r.progress.total,
+                        was_clean: r.was_clean,
                     }));
                 }
                 Ok(None) => {
                     // Shutdown observed between steps: the regions stay
-                    // dirty and the next start's recovery redoes them.
+                    // dirty and the next start's recovery redoes them. The
+                    // gate stays up (nothing may run after a partial
+                    // recovery) — the daemon is exiting anyway.
                     log::info!("recovery interrupted by shutdown; resumes on the next start");
                     let _ = ready_tx.send(Err("shut down during recovery".into()));
                 }
@@ -785,17 +804,20 @@ async fn handle_io(core: &Core, vdev: usize, op: VdevOp) -> (i32, Option<Aligned
     }
 }
 
-/// Background recovery driver: step until recovery reports done, bailing
-/// between steps if a shutdown was requested (`Ok(None)`; the dirty regions
-/// stay marked and the next start's recovery redoes them).
-async fn run_recovery(
+/// Background recovery driver: step until recovery reports done, publishing
+/// each step's progress to `job` and bailing between steps if a shutdown was
+/// requested (`Ok(None)`; the dirty regions stay marked and the next start's
+/// recovery redoes them).
+async fn run_recovery<O>(
     core: &Core,
+    job: &BackgroundJob<O>,
     shutdown: &Cell<bool>,
-) -> Result<Option<ferraid_common::array::RecoveryProgress>, ArrayError> {
+) -> Result<Option<RecoveryReport>, ArrayError> {
     loop {
-        let p = core.recover_step(4).await?;
-        if p.done {
-            return Ok(Some(p));
+        let r = core.recover_step(4).await?;
+        job.publish(r.progress);
+        if r.progress.done {
+            return Ok(Some(r));
         }
         if shutdown.get() {
             return Ok(None);

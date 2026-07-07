@@ -64,7 +64,7 @@
 use std::rc::Rc;
 use std::sync::mpsc;
 
-use ferraid_common::array::{ArrayError, DiskHealth};
+use ferraid_common::array::{ArrayError, DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
@@ -92,9 +92,8 @@ pub(crate) struct ReplaceJob {
     config: Rc<ConfigManager>,
     /// The rebuild `BackgroundJob`: `on_replace` claimed its running slot
     /// (`try_begin`) before constructing this job; [`Self::run`] publishes
-    /// per-step progress `(cursor_granule, total_granules)` for `Status`
-    /// (tracked here because `ArrayCore` exposes no getter for in-flight
-    /// progress) and releases the slot via `finish`/`abort`.
+    /// each step's typed [`Progress`] for `Status` and releases the slot via
+    /// `finish`/`abort`.
     job: Rc<BackgroundJob<RebuildSummary>>,
     // Per-replacement state:
     /// The user's disk spec, kept for log messages and the outcome record.
@@ -346,15 +345,25 @@ impl ReplaceJob {
         Ok(geom)
     }
 
-    /// Background rebuild driver: step until the rebuild reports done, recording
-    /// the latest progress for `Status` after each step. IO parks on the ring,
-    /// so the coordinator loop stays live.
-    async fn drive_rebuild(&self) -> Result<(), ArrayError> {
+    /// Background rebuild driver: step until the rebuild reports done,
+    /// publishing each step's typed progress for `Status`. IO parks on the
+    /// ring, so the coordinator loop stays live. Returns the last report the
+    /// core produced (the final one on success; the high-water snapshot on a
+    /// mid-flight failure) alongside the error, so the summary is built from
+    /// the report itself rather than scraped back out of the progress cell.
+    async fn drive_rebuild(&self) -> (Option<RebuildReport>, Option<ArrayError>) {
+        let mut last: Option<RebuildReport> = None;
         loop {
-            let p = self.core.rebuild_step(16).await?;
-            self.job.publish(p.cursor_granule, p.total_granules);
-            if p.done {
-                return Ok(());
+            match self.core.rebuild_step(16).await {
+                Ok(r) => {
+                    self.job.publish(r.progress);
+                    let done = r.progress.done;
+                    last = Some(r);
+                    if done {
+                        return (last, None);
+                    }
+                }
+                Err(e) => return (last, Some(e)),
             }
         }
     }
@@ -380,15 +389,21 @@ impl ReplaceJob {
                 // poll racing the acceptance never sees health `Rebuilding`
                 // with no rebuild op. No await between `replace_disk` and
                 // here, so no snapshot can observe the gap either.
-                self.job.publish(0, self.total_granules);
+                self.job.publish(Progress {
+                    kind: OpKind::Rebuild,
+                    unit: OpUnit::Granules,
+                    cursor: 0,
+                    total: self.total_granules,
+                    done: false,
+                });
                 let _ = done.send(Ok(()));
                 geom
             }
         };
-        let res = self.drive_rebuild().await;
-        // The rebuild's high-water mark (== total on success), read before
-        // `finish` clears the progress cell.
-        let granules_rebuilt = self.job.progress().map(|(c, _)| c).unwrap_or(0);
+        let (report, err) = self.drive_rebuild().await;
+        // The rebuild's high-water mark (== total on success) comes from the
+        // core's own report — never scraped back out of the progress cell.
+        let granules_rebuilt = report.map(|r| r.progress.cursor).unwrap_or(0);
         let granule_size = self.core.layout().granule_size();
         // Consume the owned pieces the completion arms need (`dev` is moved
         // into the fan-out; `spare_path` into the dev-path map on success).
@@ -404,8 +419,8 @@ impl ReplaceJob {
             ..
         } = self;
         let dev_path = spare_path.clone();
-        let error = match res {
-            Ok(()) => {
+        let error = match err {
+            None => {
                 // The completing config update IS the atomic "rebuild done"
                 // commit: swap the spare into the member slot (keep the name),
                 // drop the replacement record, and adopt the spare into the
@@ -437,7 +452,7 @@ impl ReplaceJob {
                     }
                 }
             }
-            Err(e) => {
+            Some(e) => {
                 // The core self-marked a fatally failed spare and dropped the
                 // rebuild state; the replacement record stays in the config
                 // (the next assembly reports it) and the operator re-runs

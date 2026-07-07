@@ -147,7 +147,13 @@ fn pool_cli_end_to_end() {
         let out = cli_ok(&binary, &[os("status"), os(POOL)]);
         assert!(out.contains("state:   healthy"), "status:\n{out}");
         for member in ["d0", "d1", "p0"] {
-            assert!(out.contains(&format!("{member} [")), "status:\n{out}");
+            // Whitespace-tolerant: the status members table column-aligns
+            // names, so "d0   [data]" (unlike the offline scan's "d0 [data]").
+            assert!(
+                out.lines()
+                    .any(|l| l.trim_start().starts_with(member) && l.contains('[')),
+                "status missing member {member}:\n{out}"
+            );
         }
         assert!(out.contains("guid"), "status should print guids:\n{out}");
         assert!(out.contains('…'), "guids print in short form:\n{out}");
