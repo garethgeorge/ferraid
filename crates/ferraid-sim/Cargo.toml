@@ -2,6 +2,7 @@
 name = "ferraid-sim"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 ferraid-common = { workspace = true }
@@ -11,3 +12,4 @@ rand_chacha = { workspace = true }
 
 [features]
 canary-skip-intent = ["ferraid-common/canary-skip-intent"]
+canary-ignore-write-error = ["ferraid-common/canary-ignore-write-error"]

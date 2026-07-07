@@ -4,9 +4,15 @@
 //!
 //! Runs on the coordinator thread (before any IO is served): `UringDev` is
 //! thread-local (`Rc`-based), so a [`PoolAssembly`] never crosses threads.
-//! Anchor probes use a synchronous [`FileDev`] pass (create-style, exclusive,
-//! pre-serving); the returned member handles are `UringDev`s on the
-//! coordinator's reactor.
+//! Anchor probes and the config-mirror reads park on the coordinator's own
+//! reactor ring (via [`probe_pool`] + [`RingDriver`]); the returned member
+//! handles are `UringDev`s on that reactor.
+//!
+//! The generic [`probe_pool`] (anchor-probe + single-array check +
+//! mirror-assemble + optional name-verify) is the ONE encoding of "what a
+//! valid ferraid pool looks like on disk", shared with the offline
+//! [`crate::pool_admin`] path (which drives it over [`FileDev`] with
+//! [`BlockOnDriver`]).
 //!
 //! v1 start policy (enforced here so the coordinator can trust the result):
 //!
@@ -33,7 +39,7 @@ use ferraid_common::file_dev::FileDev;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
 use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 
-use crate::create_cmd::config_slot_bytes;
+use crate::member_format::config_slot_bytes;
 use crate::uring_dev::{UringDev, UringReactor};
 
 /// One assembled member slot: the config entry plus the open device serving
@@ -69,24 +75,91 @@ pub struct PoolAssembly {
     pub mirror: ConfigMirror<UringDev>,
 }
 
-struct Probed {
-    path: PathBuf,
-    anchor: Anchor,
-    dev: UringDev,
-    geom: MetaGeometry,
+/// One probed member disk: its anchor, the open device serving it, and the
+/// tail geometry reconstructed from the anchor's `meta_len`.
+pub struct ProbedMember<D> {
+    pub path: PathBuf,
+    pub anchor: Anchor,
+    pub dev: D,
+    pub geom: MetaGeometry,
 }
 
-/// Assemble a pool from explicit device paths (see the module docs for the
-/// v1 policy this enforces).
-pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembly> {
-    anyhow::ensure!(!paths.is_empty(), "no devices given");
+/// What [`probe_pool`] agreed: the adopted config, its seqno, the assembled
+/// mirror, the mirror's own agreement report, and the per-path probed
+/// members (device handles keyed by position; the caller maps them to GUIDs).
+pub struct ProbedPool<D: BlockDev> {
+    pub meta: ArrayMeta,
+    pub seqno: u64,
+    pub mirror: ConfigMirror<D>,
+    pub report: AssembleReport,
+    pub members: Vec<ProbedMember<D>>,
+}
 
-    // 1. Probe anchors synchronously (FileDev completes without awaiting).
-    let mut probed: Vec<Probed> = Vec::with_capacity(paths.len());
+/// Drives a member-IO future to completion on the caller's executor.
+/// [`probe_pool`] is generic over this so the SAME probe/assemble algorithm
+/// serves both the offline `FileDev` path (which completes without awaiting
+/// real IO) and the online `UringDev` path (which parks on the coordinator's
+/// reactor ring).
+pub trait PoolIoDriver {
+    fn drive<T: 'static>(&self, fut: impl std::future::Future<Output = T> + 'static) -> Result<T>;
+}
+
+/// Offline driver: [`FileDev`] futures resolve synchronously under
+/// `smol::block_on`.
+pub struct BlockOnDriver;
+
+impl PoolIoDriver for BlockOnDriver {
+    fn drive<T: 'static>(&self, fut: impl std::future::Future<Output = T> + 'static) -> Result<T> {
+        Ok(smol::block_on(fut))
+    }
+}
+
+/// Online driver: park on the coordinator's reactor ring (all `UringDev` IO,
+/// anchor probes and config reads included, goes through the one ring).
+pub struct RingDriver<'a> {
+    pub exe: &'a Rc<smol::LocalExecutor<'static>>,
+    pub reactor: &'a UringReactor,
+}
+
+impl PoolIoDriver for RingDriver<'_> {
+    fn drive<T: 'static>(&self, fut: impl std::future::Future<Output = T> + 'static) -> Result<T> {
+        crate::coordinator::drive_to_completion(self.exe, self.reactor, fut)
+    }
+}
+
+/// Probe every member path, require they all belong to one array, and agree
+/// on the mirrored config document — the single on-disk encoding of "a valid
+/// ferraid pool", shared by offline `open_pool` ([`FileDev`]) and online
+/// `assemble` ([`UringDev`]).
+///
+/// - `open` opens the (device-specific) serving handle for a path.
+/// - `driver` drives every member-IO future (anchor probe + mirror assemble).
+/// - `expected_name`, when given, hard-errors if the adopted config's
+///   `array_name` disagrees (offline pool addressing; the online path defers
+///   the name check to `start`).
+/// - `render_multi_array` builds the (caller-specific) error when the probed
+///   anchors span more than one array GUID.
+pub fn probe_pool<D, Drv>(
+    paths: &[PathBuf],
+    empty_msg: &str,
+    driver: &Drv,
+    open: impl Fn(&Path) -> Result<D>,
+    expected_name: Option<&str>,
+    render_multi_array: impl FnOnce(&[ProbedMember<D>]) -> anyhow::Error,
+) -> Result<ProbedPool<D>>
+where
+    D: BlockDev + Clone + 'static,
+    Drv: PoolIoDriver,
+{
+    anyhow::ensure!(!paths.is_empty(), "{empty_msg}");
+
+    // 1. Open + probe every path (the probe parks on the driver's executor).
+    let mut members: Vec<ProbedMember<D>> = Vec::with_capacity(paths.len());
     for path in paths {
-        let fdev =
-            FileDev::open(path, false).with_context(|| format!("open {}", path.display()))?;
-        let anchor = smol::block_on(probe_anchor(&fdev))
+        let dev = open(path)?;
+        let probe_dev = dev.clone();
+        let anchor = driver
+            .drive(async move { probe_anchor(&probe_dev).await })?
             .map_err(|e| anyhow::anyhow!("probe {}: {e}", path.display()))?;
         let Some(anchor) = anchor else {
             bail!(
@@ -94,8 +167,6 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
                 path.display()
             );
         };
-        drop(fdev);
-        let dev = UringDev::open(path, reactor.clone())?;
         let geom =
             MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
                 .map_err(|e| {
@@ -105,7 +176,7 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
                         anchor.meta_len
                     )
                 })?;
-        probed.push(Probed {
+        members.push(ProbedMember {
             path: path.clone(),
             anchor,
             dev,
@@ -114,39 +185,81 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
     }
 
     // 2. All anchors must belong to one array.
+    let array_guid = members[0].anchor.array_guid;
+    if members.iter().any(|m| m.anchor.array_guid != array_guid) {
+        return Err(render_multi_array(&members));
+    }
+
+    // 3./4. Config-mirror agreement over every probed disk (adopt the highest
+    // valid seqno, roll it forward to stale disks).
+    let mirror_input: Vec<(D, MetaGeometry)> =
+        members.iter().map(|m| (m.dev.clone(), m.geom)).collect();
+    let (mirror, report) = driver
+        .drive(async move { ConfigMirror::assemble(mirror_input, Some(&array_guid)).await })?
+        .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
+    let meta = mirror.current();
+    let seqno = mirror.seqno();
+
+    // 5. Optional name verification (offline pool addressing).
+    if let Some(name) = expected_name
+        && meta.array_name != name
     {
-        let mut groups: BTreeMap<Guid, Vec<&Path>> = BTreeMap::new();
-        for p in &probed {
-            groups.entry(p.anchor.array_guid).or_default().push(&p.path);
-        }
-        if groups.len() > 1 {
+        bail!(
+            "the given devices belong to pool '{}', not '{name}'",
+            meta.array_name
+        );
+    }
+
+    Ok(ProbedPool {
+        meta,
+        seqno,
+        mirror,
+        report,
+        members,
+    })
+}
+
+/// Assemble a pool from explicit device paths (see the module docs for the
+/// v1 policy this enforces).
+pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembly> {
+    // Anchor probes and the config-mirror reads run on the coordinator's own
+    // ring via `RingDriver`.
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let driver = RingDriver { exe: &exe, reactor };
+    let probed = probe_pool(
+        paths,
+        "no devices given",
+        &driver,
+        |path| UringDev::open(path, reactor.clone()),
+        None, // `start` verifies the pool name against `boot.meta`, not here.
+        |members| {
+            let mut groups: BTreeMap<Guid, Vec<&Path>> = BTreeMap::new();
+            for m in members {
+                groups.entry(m.anchor.array_guid).or_default().push(&m.path);
+            }
             let mut msg = String::from("the given devices belong to different arrays:");
-            for (guid, members) in &groups {
+            for (guid, paths) in &groups {
                 msg.push_str(&format!(
                     "\n  array {}: {}",
                     guid,
-                    members
+                    paths
                         .iter()
                         .map(|p| p.display().to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
             }
-            bail!("{msg}");
-        }
-    }
-    let array_guid = probed[0].anchor.array_guid;
+            anyhow::anyhow!("{msg}")
+        },
+    )?;
 
-    // 3./4. Config-mirror agreement over every probed disk (adopt the
-    // highest valid seqno, roll it forward to stale disks).
-    let mirror_input: Vec<(UringDev, MetaGeometry)> =
-        probed.iter().map(|p| (p.dev.clone(), p.geom)).collect();
-    let exe = Rc::new(smol::LocalExecutor::new());
-    let (mut mirror, assemble_report) =
-        crate::coordinator::drive_to_completion(&exe, reactor, async move {
-            ConfigMirror::assemble(mirror_input, Some(&array_guid)).await
-        })?
-        .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
+    let ProbedPool {
+        meta,
+        seqno,
+        mut mirror,
+        report: assemble_report,
+        members: probed,
+    } = probed;
     if assemble_report.torn_adopted {
         log::warn!(
             "config seqno {} was not on every disk (torn admin update); rolled forward to disk(s) {:?}",
@@ -156,8 +269,6 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
     } else {
         log::info!("adopted config seqno {}", assemble_report.adopted_seqno);
     }
-    let meta = mirror.current();
-    let seqno = mirror.seqno();
 
     let by_guid: BTreeMap<Guid, usize> = probed
         .iter()
@@ -478,7 +589,7 @@ pub fn select_pool(dir: &Path, pool: &str) -> Result<ScanGroup> {
 }
 
 /// Create the inert stand-in for a missing failed parity member: a sparse
-/// file under `/var/tmp`, sized so its tail geometry leaves at least
+/// file under the canonical temp dir, sized so its tail geometry leaves at least
 /// `parity_cover` usable bytes (satisfying `ArrayCore`'s positional geometry
 /// checks), opened as a `UringDev` and immediately unlinked.
 fn make_standin(
@@ -494,8 +605,12 @@ fn make_standin(
             _ => len += 1 << 20,
         }
     };
-    let path = PathBuf::from(format!(
-        "/var/tmp/ferraid-standin-{}-{}.img",
+    // Base in the canonical temp dir (env::temp_dir() honors $TMPDIR). A tmpfs
+    // /tmp is fine here: the stand-in is sparse, unlinked immediately, and never
+    // receives IO (the coordinator fails the member before recovery), so it
+    // costs no real space and its buffered-IO backing store is irrelevant.
+    let path = std::env::temp_dir().join(format!(
+        "ferraid-standin-{}-{}.img",
         std::process::id(),
         member_name
     ));

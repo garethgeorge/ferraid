@@ -160,7 +160,7 @@ impl ArrayLayout {
         })
     }
 
-    /// Build a layout with the default granule (64 KiB) and region (64 MiB).
+    /// Build a layout with the default granule (64 KiB) and region (1 GiB).
     pub fn with_defaults(num_data: u32, num_parity: u32) -> Result<Self, LayoutError> {
         Self::new(
             DEFAULT_GRANULE_SIZE,

@@ -3,16 +3,13 @@
 //! only while no daemon serves the pool — like `create`, everything is
 //! synchronous [`FileDev`] IO driven with `smol::block_on`.
 //!
-//! Crash-safety ordering (both verbs): anything that invalidates existing
-//! parity (a change of N — the data-disk count — changes the RS
-//! coefficients, making EVERY parity byte stale) marks every writable parity
-//! disk's intent log ALL-DIRTY **before** the config commit. A crash between
-//! the two leaves the OLD config with all-dirty parity: the next start runs
-//! a full (wasted but correct) resync and the operator re-runs the verb. The
-//! reverse order would let a new-N config trust old-N parity — silent
-//! corruption. A geometry change of the intent log itself (region count
-//! grew) is handled by recreating the log; the daemon's open path treats a
-//! params mismatch as "no valid log" and recreates it all-dirty.
+//! Crash-safety ordering (both verbs): all parity intent logs are marked
+//! ALL-DIRTY, durably, **before** the config commit — the canonical
+//! statement of the invariant (and why the reverse order is a
+//! silent-corruption bug) lives in the [`crate::member_format`] module doc.
+//! A geometry change of the intent log itself (region count grew) is
+//! handled by recreating the log; the daemon's open path treats a params
+//! mismatch as "no valid log" and recreates it all-dirty.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +18,13 @@ use anyhow::{Context, Result, bail};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::config_store::ConfigMirror;
 use ferraid_common::file_dev::FileDev;
-use ferraid_common::intent::IntentLog;
 use ferraid_common::layout::ArrayLayout;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_common::meta_region::{Anchor, DATA_META_BYTES, MetaGeometry, probe_anchor};
+use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry, probe_anchor};
 
-use crate::create_cmd::{self, config_slot_bytes};
+use crate::member_format::{
+    self, data_geometry, format_parity_intent, generate_guid, write_member_anchor,
+};
 
 /// A pool opened OFFLINE from explicit member device paths: the agreed
 /// config plus an open handle per located member disk.
@@ -53,65 +51,50 @@ pub struct LocatedDisk {
 /// anchor, require a single array, assemble the mirrored config, and verify
 /// the config's `array_name` matches.
 pub fn open_pool(pool: &str, devices: &[PathBuf]) -> Result<LocatedPool> {
-    anyhow::ensure!(!devices.is_empty(), "no member devices given");
-
-    let mut probed: Vec<(PathBuf, Anchor, FileDev, MetaGeometry)> = Vec::new();
-    for path in devices {
-        let dev = FileDev::open(path, true).with_context(|| format!("open {}", path.display()))?;
-        let anchor = smol::block_on(probe_anchor(&dev))
-            .map_err(|e| anyhow::anyhow!("probe {}: {e}", path.display()))?;
-        let Some(anchor) = anchor else {
-            bail!(
-                "{} is not a ferraid member (no valid anchor page)",
-                path.display()
-            );
-        };
-        let geom =
-            MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}: anchor meta_len {} invalid: {e}",
-                        path.display(),
-                        anchor.meta_len
-                    )
-                })?;
-        probed.push((path.clone(), anchor, dev, geom));
-    }
-
-    let array_guid = probed[0].1.array_guid;
-    for (path, anchor, _, _) in &probed {
-        if anchor.array_guid != array_guid {
-            bail!(
+    // The probe/agree algorithm is shared with the online `discovery::assemble`
+    // path — one on-disk encoding of "a valid ferraid pool", driven here over
+    // `FileDev` with `BlockOnDriver`.
+    let probed = crate::discovery::probe_pool(
+        devices,
+        "no member devices given",
+        &crate::discovery::BlockOnDriver,
+        |path| FileDev::open(path, true).with_context(|| format!("open {}", path.display())),
+        Some(pool),
+        |members| {
+            // Offline addressing: name the FIRST device carrying a foreign
+            // array (the same single-line message this path has always used).
+            let array_guid = members[0].anchor.array_guid;
+            let (path, guid) = members
+                .iter()
+                .find(|m| m.anchor.array_guid != array_guid)
+                .map(|m| (m.path.clone(), m.anchor.array_guid))
+                .expect("multi-array error only fires on a mismatch");
+            anyhow::anyhow!(
                 "the given devices belong to different arrays ({} carries {})",
                 path.display(),
-                anchor.array_guid
-            );
-        }
-    }
-
-    let mirror_input: Vec<(FileDev, MetaGeometry)> = probed
-        .iter()
-        .map(|(_, _, dev, geom)| (dev.clone(), *geom))
-        .collect();
-    let (mirror, _report) = smol::block_on(ConfigMirror::assemble(mirror_input, Some(&array_guid)))
-        .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
-    let meta = mirror.current();
-    if meta.array_name != pool {
-        bail!(
-            "the given devices belong to pool '{}', not '{pool}'",
-            meta.array_name
-        );
-    }
+                guid
+            )
+        },
+    )?;
 
     let disks: BTreeMap<Guid, LocatedDisk> = probed
+        .members
         .into_iter()
-        .map(|(path, anchor, dev, geom)| (anchor.disk_guid, LocatedDisk { path, dev, geom }))
+        .map(|m| {
+            (
+                m.anchor.disk_guid,
+                LocatedDisk {
+                    path: m.path,
+                    dev: m.dev,
+                    geom: m.geom,
+                },
+            )
+        })
         .collect();
-    let seqno = mirror.seqno();
     Ok(LocatedPool {
-        meta,
-        seqno,
-        mirror,
+        meta: probed.meta,
+        seqno: probed.seqno,
+        mirror: probed.mirror,
         disks,
     })
 }
@@ -154,7 +137,8 @@ fn fanout_disks(
 
 /// Recreate every located `state: ok` parity member's intent log ALL-DIRTY
 /// with `iparams` (the geometry for the NEW config). Returns how many logs
-/// were rewritten.
+/// were rewritten. Callers run this BEFORE their config commit — the
+/// ordering invariant is stated in the [`crate::member_format`] module doc.
 fn mark_all_parity_dirty(
     lp: &LocatedPool,
     iparams: &ferraid_common::intent::IntentParams,
@@ -171,18 +155,11 @@ fn mark_all_parity_dirty(
             .geom
             .intent_window(d.dev.clone())
             .map_err(|e| anyhow::anyhow!("intent window on {}: {e}", m.name))?;
-        smol::block_on(async {
-            // Recreate rather than open+mark: the region COUNT may have
-            // changed with the new geometry, and every region must be dirty
-            // anyway. `IntentLog::create` + `mark_dirty` are each durable.
-            let log = IntentLog::create(window, iparams.clone())
-                .await
-                .with_context(|| format!("recreate intent log on {}", m.name))?;
-            log.mark_dirty(0..iparams.region_count())
-                .await
-                .with_context(|| format!("mark all regions dirty on {}", m.name))?;
-            Ok::<(), anyhow::Error>(())
-        })?;
+        // Recreate rather than open+mark: the region COUNT may have changed
+        // with the new geometry, and every region must be dirty anyway.
+        // `format_parity_intent` is durable on return.
+        smol::block_on(format_parity_intent(window, iparams))
+            .with_context(|| format!("recreate intent log on {}", m.name))?;
         rewritten += 1;
     }
     Ok(rewritten)
@@ -256,17 +233,16 @@ pub fn add_data_disks(
                 path.display()
             );
         }
-        let geom = MetaGeometry::data(dev.len_bytes(), DATA_META_BYTES, config_slot_bytes())
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "{}: {e} (needs > {} bytes for its tail metadata reserve)",
-                    path.display(),
-                    DATA_META_BYTES
-                )
-            })?;
+        let geom = data_geometry(dev.len_bytes()).map_err(|e| {
+            anyhow::anyhow!(
+                "{}: {e} (needs > {} bytes for its tail metadata reserve)",
+                path.display(),
+                META_RESERVE_BYTES
+            )
+        })?;
         new_disks.push(NewDisk {
             name: format!("d{next_index}"),
-            guid: create_cmd::generate_guid()?,
+            guid: generate_guid()?,
             path: path.clone(),
             dev,
             geom,
@@ -311,21 +287,20 @@ pub fn add_data_disks(
     //    about ("stale/ejected") — re-run `add`.
     let array_guid = lp.meta.array_guid;
     for d in &new_disks {
-        smol::block_on(d.geom.write_anchor(
+        smol::block_on(write_member_anchor(
             &d.dev,
-            &Anchor {
-                array_guid,
-                disk_guid: d.guid,
-                meta_len: d.geom.meta_len(),
-                role: MemberRole::Data,
-            },
+            &d.geom,
+            array_guid,
+            d.guid,
+            MemberRole::Data,
         ))
         .map_err(|e| anyhow::anyhow!("write anchor on {}: {e}", d.path.display()))?;
     }
 
-    // 2. All parity intent logs all-dirty — BEFORE the config commit (see
-    //    the module docs for the crash argument).
-    let iparams = create_cmd::intent_params(array_guid.uuid16(), lp.meta.region_size, parity_cover);
+    // 2. All parity intent logs all-dirty — BEFORE the config commit (the
+    //    ordering invariant, stated in the `member_format` module doc).
+    let iparams =
+        member_format::intent_params(array_guid.uuid16(), lp.meta.region_size, parity_cover);
     let parity_marked = mark_all_parity_dirty(&lp, &iparams)?;
 
     // 3. Commit the config update to old + new disks.
@@ -373,7 +348,10 @@ pub struct RemoveReport {
 /// must keep at least one data and one parity member.
 pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result<RemoveReport> {
     let mut lp = open_pool(pool, member_devices)?;
-    let target = crate::cli::resolve_member_spec(&lp.meta, spec).map_err(|e| anyhow::anyhow!(e))?;
+    let target = lp
+        .meta
+        .resolve_member_spec(spec)
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     if target.role == MemberRole::Data && target.state == MemberState::Ok {
         bail!(
@@ -418,7 +396,7 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
         )
         .map_err(|e| anyhow::anyhow!("invalid geometry after remove: {e}"))?;
         let parity_cover = layout.required_parity_len(data_usables);
-        let iparams = create_cmd::intent_params(
+        let iparams = member_format::intent_params(
             lp.meta.array_guid.uuid16(),
             lp.meta.region_size,
             parity_cover,
@@ -448,11 +426,8 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
 /// socket path (offline verbs refuse to run then). `extra` sockets (e.g. an
 /// explicit `--socket`) are checked too.
 pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
-    let run = PathBuf::from(format!("/run/ferraid/{pool}.sock"));
-    let tmp = PathBuf::from(format!("/tmp/ferraid-{pool}.sock"));
     let mut candidates: Vec<PathBuf> = extra.iter().map(|p| p.to_path_buf()).collect();
-    candidates.push(run);
-    candidates.push(tmp);
+    candidates.extend(crate::cli::candidate_sockets(pool));
     for sock in candidates {
         if matches!(
             crate::ipc::request(&sock, &ferraid_common::rpc::RpcRequest::Ping),

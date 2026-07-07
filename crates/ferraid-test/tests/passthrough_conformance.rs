@@ -55,13 +55,14 @@ fn passthrough_durability_smoke() {
     const MARKER_OFFSET: u64 = 8 * 1024 * 1024; // 8 MiB
     const MARKER_LEN: usize = 1024 * 1024; // 1 MiB
 
-    // Backing file under /var/tmp (a real fs, not tmpfs — O_DIRECT needs it).
-    // Kept alive in this scope so it survives device shutdown for read-back.
+    // Backing file on real on-disk scratch (not tmpfs — O_DIRECT needs it; see
+    // ferraid_test::scratch_base). Kept alive in this scope so it survives
+    // device shutdown for read-back.
     let backing = tempfile::Builder::new()
         .prefix("ferraid-pt-dur-")
         .suffix(".img")
-        .tempfile_in("/var/tmp")
-        .expect("create backing file under /var/tmp");
+        .tempfile_in(ferraid_test::scratch_base())
+        .expect("create backing file under scratch_base");
     let backing_path = backing.path().to_path_buf();
 
     // A recognizable, non-trivial pattern.

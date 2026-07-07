@@ -101,6 +101,19 @@ pub struct CorruptionRecord {
     pub len: u64,
 }
 
+/// Per-fault-kind fire tallies: how many operations actually *consumed* each
+/// kind of injected fault over this device's lifetime. A fault that is armed
+/// but never fires (no matching op reaches the device) leaves its tally at
+/// zero — the liveness signal the fuzz harness asserts on so a fault arm that
+/// silently stops firing is caught.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultFires {
+    pub transient_eio: u64,
+    pub fatal_eio: u64,
+    pub drop_write: u64,
+    pub delay: u64,
+}
+
 /// One acked-but-not-durable sector in the write cache.
 struct VolatileSector {
     data: Box<[u8]>,
@@ -119,10 +132,33 @@ struct State {
     dead: bool,
     rng: ChaCha8Rng,
     faults: FaultPlan,
+    fault_fires: FaultFires,
     ledger: Vec<CorruptionRecord>,
 }
 
 impl State {
+    /// Tally a fault that was just consumed by an operation (i.e. actually
+    /// fired). `SilentCorruptRead` is not tracked (the fuzz harness never arms
+    /// it).
+    fn note_fault(&mut self, action: &FaultAction) {
+        match action {
+            FaultAction::ErrIo { transient: true } => self.fault_fires.transient_eio += 1,
+            FaultAction::ErrIo { transient: false } => self.fault_fires.fatal_eio += 1,
+            FaultAction::DropWrite => self.fault_fires.drop_write += 1,
+            FaultAction::DelaySteps(_) => self.fault_fires.delay += 1,
+            FaultAction::SilentCorruptRead => {}
+        }
+    }
+
+    /// Take the next fault for `kind` and, if one fires, tally it.
+    fn take_fault(&mut self, kind: OpKind) -> Option<FaultAction> {
+        let f = self.faults.take(kind);
+        if let Some(a) = &f {
+            self.note_fault(a);
+        }
+        f
+    }
+
     /// Validate alignment and bounds for `[off, off+len)`.
     fn validate(&self, off: u64, len: usize) -> DevResult<()> {
         let au = self.atomic_unit as u64;
@@ -193,6 +229,7 @@ impl SimDev {
             dead: false,
             rng,
             faults: FaultPlan::default(),
+            fault_fires: FaultFires::default(),
             ledger: Vec::new(),
         };
         Self {
@@ -364,6 +401,13 @@ impl SimDev {
     pub fn volatile_sector_count(&self) -> usize {
         self.state.borrow().volatile.len()
     }
+
+    /// Per-fault-kind fire tallies accumulated over this device's lifetime.
+    /// Take a snapshot before arming and another after to get a per-phase
+    /// delta (the counters are monotonic and survive a power cut).
+    pub fn fault_fires(&self) -> FaultFires {
+        self.state.borrow().fault_fires
+    }
 }
 
 impl std::fmt::Debug for SimDev {
@@ -396,7 +440,7 @@ impl BlockDev for SimDev {
                 return Err(DevError::Dead);
             }
             st.validate(off, buf.len())?;
-            st.faults.take(OpKind::Read)
+            st.take_fault(OpKind::Read)
         };
 
         // Await point(s): at least one, plus any injected delay.
@@ -436,7 +480,7 @@ impl BlockDev for SimDev {
                 return Err(DevError::Dead);
             }
             st.validate(off, buf.len())?;
-            st.faults.take(OpKind::Write)
+            st.take_fault(OpKind::Write)
         };
 
         yield_now().await;
@@ -485,7 +529,7 @@ impl BlockDev for SimDev {
             if st.dead {
                 return Err(DevError::Dead);
             }
-            let fault = st.faults.take(OpKind::Flush);
+            let fault = st.take_fault(OpKind::Flush);
             (st.next_ack_seq, fault)
         };
 
@@ -824,5 +868,35 @@ mod tests {
         assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
         dev.power_cut_deterministic(|_| true);
         assert!(sector_is(&dev.durable_snapshot(), 0, 0x77));
+    }
+
+    // fault_fires tallies each kind only when a matching op actually consumes
+    // it; an armed-but-never-matched fault leaves its tally at zero.
+    #[test]
+    fn fault_fires_are_tallied_per_kind() {
+        let dev = SimDev::new(4096, substream(14, "dev"));
+        assert_eq!(dev.fault_fires(), FaultFires::default());
+
+        // Two sticky writes: DropWrite fires on every write.
+        dev.set_fault_all(OpKind::Write, FaultAction::DropWrite);
+        block_on(dev.write_at(0, &buf_of(1, 512))).unwrap();
+        block_on(dev.write_at(512, &buf_of(1, 512))).unwrap();
+        assert_eq!(dev.fault_fires().drop_write, 2);
+
+        // A transient read EIO fires once when a read is issued.
+        dev.clear_fault_all(OpKind::Write);
+        dev.push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
+        let mut buf = AlignedBuf::new(512);
+        assert!(block_on(dev.read_at(0, &mut buf)).is_err());
+        assert_eq!(dev.fault_fires().transient_eio, 1);
+
+        // A fatal flush EIO fires once. drop_write tally is unchanged (armed
+        // faults never cross-contaminate kinds).
+        dev.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: false });
+        assert!(block_on(dev.flush()).is_err());
+        let fires = dev.fault_fires();
+        assert_eq!(fires.fatal_eio, 1);
+        assert_eq!(fires.drop_write, 2);
+        assert_eq!(fires.delay, 0);
     }
 }

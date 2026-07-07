@@ -1,7 +1,5 @@
 //! Development/test subcommands: throwaway ublk devices (`test-ramdisk`,
-//! `test-passthrough`) and the coordinator reactor spike.
-
-use std::path::Path;
+//! `test-passthrough`).
 
 use anyhow::Result;
 
@@ -54,13 +52,4 @@ pub fn cmd_test_passthrough(action: TestPassthroughAction) -> Result<()> {
             wait_for_stdin_then(|| dev.shutdown())
         }
     }
-}
-
-pub fn cmd_spike_coordinator(file: &Path, requests: usize) -> Result<()> {
-    let stats = crate::coordinator_spike::run_spike(file, requests)?;
-    println!(
-        "spike PASS: writes={} reads={} verified={}",
-        stats.writes, stats.reads, stats.verified
-    );
-    Ok(())
 }

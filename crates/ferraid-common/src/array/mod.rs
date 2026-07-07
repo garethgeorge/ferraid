@@ -1,0 +1,795 @@
+//! The array core: multi-device write orchestration.
+//!
+//! One `ArrayCore` owns N data devices (each exposed 1:1 as a virtual
+//! device), P parity devices, the parity code, the write-intent log, and the
+//! stripe-range lock table. All methods take `&self` and are driven
+//! cooperatively on a single thread (the coordinator in production, the
+//! deterministic executor in simulation); interior mutability is `RefCell`
+//! and no borrow is held across an await.
+//!
+//! ## Trust model (UNRAID-style)
+//!
+//! Data disks are always ground truth. There are no per-granule content
+//! hashes: silent corruption is *detectable* (parity inconsistency, found by
+//! scrub) but not *attributable* — scrub trusts the data disks and rewrites
+//! parity to match them. Reconstruction (degraded reads, rebuild) is repair
+//! of *known* erasures (failed members) and is exact whenever the survivors
+//! are intact; it cannot detect a silently-corrupt survivor. What the design
+//! still guarantees absolutely: the write hole is closed (intent log), and
+//! an unclean shutdown recovers by recomputing only the dirty regions —
+//! never a full-disk scan.
+//!
+//! ## Write path (RMW)
+//! For a write to vdev `i` at `[off, off+len)`:
+//! 1. lock the covered granule range (stripe lock — serializes against
+//!    writes to the same granules on *any* vdev, which share parity bytes)
+//! 2. durably mark the covered regions dirty in the intent log
+//! 3. read old data and old parity over the exact write range
+//! 4. `delta = old ⊕ new`; per-parity delta via linear RS; patch buffers
+//! 5. write new data and new parity (exact range)
+//! 6. return (ack) — durability is `flush`'s job
+//!
+//! ## Zero-extension convention
+//! Parity is defined over granule-aligned content. A data disk whose length
+//! is not granule-aligned (or which is shorter than the longest data disk)
+//! contributes implicit zeros up to `parity_cover`; parity devices must
+//! cover `align_up(max data len, granule)`. Recovery, reconstruction, and
+//! scrub must apply the same convention.
+//!
+//! ## Initial sync
+//! Freshly-created arrays have never-synced parity, and nothing else in the
+//! format records that. The formatter therefore marks EVERY region dirty at
+//! create time; the first `recover()` performs the initial parity sync using
+//! the ordinary dirty-region machinery. Never skip this: without it, a
+//! degraded read of never-written space would "reconstruct" garbage.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use crate::bitset::Bitset;
+use crate::blockdev::{AlignedBuf, BlockDev, DevError};
+use crate::disk_ref::DiskRef;
+use crate::intent::{IntentError, IntentLog};
+use crate::layout::ArrayLayout;
+use crate::parity::{ParityCode, ParityError};
+use crate::range_lock::RangeLockTable;
+
+#[derive(Debug)]
+pub enum ArrayError {
+    /// Offset/length out of bounds or misaligned for the virtual device.
+    InvalidRequest,
+    /// Virtual device index out of range.
+    NoSuchDevice,
+    /// A backing device failed.
+    Dev(DevError),
+    /// The write-intent log failed.
+    Intent(IntentError),
+    /// The parity engine rejected the operation (a bug if reachable).
+    Parity(ParityError),
+    /// Geometry mismatch between layout, devices, and intent log.
+    Geometry(&'static str),
+}
+
+impl std::fmt::Display for ArrayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArrayError::InvalidRequest => write!(f, "invalid offset/length"),
+            ArrayError::NoSuchDevice => write!(f, "no such virtual device"),
+            ArrayError::Dev(e) => write!(f, "device error: {e}"),
+            ArrayError::Intent(e) => write!(f, "intent log error: {e}"),
+            ArrayError::Parity(e) => write!(f, "parity error: {e}"),
+            ArrayError::Geometry(msg) => write!(f, "geometry mismatch: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ArrayError {}
+
+impl From<DevError> for ArrayError {
+    fn from(e: DevError) -> Self {
+        ArrayError::Dev(e)
+    }
+}
+impl From<ParityError> for ArrayError {
+    fn from(e: ParityError) -> Self {
+        ArrayError::Parity(e)
+    }
+}
+impl From<IntentError> for ArrayError {
+    fn from(e: IntentError) -> Self {
+        ArrayError::Intent(e)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ArrayStats {
+    pub reads: u64,
+    pub writes: u64,
+    pub degraded_reads: u64,
+    pub reconstructed_granules: u64,
+    pub disks_failed: u64,
+}
+
+/// Per-member health.
+///
+/// `Rebuilding` semantics differ by role. A rebuilding DATA vdev serves
+/// reads by reconstruction (correct regardless of rebuild progress) and
+/// rejects guest writes — an RMW old-data read against the unfilled spare
+/// would fold garbage into shared parity. A rebuilding PARITY disk keeps
+/// receiving live RMW delta writes: behind the rebuild cursor they keep the
+/// rebuilt region current, ahead of it they scribble on garbage the rebuild
+/// overwrites anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskHealth {
+    Healthy,
+    Failed,
+    Rebuilding,
+}
+
+use crate::blockdev::DevResult;
+use crate::disk::{DataDiskManager, DiskMetrics, ManagedDisk, ParityDiskManager};
+use std::cell::Cell;
+
+// The three background sweeps live in their own submodules; each owns its
+// state + progress/report types and its `impl ArrayCore` step method (child
+// modules can reach ArrayCore's private fields/methods, so no accessors).
+mod rebuild;
+mod recover;
+mod scrub;
+
+pub use rebuild::RebuildProgress;
+pub use recover::{RecoveryProgress, RecoveryReport};
+pub use scrub::ScrubReport;
+
+use rebuild::RebuildState;
+use recover::RecoverState;
+use scrub::ScrubState;
+
+pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
+    layout: ArrayLayout,
+    data: Vec<DataDiskManager<D>>,
+    /// Each parity disk owns its own write-intent log (see `ParityDiskManager`).
+    parity: Vec<ParityDiskManager<D, M>>,
+    /// Granule-aligned parity coverage: `align_up(max data len, granule)`.
+    parity_cover: u64,
+    code: RefCell<ParityCode>,
+    locks: RangeLockTable,
+    rebuild: RefCell<Option<RebuildState>>,
+    scrub: RefCell<Option<ScrubState>>,
+    recover_state: RefCell<Option<RecoverState>>,
+    /// Caller-injected logical time (the daemon feeds a monotonic clock, the
+    /// sim feeds test-chosen ticks). Consumed by the dwell logic.
+    now_ticks: Cell<u64>,
+    /// Per-region tick of the most recent write, for dwell-based clearing.
+    /// Absent entry == "not written since open" (idle).
+    ///
+    /// Mostly informational: this map only *schedules* clearing (which
+    /// regions `clear_idle` considers, and the conservative skip of regions
+    /// re-stamped after its flush — sound because writes stamp under their
+    /// stripe lock before acking). Crash safety never rests on it — the
+    /// durable intent bitset is the source of truth: recovery recomputes
+    /// every region whose bit is set, and bits are only cleared after the
+    /// covering flush. Losing or over-stamping this map can only delay
+    /// clearing or cause extra recovery work, never a write hole.
+    last_write: RefCell<BTreeMap<u64, u64>>,
+}
+
+impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
+    pub fn new(
+        layout: ArrayLayout,
+        data_devs: Vec<D>,
+        parity_devs: Vec<D>,
+        intents: Vec<IntentLog<M>>,
+    ) -> Result<Rc<Self>, ArrayError> {
+        if data_devs.len() != layout.num_data() as usize {
+            return Err(ArrayError::Geometry("data device count != layout"));
+        }
+        if parity_devs.len() != layout.num_parity() as usize {
+            return Err(ArrayError::Geometry("parity device count != layout"));
+        }
+        if intents.len() != parity_devs.len() {
+            return Err(ArrayError::Geometry("intent log count != parity count"));
+        }
+        let g = layout.granule_size();
+        let max_data_len = data_devs.iter().map(|d| d.len_bytes()).max().unwrap_or(0);
+        let parity_cover = crate::layout::align_up(max_data_len, g);
+        if parity_devs.iter().any(|p| p.len_bytes() < parity_cover) {
+            return Err(ArrayError::Geometry(
+                "parity device smaller than granule-aligned max data length",
+            ));
+        }
+        let code =
+            ParityCode::new(data_devs.len(), parity_devs.len()).map_err(ArrayError::Parity)?;
+        for intent in &intents {
+            if intent.params().region_size() != layout.region_size() {
+                return Err(ArrayError::Geometry("intent log region size != layout"));
+            }
+            if intent.params().region_count() < parity_cover.div_ceil(layout.region_size()) {
+                return Err(ArrayError::Geometry("intent log covers too few regions"));
+            }
+        }
+
+        let data = data_devs
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| DataDiskManager::new(DiskRef::Data(i as u32), d))
+            .collect();
+        let parity = parity_devs
+            .into_iter()
+            .zip(intents)
+            .enumerate()
+            .map(|(j, (d, intent))| ParityDiskManager::new(DiskRef::Parity(j as u32), d, intent))
+            .collect();
+
+        Ok(Rc::new(Self {
+            layout,
+            data,
+            parity,
+            parity_cover,
+            code: RefCell::new(code),
+            locks: RangeLockTable::new(),
+            rebuild: RefCell::new(None),
+            scrub: RefCell::new(None),
+            recover_state: RefCell::new(None),
+            now_ticks: Cell::new(0),
+            last_write: RefCell::new(BTreeMap::new()),
+        }))
+    }
+
+    pub fn layout(&self) -> &ArrayLayout {
+        &self.layout
+    }
+
+    pub fn vdev_len(&self, vdev: usize) -> Option<u64> {
+        self.data.get(vdev).map(|d| d.len())
+    }
+
+    /// Array-level activity totals, summed on demand from every disk's own
+    /// [`DiskMetrics`] — metrics are owned by the disk that produced them,
+    /// never accumulated in a global bag.
+    pub fn stats(&self) -> ArrayStats {
+        let sum =
+            |f: fn(&DiskMetrics) -> u64| -> u64 { self.all_disks().map(|d| f(&d.metrics())).sum() };
+        ArrayStats {
+            reads: sum(|m| m.reads),
+            writes: sum(|m| m.writes),
+            degraded_reads: sum(|m| m.degraded_reads),
+            reconstructed_granules: sum(|m| m.reconstructed_granules),
+            disks_failed: sum(|m| m.failed),
+        }
+    }
+
+    /// Every disk (data then parity) as `&ManagedDisk`, for health and metric
+    /// aggregation.
+    fn all_disks(&self) -> impl Iterator<Item = &ManagedDisk<D>> {
+        self.data
+            .iter()
+            .map(|d| d.disk())
+            .chain(self.parity.iter().map(|p| p.disk()))
+    }
+
+    /// Live (non-Failed) parity disks — those that take writes, intent marks,
+    /// and flushes. For a parity disk "not Failed" and "accepts writes"
+    /// coincide (a Rebuilding parity disk keeps receiving delta writes).
+    fn writable_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
+        self.parity.iter().filter(|p| p.accepts_writes())
+    }
+
+    /// Live (non-Failed) data disks — those that receive flushes. A Rebuilding
+    /// data disk is flushed to make its rebuilt content durable even though it
+    /// rejects guest writes.
+    fn writable_data(&self) -> impl Iterator<Item = &DataDiskManager<D>> {
+        self.data.iter().filter(|d| d.writable())
+    }
+
+    /// Regions dirty on ANY writable parity member's log (the union), for
+    /// status reporting and as recovery's work list. Returns a dense bitset
+    /// (OR-fold of each writable log's own bitmap) rather than a per-region
+    /// list: a fresh all-dirty array unions in O(bytes) and costs one small
+    /// buffer, where a `Vec<u64>`/`BTreeSet<u64>` would materialize every
+    /// region index. Iterate the result with `.ones()`.
+    pub fn dirty_region_union(&self) -> Bitset {
+        let max_rc = self
+            .writable_parity()
+            .map(|p| p.region_count())
+            .max()
+            .unwrap_or(0);
+        let mut acc = Bitset::new(max_rc);
+        for p in self.writable_parity() {
+            p.union_dirty_into(&mut acc);
+        }
+        acc
+    }
+
+    /// Durably mark `regions` dirty on every WRITABLE parity member's own
+    /// log, returning only when each mark is durable on its own disk. A
+    /// fatal log-IO error fails that parity member (its log shares the
+    /// disk); a transient error fails the request. Zero writable parity
+    /// members ⇒ nothing to protect, no IO (guest writes proceed exactly as
+    /// they did when parity write failures degraded redundancy).
+    // Shared intent borrows are held across awaits: single-threaded
+    // cooperative model, and the only borrow_mut (replace) is gated on
+    // Failed + try_borrow_mut. See `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
+    async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
+        for p in self.writable_parity() {
+            match p.mark_dirty(regions.clone()).await {
+                Ok(()) => {}
+                // Intent IO bypasses ManagedDisk (the log owns its own tail
+                // window on the same physical disk), so unlike data/parity IO
+                // the disk does NOT self-mark — classify and mark here.
+                Err(IntentError::Dev(e)) if e.is_fatal() => p.mark_failed(&e),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn member(&self, disk: DiskRef) -> &ManagedDisk<D> {
+        match disk {
+            DiskRef::Data(i) => self.data[i as usize].disk(),
+            DiskRef::Parity(j) => self.parity[j as usize].disk(),
+        }
+    }
+
+    /// Run `op` against every WRITABLE parity member in index order, applying
+    /// the one parity-IO failure policy shared by the write, flush, and
+    /// recovery paths: a Failed member is skipped; a FATAL device error fails
+    /// that parity member (the disk self-marks inside its IO methods) and the
+    /// loop continues (redundancy degrades, the operation still completes — a
+    /// lost parity disk never fails a guest write); a transient error aborts
+    /// and propagates. Centralizing this keeps the policy in one place
+    /// instead of re-deriving it at every parity-touching site.
+    async fn for_each_writable_parity<F>(&self, mut op: F) -> Result<(), ArrayError>
+    where
+        F: AsyncFnMut(usize, &ParityDiskManager<D, M>) -> DevResult<()>,
+    {
+        for (j, p) in self.parity.iter().enumerate() {
+            if !p.accepts_writes() {
+                continue;
+            }
+            match op(j, p).await {
+                Ok(()) => {}
+                // Already marked Failed by ManagedDisk; degrade and continue.
+                Err(e) if e.is_fatal() => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn health(&self) -> Vec<(DiskRef, DiskHealth)> {
+        self.all_disks().map(|d| (d.id(), d.health())).collect()
+    }
+
+    /// Test/CLI hook: administratively fail a disk.
+    pub fn fail_disk(&self, disk: DiskRef) {
+        self.member(disk).fail();
+    }
+
+    fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
+        let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
+        let align = disk.io_align() as u64;
+        if len == 0
+            || !off.is_multiple_of(align)
+            || !(len as u64).is_multiple_of(align)
+            || off
+                .checked_add(len as u64)
+                .is_none_or(|end| end > disk.len())
+        {
+            return Err(ArrayError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    /// Read `buf.len()` bytes at `off` on vdev. Healthy reads are plain
+    /// passthrough (no lock: readers never affect parity consistency, and
+    /// with no hashes there is no data-landed/hash-not-yet-updated window to
+    /// protect against). Unhealthy vdevs are served by reconstruction.
+    pub async fn read(
+        &self,
+        vdev: usize,
+        off: u64,
+        buf: &mut AlignedBuf,
+    ) -> Result<(), ArrayError> {
+        self.check_request(vdev, off, buf.len())?;
+        self.data[vdev].note_read();
+
+        if !self.data[vdev].healthy() {
+            return self.degraded_read(vdev, off, buf).await;
+        }
+
+        match self.data[vdev].read_at(off, buf).await {
+            Ok(()) => Ok(()),
+            // The disk marked itself Failed; serve the read by reconstruction.
+            Err(e) if e.is_fatal() => self.degraded_read(vdev, off, buf).await,
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write `data.len()` bytes at `off` on vdev, maintaining parity.
+    /// Returns when data and parity writes have completed (accepted, not
+    /// durable — see `flush`).
+    pub async fn write(&self, vdev: usize, off: u64, data: &AlignedBuf) -> Result<(), ArrayError> {
+        self.check_request(vdev, off, data.len())?;
+        let disk = &self.data[vdev];
+        // Failed disks cannot accept writes; rebuilding disks cannot either —
+        // the RMW old-data read would see the unfilled spare.
+        if !disk.accepts_guest_writes() {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        let len = data.len();
+        let end = off + len as u64;
+
+        let granules = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
+        let _guard = self.locks.lock(granules.clone()).await;
+
+        // Write-hole protection: the covered regions must be durably marked
+        // dirty on every writable parity member's own log BEFORE any
+        // data/parity write below lands (already-durable regions cost no IO).
+        let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+        // CANARY: the feature deliberately opens the write hole so the fuzz
+        // harness can prove it detects one. Never ships enabled.
+        #[cfg(not(feature = "canary-skip-intent"))]
+        self.mark_regions_dirty(regions.clone()).await?;
+
+        // Old data over the exact write range (the request never extends
+        // past the vdev, so no zero-extension is needed here). Any error
+        // fails the request; a fatal one also failed the disk (self-marked).
+        let mut old_data = AlignedBuf::new(len);
+        disk.read_at(off, &mut old_data).await?;
+
+        // Old parity over the exact range, per healthy parity device (failed
+        // ones keep a zeroed placeholder and are skipped below).
+        let mut old_parity: Vec<AlignedBuf> = (0..self.parity.len())
+            .map(|_| AlignedBuf::new(len))
+            .collect();
+        self.for_each_writable_parity(async |j, p| p.read_at(off, &mut old_parity[j]).await)
+            .await?;
+
+        // delta = old ⊕ new over the written range.
+        let mut delta = AlignedBuf::new(len);
+        delta.as_mut_slice().copy_from_slice(old_data.as_slice());
+        crate::parity::xor_into(delta.as_mut_slice(), data.as_slice());
+
+        // Per-parity deltas (linear RS on the sparse delta), patched onto
+        // the old parity in place: old_parity[j] becomes the new parity.
+        let mut pdeltas: Vec<AlignedBuf> = (0..self.parity.len())
+            .map(|_| AlignedBuf::new(len))
+            .collect();
+        {
+            let mut code = self.code.borrow_mut();
+            let mut outs: Vec<&mut [u8]> = pdeltas.iter_mut().map(|b| b.as_mut_slice()).collect();
+            code.encode_delta(vdev, delta.as_slice(), &mut outs)?;
+        }
+        for (j, pd) in pdeltas.iter().enumerate() {
+            crate::parity::xor_into(old_parity[j].as_mut_slice(), pd.as_slice());
+        }
+
+        // Write new data and new parity (exact range). The ordering is
+        // load-bearing: a FATAL data write failure marks the disk Failed
+        // (self-marked in ManagedDisk) and fails the request BEFORE any
+        // parity write is issued (nothing acked, old parity still
+        // consistent); a transient data error fails the request without
+        // failing the disk. A FATAL parity write failure only degrades
+        // redundancy — the write still succeeds.
+        // CANARY: swallow the data-write error (treat a failed write as
+        // acked). Only reachable when a write actually errors, so the fuzz
+        // harness can only trip it via the fault-injection phase — proving
+        // that coverage catches a bug the crash-only phases cannot. Never
+        // ships enabled.
+        #[cfg(not(feature = "canary-ignore-write-error"))]
+        disk.write_at(off, data).await?;
+        #[cfg(feature = "canary-ignore-write-error")]
+        let _ = disk.write_at(off, data).await;
+        self.for_each_writable_parity(async |j, p| p.write_at(off, &old_parity[j]).await)
+            .await?;
+
+        // Stamp the touched regions for dwell-based clearing (still under
+        // the stripe lock, so `clear_idle`'s under-lock re-check sees it).
+        {
+            let now = self.now_ticks.get();
+            let mut lw = self.last_write.borrow_mut();
+            for r in regions {
+                lw.insert(r, now);
+            }
+        }
+
+        self.data[vdev].note_write();
+        Ok(())
+    }
+
+    /// Durability barrier for vdev: everything acked on it before this call
+    /// survives a crash once this returns. Parity devices are flushed too so
+    /// redundancy of the flushed data is itself durable.
+    pub async fn flush(&self, vdev: usize) -> Result<(), ArrayError> {
+        let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
+        if !disk.healthy() {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        // A fatal flush error fails the disk (self-marked) and the request.
+        disk.flush().await?;
+        self.for_each_writable_parity(async |_, p| p.flush().await)
+            .await?;
+        // The intent log is deliberately NOT touched here: dirty regions are
+        // recovery's problem by construction, and guest fsyncs must not pay
+        // for metadata IO.
+        Ok(())
+    }
+
+    /// Flush every writable data disk, then every writable parity disk
+    /// (whole devices — no ranged barrier exists). This is the FIRST half of
+    /// the settlement ordering invariant: dirty intent bits may only be
+    /// cleared once the data and parity they cover are durable, so a torn
+    /// clear can only ever re-run recovery (the safe direction). Errors
+    /// propagate (a fatal one already marked its disk Failed).
+    async fn flush_all_writable(&self) -> Result<(), ArrayError> {
+        for d in self.writable_data() {
+            d.flush().await?;
+        }
+        for p in self.writable_parity() {
+            p.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// The SECOND half of the settlement invariant: each writable parity
+    /// member's log clears its own dirty bits and records its own clean
+    /// shutdown — LAST, strictly after the covering flushes. Callers must
+    /// have flushed first: [`Self::flush_all_writable`] on the guest paths,
+    /// or recovery's parity-only flush (recovery never writes data disks, so
+    /// their durable contents are already the ground truth it read).
+    // Shared intent borrows across awaits: see `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
+    async fn settle_parity_logs(&self) -> Result<(), ArrayError> {
+        for p in self.writable_parity() {
+            let dirty = p.dirty_regions();
+            if !dirty.is_empty() {
+                p.clear_dirty(&dirty).await?;
+            }
+            p.set_clean_shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Full settle for clean shutdown: flush every device, then clear every
+    /// writable parity member's log and record its clean shutdown (the
+    /// flush-first/clear-last invariant — see [`Self::flush_all_writable`]).
+    /// The caller guarantees quiescence (no in-flight writes).
+    pub async fn settle(&self) -> Result<(), ArrayError> {
+        self.flush_all_writable().await?;
+        self.settle_parity_logs().await?;
+        self.last_write.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// Dwell-based lazy clearing: durably clear regions that have been
+    /// write-idle for at least `dwell_ticks`. `now_ticks` is caller-injected
+    /// logical time (the daemon passes a monotonic millisecond clock from
+    /// its periodic tick; the sim passes whatever it likes — no wall clock
+    /// in this crate); it also refreshes the clock used to stamp writes.
+    /// Bounds crash-recovery cost on long-running arrays without paying
+    /// intent IO on the hot path. Returns the number of regions cleared.
+    ///
+    /// Ordering per region (the settle rule, made concurrent-safe): flush
+    /// data + parity FIRST (once, for the whole batch), then re-check
+    /// idleness under the region's stripe lock (a write that landed after
+    /// the flush re-stamped it and is skipped), then clear. A torn clear
+    /// merely re-runs recovery for that region — the safe direction.
+    // Shared intent borrows across awaits: see `intents` field docs.
+    #[allow(clippy::await_holding_refcell_ref)]
+    pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
+        self.now_ticks.set(now_ticks);
+        let now = now_ticks;
+        let is_idle = |lw: &BTreeMap<u64, u64>, r: u64| {
+            lw.get(&r)
+                .is_none_or(|&t| now.saturating_sub(t) >= dwell_ticks)
+        };
+
+        // Candidate pass (no locks): dirty on any writable log AND idle.
+        let candidates: Vec<u64> = {
+            let lw = self.last_write.borrow();
+            self.dirty_region_union()
+                .ones()
+                .filter(|&r| is_idle(&lw, r))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        // One whole-device flush pass covers every candidate's data+parity
+        // (flush-first half of the settlement invariant).
+        self.flush_all_writable().await?;
+
+        let gpr = self.layout.granules_per_region();
+        let mut cleared = 0u64;
+        for r in candidates {
+            // One region at a time: the stripe lock is all-or-nothing over
+            // one contiguous range (no hold-and-wait ⇒ no deadlock).
+            let _guard = self.locks.lock(r * gpr..(r + 1) * gpr).await;
+            // Re-check under the lock: a write that landed after our flush
+            // re-stamped the region (its data may be unflushed — skip it).
+            if !is_idle(&self.last_write.borrow(), r) {
+                continue;
+            }
+            for p in self.writable_parity() {
+                if p.is_dirty(r) {
+                    p.clear_dirty(&[r]).await?;
+                }
+            }
+            self.last_write.borrow_mut().remove(&r);
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
+    /// Read the data half of the codeword at granule start `gstart`: one
+    /// granule-sized shard per data disk, applying the zero-extension
+    /// convention unconditionally via `read_zero_extended` (a disk shorter
+    /// than the offset contributes implicit zeros — see the module docs;
+    /// this is THE definition, don't re-derive it with length guards at call
+    /// sites). A fatal read error marks the disk Failed (self-marked) and
+    /// propagates; the caller decides whether that aborts the sweep.
+    async fn read_data_codeword(
+        &self,
+        gstart: u64,
+        shards: &mut [AlignedBuf],
+    ) -> Result<(), ArrayError> {
+        debug_assert_eq!(shards.len(), self.data.len());
+        for (disk, shard) in self.data.iter().zip(shards.iter_mut()) {
+            disk.read_zero_extended(gstart, shard).await?;
+        }
+        Ok(())
+    }
+
+    /// Encode the parity half of a codeword from the data `shards` into
+    /// `parity_out` (one equal-length buffer per parity member).
+    fn encode_parity(
+        &self,
+        shards: &[AlignedBuf],
+        parity_out: &mut [AlignedBuf],
+    ) -> Result<(), ArrayError> {
+        let refs: Vec<&[u8]> = shards.iter().map(|b| b.as_slice()).collect();
+        let mut outs: Vec<&mut [u8]> = parity_out.iter_mut().map(|b| b.as_mut_slice()).collect();
+        self.code.borrow_mut().encode(&refs, &mut outs)?;
+        Ok(())
+    }
+
+    /// Reconstruct the full granule contents of every non-healthy member at
+    /// `granule` from the healthy survivors. Exact when the survivors are
+    /// intact (erasure repair of known-missing members); with no content
+    /// hashes there is no way to detect a silently-corrupt survivor. Fails
+    /// cleanly if more than P members are missing.
+    async fn reconstruct_missing(
+        &self,
+        granule: u64,
+    ) -> Result<Vec<(DiskRef, AlignedBuf)>, ArrayError> {
+        let gsize = self.layout.granule_size() as usize;
+        let gstart = self.layout.granule_start(granule);
+        let n = self.data.len();
+        let total = n + self.parity.len();
+
+        // Gather survivor shards, retrying if a nominally-healthy member
+        // turns out dead mid-gather (it gets marked failed and the next
+        // attempt reconstructs without it).
+        let mut present_bufs: Vec<(DiskRef, AlignedBuf)> = Vec::new();
+        let mut missing_ids: Vec<DiskRef> = Vec::new();
+        'retry: for _ in 0..=total {
+            present_bufs.clear();
+            missing_ids.clear();
+
+            // Per-disk policy differs from the sweeps: a fatal error on a
+            // survivor (which marked itself Failed) RETRIES the gather with
+            // the remaining survivors; a transient error propagates.
+            for (i, m) in self.data.iter().enumerate() {
+                let id = DiskRef::Data(i as u32);
+                if m.healthy() {
+                    let mut buf = AlignedBuf::new(gsize);
+                    if let Err(e) = m.read_zero_extended(gstart, &mut buf).await {
+                        if e.is_fatal() {
+                            continue 'retry;
+                        }
+                        return Err(e.into());
+                    }
+                    present_bufs.push((id, buf));
+                } else {
+                    missing_ids.push(id);
+                }
+            }
+            for (j, m) in self.parity.iter().enumerate() {
+                let id = DiskRef::Parity(j as u32);
+                if m.healthy() {
+                    let mut buf = AlignedBuf::new(gsize);
+                    if let Err(e) = m.read_at(gstart, &mut buf).await {
+                        if e.is_fatal() {
+                            continue 'retry;
+                        }
+                        return Err(e.into());
+                    }
+                    present_bufs.push((id, buf));
+                } else {
+                    missing_ids.push(id);
+                }
+            }
+            break;
+        }
+
+        if present_bufs.len() < n {
+            // More failures than parity can absorb.
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+
+        let mut missing_bufs: Vec<AlignedBuf> = (0..missing_ids.len())
+            .map(|_| AlignedBuf::new(gsize))
+            .collect();
+        {
+            let to_shard = |d: DiskRef| match d {
+                DiskRef::Data(i) => crate::parity::ShardId::Data(i as usize),
+                DiskRef::Parity(j) => crate::parity::ShardId::Parity(j as usize),
+            };
+            let present: Vec<(crate::parity::ShardId, &[u8])> = present_bufs
+                .iter()
+                .map(|(d, b)| (to_shard(*d), b.as_slice()))
+                .collect();
+            let mut missing: Vec<(crate::parity::ShardId, &mut [u8])> = missing_ids
+                .iter()
+                .zip(missing_bufs.iter_mut())
+                .map(|(d, b)| (to_shard(*d), b.as_mut_slice()))
+                .collect();
+            let mut code = self.code.borrow_mut();
+            code.reconstruct(gsize, &present, &mut missing)?;
+        }
+
+        let out: Vec<(DiskRef, AlignedBuf)> = missing_ids.into_iter().zip(missing_bufs).collect();
+        for (d, _) in &out {
+            self.member(*d).note_reconstructed();
+        }
+        Ok(out)
+    }
+
+    /// Serve a read on an unhealthy vdev by reconstruction. Takes the stripe
+    /// lock: reconstruction reads survivors + parity, and must not interleave
+    /// with a concurrent write's data-landed/parity-not-yet-landed window.
+    async fn degraded_read(
+        &self,
+        vdev: usize,
+        off: u64,
+        buf: &mut AlignedBuf,
+    ) -> Result<(), ArrayError> {
+        let end = off + buf.len() as u64;
+        let range = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
+        let _guard = self.locks.lock(range).await;
+        self.degraded_read_locked(vdev, off, buf).await
+    }
+
+    /// Degraded read body; the caller holds the stripe lock for the range.
+    async fn degraded_read_locked(
+        &self,
+        vdev: usize,
+        off: u64,
+        buf: &mut AlignedBuf,
+    ) -> Result<(), ArrayError> {
+        self.data[vdev].note_degraded_read();
+        let g = self.layout.granule_size();
+        let end = off + buf.len() as u64;
+        let want = DiskRef::Data(vdev as u32);
+
+        for granule in self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1 {
+            let rebuilt = self.reconstruct_missing(granule).await?;
+            let (_, content) = rebuilt
+                .iter()
+                .find(|(d, _)| *d == want)
+                .ok_or(ArrayError::Dev(DevError::Dead))?;
+            let gstart = self.layout.granule_start(granule);
+            let from = off.max(gstart);
+            let to = end.min(gstart + g);
+            buf.as_mut_slice()[(from - off) as usize..(to - off) as usize].copy_from_slice(
+                &content.as_slice()[(from - gstart) as usize..(to - gstart) as usize],
+            );
+        }
+        Ok(())
+    }
+}

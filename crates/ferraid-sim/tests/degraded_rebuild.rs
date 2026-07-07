@@ -18,11 +18,9 @@ use ferraid_common::array::{ArrayCore, DiskHealth};
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::intent::{IntentLog, IntentParams};
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
-use ferraid_common::parity::ParityCode;
-use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_common::intent::IntentLog;
+use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
+use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -30,120 +28,38 @@ const REGION: u64 = 64 * 1024;
 const LANE: u64 = 4096;
 const UUID: [u8; 16] = [3u8; 16];
 
-/// All members are windowed views over `SimDev`s (mirroring production):
-/// each parity disk's tail metadata window carries its own intent log.
-type Wdev = WindowedDev<SimDev>;
+fn params() -> RigParams {
+    RigParams::new(GRANULE, REGION, UUID)
+}
 
 fn granules(len: u64) -> u64 {
-    len.div_ceil(GRANULE)
+    testkit::granules(len, GRANULE)
 }
 
 fn pcover(data_lens: &[u64]) -> u64 {
-    granules(data_lens.iter().copied().max().unwrap()) * GRANULE
+    testkit::pcover(data_lens, GRANULE)
 }
 
-/// Sim-scale tail-metadata params (production uses `MetaParams::default()`).
-fn small_meta() -> MetaParams {
-    MetaParams {
-        config_slot_bytes: 4096,
-        headroom: 0,
-        align: 4096,
-    }
-}
-
-/// Smallest parity SimDev length whose tail geometry leaves >= `pcover`
-/// usable parity bytes (converges immediately at sim scale).
 fn parity_dev_len(pcover: u64) -> u64 {
-    let mut len = pcover + 8 * 4096;
-    loop {
-        if let Ok(g) = MetaGeometry::parity(len, REGION, small_meta())
-            && g.usable() >= pcover
-        {
-            return len;
-        }
-        len += 4096;
-    }
+    testkit::parity_dev_len(pcover, REGION)
 }
 
 /// The parity-data member view of one parity SimDev.
 fn parity_member(dev: &SimDev) -> Wdev {
-    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
-    geom.parity_data(dev.clone()).unwrap()
+    testkit::parity_member(dev, REGION).unwrap()
 }
 
 /// Format a fresh intent log on `dev`'s tail window, optionally all-dirty
 /// (the parity-spare path).
 async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<Wdev> {
-    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
-    let window = geom.intent_window(dev.clone()).unwrap();
-    let rc = pc.div_ceil(REGION);
-    let log = IntentLog::create(window, IntentParams::new(UUID, REGION, rc))
+    testkit::create_intent(dev, REGION, pc, UUID, all_dirty)
         .await
-        .unwrap();
-    if all_dirty {
-        log.mark_dirty(0..rc).await.unwrap();
-    }
-    log
-}
-
-struct Rig {
-    core: Rc<ArrayCore<Wdev>>,
-    data: Vec<SimDev>,
-    parity: Vec<SimDev>,
-}
-
-async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> Rig {
-    let n_data = data_lens.len() as u32;
-    let layout = ArrayLayout::new(GRANULE, REGION, n_data, n_parity).unwrap();
-
-    let data: Vec<SimDev> = data_lens
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| SimDev::new(l, substream(master, &format!("data{i}"))))
-        .collect();
-    let pc = pcover(data_lens);
-    let parity: Vec<SimDev> = (0..n_parity)
-        .map(|j| SimDev::new(parity_dev_len(pc), substream(master, &format!("parity{j}"))))
-        .collect();
-
-    let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
-    for dev in &parity {
-        intents.push(create_intent(dev, pc, false).await);
-    }
-
-    let data_members: Vec<Wdev> = data
-        .iter()
-        .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
-        .collect();
-    let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
-
-    let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
-
-    Rig { core, data, parity }
+        .unwrap()
 }
 
 fn payload(master: u64, tag: u64, len: usize) -> Vec<u8> {
     let mut rng = substream(master, &format!("pay-{tag}"));
     (0..len).map(|_| rng.random()).collect()
-}
-
-/// Drive one future to completion on a fresh executor.
-fn drive<T: 'static>(
-    exe: &mut SimExecutor,
-    fut: impl std::future::Future<Output = T> + 'static,
-) -> T {
-    let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
-    {
-        let slot = slot.clone();
-        exe.spawn(async move {
-            *slot.borrow_mut() = Some(fut.await);
-        });
-    }
-    let s = slot.clone();
-    let out = exe.run_until(move || s.borrow().is_some(), 5_000_000);
-    assert!(matches!(out, RunOutcome::PredicateMet), "stalled: {out:?}");
-
-    slot.borrow_mut().take().unwrap()
 }
 
 /// Write `lanes` deterministic lanes across the vdevs, updating `shadow`.
@@ -171,55 +87,16 @@ async fn seed_writes(
 
 /// Read every vdev fully through the core and compare with the shadow.
 async fn verify_all(core: &ArrayCore<Wdev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
-    for (v, &vlen) in data_lens.iter().enumerate() {
-        let mut off = 0u64;
-        while off < vlen {
-            let chunk = GRANULE.min(vlen - off) as usize;
-            let mut buf = AlignedBuf::new(chunk);
-            core.read(v, off, &mut buf).await.expect("read");
-            assert_eq!(
-                buf.as_slice(),
-                &shadow[v][off as usize..off as usize + chunk],
-                "mismatch vdev {v} off {off}"
-            );
-            off += chunk as u64;
-        }
-    }
+    testkit::verify_all(core, data_lens, shadow, GRANULE)
+        .await
+        .expect("read-back matches shadow");
 }
 
 /// Parity codeword audit against durable snapshots (post-settle), over
 /// [0, pcover) only — above the usable prefix is the tail metadata window.
-fn audit(rig: &Rig, data_lens: &[u64], n_parity: u32) {
-    let dsnaps: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
-    let psnaps: Vec<Vec<u8>> = rig.parity.iter().map(|p| p.durable_snapshot()).collect();
-    let gsize = GRANULE as usize;
-    let pc = pcover(data_lens) as usize;
-    let mut code = ParityCode::new(data_lens.len(), n_parity as usize).unwrap();
-    for gpos in 0..pc / gsize {
-        let gs = gpos * gsize;
-        let shards: Vec<Vec<u8>> = dsnaps
-            .iter()
-            .map(|s| {
-                let mut v = vec![0u8; gsize];
-                if gs < s.len() {
-                    let n = (s.len() - gs).min(gsize);
-                    v[..n].copy_from_slice(&s[gs..gs + n]);
-                }
-                v
-            })
-            .collect();
-        let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
-        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; gsize]).collect();
-        let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
-        for (j, expect) in pout.iter().enumerate() {
-            assert_eq!(
-                expect.as_slice(),
-                &psnaps[j][gs..gs + gsize],
-                "parity inconsistent at granule {gpos}, parity {j}"
-            );
-        }
-    }
+fn audit(rig: &SimRig, data_lens: &[u64], n_parity: u32) {
+    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+        .expect("parity codeword consistency");
 }
 
 fn lens_3() -> Vec<u64> {
@@ -234,7 +111,11 @@ fn degraded_reads_survive_p_failures() {
 
     let rig = {
         let l = lens.clone();
-        drive(&mut exe, async move { build_rig(master, &l, 2).await })
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
     };
     let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
@@ -303,7 +184,11 @@ fn beyond_tolerance_fails_cleanly() {
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
         let l = lens.clone();
-        drive(&mut exe, async move { build_rig(master, &l, 2).await })
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
     };
 
     {
@@ -342,7 +227,11 @@ fn rebuild_case(master: u64, target: DiskRef) {
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
         let l = lens.clone();
-        drive(&mut exe, async move { build_rig(master, &l, 2).await })
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
     };
     let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
@@ -431,7 +320,7 @@ fn rebuild_case(master: u64, target: DiskRef) {
             .all(|(_, h)| *h == DiskHealth::Healthy)
     );
     // Swap our snapshot handle for the spare where applicable.
-    let rig = Rig {
+    let rig = SimRig {
         core: rig.core.clone(),
         data: match target {
             DiskRef::Data(i) => {
@@ -469,19 +358,10 @@ fn rebuild_case(master: u64, target: DiskRef) {
         let parity = rig.parity.clone();
         let l = lens.clone();
         drive(&mut exe, async move {
-            let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
-            for dev in &parity {
-                let geom = MetaGeometry::parity(dev.len_bytes(), REGION, small_meta()).unwrap();
-                let window = geom.intent_window(dev.clone()).unwrap();
-                intents.push(IntentLog::open(window).await.expect("crashless reopen"));
-            }
-            let data_members: Vec<Wdev> = data
-                .iter()
-                .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
-                .collect();
-            let parity_members: Vec<Wdev> = parity.iter().map(parity_member).collect();
-            let layout = ArrayLayout::new(GRANULE, REGION, l.len() as u32, 2).unwrap();
-            let core = ArrayCore::new(layout, data_members, parity_members, intents).unwrap();
+            let core = SimRig::reopen(data, parity, &l, 2, params())
+                .await
+                .expect("crashless reopen")
+                .core;
             let report = core.recover().await.expect("recover");
             assert!(
                 report.was_clean,

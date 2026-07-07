@@ -28,10 +28,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use ferraid_common::array::DiskHealth;
+use ferraid_common::disk_ref::DiskRef;
+use ferraid_common::meta::MemberState;
 use ferraid_common::rpc::{RpcRequest, RpcResponse};
-use ferraid_test::array_rig::ArrayRig;
+use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
+use ferraidd::array_target::ArrayHandle;
 use ferraidd::ipc;
 
 /// Format XFS on `dev`, mount it, run the randomized workload, then unmount.
@@ -305,6 +309,374 @@ fn array_unclean_restart_recovers() {
     );
 
     handle.stop().expect("clean stop after recovery");
+}
+
+/// A replace of a HEALTHY member must be rejected BEFORE any durable side
+/// effect: (a) the request errors cleanly, (b) the daemon stays live and the
+/// array untouched, and (c) the spare file is never written (no stamped
+/// anchor) and a restart's assembly sees no phantom replacement (no dangling
+/// `ReplacementMeta` row).
+#[test]
+#[ignore]
+fn array_replace_healthy_member_rejected() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
+    let spare = rig.make_spare(1).expect("make spare");
+    {
+        let handle = rig.start().expect("start #1");
+        let err = handle
+            .replace("d1", &spare)
+            .expect_err("replace of a healthy member must be rejected");
+        assert!(
+            format!("{err:#}").contains("not failed"),
+            "unexpected rejection message: {err:#}"
+        );
+        // (b) The daemon is still live and the array untouched.
+        let snap = handle.status().expect("status after rejected replace");
+        assert!(
+            snap.rebuild.is_none(),
+            "no rebuild may be in flight after a rejection, got {:?}",
+            snap.rebuild
+        );
+        assert!(
+            snap.last_rebuild.is_none(),
+            "a rejection is not a run: last_rebuild must stay empty, got {:?}",
+            snap.last_rebuild
+        );
+        assert!(
+            snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+            "all members must stay healthy, got {:?}",
+            snap.health
+        );
+        handle.stop().expect("clean stop #1");
+    }
+
+    // (c) No durable side effect ever reached the spare: it is still the
+    // all-zero file it was created as (no anchor, no intent log).
+    assert_file_all_zero(&spare);
+
+    // (c) No phantom replacement survives to the next assembly.
+    let handle = rig.start().expect("restart after rejected replace");
+    assert!(handle.was_clean, "clean-stopped array must recover clean");
+    assert!(
+        handle.meta.replacements.is_empty(),
+        "a rejected replace must leave no ReplacementMeta rows, got {:?}",
+        handle.meta.replacements
+    );
+    handle.stop().expect("clean stop #2");
+}
+
+/// A second replace issued while a rebuild runs must be rejected cleanly by
+/// the at-most-one guard — without disturbing the in-flight rebuild or
+/// touching the second spare — and the accepted replace must be visible as
+/// rebuild progress from the instant its acceptance reply arrives. The
+/// completed rebuild records a success outcome, and a restart onto the new
+/// member set sees no dangling ReplacementMeta.
+#[test]
+#[ignore]
+fn array_replace_while_rebuilding_rejected() {
+    env_logger::try_init().ok();
+
+    // d1 is 256 MiB so its rebuild (4096 granules of real IO) comfortably
+    // outlives the immediate second replace attempt below.
+    let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
+    let spare1 = rig.make_spare(1).expect("make spare1");
+    // make_spare names its file by data index; a second spare for the same
+    // member needs its own path (in the rig dir, so it is cleaned on drop).
+    let spare2 = {
+        let p = rig
+            .data_backing(1)
+            .parent()
+            .expect("rig dir")
+            .join("spare2_data1.img");
+        let len = std::fs::metadata(rig.data_backing(1))
+            .expect("stat d1 backing")
+            .len();
+        create_sized_file(&p, len).expect("create spare2");
+        p
+    };
+
+    let handle = rig.start().expect("start");
+    handle.fail("d1").expect("fail d1");
+    handle
+        .replace("d1", &spare1)
+        .expect("first replace accepted");
+
+    // The BackgroundJob protocol: "started" progress is published BEFORE the
+    // acceptance reply, so a status poll right after acceptance must already
+    // see the rebuild op (never health=Rebuilding with no rebuild).
+    let snap = handle.status().expect("status right after acceptance");
+    assert!(
+        snap.rebuild.is_some(),
+        "an accepted replace must be visible as in-flight rebuild progress"
+    );
+
+    // Second concurrent replace: rejected by the at-most-one guard.
+    let err = handle
+        .replace("d1", &spare2)
+        .expect_err("second concurrent replace must be rejected");
+    assert!(
+        format!("{err:#}").contains("already running"),
+        "unexpected rejection message: {err:#}"
+    );
+
+    // The daemon stays live and the FIRST rebuild completes unharmed.
+    wait_rebuild_done(&handle, DiskRef::Data(1), Duration::from_secs(300))
+        .expect("first rebuild completes");
+    let snap = handle.status().expect("status after rebuild");
+    let last = snap
+        .last_rebuild
+        .expect("a completed rebuild must record an outcome");
+    assert!(
+        last.error.is_none(),
+        "the completed rebuild's outcome must be a success, got {last:?}"
+    );
+    handle.stop().expect("clean stop");
+
+    // The rejected second spare was never written.
+    assert_file_all_zero(&spare2);
+
+    // Restart onto the post-replace member set (d0, spare1, p0): a completed
+    // replacement — even one preceded by a rejected attempt — leaves no
+    // ReplacementMeta row behind.
+    let devices = vec![
+        rig.data_paths[0].clone(),
+        spare1.clone(),
+        rig.parity_paths[0].clone(),
+    ];
+    let handle =
+        ferraidd::array_target::start_array(&devices).expect("restart onto the rebuilt spare");
+    assert!(
+        handle.meta.replacements.is_empty(),
+        "no ReplacementMeta rows may survive a completed replace, got {:?}",
+        handle.meta.replacements
+    );
+    handle.stop().expect("clean stop #2");
+}
+
+/// `reattach` — the bad-cable verb: rebuild a FAILED member onto its OWN
+/// recorded device, no explicit spare. Under the hood it is a self-replace,
+/// so it must inherit the whole replace contract: acceptance visible as
+/// rebuild progress, a recorded success outcome, all-healthy at the end, and
+/// no dangling `ReplacementMeta` (or failed state) after a restart.
+#[test]
+#[ignore]
+fn array_reattach_failed_member() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
+    {
+        let handle = rig.start().expect("start");
+        handle.fail("d1").expect("fail d1");
+        handle.reattach("d1").expect("reattach accepted");
+
+        // Same BackgroundJob contract as replace: the acceptance reply may
+        // not arrive before the rebuild op is visible in status.
+        let snap = handle.status().expect("status right after acceptance");
+        assert!(
+            snap.rebuild.is_some() || snap.last_rebuild.is_some(),
+            "an accepted reattach must be visible as rebuild progress"
+        );
+
+        wait_rebuild_done(&handle, DiskRef::Data(1), Duration::from_secs(300))
+            .expect("reattach rebuild completes");
+        let snap = handle.status().expect("status after rebuild");
+        let last = snap
+            .last_rebuild
+            .expect("a completed reattach must record an outcome");
+        assert!(
+            last.error.is_none(),
+            "the reattach rebuild's outcome must be a success, got {last:?}"
+        );
+        assert!(
+            snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+            "all members must be healthy after reattach, got {:?}",
+            snap.health
+        );
+
+        // The rebuilt member serves real reads: a scrub completes clean.
+        let summary = handle.scrub().expect("scrub after reattach");
+        assert!(summary.total_granules > 0, "scrub covered no granules");
+        handle.stop().expect("clean stop");
+    }
+
+    // Restart on the SAME device list: the reattached member (fresh GUID,
+    // same path) assembles Ok, with no ReplacementMeta row left behind.
+    let handle = rig.start().expect("restart after reattach");
+    assert!(handle.was_clean, "clean-stopped array must recover clean");
+    assert!(
+        handle.meta.replacements.is_empty(),
+        "no ReplacementMeta rows may survive a completed reattach, got {:?}",
+        handle.meta.replacements
+    );
+    assert!(
+        handle
+            .meta
+            .members
+            .iter()
+            .all(|m| m.state == MemberState::Ok),
+        "all members must assemble Ok after a completed reattach, got {:?}",
+        handle.meta.members
+    );
+    handle.stop().expect("clean stop #2");
+}
+
+/// `reattach` of a healthy member is rejected cleanly (same pre-validation
+/// as replace), with the daemon live and no rebuild started.
+#[test]
+#[ignore]
+fn array_reattach_healthy_member_rejected() {
+    env_logger::try_init().ok();
+
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
+    let handle = rig.start().expect("start");
+    let err = handle
+        .reattach("d1")
+        .expect_err("reattach of a healthy member must be rejected");
+    assert!(
+        format!("{err:#}").contains("not failed"),
+        "unexpected rejection message: {err:#}"
+    );
+    let snap = handle.status().expect("status after rejected reattach");
+    assert!(
+        snap.rebuild.is_none(),
+        "no rebuild may be in flight after a rejection, got {:?}",
+        snap.rebuild
+    );
+    assert!(
+        snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+        "all members must stay healthy, got {:?}",
+        snap.health
+    );
+    handle.stop().expect("clean stop");
+}
+
+/// P2: `replace`ing a failed member with a disk that belongs to ANOTHER pool
+/// must be refused BEFORE any durable write — naming the foreign anchor — so a
+/// mis-typed device path can never silently destroy another pool's member. The
+/// foreign disk is left byte-for-byte unchanged and its pool still assembles.
+/// (The `array_reattach_*` tests are the companion guard for the self-replace
+/// carve-out: THIS array's own anchor for the member being rebuilt IS allowed.)
+#[test]
+#[ignore]
+fn array_replace_foreign_anchor_rejected() {
+    env_logger::try_init().ok();
+
+    // Pool A holds the failed member we try to replace; pool B owns the disk we
+    // mistakenly point at. B's d0 backing file carries B's anchor + config.
+    let rig_a = ArrayRig::create_mb(&[64, 64], 1).expect("create pool A");
+    let rig_b = ArrayRig::create_mb(&[64, 64], 1).expect("create pool B");
+    let foreign = rig_b.data_backing(0).to_path_buf();
+    let before = file_sha256(&foreign);
+
+    {
+        let handle = rig_a.start().expect("start pool A");
+        handle.fail("d1").expect("fail d1 in pool A");
+        // Same size as A's d1, so health + geometry pre-validation both pass
+        // and the request reaches the anchor guard rather than a size error.
+        let err = handle
+            .replace("d1", &foreign)
+            .expect_err("replace with a foreign pool's member must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already carries a ferraid member anchor"),
+            "refusal must name the foreign anchor: {msg}"
+        );
+        assert!(
+            msg.contains("another pool"),
+            "refusal must say the disk belongs to another pool: {msg}"
+        );
+
+        // The daemon stays live; no rebuild started, no phantom outcome.
+        let snap = handle.status().expect("status after rejected replace");
+        assert!(
+            snap.rebuild.is_none(),
+            "no rebuild may be in flight after a rejection, got {:?}",
+            snap.rebuild
+        );
+        assert!(
+            snap.last_rebuild.is_none(),
+            "a rejection is not a run: last_rebuild must stay empty, got {:?}",
+            snap.last_rebuild
+        );
+        handle.stop().expect("clean stop of pool A");
+    }
+
+    // Pool B's member is byte-for-byte untouched by the rejected replace...
+    assert_eq!(
+        file_sha256(&foreign),
+        before,
+        "the foreign pool's member must be unchanged after the rejected replace"
+    );
+    // ...and its pool still assembles (identity + mirrored config intact).
+    let handle_b = rig_b
+        .start()
+        .expect("pool B still starts after the rejected replace");
+    handle_b.stop().expect("clean stop of pool B");
+}
+
+/// SHA-256 of an entire backing file (streamed, so a sparse multi-hundred-MiB
+/// file costs little). Used to prove a rejected replace wrote nothing.
+fn file_sha256(path: &Path) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path).expect("open backing file for hashing");
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).expect("read backing file for hashing");
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    hasher.finalize().into()
+}
+
+/// Read `path` in chunks and assert every byte is zero. Spares are created as
+/// sparse all-zero files; any non-zero byte means the daemon durably touched
+/// the device (e.g. stamped an anchor) despite rejecting the replace.
+fn assert_file_all_zero(path: &Path) {
+    let mut f = File::open(path).expect("open spare for zero check");
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off: u64 = 0;
+    loop {
+        let n = f.read(&mut buf).expect("read spare");
+        if n == 0 {
+            break;
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b != 0) {
+            panic!(
+                "spare {} has a non-zero byte at offset {} — a rejected replace must write \
+                 nothing to it",
+                path.display(),
+                off + i as u64
+            );
+        }
+        off += n as u64;
+    }
+}
+
+/// Poll status until member `disk` reports Healthy (rebuild done) or time out.
+fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snap = handle.status().context("status during rebuild")?;
+        let health = snap
+            .health
+            .iter()
+            .find(|(d, _)| *d == disk)
+            .map(|&(_, h)| h);
+        if health == Some(DiskHealth::Healthy) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
+            snap.rebuild
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 // ---------------------------------------------------------------------------

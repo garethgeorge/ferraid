@@ -63,8 +63,8 @@ fn pool_cli_end_to_end() {
 
     let dir = tempfile::Builder::new()
         .prefix("ferraid-cli-")
-        .tempdir_in("/var/tmp")
-        .expect("scratch dir under /var/tmp");
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let d2 = dir.path().join("d2.img");
@@ -157,6 +157,81 @@ fn pool_cli_end_to_end() {
         );
         assert!(out.contains("[not mounted]"), "mount column:\n{out}");
 
+        // 4b. scrub kicks off in the background: the RPC replies Ok
+        // IMMEDIATELY (never the old blocking ScrubDone); progress and the
+        // outcome are served via Status. The array may still be finishing
+        // its initial sync, so retry a "recovering" rejection.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match ipc::request(&conv_sock, &RpcRequest::Scrub).expect("scrub rpc") {
+                RpcResponse::Ok => break,
+                RpcResponse::Error { message } if message.contains("recovering") => {
+                    assert!(Instant::now() < deadline, "array never finished recovering");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => panic!("scrub must reply Ok (or a recovering error), got {other:?}"),
+            }
+        }
+        // Poll until the scrub finishes (tolerate it finishing between
+        // polls — small rigs are fast); the recorded outcome must cover the
+        // whole parity extent.
+        let expected_granules = pcover / DEFAULT_GRANULE_SIZE;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let last = loop {
+            match ipc::request(&conv_sock, &RpcRequest::Status).expect("status rpc") {
+                RpcResponse::Status(info) => {
+                    if let Some(s) = &info.scrub {
+                        // A running scrub must also appear in the unified
+                        // ops list.
+                        assert!(
+                            info.ops
+                                .iter()
+                                .any(|o| o.kind == "scrub" && o.total == s.total_granules),
+                            "ops must list the running scrub: {:?}",
+                            info.ops
+                        );
+                    } else {
+                        break info.last_scrub.expect("scrub finished without a summary");
+                    }
+                }
+                other => panic!("expected Status, got {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "scrub did not finish in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            last.total_granules, expected_granules,
+            "last_scrub must cover the whole parity extent"
+        );
+
+        // 4c. the CLI wrapper: default waits and prints the summary; with
+        // --no-wait it returns right after the kick-off.
+        let out = cli_ok(&binary, &[os("scrub"), os(POOL)]);
+        assert!(out.contains("scrub started"), "cli scrub:\n{out}");
+        assert!(out.contains("scrub complete:"), "cli scrub:\n{out}");
+        assert!(
+            out.contains(&format!("total granules:    {expected_granules}")),
+            "cli scrub:\n{out}"
+        );
+        let out = cli_ok(&binary, &[os("scrub"), os(POOL), os("--no-wait")]);
+        assert!(
+            out.contains("scrub started") && !out.contains("scrub complete"),
+            "cli scrub --no-wait:\n{out}"
+        );
+        // Let the --no-wait scrub finish before stopping (stop settles the
+        // array; the scrub driver is inflight-counted, so this just keeps
+        // the log tidy).
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match ipc::request(&conv_sock, &RpcRequest::Status).expect("status rpc") {
+                RpcResponse::Status(info) if info.scrub.is_none() => break,
+                RpcResponse::Status(_) => {}
+                other => panic!("expected Status, got {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "no-wait scrub did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
         // Offline `add` must be refused while the daemon answers on the
         // pool's conventional socket (the guard, not a scan failure: the
         // member devices are given explicitly).
@@ -220,10 +295,59 @@ fn pool_cli_end_to_end() {
     );
 
     // 7. start again, this time BY SCAN (the new member must be discovered),
-    //    and require that recovery resynced the parity in full.
+    //    and require that recovery resynced the parity in full. While the
+    //    start is still initializing (the post-add resync), a background
+    //    thread polls Status on the socket: the daemon must serve it DURING
+    //    recovery — once the socket answers, Status must never error — and
+    //    we may observe the "recovering" state (timing-tolerant: a small rig
+    //    can finish the resync before the first poll connects; the required
+    //    invariants are only "no status errors" + a healthy final state).
     {
+        let poller_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poller = {
+            let stop = poller_stop.clone();
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let mut answered = false;
+                let mut saw_recovering = false;
+                let mut errors: Vec<String> = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match ipc::request(&socket, &RpcRequest::Status) {
+                        Ok(RpcResponse::Status(info)) => {
+                            answered = true;
+                            if info.state == "recovering" {
+                                saw_recovering = true;
+                                if !info.ops.iter().any(|o| o.kind == "recovery") {
+                                    errors.push(format!(
+                                        "recovering state without a recovery op: {:?}",
+                                        info.ops
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(RpcResponse::Error { message }) => {
+                            errors.push(format!("status error response: {message}"))
+                        }
+                        Ok(other) => errors.push(format!("unexpected status reply: {other:?}")),
+                        // Connection errors before the socket first answered
+                        // just mean the server is not up yet.
+                        Err(_) if !answered => {}
+                        Err(e) => errors.push(format!("status request failed: {e:#}")),
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                (saw_recovering, errors)
+            })
+        };
         let daemon = DaemonChild::spawn_scan(&binary, POOL, dir.path(), &socket, 3)
             .expect("spawn daemon #2");
+        poller_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (saw_recovering, errors) = poller.join().expect("status poller panicked");
+        assert!(
+            errors.is_empty(),
+            "status must never fail while the daemon initializes: {errors:?}"
+        );
+        log::info!("observed 'recovering' state during start: {saw_recovering}");
         assert!(
             daemon.online_line.contains("clean=false"),
             "post-add start must run recovery: {}",
@@ -264,6 +388,113 @@ fn pool_cli_end_to_end() {
             .wait_exit(Duration::from_secs(30))
             .expect("daemon #2 exits");
     }
+}
+
+/// P1: a second `start` for a pool already served by a live daemon must be
+/// refused cleanly — before it opens the member disks read-write from a second
+/// process — and daemon #1 must keep serving, untouched, its socket intact.
+#[test]
+#[ignore]
+fn double_start_refused() {
+    env_logger::try_init().ok();
+    const POOL2: &str = "dblpool";
+
+    let dir = tempfile::Builder::new()
+        .prefix("ferraid-dblstart-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let socket = dir.path().join("ctl.sock");
+    for p in [&d0, &d1] {
+        create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
+    }
+    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
+        .expect("parity backing file");
+    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let region = RIG_REGION_SIZE.to_string();
+
+    cli_ok(
+        &binary,
+        &[
+            os("create"),
+            os(POOL2),
+            os("--data"),
+            d0.as_os_str(),
+            os("--data"),
+            d1.as_os_str(),
+            os("--parity"),
+            p0.as_os_str(),
+            os("--region-size"),
+            os(&region),
+        ],
+    );
+
+    // Daemon #1 on an explicit socket in the scratch dir (isolated from any
+    // other daemon in the VM, e.g. the demo pool).
+    let devices = [d0.clone(), d1.clone(), p0.clone()];
+    let daemon =
+        DaemonChild::spawn(&binary, POOL2, &devices, Some(&socket), 2).expect("spawn daemon #1");
+    wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon #1 answers ping");
+
+    // Second `start` for the SAME pool + socket: must fail cleanly and fast
+    // (the guard fires before any disk is opened, so no vdev lines ever print).
+    let refused = Command::new(&binary)
+        .args([
+            os("start"),
+            os(POOL2),
+            os("--device"),
+            d0.as_os_str(),
+            os("--device"),
+            d1.as_os_str(),
+            os("--device"),
+            p0.as_os_str(),
+            os("--socket"),
+            socket.as_os_str(),
+        ])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run second start");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !refused.status.success(),
+        "a second start for a live pool must fail:\n{text}"
+    );
+    assert!(
+        text.contains("already being served by a running daemon"),
+        "refusal must name the running daemon:\n{text}"
+    );
+
+    // Daemon #1 is untouched: socket intact, ping + status still answered.
+    assert!(
+        socket.exists(),
+        "the live daemon's socket must survive the refused start"
+    );
+    wait_for_ping(&socket, Duration::from_secs(5)).expect("daemon #1 still answers ping");
+    let out = cli_ok(
+        &binary,
+        &[os("status"), os(POOL2), os("--socket"), socket.as_os_str()],
+    );
+    assert!(
+        out.contains("state:"),
+        "daemon #1 must still serve status:\n{out}"
+    );
+
+    // Normal stop of daemon #1.
+    let out = cli_ok(
+        &binary,
+        &[os("stop"), os(POOL2), os("--socket"), socket.as_os_str()],
+    );
+    assert!(out.contains("stopped"), "stop:\n{out}");
+    daemon
+        .wait_exit(Duration::from_secs(30))
+        .expect("daemon #1 exits");
 }
 
 /// Pull `N` out of `... recovery: clean=false regions=N)` in the online line.
@@ -356,7 +587,9 @@ impl DaemonChild {
         });
 
         // Read until the daemon has reported its vdevs AND its control
-        // socket (the socket line prints last, once the RPC server is up).
+        // socket (the socket line now prints FIRST — the RPC server comes
+        // up before recovery — and the vdev lines print once recovery is
+        // done; the loop is order-agnostic).
         let mut online_line = String::new();
         let mut vdev_paths = Vec::with_capacity(num_vdevs);
         let mut socket_path: Option<PathBuf> = None;

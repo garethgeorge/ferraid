@@ -194,7 +194,7 @@ audit. A `Failure` carries the seed and a context string (`Display` prints
 
 ### Phase structure
 
-`phases` (`substream "phases"`) picks each phase from `0..4`:
+`phases` (`substream "phases"`) picks each phase from `0..5`:
 
 | Phase | What it does | Oracle at its boundary |
 |---|---|---|
@@ -202,10 +202,25 @@ audit. A `Failure` carries the seed and a context string (`Display` prints
 | **crash** | 2 writer tasks (flush every 3rd write), power-cut all devices at a random step, reopen + `recover()` | committed-set oracle + per-sector legality + write-hole audit |
 | **corrupt** | settle, `corrupt_durable` a range on one PARITY disk, then `scrub_step` to done | `repaired_parity >= 1`, post-scrub parity audit green, data-disk snapshots byte-identical across the scrub |
 | **fail/rebuild** | `kill` + `fail_disk` a member, verify degraded reads, `replace_disk` + `rebuild_step` to done | shadow read-back + durable audit |
+| **fault** | arm a device fault on one member (weighted: transient `ErrIo` w3, fatal `ErrIo` w2, `DropWrite` w2, `DelaySteps` w3), then run the crash workload (clearing the fault before reopen) | same crash oracle; `DropWrite` demotes the committed half to per-sector legality only |
 
-`fail/rebuild` is the `_ =>` arm, but since `0`/`1`/`2` are matched explicitly it
-only catches `3` — so all four phases draw **1/4** each. After every phase:
-`verify_shadow`. After all phases: final `settle()` + `audit_durable`.
+`fault` is the `_ =>` arm (`0`..`3` are matched explicitly), so all five phases
+draw **1/5** each. After every phase: `verify_shadow`. After all phases: final
+`settle()` + `audit_durable`.
+
+The **fault** phase closes the gap where the `dev.rs` fault primitives
+(`ErrIo{transient}`, `DropWrite`, `DelaySteps`) were self-tested but never
+injected through `ArrayCore` end-to-end. All faults are *resolved by a crash +
+recovery* rather than a clean settle: a mid-stripe write error still leaves the
+region durably marked dirty (the mark precedes every data/parity write), so
+recovery recomputes it — the same machinery a plain power cut relies on. Two
+victim guards: a **fatal** `ErrIo` never targets the *sole* parity (failing it
+leaves later writes unmarked, unrecoverable on reopen) — parity victims need
+`n_parity >= 2`; **`DropWrite`** only targets a *data* disk (a parity disk also
+hosts that disk's intent log, and a lying cache there would drop the dirty-bit
+write itself, which no journal can defend). Reopen builds a fresh `ArrayCore`,
+so a fatally-failed member's in-memory `Failed` state resets and the phase
+composes into later phases healthy, exactly like **crash**.
 
 ### Lanes-once-per-epoch discipline (and why)
 
@@ -260,7 +275,7 @@ each time, so pre-M2 repro seeds are not comparable to current ones.
 | `default_cfg()` | 8 | 16 | no |
 | `adversarial()` | 14 | 24 | yes (crash `cut ∈ 1..4000` vs `1..1500`) |
 
-### The canary (`canary-skip-intent`) — proving falsifiability
+### The canaries — proving falsifiability
 
 A green fuzzer that cannot fail is worthless. The `canary-skip-intent` cargo
 feature compiles a **deliberate bug** into `ferraid-common`
@@ -271,6 +286,19 @@ within 200 seeds — else it panics ("unfalsifiable"). Run via `just fuzz-canary
 (builds `--features canary-skip-intent`); it is **compiled out of the normal
 host suite** (`#![cfg(feature = "canary-skip-intent")]`). This is the "test the
 tester" keystone: it proves the audits above actually catch an opened hole.
+
+A second canary, `canary-ignore-write-error`, proves the **fault phase** is
+falsifiable — a phase that injects faults but whose oracle cannot catch a bug
+those faults expose would be worthless. It makes `array.rs::write` **swallow a
+failed data write** (treat it as acked). That bug is invisible to every
+crash-only phase: a data write only errors when a fault is armed, and only the
+fault phase arms faults. So only the fault phase reaches it — with a transient
+write EIO on a data disk the harness records the lane as committed while the
+data never lands, and the committed-set oracle fires `committed lane … lost`.
+`fuzz_canary_write::canary_swallowed_write_error_is_caught` requires a failure
+within 400 seeds. Run via `just fuzz-canary-write`
+(`--features canary-ignore-write-error`, also `#![cfg]`d out of the host
+suite).
 
 ### Runner CLI (`bin/ferraid-fuzz.rs`, via `just fuzz`)
 
@@ -367,6 +395,7 @@ dm/loop names, RAII teardown), so parallelism is safe.
 | `just fuzz-repro SEED` | `… --seed SEED --iters 1` | replay one failing seed. |
 | `just soak [iters=50000]` | `… --config adversarial --iters 50000` | long adversarial run. |
 | `just fuzz-canary` | `cargo test -p ferraid-sim --release --features canary-skip-intent --test fuzz_canary` | proves the fuzzer catches an opened write hole. |
+| `just fuzz-canary-write` | `cargo test -p ferraid-sim --release --features canary-ignore-write-error --test fuzz_canary_write` | proves the fault phase catches a swallowed write error. |
 
 ### Full validation from scratch
 
@@ -397,7 +426,9 @@ Measured host anchors (warm builds, this repo): `just host-test` ≈ 5 s; `fuzz
 **Footguns for the runs above:**
 
 - **`/var/tmp`, not `/tmp`.** All backing files (`device.rs`, `array_rig.rs`,
-  `dm_faults_conformance.rs`) live under `/var/tmp` — a real on-disk fs. `/tmp`
+  `dm_faults_conformance.rs`) live under `/var/tmp` — a real on-disk fs — via the
+  `ferraid_test::scratch_base()` helper (override the base with
+  `FERRAID_TEST_TMPDIR`, but only to another real-disk fs). `/tmp`
   is tmpfs, and **`O_DIRECT` fails on tmpfs**, breaking ublk backing IO.
 - **Leaked ublk/dm/loop devices break later runs.** Every provider/rig uses RAII
   guards (`ArrayHandle::{stop,drop}`, `MountGuard`, `LoopDev`, `DmDevice`) that

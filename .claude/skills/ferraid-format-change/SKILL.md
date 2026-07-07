@@ -116,7 +116,7 @@ sections 2-3):
    succeed; on error, revert in-RAM state so a retry is clean (see the
    error-path state reverts in `intent.rs`, pinned by
    `write_error_leaves_region_clean_then_retry_succeeds`).
-5. **Wire creation-time formatting** into `crates/ferraidd/src/create_cmd.rs`
+5. **Wire creation-time formatting** into `crates/ferraidd/src/pool_create.rs`
    if the store is created at array-create time (see step list in section 6).
 
 ### Evolving an existing payload (already-shipped store)
@@ -232,7 +232,7 @@ compatibility lives entirely in the serde rules above.
       `MetaGeometry::parity`), carve its window out of the tail region via
       `crates/ferraid-common/src/meta_region.rs` (the headroom below the
       intent window is the reserved slack for future structures), and wire
-      sizing + `create` into `crates/ferraidd/src/create_cmd.rs` (which
+      sizing + `create` into `crates/ferraidd/src/pool_create.rs` (which
       reports per-member reserve/usable sizes in
       `FormatReport`/`FormatDiskReport`, printed by `cli_offline::cmd_create`).
 - [ ] **`MetaGeometry` is itself a format surface.** *Formatting* derives the

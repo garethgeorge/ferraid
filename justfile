@@ -63,3 +63,7 @@ soak iters="50000":
 
 fuzz-canary:
     cargo test -p ferraid-sim --release --features canary-skip-intent --test fuzz_canary
+
+# Proves the fault-injection phase catches a swallowed write error.
+fuzz-canary-write:
+    cargo test -p ferraid-sim --release --features canary-ignore-write-error --test fuzz_canary_write

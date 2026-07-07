@@ -1,8 +1,8 @@
 //! Self-verifying pages (SVP): the universal 4 KiB metadata container.
 //!
-//! Every persistent ferraid metadata record — blocksum superblocks and tables
-//! now, intent-log and parity superblocks in later milestones — is stored in an
-//! SVP page. A page is a fixed 64-byte header (magic, format version, page
+//! Every persistent ferraid metadata record — intent-log header and bitmap
+//! pages, the tail metadata-region anchor, and config-slot headers — is stored
+//! in an SVP page. A page is a fixed 64-byte header (magic, format version, page
 //! role, array UUID, epoch, payload length), a payload, and a 16-byte XXH3-128
 //! trailer computed over the *entire page with the trailer bytes zeroed*.
 //!
@@ -53,34 +53,26 @@ pub const SVP_VERSION: u16 = 1;
 
 /// The kind of record a page carries. Serialized as its `u8` discriminant.
 ///
-/// `IntentLog` and `ParitySuperblock` are reserved for later milestones; they
-/// occupy fixed discriminants now so old pages remain unambiguous once those
-/// roles are used.
+/// The current roles are `IntentLog = 1`, `IntentBitmap = 2`, `MetaAnchor = 3`,
+/// and `ConfigHeader = 4`. Each occupies a fixed discriminant so a page's role
+/// is unambiguous regardless of the device offset it is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PageRole {
-    /// RETIRED (was: blocksum-file superblock). The discriminant is reserved
-    /// forever — never reuse it, or old pages would silently reinterpret.
-    BlocksumSuperblock = 1,
-    /// RETIRED (was: blocksum table page). Reserved forever, never reuse.
-    BlocksumTable = 2,
     /// Write-intent-log *header* page (array UUID, region geometry,
     /// clean-shutdown flag). Stored in the A/B slots at pages 0 and 1.
-    IntentLog = 3,
-    /// Reserved, never written (a parity-disk superblock was planned but the
-    /// tail anchor page superseded it). Reserved forever, never reuse.
-    ParitySuperblock = 4,
+    IntentLog = 1,
     /// Write-intent-log *bitmap* page: a run of dirty-region bits. Distinct
     /// from [`PageRole::IntentLog`] so a header page can never be mistaken for
     /// a bitmap page (and vice versa) even if a device offset were confused.
-    IntentBitmap = 5,
+    IntentBitmap = 2,
     /// Tail metadata-region anchor page: array + disk GUIDs, region length,
     /// role hint. Written once at format/adopt time, at a fixed offset from
     /// the device end so discovery can find it knowing nothing else.
-    MetaAnchor = 6,
+    MetaAnchor = 3,
     /// Config-slot header page: seqno + length + XXH3-128 of the raw JSON
     /// blob that follows it inside the slot.
-    ConfigHeader = 7,
+    ConfigHeader = 4,
 }
 
 impl PageRole {
@@ -92,13 +84,10 @@ impl PageRole {
     /// Parse a discriminant back into a role, or `None` if unrecognized.
     pub const fn from_u8(v: u8) -> Option<PageRole> {
         match v {
-            1 => Some(PageRole::BlocksumSuperblock),
-            2 => Some(PageRole::BlocksumTable),
-            3 => Some(PageRole::IntentLog),
-            4 => Some(PageRole::ParitySuperblock),
-            5 => Some(PageRole::IntentBitmap),
-            6 => Some(PageRole::MetaAnchor),
-            7 => Some(PageRole::ConfigHeader),
+            1 => Some(PageRole::IntentLog),
+            2 => Some(PageRole::IntentBitmap),
+            3 => Some(PageRole::MetaAnchor),
+            4 => Some(PageRole::ConfigHeader),
             _ => None,
         }
     }
@@ -281,8 +270,8 @@ mod tests {
     fn seal_open_roundtrip() {
         let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(PageRole::BlocksumTable, &UUID, 42, &payload, &mut page).unwrap();
-        let (epoch, got) = open_page(PageRole::BlocksumTable, &UUID, &page).unwrap();
+        seal_page(PageRole::ConfigHeader, &UUID, 42, &payload, &mut page).unwrap();
+        let (epoch, got) = open_page(PageRole::ConfigHeader, &UUID, &page).unwrap();
         assert_eq!(epoch, 42, "epoch preserved");
         assert_eq!(got, &payload[..]);
     }
@@ -292,8 +281,8 @@ mod tests {
         for len in [0usize, 1, PAYLOAD_CAPACITY] {
             let payload = vec![0xABu8; len];
             let mut page = vec![0u8; PAGE_SIZE];
-            seal_page(PageRole::BlocksumSuperblock, &UUID, 7, &payload, &mut page).unwrap();
-            let (_, got) = open_page(PageRole::BlocksumSuperblock, &UUID, &page).unwrap();
+            seal_page(PageRole::MetaAnchor, &UUID, 7, &payload, &mut page).unwrap();
+            let (_, got) = open_page(PageRole::MetaAnchor, &UUID, &page).unwrap();
             assert_eq!(got.len(), len);
             assert!(got.iter().all(|&b| b == 0xAB));
         }
@@ -304,7 +293,7 @@ mod tests {
         let payload = vec![0u8; PAYLOAD_CAPACITY + 1];
         let mut page = vec![0u8; PAGE_SIZE];
         assert_eq!(
-            seal_page(PageRole::BlocksumTable, &UUID, 0, &payload, &mut page),
+            seal_page(PageRole::IntentBitmap, &UUID, 0, &payload, &mut page),
             Err(SvpError::PayloadTooLarge)
         );
     }
@@ -314,16 +303,16 @@ mod tests {
     fn bit_flip_at_every_position_fails() {
         let payload: Vec<u8> = (0..500u32).map(|i| (i * 7) as u8).collect();
         let mut sealed = vec![0u8; PAGE_SIZE];
-        seal_page(PageRole::BlocksumTable, &UUID, 99, &payload, &mut sealed).unwrap();
+        seal_page(PageRole::IntentBitmap, &UUID, 99, &payload, &mut sealed).unwrap();
         // Sanity: the pristine page opens.
-        assert!(open_page(PageRole::BlocksumTable, &UUID, &sealed).is_ok());
+        assert!(open_page(PageRole::IntentBitmap, &UUID, &sealed).is_ok());
 
         for pos in 0..PAGE_SIZE {
             for bit in 0..8u32 {
                 let mut page = sealed.clone();
                 page[pos] ^= 1u8 << bit;
                 assert!(
-                    open_page(PageRole::BlocksumTable, &UUID, &page).is_err(),
+                    open_page(PageRole::IntentBitmap, &UUID, &page).is_err(),
                     "flip at byte {pos} bit {bit} must fail",
                 );
             }
@@ -333,9 +322,9 @@ mod tests {
     #[test]
     fn role_mismatch() {
         let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(PageRole::BlocksumTable, &UUID, 1, b"x", &mut page).unwrap();
+        seal_page(PageRole::IntentBitmap, &UUID, 1, b"x", &mut page).unwrap();
         assert_eq!(
-            open_page(PageRole::BlocksumSuperblock, &UUID, &page),
+            open_page(PageRole::IntentLog, &UUID, &page),
             Err(SvpError::BadRole)
         );
     }
@@ -343,11 +332,11 @@ mod tests {
     #[test]
     fn uuid_mismatch() {
         let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(PageRole::BlocksumTable, &UUID, 1, b"x", &mut page).unwrap();
+        seal_page(PageRole::IntentBitmap, &UUID, 1, b"x", &mut page).unwrap();
         let mut other = UUID;
         other[0] ^= 1;
         assert_eq!(
-            open_page(PageRole::BlocksumTable, &other, &page),
+            open_page(PageRole::IntentBitmap, &other, &page),
             Err(SvpError::BadUuid)
         );
     }
@@ -358,7 +347,7 @@ mod tests {
         assert_eq!(read_page(&short), Err(SvpError::BadLength));
         let mut page = vec![0u8; PAGE_SIZE];
         assert_eq!(
-            seal_page(PageRole::BlocksumTable, &UUID, 0, b"", &mut page[..10]),
+            seal_page(PageRole::IntentBitmap, &UUID, 0, b"", &mut page[..10]),
             Err(SvpError::BadLength)
         );
     }
@@ -373,10 +362,7 @@ mod tests {
     #[test]
     fn role_roundtrips_through_u8() {
         for r in [
-            PageRole::BlocksumSuperblock,
-            PageRole::BlocksumTable,
             PageRole::IntentLog,
-            PageRole::ParitySuperblock,
             PageRole::IntentBitmap,
             PageRole::MetaAnchor,
             PageRole::ConfigHeader,

@@ -1,6 +1,6 @@
 //! Array conformance test rig: build a complete, throwaway ferraid pool under
 //! `/var/tmp` (backing files carrying their own on-disk identity), format it
-//! with [`create_cmd::format_pool`], and start/stop it through
+//! with [`pool_create::format_pool`], and start/stop it through
 //! [`array_target::start_array`] with an explicit device list — exactly what
 //! `ferraidd create <pool>` / `ferraidd start <pool> --device ...` do. Rig
 //! pools are always named "rig".
@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_common::meta::Guid;
-use ferraid_common::meta_region::{DATA_META_BYTES, MetaGeometry, MetaParams};
+use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry, MetaParams};
 use ferraidd::array_target::{self, ArrayHandle};
-use ferraidd::create_cmd;
+use ferraidd::pool_create;
 
 /// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB, and
 /// `MetaGeometry` requires a parity disk to keep at least one region of
@@ -28,11 +28,11 @@ use ferraidd::create_cmd;
 pub const RIG_REGION_SIZE: u64 = 64 << 20;
 
 /// Parity backing-file length for a given parity cover: `pcover` plus the
-/// production tail metadata reserve (`MetaParams::default()` comes to ~5 MiB
-/// at this scale; start at +8 MiB and let `MetaGeometry` confirm the length
-/// actually leaves `pcover` usable bytes).
+/// production tail metadata reserve ([`META_RESERVE_BYTES`]) plus slack; the
+/// files are sparse, so the fixed reserve costs no real bytes. `MetaGeometry`
+/// confirms the length actually leaves `pcover` usable bytes.
 pub fn parity_backing_len(pcover: u64, region_size: u64) -> u64 {
-    let mut len = pcover + (8 << 20);
+    let mut len = pcover + META_RESERVE_BYTES + (8 << 20);
     loop {
         if let Ok(g) = MetaGeometry::parity(len, region_size, MetaParams::default())
             && g.usable() >= pcover
@@ -44,10 +44,10 @@ pub fn parity_backing_len(pcover: u64, region_size: u64) -> u64 {
 }
 
 /// Data backing-file length for a desired USABLE (vdev-visible) size: the
-/// usable area plus the fixed 64 MiB tail metadata reserve every data disk
-/// now carries (anchor + config slots).
+/// usable area plus the fixed tail metadata reserve ([`META_RESERVE_BYTES`])
+/// every data disk carries (anchor + config slots; sparse-backed).
 pub fn data_backing_len(usable: u64) -> u64 {
-    usable + DATA_META_BYTES
+    usable + META_RESERVE_BYTES
 }
 
 /// A formatted, ready-to-start throwaway array plus the paths needed to inspect
@@ -70,7 +70,7 @@ pub struct ArrayRig {
 impl ArrayRig {
     /// Build and format an array whose data vdevs expose the given USABLE
     /// byte sizes, with `parity_count` parity disks. Each data backing file
-    /// is the usable size plus the 64 MiB tail metadata reserve; each parity
+    /// is the usable size plus the fixed tail metadata reserve; each parity
     /// disk is sized to the largest usable data length rounded up to a
     /// granule PLUS the tail metadata reserve that holds the disk's own
     /// write-intent log (the minimum `format_pool` accepts).
@@ -78,12 +78,12 @@ impl ArrayRig {
         anyhow::ensure!(!data_sizes.is_empty(), "rig needs at least one data disk");
         anyhow::ensure!(parity_count >= 1, "rig needs at least one parity disk");
 
-        // /var/tmp is a real fs (unlike tmpfs-backed /tmp), so ublk/O_DIRECT
-        // work against files placed here.
+        // Real on-disk scratch (not tmpfs) so ublk/O_DIRECT work; see
+        // crate::scratch_base for the rationale.
         let dir = tempfile::Builder::new()
             .prefix("ferraid-arr-")
-            .tempdir_in("/var/tmp")
-            .context("create array scratch dir under /var/tmp")?;
+            .tempdir_in(crate::scratch_base())
+            .context("create array scratch dir under scratch_base")?;
 
         // Data backing files: usable size + the fixed tail reserve.
         let mut data_paths = Vec::with_capacity(data_sizes.len());
@@ -117,7 +117,7 @@ impl ArrayRig {
         // performs the initial parity sync (boots was_clean=false with
         // recovered_regions == regions_to_sync); only subsequent clean
         // restarts boot clean. Members are named d0, d1, ... / p0, p1, ...
-        let report = create_cmd::format_pool(
+        let report = pool_create::format_pool(
             "rig",
             &data_paths,
             &parity_paths,

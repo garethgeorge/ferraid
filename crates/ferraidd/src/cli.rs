@@ -6,15 +6,16 @@
 //!
 //! - [`crate::cli_offline`] — create/add/remove (no daemon may be running)
 //! - [`crate::cli_daemon`] — start (assembly, serving loop, RPC server)
-//! - [`crate::cli_control`] — stop/status/fail/replace/scrub (RPC clients)
-//! - [`crate::cli_test`] — test devices and the reactor spike
+//! - [`crate::cli_control`] — stop/status/fail/replace/reattach/scrub (RPC
+//!   clients)
+//! - [`crate::cli_test`] — test devices
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ferraid_common::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
-use ferraid_common::meta::{ArrayMeta, MemberMeta, MemberRole, MemberState};
+use ferraid_common::meta::{MemberRole, MemberState};
 
 use crate::discovery;
 
@@ -110,13 +111,33 @@ pub enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Run a full scrub pass (blocks until it completes, prints the report).
+    /// Rebuild a FAILED member onto its own recorded device: a full rebuild
+    /// onto the same device, for a disk that dropped (e.g. a bad cable) and
+    /// is available again at the same path. Use `replace` instead to rebuild
+    /// onto a different device.
+    Reattach {
+        /// Pool name.
+        pool: String,
+        /// Failed member to reattach: name, or a member-GUID hex prefix
+        /// (>= 8 characters).
+        #[arg(long)]
+        disk: String,
+        /// Control socket path (default: the pool's conventional socket).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Start a scrub pass; by default polls its progress and prints the
+    /// report when it completes.
     Scrub {
         /// Pool name.
         pool: String,
         /// Control socket path (default: the pool's conventional socket).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Return right after the scrub is started (poll `status` for
+        /// progress and the outcome).
+        #[arg(long)]
+        no_wait: bool,
     },
     /// OFFLINE: grow a stopped pool with fresh data disks. All parity is
     /// invalidated; the next start performs a full parity resync.
@@ -133,6 +154,12 @@ pub enum Command {
         /// Directory to scan for member devices (default: /dev/disk/by-id).
         #[arg(long)]
         scan_dir: Option<PathBuf>,
+        /// Control socket of a daemon that may be serving this pool, so the
+        /// offline change is refused if it answers. Only needed for a daemon
+        /// started with a CUSTOM --socket; the two conventional paths are
+        /// always probed.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// OFFLINE: drop a member from a stopped pool. v1 removes only parity
     /// members or failed members (an ok data member would orphan its data).
@@ -150,6 +177,12 @@ pub enum Command {
         /// Directory to scan for member devices (default: /dev/disk/by-id).
         #[arg(long)]
         scan_dir: Option<PathBuf>,
+        /// Control socket of a daemon that may be serving this pool, so the
+        /// offline change is refused if it answers. Only needed for a daemon
+        /// started with a CUSTOM --socket; the two conventional paths are
+        /// always probed.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Test ramdisk operations.
     TestRamdisk {
@@ -160,15 +193,6 @@ pub enum Command {
     TestPassthrough {
         #[command(subcommand)]
         action: TestPassthroughAction,
-    },
-    /// Run the coordinator reactor spike (second io_uring + eventfd doorbell).
-    SpikeCoordinator {
-        /// Backing file (created/truncated).
-        #[arg(long)]
-        file: PathBuf,
-        /// Number of 4 KiB write+read round-trips.
-        #[arg(long, default_value_t = 256)]
-        requests: usize,
     },
 }
 
@@ -235,44 +259,60 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             new,
             socket,
         } => crate::cli_control::cmd_replace(&resolve_socket(&pool, socket), &old, &new),
-        Command::Scrub { pool, socket } => {
-            crate::cli_control::cmd_scrub(&resolve_socket(&pool, socket))
+        Command::Reattach { pool, disk, socket } => {
+            crate::cli_control::cmd_reattach(&resolve_socket(&pool, socket), &disk)
         }
+        Command::Scrub {
+            pool,
+            socket,
+            no_wait,
+        } => crate::cli_control::cmd_scrub(&resolve_socket(&pool, socket), no_wait),
         Command::Add {
             pool,
             data,
             device,
             scan_dir,
-        } => crate::cli_offline::cmd_add(&pool, &data, &device, scan_dir),
+            socket,
+        } => crate::cli_offline::cmd_add(&pool, &data, &device, scan_dir, socket),
         Command::Remove {
             pool,
             disk,
             device,
             scan_dir,
-        } => crate::cli_offline::cmd_remove(&pool, &disk, &device, scan_dir),
+            socket,
+        } => crate::cli_offline::cmd_remove(&pool, &disk, &device, scan_dir, socket),
         Command::TestRamdisk { action } => crate::cli_test::cmd_test_ramdisk(action),
         Command::TestPassthrough { action } => crate::cli_test::cmd_test_passthrough(action),
-        Command::SpikeCoordinator { file, requests } => {
-            crate::cli_test::cmd_spike_coordinator(&file, requests)
-        }
     }
 }
 
 // ---- socket-path convention ----------------------------------------------
 
+/// The two conventional socket paths for `pool`, in resolution order:
+/// `/run/ferraid/<pool>.sock` then `/tmp/ferraid-<pool>.sock`. The ONE source
+/// the bind-side default, the client-side resolver, and the offline liveness
+/// probe all derive from.
+pub fn candidate_sockets(pool: &str) -> [PathBuf; 2] {
+    [
+        PathBuf::from(format!("/run/ferraid/{pool}.sock")),
+        PathBuf::from(format!("/tmp/ferraid-{pool}.sock")),
+    ]
+}
+
 /// The socket a NEW daemon for `pool` should bind: `/run/ferraid/<pool>.sock`
 /// when that directory can be created and written (root), else
 /// `/tmp/ferraid-<pool>.sock`.
 pub fn default_socket(pool: &str) -> PathBuf {
+    let [run, tmp] = candidate_sockets(pool);
     let dir = Path::new("/run/ferraid");
     if std::fs::create_dir_all(dir).is_ok() {
         let probe = dir.join(format!(".sockcheck-{}", std::process::id()));
         if std::fs::File::create(&probe).is_ok() {
             let _ = std::fs::remove_file(&probe);
-            return dir.join(format!("{pool}.sock"));
+            return run;
         }
     }
-    PathBuf::from(format!("/tmp/ferraid-{pool}.sock"))
+    tmp
 }
 
 /// The socket a CLIENT command should talk to: an explicit `--socket` wins;
@@ -282,11 +322,10 @@ pub fn resolve_socket(pool: &str, explicit: Option<PathBuf>) -> PathBuf {
     if let Some(s) = explicit {
         return s;
     }
-    let run = PathBuf::from(format!("/run/ferraid/{pool}.sock"));
+    let [run, tmp] = candidate_sockets(pool);
     if run.exists() {
         return run;
     }
-    let tmp = PathBuf::from(format!("/tmp/ferraid-{pool}.sock"));
     if tmp.exists() {
         return tmp;
     }
@@ -321,36 +360,6 @@ pub fn locate_pool_devices(
     Ok(paths)
 }
 
-// ---- name-or-guid-prefix parsing -------------------------------------------
-
-/// Resolve a `--disk`/`--old` member spec against the config: a member NAME
-/// first, then an unambiguous member-GUID hex prefix (>= 8 hex characters).
-/// Shared by the daemon-side RPC handlers and the offline verbs.
-pub fn resolve_member_spec(meta: &ArrayMeta, spec: &str) -> Result<MemberMeta, String> {
-    if let Some(m) = meta.members.iter().find(|m| m.name == spec) {
-        return Ok(m.clone());
-    }
-    let lower = spec.to_ascii_lowercase();
-    if lower.len() < 8 || lower.len() > 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "no member named '{spec}' (to address by GUID, give at least 8 hex characters \
-             of its prefix)"
-        ));
-    }
-    let hits: Vec<&MemberMeta> = meta
-        .members
-        .iter()
-        .filter(|m| m.guid.to_hex().starts_with(&lower))
-        .collect();
-    match hits.len() {
-        1 => Ok(hits[0].clone()),
-        0 => Err(format!("no member with name or guid prefix '{spec}'")),
-        n => Err(format!(
-            "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
-        )),
-    }
-}
-
 // ---- shared printing helpers ------------------------------------------------
 
 /// Short display form of a GUID hex string: the first 12 characters + `…`.
@@ -372,80 +381,5 @@ pub(crate) fn state_str(s: MemberState) -> &'static str {
     match s {
         MemberState::Ok => "ok",
         MemberState::Failed => "failed",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ferraid_common::meta::Guid;
-
-    fn guid(seed: u8) -> Guid {
-        Guid([seed; 32])
-    }
-
-    fn meta() -> ArrayMeta {
-        ArrayMeta {
-            array_guid: guid(0xAA),
-            array_name: "tank".into(),
-            granule_size: 4096,
-            region_size: 16384,
-            members: vec![
-                MemberMeta {
-                    guid: guid(0x11),
-                    name: "d0".into(),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                },
-                MemberMeta {
-                    guid: guid(0x12),
-                    name: "d1".into(),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                },
-                MemberMeta {
-                    guid: guid(0x21),
-                    name: "p0".into(),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                },
-            ],
-            replacements: vec![],
-        }
-    }
-
-    #[test]
-    fn spec_resolves_name_first_then_guid_prefix() {
-        let m = meta();
-        assert_eq!(resolve_member_spec(&m, "d1").unwrap().name, "d1");
-        // 8-hex prefix of 0x11 repeated.
-        assert_eq!(resolve_member_spec(&m, "11111111").unwrap().name, "d0");
-        // Case-insensitive, longer prefix.
-        assert_eq!(resolve_member_spec(&m, "212121212121").unwrap().name, "p0");
-    }
-
-    #[test]
-    fn spec_rejects_short_ambiguous_and_unknown() {
-        let m = meta();
-        // Too short to be a guid prefix.
-        assert!(resolve_member_spec(&m, "1111").is_err());
-        // Ambiguous: 0x11... and 0x12... share the "1" nibble start, but an
-        // 8-char prefix "11121112" matches nothing.
-        assert!(resolve_member_spec(&m, "11121112").is_err());
-        // Unknown name / non-hex.
-        assert!(resolve_member_spec(&m, "nope").is_err());
-        // A name wins even if it could parse as hex: add a member literally
-        // named like a prefix of another's guid.
-        let mut m2 = m.clone();
-        m2.members.push(MemberMeta {
-            guid: guid(0x33),
-            name: "11111111".into(),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-        });
-        assert_eq!(
-            resolve_member_spec(&m2, "11111111").unwrap().guid,
-            guid(0x33)
-        );
     }
 }

@@ -7,30 +7,16 @@
 //! both imply durability regardless of the seeded interleaving.
 
 use std::cell::RefCell;
-use std::future::Future;
 use std::rc::Rc;
 
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_common::meta_region::{MetaGeometry, MetaParams};
+use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
 const REGION_SIZE: u64 = 64 * 1024 * 1024;
-
-/// Drive a `'static` future to completion on `ex`, returning its output.
-fn run_to<T: 'static>(ex: &mut SimExecutor, fut: impl Future<Output = T> + 'static) -> T {
-    let out = Rc::new(RefCell::new(None));
-    let sink = out.clone();
-    ex.spawn(async move {
-        let v = fut.await;
-        *sink.borrow_mut() = Some(v);
-    });
-    let probe = out.clone();
-    let outcome = ex.run_until(move || probe.borrow().is_some(), 10_000_000);
-    assert_eq!(outcome, RunOutcome::PredicateMet, "future did not complete");
-    out.borrow_mut().take().unwrap()
-}
 
 /// Single-pair geometry (4096 regions -> one bitmap pair).
 fn params_1pair() -> IntentParams {
@@ -343,15 +329,14 @@ fn write_error_leaves_region_clean_then_retry_succeeds() {
 /// parity-data prefix stays untouched).
 #[test]
 fn windowed_tail_log_survives_underlying_power_cut() {
-    let master = 0x717A_11;
+    let master = 0x0071_7A11;
     const REGION: u64 = 64 * 1024;
 
     // A 1 MiB "parity disk" with a sim-scale tail metadata region.
     let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
     let meta = MetaParams {
+        reserve_bytes: 28 * 1024,
         config_slot_bytes: 4096,
-        headroom: 0,
-        align: 4096,
     };
     let geom = MetaGeometry::parity(dev.len_bytes(), REGION, meta).unwrap();
     let usable = geom.usable() as usize;

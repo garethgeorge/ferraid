@@ -228,7 +228,7 @@ crates/ferraid-sim/        deterministic sim + fuzz: dev.rs (SimDev), exec.rs
 crates/ferraidd/           Linux daemon: ramdisk.rs (do NOT rewrite),
                            passthrough.rs, uring_dev.rs, coordinator.rs,
                            array_target.rs, coordinator_spike.rs (validation
-                           spike, docs/03 §6), create_cmd.rs (offline format),
+                           spike, docs/03 §6), pool_create.rs (offline format),
                            pool_admin.rs (offline add/remove),
                            discovery.rs (anchor scan + assembly),
                            ipc.rs, cli.rs + cli_offline/cli_daemon/

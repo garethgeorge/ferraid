@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::disk_ref::DiskRef;
 use crate::layout::{ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, LayoutError};
 
 /// A 256-bit identifier, serialized as 64 lowercase hex characters in JSON.
@@ -256,9 +257,60 @@ impl ArrayMeta {
         self.members.iter().filter(move |m| m.role == role)
     }
 
+    /// Members paired with their [`DiskRef`] (role-local position): the i-th
+    /// data member is `DiskRef::Data(i)`, the j-th parity member
+    /// `DiskRef::Parity(j)`, regardless of interleaving in `members`.
+    pub fn members_with_refs(&self) -> impl Iterator<Item = (&MemberMeta, DiskRef)> {
+        let (mut di, mut pi) = (0u32, 0u32);
+        self.members.iter().map(move |m| {
+            let dref = match m.role {
+                MemberRole::Data => {
+                    let r = DiskRef::Data(di);
+                    di += 1;
+                    r
+                }
+                MemberRole::Parity => {
+                    let r = DiskRef::Parity(pi);
+                    pi += 1;
+                    r
+                }
+            };
+            (m, dref)
+        })
+    }
+
     /// Find a member by GUID.
     pub fn member(&self, guid: Guid) -> Option<&MemberMeta> {
         self.members.iter().find(|m| m.guid == guid)
+    }
+
+    /// Resolve a `--disk`/`--old` member spec against this document: a member
+    /// NAME first, then an unambiguous member-GUID hex prefix (>= 8 hex
+    /// characters). Shared by the daemon-side RPC handlers and the offline
+    /// verbs (the error strings are operator-facing).
+    pub fn resolve_member_spec(&self, spec: &str) -> Result<MemberMeta, String> {
+        if let Some(m) = self.members.iter().find(|m| m.name == spec) {
+            return Ok(m.clone());
+        }
+        let lower = spec.to_ascii_lowercase();
+        if lower.len() < 8 || lower.len() > 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "no member named '{spec}' (to address by GUID, give at least 8 hex characters \
+                 of its prefix)"
+            ));
+        }
+        let hits: Vec<&MemberMeta> = self
+            .members
+            .iter()
+            .filter(|m| m.guid.to_hex().starts_with(&lower))
+            .collect();
+        match hits.len() {
+            1 => Ok(hits[0].clone()),
+            0 => Err(format!("no member with name or guid prefix '{spec}'")),
+            n => Err(format!(
+                "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
+            )),
+        }
     }
 }
 
@@ -415,5 +467,74 @@ mod tests {
         assert_eq!(m.members_of(MemberRole::Parity).count(), 1);
         assert_eq!(m.member(guid(2)).unwrap().name, "d1");
         assert!(m.member(guid(42)).is_none());
+    }
+
+    /// Members with the GUID seeds the `resolve_member_spec` tests address by
+    /// prefix (0x11.., 0x12.., 0x21..).
+    fn spec_meta() -> ArrayMeta {
+        ArrayMeta {
+            array_guid: guid(0xAA),
+            array_name: "tank".into(),
+            granule_size: 4096,
+            region_size: 16384,
+            members: vec![
+                member(0x11, "d0", MemberRole::Data),
+                member(0x12, "d1", MemberRole::Data),
+                member(0x21, "p0", MemberRole::Parity),
+            ],
+            replacements: vec![],
+        }
+    }
+
+    #[test]
+    fn resolve_member_spec_name_first_then_guid_prefix() {
+        let m = spec_meta();
+        assert_eq!(m.resolve_member_spec("d1").unwrap().name, "d1");
+        // 8-hex prefix of 0x11 repeated.
+        assert_eq!(m.resolve_member_spec("11111111").unwrap().name, "d0");
+        // Case-insensitive, longer prefix.
+        assert_eq!(m.resolve_member_spec("212121212121").unwrap().name, "p0");
+    }
+
+    #[test]
+    fn resolve_member_spec_rejects_short_ambiguous_and_unknown() {
+        let m = spec_meta();
+        // Too short to be a guid prefix.
+        assert!(m.resolve_member_spec("1111").is_err());
+        // An 8-char prefix that matches nothing.
+        assert!(m.resolve_member_spec("11121112").is_err());
+        // Unknown name / non-hex.
+        assert!(m.resolve_member_spec("nope").is_err());
+        // A NAME wins even if it could parse as a GUID prefix of another
+        // member: add a member literally named like a prefix.
+        let mut m2 = m.clone();
+        m2.members.push(member(0x33, "11111111", MemberRole::Data));
+        assert_eq!(m2.resolve_member_spec("11111111").unwrap().guid, guid(0x33));
+    }
+
+    #[test]
+    fn members_with_refs_role_local_across_interleaving() {
+        // INTERLEAVED roles: data, parity, data, parity. Role-local counters
+        // must ignore the interleaving.
+        let mut m = base();
+        m.members = vec![
+            member(1, "d0", MemberRole::Data),
+            member(2, "p0", MemberRole::Parity),
+            member(3, "d1", MemberRole::Data),
+            member(4, "p1", MemberRole::Parity),
+        ];
+        let pairs: Vec<(&str, DiskRef)> = m
+            .members_with_refs()
+            .map(|(mm, dref)| (mm.name.as_str(), dref))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("d0", DiskRef::Data(0)),
+                ("p0", DiskRef::Parity(0)),
+                ("d1", DiskRef::Data(1)),
+                ("p1", DiskRef::Parity(1)),
+            ]
+        );
     }
 }

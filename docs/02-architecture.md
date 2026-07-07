@@ -25,9 +25,16 @@ crates/
                      + roll-forward, single-writer `update`)
       dev_adapters.rs WindowedDev (BlockDev view of a device sub-range) +
                      &T / Rc<T> forwarding impls
+      disk/          per-disk managers: ManagedDisk (device + health + metrics +
+                     guarded IO), DataDiskManager / ParityDiskManager (role split;
+                     the parity manager owns its intent log), DiskMetrics
       range_lock.rs  async exclusive granule-range locks (stripe locks)
-      array.rs       ArrayCore<D, M>: THE orchestrator (write/read/flush/settle/
-                     clear_idle/recover/degraded/rebuild/scrub) — the heart
+      async_mutex.rs AsyncMutex: cooperative async mutex (serializes intent persists)
+      waiters.rs     WaiterSet: shared waker-parking substrate for the two locks
+      array/         ArrayCore<D, M>: THE orchestrator over Vec<DataDiskManager> +
+                     Vec<ParityDiskManager> (write/read/flush/settle/clear_idle/
+                     recover/degraded/rebuild/scrub); per-disk metrics summed on
+                     demand. mod.rs + recover.rs / rebuild.rs / scrub.rs
       disk_ref.rs    DiskRef: the array-wide member identifier (role + index)
       file_dev.rs    FileDev: synchronous BlockDev (pread/pwrite/fdatasync);
                      used only by offline create/add/remove
@@ -46,10 +53,14 @@ crates/
       passthrough.rs     single-disk 1:1 ublk target (same-ring IO; M1 artifact,
                          still used by conformance tests)
       uring_dev.rs       UringReactor + UringDev (BlockDev over io_uring)
-      coordinator.rs     the coordinator thread: mailbox loop + ArrayCore owner
+      coordinator/       the coordinator thread: mailbox loop + ArrayCore owner.
+                         mod.rs + boot.rs / config.rs / jobs.rs / mailbox.rs /
+                         replace.rs
       array_target.rs    N ublk vdev devices + ArrayHandle lifecycle
-      create_cmd.rs      offline pool formatting (anchors + mirrored config +
-                         intent logs) + store reopen helpers
+      pool_create.rs     the offline `create` verb (`format_pool`)
+      member_format.rs   member-disk formatting primitives + reopen helpers;
+                         the single home of the create-then-mark-ALL-dirty
+                         pairing and the dirty-before-config-commit argument
       pool_admin.rs      offline `add`/`remove`: grow/shrink a stopped pool,
                          mark-all-dirty-then-commit ordering
       discovery.rs       anchor scan + `PoolAssembly`: probe, agree on the
@@ -60,13 +71,13 @@ crates/
                          to the cli_* modules below
       cli_offline.rs     create/add/remove (no daemon may be running)
       cli_daemon.rs      start: assembly, serving loop, RPC server
-      cli_control.rs     stop/status/fail/replace/scrub (RPC clients)
+      cli_control.rs     stop/status/fail/replace/reattach/scrub (RPC clients)
       main.rs            entry point: parse `Cli`, call `cli::dispatch`
-      coordinator_spike.rs  standalone reactor spike (validation artifact)
 
   ferraid-test     VM-only conformance harness (root + ublk_drv required).
       array_rig.rs   builds throwaway real pools under /var/tmp (anchors +
-                     mirrored config on every member, no JSON config file)
+                     mirrored config on every member, no JSON config file;
+                     base overridable via FERRAID_TEST_TMPDIR, see scratch_base)
       device.rs, fs.rs, workload.rs, conformance.rs
       tests/         ramdisk/passthrough/array/degraded_scrub/dm_faults/
                      pool_cli suites
@@ -97,7 +108,9 @@ Contract points that implementations and callers rely on:
 - **buffer addresses are stable across the await** (io_uring requirement —
   `AlignedBuf` never reallocates, 4096-aligned, zero-initialized);
 - `DevError::Io { transient }` distinguishes retryable from fatal;
-  `is_fatal()` in array.rs is the health-machine trigger.
+  `DevError::is_fatal()` (blockdev.rs) is the health-machine trigger, applied
+  at the IO boundary by `ManagedDisk` (disk/managed.rs), which marks itself
+  Failed on a fatal error before propagating it.
 
 Implementations: `SimDev` (sim), `FileDev` (sync, offline create only),
 `UringDev` (coordinator ring), and the `WindowedDev<D>` adapter
@@ -117,8 +130,8 @@ index-aligned with the parity devices.
 production, the **SimExecutor** in tests. Hard rules (they make deterministic
 simulation possible — breaking them breaks the fuzz harness silently):
 
-1. never hold a `RefCell` borrow across an `.await` (one audited exception:
-   `Member::dev` — see docs/06 §RefCell);
+1. never hold a `RefCell` borrow across an `.await` (audited exceptions:
+   `ManagedDisk::dev` and `ParityDiskManager::intent` — see docs/06 §RefCell);
 2. no task spawning inside the core — concurrency is the *caller's* job; long
    work (recover/rebuild/scrub/settle) is exposed as resumable `async fn`s
    the shell drives (`rebuild_step(n)`, `scrub_step(n)`);
@@ -168,7 +181,7 @@ data-landed/parity-not-yet-landed window.
   eventfd. A per-queue **pump task** keeps a read of that eventfd armed *on
   the queue's own libublk ring*, so the completion wakes the queue thread out
   of `io_uring_enter` — the "reverse doorbell". One buffer copy each way.
-- **Liveness argument** (documented at the top of `coordinator.rs`): when the
+- **Liveness argument** (documented at the top of `coordinator/mod.rs`): when the
   executor stalls, either a ring op is in flight (its CQE resumes the loop) or
   the loop is idle with the doorbell read armed. This holds because ALL IO —
   guest data, parity, and intent-log metadata — goes through `UringDev`
@@ -182,21 +195,100 @@ data-landed/parity-not-yet-landed window.
   the core's time is caller-injected ticks.
 - **Admin ops**: `Fail` flips health synchronously; `Replace` opens a spare
   `UringDev` and spawns a rebuild driver task (`loop { rebuild_step(16) }`);
-  `Scrub` spawns a scrub driver, replying only on completion. Drivers count
-  toward `inflight` so clean shutdown waits for them.
+  `Scrub` spawns a scrub driver and replies as soon as it's accepted (the CLI
+  polls `Status` for progress and the outcome). Drivers count toward
+  `inflight` so clean shutdown waits for them.
 
-Startup order (`coordinator::spawn` → `run`): open disks → open each parity
-disk's own intent log from its tail window (uuid-checked; an unreadable log
-is recreated all-dirty — full recovery for that disk) → build `ArrayCore`
-→ **`recover()` to completion** →
-signal ready → serve. The array never serves IO before recovery finishes.
-On a freshly-created array this first `recover()` *is* the initial parity
-sync (create marks every region dirty), so the first boot reports
-`was_clean=false`.
+### 4.1 The lifecycle objects
 
-Shutdown order (`ArrayHandle::stop`): kill ublk devices (guest IO drains) →
-join queue threads → `settle()` (flush all + clear intent + clean flag) →
-coordinator shutdown → join.
+- **`CoordinatorBoot`** (`coordinator/boot.rs`) — what `coordinator::spawn(paths)`
+  returns: the `CoordHandle`, the thread's `JoinHandle`, the adopted config
+  (`meta`, `seqno`), the data-vdev sizes/names (what `attach_vdevs` needs),
+  and a **`BootWaiter`**.
+- **`BootWaiter`** — a one-shot "recovery finished" wait. It exists because
+  recovery can be a multi-hour initial/post-grow parity sync and the daemon
+  is deliberately *up* during it: `Status` and a clean `Shutdown` are served,
+  content-touching verbs are rejected, guest IO cannot exist yet.
+- **`CoordHandle`** (`coordinator/mailbox.rs`) — the cloneable, thread-safe
+  front door: sync mpsc round-trips carrying `CoordMsg`s, **every one
+  time-bounded** (status 10 s, fail/replace/scrub 60 s, settle 300 s) so a
+  dead coordinator can never wedge a caller — `stop` included.
+- **`CoordState`** (private, `coordinator/mod.rs`) — the coordinator's own
+  `Rc`/`Cell` bundle: the `ArrayCore`, executor, reactor, the `inflight`
+  task counter (clean shutdown ⇔ mailbox drained ∧ inflight = 0 ∧ ring
+  idle), plus the three extracted concerns: `ConfigManager` (single-flight
+  mirrored-config commits + committed-doc cache + member→path map),
+  `BackgroundJob<T>` ×3 (rebuild / scrub / idle-clear — each enforcing
+  at-most-one-running, publish-progress-*before*-acceptance-reply, and
+  outcome-recorded-*before*-progress-clears), and the `recovering` flag.
+- **`ArrayHandle`** (`array_target.rs`) — the process-level object: the
+  coordinator join handle plus one ublk device thread per data member
+  (`VdevInfo`). Its `stop()`/`Drop` owns the teardown ordering.
+
+### 4.2 Startup flow (`ferraidd start` → serving IO)
+
+1. `cli_daemon::cmd_start` resolves the pool's member device *paths* and
+   calls `coordinator::spawn(paths)`. Only paths cross the thread boundary —
+   identity lives on the disks, and `UringDev` is `Rc`-based (`!Send`), so
+   assembly *must* happen on the coordinator thread.
+2. On that thread, `boot::assemble_core` runs once: open each path as a
+   `UringDev` on the new ring → `discovery::assemble` (a thin layer over
+   `probe_pool`: probe anchors, single-array check, adopt the max-seqno
+   mirrored config, verify the name, classify present/missing, build
+   stand-ins for missing failed parity) → data members become usable-prefix
+   `WindowedDev`s; each parity disk contributes *two* windows of the same
+   handle (parity prefix + tail intent window) → each intent log opens via
+   `member_format::open_or_recreate_parity_intent` (missing / damaged /
+   geometry-stale ⇒ recreated ALL-DIRTY, so recovery rebuilds that disk's
+   parity in full) → the config's durable Failed states are applied to the
+   core last.
+3. The coordinator reports `AssembledInfo` back, spawns the **recovery
+   driver** as an ordinary inflight-counted task (`loop { recover_step }`),
+   and enters the service loop. `Status` answers (state `"recovering"`, a
+   `(done, total)` cursor) while this runs; `Fail`/`Replace`/`Scrub` are
+   rejected until it finishes. On a freshly-created array this pass *is* the
+   initial parity sync (create marks every region dirty), so the first boot
+   reports `was_clean=false`.
+4. `cmd_start` waits on the `BootWaiter` (signal-aware), then
+   `attach_vdevs`: one ublk device per data member, yielding the
+   `ArrayHandle`. Only now can guest IO exist. It then publishes the vdev
+   list, starts the RPC socket server, and installs the 2 s ticker thread
+   (the only place wall-clock exists).
+
+### 4.3 Replace flow (the most choreographed admin verb)
+
+`on_replace` claims `rebuild.try_begin()` (at-most-one; a second concurrent
+replace is cleanly rejected) and **pre-validates** — target member Failed, no
+rebuild in flight, spare geometry lays out a sufficient window — *before any
+durable write*. `reattach` (the bad-cable verb: rebuild a failed member onto
+its OWN recorded device) is a thin front on this same flow — it resolves the
+member's recorded path and funnels into the identical claim/validate/job
+machinery, so there is no second replace code path to keep correct. Runtime
+(IO-induced) member failures are persisted to the mirrored config by a
+tick-driven reconciler (`reconcile_failed_members`), so a failure survives a
+daemon restart — which is what makes a post-restart `reattach` possible at
+all. Then `ReplaceJob`: format the spare's intent log ALL-DIRTY →
+write its anchor → commit a `ReplacementMeta` row (crash-visibility: a crash
+mid-rebuild is discoverable at the next assembly; the commit supersedes any
+prior row for the same member) → `core.replace_disk` (if this backstop still
+rejects, the row is rolled back) → publish `(0, total)` progress → *then* the
+acceptance reply → drive `rebuild_step` to completion → the completing config
+commit atomically swaps the spare's GUID into the member slot and drops the
+row. A fatal spare error records a failed `RebuildOutcome`, and — because the
+spare self-marked Failed and the core dropped the dead rebuild state — a
+fresh `replace` is immediately accepted.
+
+### 4.4 Shutdown flow (`ArrayHandle::stop`, also its `Drop`)
+
+Kill the ublk devices → join queue threads (no more guest IO can arrive) →
+`settle()` (bounded, 300 s: flush everything, clear own intent bits, set the
+clean-shutdown flag) → **always** send `Shutdown` and join, even when settle
+errored or timed out — regions that did not settle simply stay dirty and the
+next boot's recovery covers them; the error is still reported. The service
+loop exits only when the mailbox is drained, `inflight` is zero, and the
+ring is idle. The unclean-crash story is the same machinery with no clean
+flag: recovery recomputes exactly the durably-dirty regions (pinned
+end-to-end by `array_unclean_restart_recovers`, a real `kill -9`).
 
 ## 5. Control plane
 
@@ -209,7 +301,7 @@ own sibling module:
 
 - **`cli_offline.rs`** — `create`/`add`/`remove`. These run with **no
   daemon** for the pool (refused otherwise): `create` calls
-  `create_cmd::format_pool` (anchors + mirrored config + intent logs on
+  `pool_create::format_pool` (anchors + mirrored config + intent logs on
   every member disk, writing nothing to the data area); `add`/`remove`
   delegate to `pool_admin.rs`.
 - **`pool_admin.rs`** — the offline grow/shrink logic. `add_data_disks`
@@ -225,7 +317,7 @@ own sibling module:
   when no `--device` is given, otherwise the explicit list), serves the
   vdevs, and runs the control-socket RPC server until a signal or a `stop`
   request. This is where the RPC handler closure lives (see below).
-- **`cli_control.rs`** — `stop`/`status`/`fail`/`replace`/`scrub`: RPC
+- **`cli_control.rs`** — `stop`/`status`/`fail`/`replace`/`reattach`/`scrub`: RPC
   clients that connect to a pool's socket and print its reply.
   `status` with **no pool name** instead calls `discovery::scan_groups` and
   prints an offline listing (members found vs. configured, daemon liveness
@@ -243,21 +335,38 @@ own sibling module:
   used when no `--device` is given.
 
 Sockets: `/run/ferraid/<pool>.sock`, falling back to
-`/tmp/ferraid-<pool>.sock` when `/run/ferraid` isn't creatable/writable
-(`cli::default_socket`); a client resolves the same way unless `--socket` is
-given (`cli::resolve_socket`). **Footgun:** an explicit `--socket` bypasses
-`pool_admin::pool_daemon_running`'s liveness check (which only probes the
-two conventional paths) — pointing `add`/`remove` at a pool whose daemon was
-started with a custom `--socket` will not be refused.
+`/tmp/ferraid-<pool>.sock` when `/run/ferraid` isn't creatable/writable.
+**Stale-socket handling is liveness-aware, not blind:** `cmd_start` first
+probes the pool's conventional sockets (plus any explicit `--socket`) with a
+`Ping` — a reply means a daemon already serves this pool, so `start` refuses
+*before opening any member disk*, closing the double-start hole where a second
+process would open the same disks read-write and steal the control socket.
+`ipc::serve` re-checks the exact bind path as a backstop: it reclaims a
+pre-existing socket only when a connect is definitively *refused* (a crashed
+daemon's leftover inode); a socket that still accepts a connection is treated
+as live and `serve` errors rather than unlinking it. The
+two conventional paths come from a single `cli::candidate_sockets(pool)`
+helper that the bind-side default (`cli::default_socket`), the client-side
+resolver (`cli::resolve_socket`), and the offline liveness probe
+(`pool_admin::pool_daemon_running`) all derive from; a client resolves the
+same way unless `--socket` is given. **Remaining footgun (bounded):** the
+offline `add`/`remove` liveness check only *knows* the conventional paths, so
+a daemon started with a custom `--socket` is not found by default. The offline
+verbs now take their own `--socket` flag, which is threaded into the liveness
+probe's `extra` set — pass it (matching the daemon's `--socket`) and the
+refusal fires. It stays best-effort: if the operator runs an off-convention
+daemon and omits `--socket` on `add`/`remove`, the change is still not
+refused.
 
 Inside `start`, `ipc::serve` (`cli_daemon.rs`) maps
 `RpcRequest::{Ping,Status,Stop,Fail,Replace,Scrub}` onto `CoordHandle`
 calls; `CoordHandle` methods are sync mpsc round-trips into the coordinator
 mailbox (safe from any thread). Member *names* (or GUID hex prefixes)
 resolve against the config's `ArrayMeta` via `cli::resolve_member_spec`.
-`ferraidd scrub` blocks until the scrub completes (uses an
-unbounded-timeout request variant). There is no `Create`/`Add`/`Remove` RPC
-— those verbs are offline-only and never touch a running daemon.
+`ferraidd scrub` returns as soon as the daemon accepts the scrub, then polls
+`Status` itself and prints progress until it's done. There is no
+`Create`/`Add`/`Remove` RPC — those verbs are offline-only and never touch a
+running daemon.
 
 ## 6. Lifecycle of a byte (worked example)
 
@@ -287,7 +396,7 @@ Guest writes 4 KiB at offset 0x5000 of `/dev/ublkb0` (granule 64 KiB):
 
 | You want to… | Touch |
 |---|---|
-| new per-op behavior on the IO path | `array.rs` (+ sim test first) |
+| new per-op behavior on the IO path | the `array/` module (+ sim test first) |
 | new device backend | implement `BlockDev`; wire in coordinator |
 | new admin verb | `CoordMsg` + `CoordHandle` + `rpc.rs` + `main.rs` handler (+ conformance test) |
 | new on-disk metadata structure | build on `format/svp.rs`; follow the intent-log pattern (A/B slots + recompute story); place it via `meta_region.rs` + `WindowedDev`; document in docs/04 |

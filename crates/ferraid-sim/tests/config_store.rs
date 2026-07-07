@@ -11,8 +11,6 @@
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
-use std::cell::RefCell;
-use std::future::Future;
 use std::rc::Rc;
 
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
@@ -22,7 +20,8 @@ use ferraid_common::config_store::{
 use ferraid_common::format::svp::{PAGE_SIZE, PageRole, seal_page};
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
 use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
-use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_sim::testkit::drive as run_to;
+use ferraid_sim::{SimDev, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// A 1-page slot has zero blob capacity (the header takes the whole page),
@@ -33,20 +32,6 @@ const META_LEN: u64 = PAGE + 2 * SLOT_BYTES;
 const DEV_LEN: u64 = 64 * 1024;
 
 // ---- rig helpers ---------------------------------------------------------
-
-/// Drive a `'static` future to completion on `ex`, returning its output.
-fn run_to<T: 'static>(ex: &mut SimExecutor, fut: impl Future<Output = T> + 'static) -> T {
-    let out = Rc::new(RefCell::new(None));
-    let sink = out.clone();
-    ex.spawn(async move {
-        let v = fut.await;
-        *sink.borrow_mut() = Some(v);
-    });
-    let probe = out.clone();
-    let outcome = ex.run_until(move || probe.borrow().is_some(), 10_000_000);
-    assert_eq!(outcome, RunOutcome::PredicateMet, "future did not complete");
-    out.borrow_mut().take().unwrap()
-}
 
 fn guid(seed: u8) -> Guid {
     Guid([seed; 32])
@@ -462,9 +447,8 @@ fn anchor_probe_roundtrip() {
         parity_dev.len_bytes(),
         64 * 1024,
         MetaParams {
+            reserve_bytes: 28 * 1024,
             config_slot_bytes: 4096,
-            headroom: 0,
-            align: 4096,
         },
     )
     .unwrap();

@@ -339,7 +339,7 @@ parity/committed-oracle audit) and thousands of fuzz crash phases.
 
 | Situation | Policy | Where |
 |---|---|---|
-| Fatal IO error (`Dead`, or `Io{transient:false}`) | member marked Failed; reads reroute, writes to that vdev fail | `array.rs::mark_failed`, `is_fatal` |
+| Fatal IO error (`Dead`, or `Io{transient:false}`) | the disk marks **itself** Failed at the IO boundary (every path — guest IO and background sweeps — inherits the policy); reads reroute, writes to that vdev fail | `ManagedDisk` guarded IO (`disk/managed.rs`), `DevError::is_fatal` (`blockdev.rs`) |
 | Read on a healthy data vdev | lock-free passthrough to the backing disk (readers never affect parity consistency) | `array.rs::read` |
 | Read on Failed/Rebuilding data vdev | reconstruct from survivors under the stripe lock; exact when survivors are intact (no way to detect a silently-corrupt survivor) | `degraded_read` → `reconstruct_missing` |
 | Peer dies mid-reconstruction | mark + retry with remaining survivors (bounded) | `reconstruct_missing` retry loop |
@@ -348,8 +348,11 @@ parity/committed-oracle audit) and thousands of fuzz crash phases.
 | Parity member write/read fails | redundancy degrades, the guest write still succeeds | `array.rs::write` |
 | **Zero writable parity** members | guest writes proceed with no intent marking (no parity left to keep consistent — marks are vacuous) | `array.rs::mark_regions_dirty` |
 | > P members unavailable at a stripe | clean error; never fabricated data | `reconstruct_missing` |
-| Rebuild | `replace_disk` (Failed members only) + resumable `rebuild_step` under stripe locks, coexists with live IO | `array.rs` |
-| Scrub | resumable `scrub_step`, healthy arrays only; UNRAID-style consistency policy (see §3) | `array.rs::scrub_step` |
+| Rebuild | `replace_disk` (Failed members only) + resumable `rebuild_step` under stripe locks, coexists with live IO | `array/rebuild.rs` |
+| Fatal error on the spare mid-rebuild | spare ends Failed and the dead rebuild state is dropped — a fresh `replace_disk` is immediately accepted (no manual `fail` needed) | `array/rebuild.rs` |
+| Fatal **parity** error mid-recovery | member Failed, skipped for every later granule and at settle; recovery **completes on survivors** (one flaky parity disk must not wedge boot). A fatal **data**-read error still aborts — data is ground truth | `array/recover.rs` |
+| Fatal error mid-scrub | disk marks itself Failed, scrub aborts with the error; the healthy-arrays-only gate refuses further steps | `array/scrub.rs` |
+| Scrub | resumable `scrub_step`, healthy arrays only; UNRAID-style consistency policy (see §3) | `array/scrub.rs` |
 
 Scrub's consistency policy, per granule position (under the stripe lock):
 recompute parity from the data disks and compare against stored parity.

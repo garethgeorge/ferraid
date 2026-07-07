@@ -21,6 +21,9 @@ use ferraid_common::rpc::{RpcRequest, RpcResponse};
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 /// Per-connection read/write timeout (server and client).
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the stale-socket liveness probe waits for a Ping reply before it
+/// gives up (short so a wedged peer can't stall `serve`).
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A running control-socket server: a background accept-loop thread plus the
 /// state needed to stop it. Dropping it shuts the loop down.
@@ -63,11 +66,25 @@ pub fn serve(
     socket_path: &Path,
     handler: impl Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static,
 ) -> Result<IpcServer> {
-    // Replace a stale socket left by a previous run (bind fails on EADDRINUSE
-    // otherwise). Only unlink a socket, never a real file the user pointed at.
+    // Reclaim a stale socket left by a previous run (bind fails on EADDRINUSE
+    // otherwise) — but NEVER steal a *live* one. Blindly unlinking here would
+    // let a second `ferraidd start` for the same pool bind over a running
+    // daemon's socket, so the two daemons would open the same member disks
+    // read-write from separate processes (a double-mount-class corruption
+    // hazard). So probe before reclaiming: only a definitively refused
+    // connection (no listener) certifies the socket stale and safe to unlink;
+    // any successful connect means a process owns the path and we refuse.
+    // Only ever unlink a socket, never a real file the user pointed at.
     if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
         use std::os::unix::fs::FileTypeExt;
         if meta.file_type().is_socket() {
+            if socket_is_live(socket_path) {
+                bail!(
+                    "control socket {} is already served by a live daemon; refusing to \
+                     bind over it (stop that daemon first)",
+                    socket_path.display()
+                );
+            }
             let _ = std::fs::remove_file(socket_path);
         }
     }
@@ -92,6 +109,51 @@ pub fn serve(
         thread: Some(thread),
         path,
     })
+}
+
+/// Decide whether an existing socket file is owned by a LIVE daemon (refuse to
+/// reclaim it) or is a stale leftover from a crashed run (safe to unlink).
+///
+/// Conservative by design: only a definitively *refused* connection — no
+/// listener bound to the path — counts as stale. Any successful connect means a
+/// process is listening and owns the path, so we treat it as live even if the
+/// peer never answers the Ping; any other connect error is treated as occupied
+/// rather than risk stealing a socket. The Ping is best-effort confirmation
+/// that the listener is a ferraid daemon (and appears in the logs); the
+/// occupancy decision does not depend on its reply.
+fn socket_is_live(path: &Path) -> bool {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(s) => s,
+        // Nothing is listening: a stale inode left by a previous run.
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return false,
+        // Any other connect error: be conservative and treat as occupied.
+        Err(_) => return true,
+    };
+    stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok();
+    stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok();
+    if let Ok(mut bytes) = serde_json::to_vec(&RpcRequest::Ping) {
+        bytes.push(b'\n');
+        if stream
+            .write_all(&bytes)
+            .and_then(|_| stream.flush())
+            .is_ok()
+        {
+            let mut line = String::new();
+            if let Ok(n) = BufReader::new(&mut stream).read_line(&mut line)
+                && n > 0
+                && matches!(
+                    serde_json::from_str::<RpcResponse>(line.trim_end()),
+                    Ok(RpcResponse::Pong)
+                )
+            {
+                log::warn!(
+                    "control socket {} answered a Ping (live daemon)",
+                    path.display()
+                );
+            }
+        }
+    }
+    true
 }
 
 /// Poll `accept` (the listener is nonblocking) until the shutdown flag is set,
@@ -196,16 +258,20 @@ mod tests {
     use ferraid_common::rpc::{ArrayStats, StatusInfo};
     use std::sync::atomic::AtomicU64;
 
-    /// A short, unique socket path under `/tmp` (unix socket paths are capped
-    /// near 104 bytes, so the long macOS `$TMPDIR` is unusable here).
+    /// A short, unique socket path in the canonical temp dir (honors $TMPDIR).
     fn sock_path(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
-        PathBuf::from(format!(
-            "/tmp/ferraid_ipc_{}_{}_{tag}.sock",
-            std::process::id(),
-            id
-        ))
+        let name = format!("ferraid_ipc_{}_{}_{tag}.sock", std::process::id(), id);
+        let path = std::env::temp_dir().join(&name);
+        // sockaddr_un.sun_path caps a unix socket path near 108 bytes; a long
+        // $TMPDIR (e.g. macOS) would push past it and make `serve`'s bind fail
+        // with EADDRINUSE/ENAMETOOLONG. Fall back to /tmp to stay under the cap.
+        if path.as_os_str().len() > 100 {
+            PathBuf::from("/tmp").join(name)
+        } else {
+            path
+        }
     }
 
     fn test_handler(req: RpcRequest) -> RpcResponse {
@@ -228,6 +294,9 @@ mod tests {
                 array_guid: "0".repeat(64),
                 config_seqno: 1,
                 vdev_mounts: Vec::new(),
+                scrub: None,
+                last_scrub: None,
+                ops: Vec::new(),
             }),
             RpcRequest::Stop => RpcResponse::Stopping,
             other => RpcResponse::Error {
@@ -276,6 +345,34 @@ mod tests {
         assert!(path.exists());
 
         let server = serve(&path, test_handler).unwrap();
+        assert!(matches!(
+            request(&path, &RpcRequest::Ping).unwrap(),
+            RpcResponse::Pong
+        ));
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn refuses_to_bind_over_a_live_socket() {
+        // A live daemon owns the path: a second `serve` at the same path must
+        // refuse rather than steal it (the P1 double-start guard). The first
+        // server stays up and keeps answering.
+        let path = sock_path("live");
+        let server = serve(&path, test_handler).unwrap();
+        assert!(matches!(
+            request(&path, &RpcRequest::Ping).unwrap(),
+            RpcResponse::Pong
+        ));
+
+        let err = match serve(&path, test_handler) {
+            Ok(_) => panic!("second serve must refuse a live socket"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err:#}").contains("already served by a live daemon"),
+            "unexpected refusal message: {err:#}"
+        );
+        // The original server is untouched and still answers.
         assert!(matches!(
             request(&path, &RpcRequest::Ping).unwrap(),
             RpcResponse::Pong

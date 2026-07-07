@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
+
+use crate::waiters::WaiterSet;
 
 pub struct RangeLockTable {
     inner: RefCell<Inner>,
@@ -26,9 +28,7 @@ pub struct RangeLockTable {
 struct Inner {
     /// Locked ranges keyed by start; invariant: non-overlapping.
     locked: BTreeMap<u64, u64>, // start -> end (exclusive)
-    /// Parked waiters, woken (and drained) on every release.
-    waiters: BTreeMap<u64, Waker>,
-    next_waiter_id: u64,
+    waiters: WaiterSet,
 }
 
 impl Inner {
@@ -41,12 +41,6 @@ impl Inner {
             None => true,
         }
     }
-
-    fn wake_all(&mut self) {
-        while let Some((_, waker)) = self.waiters.pop_first() {
-            waker.wake();
-        }
-    }
 }
 
 impl RangeLockTable {
@@ -54,8 +48,7 @@ impl RangeLockTable {
         Self {
             inner: RefCell::new(Inner {
                 locked: BTreeMap::new(),
-                waiters: BTreeMap::new(),
-                next_waiter_id: 0,
+                waiters: WaiterSet::new(),
             }),
         }
     }
@@ -99,21 +92,14 @@ impl<'a> Future for LockFuture<'a> {
         let mut inner = this.table.inner.borrow_mut();
 
         if inner.is_free(&this.range) {
-            if let Some(id) = this.waiter_id.take() {
-                inner.waiters.remove(&id);
-            }
+            inner.waiters.unpark(&mut this.waiter_id);
             inner.locked.insert(this.range.start, this.range.end);
             Poll::Ready(RangeGuard {
                 table: this.table,
                 range: this.range.clone(),
             })
         } else {
-            let id = *this.waiter_id.get_or_insert_with(|| {
-                let id = inner.next_waiter_id;
-                inner.next_waiter_id += 1;
-                id
-            });
-            inner.waiters.insert(id, cx.waker().clone());
+            inner.waiters.park(&mut this.waiter_id, cx.waker());
             Poll::Pending
         }
     }
@@ -122,9 +108,11 @@ impl<'a> Future for LockFuture<'a> {
 impl Drop for LockFuture<'_> {
     fn drop(&mut self) {
         // Cancel-safety: deregister if we parked but never acquired.
-        if let Some(id) = self.waiter_id.take() {
-            self.table.inner.borrow_mut().waiters.remove(&id);
-        }
+        self.table
+            .inner
+            .borrow_mut()
+            .waiters
+            .unpark(&mut self.waiter_id);
     }
 }
 
@@ -146,14 +134,14 @@ impl Drop for RangeGuard<'_> {
         let mut inner = self.table.inner.borrow_mut();
         let removed = inner.locked.remove(&self.range.start);
         debug_assert_eq!(removed, Some(self.range.end));
-        inner.wake_all();
+        inner.waiters.wake_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::{RawWaker, RawWakerVTable};
+    use std::task::{RawWaker, RawWakerVTable, Waker};
 
     fn noop_waker() -> Waker {
         const VTABLE: RawWakerVTable = RawWakerVTable::new(|_| RAW, |_| {}, |_| {}, |_| {});

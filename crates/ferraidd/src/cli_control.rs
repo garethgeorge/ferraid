@@ -1,11 +1,11 @@
 //! Control-socket RPC clients: `stop`, `status` (both the per-pool RPC form
-//! and the offline scan listing), `fail`, `replace`, `scrub` — and their
-//! printing.
+//! and the offline scan listing), `fail`, `replace`, `reattach`, `scrub` —
+//! and their printing.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_common::rpc::{RpcRequest, RpcResponse};
+use ferraid_common::rpc::{RpcRequest, RpcResponse, ScrubInfo};
 
 use crate::cli::{guid_short, resolve_socket, role_str, scan_dir_or_default, state_str};
 use crate::{discovery, ipc};
@@ -56,6 +56,18 @@ pub fn cmd_status_pool(socket: &Path) -> Result<()> {
                     "rebuild: {}/{} granules",
                     r.cursor_granules, r.total_granules
                 );
+            }
+            if !info.ops.is_empty() {
+                println!("ops:");
+                for op in &info.ops {
+                    println!(
+                        "  {}: {}/{} ({}%)",
+                        op.kind,
+                        op.cursor,
+                        op.total,
+                        pct(op.cursor, op.total)
+                    );
+                }
             }
             println!("members:");
             for m in &info.members {
@@ -186,18 +198,73 @@ pub fn cmd_replace(socket: &Path, old: &str, new: &Path) -> Result<()> {
     }
 }
 
-pub fn cmd_scrub(socket: &Path) -> Result<()> {
-    // A scrub can run for a long time; the daemon replies only when it is done,
-    // so wait without a read deadline.
-    match ipc::request_timeout(socket, &RpcRequest::Scrub, None)? {
-        RpcResponse::ScrubDone(s) => {
-            println!("scrub complete:");
-            println!("  total granules:    {}", s.total_granules);
-            println!("  clean:             {}", s.clean);
-            println!("  repaired parity:   {}", s.repaired_parity);
+pub fn cmd_reattach(socket: &Path, disk: &str) -> Result<()> {
+    match ipc::request(
+        socket,
+        &RpcRequest::Reattach {
+            disk: disk.to_string(),
+        },
+    )? {
+        RpcResponse::Ok => {
+            println!(
+                "disk {disk} reattached on its recorded device; full rebuild started \
+                 (poll `status`)"
+            );
             Ok(())
         }
         RpcResponse::Error { message } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
+}
+
+/// Integer progress percentage (100 for an empty total).
+fn pct(cursor: u64, total: u64) -> u64 {
+    (cursor * 100).checked_div(total).unwrap_or(100)
+}
+
+pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
+    // The daemon accepts the scrub and replies immediately; progress and the
+    // outcome are polled from `Status` (scrub / last_scrub).
+    match ipc::request(socket, &RpcRequest::Scrub)? {
+        RpcResponse::Ok => {}
+        // An old daemon that blocked until completion: print its summary.
+        RpcResponse::ScrubDone(s) => {
+            print_scrub_summary(&s);
+            return Ok(());
+        }
+        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+        other => anyhow::bail!("unexpected response: {other:?}"),
+    }
+    println!("scrub started");
+    if no_wait {
+        println!("poll `status` for progress and the outcome");
+        return Ok(());
+    }
+    // Poll `Status` for progress and the outcome; the terminal invariant
+    // (last_scrub recorded before scrub is cleared) lives in the shared helper.
+    let summary = crate::array_target::poll_scrub_to_completion(
+        std::time::Duration::from_secs(2),
+        || match ipc::request(socket, &RpcRequest::Status)? {
+            RpcResponse::Status(info) => Ok((info.scrub, info.last_scrub)),
+            RpcResponse::Error { message } => anyhow::bail!("{message}"),
+            other => anyhow::bail!("unexpected response: {other:?}"),
+        },
+        |s: ScrubInfo| {
+            println!(
+                "scrub: {}/{} granules ({}%)",
+                s.cursor_granules,
+                s.total_granules,
+                pct(s.cursor_granules, s.total_granules)
+            );
+        },
+    )?;
+    print_scrub_summary(&summary);
+    Ok(())
+}
+
+fn print_scrub_summary(s: &ferraid_common::rpc::ScrubSummary) {
+    println!("scrub complete:");
+    println!("  total granules:    {}", s.total_granules);
+    println!("  clean:             {}", s.clean);
+    println!("  repaired parity:   {}", s.repaired_parity);
 }

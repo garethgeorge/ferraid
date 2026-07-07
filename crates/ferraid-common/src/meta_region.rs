@@ -1,59 +1,83 @@
 //! Tail metadata-region geometry for member disks.
 //!
-//! Every parity disk reserves a region at its **end** for ferraid metadata;
-//! the disk's parity-data area is the prefix `[0, usable)`. Addressing is
-//! top-down from `aligned_end = align_down(dev_len, PAGE_SIZE)` (the sub-page
-//! slack above it is never touched):
+//! # The tail region
+//!
+//! Every member disk reserves a **fixed**-size region at its **end** for
+//! ferraid metadata (production [`META_RESERVE_BYTES`]); everything below it,
+//! the prefix `[0, usable)`, is the disk's usable data area. The region is
+//! addressed top-down from `aligned_end = align_down(dev_len, PAGE_SIZE)` — the
+//! sub-page slack between `aligned_end` and the true device end is never
+//! touched, so an odd-sized disk behaves like one truncated to a page boundary.
+//!
+//! Stacked downward from `aligned_end`, the region is a fixed sequence of named
+//! slices (this is the [`TailMap`], the one place the layout is spelled out):
 //!
 //! ```text
-//! aligned_end − PAGE                       ANCHOR page      (reserved; M3)
-//! … − PAGE − 1*config_slot_bytes           CONFIG slot B    (reserved; M3)
-//! … − PAGE − 2*config_slot_bytes           CONFIG slot A    (reserved; M3)
-//! aligned_end − meta_len … slot A start    INTENT WINDOW    (in use)
+//!   aligned_end ─────────┐  (device end, page-aligned)
+//!     anchor    1 page    │  identity beacon, write-once — see "Anchor" below
+//!     config[B] slot_bytes│  mirrored config, B slot
+//!     config[A] slot_bytes│  mirrored config, A slot
+//!     intent    remainder │  write-intent window — parity disks only
+//!   usable ──────────────┘  (top of the usable data prefix)
 //! ```
 //!
-//! The intent window is sized so the log could cover the WHOLE disk at the
-//! array's region size (an upper bound on any future parity cover this disk
-//! can serve) — growth never requires relocating the window. The anchor and
-//! config slots are laid out now so the on-disk-config milestone is purely
-//! additive.
+//! The reserve is the same size on data and parity disks, so their geometry is
+//! **identical** — only the use of the intent slice differs: a parity disk
+//! fills it with its write-intent log, a data disk leaves it reserved (data
+//! disks carry no dirty-region tracking). The reserve is fixed once, large
+//! enough that a parity disk's intent window can cover any realistic disk at
+//! the array's region size, so the window never has to be relocated as the
+//! array grows.
 //!
-//! Geometry is a pure function of `(dev_len, region_size, MetaParams)`; open
-//! recomputes it from the same inputs it formatted with. Production uses
-//! [`MetaParams::default`]; the sim uses small values (the formula is the
-//! contract, the constants are scale).
+//! Geometry is a pure function of `(dev_len, meta_len, config_slot_bytes)`;
+//! open recomputes it from the `meta_len` the anchor recorded at format time,
+//! so later changes to [`MetaParams::default`] can never mis-place an existing
+//! array's window. Production uses [`MetaParams::default`]; the sim shrinks the
+//! reserve (the layout is the contract, the constants are scale).
+//!
+//! # Anchor
+//!
+//! The **anchor** is the disk's identity beacon: a single self-verifying page
+//! at a *fixed, always-findable* location — the last aligned page, at
+//! `aligned_end − PAGE`. Because that offset depends on nothing but the raw
+//! device length, discovery can identify a disk by reading exactly one page,
+//! with no prior knowledge of the array. The anchor is the *root* of the tail
+//! region: it records `meta_len`, which is all you need to reconstruct the rest
+//! of the [`TailMap`] (via [`MetaGeometry::from_meta_len`]), plus the array and
+//! disk GUIDs and a role hint. It is written **once**, at create/adopt time,
+//! and never rewritten at runtime, so it has no torn-write exposure after
+//! format. See [`Anchor`] and [`probe_anchor`].
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError};
 use crate::dev_adapters::WindowedDev;
 use crate::format::svp::{self, PAGE_SIZE, PageRole, seal_page};
-use crate::layout::{align_down, align_up};
+use crate::layout::align_down;
 use crate::meta::{Guid, MemberRole};
 
-/// Fixed metadata reserve at the tail of every DATA disk (the ublk vdev
-/// exposes `len − DATA_META_BYTES`).
-pub const DATA_META_BYTES: u64 = 64 << 20;
+/// Fixed metadata reserve at the tail of EVERY member disk, data and parity
+/// alike. Large enough that a parity disk's intent window can cover any
+/// realistic HDD at the array's region size; a data disk leaves the space
+/// below its config slots reserved. The ublk vdev exposes `len − reserve`.
+pub const META_RESERVE_BYTES: u64 = 512 << 20;
 
 /// Current version of the tail metadata region format.
 pub const META_FORMAT_VERSION: u32 = 1;
 
-/// Sizing knobs for a parity disk's tail region. `Default` is production
-/// scale; sim tests shrink everything.
+/// Sizing knobs for a member's fixed tail region. `Default` is production
+/// scale; sim tests shrink both fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetaParams {
-    /// Bytes per config slot (A/B pair reserved above the intent window).
+    /// Total fixed tail reserve (production: [`META_RESERVE_BYTES`]).
+    pub reserve_bytes: u64,
+    /// Bytes per config slot (the A/B pair reserved below the anchor page).
     pub config_slot_bytes: u64,
-    /// Slack reserved below the intent window for future structures.
-    pub headroom: u64,
-    /// The total region size is rounded up to this (power of two).
-    pub align: u64,
 }
 
 impl Default for MetaParams {
     fn default() -> Self {
         Self {
+            reserve_bytes: META_RESERVE_BYTES,
             config_slot_bytes: 256 << 10,
-            headroom: 4 << 20,
-            align: 1 << 20,
         }
     }
 }
@@ -61,7 +85,8 @@ impl Default for MetaParams {
 /// Why a tail region could not be laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaRegionError {
-    /// Params are unusable (zero/unaligned config slot or align).
+    /// Params are unusable (zero/unaligned config slot, a meta_len too small
+    /// to hold the anchor and both config slots, or a zero region size).
     InvalidParams,
     /// The disk cannot hold the metadata region plus any usable space.
     DiskTooSmall,
@@ -80,7 +105,7 @@ impl std::fmt::Display for MetaRegionError {
 
 impl std::error::Error for MetaRegionError {}
 
-/// The computed tail-region geometry of one parity disk.
+/// The computed tail-region geometry of one member disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetaGeometry {
     aligned_end: u64,
@@ -88,9 +113,96 @@ pub struct MetaGeometry {
     config_slot_bytes: u64,
 }
 
+/// One contiguous slice of the tail region: a byte offset on the underlying
+/// disk plus a length. Every offset this module hands out is a `Slice` field,
+/// so the offset arithmetic lives in exactly one place ([`MetaGeometry::map`]).
+#[derive(Debug, Clone, Copy)]
+struct Slice {
+    off: u64,
+    len: u64,
+}
+
+impl Slice {
+    /// A [`WindowedDev`] over this slice of `dev` (the whole underlying disk).
+    fn window<D: BlockDev>(&self, dev: D) -> Result<WindowedDev<D>, DevError> {
+        WindowedDev::new(dev, self.off, self.len)
+    }
+}
+
+/// The named slices of a member's tail region, in on-disk order top-down from
+/// `aligned_end` (see the module diagram). This is the single source of truth
+/// for the layout; every [`MetaGeometry`] accessor reads a field off it.
+#[derive(Debug, Clone, Copy)]
+struct TailMap {
+    /// Identity beacon, one page at the very top. Write-once.
+    anchor: Slice,
+    /// Mirrored-config slots, `[A, B]`, directly below the anchor.
+    config: [Slice; 2],
+    /// Write-intent window: everything left between the config slots and the
+    /// usable prefix. Non-empty on parity disks; reserved on data disks.
+    intent: Slice,
+}
+
 impl MetaGeometry {
+    /// Spell out the tail region as named slices, stacked downward from
+    /// `aligned_end` — each slice sits directly below the one above it, exactly
+    /// as the module diagram reads. This is the one place offsets are computed.
+    fn map(&self) -> TailMap {
+        let anchor = Slice {
+            off: self.aligned_end - PAGE_SIZE as u64,
+            len: PAGE_SIZE as u64,
+        };
+        let config_b = Slice {
+            off: anchor.off - self.config_slot_bytes,
+            len: self.config_slot_bytes,
+        };
+        let config_a = Slice {
+            off: config_b.off - self.config_slot_bytes,
+            len: self.config_slot_bytes,
+        };
+        // The intent window fills the gap between the usable prefix and slot A.
+        let intent = Slice {
+            off: self.usable(),
+            len: config_a.off - self.usable(),
+        };
+        TailMap {
+            anchor,
+            config: [config_a, config_b],
+            intent,
+        }
+    }
+
+    /// Lay out a fixed tail region: `meta_len` bytes holding the anchor page
+    /// and the two config slots, with `min_usable` bytes required below it.
+    /// The single primitive behind [`data`](Self::data),
+    /// [`parity`](Self::parity), and [`from_meta_len`](Self::from_meta_len).
+    fn assemble(
+        dev_len: u64,
+        meta_len: u64,
+        config_slot_bytes: u64,
+        min_usable: u64,
+    ) -> Result<Self, MetaRegionError> {
+        let page = PAGE_SIZE as u64;
+        if !meta_len.is_multiple_of(page)
+            || !config_slot_bytes.is_multiple_of(page)
+            || config_slot_bytes < page
+            || meta_len < page + 2 * config_slot_bytes
+        {
+            return Err(MetaRegionError::InvalidParams);
+        }
+        let aligned_end = align_down(dev_len, page);
+        if aligned_end < meta_len + min_usable {
+            return Err(MetaRegionError::DiskTooSmall);
+        }
+        Ok(Self {
+            aligned_end,
+            meta_len,
+            config_slot_bytes,
+        })
+    }
+
     /// Lay out the fixed tail region of a DATA disk: `meta_len` bytes (in
-    /// production [`DATA_META_BYTES`]) holding just the anchor page and the
+    /// production [`META_RESERVE_BYTES`]) holding just the anchor page and the
     /// two config slots — there is no intent window on data disks; the space
     /// below the slots is reserved. The ublk vdev exposes `usable()`.
     pub fn data(
@@ -98,87 +210,49 @@ impl MetaGeometry {
         meta_len: u64,
         config_slot_bytes: u64,
     ) -> Result<Self, MetaRegionError> {
-        let page = PAGE_SIZE as u64;
-        if !meta_len.is_multiple_of(page)
-            || !config_slot_bytes.is_multiple_of(page)
-            || config_slot_bytes < page
-            || meta_len < page + 2 * config_slot_bytes
-        {
-            return Err(MetaRegionError::InvalidParams);
-        }
-        let aligned_end = align_down(dev_len, page);
-        // Require at least one page of usable space below the region.
-        if aligned_end < meta_len + page {
-            return Err(MetaRegionError::DiskTooSmall);
-        }
-        Ok(Self {
-            aligned_end,
-            meta_len,
-            config_slot_bytes,
-        })
+        // Format-time layout is *by definition* what open-time reconstruction
+        // yields from the same `meta_len`: delegate so the two can never drift.
+        Self::from_meta_len(dev_len, meta_len, config_slot_bytes)
     }
 
-    /// Rebuild a geometry from an anchor's recorded `meta_len` (the
-    /// authority at open time — using the anchor instead of re-running the
-    /// sizing formula means later changes to [`MetaParams`] defaults can
-    /// never mis-place existing arrays' windows).
+    /// Rebuild a geometry from an anchor's recorded `meta_len` (the authority
+    /// at open time — using the anchor instead of the sizing knobs means later
+    /// changes to [`MetaParams`] defaults can never mis-place existing arrays'
+    /// windows).
     pub fn from_meta_len(
         dev_len: u64,
         meta_len: u64,
         config_slot_bytes: u64,
     ) -> Result<Self, MetaRegionError> {
-        let page = PAGE_SIZE as u64;
-        if !meta_len.is_multiple_of(page)
-            || !config_slot_bytes.is_multiple_of(page)
-            || config_slot_bytes < page
-            || meta_len < page + 2 * config_slot_bytes
-        {
-            return Err(MetaRegionError::InvalidParams);
-        }
-        let aligned_end = align_down(dev_len, page);
-        if aligned_end < meta_len + page {
-            return Err(MetaRegionError::DiskTooSmall);
-        }
-        Ok(Self {
-            aligned_end,
-            meta_len,
-            config_slot_bytes,
-        })
+        Self::assemble(dev_len, meta_len, config_slot_bytes, PAGE_SIZE as u64)
     }
 
-    /// Lay out the tail region of a parity disk of `dev_len` bytes for an
-    /// array with the given `region_size` (the intent dirty-region unit).
+    /// Lay out the tail region of a PARITY disk of `dev_len` bytes for an array
+    /// with the given `region_size` (the intent dirty-region unit). The reserve
+    /// is fixed at `params.reserve_bytes`; this verifies the resulting intent
+    /// window can cover the disk's own whole (aligned) length at `region_size`
+    /// — the upper bound on any parity cover this disk can ever serve — so the
+    /// window never has to be relocated as the array grows.
     pub fn parity(
         dev_len: u64,
         region_size: u64,
         params: MetaParams,
     ) -> Result<Self, MetaRegionError> {
-        let page = PAGE_SIZE as u64;
-        if region_size == 0
-            || params.align == 0
-            || !params.align.is_power_of_two()
-            || params.align < page
-            || !params.config_slot_bytes.is_multiple_of(page)
-            || params.config_slot_bytes < page
-        {
+        if region_size == 0 {
             return Err(MetaRegionError::InvalidParams);
         }
-        let aligned_end = align_down(dev_len, page);
-        // Upper bound of regions this disk could ever need to track: its own
-        // whole (aligned) length at the array's region size.
-        let rc_cap = aligned_end.div_ceil(region_size).max(1);
-        let intent_win = crate::intent::device_len_required(rc_cap);
-        let need = page + 2 * params.config_slot_bytes + intent_win + params.headroom;
-        let meta_len = align_up(need, params.align);
-        // Require at least one region_size of usable space below the region.
-        if aligned_end < meta_len + region_size {
+        // A parity disk needs at least one region_size of usable space.
+        let geom = Self::assemble(
+            dev_len,
+            params.reserve_bytes,
+            params.config_slot_bytes,
+            region_size,
+        )?;
+        let rc_cap = geom.aligned_end.div_ceil(region_size).max(1);
+        if geom.intent_window_len() < crate::intent::device_len_required(rc_cap) {
             return Err(MetaRegionError::DiskTooSmall);
         }
-        Ok(Self {
-            aligned_end,
-            meta_len,
-            config_slot_bytes: params.config_slot_bytes,
-        })
+        Ok(geom)
     }
 
     /// Total bytes reserved at the tail (from `usable()` to `aligned_end`).
@@ -191,32 +265,24 @@ impl MetaGeometry {
         self.aligned_end - self.meta_len
     }
 
-    /// Byte offset of the (reserved) anchor page.
+    /// Byte offset of the (reserved) anchor page. Exposed for fault-injection
+    /// tests that scribble on the raw anchor bytes; runtime code writes the
+    /// anchor via [`write_anchor`](Self::write_anchor).
     pub fn anchor_off(&self) -> u64 {
-        self.aligned_end - PAGE_SIZE as u64
+        self.map().anchor.off
     }
 
-    /// Byte offset of (reserved) config slot 0 (A) or 1 (B).
-    pub fn config_slot_off(&self, slot: u8) -> u64 {
-        debug_assert!(slot < 2);
-        self.aligned_end - PAGE_SIZE as u64 - (2 - slot as u64) * self.config_slot_bytes
-    }
-
-    /// Byte offset of the intent window (bottom of the metadata region).
-    pub fn intent_base(&self) -> u64 {
-        self.usable()
-    }
-
-    /// Length of the intent window: the whole region minus the anchor page
-    /// and the two config slots.
+    /// Length of the intent window: the whole region minus the anchor page and
+    /// the two config slots. Exposed so callers can check it holds their
+    /// intent log ([`intent::device_len_required`](crate::intent::device_len_required)).
     pub fn intent_window_len(&self) -> u64 {
-        self.config_slot_off(0) - self.intent_base()
+        self.map().intent.len
     }
 
     /// A [`WindowedDev`] view of the intent window on `dev` (the whole
     /// underlying parity disk this geometry was computed for).
     pub fn intent_window<D: BlockDev>(&self, dev: D) -> Result<WindowedDev<D>, DevError> {
-        WindowedDev::new(dev, self.intent_base(), self.intent_window_len())
+        self.map().intent.window(dev)
     }
 
     /// A [`WindowedDev`] view of the parity-data (usable) prefix of `dev`.
@@ -226,7 +292,8 @@ impl MetaGeometry {
 
     /// A [`WindowedDev`] view of config slot 0 (A) or 1 (B) on `dev`.
     pub fn config_slot<D: BlockDev>(&self, dev: D, slot: u8) -> Result<WindowedDev<D>, DevError> {
-        WindowedDev::new(dev, self.config_slot_off(slot), self.config_slot_bytes)
+        debug_assert!(slot < 2);
+        self.map().config[slot as usize].window(dev)
     }
 
     /// Durably write the anchor page (format/adopt time only — the anchor is
@@ -266,6 +333,14 @@ impl MetaGeometry {
 // [64..72)  meta_len    u64  (tail-region bytes, incl. this page — lets
 //                            discovery find a parity disk's windows without
 //                            knowing the sizing formula's inputs)
+//
+// NOTE: `config_slot_bytes` is deliberately NOT recorded here. Unlike
+// `meta_len`, it is supplied at every open site from a compile-time default
+// (`MetaParams::default().config_slot_bytes`). It is therefore FROZEN for the
+// current `META_FORMAT_VERSION`: changing that default would silently relocate
+// the config slots (and thus the intent window) of every already-formatted
+// disk. It must not be tuned without recording it in the anchor under a format
+// version bump.
 // [72]      role hint   u8   (0 data / 1 parity; the CONFIG is the
 //                            authority — this is a discovery cross-check)
 // [73..76)  reserved    (zero)
@@ -383,12 +458,12 @@ pub async fn probe_anchor<D: BlockDev>(dev: &D) -> Result<Option<Anchor>, DevErr
 mod tests {
     use super::*;
 
-    /// Sim-scale params: one 4 KiB "slot", no headroom, page alignment.
+    /// Sim-scale params: a 4 KiB "slot" and a 28 KiB reserve — exactly the
+    /// tail geometry the sim rigs use (anchor + two slots + a 4-page window).
     fn small() -> MetaParams {
         MetaParams {
+            reserve_bytes: 28 * 1024,
             config_slot_bytes: 4096,
-            headroom: 0,
-            align: 4096,
         }
     }
 
@@ -397,26 +472,20 @@ mod tests {
         // 20 TB disk, 1 GiB regions.
         let len = 20_000_000_000_000u64;
         let g = MetaGeometry::parity(len, 1 << 30, MetaParams::default()).unwrap();
-        // ~20k regions -> 1 bitmap pair -> intent window needs 4 pages;
-        // meta_len therefore rounds to a small number of MiB.
-        assert!(g.meta_len() >= (4 << 20), "at least the headroom");
-        assert!(
-            g.meta_len() <= (8 << 20),
-            "but still tiny: {}",
-            g.meta_len()
-        );
-        assert_eq!(g.meta_len() % (1 << 20), 0);
-        assert_eq!(g.usable(), align_down(len, 4096) - g.meta_len());
-        // Region internal layout is contiguous and ordered.
-        assert!(g.intent_base() < g.config_slot_off(0));
-        assert!(g.config_slot_off(0) < g.config_slot_off(1));
-        assert_eq!(g.config_slot_off(1) + (256 << 10), g.anchor_off());
-        assert_eq!(g.anchor_off() + 4096, align_down(len, 4096));
-        assert_eq!(
-            g.intent_window_len(),
-            g.config_slot_off(0) - g.intent_base()
-        );
-        // The window comfortably holds the required intent pages.
+        // The reserve is fixed, not sized to the disk.
+        assert_eq!(g.meta_len(), META_RESERVE_BYTES);
+        assert_eq!(g.usable(), align_down(len, 4096) - META_RESERVE_BYTES);
+        // The slices stack contiguously, top-down: intent | A | B | anchor.
+        let m = g.map();
+        assert_eq!(m.intent.off, g.usable());
+        assert_eq!(m.intent.off + m.intent.len, m.config[0].off);
+        assert_eq!(m.config[0].off + m.config[0].len, m.config[1].off);
+        assert_eq!(m.config[1].off + m.config[1].len, m.anchor.off);
+        assert_eq!(m.anchor.off + m.anchor.len, align_down(len, 4096));
+        // The public accessors agree with the map.
+        assert_eq!(g.anchor_off(), m.anchor.off);
+        assert_eq!(g.intent_window_len(), m.intent.len);
+        // The fixed window comfortably holds the required intent pages.
         let rc = align_down(len, 4096).div_ceil(1 << 30);
         assert!(g.intent_window_len() >= crate::intent::device_len_required(rc));
     }
@@ -425,10 +494,21 @@ mod tests {
     fn sim_scale_layout() {
         // 128 KiB parity disk + 64 KiB regions, small params.
         let g = MetaGeometry::parity(128 * 1024 + 24 * 1024, 64 * 1024, small()).unwrap();
-        // 2 regions cap -> intent window (2+2)*4096; + anchor + 2 slots.
+        // meta_len is the fixed 28 KiB reserve: anchor + 2 slots + 4-page window.
         assert_eq!(g.meta_len(), 4096 + 2 * 4096 + 4 * 4096);
         assert!(g.usable() >= 2 * 64 * 1024 - g.meta_len());
         assert_eq!(g.intent_window_len(), 4 * 4096);
+    }
+
+    #[test]
+    fn data_and_parity_share_geometry() {
+        // Same disk length + reserve => identical geometry; only the use of the
+        // sub-slot space (intent window vs reserved) differs by role.
+        let len = 1 << 30;
+        let p = MetaParams::default();
+        let dg = MetaGeometry::data(len, META_RESERVE_BYTES, p.config_slot_bytes).unwrap();
+        let pg = MetaGeometry::parity(len, 1 << 20, p).unwrap();
+        assert_eq!(dg, pg);
     }
 
     #[test]
@@ -439,15 +519,10 @@ mod tests {
 
     #[test]
     fn too_small_and_invalid_params_rejected() {
+        // Disk smaller than the fixed reserve + one region.
         assert_eq!(
             MetaGeometry::parity(64 * 1024, 64 * 1024, small()),
             Err(MetaRegionError::DiskTooSmall)
-        );
-        let mut p = small();
-        p.align = 100; // not a power of two
-        assert_eq!(
-            MetaGeometry::parity(1 << 30, 64 * 1024, p),
-            Err(MetaRegionError::InvalidParams)
         );
         let mut p = small();
         p.config_slot_bytes = 100; // not page-aligned
@@ -462,9 +537,19 @@ mod tests {
     }
 
     #[test]
+    fn window_too_small_for_disk_rejected() {
+        // A large disk at a tiny region needs more intent pages than a small
+        // (sim) reserve can hold: the growth guard rejects it up front.
+        assert_eq!(
+            MetaGeometry::parity(64u64 << 30, 4096, small()),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+    }
+
+    #[test]
     fn growth_headroom_covers_whole_disk() {
-        // The window is sized for the disk's own length, so any parity_cover
-        // <= usable() fits regardless of current data-disk sizes.
+        // The window covers the disk's own whole length at region_size, so any
+        // parity_cover <= usable() fits regardless of current data-disk sizes.
         let g = MetaGeometry::parity(1 << 30, 1 << 20, small()).unwrap();
         let max_regions = g.usable().div_ceil(1 << 20);
         assert!(g.intent_window_len() >= crate::intent::device_len_required(max_regions));

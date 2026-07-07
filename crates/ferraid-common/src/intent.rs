@@ -44,8 +44,8 @@
 //!
 //! - `Clean`          — bit unset, and no persist batch is in flight.
 //! - `MarkingInFlight`— bit unset while a persist batch (this region's or any
-//!   other's) holds the slot. A caller here *waits* (registers a waker,
-//!   modelled on [`crate::range_lock`]); it can never observe a premature bit.
+//!   other's) holds the [`crate::async_mutex::AsyncMutex`]. A caller here
+//!   *waits* on that mutex; it can never observe a premature bit.
 //! - `DirtyDurable`   — bit set (post-flush). Re-marking skips, zero IO.
 //!
 //! Serializing every persist through one slot also prevents a subtler bug: two
@@ -90,13 +90,12 @@
 //! of the cell, drops the borrow, awaits device IO, then re-borrows.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError};
+use crate::async_mutex::AsyncMutex;
+use crate::bitset::Bitset;
+use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError};
 use crate::format::svp::{self, PAGE_SIZE, PAYLOAD_CAPACITY, PageRole, seal_page};
 
 /// Regions covered by one bitmap page's payload (`PAYLOAD_CAPACITY * 8`).
@@ -104,9 +103,6 @@ pub const REGIONS_PER_PAGE: u64 = (PAYLOAD_CAPACITY as u64) * 8;
 
 /// Bitmap bytes covered by one page (== one bitmap page's payload length).
 const PAIR_BYTES: u64 = PAYLOAD_CAPACITY as u64;
-
-/// Retained-buffer cap for the log's page-IO buffer pool.
-const BUF_POOL_CAP: usize = 4;
 
 // ---- fixed header payload codec ---------------------------------------------
 //
@@ -326,12 +322,13 @@ struct PageJob {
     payload: Vec<u8>,
 }
 
-/// All interior-mutable log state, behind one `RefCell`.
+/// All interior-mutable log state, behind one `RefCell`. Serialization of
+/// persist batches is provided by [`IntentLog::persist_lock`], not by this
+/// struct.
 struct State {
-    /// Flat dirty bitmap: bit set == region is `DirtyDurable`.
-    bits: Vec<u8>,
-    /// Running popcount of `bits`.
-    dirty_count: u64,
+    /// Dirty bitmap: bit set == region is `DirtyDurable`. `Bitset` maintains
+    /// its own popcount, so `bits.count_ones()` is the live dirty count.
+    bits: Bitset,
     /// The clean-shutdown flag as last made durable (cleared by the first mark).
     clean_shutdown: bool,
     /// Live (newest-valid) header slot; the next header write targets `1 - it`.
@@ -340,46 +337,12 @@ struct State {
     pair_live: Vec<u8>,
     /// Monotonic epoch stamped on the next page write.
     next_epoch: u64,
-    /// True while a persist batch holds the serialization slot.
-    persisting: bool,
-    /// Parked waiters, woken (and drained) whenever the slot is released.
-    waiters: BTreeMap<u64, Waker>,
-    next_waiter_id: u64,
     invalid_page_pairs_seen: u64,
     marks_persisted: u64,
     marks_elided: u64,
 }
 
 impl State {
-    fn get_bit(&self, r: u64) -> bool {
-        let (byte, mask) = bit_index(r);
-        self.bits[byte] & mask != 0
-    }
-
-    fn set_bit(&mut self, r: u64) {
-        let (byte, mask) = bit_index(r);
-        self.bits[byte] |= mask;
-    }
-
-    fn clear_bit(&mut self, r: u64) {
-        let (byte, mask) = bit_index(r);
-        self.bits[byte] &= !mask;
-    }
-
-    /// Drop and wake every parked waiter; they re-race for the slot.
-    fn wake_all(&mut self) {
-        while let Some((_, w)) = self.waiters.pop_first() {
-            w.wake();
-        }
-    }
-
-    /// Release the persist slot and wake waiters (call under a borrow, once a
-    /// batch is done or aborted).
-    fn release_slot(&mut self) {
-        self.persisting = false;
-        self.wake_all();
-    }
-
     /// Build the pages a bit-flip batch must write, assigning target slots and
     /// fresh epochs. Does *not* mutate `bits` — the page image is the current
     /// durable bitmap with this batch's changes applied on top, so the caller
@@ -400,7 +363,7 @@ impl State {
 
         for &k in &pairs {
             let (start, end) = pair_byte_range(k, rc);
-            let mut payload = self.bits[start..end].to_vec();
+            let mut payload = self.bits.byte_slice(start, end).to_vec();
             for &r in regions {
                 if r / REGIONS_PER_PAGE != k {
                     continue;
@@ -624,8 +587,12 @@ pub struct IntentLog<D: BlockDev> {
     dev: D,
     params: IntentParams,
     state: RefCell<State>,
+    /// Serializes persist batches (bitmap/header page writes + one flush) so
+    /// concurrent marks of the same page never clobber each other, and no
+    /// caller sees a dirty bit before the flush that made it durable completes.
+    persist_lock: AsyncMutex,
     /// Page-sized scratch buffers, reused across sequential IO.
-    bufs: RefCell<Vec<AlignedBuf>>,
+    bufs: RefCell<BufPool>,
 }
 
 impl<D: BlockDev> IntentLog<D> {
@@ -640,20 +607,16 @@ impl<D: BlockDev> IntentLog<D> {
             return Err(IntentError::DeviceTooSmall);
         }
 
-        let bits = vec![0u8; bits_len(params.region_count)];
-        let epoch = write_full_image(&dev, &params, &bits, true, 0).await?;
+        let bits = Bitset::new(params.region_count);
+        let epoch = write_full_image(&dev, &params, bits.as_bytes(), true, 0).await?;
 
         let np = num_pairs(params.region_count);
         let state = State {
             bits,
-            dirty_count: 0,
             clean_shutdown: true,
             header_live: 1,
             pair_live: vec![1u8; np as usize],
             next_epoch: epoch,
-            persisting: false,
-            waiters: BTreeMap::new(),
-            next_waiter_id: 0,
             invalid_page_pairs_seen: 0,
             marks_persisted: 0,
             marks_elided: 0,
@@ -662,7 +625,8 @@ impl<D: BlockDev> IntentLog<D> {
             dev,
             params,
             state: RefCell::new(state),
-            bufs: RefCell::new(Vec::new()),
+            persist_lock: AsyncMutex::new(),
+            bufs: RefCell::new(BufPool::new(PAGE_SIZE, 0)),
         })
     }
 
@@ -676,17 +640,12 @@ impl<D: BlockDev> IntentLog<D> {
         let img = read_image(&dev).await?.ok_or(IntentError::NoValidHeader)?;
         let params = IntentParams::new(img.uuid, img.region_size, img.region_count);
 
-        let dirty_count: u64 = img.bits.iter().map(|b| b.count_ones() as u64).sum();
         let state = State {
-            bits: img.bits,
-            dirty_count,
+            bits: Bitset::from_bytes(img.region_count, &img.bits),
             clean_shutdown: img.clean_shutdown,
             header_live: img.header_live,
             pair_live: img.pair_live,
             next_epoch: img.max_epoch,
-            persisting: false,
-            waiters: BTreeMap::new(),
-            next_waiter_id: 0,
             invalid_page_pairs_seen: img.invalid_pairs,
             marks_persisted: 0,
             marks_elided: 0,
@@ -695,7 +654,8 @@ impl<D: BlockDev> IntentLog<D> {
             dev,
             params,
             state: RefCell::new(state),
-            bufs: RefCell::new(Vec::new()),
+            persist_lock: AsyncMutex::new(),
+            bufs: RefCell::new(BufPool::new(PAGE_SIZE, 0)),
         })
     }
 
@@ -712,39 +672,26 @@ impl<D: BlockDev> IntentLog<D> {
 
     /// Whether `region` is dirty in RAM (a set bit always means durable-dirty).
     pub fn is_dirty(&self, region: u64) -> bool {
-        if region >= self.params.region_count {
-            return false;
-        }
-        self.state.borrow().get_bit(region)
+        self.state.borrow().bits.get(region)
     }
 
     /// All dirty regions, ascending — the recovery work list.
     pub fn dirty_regions(&self) -> Vec<u64> {
-        let st = self.state.borrow();
-        let rc = self.params.region_count;
-        let mut out = Vec::with_capacity(st.dirty_count as usize);
-        for (bi, &byte) in st.bits.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            for b in 0..8u32 {
-                let r = bi as u64 * 8 + b as u64;
-                if r >= rc {
-                    break;
-                }
-                if byte & (1u8 << b) != 0 {
-                    out.push(r);
-                }
-            }
-        }
-        out
+        self.state.borrow().bits.ones().collect()
+    }
+
+    /// OR this log's dirty bitmap into `acc` (the recovery-union accumulator),
+    /// without materializing a per-region list. `acc` must be at least as long
+    /// as this log's region count for every dirty bit to land.
+    pub(crate) fn union_dirty_into(&self, acc: &mut Bitset) {
+        acc.union_with(&self.state.borrow().bits);
     }
 
     /// Activity counters.
     pub fn stats(&self) -> IntentStats {
         let st = self.state.borrow();
         IntentStats {
-            dirty_count: st.dirty_count,
+            dirty_count: st.bits.count_ones(),
             invalid_page_pairs_seen: st.invalid_page_pairs_seen,
             marks_persisted: st.marks_persisted,
             marks_elided: st.marks_elided,
@@ -766,66 +713,28 @@ impl<D: BlockDev> IntentLog<D> {
         }
 
         // Fast path: every requested region already durable-dirty -> zero IO,
-        // no serialization. Safe because a set bit is always post-flush.
+        // no serialization. Safe because a set bit is always post-flush. This
+        // MUST stay outside `persist_lock` — it is the reason the mutex is
+        // payload-free (see async_mutex.rs).
         {
             let mut st = self.state.borrow_mut();
-            if regions.clone().all(|r| st.get_bit(r)) {
+            if regions.clone().all(|r| st.bits.get(r)) {
                 st.marks_elided += 1;
                 return Ok(());
             }
         }
 
-        // Take the persist slot (waits for any in-flight batch).
-        self.acquire_slot().await;
-
-        // Re-decide under the slot: some regions may have gone durable while we
-        // waited on another batch.
-        let (jobs, pair_slots, header_slot, marked) = {
-            let mut st = self.state.borrow_mut();
-            let marked: Vec<u64> = regions.clone().filter(|&r| !st.get_bit(r)).collect();
-            if marked.is_empty() {
-                st.release_slot();
-                st.marks_elided += 1;
-                return Ok(());
-            }
-            let header_clear = st.clean_shutdown;
-            let (jobs, pair_slots, header_slot) =
-                st.build_bit_jobs(&self.params, &marked, BitOp::Set, header_clear);
-            (jobs, pair_slots, header_slot, marked)
-        };
-
-        match self.write_jobs(&jobs).await {
-            Ok(()) => {
-                let mut st = self.state.borrow_mut();
-                for &r in &marked {
-                    if !st.get_bit(r) {
-                        st.set_bit(r);
-                        st.dirty_count += 1;
-                    }
-                }
-                for &(pair, slot) in &pair_slots {
-                    st.pair_live[pair as usize] = slot;
-                }
-                if let Some(slot) = header_slot {
-                    st.header_live = slot;
-                    st.clean_shutdown = false;
-                }
-                st.marks_persisted += 1;
-                st.release_slot();
-                Ok(())
-            }
-            Err(e) => {
-                // Nothing committed: revert to Clean by leaving `bits`/live
-                // untouched, release, propagate.
-                self.state.borrow_mut().release_slot();
-                Err(e)
-            }
-        }
+        // Under the lock, re-decide (some regions may have gone durable while we
+        // waited on another batch) and persist. On a write error nothing is
+        // committed, so the regions revert to Clean and a retry re-persists.
+        self.persist_bit_op(regions, BitOp::Set).await?;
+        Ok(())
     }
 
     /// Durably clear the given regions. The caller guarantees quiescence (no
-    /// writes in flight into these regions). A lost clear is safe: the region
-    /// reads back dirty and recovery recomputes it.
+    /// writes in flight into these regions). A lost clear is safe: on a write
+    /// error the bits stay set, so the region reads back dirty and recovery
+    /// recomputes it.
     pub async fn clear_dirty(&self, regions: &[u64]) -> Result<(), IntentError> {
         if regions.is_empty() {
             return Ok(());
@@ -835,90 +744,139 @@ impl<D: BlockDev> IntentLog<D> {
                 return Err(IntentError::RegionOutOfRange { region: r });
             }
         }
+        self.persist_bit_op(regions.iter().copied(), BitOp::Clear)
+            .await?;
+        Ok(())
+    }
 
-        self.acquire_slot().await;
-
-        let (jobs, pair_slots, cleared) = {
-            let mut st = self.state.borrow_mut();
-            let cleared: Vec<u64> = regions.iter().copied().filter(|&r| st.get_bit(r)).collect();
-            if cleared.is_empty() {
-                st.release_slot();
-                return Ok(());
-            }
-            let (jobs, pair_slots, _) =
-                st.build_bit_jobs(&self.params, &cleared, BitOp::Clear, false);
-            (jobs, pair_slots, cleared)
-        };
-
-        match self.write_jobs(&jobs).await {
-            Ok(()) => {
-                let mut st = self.state.borrow_mut();
-                for &r in &cleared {
-                    if st.get_bit(r) {
-                        st.clear_bit(r);
-                        st.dirty_count -= 1;
+    /// Shared body of [`mark_dirty`](Self::mark_dirty) and
+    /// [`clear_dirty`](Self::clear_dirty): under `persist_lock`, filter
+    /// `regions` to those a `BitOp::Set`/`BitOp::Clear` would actually flip,
+    /// write the affected bitmap page(s) (plus a clean-flag-clearing header page
+    /// on the first mark after a clean period) + one flush, then commit the bit
+    /// changes to RAM. `Set` also maintains the `marks_persisted`/`marks_elided`
+    /// counters; `Clear` touches neither.
+    async fn persist_bit_op(
+        &self,
+        regions: impl Iterator<Item = u64>,
+        op: BitOp,
+    ) -> Result<bool, IntentError> {
+        // For `Set` the post-op bit is 1, so a region flips iff currently clear;
+        // for `Clear` it is 0, so a region flips iff currently set.
+        let target = matches!(op, BitOp::Set);
+        self.persist(
+            move |st| {
+                let changed: Vec<u64> = regions.filter(|&r| st.bits.get(r) != target).collect();
+                if changed.is_empty() {
+                    if target {
+                        st.marks_elided += 1;
                     }
+                    return Ok(None);
+                }
+                // Clear the durable clean-shutdown flag in the same flush on the
+                // first mark of a clean period.
+                let header_clear = target && st.clean_shutdown;
+                let (jobs, pair_slots, header_slot) =
+                    st.build_bit_jobs(&self.params, &changed, op, header_clear);
+                Ok(Some((jobs, (changed, pair_slots, header_slot))))
+            },
+            move |st, (changed, pair_slots, header_slot)| {
+                for &r in &changed {
+                    match op {
+                        BitOp::Set => st.bits.set(r),
+                        BitOp::Clear => st.bits.clear(r),
+                    };
                 }
                 for &(pair, slot) in &pair_slots {
                     st.pair_live[pair as usize] = slot;
                 }
-                st.release_slot();
-                Ok(())
-            }
-            Err(e) => {
-                self.state.borrow_mut().release_slot();
-                Err(e)
-            }
-        }
+                if let Some(slot) = header_slot {
+                    st.header_live = slot;
+                    st.clean_shutdown = false;
+                }
+                if target {
+                    st.marks_persisted += 1;
+                }
+            },
+        )
+        .await
     }
 
     /// Record a clean shutdown: requires zero dirty regions; durably sets the
     /// flag in a new header slot.
     pub async fn set_clean_shutdown(&self) -> Result<(), IntentError> {
-        self.acquire_slot().await;
-
-        let (job, slot) = {
-            let mut st = self.state.borrow_mut();
-            if st.dirty_count != 0 {
-                st.release_slot();
-                return Err(IntentError::DirtyRegionsPresent);
-            }
-            let slot = 1 - st.header_live;
-            st.next_epoch += 1;
-            let job = PageJob {
-                page_no: header_page_no(slot),
-                role: PageRole::IntentLog,
-                epoch: st.next_epoch,
-                payload: encode_header(
-                    &self.params.array_uuid,
-                    self.params.region_count,
-                    self.params.region_size,
-                    true,
-                ),
-            };
-            (job, slot)
-        };
-
-        match self.write_jobs(std::slice::from_ref(&job)).await {
-            Ok(()) => {
-                let mut st = self.state.borrow_mut();
+        self.persist(
+            |st| {
+                if !st.bits.is_empty() {
+                    return Err(IntentError::DirtyRegionsPresent);
+                }
+                let slot = 1 - st.header_live;
+                st.next_epoch += 1;
+                let job = PageJob {
+                    page_no: header_page_no(slot),
+                    role: PageRole::IntentLog,
+                    epoch: st.next_epoch,
+                    payload: encode_header(
+                        &self.params.array_uuid,
+                        self.params.region_count,
+                        self.params.region_size,
+                        true,
+                    ),
+                };
+                Ok(Some((vec![job], slot)))
+            },
+            |st, slot| {
                 st.header_live = slot;
                 st.clean_shutdown = true;
-                st.release_slot();
-                Ok(())
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The persist envelope every durable mutation flows through, and the one
+    /// place that encodes the load-bearing ordering invariant.
+    ///
+    /// Under `persist_lock` (which serializes batches so concurrent
+    /// read-modify-writes of the same page cannot clobber each other, and no
+    /// caller observes a dirty bit before the flush that made it durable
+    /// completes), `build` inspects and prepares `State` and returns one of:
+    /// `Err` (propagated), `Ok(None)` (elided — no IO, resolves to `Ok(false)`),
+    /// or `Ok(Some((jobs, token)))` (the pages to seal+write plus a `commit`
+    /// token). The pages are written and flushed, and **only if that whole burst
+    /// succeeds** is `commit` run to advance RAM state (dirty bits, live-slot
+    /// pointers, clean flag, counters). On any write error nothing is committed
+    /// and the lock releases as the guard drops, so the caller's regions stay in
+    /// their prior state and a retry re-persists — this is the invariant that
+    /// closes the write hole: a region's RAM bit becomes visible only after the
+    /// flush that made it durable.
+    async fn persist<T>(
+        &self,
+        build: impl FnOnce(&mut State) -> Result<Option<(Vec<PageJob>, T)>, IntentError>,
+        commit: impl FnOnce(&mut State, T),
+    ) -> Result<bool, IntentError> {
+        let _persist = self.persist_lock.lock().await;
+
+        let (jobs, token) = {
+            let mut st = self.state.borrow_mut();
+            match build(&mut st)? {
+                Some(v) => v,
+                None => return Ok(false),
             }
-            Err(e) => {
-                self.state.borrow_mut().release_slot();
-                Err(e)
-            }
-        }
+        };
+
+        self.write_jobs(&jobs).await?;
+
+        let mut st = self.state.borrow_mut();
+        commit(&mut st, token);
+        Ok(true)
     }
 
     /// Seal and write every job, then one `dev.flush()`. Any write error aborts
     /// before the flush (the caller reverts).
     async fn write_jobs(&self, jobs: &[PageJob]) -> Result<(), IntentError> {
         for job in jobs {
-            let mut buf = self.take_buf();
+            let mut buf = self.bufs.borrow_mut().get();
             seal_page(
                 job.role,
                 &self.params.array_uuid,
@@ -931,79 +889,11 @@ impl<D: BlockDev> IntentLog<D> {
                 .dev
                 .write_at(job.page_no * PAGE_SIZE as u64, &buf)
                 .await;
-            self.return_buf(buf);
+            self.bufs.borrow_mut().put(buf);
             res?;
         }
         self.dev.flush().await?;
         Ok(())
-    }
-
-    /// Acquire the global persist slot, waiting (waker-parked) if a batch holds
-    /// it. Serializes all bitmap/header IO so concurrent read-modify-writes of a
-    /// page can never clobber each other.
-    fn acquire_slot(&self) -> AcquireSlot<'_, D> {
-        AcquireSlot {
-            log: self,
-            waiter_id: None,
-        }
-    }
-
-    fn take_buf(&self) -> AlignedBuf {
-        self.bufs
-            .borrow_mut()
-            .pop()
-            .unwrap_or_else(|| AlignedBuf::new(PAGE_SIZE))
-    }
-
-    fn return_buf(&self, buf: AlignedBuf) {
-        let mut pool = self.bufs.borrow_mut();
-        if pool.len() < BUF_POOL_CAP {
-            pool.push(buf);
-        }
-    }
-}
-
-/// Future that resolves once the persist slot is held. Cancel-safe: dropping it
-/// while parked deregisters the waiter (it never leaves `persisting` set,
-/// because it only sets the flag at the moment it resolves `Ready`).
-struct AcquireSlot<'a, D: BlockDev> {
-    log: &'a IntentLog<D>,
-    waiter_id: Option<u64>,
-}
-
-impl<D: BlockDev> Future for AcquireSlot<'_, D> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = &mut *self;
-        let mut st = this.log.state.borrow_mut();
-        if !st.persisting {
-            st.persisting = true;
-            if let Some(id) = this.waiter_id.take() {
-                st.waiters.remove(&id);
-            }
-            Poll::Ready(())
-        } else {
-            let id = match this.waiter_id {
-                Some(id) => id,
-                None => {
-                    let id = st.next_waiter_id;
-                    st.next_waiter_id += 1;
-                    this.waiter_id = Some(id);
-                    id
-                }
-            };
-            st.waiters.insert(id, cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
-
-impl<D: BlockDev> Drop for AcquireSlot<'_, D> {
-    fn drop(&mut self) {
-        if let Some(id) = self.waiter_id.take() {
-            self.log.state.borrow_mut().waiters.remove(&id);
-        }
     }
 }
 

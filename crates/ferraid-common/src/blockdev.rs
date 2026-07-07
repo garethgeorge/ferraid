@@ -38,6 +38,22 @@ impl fmt::Display for DevError {
     }
 }
 
+impl DevError {
+    /// Whether this error is grounds for failing the disk: a permanent
+    /// media/device error (`Io { transient: false }`) or a dead device. A
+    /// transient error (e.g. EAGAIN) is retryable and does not fail the disk.
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            DevError::Dead
+                | DevError::Io {
+                    transient: false,
+                    ..
+                }
+        )
+    }
+}
+
 impl std::error::Error for DevError {}
 
 /// A block device as seen by the ferraid core.

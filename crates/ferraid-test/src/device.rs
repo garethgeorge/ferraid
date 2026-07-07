@@ -88,12 +88,12 @@ impl DeviceProvider for PassthroughProvider {
         let backing_path = match &self.backing_path {
             Some(p) => p.clone(),
             None => {
-                // /var/tmp is a real on-disk filesystem, unlike tmpfs-backed
-                // /tmp, so O_DIRECT works against files placed here.
+                // Real on-disk scratch (not tmpfs) so O_DIRECT works; see
+                // crate::scratch_base for the rationale.
                 let dir = tempfile::Builder::new()
                     .prefix("ferraid-pt-")
-                    .tempdir_in("/var/tmp")
-                    .context("create passthrough backing dir under /var/tmp")?;
+                    .tempdir_in(crate::scratch_base())
+                    .context("create passthrough backing dir under scratch_base")?;
                 let p = dir.path().join("backing.img");
                 _tmpdir = Some(dir);
                 p

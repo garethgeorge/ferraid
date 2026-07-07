@@ -2,6 +2,7 @@
 name = "ferraid-test"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 ferraidd = { workspace = true }

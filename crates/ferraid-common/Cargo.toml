@@ -2,6 +2,7 @@
 name = "ferraid-common"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 log = { workspace = true }
@@ -19,3 +20,7 @@ tempfile = { workspace = true }
 # Deliberate bugs for fuzz-harness validation ("canaries"): the harness MUST
 # catch these. Never enable outside the canary tests.
 canary-skip-intent = []
+# Swallows a data-write error in the RMW write path (treats a failed write as
+# acked). Only observable when a write actually fails, so it is caught only by
+# the fault-injection fuzz phase — the falsifiability proof for that coverage.
+canary-ignore-write-error = []

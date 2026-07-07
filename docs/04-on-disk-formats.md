@@ -18,7 +18,7 @@ Source-of-truth map (note: paths differ from older docs):
 | Windowed device views | `crates/ferraid-common/src/dev_adapters.rs` |
 | RPC wire types | `crates/ferraid-common/src/rpc.rs` |
 | RPC transport | `crates/ferraidd/src/ipc.rs` |
-| Create/grow/shrink | `crates/ferraidd/src/create_cmd.rs`, `crates/ferraidd/src/pool_admin.rs` |
+| Create/grow/shrink | `crates/ferraidd/src/member_format.rs` (formatting primitives), `crates/ferraidd/src/pool_create.rs`, `crates/ferraidd/src/pool_admin.rs` |
 | Discovery / assembly | `crates/ferraidd/src/discovery.rs` |
 | Block-device contract | `crates/ferraid-common/src/blockdev.rs` |
 
@@ -61,15 +61,17 @@ Header + page layout:
 
 | Name | Disc. | Status |
 |---|---|---|
-| `BlocksumSuperblock` | 1 | **RETIRED** (blocksum store removed) — reserved forever, never reuse |
-| `BlocksumTable` | 2 | **RETIRED** (blocksum store removed) — reserved forever, never reuse |
-| `IntentLog` (header) | 3 | in use |
-| `ParitySuperblock` | 4 | **reserved, never written** (see divergences) |
-| `IntentBitmap` | 5 | in use |
-| `MetaAnchor` | 6 | in use (§3.1: member identity anchor) |
-| `ConfigHeader` | 7 | in use (§3.2: mirrored config slot header) |
+| `IntentLog` (header) | 1 | in use |
+| `IntentBitmap` | 2 | in use |
+| `MetaAnchor` | 3 | in use (§3.1: member identity anchor) |
+| `ConfigHeader` | 4 | in use (§3.2: mirrored config slot header) |
 
 `from_u8` returns `None` for any other byte (incl. 0 and 255).
+
+The discriminants 1/2 were previously assigned to the now-removed blocksum
+store (`BlocksumSuperblock`/`BlocksumTable`); the current scheme reclaims them.
+See §5 for why that pre-1.0 renumbering was safe and why the never-reuse rule
+binds from here on.
 
 ### Trailer computation
 
@@ -133,11 +135,11 @@ details live in git history.
 What survives it:
 
 - **PageRole discriminants 1 (`BlocksumSuperblock`) and 2 (`BlocksumTable`)
-  are retired and reserved forever.** They must never be reused for a new
-  page type: an old SSD may still hold validly-sealed pages with those
-  roles, and reuse would make them decode as something else. `from_u8`
-  still recognizes them so they are rejected cleanly as `BadRole` rather
-  than treated as unknown bytes.
+  were reclaimed.** They now mean `IntentLog` and `IntentBitmap`. This one-time
+  pre-1.0 reuse was safe — no deployed arrays existed to hold stale blocksum
+  pages, and roles are validated positionally so a stale byte at an old offset
+  cannot be misread (see §1 PageRole and §5). The never-reuse rule binds for
+  real from here on: no *currently* claimed discriminant may be reassigned.
 - `DiskRef` (formerly defined in `blocksum.rs`) moved to its own module,
   `crates/ferraid-common/src/disk_ref.rs`.
 - The config field `blocksum_path` is gone. So is the host config file it
@@ -162,29 +164,35 @@ aligned_end − PAGE                       ANCHOR page      (in use — §3.1)
 aligned_end − meta_len … slot A start    INTENT WINDOW    (parity disks only — §3.3)
 ```
 
-Data disks use `MetaGeometry::data` with a **fixed** reserve
-(`DATA_META_BYTES = 64 MiB`): just the anchor page and the two config slots,
-no intent window (data disks carry no dirty-region tracking — recovery
-reads them, never marks them). Parity disks use `MetaGeometry::parity`,
-sized from `MetaParams` (production defaults from `MetaParams::default`):
-`config_slot_bytes = 256 KiB`, `headroom = 4 MiB` (slack below the intent
-window for future structures), `align = 1 MiB` (total region size rounded
-up to this); production reserve is ~5–6 MiB. The formula: `rc_cap =
-ceil(aligned_end / region_size)` (the WHOLE disk at the array's region
-size — an upper bound on any future parity cover this disk can serve, so
-growth never relocates the window); `intent_win =
-intent::device_len_required(rc_cap)`; `meta_len = align_up(PAGE +
-2*config_slot_bytes + intent_win + headroom, align)`. `DiskTooSmall` if the
-disk cannot hold the region plus at least one `region_size` (parity) /
-one page (data) of usable space below it.
+The reserve is a **fixed** size on every member, data and parity alike
+(production `META_RESERVE_BYTES = 512 MiB`, from `MetaParams::default`;
+`config_slot_bytes = 256 KiB`). The geometry is therefore *identical* for
+data and parity disks — the only difference is the use of the space below
+the config slots: a parity disk fills it with its intent window (§3.3), a
+data disk leaves it reserved (data disks carry no dirty-region tracking —
+recovery reads them, never marks them). Because backing files are sparse,
+the fixed reserve costs no real bytes until written.
 
-Geometry is a **pure function of `(dev_len, region_size, MetaParams)`** at
-*format* time, but at *open* time the authority is the anchor's recorded
-`meta_len` (`MetaGeometry::from_meta_len`) — so later changes to
-`MetaParams` defaults can never mis-place an already-formatted disk's
-window. `MetaGeometry::parity`/`::data` (the formatting formula) and
-`::from_meta_len` (the reopen path) must therefore agree bit-for-bit on any
-`meta_len` the formatting side could have produced.
+Constructors: `MetaGeometry::data(dev_len, meta_len, config_slot_bytes)`
+lays out a data disk; `MetaGeometry::parity(dev_len, region_size, params)`
+lays out a parity disk from `params.reserve_bytes` and then **verifies** the
+resulting intent window can cover `rc_cap = ceil(aligned_end / region_size)`
+regions (the WHOLE disk at the array's region size — the upper bound on any
+future parity cover this disk can serve). A fixed reserve makes this a
+*check*, not a computation, and the window can never need relocating as the
+array grows. `DiskTooSmall` if the disk cannot hold the reserve plus at
+least one `region_size` (parity) / one page (data) of usable space below it,
+or if the fixed window is too small for `rc_cap` (only reachable with an
+absurd disk-size / region-size ratio; the 512 MiB window covers a 20 TB disk
+down to ~64 KiB regions). `InvalidParams` for a zero/unaligned config slot,
+a `meta_len` too small for the anchor + both slots, or a zero region size.
+
+At *open* time the authority is the anchor's recorded `meta_len`
+(`MetaGeometry::from_meta_len`) — so later changes to `META_RESERVE_BYTES`
+can never mis-place an already-formatted disk's window. `::data`/`::parity`
+(format) and `::from_meta_len` (reopen) share one private `assemble`
+primitive, so they agree bit-for-bit on any `meta_len` the format side
+could have produced.
 
 ### 3.1 Identity anchor page
 
@@ -496,10 +504,17 @@ a daemon.
 - **SVP version.** `SVP_VERSION = 1`; `read_page` rejects any other version with
   `BadVersion`. Bumping the version is a **hard break**, not additive — old code
   will refuse new pages and vice-versa.
-- **Page roles.** Discriminants 1–7 are claimed; `1`/`2` are retired (see §2)
-  and `4 = ParitySuperblock` is reserved but unwritten. Retired or reserved
+- **Page roles.** Discriminants 1–4 are claimed (`IntentLog`, `IntentBitmap`,
+  `MetaAnchor`, `ConfigHeader`). Discriminants 1/2 previously belonged to the
+  now-removed blocksum store; the current compact scheme deliberately reclaims
+  them. This one-time pre-1.0 renumbering was safe because **no deployed arrays
+  existed** when it happened, so no on-disk page carried a stale blocksum role,
+  and because page roles are validated *positionally* — every role is read at a
+  fixed, known device offset and checked against the role expected there, so a
+  stale role byte at an old offset cannot be misread as a valid page of the new
+  meaning. From NOW on the never-reuse rule applies for real: retired
   discriminants are NEVER reused — a reused discriminant would silently
-  reinterpret old pages. New roles take new discriminants (8+); `from_u8`
+  reinterpret old pages. New roles take new discriminants (5+); `from_u8`
   returns `None` for unknown bytes, so an old reader treats a future role as
   `BadRole` (a clean, non-corrupting rejection).
 - **Reserved header space.** 27 header bytes are reserved and zeroed today:
@@ -536,11 +551,11 @@ found while verifying the code:
 
 1. **Parity-disk superblock — NOT implemented.** `DESIGN.md:221` and
    `PLAN.md:132` describe a 4 KiB SVP at offset 0 of each parity disk with the
-   parity data region starting at 1 MiB. As built, `PageRole::ParitySuperblock`
-   is defined but **never sealed or read anywhere** (`grep` confirms only its
-   definition sites in `svp.rs`). `create_cmd.rs` only *size-checks* parity
-   disks and writes nothing to them; parity content is positional starting at
-   **byte 0**. There is no 1 MiB offset.
+   parity data region starting at 1 MiB. As built, there is no parity
+   superblock at all — `PageRole::ParitySuperblock` was never sealed or read and
+   has since been **removed from the enum** entirely. `pool_create.rs` only
+   *size-checks* parity disks and writes nothing to them; parity content is
+   positional starting at **byte 0**. There is no 1 MiB offset.
 2. **On-parity-disk intent bitmap — BUILT (M2), but per-disk, not mirrored.**
    `PLAN.md:109/133` and `DESIGN.md:223` describe a bitmap living on the
    parity disks, *mirrored* across them. As built (§3), each parity disk's

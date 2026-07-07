@@ -178,9 +178,15 @@ With no `--device`, `start` scans `/dev/disk/by-id` (or `--scan-dir`) for
 
 The **first** start performs the initial parity sync (reads every data disk
 in full — plan for that on big arrays); later starts of a cleanly-stopped
-array boot instantly (`clean=true regions=0`). `start` always runs crash
-recovery before exposing devices, then serves until stopped (SIGTERM/SIGINT,
-or `stop`). Each vdev is an independent block device:
+array boot instantly (`clean=true regions=0`). The control socket comes up
+*before* recovery finishes, so `ferraidd status tank` works right away
+(state `recovering`) and `start` itself prints `recovering: X/Y regions
+(NN%)` every few seconds while the initial sync (or post-crash/post-add
+resync) runs; Ctrl-C during this window stops cleanly and the next start
+resumes where it left off. Admin verbs (`scrub`/`fail`/`replace`) are
+refused until recovery finishes. `start` still runs crash recovery to
+completion before exposing devices, then serves until stopped
+(SIGTERM/SIGINT, or `stop`). Each vdev is an independent block device:
 
 ```sh
 mkfs.xfs /dev/ublkb0 && mount /dev/ublkb0 /mnt/d0
@@ -194,9 +200,16 @@ start tank` under your process supervisor of choice.
 
 ```sh
 ferraidd status tank    # health, rebuild progress, IO counters, per-member guids
-ferraidd scrub  tank    # full consistency pass (blocks until done)
+ferraidd scrub  tank    # full consistency pass, polls progress until done
 ferraidd stop   tank    # unmount filesystems first!
 ```
+
+`scrub` kicks the pass off in the background and the CLI polls, printing
+`scrub: X/Y granules (NN%)` until it finishes and prints the summary; pass
+`--no-wait` to just start it and return immediately. `status` always shows
+whatever's in flight: an `ops:` section lists each running operation
+(recovery, rebuild, scrub) with its own progress percentage, and the last
+scrub's summary persists there after it completes.
 
 `ferraidd status` with **no pool name** scans and lists every pool found
 (members vs. devices present, whether a daemon answers), useful when you

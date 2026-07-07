@@ -1,16 +1,16 @@
 //! Offline pool verbs: `create`, `add`, `remove`. These run with NO daemon
 //! serving the pool — `add`/`remove` refuse to proceed if the pool's
 //! conventional socket answers a Ping. The heavy lifting lives in
-//! [`crate::create_cmd`] (format) and [`crate::pool_admin`] (grow/shrink);
+//! [`crate::pool_create`] (format) and [`crate::pool_admin`] (grow/shrink);
 //! this module owns the argument plumbing and the printing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use ferraid_common::meta::MemberRole;
 
 use crate::cli::{guid_short, locate_pool_devices, role_str};
-use crate::{create_cmd, pool_admin};
+use crate::{pool_admin, pool_create};
 
 pub fn cmd_create(
     pool: &str,
@@ -19,7 +19,7 @@ pub fn cmd_create(
     granule_size: u64,
     region_size: u64,
 ) -> Result<()> {
-    let report = create_cmd::format_pool(pool, data, parity, granule_size, region_size)?;
+    let report = pool_create::format_pool(pool, data, parity, granule_size, region_size)?;
     println!("pool '{pool}' created:");
     println!("  array guid: {}", report.array_guid);
     for d in &report.disks {
@@ -41,9 +41,13 @@ pub fn cmd_create(
     Ok(())
 }
 
-/// Bail out when a daemon already serves `pool` on a conventional socket.
-fn refuse_if_running(pool: &str) -> Result<()> {
-    if let Some(sock) = pool_admin::pool_daemon_running(pool, &[]) {
+/// Bail out when a daemon already serves `pool`. The two conventional socket
+/// paths are always probed; `socket` adds a custom path (from `--socket`) so
+/// a daemon started off-convention is still detected. Best-effort: with no
+/// `--socket` an off-convention daemon can go undetected (see docs/02 §5).
+fn refuse_if_running(pool: &str, socket: Option<&Path>) -> Result<()> {
+    let extra: Vec<&Path> = socket.into_iter().collect();
+    if let Some(sock) = pool_admin::pool_daemon_running(pool, &extra) {
         anyhow::bail!(
             "pool '{pool}' is being served by a running daemon ({}); stop the pool first",
             sock.display()
@@ -57,8 +61,9 @@ pub fn cmd_add(
     data: &[PathBuf],
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
 ) -> Result<()> {
-    refuse_if_running(pool)?;
+    refuse_if_running(pool, socket.as_deref())?;
     let members = locate_pool_devices(pool, devices, scan_dir)?;
     let report = pool_admin::add_data_disks(pool, &members, data)?;
     println!("pool '{pool}' grown (config seqno {}):", report.seqno);
@@ -87,8 +92,9 @@ pub fn cmd_remove(
     disk: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
 ) -> Result<()> {
-    refuse_if_running(pool)?;
+    refuse_if_running(pool, socket.as_deref())?;
     let members = locate_pool_devices(pool, devices, scan_dir)?;
     let report = pool_admin::remove_disk(pool, &members, disk)?;
     println!(

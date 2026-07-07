@@ -38,11 +38,12 @@ use anyhow::{Context, Result};
 use ferraid_common::array::DiskHealth;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_common::meta::MemberState;
 use ferraid_test::array_rig::{ArrayRig, RIG_REGION_SIZE, data_backing_len, parity_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
 use ferraidd::array_target::{self, ArrayHandle};
-use ferraidd::create_cmd;
+use ferraidd::pool_create;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -82,8 +83,8 @@ fn dm_flakey_transient_eio() {
     // the loop device is detached.
     let scratch = tempfile::Builder::new()
         .prefix("ferraid-flakey-")
-        .tempdir_in("/var/tmp")
-        .expect("scratch dir under /var/tmp");
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
     let dir = scratch.path().to_path_buf();
 
     let d0 = dir.join("data0.img"); // healthy, XFS-backed
@@ -113,7 +114,7 @@ fn dm_flakey_transient_eio() {
     // Format: data disk 1 (member d1) points straight at the mapper device;
     // the identity anchors + mirrored config land through the linear table.
     let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
-    create_cmd::format_pool(
+    pool_create::format_pool(
         "dmfault",
         &[d0.clone(), flakey_path.clone()],
         &[p0.clone()],
@@ -222,8 +223,8 @@ fn dm_dust_silent_bad_sectors() {
     // --- dm-dust is available: run the real bad-sector degraded-read test. ---
     let scratch = tempfile::Builder::new()
         .prefix("ferraid-dust-")
-        .tempdir_in("/var/tmp")
-        .expect("scratch dir under /var/tmp");
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
     let dir = scratch.path().to_path_buf();
 
     let d0 = dir.join("data0.img");
@@ -243,7 +244,7 @@ fn dm_dust_silent_bad_sectors() {
     let dust_path = dust.path();
 
     let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
-    create_cmd::format_pool(
+    pool_create::format_pool(
         "dmfault",
         &[d0.clone(), dust_path.clone()],
         &[p0.clone()],
@@ -411,6 +412,164 @@ fn dm_fallback_random_corruption_scrub() {
             "vdev1 backing at {off:#x} must still hold the corrupted (adopted) bytes"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: runtime failure is persisted across restart; reattach heals in place
+// ---------------------------------------------------------------------------
+
+/// A member that fails AT RUNTIME (real IO errors — not the admin `fail`
+/// verb, which commits the config directly) must be remembered across a
+/// daemon restart: the coordinator's tick reconciler commits `state: failed`
+/// to the mirrored config, so the next assembly re-admits the disk as FAILED
+/// — its stale content is never trusted — and `reattach` then rebuilds it
+/// onto its own (healed) device. The runtime failure is induced
+/// deterministically by swapping the member's dm table to the `error` target
+/// (all IO fails; part of dm core, no module required).
+///
+/// The victim is the PARITY member: that is the case the reconciler exists
+/// for (stale parity re-admitted as trusted = silent corruption), and it is
+/// the only role that can complete the restart leg — boot refuses to start
+/// with a failed DATA member at all ("degraded start is future work", see
+/// docs/06), which this test also relies on staying true elsewhere.
+#[test]
+#[ignore]
+fn dm_error_runtime_failure_persisted_then_reattached() {
+    env_logger::try_init().ok();
+
+    // Scratch dir drops LAST (declared first).
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-dmerror-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir under scratch_base");
+    let dir = scratch.path().to_path_buf();
+
+    let d0 = dir.join("data0.img");
+    let d1 = dir.join("data1.img");
+    let p0_backing = dir.join("parity0_error.img");
+    make_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
+    make_sized_file(&d1, data_backing_len(RAW_DISK)).expect("create data1");
+    make_sized_file(&p0_backing, parity_backing_len(RAW_DISK, RIG_REGION_SIZE))
+        .expect("create parity0 backing");
+
+    // loop + dm declared before `handle`s so the array drops first.
+    let loopdev = LoopDev::attach(&p0_backing).expect("losetup p0 backing");
+    let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
+    let dm_name = unique_name("ferraid-dmerror");
+    let linear_table = format!("0 {sectors} linear {} 0", loopdev.path().display());
+    let dmdev = DmDevice::create(&dm_name, &linear_table).expect("dmsetup create linear");
+    let dm_path = dmdev.path();
+
+    let devices = vec![d0.clone(), d1.clone(), dm_path.clone()];
+    pool_create::format_pool(
+        "dmerror",
+        &[d0.clone(), d1.clone()],
+        &[dm_path.clone()],
+        DEFAULT_GRANULE_SIZE,
+        RIG_REGION_SIZE,
+    )
+    .expect("format_pool");
+
+    // First start: initial parity sync over the benign linear table, stop.
+    {
+        let handle = array_target::start_array(&devices).expect("start (initial sync)");
+        handle.stop().expect("clean stop after initial sync");
+    }
+
+    // Second start; then fail p0 AT RUNTIME: swap its table to `error` and
+    // write through a data vdev. The write path touches the parity member
+    // (intent-log mark and/or parity delta), whose EIO self-marks it Failed
+    // — while the GUEST write still succeeds (redundancy degrades, life
+    // goes on).
+    let handle = array_target::start_array(&devices).expect("start #2");
+    let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
+    let par0 = DiskRef::Parity(0);
+    dmdev
+        .reload(&format!("0 {sectors} error"))
+        .expect("swap linear table for error target");
+    write_marker(&vdevs[0], 0, &marker(0xEE))
+        .expect("guest write must SUCCEED while parity degrades");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while member_health(&handle, par0) != Some(DiskHealth::Failed) {
+        assert!(
+            Instant::now() < deadline,
+            "runtime parity EIO must mark p0 Failed"
+        );
+        write_marker(&vdevs[0], GRAN, &marker(0xEF)).expect("degraded guest write");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The tick reconciler (2 s cadence) must persist the failure: poll the
+    // COMMITTED config state (MemberStatus.state), not the RAM health.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snap = handle.status().expect("status");
+        let st = snap
+            .members
+            .iter()
+            .find(|m| m.name == "p0")
+            .expect("p0 in status")
+            .state;
+        if st == MemberState::Failed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tick reconciler did not persist the runtime failure within 30s \
+             (committed config still says {st:?})"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    handle.stop().expect("stop with a failed parity member");
+
+    // "Reseat the cable" (heal the table) and restart: the member must
+    // assemble FAILED — the persisted state — never trusted as Ok. This is
+    // the assertion the reconciler exists for: without it, p0's stale parity
+    // (it missed the marker writes above) would be silently trusted.
+    dmdev
+        .reload(&linear_table)
+        .expect("heal: swap error table back to linear");
+    let handle = array_target::start_array(&devices).expect("restart after heal");
+    assert_eq!(
+        handle
+            .meta
+            .members
+            .iter()
+            .find(|m| m.name == "p0")
+            .expect("p0 in meta")
+            .state,
+        MemberState::Failed,
+        "a runtime failure must survive restart as config state: failed"
+    );
+    assert_eq!(
+        member_health(&handle, par0),
+        Some(DiskHealth::Failed),
+        "boot must apply the persisted failed state to the core"
+    );
+
+    // reattach: full rebuild onto the same (healed) device, ending healthy —
+    // and the marker written while degraded is still served correctly.
+    handle.reattach("p0").expect("reattach accepted");
+    wait_rebuild_done(&handle, par0, Duration::from_secs(180)).expect("rebuild completes");
+    let snap = handle.status().expect("status after rebuild");
+    assert!(
+        snap.health.iter().all(|&(_, h)| h == DiskHealth::Healthy),
+        "all members must be healthy after reattach, got {:?}",
+        snap.health
+    );
+    assert_eq!(
+        read_dev(&vdevs[0], 0, MARK_LEN).expect("read marker back"),
+        marker(0xEE),
+        "the degraded-era write must survive the whole cycle"
+    );
+    let summary = handle.scrub().expect("scrub after reattach");
+    assert!(summary.total_granules > 0, "scrub covered no granules");
+    assert_eq!(
+        summary.repaired_parity, 0,
+        "rebuilt parity must already be consistent, got {summary:?}"
+    );
+    handle.stop().expect("clean stop");
+    // dmdev, loopdev, scratch drop here in reverse declaration order.
 }
 
 // ---------------------------------------------------------------------------

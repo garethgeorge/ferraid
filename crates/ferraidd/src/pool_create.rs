@@ -2,7 +2,7 @@
 //! (data AND parity) with its identity anchor and the mirrored config
 //! document, and format a write-intent log in each parity disk's tail
 //! metadata region. The DATA AREA `[0, usable)` of a data disk is still
-//! never written: ferraid owns only the 64 MiB tail reserve.
+//! never written: ferraid owns only the tail reserve.
 //!
 //! The flow is deliberately synchronous (it runs before any ublk device or
 //! coordinator exists): open every member with [`FileDev`] and drive the
@@ -20,18 +20,14 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::file_dev::FileDev;
-use ferraid_common::intent::{IntentLog, IntentParams};
 use ferraid_common::layout::ArrayLayout;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_common::meta_region::{Anchor, DATA_META_BYTES, MetaGeometry, MetaParams};
+use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry};
 
-/// Config-slot size of the v1 on-disk format. Anchors record only
-/// `meta_len`; the slot size is part of the format itself, so open-time
-/// geometry reconstruction ([`MetaGeometry::from_meta_len`]) uses this
-/// constant everywhere in the daemon.
-pub fn config_slot_bytes() -> u64 {
-    MetaParams::default().config_slot_bytes
-}
+use crate::member_format::{
+    data_geometry, format_parity_intent, generate_guid, intent_params, parity_geometry,
+    write_member_anchor,
+};
 
 /// One formatted member disk, for the CLI to print.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,14 +56,6 @@ pub struct FormatReport {
     pub regions_to_sync: u64,
 }
 
-/// The array-wide intent geometry: one dirty-region bit per region of parity
-/// coverage. Shared by create and the daemon's open path so they can never
-/// disagree. The uuid is the array GUID's 16-byte prefix
-/// ([`Guid::uuid16`]).
-pub fn intent_params(uuid: [u8; 16], region_size: u64, parity_cover: u64) -> IntentParams {
-    IntentParams::new(uuid, region_size, parity_cover.div_ceil(region_size).max(1))
-}
-
 /// Format a new pool: generate the array + per-disk GUIDs, write every
 /// disk's anchor page (write-once), format each parity disk's ALL-DIRTY
 /// intent log, and mirror the initial config document (seqno 1) to every
@@ -90,7 +78,6 @@ pub fn format_pool(
     .map_err(|e| anyhow::anyhow!("invalid geometry: {e}"))?;
 
     let array_guid = generate_guid()?;
-    let slot = config_slot_bytes();
 
     struct Prep {
         name: String,
@@ -101,18 +88,18 @@ pub fn format_pool(
         geom: MetaGeometry,
     }
 
-    // Data disks: opened read-write — ferraid now owns their 64 MiB tail
+    // Data disks: opened read-write — ferraid now owns their tail
     // reserve (anchor + config slots). The data area [0, usable) is never
     // written here.
     let mut preps: Vec<Prep> = Vec::with_capacity(data.len() + parity.len());
     for (i, path) in data.iter().enumerate() {
         let dev = FileDev::open(path, true)
             .with_context(|| format!("open data disk d{i} ({})", path.display()))?;
-        let geom = MetaGeometry::data(dev.len_bytes(), DATA_META_BYTES, slot).map_err(|e| {
+        let geom = data_geometry(dev.len_bytes()).map_err(|e| {
             anyhow::anyhow!(
                 "data disk d{i} ({}): {e} (needs > {} bytes for its tail metadata reserve)",
                 path.display(),
-                DATA_META_BYTES
+                META_RESERVE_BYTES
             )
         })?;
         preps.push(Prep {
@@ -134,7 +121,7 @@ pub fn format_pool(
     for (j, path) in parity.iter().enumerate() {
         let dev = FileDev::open(path, true)
             .with_context(|| format!("open parity disk p{j} ({})", path.display()))?;
-        let geom = MetaGeometry::parity(dev.len_bytes(), region_size, MetaParams::default())
+        let geom = parity_geometry(dev.len_bytes(), region_size)
             .map_err(|e| anyhow::anyhow!("parity disk p{j} ({}): {e}", path.display()))?;
         if geom.usable() < parity_cover {
             bail!(
@@ -155,22 +142,16 @@ pub fn format_pool(
         });
     }
 
-    // Format each parity disk's intent log ALL-DIRTY (initial sync).
+    // Format each parity disk's intent log ALL-DIRTY (initial sync) —
+    // create + mark-all-dirty are welded together in `format_parity_intent`
+    // (see the `member_format` module doc for the invariant).
     for p in preps.iter().filter(|p| p.role == MemberRole::Parity) {
         let window = p
             .geom
             .intent_window(p.dev.clone())
             .map_err(|e| anyhow::anyhow!("intent window on {}: {e}", p.path.display()))?;
-        smol::block_on(async {
-            let intent = IntentLog::create(window, iparams.clone())
-                .await
-                .with_context(|| format!("format intent log on {}", p.name))?;
-            intent
-                .mark_dirty(0..region_count)
-                .await
-                .with_context(|| format!("mark all regions dirty on {}", p.name))?;
-            Ok::<(), anyhow::Error>(())
-        })?;
+        smol::block_on(format_parity_intent(window, &iparams))
+            .with_context(|| format!("format intent log on {}", p.name))?;
     }
 
     // The initial mirrored config document.
@@ -198,15 +179,11 @@ pub fn format_pool(
     // unrecognized/unassemblable — re-run create.
     smol::block_on(async {
         for p in &preps {
-            let anchor = Anchor {
-                array_guid,
-                disk_guid: p.guid,
-                meta_len: p.geom.meta_len(),
-                role: p.role,
-            };
-            p.geom.write_anchor(&p.dev, &anchor).await.map_err(|e| {
-                anyhow::anyhow!("write anchor on {} ({}): {e}", p.name, p.path.display())
-            })?;
+            write_member_anchor(&p.dev, &p.geom, array_guid, p.guid, p.role)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("write anchor on {} ({}): {e}", p.name, p.path.display())
+                })?;
         }
         Ok::<(), anyhow::Error>(())
     })?;
@@ -239,61 +216,10 @@ pub fn format_pool(
     })
 }
 
-/// Open one parity disk's intent log for the daemon start path, validating
-/// the stored array UUID (the array GUID's 16-byte prefix). `Ok(None)` means
-/// the tail window holds no valid log (never formatted, or damaged beyond
-/// both header slots) — the caller recreates it all-dirty and recovers this
-/// disk in full.
-pub async fn open_parity_intent<D: BlockDev>(
-    window: D,
-    uuid: [u8; 16],
-) -> Result<Option<IntentLog<D>>> {
-    use ferraid_common::intent::IntentError;
-    match IntentLog::open(window).await {
-        Ok(intent) => {
-            if intent.params().array_uuid() != &uuid {
-                bail!(
-                    "intent log belongs to array {}, this array is {}",
-                    hex16(*intent.params().array_uuid()),
-                    hex16(uuid)
-                );
-            }
-            Ok(Some(intent))
-        }
-        Err(IntentError::NoValidHeader) => Ok(None),
-        Err(e) => Err(anyhow::anyhow!("open intent log: {e}")),
-    }
-}
-
-/// Format 16 raw bytes as 32 lowercase hex characters (log/error output).
-pub fn hex16(bytes: [u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in bytes {
-        s.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
-        s.push(char::from_digit((b & 0x0f) as u32, 16).expect("nibble"));
-    }
-    s
-}
-
-/// Generate a fresh 256-bit GUID from `/dev/urandom` (identity generation
-/// lives in the daemon only; ferraid-common stays sim-pure).
-pub fn generate_guid() -> Result<Guid> {
-    let mut bytes = [0u8; 32];
-    read_urandom(&mut bytes)?;
-    Ok(Guid(bytes))
-}
-
-/// Read `buf.len()` random bytes from `/dev/urandom` (no external crate).
-fn read_urandom(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
-    f.read_exact(buf).context("read /dev/urandom")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::member_format::{config_slot_bytes, open_parity_intent};
     use ferraid_common::config_store::ConfigMirror;
     use ferraid_common::meta_region::probe_anchor;
     use std::path::Path;
@@ -335,11 +261,12 @@ mod tests {
         f.set_len(len).unwrap();
     }
 
-    /// Data disk length: the fixed 64 MiB tail reserve + 1 MiB of data area.
-    const DATA_LEN: u64 = DATA_META_BYTES + (1 << 20);
-    /// Parity disk length: production MetaParams reserve ~5 MiB of tail;
-    /// 16 MiB leaves plenty of usable cover for the 1 MiB data area.
-    const PARITY_LEN: u64 = 16 << 20;
+    /// Data disk length: the fixed tail reserve + 1 MiB of data area. Files
+    /// are sparse (`set_len`), so the 512 MiB reserve costs no real bytes.
+    const DATA_LEN: u64 = META_RESERVE_BYTES + (1 << 20);
+    /// Parity disk length: the fixed tail reserve + 16 MiB, leaving plenty of
+    /// usable cover for the 1 MiB data area.
+    const PARITY_LEN: u64 = META_RESERVE_BYTES + (16 << 20);
 
     /// Two data disks + one parity disk under `dir`. Returns (data, parity)
     /// path lists.
@@ -366,9 +293,9 @@ mod tests {
         assert_eq!(report.disks[0].name, "d0");
         assert_eq!(report.disks[1].name, "d1");
         assert_eq!(report.disks[2].name, "p0");
-        // Data usable = len − 64 MiB reserve = 1 MiB.
+        // Data usable = len − tail reserve = 1 MiB.
         assert_eq!(report.disks[0].usable_bytes, 1 << 20);
-        assert_eq!(report.disks[0].meta_bytes, DATA_META_BYTES);
+        assert_eq!(report.disks[0].meta_bytes, META_RESERVE_BYTES);
         assert_eq!(report.parity_cover, 1 << 20);
         // parity_cover 1 MiB / 16 KiB region = 64 regions, all dirty.
         assert_eq!(report.regions_to_sync, 64);
@@ -403,9 +330,9 @@ mod tests {
         // The parity intent log opens against the array uuid16 and reads
         // back all-dirty (initial-sync marker survives reopen).
         let dev = FileDev::open(&parity[0], true).unwrap();
-        let geom = MetaGeometry::parity(dev.len_bytes(), REGION, MetaParams::default()).unwrap();
+        let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
         let window = geom.intent_window(dev).unwrap();
-        let intent = smol::block_on(open_parity_intent(window, report.array_guid.uuid16()))
+        let intent = smol::block_on(open_parity_intent(window, report.array_guid.uuid16(), None))
             .unwrap()
             .expect("valid log");
         assert_eq!(intent.params().region_count(), 64);
@@ -425,7 +352,7 @@ mod tests {
     fn data_disk_too_small_for_reserve_fails() {
         let dir = TmpDir::new("tinydata");
         let (mut data, parity) = setup(&dir);
-        // Smaller than the 64 MiB tail reserve.
+        // Smaller than the tail reserve.
         make_disk(&data[0], 32 << 20);
         data.truncate(1);
         let err = format_pool("t", &data, &parity, GRANULE, REGION).unwrap_err();
@@ -451,10 +378,10 @@ mod tests {
         let (data, parity) = setup(&dir);
         format_pool("t", &data, &parity, GRANULE, REGION).unwrap();
         let dev = FileDev::open(&parity[0], true).unwrap();
-        let geom = MetaGeometry::parity(dev.len_bytes(), REGION, MetaParams::default()).unwrap();
+        let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
         let window = geom.intent_window(dev).unwrap();
         // IntentLog is not Debug, so match instead of unwrap_err.
-        let err = match smol::block_on(open_parity_intent(window, [0xffu8; 16])) {
+        let err = match smol::block_on(open_parity_intent(window, [0xffu8; 16], None)) {
             Ok(_) => panic!("expected a uuid-mismatch error"),
             Err(e) => e,
         };
@@ -462,29 +389,5 @@ mod tests {
             format!("{err:#}").contains("belongs to array"),
             "got: {err:#}"
         );
-    }
-
-    #[test]
-    fn unformatted_window_opens_as_none() {
-        let dir = TmpDir::new("blank");
-        let p = dir.join("blank.img");
-        make_disk(&p, PARITY_LEN);
-        let dev = FileDev::open(&p, true).unwrap();
-        let geom = MetaGeometry::parity(dev.len_bytes(), REGION, MetaParams::default()).unwrap();
-        let window = geom.intent_window(dev).unwrap();
-        let got = smol::block_on(open_parity_intent(window, [0u8; 16])).unwrap();
-        assert!(got.is_none(), "blank window must read as no-valid-log");
-
-        // And a blank disk probes as "not a member".
-        let dev = FileDev::open(&p, false).unwrap();
-        assert!(smol::block_on(probe_anchor(&dev)).unwrap().is_none());
-    }
-
-    #[test]
-    fn generated_guids_are_distinct() {
-        let a = generate_guid().unwrap();
-        let b = generate_guid().unwrap();
-        assert_ne!(a, b, "two draws should differ");
-        assert_eq!(a.to_hex().len(), 64);
     }
 }

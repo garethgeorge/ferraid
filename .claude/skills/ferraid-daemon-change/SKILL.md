@@ -19,7 +19,7 @@ in `docs/`; this skill is the how.
 6. Replies travel back through per-queue `QueueBridge`s (`Mutex<VecDeque<IoReply>>` + eventfd, Arc-owned so late replies can't hit a dead fd).
 7. A per-queue **pump task** (`array_target.rs::vd_pump_task`) keeps an eventfd read armed on the queue's own libublk ring - the coordinator's completion wakes the queue thread out of `io_uring_enter`.
 8. Admin RPCs (`CoordHandle` methods) are sync mpsc round-trips into the same mailbox, safe from any thread.
-9. Startup: open disks -> `create_cmd::open_parity_intent` per parity disk (uuid-checked; `Ok(None)` = no valid log in the tail window, recreated ALL-DIRTY for full recovery of that disk) -> build core -> `recover()` to completion -> ready. On the FIRST start after `create`, `recover()` performs the initial parity sync (every region was marked dirty at create), so it may take a full-array read. A background **ticker thread** feeds `CoordMsg::Tick` every `TICK_MS` (2 s); the coordinator runs `core.clear_idle(now_ms, DWELL_MS)` (10 s dwell) to lazily clear write-idle dirty regions. Shutdown: kill ublk devs -> join queue threads -> `settle()` -> coordinator exit.
+9. Startup: open disks -> `member_format::open_or_recreate_parity_intent` per parity disk (uuid- and geometry-checked; no valid log in the tail window -> recreated ALL-DIRTY for full recovery of that disk) -> build core -> `recover()` to completion -> ready. On the FIRST start after `create`, `recover()` performs the initial parity sync (every region was marked dirty at create), so it may take a full-array read. A background **ticker thread** feeds `CoordMsg::Tick` every `TICK_MS` (2 s); the coordinator runs `core.clear_idle(now_ms, DWELL_MS)` (10 s dwell) to lazily clear write-idle dirty regions. Shutdown: kill ublk devs -> join queue threads -> `settle()` -> coordinator exit.
 10. Reference: `docs/02-architecture.md` section 4 (thread model + liveness argument) and `docs/03-libublk-and-io.md` (ublk patterns, reactor).
 
 ## 2. The liveness rules (violating these hangs the daemon)
@@ -110,7 +110,11 @@ Prereq: `limactl list` shows VM `ferraid` Running (else `just vm-start`), and
 land in the same directory), then `sudo bash` (keeps the cwd, unlike
 `sudo -i`). There is **no config file and no `--config` flag** — every verb
 takes a pool name, and the daemon/CLI find members by explicit `--device`
-paths or by scanning for anchors.
+paths or by scanning for anchors. The control-socket line prints *before*
+the "online" banner: `status` answers (state `recovering`) while the
+initial/crash recovery is still running, `scrub` is non-blocking (the CLI
+polls and prints progress until done, or use `--no-wait`), and `status` has
+an `ops:` section listing whatever's in flight (recovery/rebuild/scrub).
 
 ```sh
 # --- setup: throwaway pool under /var/tmp (real fs; O_DIRECT fails on tmpfs) ---

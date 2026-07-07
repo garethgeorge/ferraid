@@ -2,7 +2,7 @@
 
 How ferraid talks to the ublk kernel driver and to backing devices. Code:
 `crates/ferraidd/src/{ramdisk.rs,passthrough.rs,uring_dev.rs,coordinator.rs,
-array_target.rs,coordinator_spike.rs}`; library source worth reading:
+array_target.rs}`; library source worth reading:
 `~/.cargo/registry/src/*/libublk-0.4.5/` (especially `examples/loop.rs`,
 `src/uring_async.rs`, `src/io.rs`).
 
@@ -155,16 +155,7 @@ add timeouts/cancellation to coordinator ops, you must add
 `ublk_submit_sqe_async` has the same property; this is not unusual for
 io_uring code, just easy to forget.)
 
-## 6. The spike (coordinator_spike.rs)
-
-A standalone, synchronous-reactor validation of the coordinator architecture
-(second ring on a non-ublk thread + eventfd doorbell + mailbox + backpressure
-via a deferred queue). Kept because it's a useful minimal repro environment
-for ring-level experiments (`ferraidd spike-coordinator --file F --requests N`).
-Its slot-exhaustion backpressure lesson is baked into the real coordinator
-(the executor + inflight counter fill that role there).
-
-## 7. Known limitations in this layer
+## 6. Known limitations in this layer
 
 - **One queue per vdev, depth 64.** Multi-queue is supported by libublk
   (per-queue threads + CPU affinity handled by `run_target`) but unused; the

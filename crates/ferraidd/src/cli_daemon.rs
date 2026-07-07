@@ -1,21 +1,24 @@
-//! `start`: assemble the pool (by scan or explicit devices), serve its
-//! vdevs, and run the control-socket RPC server until a signal or a `stop`
-//! request arrives.
+//! `start`: assemble the pool (by scan or explicit devices), bring the RPC
+//! server up IMMEDIATELY (status/ping answer while crash recovery — possibly
+//! a multi-hour initial sync — is still running), then create the vdevs and
+//! serve until a signal or a `stop` request arrives.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use ferraid_common::array::DiskHealth;
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::MemberRole;
 use ferraid_common::rpc::{
-    ArrayStats, MemberHealth, RebuildInfo, RpcRequest, RpcResponse, StatusInfo, VdevInfo,
+    ArrayStats, MemberHealth, OpInfo, RebuildInfo, RpcRequest, RpcResponse, ScrubInfo, StatusInfo,
+    VdevInfo,
 };
 
 use crate::cli::{default_socket, locate_pool_devices};
-use crate::{array_target, create_cmd, ipc};
+use crate::coordinator::StatusSnapshot;
+use crate::{array_target, coordinator, ipc, member_format};
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
@@ -71,116 +74,159 @@ fn state_from_health(health: &[(DiskRef, DiskHealth)]) -> String {
     }
 }
 
+/// Project a coordinator status snapshot onto the wire `StatusInfo`.
+/// `vdevs` is the published vdev list — empty while recovery still runs
+/// (the ublk devices are created only afterwards).
+fn status_info(snap: &StatusSnapshot, vdevs: &[VdevInfo]) -> StatusInfo {
+    // Join each config member with the core's RAM health by the `DiskRef`
+    // the coordinator snapshot attached (derived once from the document via
+    // `ArrayMeta::members_with_refs` — never re-derived here).
+    let members = snap
+        .members
+        .iter()
+        .map(|m| {
+            let health = snap
+                .health
+                .iter()
+                .find(|(d, _)| *d == m.dref)
+                .map(|&(_, h)| health_str(h))
+                .unwrap_or("unknown");
+            MemberHealth {
+                name: m.name.clone(),
+                role: crate::cli::role_str(m.role).to_string(),
+                health: health.to_string(),
+                guid: m.guid.to_hex(),
+                state: crate::cli::state_str(m.state).to_string(),
+                dev_path: m.dev_path.clone(),
+            }
+        })
+        .collect();
+    let rebuild = snap.rebuild.map(|(c, t)| RebuildInfo {
+        cursor_granules: c,
+        total_granules: t,
+    });
+    // The unified in-flight operations list (recovery and a post-add resync
+    // are the same mechanism — both report as "recovery").
+    let mut ops = Vec::new();
+    if let Some((c, t)) = snap.recovery {
+        ops.push(OpInfo {
+            kind: "recovery".to_string(),
+            cursor: c,
+            total: t,
+        });
+    }
+    if let Some((c, t)) = snap.rebuild {
+        ops.push(OpInfo {
+            kind: "rebuild".to_string(),
+            cursor: c,
+            total: t,
+        });
+    }
+    if let Some((c, t)) = snap.scrub {
+        ops.push(OpInfo {
+            kind: "scrub".to_string(),
+            cursor: c,
+            total: t,
+        });
+    }
+    let state = if snap.recovery.is_some() {
+        "recovering".to_string()
+    } else {
+        state_from_health(&snap.health)
+    };
+    StatusInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        array_name: snap.array_name.clone(),
+        uuid: member_format::hex16(snap.array_guid.uuid16()),
+        state,
+        vdev_mounts: vdev_mountpoints(vdevs),
+        vdevs: vdevs.to_vec(),
+        dirty_regions: snap.dirty_regions,
+        stats: ArrayStats {
+            reads: snap.stats.reads,
+            writes: snap.stats.writes,
+            degraded_reads: snap.stats.degraded_reads,
+            reconstructed_granules: snap.stats.reconstructed_granules,
+            disks_failed: snap.stats.disks_failed,
+        },
+        members,
+        rebuild,
+        array_guid: snap.array_guid.to_hex(),
+        config_seqno: snap.seqno,
+        scrub: snap.scrub.map(|(c, t)| ScrubInfo {
+            cursor_granules: c,
+            total_granules: t,
+        }),
+        last_scrub: snap.last_scrub,
+        ops,
+    }
+}
+
+/// Stop a coordinator whose vdevs were never created (recovery still
+/// running or failed): no settle — the dirty regions stay marked and the
+/// next start's recovery redoes them.
+fn abort_boot(boot: coordinator::CoordinatorBoot) {
+    boot.handle.shutdown();
+    match boot.join.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::error!("coordinator exited with error: {e:#}"),
+        Err(_) => log::error!("coordinator panicked"),
+    }
+}
+
 pub fn cmd_start(
     pool: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
 ) -> Result<()> {
-    let devices = locate_pool_devices(pool, devices, scan_dir)?;
-    let handle = array_target::start_array(&devices)?;
-    if handle.meta.array_name != pool {
-        // Explicit --device paths can point anywhere; keep pool addressing
-        // honest (the socket convention keys off the name).
-        let found = handle.meta.array_name.clone();
-        drop(handle);
-        anyhow::bail!("the given devices belong to pool '{found}', not '{pool}'");
-    }
-    let array_name = handle.meta.array_name.clone();
-    let array_guid = handle.meta.array_guid;
-    let socket = socket.unwrap_or_else(|| default_socket(&array_name));
-
-    println!(
-        "array '{}' online (guid {}, config seqno {}, recovery: clean={} regions={})",
-        array_name, array_guid, handle.seqno, handle.was_clean, handle.recovered_regions
-    );
-    for v in handle.vdevs() {
-        println!(
-            "  {} -> {} ({} bytes)",
-            v.name,
-            v.bdev_path.display(),
-            v.size_bytes
+    // Refuse a SECOND daemon for a pool that is already being served. A live
+    // daemon holds the member disks open read-write; a second `start` would
+    // open them again from another process (a double-mount-class corruption
+    // hazard) and, once past assembly, `ipc::serve` would try to steal the
+    // running daemon's control socket. Probe BEFORE opening any disk — the
+    // same Ping-based liveness check `add`/`remove` use to stay offline-only,
+    // over the pool's conventional sockets plus any explicit `--socket`. (Note
+    // `ipc::serve` re-checks the socket itself as a backstop; this earlier gate
+    // is what protects the member disks, since assembly opens them first.)
+    let extra: Vec<&Path> = socket.as_deref().into_iter().collect();
+    if let Some(sock) = crate::pool_admin::pool_daemon_running(pool, &extra) {
+        anyhow::bail!(
+            "pool '{pool}' is already being served by a running daemon (control socket {}); \
+             stop it first",
+            sock.display()
         );
     }
 
+    let devices = locate_pool_devices(pool, devices, scan_dir)?;
+    let boot = coordinator::spawn(devices)?;
+    if boot.meta.array_name != pool {
+        // Explicit --device paths can point anywhere; keep pool addressing
+        // honest (the socket convention keys off the name).
+        let found = boot.meta.array_name.clone();
+        abort_boot(boot);
+        anyhow::bail!("the given devices belong to pool '{found}', not '{pool}'");
+    }
+    let array_name = boot.meta.array_name.clone();
+    let array_guid = boot.meta.array_guid;
+    let socket = socket.unwrap_or_else(|| default_socket(&array_name));
+
     install_signal_handlers();
     let stop_requested = Arc::new(AtomicBool::new(false));
+    // Published vdev list: empty until recovery completes and the ublk
+    // devices exist; the RPC server serves status meanwhile.
+    let vdev_infos: Arc<Mutex<Vec<VdevInfo>>> = Arc::new(Mutex::new(Vec::new()));
 
     let server = {
-        let coord = handle.coord().clone();
+        let coord = boot.handle.clone();
         let stop = stop_requested.clone();
-        let vdevs: Vec<VdevInfo> = handle
-            .vdevs()
-            .iter()
-            .map(|v| VdevInfo {
-                name: v.name.clone(),
-                bdev_path: v.bdev_path.display().to_string(),
-                size_bytes: v.size_bytes,
-            })
-            .collect();
+        let vdev_infos = vdev_infos.clone();
         ipc::serve(&socket, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => match coord.status() {
                 Ok(snap) => {
-                    // Zip the config members with the core's RAM health by
-                    // role-local position.
-                    let (mut di, mut pi) = (0u32, 0u32);
-                    let members = snap
-                        .members
-                        .iter()
-                        .map(|m| {
-                            let dref = match m.role {
-                                MemberRole::Data => {
-                                    let r = DiskRef::Data(di);
-                                    di += 1;
-                                    r
-                                }
-                                MemberRole::Parity => {
-                                    let r = DiskRef::Parity(pi);
-                                    pi += 1;
-                                    r
-                                }
-                            };
-                            let health = snap
-                                .health
-                                .iter()
-                                .find(|(d, _)| *d == dref)
-                                .map(|&(_, h)| health_str(h))
-                                .unwrap_or("unknown");
-                            MemberHealth {
-                                name: m.name.clone(),
-                                role: crate::cli::role_str(m.role).to_string(),
-                                health: health.to_string(),
-                                guid: m.guid.to_hex(),
-                                state: crate::cli::state_str(m.state).to_string(),
-                                dev_path: m.dev_path.clone(),
-                            }
-                        })
-                        .collect();
-                    let rebuild = snap.rebuild.map(|(c, t)| RebuildInfo {
-                        cursor_granules: c,
-                        total_granules: t,
-                    });
-                    RpcResponse::Status(StatusInfo {
-                        version: env!("CARGO_PKG_VERSION").to_string(),
-                        array_name: snap.array_name.clone(),
-                        uuid: create_cmd::hex16(snap.array_guid.uuid16()),
-                        state: state_from_health(&snap.health),
-                        vdev_mounts: vdev_mountpoints(&vdevs),
-                        vdevs: vdevs.clone(),
-                        dirty_regions: snap.dirty_regions,
-                        stats: ArrayStats {
-                            reads: snap.stats.reads,
-                            writes: snap.stats.writes,
-                            degraded_reads: snap.stats.degraded_reads,
-                            reconstructed_granules: snap.stats.reconstructed_granules,
-                            disks_failed: snap.stats.disks_failed,
-                        },
-                        members,
-                        rebuild,
-                        array_guid: snap.array_guid.to_hex(),
-                        config_seqno: snap.seqno,
-                    })
+                    let vdevs = vdev_infos.lock().unwrap().clone();
+                    RpcResponse::Status(status_info(&snap, &vdevs))
                 }
                 Err(e) => RpcResponse::Error {
                     message: format!("{e:#}"),
@@ -198,10 +244,16 @@ pub fn cmd_start(
                     message: format!("{e:#}"),
                 },
             },
-            // Blocks the single control connection until the scrub finishes —
-            // intentional (the CLI `scrub` command waits for the report).
+            RpcRequest::Reattach { disk } => match coord.reattach(disk) {
+                Ok(()) => RpcResponse::Ok,
+                Err(e) => RpcResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            },
+            // Replies as soon as the scrub is accepted; the CLI polls
+            // `Status` (scrub/last_scrub) for progress and the outcome.
             RpcRequest::Scrub => match coord.scrub() {
-                Ok(summary) => RpcResponse::ScrubDone(summary),
+                Ok(()) => RpcResponse::Ok,
                 Err(e) => RpcResponse::Error {
                     message: format!("{e:#}"),
                 },
@@ -213,6 +265,60 @@ pub fn cmd_start(
         })?
     };
     println!("control socket: {}", socket.display());
+
+    // Wait out recovery (possibly a long initial/post-grow parity sync),
+    // reporting progress; Ctrl-C or a `stop` request aborts cleanly (the
+    // recovery driver bails between steps and resumes on the next start).
+    let outcome = loop {
+        match boot.waiter.wait_timeout(Duration::from_secs(5)) {
+            Some(Ok(outcome)) => break outcome,
+            Some(Err(e)) => {
+                server.shutdown()?;
+                abort_boot(boot);
+                let _ = std::fs::remove_file(&socket);
+                return Err(e);
+            }
+            None => {
+                if SIGNALLED.load(Ordering::Relaxed) || stop_requested.load(Ordering::Relaxed) {
+                    println!("stopping during recovery...");
+                    server.shutdown()?;
+                    abort_boot(boot);
+                    let _ = std::fs::remove_file(&socket);
+                    println!("stopped cleanly (recovery resumes on the next start)");
+                    return Ok(());
+                }
+                if let Ok(snap) = boot.handle.status()
+                    && let Some((done, total)) = snap.recovery
+                {
+                    let pct = (done * 100).checked_div(total).unwrap_or(100);
+                    println!("recovering: {done}/{total} regions ({pct}%)");
+                }
+            }
+        }
+    };
+
+    let handle = array_target::attach_vdevs(boot, outcome)?;
+    println!(
+        "array '{}' online (guid {}, config seqno {}, recovery: clean={} regions={})",
+        array_name, array_guid, handle.seqno, handle.was_clean, handle.recovered_regions
+    );
+    for v in handle.vdevs() {
+        println!(
+            "  {} -> {} ({} bytes)",
+            v.name,
+            v.bdev_path.display(),
+            v.size_bytes
+        );
+    }
+    *vdev_infos.lock().unwrap() = handle
+        .vdevs()
+        .iter()
+        .map(|v| VdevInfo {
+            name: v.name.clone(),
+            bdev_path: v.bdev_path.display().to_string(),
+            size_bytes: v.size_bytes,
+        })
+        .collect();
 
     while !SIGNALLED.load(Ordering::Relaxed) && !stop_requested.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(200));

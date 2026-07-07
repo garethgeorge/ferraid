@@ -208,6 +208,35 @@ pub struct ArrayHandle {
     pub seqno: u64,
 }
 
+/// Poll a scrub to completion, owning the invariant both the in-process
+/// [`ArrayHandle::scrub`] wrapper and the CLI's socket poller share: the
+/// daemon records the outcome (`last_scrub`) BEFORE clearing the in-progress
+/// `scrub`, so once `scrub` samples `None` a present `last_scrub` is THIS
+/// scrub's summary and an absent one means the scrub failed.
+///
+/// `fetch` samples the current `(in-progress scrub, last recorded summary)`
+/// pair (generic over the progress type, which differs between the wire
+/// `ScrubInfo` and the internal snapshot tuple); `on_progress` observes each
+/// in-progress sample; `interval` is the gap between samples.
+pub(crate) fn poll_scrub_to_completion<P>(
+    interval: std::time::Duration,
+    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_common::rpc::ScrubSummary>)>,
+    mut on_progress: impl FnMut(P),
+) -> Result<ferraid_common::rpc::ScrubSummary> {
+    loop {
+        std::thread::sleep(interval);
+        let (scrub, last) = fetch()?;
+        match scrub {
+            Some(p) => on_progress(p),
+            None => {
+                return last.ok_or_else(|| {
+                    anyhow::anyhow!("scrub ended without a summary (failed; see the daemon log)")
+                });
+            }
+        }
+    }
+}
+
 impl ArrayHandle {
     pub fn vdevs(&self) -> &[VdevInfo] {
         &self.vdevs
@@ -234,9 +263,34 @@ impl ArrayHandle {
         self.coord.replace(disk.to_string(), path.to_path_buf())
     }
 
-    /// Run a scrub, blocking until it completes; returns its summary.
-    pub fn scrub(&self) -> Result<ferraid_common::rpc::ScrubSummary> {
+    /// Rebuild the failed member named `disk` onto its OWN recorded device
+    /// (a self-replace for a disk that dropped and came back at the same
+    /// path); the full rebuild runs in the background (poll
+    /// [`status`](Self::status)).
+    pub fn reattach(&self, disk: &str) -> Result<()> {
+        self.coord.reattach(disk.to_string())
+    }
+
+    /// Start a background scrub; returns once it is accepted. Poll
+    /// [`status`](Self::status) for progress (`scrub`) and the outcome
+    /// (`last_scrub`).
+    pub fn scrub_start(&self) -> Result<()> {
         self.coord.scrub()
+    }
+
+    /// Convenience: run a scrub to completion (kick off + poll status);
+    /// returns its summary. Errors if the kick-off is rejected or the scrub
+    /// dies mid-flight.
+    pub fn scrub(&self) -> Result<ferraid_common::rpc::ScrubSummary> {
+        self.scrub_start()?;
+        poll_scrub_to_completion(
+            std::time::Duration::from_millis(50),
+            || {
+                let snap = self.coord.status()?;
+                Ok((snap.scrub, snap.last_scrub))
+            },
+            |_progress| {},
+        )
     }
 
     /// Clean stop: tear down the ublk devices (guest IO drains), settle the
@@ -256,11 +310,16 @@ impl ArrayHandle {
             let _ = t.join();
         }
         if let Some(join) = self.coord_join.take() {
-            self.coord.settle().context("settle on stop")?;
+            // Settle (bounded — see the mailbox timeouts), then ALWAYS
+            // request shutdown and join so a failed/timed-out settle never
+            // leaks the coordinator thread: the regions it could not settle
+            // stay dirty and the next start's recovery covers them.
+            let settled = self.coord.settle().context("settle on stop");
             self.coord.shutdown();
             join.join()
                 .map_err(|_| anyhow::anyhow!("coordinator panicked"))?
                 .context("coordinator error")?;
+            settled?;
         }
         Ok(())
     }
@@ -275,11 +334,31 @@ impl Drop for ArrayHandle {
 }
 
 /// Assemble and start the array from the given member device paths (the
-/// disks carry the array's identity): coordinator (discovery + crash
-/// recovery) first, then one ublk device per data member.
+/// disks carry the array's identity): coordinator (discovery), crash
+/// recovery to completion, then one ublk device per data member. Callers
+/// that want to serve status DURING recovery use [`coordinator::spawn`] +
+/// [`attach_vdevs`] directly (as `cmd_start` does).
 pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
     let boot = coordinator::spawn(devices.to_vec())?;
+    let outcome = match boot.waiter.wait() {
+        Ok(o) => o,
+        Err(e) => {
+            // Recovery failed (or was shut down); stop the coordinator
+            // thread before surfacing the error.
+            boot.handle.shutdown();
+            let _ = boot.join.join();
+            return Err(e);
+        }
+    };
+    attach_vdevs(boot, outcome)
+}
 
+/// Create the ublk vdevs for an already-booted coordinator whose recovery
+/// has completed (`boot.waiter` yielded `outcome`).
+pub fn attach_vdevs(
+    boot: coordinator::CoordinatorBoot,
+    outcome: coordinator::RecoveryOutcome,
+) -> Result<ArrayHandle> {
     let mut vdevs = Vec::new();
     let mut dev_threads = Vec::new();
 
@@ -316,8 +395,8 @@ pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
     log::info!(
         "array online: {} vdevs, recovery clean={} regions={}",
         vdevs.len(),
-        boot.was_clean,
-        boot.recovered_regions
+        outcome.was_clean,
+        outcome.recovered_regions
     );
 
     Ok(ArrayHandle {
@@ -325,8 +404,8 @@ pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
         coord_join: Some(boot.join),
         vdevs,
         dev_threads,
-        recovered_regions: boot.recovered_regions,
-        was_clean: boot.was_clean,
+        recovered_regions: outcome.recovered_regions,
+        was_clean: outcome.was_clean,
         meta: boot.meta,
         seqno: boot.seqno,
     })

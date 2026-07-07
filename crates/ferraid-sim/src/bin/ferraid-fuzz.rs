@@ -40,7 +40,11 @@ fn main() {
             .as_nanos() as u64
     });
     let started = std::time::Instant::now();
-    let mut totals = (0u64, 0u64, 0u64, 0u64); // crashes, corruptions, rebuilds, workloads
+    // Phase tallies.
+    let mut totals = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // Fault/oracle liveness tallies (G7): transient-eio, fatal-eio, drop-write,
+    // delay fires; demote_committed, committed-nonempty, cut-in-flight.
+    let mut live = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for i in 0..iters {
         let s = base.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         match fuzz_one(s, &cfg) {
@@ -49,6 +53,14 @@ fn main() {
                 totals.1 += sum.corruptions as u64;
                 totals.2 += sum.fail_rebuilds as u64;
                 totals.3 += sum.workloads as u64;
+                totals.4 += sum.faults as u64;
+                live.0 += sum.transient_eio_fires;
+                live.1 += sum.fatal_eio_fires;
+                live.2 += sum.drop_write_fires;
+                live.3 += sum.delay_fires;
+                live.4 += sum.demote_committed as u64;
+                live.5 += sum.committed_nonempty as u64;
+                live.6 += sum.cut_in_flight as u64;
                 if (i + 1) % 25 == 0 {
                     eprintln!("[{}/{iters}] ok (last seed {s:#x})", i + 1);
                 }
@@ -61,11 +73,16 @@ fn main() {
         }
     }
     println!(
-        "fuzz PASS: {iters} seeds in {:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads",
+        "fuzz PASS: {iters} seeds in {:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases",
         started.elapsed().as_secs_f64(),
         totals.0,
         totals.1,
         totals.2,
-        totals.3
+        totals.3,
+        totals.4
+    );
+    println!(
+        "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}",
+        live.0, live.1, live.2, live.3, live.4, live.5, live.6
     );
 }

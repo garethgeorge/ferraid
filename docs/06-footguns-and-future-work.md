@@ -66,6 +66,15 @@ that are now resolved:
   to other arrays are hard errors, and disks that carry this array's anchor
   but aren't in the config (stale/ejected members) are excluded with a
   warning rather than silently trusted.
+- **A mis-typed online `replace`/`reattach` target cannot destroy another
+  pool.** Offline `add` already refuses any disk carrying an anchor; the
+  online `replace`/`reattach` path now matches it. Before any durable write,
+  `ReplaceJob::check_spare_anchor` probes the spare and refuses a disk that
+  carries a *different* array's anchor, or *this* array's anchor for a
+  *different* member — naming the anchor's array/disk GUID and telling the
+  operator to wipe the disk first. The one allowed anchored disk is the
+  self-replace case (`reattach`, or `replace` onto the same device): this
+  array's anchor for the very member being rebuilt.
 - **The array is self-describing.** `status` with no pool name and `start`
   with no `--device` both work by scanning `/dev/disk/by-id` for anchors —
   no file on the host is required to find or assemble a pool.
@@ -108,7 +117,10 @@ devices) is the intended fix and the shell was written not to preclude it.
 dead data member at boot ⇒ recovery errors ⇒ the array does not start.
 Degraded recovery (reconstruct the dirty regions of the missing member from
 survivors, or skip-and-mark) is unimplemented. Same for `scrub_step`, which
-refuses non-healthy arrays by design (rebuild first).
+refuses non-healthy arrays by design (rebuild first). The **parity** side of
+this is closed: a parity member that dies mid-recovery is marked Failed and
+skipped, and recovery completes on the survivors (docs/01 §6, pinned by
+`sweep_fault_policy.rs`) — only a dead *data* member still blocks start.
 
 ## 2. Semantics and edge cases worth knowing
 
@@ -118,9 +130,12 @@ refuses non-healthy arrays by design (rebuild first).
 - **Rebuilding asymmetry [INVARIANT]:** writes to a rebuilding **data** vdev
   are rejected (RMW old-data from an unfilled spare would fold garbage into
   *shared* parity — permanent damage). A rebuilding **parity** member *must*
-  keep receiving delta writes (`Member::writable()`); skipping them leaves
-  regions behind the rebuild cursor permanently stale (sim caught this).
-  Don't "unify" these two cases.
+  keep receiving delta writes; skipping them leaves regions behind the rebuild
+  cursor permanently stale (sim caught this). This is now **type-enforced**:
+  the write gates are different methods on different types —
+  `DataDiskManager::accepts_guest_writes()` (== healthy) vs
+  `ParityDiskManager::accepts_writes()` (== not-Failed) — so there is no
+  single `writable()` to "unify". Keep it that way.
 - **Scrub trusts data [INVARIANT]:** scrub never writes a data disk. Its only
   repair is rewriting parity from data (`scrub_step`), and
   `tests/scrub_consistency.rs` pins both directions (parity corruption
@@ -190,10 +205,11 @@ refuses non-healthy arrays by design (rebuild first).
 
 ## 4. Rules for future core code (recap)
 
-1. No `RefCell` borrow across `.await` — audited exception: `Member::dev`
-   (`array.rs`), sound only because the single `borrow_mut` (`replace_disk`)
-   is gated on the member being Failed, when no IO path touches it. If you
-   add a new path that mutably borrows a member's device, re-prove this.
+1. No `RefCell` borrow across `.await` — audited exceptions: `ManagedDisk::dev`
+   and `ParityDiskManager::intent` (`disk/`), sound only because the single
+   `borrow_mut` on each (`replace_dev` / `replace_log`, both driven by
+   `ArrayCore::replace_disk`) is gated on the disk being Failed, when no IO path
+   touches it. If you add a new path that mutably borrows either, re-prove this.
 2. No spawn / wall-clock / OS entropy / HashMap-order-dependent IO in
    `ferraid-common`. Long work = resumable `step()` functions.
 3. Every write-path ordering change must survive `crash_recovery_sweep`
