@@ -119,30 +119,39 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.mark_failed(&DevError::Dead);
     }
 
-    /// Apply the failure policy to an IO result: a fatal error
-    /// ([`DevError::is_fatal`]) marks this disk Failed before it propagates.
-    fn fail_on_fatal(&self, res: DevResult<()>) -> DevResult<()> {
-        if let Err(e) = &res
-            && e.is_fatal()
-        {
-            self.mark_failed(e);
+    /// Apply the failure policy to an IO result: any error bumps this disk's
+    /// error counter (`is_write` picks which — flush counts as a write); a
+    /// fatal error ([`DevError::is_fatal`]) additionally marks this disk
+    /// Failed before it propagates.
+    fn fail_on_fatal(&self, res: DevResult<()>, is_write: bool) -> DevResult<()> {
+        if let Err(e) = &res {
+            self.bump(|m| {
+                if is_write {
+                    m.write_errors += 1;
+                } else {
+                    m.read_errors += 1;
+                }
+            });
+            if e.is_fatal() {
+                self.mark_failed(e);
+            }
         }
         res
     }
 
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let res = self.dev.borrow().read_at(off, buf).await;
-        self.fail_on_fatal(res)
+        self.fail_on_fatal(res, false)
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let res = self.dev.borrow().write_at(off, buf).await;
-        self.fail_on_fatal(res)
+        self.fail_on_fatal(res, true)
     }
 
     pub async fn flush(&self) -> DevResult<()> {
         let res = self.dev.borrow().flush().await;
-        self.fail_on_fatal(res)
+        self.fail_on_fatal(res, true)
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.

@@ -189,7 +189,7 @@ fn dwell_clear_semantics() {
             let core = reopen_core(d, p, &l, 1).await;
             let report = core.recover().await.expect("recover");
             assert_eq!(
-                report.regions_recovered, 0,
+                report.progress.cursor, 0,
                 "durably cleared region must not be recovery work: {report:?}"
             );
             core
@@ -381,7 +381,7 @@ fn failed_parity_skipped_and_replaced() {
         drive(&mut exe, async move {
             loop {
                 let p = core.rebuild_step(4).await.expect("rebuild step");
-                if p.done {
+                if p.progress.done {
                     break;
                 }
             }
@@ -507,9 +507,12 @@ fn crash_mid_rebuild_all_dirty_recovers() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let p = core.rebuild_step(4).await.expect("rebuild step");
-            assert!(!p.done);
+            assert!(!p.progress.done);
+            // The in-flight getter is a snapshot of the same report the
+            // step returned.
+            assert_eq!(core.rebuild_report(), Some(p));
             let p = core.rebuild_step(4).await.expect("rebuild step");
-            assert!(!p.done, "crash must land mid-rebuild");
+            assert!(!p.progress.done, "crash must land mid-rebuild");
         });
     }
     exe.clear_tasks();
@@ -524,7 +527,7 @@ fn crash_mid_rebuild_all_dirty_recovers() {
             let core = reopen_core(d, p, &l, 1).await;
             let report = core.recover().await.expect("recover");
             assert_eq!(
-                report.regions_recovered, 4,
+                report.progress.cursor, 4,
                 "all-dirty spare log => full recovery: {report:?}"
             );
             core.settle().await.unwrap();
@@ -542,7 +545,7 @@ fn crash_mid_rebuild_all_dirty_recovers() {
 
 /// recover_step-driven recovery is equivalent to one-shot recover(): same
 /// final durable state, monotonic non-overlapping progress, and a live
-/// recovery_progress() cursor while stepping.
+/// recovery_report() snapshot equal to each step's return while stepping.
 #[test]
 fn recover_step_equals_one_shot() {
     let master = 0x57e9_0001u64;
@@ -607,16 +610,18 @@ fn recover_step_equals_one_shot() {
             let mut steps = 0u32;
             loop {
                 let p = core.recover_step(1).await.unwrap();
-                assert!(p.regions_done >= last_done, "progress must be monotonic");
-                if !p.done {
-                    let live = core.recovery_progress().expect("in-flight cursor");
-                    assert_eq!(live, (p.regions_done, p.regions_total));
+                assert!(p.progress.cursor >= last_done, "progress must be monotonic");
+                if !p.progress.done {
+                    // The in-flight getter is a snapshot of the same report
+                    // the step returned.
+                    let live = core.recovery_report().expect("in-flight report");
+                    assert_eq!(live, p);
                 }
-                last_done = p.regions_done;
+                last_done = p.progress.cursor;
                 steps += 1;
                 assert!(steps < 100, "runaway stepping");
-                if p.done {
-                    assert!(core.recovery_progress().is_none(), "state cleared");
+                if p.progress.done {
+                    assert!(core.recovery_report().is_none(), "state cleared");
                     return p;
                 }
             }
@@ -625,7 +630,7 @@ fn recover_step_equals_one_shot() {
 
     assert_eq!(report_a.was_clean, progress_b.was_clean);
     assert!(!report_a.was_clean, "the crash left dirty regions");
-    assert_eq!(report_a.regions_recovered, progress_b.regions_total);
+    assert_eq!(report_a.progress.total, progress_b.progress.total);
     assert_eq!(report_a.granules_rewritten, progress_b.granules_rewritten);
     // Both converge to clean: a crashless reopen + recover reports clean.
     for (data, parity) in [

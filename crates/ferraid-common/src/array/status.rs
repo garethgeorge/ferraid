@@ -1,0 +1,141 @@
+//! Shared status/progress vocabulary for the long-running array operations
+//! (recovery, rebuild, scrub, idle-clear): one typed [`Progress`] value that
+//! flows unchanged from the core out to the RPC wire, plus the small shared
+//! containers the per-op report structs embed. Pure serde value types — no
+//! clocks, no IO; wall-clock stamping (durations) belongs to the daemon.
+
+use serde::{Deserialize, Serialize};
+
+/// Which background operation a [`Progress`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpKind {
+    /// Boot-time crash recovery / initial or post-grow parity resync.
+    Recovery,
+    /// Refilling a replaced member from the survivors.
+    Rebuild,
+    /// Codeword-consistency sweep.
+    Scrub,
+    /// Dwell-based clearing of write-idle intent regions.
+    IdleClear,
+}
+
+impl OpKind {
+    /// Human-readable lowercase name (`"recovery"`, `"rebuild"`, ...).
+    pub fn name(&self) -> &'static str {
+        match self {
+            OpKind::Recovery => "recovery",
+            OpKind::Rebuild => "rebuild",
+            OpKind::Scrub => "scrub",
+            OpKind::IdleClear => "idle-clear",
+        }
+    }
+}
+
+/// The unit `cursor`/`total` of a [`Progress`] are counted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpUnit {
+    Granules,
+    Regions,
+}
+
+impl OpUnit {
+    /// Human-readable lowercase name (`"granules"` / `"regions"`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            OpUnit::Granules => "granules",
+            OpUnit::Regions => "regions",
+        }
+    }
+}
+
+/// Typed progress of one bounded background operation: a cursor over a total
+/// in an explicit unit. Every per-op report embeds one, and the same value is
+/// what status carries over the wire — there is no untyped `(u64, u64)`
+/// re-projection between the core and the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub kind: OpKind,
+    pub unit: OpUnit,
+    /// Units completed so far.
+    pub cursor: u64,
+    /// Total units this operation covers.
+    pub total: u64,
+    /// True once the operation has run to completion (final report only —
+    /// an in-flight snapshot always carries `false`).
+    pub done: bool,
+}
+
+impl Progress {
+    /// Integer percent complete; 100 for an empty (zero-total) operation.
+    pub fn pct(&self) -> u8 {
+        if self.total == 0 {
+            return 100;
+        }
+        ((self.cursor * 100) / self.total).min(100) as u8
+    }
+}
+
+/// A capacity-bounded sample of per-event detail (e.g. the granule indices
+/// scrub repaired) plus a count of how many further events were dropped once
+/// the cap was reached — "where it happened" without unbounded growth.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedSample<T> {
+    /// The first `cap` recorded items, in event order.
+    pub items: Vec<T>,
+    /// Events recorded after `items` was full.
+    pub dropped: u64,
+}
+
+impl<T> BoundedSample<T> {
+    /// Record `item`, keeping at most `cap` items; overflow only counts.
+    pub fn push(&mut self, cap: usize, item: T) {
+        if self.items.len() < cap {
+            self.items.push(item);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    /// Total events recorded (kept + dropped).
+    pub fn total(&self) -> u64 {
+        self.items.len() as u64 + self.dropped
+    }
+}
+
+/// Common projection every per-op report supports: its typed [`Progress`].
+pub trait OpReport {
+    fn progress(&self) -> Progress;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pct_rounds_down_and_handles_empty() {
+        let p = |cursor, total| Progress {
+            kind: OpKind::Scrub,
+            unit: OpUnit::Granules,
+            cursor,
+            total,
+            done: false,
+        };
+        assert_eq!(p(0, 0).pct(), 100);
+        assert_eq!(p(0, 3).pct(), 0);
+        assert_eq!(p(1, 3).pct(), 33);
+        assert_eq!(p(3, 3).pct(), 100);
+    }
+
+    #[test]
+    fn bounded_sample_caps_and_counts() {
+        let mut s = BoundedSample::default();
+        for i in 0..5u64 {
+            s.push(3, i);
+        }
+        assert_eq!(s.items, vec![0, 1, 2]);
+        assert_eq!(s.dropped, 2);
+        assert_eq!(s.total(), 5);
+    }
+}

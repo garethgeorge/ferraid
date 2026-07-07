@@ -7,7 +7,8 @@
 ///
 /// `Copy` so a [`super::ManagedDisk`] can hold it behind a `Cell` — no
 /// `RefCell`, hence no borrow-across-await concern on the IO path.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Serde value type: appears per-member in status carried over the wire.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiskMetrics {
     /// Guest read requests served from this data disk (0 for parity disks).
     pub reads: u64,
@@ -22,4 +23,9 @@ pub struct DiskMetrics {
     /// This disk's Healthy->Failed transitions over its life (typically 0 or 1
     /// until it is replaced and rebuilt, after which it can fail again).
     pub failed: u64,
+    /// Read IO errors on this disk (fatal AND transient — an operator-facing
+    /// trouble signal, distinct from the `failed` health-edge count).
+    pub read_errors: u64,
+    /// Write/flush IO errors on this disk (fatal and transient).
+    pub write_errors: u64,
 }

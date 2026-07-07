@@ -59,9 +59,13 @@ async fn scrub_to_completion(
 ) -> ferraid_common::array::ScrubReport {
     loop {
         let rep = core.scrub_step(step).await.expect("scrub step");
-        if rep.done {
+        if rep.progress.done {
+            assert!(core.scrub_report().is_none(), "state cleared when done");
             return rep;
         }
+        // The in-flight getter is a snapshot of the same report the step
+        // returned.
+        assert_eq!(core.scrub_report().as_ref(), Some(&rep));
     }
 }
 
@@ -115,6 +119,13 @@ fn scrub_repairs_parity_corruption() {
     // The array was settled-consistent before the bit flips, so the
     // corrupted position must have been detected and rewritten.
     assert!(report.repaired_parity >= 1, "{report:?}");
+    // The report says WHERE: the repair sample records every repaired
+    // granule (well under the cap here) and covers the corrupted range.
+    assert_eq!(report.repairs.total(), report.repaired_parity, "{report:?}");
+    assert!(
+        report.repairs.items.contains(&1),
+        "corruption at granule 1 must appear in the repair sample: {report:?}"
+    );
 
     // Parity is a valid codeword again and the data disks were not touched
     // (scrub only ever writes parity).
@@ -252,14 +263,18 @@ fn scrub_small_steps_equal_one_big_pass() {
 
     let (big, big_snaps) = run(1_000_000);
     let (small, small_snaps) = run(1);
-    assert!(big.done && small.done);
-    assert_eq!(big.total_granules, small.total_granules);
+    assert!(big.progress.done && small.progress.done);
+    assert_eq!(big.progress.total, small.progress.total);
     assert_eq!(big.clean, small.clean, "clean counts diverge");
     assert_eq!(
         big.repaired_parity, small.repaired_parity,
         "repair counts diverge"
     );
     assert!(big.repaired_parity >= 1, "{big:?}");
+    assert_eq!(
+        big.repairs, small.repairs,
+        "repair samples diverge between step sizes"
+    );
     assert_eq!(
         big_snaps, small_snaps,
         "incremental scrub must converge to the same durable state"

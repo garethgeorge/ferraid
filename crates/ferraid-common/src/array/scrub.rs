@@ -3,26 +3,37 @@
 //! reverse — there is no attribution). Requires an all-healthy array. Resumable
 //! via `scrub_step`; state in `ArrayCore::scrub`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::blockdev::{AlignedBuf, BlockDev};
 
+use super::status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
 use super::{ArrayCore, ArrayError};
 
-/// Cumulative scrub counters (also the progress report).
-#[derive(Debug, Clone, Copy, Default)]
+/// How many repaired granule indices a scrub report keeps verbatim; further
+/// repairs only increment `repairs.dropped`.
+pub const SCRUB_REPAIR_SAMPLE_CAP: usize = 16;
+
+/// Progress + cumulative counters of a scrub, returned by every
+/// [`ArrayCore::scrub_step`] and snapshottable in flight via
+/// [`ArrayCore::scrub_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrubReport {
-    pub cursor_granule: u64,
-    pub total_granules: u64,
-    pub done: bool,
+    /// Granule cursor over the parity extent.
+    pub progress: Progress,
     /// Codeword-consistent granule positions.
     pub clean: u64,
     /// Inconsistent positions where parity was rewritten from data.
     pub repaired_parity: u64,
+    /// The granule indices repaired, capped at [`SCRUB_REPAIR_SAMPLE_CAP`]
+    /// (so an operator can see WHERE, without unbounded growth).
+    pub repairs: BoundedSample<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ScrubState {
-    cursor: u64,
-    report: ScrubReport,
+impl OpReport for ScrubReport {
+    fn progress(&self) -> Progress {
+        self.progress
+    }
 }
 
 impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
@@ -51,12 +62,19 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let g = self.layout.granule_size();
         let gsize = g as usize;
         let total = self.parity_cover / g;
-        let mut st = self.scrub.borrow().unwrap_or(ScrubState {
-            cursor: 0,
-            report: ScrubReport {
-                total_granules: total,
-                ..Default::default()
+        // The report IS the resumable state: mutated in place, stored back
+        // after every granule so a status snapshot always sees the truth.
+        let mut report = self.scrub.borrow().clone().unwrap_or(ScrubReport {
+            progress: Progress {
+                kind: OpKind::Scrub,
+                unit: OpUnit::Granules,
+                cursor: 0,
+                total,
+                done: false,
             },
+            clean: 0,
+            repaired_parity: 0,
+            repairs: BoundedSample::default(),
         });
 
         let n = self.data.len();
@@ -66,10 +84,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let mut parity_out: Vec<AlignedBuf> = (0..p).map(|_| AlignedBuf::new(gsize)).collect();
 
         for _ in 0..max_granules {
-            if st.cursor >= total {
+            if report.progress.cursor >= total {
                 break;
             }
-            let granule = st.cursor;
+            let granule = report.progress.cursor;
             let gstart = self.layout.granule_start(granule);
             // The lock serializes against live RMW writes over the same
             // parity bytes; without it a read-check-rewrite could clobber a
@@ -89,7 +107,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             };
 
             if codeword_ok {
-                st.report.clean += 1;
+                report.clean += 1;
             } else {
                 log::warn!(
                     "scrub: inconsistent stripe at granule {granule}; rewriting parity from data"
@@ -98,24 +116,28 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 for (j, m) in self.parity.iter().enumerate() {
                     m.write_at(gstart, &parity_out[j]).await?;
                 }
-                st.report.repaired_parity += 1;
+                report.repaired_parity += 1;
+                report.repairs.push(SCRUB_REPAIR_SAMPLE_CAP, granule);
             }
 
-            st.cursor += 1;
-            *self.scrub.borrow_mut() = Some(st);
+            report.progress.cursor += 1;
+            *self.scrub.borrow_mut() = Some(report.clone());
         }
 
-        st.report.cursor_granule = st.cursor;
-        st.report.done = st.cursor >= total;
-        if st.report.done {
+        report.progress.done = report.progress.cursor >= total;
+        if report.progress.done {
             // Make repairs durable.
             for m in self.parity.iter() {
                 m.flush().await?;
             }
             *self.scrub.borrow_mut() = None;
-        } else {
-            *self.scrub.borrow_mut() = Some(st);
         }
-        Ok(st.report)
+        Ok(report)
+    }
+
+    /// Live snapshot of the in-flight scrub, if one is running (equal to
+    /// what the last `scrub_step` returned, with `done == false`).
+    pub fn scrub_report(&self) -> Option<ScrubReport> {
+        self.scrub.borrow().clone()
     }
 }

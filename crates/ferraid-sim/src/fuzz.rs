@@ -496,7 +496,7 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
             h.exe.spawn(async move {
                 let out = loop {
                     match core.scrub_step(4).await {
-                        Ok(r) if r.done => break Ok(r.repaired_parity),
+                        Ok(r) if r.progress.done => break Ok(r.repaired_parity),
                         Ok(_) => {}
                         Err(e) => break Err(format!("concurrent scrub: {e}")),
                     }
@@ -957,7 +957,7 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
             async move {
                 loop {
                     let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
-                    if r.done {
+                    if r.progress.done {
                         return Ok::<_, String>(r);
                     }
                 }
@@ -1077,7 +1077,7 @@ fn fail_rebuild_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failu
         async move {
             loop {
                 let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
-                if p.done {
+                if p.progress.done {
                     return Ok::<_, String>(());
                 }
             }
@@ -1522,7 +1522,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         async move {
             loop {
                 let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
-                if p.done {
+                if p.progress.done {
                     return Ok::<_, String>(());
                 }
             }

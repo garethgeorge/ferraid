@@ -248,7 +248,7 @@ fn start_run(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize)
         exe.spawn(async move {
             loop {
                 let rep = core.scrub_step(2).await.expect("scrub step");
-                if rep.done {
+                if rep.progress.done {
                     events.borrow_mut().push(Event::ScrubDone {
                         repaired: rep.repaired_parity,
                     });
@@ -443,7 +443,7 @@ fn crash_at(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, 
         drive(&mut exe, async move {
             loop {
                 let rep = core.scrub_step(4).await.expect("re-run scrub step");
-                if rep.done {
+                if rep.progress.done {
                     break;
                 }
             }

@@ -103,13 +103,19 @@ impl From<IntentError> for ArrayError {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// Array-level activity totals (sums of every disk's [`DiskMetrics`]).
+/// Serde value type: this exact struct is what status carries over the wire.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArrayStats {
     pub reads: u64,
     pub writes: u64,
     pub degraded_reads: u64,
     pub reconstructed_granules: u64,
     pub disks_failed: u64,
+    /// Read IO errors across all disks (fatal and transient).
+    pub read_errors: u64,
+    /// Write/flush IO errors across all disks (fatal and transient).
+    pub write_errors: u64,
 }
 
 /// Per-member health.
@@ -121,11 +127,24 @@ pub struct ArrayStats {
 /// receiving live RMW delta writes: behind the rebuild cursor they keep the
 /// rebuilt region current, ahead of it they scribble on garbage the rebuild
 /// overwrites anyway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiskHealth {
     Healthy,
     Failed,
     Rebuilding,
+}
+
+impl DiskHealth {
+    /// Human-readable lowercase name (`"healthy"` / `"failed"` /
+    /// `"rebuilding"`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            DiskHealth::Healthy => "healthy",
+            DiskHealth::Failed => "failed",
+            DiskHealth::Rebuilding => "rebuilding",
+        }
+    }
 }
 
 use crate::blockdev::DevResult;
@@ -138,14 +157,15 @@ use std::cell::Cell;
 mod rebuild;
 mod recover;
 mod scrub;
+pub mod status;
 
-pub use rebuild::RebuildProgress;
-pub use recover::{RecoveryProgress, RecoveryReport};
-pub use scrub::ScrubReport;
+pub use rebuild::RebuildReport;
+pub use recover::RecoveryReport;
+pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
+pub use status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
 
 use rebuild::RebuildState;
 use recover::RecoverState;
-use scrub::ScrubState;
 
 pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     layout: ArrayLayout,
@@ -157,7 +177,8 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
     rebuild: RefCell<Option<RebuildState>>,
-    scrub: RefCell<Option<ScrubState>>,
+    /// In-flight scrub state: the report itself (see `scrub_step`).
+    scrub: RefCell<Option<ScrubReport>>,
     recover_state: RefCell<Option<RecoverState>>,
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
@@ -272,6 +293,8 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             degraded_reads: sum(|m| m.degraded_reads),
             reconstructed_granules: sum(|m| m.reconstructed_granules),
             disks_failed: sum(|m| m.failed),
+            read_errors: sum(|m| m.read_errors),
+            write_errors: sum(|m| m.write_errors),
         }
     }
 

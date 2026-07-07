@@ -174,7 +174,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
         drive(&mut exe, async move {
             loop {
                 let p = core.rebuild_step(4).await.expect("rebuild step");
-                if p.done {
+                if p.progress.done {
                     break;
                 }
             }
@@ -259,7 +259,7 @@ fn recovery_survives_parity_disk_failure() {
                 "recovery must degrade-and-continue past a fatal parity-disk error, not abort",
             );
             assert!(!report.was_clean);
-            assert!(report.regions_recovered > 0);
+            assert!(report.progress.cursor > 0);
         });
     }
 
@@ -276,6 +276,12 @@ fn recovery_survives_parity_disk_failure() {
         rig.core.stats().disks_failed,
         1,
         "exactly one failure event"
+    );
+    // The IO error itself is counted, distinct from the health edge.
+    assert!(
+        rig.core.stats().write_errors >= 1,
+        "fatal parity write must bump the write-error counter: {:?}",
+        rig.core.stats()
     );
     // Recovery completed: the surviving log's bits are clear.
     assert!(
@@ -333,6 +339,12 @@ fn scrub_fatal_error_fails_disk_and_aborts() {
     let (_, h) = health.iter().find(|(d, _)| *d == DiskRef::Data(0)).unwrap();
     assert_eq!(*h, DiskHealth::Failed, "disk must end Failed");
     assert_eq!(rig.core.stats().disks_failed, 1);
+    // The IO error itself is counted, distinct from the health edge.
+    assert!(
+        rig.core.stats().read_errors >= 1,
+        "fatal read must bump the read-error counter: {:?}",
+        rig.core.stats()
+    );
 
     // Degraded now: the healthy-array gate refuses further scrub steps.
     {

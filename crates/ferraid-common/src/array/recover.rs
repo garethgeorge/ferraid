@@ -3,43 +3,57 @@
 //! performs a fresh array's initial parity sync. Run to completion before any
 //! guest IO. Resumable via `recover_step`; state in `ArrayCore::recover_state`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev};
 
+use super::status::{OpKind, OpReport, OpUnit, Progress};
 use super::{ArrayCore, ArrayError};
 
-/// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`]).
+/// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`]). The
+/// embedded report is the single progress record — steps mutate it in place;
+/// the getter and each step's return value are clones of it.
 pub(super) struct RecoverState {
     /// The dirty union snapshot at start, kept DENSE (1 bit/region — never
     /// materialize the indices: a fresh all-dirty 20 TB array would cost
     /// 8 bytes per region as a list). Each step re-scans `.ones()` from
     /// `next_region`; the scan is a linear pass over a few KiB of bytes.
     work: Bitset,
-    /// The next region index to process (scan cursor into `work`).
+    /// The next region index to process (scan cursor into `work` — a region
+    /// INDEX, unlike the report's cursor which counts regions done).
     next_region: u64,
-    /// Regions recomputed so far.
-    regions_done: u64,
-    regions_total: u64,
-    granules_rewritten: u64,
+    report: RecoveryReport,
 }
 
-/// Progress of an in-flight recovery (see [`ArrayCore::recover_step`]).
-#[derive(Debug, Clone, Copy)]
-pub struct RecoveryProgress {
-    pub regions_done: u64,
-    pub regions_total: u64,
+/// Progress + counters of a recovery, returned by every
+/// [`ArrayCore::recover_step`] (and by [`ArrayCore::recover`], with
+/// `progress.done == true`); snapshottable in flight via
+/// [`ArrayCore::recovery_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    /// Region cursor over the dirty-union work list.
+    pub progress: Progress,
+    /// Granules whose parity was actually rewritten.
     pub granules_rewritten: u64,
     /// True only for the trivial "clean shutdown, nothing to do" outcome.
     pub was_clean: bool,
-    pub done: bool,
 }
 
-/// Outcome of [`ArrayCore::recover`].
-#[derive(Debug, Clone, Copy)]
-pub struct RecoveryReport {
-    pub was_clean: bool,
-    pub regions_recovered: u64,
-    pub granules_rewritten: u64,
+impl OpReport for RecoveryReport {
+    fn progress(&self) -> Progress {
+        self.progress
+    }
+}
+
+fn recovery_progress(cursor: u64, total: u64, done: bool) -> Progress {
+    Progress {
+        kind: OpKind::Recovery,
+        unit: OpUnit::Regions,
+        cursor,
+        total,
+        done,
+    }
 }
 
 impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
@@ -47,13 +61,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// convenience wrapper that drives [`Self::recover_step`] to completion.
     pub async fn recover(&self) -> Result<RecoveryReport, ArrayError> {
         loop {
-            let p = self.recover_step(64).await?;
-            if p.done {
-                return Ok(RecoveryReport {
-                    was_clean: p.was_clean,
-                    regions_recovered: p.regions_total,
-                    granules_rewritten: p.granules_rewritten,
-                });
+            let r = self.recover_step(64).await?;
+            if r.progress.done {
+                return Ok(r);
             }
         }
     }
@@ -87,33 +97,33 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     // Shared intent borrows across awaits: see the `intent` field docs on
     // `ParityDiskManager`.
     #[allow(clippy::await_holding_refcell_ref)]
-    pub async fn recover_step(&self, max_regions: u64) -> Result<RecoveryProgress, ArrayError> {
+    pub async fn recover_step(&self, max_regions: u64) -> Result<RecoveryReport, ArrayError> {
         // First call: snapshot the dirty union as the (dense) work list.
         if self.recover_state.borrow().is_none() {
             let dirty = self.dirty_region_union();
             let all_clean = self.writable_parity().all(|p| p.was_clean_shutdown());
             if all_clean && dirty.is_empty() {
-                return Ok(RecoveryProgress {
-                    regions_done: 0,
-                    regions_total: 0,
+                return Ok(RecoveryReport {
+                    progress: recovery_progress(0, 0, true),
                     granules_rewritten: 0,
                     was_clean: true,
-                    done: true,
                 });
             }
             let regions_total = dirty.count_ones();
             *self.recover_state.borrow_mut() = Some(RecoverState {
                 work: dirty,
                 next_region: 0,
-                regions_done: 0,
-                regions_total,
-                granules_rewritten: 0,
+                report: RecoveryReport {
+                    progress: recovery_progress(0, regions_total, false),
+                    granules_rewritten: 0,
+                    was_clean: false,
+                },
             });
         }
 
         // This step's batch: the next `max_regions` set bits at/after the
         // scan cursor (a bounded, step-sized materialization only).
-        let (batch, regions_total, mut regions_done, mut granules_rewritten) = {
+        let (batch, mut report) = {
             let st = self.recover_state.borrow();
             let st = st.as_ref().expect("state initialized above");
             let batch: Vec<u64> = st
@@ -122,12 +132,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 .filter(|&r| r >= st.next_region)
                 .take(max_regions as usize)
                 .collect();
-            (
-                batch,
-                st.regions_total,
-                st.regions_done,
-                st.granules_rewritten,
-            )
+            (batch, st.report)
         };
 
         let g = self.layout.granule_size();
@@ -161,27 +166,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 })
                 .await?;
 
-                granules_rewritten += 1;
+                report.granules_rewritten += 1;
                 gstart += g;
             }
-            regions_done += 1;
+            report.progress.cursor += 1;
             // Persist progress after every region so an error retry (or a
             // status snapshot) sees the true cursor.
             if let Some(st) = self.recover_state.borrow_mut().as_mut() {
                 st.next_region = region + 1;
-                st.regions_done = regions_done;
-                st.granules_rewritten = granules_rewritten;
+                st.report = report;
             }
         }
 
-        if regions_done < regions_total {
-            return Ok(RecoveryProgress {
-                regions_done,
-                regions_total,
-                granules_rewritten,
-                was_clean: false,
-                done: false,
-            });
+        if report.progress.cursor < report.progress.total {
+            return Ok(report);
         }
 
         // Every region recomputed. Settlement ordering: flush parity FIRST,
@@ -195,21 +193,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.settle_parity_logs().await?;
         *self.recover_state.borrow_mut() = None;
 
-        Ok(RecoveryProgress {
-            regions_done,
-            regions_total,
-            granules_rewritten,
-            was_clean: false,
-            done: true,
-        })
+        report.progress.done = true;
+        Ok(report)
     }
 
-    /// Live recovery progress `(regions_done, regions_total)`, if a
-    /// recovery is in flight.
-    pub fn recovery_progress(&self) -> Option<(u64, u64)> {
-        self.recover_state
-            .borrow()
-            .as_ref()
-            .map(|st| (st.regions_done, st.regions_total))
+    /// Live snapshot of the in-flight recovery, if one is running (equal to
+    /// what the last `recover_step` returned, with `done == false`).
+    pub fn recovery_report(&self) -> Option<RecoveryReport> {
+        self.recover_state.borrow().as_ref().map(|st| st.report)
     }
 }

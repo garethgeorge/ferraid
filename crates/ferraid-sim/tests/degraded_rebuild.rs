@@ -303,7 +303,7 @@ fn rebuild_case(master: u64, target: DiskRef) {
                 sh2.borrow_mut()[healthy_vdev][off as usize..(off + LANE) as usize]
                     .copy_from_slice(&pay);
                 k += 1;
-                if progress.done {
+                if progress.progress.done {
                     break;
                 }
             }
