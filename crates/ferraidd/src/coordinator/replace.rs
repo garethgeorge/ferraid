@@ -174,7 +174,9 @@ impl ReplaceJob {
             .into_iter()
             .find(|&(d, _)| d == self.dref)
             .map(|(_, h)| h);
-        if health != Some(DiskHealth::Failed) {
+        // Failed (present but bad) or Absent (a degraded start's vanished disk)
+        // are both replaceable; anything else is in service.
+        if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
             return Err(format!(
                 "replace target '{}' is not failed (health: {health:?})",
                 self.disk

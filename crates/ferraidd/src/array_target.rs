@@ -377,12 +377,17 @@ impl ArrayHandle {
         self.do_stop()
     }
 
+    // The two thread joins below are unbounded: they wait for in-flight IO to
+    // drain, which a dead/failed member can make slow. Each phase logs at info
+    // so `RUST_LOG=info` pinpoints where a lingering stop is sitting (the CLI
+    // also warns and stays force-quittable — see `cli_daemon`).
     fn do_stop(&mut self) -> Result<()> {
         for v in &self.vdevs {
             if let Ok(ctrl) = UblkCtrl::new_simple(v.dev_id) {
                 let _ = ctrl.kill_dev();
             }
         }
+        log::info!("stop: draining ublk queue threads");
         for t in self.dev_threads.drain(..) {
             let _ = t.join();
         }
@@ -391,7 +396,9 @@ impl ArrayHandle {
             // request shutdown and join so a failed/timed-out settle never
             // leaks the coordinator thread: the regions it could not settle
             // stay dirty and the next start's recovery covers them.
+            log::info!("stop: settling members");
             let settled = self.coord.settle().context("settle on stop");
+            log::info!("stop: draining the coordinator");
             self.coord.shutdown();
             join.join()
                 .map_err(|_| anyhow::anyhow!("coordinator panicked"))?
@@ -416,7 +423,9 @@ impl Drop for ArrayHandle {
 /// that want to serve status DURING recovery use [`coordinator::spawn`] +
 /// [`attach_vdevs`] directly (as `cmd_start` does).
 pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
-    let boot = coordinator::spawn(devices.to_vec())?;
+    // The simple attach path is never degraded; degraded start goes through
+    // `coordinator::spawn` + `attach_vdevs` directly (as `cmd_start` does).
+    let boot = coordinator::spawn(devices.to_vec(), false)?;
     let outcome = match boot.waiter.wait() {
         Ok(o) => o,
         Err(e) => {

@@ -61,7 +61,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         new_intent: Option<IntentLog<M>>,
     ) -> Result<(), ArrayError> {
         let m = self.member(disk);
-        if m.health() != DiskHealth::Failed {
+        // The target must be out of service: Failed (present but bad) or Absent
+        // (a degraded start's vanished disk). Rebuild reconstructs onto the new
+        // device either way; swapping in a real device clears the Absent state.
+        if !matches!(m.health(), DiskHealth::Failed | DiskHealth::Absent) {
             return Err(ArrayError::Geometry("replace target is not failed"));
         }
         // A rebuild whose target has since gone Failed (a fatal spare error

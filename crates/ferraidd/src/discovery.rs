@@ -14,19 +14,22 @@
 //! [`crate::pool_admin`] path (which drives it over [`FileDev`] with
 //! [`BlockOnDriver`]).
 //!
-//! v1 start policy (enforced here so the coordinator can trust the result):
+//! Start policy (enforced here so the coordinator can trust the result):
 //!
 //! - Every given path must carry an anchor of ONE array. Extraneous member
 //!   paths (stale/ejected disks of this array) are warned about and excluded.
-//! - A `state: ok` member that is missing is a hard error (no implicit
-//!   degraded start).
-//! - A `state: failed` DATA member — present or not — is a hard error:
-//!   `recover()` reads every data disk directly, so a failed data member
-//!   cannot be started around yet ("replace before start").
-//! - A `state: failed` PARITY member may be missing: a sparse STAND-IN file
-//!   fills its slot (see [`make_standin`]) purely to satisfy the core's
-//!   positional geometry; the coordinator fails it before recovery, so the
-//!   core never issues IO to it.
+//! - By default (`allow_degraded == false`) a missing or failed DATA member is
+//!   a hard error, pointing the operator at `--allow-degraded`.
+//! - With `allow_degraded == true`, a missing or failed DATA member is held
+//!   failed instead: a present-but-failed disk is attached (held failed for
+//!   `reattach`), and an ABSENT one gets a sparse STAND-IN sized from its
+//!   RECORDED geometry (see [`make_data_standin`]). The coordinator fails it
+//!   before recovery, so the core never reads/writes it — degraded recovery
+//!   reconstructs its regions from survivors and reads route through parity.
+//! - A `state: failed` PARITY member may be missing regardless of the flag: a
+//!   sparse STAND-IN file fills its slot (see [`make_standin`]) purely to
+//!   satisfy the core's positional geometry; the coordinator fails it before
+//!   recovery, so the core never issues IO to it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -220,8 +223,15 @@ where
 }
 
 /// Assemble a pool from explicit device paths (see the module docs for the
-/// v1 policy this enforces).
-pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembly> {
+/// start policy this enforces). `allow_degraded` relaxes the "every data
+/// member must be present and ok" rule: a missing or failed data member is
+/// held failed (absent ones get an inert stand-in) so the array comes online
+/// degraded — reads reconstruct via parity, and `replace` restores redundancy.
+pub fn assemble(
+    paths: &[PathBuf],
+    allow_degraded: bool,
+    reactor: &UringReactor,
+) -> Result<PoolAssembly> {
     // Anchor probes and the config-mirror reads run on the coordinator's own
     // ring via `RingDriver`.
     let exe = Rc::new(smol::LocalExecutor::new());
@@ -334,18 +344,7 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
     for m in meta.members_of(MemberRole::Data) {
         let present = by_guid.get(&m.guid).copied();
         match (m.state, present) {
-            (MemberState::Failed, _) => bail!(
-                "data member {} ({}) is marked failed: replace the failed data disk before \
-                 starting; degraded start is future work (recovery must read every data disk)",
-                m.name,
-                m.guid
-            ),
-            (MemberState::Ok, None) => bail!(
-                "data member {} ({}) is missing from the given devices; \
-                 v1 refuses to assemble without every ok member",
-                m.name,
-                m.guid
-            ),
+            // Present and ok: the normal path.
             (MemberState::Ok, Some(i)) => data.push(MemberDisk {
                 member: m.clone(),
                 dev: probed[i].dev.clone(),
@@ -353,6 +352,59 @@ pub fn assemble(paths: &[PathBuf], reactor: &UringReactor) -> Result<PoolAssembl
                 path: probed[i].path.clone(),
                 standin: false,
             }),
+            // Present but config-failed (degraded): attach the real device but
+            // hold it failed — the coordinator reconstructs its reads and never
+            // writes it. Kept attached so `reattach` can rebuild onto it.
+            (MemberState::Failed, Some(i)) if allow_degraded => {
+                log::warn!(
+                    "data member {} ({}) is marked failed; attaching it held failed \
+                     (reads reconstruct via parity) — `replace`/`reattach` it to restore redundancy",
+                    m.name,
+                    m.guid
+                );
+                data.push(MemberDisk {
+                    member: m.clone(),
+                    dev: probed[i].dev.clone(),
+                    geom: probed[i].geom,
+                    path: probed[i].path.clone(),
+                    standin: false,
+                });
+            }
+            // Absent (ok or failed), degraded: an inert stand-in fills the
+            // slot, sized from the member's RECORDED geometry (the disk is
+            // gone, so it is otherwise unknowable). The coordinator holds it
+            // failed; the core never issues IO to it (reads reconstruct).
+            (_, None) if allow_degraded => {
+                log::warn!(
+                    "data member {} ({}) is absent; attaching an inert stand-in held failed \
+                     (reads reconstruct via parity) — `replace` it to restore redundancy",
+                    m.name,
+                    m.guid
+                );
+                let (dev, geom) = make_data_standin(&m.name, m.geom, reactor)?;
+                data.push(MemberDisk {
+                    member: m.clone(),
+                    dev,
+                    geom,
+                    path: PathBuf::new(),
+                    standin: true,
+                });
+            }
+            // Not degraded: refuse, and point at the escape hatch.
+            (MemberState::Failed, _) => bail!(
+                "data member {} ({}) is marked failed; start refuses a degraded array by \
+                 default. Re-run with --allow-degraded to bring it online (reads reconstruct \
+                 via parity), then `replace`/`reattach` it to restore redundancy",
+                m.name,
+                m.guid
+            ),
+            (MemberState::Ok, None) => bail!(
+                "data member {} ({}) is missing from the given devices; start refuses a \
+                 degraded array by default. Re-run with --allow-degraded to bring it online, \
+                 then `replace` it to restore redundancy",
+                m.name,
+                m.guid
+            ),
         }
     }
 
@@ -586,6 +638,41 @@ pub fn select_pool(dir: &Path, pool: &str) -> Result<ScanGroup> {
                 .join(", ")
         ),
     }
+}
+
+/// Create the inert stand-in for an ABSENT data member: a sparse file whose
+/// length equals the member's RECORDED `aligned_end` (`usable + meta_len`) —
+/// the disk is gone, so its size is only knowable from the config. Opened as a
+/// `UringDev` and immediately unlinked. Like the parity stand-in it is NEVER
+/// read or written (the coordinator fails the member before recovery), so its
+/// content is irrelevant; it exists only to fill `ArrayCore`'s positional data
+/// slot with a device of the right usable length.
+fn make_data_standin(
+    member_name: &str,
+    geom: MetaGeometry,
+    reactor: &UringReactor,
+) -> Result<(UringDev, MetaGeometry)> {
+    let len = geom.usable() + geom.meta_len();
+    let path = std::env::temp_dir().join(format!(
+        "ferraid-standin-data-{}-{}.img",
+        std::process::id(),
+        member_name
+    ));
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("create stand-in {}", path.display()))?;
+    f.set_len(len)
+        .with_context(|| format!("size stand-in {}", path.display()))?;
+    drop(f);
+    let dev = UringDev::open(&path, reactor.clone())
+        .with_context(|| format!("open stand-in {}", path.display()))?;
+    // Unlink now: the open fd keeps it alive; nothing outlives the daemon.
+    let _ = std::fs::remove_file(&path);
+    Ok((dev, geom))
 }
 
 /// Create the inert stand-in for a missing failed parity member: a sparse

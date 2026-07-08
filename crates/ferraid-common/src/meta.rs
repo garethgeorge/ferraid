@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::disk_ref::DiskRef;
 use crate::layout::{ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, LayoutError};
+use crate::meta_region::MetaGeometry;
 
 /// A 256-bit identifier, serialized as 64 lowercase hex characters in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,6 +125,9 @@ pub struct MemberMeta {
     pub name: String,
     pub role: MemberRole,
     pub state: MemberState,
+    /// Tail-region geometry: sizes an absent member's stand-in/vdev at start,
+    /// when the disk itself can't be read.
+    pub geom: MetaGeometry,
 }
 
 /// An in-flight replacement: `new` is being rebuilt to take over `old`'s
@@ -182,6 +186,9 @@ pub enum MetaError {
     /// A replacement references a GUID that is not a member (`old`) or that
     /// is already a member (`new`).
     BadReplacement,
+    /// A member's recorded tail geometry is malformed (fails
+    /// [`MetaGeometry::check`]).
+    BadMemberGeometry(Guid),
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
     Layout(LayoutError),
 }
@@ -195,6 +202,7 @@ impl std::fmt::Display for MetaError {
             MetaError::DuplicateGuid(g) => write!(f, "duplicate guid: {g}"),
             MetaError::DuplicateName(n) => write!(f, "duplicate member name: {n}"),
             MetaError::BadReplacement => f.write_str("replacement references an invalid guid"),
+            MetaError::BadMemberGeometry(g) => write!(f, "member {g} has malformed tail geometry"),
             MetaError::Layout(e) => write!(f, "geometry error: {e}"),
         }
     }
@@ -227,6 +235,9 @@ impl ArrayMeta {
             if !names.insert(m.name.as_str()) {
                 return Err(MetaError::DuplicateName(m.name.clone()));
             }
+            m.geom
+                .check()
+                .map_err(|_| MetaError::BadMemberGeometry(m.guid))?;
         }
         for r in &self.replacements {
             // `old` must be a member; `new` must NOT already be one (it takes
@@ -322,12 +333,17 @@ mod tests {
         Guid([seed; 32])
     }
 
+    fn geom() -> MetaGeometry {
+        MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap()
+    }
+
     fn member(seed: u8, name: &str, role: MemberRole) -> MemberMeta {
         MemberMeta {
             guid: guid(seed),
             name: name.into(),
             role,
             state: MemberState::Ok,
+            geom: geom(),
         }
     }
 
@@ -368,12 +384,14 @@ mod tests {
         let back: ArrayMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
 
-        // granule/region/replacements are optional in incoming JSON.
+        // granule/region/replacements are optional in incoming JSON;
+        // `geom` is required (no legacy fallback — breaking by design).
+        let g = r#"{"aligned_end": 2097152, "meta_len": 12288, "config_slot_bytes": 4096}"#;
         let sparse = format!(
             r#"{{"array_guid": "{}", "array_name": "a",
                 "members": [
-                  {{"guid": "{}", "name": "d", "role": "data", "state": "ok"}},
-                  {{"guid": "{}", "name": "p", "role": "parity", "state": "failed"}}
+                  {{"guid": "{}", "name": "d", "role": "data", "state": "ok", "geom": {g}}},
+                  {{"guid": "{}", "name": "p", "role": "parity", "state": "failed", "geom": {g}}}
                 ]}}"#,
             guid(9).to_hex(),
             guid(1).to_hex(),

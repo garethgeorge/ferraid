@@ -106,7 +106,12 @@ impl std::fmt::Display for MetaRegionError {
 impl std::error::Error for MetaRegionError {}
 
 /// The computed tail-region geometry of one member disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serialized into each member's config entry so an ABSENT disk's geometry is
+/// still known at start (it is otherwise only derivable by reading the disk).
+/// Deserialized geometry is untrusted input: [`Self::check`] re-imposes the
+/// [`Self::assemble`] invariants before it is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MetaGeometry {
     aligned_end: u64,
     meta_len: u64,
@@ -263,6 +268,25 @@ impl MetaGeometry {
     /// Usable (parity-data) length: everything below the metadata region.
     pub fn usable(&self) -> u64 {
         self.aligned_end - self.meta_len
+    }
+
+    /// Re-impose the [`Self::assemble`] invariants on a geometry that came from
+    /// an untrusted source (a deserialized config entry): page alignment, a
+    /// sane config-slot size, room for the anchor + both slots, and at least one
+    /// usable page below the reserve. A constructed geometry always satisfies
+    /// these; a decoded one must be checked before it is trusted.
+    pub fn check(&self) -> Result<(), MetaRegionError> {
+        let rebuilt = Self::assemble(
+            self.aligned_end,
+            self.meta_len,
+            self.config_slot_bytes,
+            PAGE_SIZE as u64,
+        )?;
+        if rebuilt == *self {
+            Ok(())
+        } else {
+            Err(MetaRegionError::InvalidParams)
+        }
     }
 
     /// Byte offset of the (reserved) anchor page. Exposed for fault-injection

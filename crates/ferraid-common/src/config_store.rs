@@ -421,6 +421,7 @@ impl<D: BlockDev> ConfigMirror<D> {
 mod tests {
     use super::*;
     use crate::meta::{MemberMeta, MemberRole, MemberState};
+    use crate::meta_region::MetaGeometry;
 
     fn guid(seed: u8) -> Guid {
         Guid([seed; 32])
@@ -438,12 +439,14 @@ mod tests {
                     name: "d0".into(),
                     role: MemberRole::Data,
                     state: MemberState::Ok,
+                    geom: MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap(),
                 },
                 MemberMeta {
                     guid: guid(2),
                     name: "p0".into(),
                     role: MemberRole::Parity,
                     state: MemberState::Ok,
+                    geom: MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap(),
                 },
             ],
             replacements: vec![],

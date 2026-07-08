@@ -112,15 +112,38 @@ clean (verified extensively); recovery of the *mount* requires umount + new
 device path. `UBLK_F_USER_RECOVERY` (reattach a new daemon to existing
 devices) is the intended fix and the shell was written not to preclude it.
 
-### [GAP] Recovery requires all data disks present
-`ArrayCore::recover()` reads every data disk to recompute dirty regions. A
-dead data member at boot ⇒ recovery errors ⇒ the array does not start.
-Degraded recovery (reconstruct the dirty regions of the missing member from
-survivors, or skip-and-mark) is unimplemented. Same for `scrub_step`, which
-refuses non-healthy arrays by design (rebuild first). The **parity** side of
-this is closed: a parity member that dies mid-recovery is marked Failed and
-skipped, and recovery completes on the survivors (docs/01 §6, pinned by
-`sweep_fault_policy.rs`) — only a dead *data* member still blocks start.
+### [CLOSED] Degraded start with a missing/failed data member (`--allow-degraded`)
+Formerly "[GAP] Recovery requires all data disks present". `ferraidd start
+--allow-degraded` now brings an array online with any number of data members
+missing or failed:
+
+- **Assembly** (`discovery::assemble`): a present-but-failed data member is
+  attached held failed; an ABSENT one gets an inert stand-in sized from its
+  RECORDED geometry (`MemberMeta.geom`, stored in the mirrored config so an
+  unreadable disk's size is still known). The coordinator marks each before
+  recovery — an absent one as the new health state `DiskHealth::Absent`, a
+  present-failed one as `Failed`.
+- **Recovery** (`recover_step` → `recover_gather_codeword`): a dirty region
+  whose data set includes an `Absent` disk RECONSTRUCTS that disk's shard from
+  the survivors + parity instead of reading its placeholder (reading zeros/
+  garbage would fold into parity and destroy the real data's
+  reconstructability). A `Failed`-but-PRESENT disk is still READ — its device
+  holds the frozen truth, and reconstructing it would corrupt torn regions
+  (this asymmetry is why `Absent` is a distinct health state, and why the fuzz
+  harness — which only ever `Failed`s present disks — keeps passing). Regions
+  with more members missing than parity can absorb are counted
+  `unrecoverable_granules` and skipped, so start never wedges; their data is
+  lost regardless (a double fault). Pinned by `tests/degraded_start.rs`.
+- **Recovery of the missing data is a `replace`/`reattach`** away: the member
+  stays degraded (reads reconstruct via parity) until a new disk is rebuilt in
+  or the original is returned and reattached. `Absent` is deliberately NOT
+  reconciled into the durable config as `Failed`, so replugging the disk and
+  restarting normally still works.
+
+Default (`--allow-degraded` omitted) still refuses, pointing at the flag.
+`scrub_step` still refuses a non-healthy array by design (rebuild first). The
+**parity** side was already closed: a parity member that dies mid-recovery is
+marked Failed and skipped (docs/01 §6, pinned by `sweep_fault_policy.rs`).
 
 ## 2. Semantics and edge cases worth knowing
 

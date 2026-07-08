@@ -246,6 +246,24 @@ ferraidd scrub   tank            # consistency-check the rebuilt array
 `replace` swaps in the new device and rebuilds it in the background,
 coexisting with live IO. Works for parity members too.
 
+**When a disk is missing at start** (physically pulled, cable dropped, dead on
+boot): a plain `start` refuses, because the array would be degraded before it
+is even online. Bring it up degraded with:
+
+```sh
+ferraidd start tank --allow-degraded
+```
+
+The array comes online with the missing/failed data disk held out of service:
+reads of its vdev reconstruct from the survivors (up to P missing at once),
+writes to it are rejected, and the surviving vdevs work normally. Then
+`replace` it with a new disk (or, if the original comes back, stop and `start`
+again normally, or `reattach` it) to rebuild redundancy. Missing **parity**
+disks never need the flag — the array already starts degraded around them.
+(Reconstruction is best-effort: for regions that had writes in flight during a
+crash *and* lost a disk — a genuine double fault — that disk's data in those
+regions is gone. The survivors are unaffected.)
+
 **After a crash** (power loss, daemon killed): just `start tank` again.
 Recovery reports `clean=false regions=N` and recomputes parity for exactly
 the regions that had writes in flight. Data disks are never modified by

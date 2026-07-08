@@ -123,12 +123,13 @@ pub(super) struct BootAssembly {
 /// One-shot, runs on the coordinator thread before the service loop.
 pub(super) fn assemble_core(
     devices: &[PathBuf],
+    allow_degraded: bool,
     reactor: &UringReactor,
     exe: &Rc<smol::LocalExecutor<'static>>,
 ) -> Result<BootAssembly> {
     // Assemble the pool from the disks themselves: anchors give geometry,
     // the mirrored config gives membership/roles/state (the authority).
-    let assembly = crate::discovery::assemble(devices, reactor)?;
+    let assembly = crate::discovery::assemble(devices, allow_degraded, reactor)?;
     let meta = assembly.meta.clone();
     let layout = meta
         .to_layout()
@@ -190,10 +191,36 @@ pub(super) fn assemble_core(
     let core: Rc<Core> = ArrayCore::new(layout, data, parity, intents)
         .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
 
-    // Apply the config's durable Failed states BEFORE recovery so the core
-    // never trusts (or writes) those members. Discovery guarantees no data
-    // member is Failed (recover() must read every data disk), so only
-    // parity members can arrive Failed here — including stand-ins.
+    // Apply Failed states BEFORE recovery so the core never trusts (or writes)
+    // those members. A DATA member is failed here when it is a stand-in (the
+    // disk was absent — a degraded start) or the config marks it Failed
+    // (present but failed): degraded recovery reconstructs its regions from the
+    // survivors rather than reading it, and reads route through the degraded
+    // path. Without `--allow-degraded`, discovery already refused to assemble
+    // around a missing/failed data member, so this loop is a no-op then.
+    for (i, md) in assembly.data.iter().enumerate() {
+        let dref = DiskRef::Data(i as u32);
+        if md.standin {
+            // Absent: reconstruct its regions in recovery, never read the
+            // zero stand-in (which would fold garbage into parity).
+            log::warn!(
+                "data member {} is absent (inert stand-in) — reads reconstruct via parity; \
+                 `replace` it to restore redundancy",
+                md.member.name
+            );
+            core.mark_absent(dref);
+        } else if md.member.state == MemberState::Failed {
+            // Present but config-failed: its device still holds frozen bytes,
+            // so recovery reads it; only reads route through reconstruction.
+            log::warn!(
+                "holding data member {} failed — reads reconstruct via parity; \
+                 `replace`/`reattach` it to restore redundancy",
+                md.member.name
+            );
+            core.fail_disk(dref);
+        }
+    }
+    // Parity members: a stand-in or config-Failed parity is held failed too.
     for (j, md) in assembly.parity.iter().enumerate() {
         if md.member.state == MemberState::Failed {
             log::warn!(

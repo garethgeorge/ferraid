@@ -90,7 +90,7 @@ const TICK_MS: u64 = 2_000;
 ///
 /// Assembly happens ON the coordinator thread: `UringDev` handles are
 /// `Rc`-based and cannot cross threads, so only the paths do.
-pub fn spawn(devices: Vec<PathBuf>) -> Result<CoordinatorBoot> {
+pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorBoot> {
     let handle = CoordHandle::new()?;
 
     let (assembled_tx, assembled_rx) = mpsc::channel::<Result<AssembledInfo, String>>();
@@ -102,6 +102,7 @@ pub fn spawn(devices: Vec<PathBuf>) -> Result<CoordinatorBoot> {
         .spawn(move || {
             let res = run(
                 devices,
+                allow_degraded,
                 thread_handle,
                 assembled_tx.clone(),
                 ready_tx.clone(),
@@ -679,6 +680,7 @@ impl CoordState {
 
 fn run(
     devices: Vec<PathBuf>,
+    allow_degraded: bool,
     handle: CoordHandle,
     assembled_tx: mpsc::Sender<Result<AssembledInfo, String>>,
     ready_tx: mpsc::Sender<Result<RecoveryOutcome, String>>,
@@ -691,7 +693,7 @@ fn run(
     // `Rc`-based and cannot cross threads): assemble the pool, build the
     // windows, open/recreate the intent logs, construct the core, and apply
     // the config's durable Failed states. See `boot::assemble_core`.
-    let boot = assemble_core(&devices, &reactor, &exe)?;
+    let boot = assemble_core(&devices, allow_degraded, &reactor, &exe)?;
     let meta = boot.info.meta.clone();
     let seqno = boot.info.seqno;
     let array_guid = meta.array_guid;
@@ -896,19 +898,35 @@ async fn handle_io(core: &Core, vdev: usize, op: VdevOp) -> (i32, Option<Aligned
 /// each step's progress to `job` and bailing between steps if a shutdown was
 /// requested (`Ok(None)`; the dirty regions stay marked and the next start's
 /// recovery redoes them).
+///
+/// A zero-region priming step sizes the dirty-region work list and publishes
+/// the real `total` BEFORE any parity IO runs, so `Status` (and the CLI
+/// progress bar) shows `0/N` immediately instead of the `0/0` placeholder —
+/// which `Progress::pct` renders as a misleading 100% — for the whole first
+/// region. Then one region per step so the published cursor advances as the
+/// build proceeds rather than jumping straight to done. Region granularity is
+/// coarse on tiny arrays but smooth on real multi-region ones; per-region
+/// steps also keep the driver responsive to `shutdown` between regions.
 async fn run_recovery<O>(
     core: &Core,
     job: &BackgroundJob<O>,
     shutdown: &Cell<bool>,
 ) -> Result<Option<RecoveryReport>, ArrayError> {
+    // Prime: size the work list (no IO) and publish the true region total.
+    // A trivial clean array reports done here with nothing to recompute.
+    let plan = core.recover_step(0).await?;
+    job.publish(plan.progress);
+    if plan.progress.done {
+        return Ok(Some(plan));
+    }
     loop {
-        let r = core.recover_step(4).await?;
+        if shutdown.get() {
+            return Ok(None);
+        }
+        let r = core.recover_step(1).await?;
         job.publish(r.progress);
         if r.progress.done {
             return Ok(Some(r));
-        }
-        if shutdown.get() {
-            return Ok(None);
         }
     }
 }

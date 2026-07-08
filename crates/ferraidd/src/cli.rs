@@ -63,6 +63,11 @@ pub enum Command {
         /// back to /tmp/ferraid-<pool>.sock).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Bring the array online even if data disks are missing or failed
+        /// (reads reconstruct via parity; run `replace` afterward to restore
+        /// redundancy).
+        #[arg(long)]
+        allow_degraded: bool,
     },
     /// Ask the pool's running daemon to stop cleanly.
     Stop {
@@ -268,7 +273,8 @@ fn dispatch_unit(cli: Cli) -> Result<()> {
             device,
             scan_dir,
             socket,
-        } => crate::cli_daemon::cmd_start(&pool, &device, scan_dir, socket),
+            allow_degraded,
+        } => crate::cli_daemon::cmd_start(&pool, &device, scan_dir, socket, allow_degraded),
         Command::Stop { pool, socket } => {
             crate::cli_control::cmd_stop(&resolve_socket(&pool, socket))
         }

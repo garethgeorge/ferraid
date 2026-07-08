@@ -167,6 +167,7 @@ pub fn format_pool(
                 name: p.name.clone(),
                 role: p.role,
                 state: MemberState::Ok,
+                geom: p.geom,
             })
             .collect(),
         replacements: vec![],

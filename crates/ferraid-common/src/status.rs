@@ -50,7 +50,7 @@ impl ArrayState {
         let mut state = ArrayState::Healthy;
         for h in member_health {
             match h {
-                DiskHealth::Failed => return ArrayState::Degraded,
+                DiskHealth::Failed | DiskHealth::Absent => return ArrayState::Degraded,
                 DiskHealth::Rebuilding => state = ArrayState::Rebuilding,
                 DiskHealth::Healthy => {}
             }

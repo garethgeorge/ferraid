@@ -485,7 +485,11 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
             health.push_str(&format!(" ({}%)", op.progress.pct()));
         }
         if m.state == ferraid_common::meta::MemberState::Failed
-            && m.health != ferraid_common::array::DiskHealth::Failed
+            && !matches!(
+                m.health,
+                ferraid_common::array::DiskHealth::Failed
+                    | ferraid_common::array::DiskHealth::Absent
+            )
         {
             health.push_str(" [config: failed]");
         }
@@ -573,7 +577,13 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
     let failed_now = st
         .members
         .iter()
-        .filter(|m| m.health == ferraid_common::array::DiskHealth::Failed)
+        .filter(|m| {
+            matches!(
+                m.health,
+                ferraid_common::array::DiskHealth::Failed
+                    | ferraid_common::array::DiskHealth::Absent
+            )
+        })
         .count();
     println!(
         "  disk failures    {} event(s) ({failed_now} member(s) currently failed)",

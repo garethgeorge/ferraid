@@ -315,6 +315,7 @@ pub fn add_data_disks(
             name: d.name.clone(),
             role: MemberRole::Data,
             state: MemberState::Ok,
+            geom: d.geom,
         })
         .collect();
     let seqno = smol::block_on(lp.mirror.update(|m| m.members.extend(members.clone())))

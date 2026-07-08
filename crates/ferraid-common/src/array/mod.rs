@@ -132,16 +132,28 @@ pub struct ArrayStats {
 pub enum DiskHealth {
     Healthy,
     Failed,
+    /// The disk's physical device is GONE (a degraded start where the disk
+    /// vanished). Its bytes are NOT available — the caller backs the slot with
+    /// an inert placeholder purely to keep the positional geometry — so
+    /// recovery reconstructs an `Absent` disk's shards from the survivors
+    /// instead of reading the placeholder (reading it would fold garbage into
+    /// parity and destroy the real data's reconstructability). Otherwise
+    /// behaves like `Failed` (no writes, no trust, reads reconstruct). This is
+    /// a transient degraded state: the member stays `Absent` until the disk is
+    /// `replace`d with a new device, or returned and `reattach`ed. A merely
+    /// `Failed` disk whose device is still readable is NOT absent — recovery
+    /// reads its frozen bytes.
+    Absent,
     Rebuilding,
 }
 
 impl DiskHealth {
-    /// Human-readable lowercase name (`"healthy"` / `"failed"` /
-    /// `"rebuilding"`).
+    /// Human-readable lowercase name.
     pub fn name(&self) -> &'static str {
         match self {
             DiskHealth::Healthy => "healthy",
             DiskHealth::Failed => "failed",
+            DiskHealth::Absent => "absent",
             DiskHealth::Rebuilding => "rebuilding",
         }
     }
@@ -411,6 +423,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Test/CLI hook: administratively fail a disk.
     pub fn fail_disk(&self, disk: DiskRef) {
         self.member(disk).fail();
+    }
+
+    /// Mark a data member ABSENT (a degraded start where the disk vanished and
+    /// its slot holds an inert stand-in): recovery reconstructs it from the
+    /// survivors rather than reading the stand-in. See [`DiskHealth::Absent`].
+    pub fn mark_absent(&self, disk: DiskRef) {
+        self.member(disk).mark_absent();
     }
 
     fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {

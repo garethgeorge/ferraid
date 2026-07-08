@@ -287,12 +287,18 @@ forward (re-writes it) to every disk missing it:
 | `replacements` | `Vec<ReplacementMeta>` | `#[serde(default)]`; in-flight rebuild records (`old`, `new`, `role`) |
 
 `MemberMeta { guid: Guid, name: String, role: MemberRole (data\|parity),
-state: MemberState (ok\|failed) }`. `Guid` is a 256-bit id, serialized as 64
-lowercase hex characters; `Guid::uuid16()` gives the 16-byte prefix used as
-the SVP header uuid (a routing hint only — the full GUID in the payload is
-the authority). Validation requires ≥1 data and ≥1 parity member, unique
-GUIDs/names, well-formed replacements, and a geometry that passes
-`ArrayLayout::new`.
+state: MemberState (ok\|failed), geom: MetaGeometry }`. `Guid` is a 256-bit id,
+serialized as 64 lowercase hex characters; `Guid::uuid16()` gives the 16-byte
+prefix used as the SVP header uuid (a routing hint only — the full GUID in the
+payload is the authority). `geom` is the member's tail-region geometry
+(`{aligned_end, meta_len, config_slot_bytes}`, all u64), recorded so a member
+that is physically ABSENT at start (a degraded start — see docs/06) can still
+be placed in the array's positional geometry and sized without reading the
+disk; it is a **required** field (a document missing it is rejected, and
+`ArrayMeta::validate` re-checks each member's `geom` via `MetaGeometry::check`).
+Validation requires ≥1 data and ≥1 parity member, unique GUIDs/names,
+well-formed member geometry, well-formed replacements, and a geometry that
+passes `ArrayLayout::new`.
 
 ### 3.3 Intent log (per parity-disk tail window)
 

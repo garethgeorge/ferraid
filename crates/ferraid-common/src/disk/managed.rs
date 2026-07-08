@@ -68,11 +68,22 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.health.get() == DiskHealth::Healthy
     }
 
-    /// Failed disks take no writes; Rebuilding ones do. The data-vs-parity
-    /// difference in what "writable" means for guest writes lives in the role
-    /// managers; this is the raw "device is not dead" predicate.
+    /// The device is absent (a degraded start where the disk vanished): its
+    /// slot holds an inert placeholder whose bytes are not the truth, so
+    /// recovery reconstructs this disk instead of reading it. Transient — the
+    /// disk must be replaced or reattached. See [`DiskHealth::Absent`].
+    pub fn is_absent(&self) -> bool {
+        self.health.get() == DiskHealth::Absent
+    }
+
+    /// Failed/absent disks take no writes; Healthy and Rebuilding ones do. The
+    /// data-vs-parity difference in what "writable" means for guest writes
+    /// lives in the role managers; this is the raw "device is live" predicate.
     pub fn writable(&self) -> bool {
-        self.health.get() != DiskHealth::Failed
+        matches!(
+            self.health.get(),
+            DiskHealth::Healthy | DiskHealth::Rebuilding
+        )
     }
 
     pub fn io_align(&self) -> u32 {
@@ -117,6 +128,23 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Administratively fail this disk (no underlying device error).
     pub fn fail(&self) {
         self.mark_failed(&DevError::Dead);
+    }
+
+    /// Mark this disk ABSENT: its device is gone and its placeholder bytes are
+    /// not the truth, so recovery reconstructs it instead of reading it (see
+    /// [`DiskHealth::Absent`]). Counts as a failure for status/stats on the
+    /// first edge from a live state, like [`Self::mark_failed`].
+    pub fn mark_absent(&self) {
+        if self.health.get() != DiskHealth::Absent {
+            if self.health.get() != DiskHealth::Failed {
+                self.bump(|m| m.failed += 1);
+            }
+            log::warn!(
+                "disk {:?} is absent; reconstructing from survivors",
+                self.id
+            );
+            self.health.set(DiskHealth::Absent);
+        }
     }
 
     /// Apply the failure policy to an IO result: any error bumps this disk's

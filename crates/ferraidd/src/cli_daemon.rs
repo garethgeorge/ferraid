@@ -4,7 +4,7 @@
 //! serve until a signal or a `stop` request arrives.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,15 +16,44 @@ use ferraid_common::status::ArrayStatus;
 use crate::cli::{default_socket, locate_pool_devices};
 use crate::{array_target, coordinator, ipc};
 
-static SIGNALLED: AtomicBool = AtomicBool::new(false);
+/// Count of INT/TERM signals received. The first begins a clean stop; the
+/// handler prints an acknowledgment for every one, and once the count reaches
+/// [`FORCE_QUIT_AFTER`] it force-exits — so a stop wedged on a dead member's
+/// IO (the two unbounded joins in `ArrayHandle::stop`) can always be killed
+/// from the same terminal without a separate `kill -9`.
+static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Repeated INT/TERM presses that force an immediate `_exit`. The first press
+/// starts the graceful stop; this many *total* presses hard-exit.
+const FORCE_QUIT_AFTER: usize = 3;
+
+/// True once at least one INT/TERM has been received (the graceful-stop flag).
+fn signalled() -> bool {
+    SIGNAL_COUNT.load(Ordering::Relaxed) > 0
+}
 
 extern "C" fn on_signal(_sig: libc::c_int) {
-    SIGNALLED.store(true, Ordering::Relaxed);
+    // Async-signal-safe only: an atomic add, `write(2)` of a static string,
+    // and `_exit(2)`. No allocation, no locks, no `println!`.
+    let n = SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    let msg: &[u8] = if n == 1 {
+        b"\nreceived signal; stopping cleanly (press Ctrl-C again to force-quit)...\n"
+    } else if n < FORCE_QUIT_AFTER {
+        b"\nstill stopping; press Ctrl-C again to force-quit (dirty regions recover on the next start)...\n"
+    } else {
+        b"\nforce-quitting (recovery resumes on the next start)\n"
+    };
+    unsafe {
+        libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+        if n >= FORCE_QUIT_AFTER {
+            libc::_exit(130);
+        }
+    }
 }
 
 fn install_signal_handlers() {
-    // Safety: installing an async-signal-safe handler that only stores an
-    // atomic flag.
+    // Safety: installing an async-signal-safe handler (atomic add + write +
+    // _exit only).
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -83,6 +112,7 @@ pub fn cmd_start(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
+    allow_degraded: bool,
 ) -> Result<()> {
     // Refuse a SECOND daemon for a pool that is already being served. A live
     // daemon holds the member disks open read-write; a second `start` would
@@ -103,7 +133,7 @@ pub fn cmd_start(
     }
 
     let devices = locate_pool_devices(pool, devices, scan_dir)?;
-    let boot = coordinator::spawn(devices)?;
+    let boot = coordinator::spawn(devices, allow_degraded)?;
     if boot.meta.array_name != pool {
         // Explicit --device paths can point anywhere; keep pool addressing
         // honest (the socket convention keys off the name).
@@ -215,7 +245,7 @@ pub fn cmd_start(
                 return Err(e);
             }
             None => {
-                if SIGNALLED.load(Ordering::Relaxed) || stop_requested.load(Ordering::Relaxed) {
+                if signalled() || stop_requested.load(Ordering::Relaxed) {
                     if let Some(r) = reporter.as_mut() {
                         r.finish();
                     }
@@ -279,11 +309,16 @@ pub fn cmd_start(
         })
         .collect();
 
-    while !SIGNALLED.load(Ordering::Relaxed) && !stop_requested.load(Ordering::Relaxed) {
+    while !signalled() && !stop_requested.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    println!("stopping...");
+    // `ArrayHandle::stop` does two unbounded thread joins that wait for
+    // in-flight IO to drain, which a dead/failed member can make slow — so say
+    // so up front. The stop stays force-quittable: another Ctrl-C hard-exits
+    // (see `on_signal`), and unsettled regions recover on the next start. Each
+    // teardown phase logs at info (`RUST_LOG=info`) to pinpoint a slow stop.
+    println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
     server.shutdown()?;
     handle.stop()?;
     let _ = std::fs::remove_file(&socket);
