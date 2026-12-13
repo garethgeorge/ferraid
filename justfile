@@ -88,5 +88,9 @@ fuzz-canary-2pc:
 fuzz-canary-offarray-intent:
     cargo test -p ferraid-sim --release --features canary-offarray-fail-parity-on-intent-eio --test fuzz_canary_offarray_intent
 
-# Run all 7 falsifiability canaries in release mode.
-fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config fuzz-canary-2pc fuzz-canary-offarray-intent
+# Proves stale-parity epoch coverage catches skipping parity_epoch fencing/matching on degraded R/W boot.
+fuzz-canary-stale-epoch:
+    cargo test -p ferraid-sim --release --features canary-stale-parity-epoch --test fuzz_canary_stale_epoch
+
+# Run all 8 falsifiability canaries in release mode.
+fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config fuzz-canary-2pc fuzz-canary-offarray-intent fuzz-canary-stale-epoch
