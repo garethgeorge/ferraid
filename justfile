@@ -80,5 +80,13 @@ fuzz-canary-rebuild-clear:
 fuzz-canary-config:
     cargo test -p ferraid-sim --release --features canary-config-reuse-seqno --test fuzz_canary_config
 
-# Run all 5 falsifiability canaries in release mode.
-fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config
+# Proves 2PC ConfigMirror fuzz coverage catches skipping Phase-1 Tentative prepare.
+fuzz-canary-2pc:
+    cargo test -p ferraid-sim --release --features canary-2pc-skip-prepare --test fuzz_canary_2pc
+
+# Proves OffArray intent resilience coverage catches falsely failing a healthy parity HDD on off-array EIO.
+fuzz-canary-offarray-intent:
+    cargo test -p ferraid-sim --release --features canary-offarray-fail-parity-on-intent-eio --test fuzz_canary_offarray_intent
+
+# Run all 7 falsifiability canaries in release mode.
+fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config fuzz-canary-2pc fuzz-canary-offarray-intent

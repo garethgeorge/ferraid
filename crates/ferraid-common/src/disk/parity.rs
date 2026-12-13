@@ -185,6 +185,12 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
                     self.disk.record_io_error(e, true);
                 }
                 IntentLocation::OffArray => {
+                    // CANARY: erroneously propagate off-array intent EIO to the
+                    // parity disk itself, falsely failing a healthy parity HDD.
+                    // Never ships enabled.
+                    #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
+                    self.disk.record_io_error(e, true);
+
                     if !self.intent_degraded.replace(true) {
                         log::warn!(
                             "parity disk {:?} off-array intent log IO error ({e}); \
