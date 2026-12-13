@@ -4,6 +4,7 @@ members = [
     "crates/ferraid-common",
     "crates/ferraid-sim",
     "crates/ferraid-test",
+    "crates/ferraid-web",
 ]
 # Host-buildable crates: bare `cargo build/test` on macOS covers these;
 # VM recipes use --workspace for the Linux-only crates.
