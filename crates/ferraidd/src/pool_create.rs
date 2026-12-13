@@ -15,6 +15,7 @@
 //! `recover()`, which performs the initial parity sync using the ordinary
 //! dirty-region machinery (create itself stays fast).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -22,7 +23,7 @@ use ferraid_common::blockdev::BlockDev;
 use ferraid_common::file_dev::FileDev;
 use ferraid_common::layout::ArrayLayout;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry};
+use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry, probe_anchor};
 
 use crate::member_format::{
     data_geometry, format_parity_intent, generate_guid, intent_params, parity_geometry,
@@ -69,6 +70,22 @@ pub fn format_pool(
 ) -> Result<FormatReport> {
     anyhow::ensure!(!data.is_empty(), "at least one data disk is required");
     anyhow::ensure!(!parity.is_empty(), "at least one parity disk is required");
+
+    // Reject duplicate devices across `--data` and `--parity` (resolved to
+    // canonical paths so symlinks to the same backing device are caught too).
+    let mut seen_devs: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in data.iter().chain(parity.iter()) {
+        let canon = std::fs::canonicalize(path)
+            .with_context(|| format!("resolve device path {}", path.display()))?;
+        if !seen_devs.insert(canon.clone()) {
+            bail!(
+                "duplicate device {} (resolves to {}): each member must be a distinct device",
+                path.display(),
+                canon.display()
+            );
+        }
+    }
+
     let layout = ArrayLayout::new(
         granule_size,
         region_size,
@@ -93,8 +110,19 @@ pub fn format_pool(
     // written here.
     let mut preps: Vec<Prep> = Vec::with_capacity(data.len() + parity.len());
     for (i, path) in data.iter().enumerate() {
-        let dev = FileDev::open(path, true)
+        let dev = open_locked_file(path)
             .with_context(|| format!("open data disk d{i} ({})", path.display()))?;
+        if let Some(anchor) = smol::block_on(probe_anchor(&dev))
+            .map_err(|e| anyhow::anyhow!("probe data disk d{i} ({}): {e}", path.display()))?
+        {
+            bail!(
+                "data disk d{i} ({}) already carries a ferraid member anchor \
+                 (array {}, disk {}); refusing to overwrite it",
+                path.display(),
+                anchor.array_guid,
+                anchor.disk_guid
+            );
+        }
         let geom = data_geometry(dev.len_bytes()).map_err(|e| {
             anyhow::anyhow!(
                 "data disk d{i} ({}): {e} (needs > {} bytes for its tail metadata reserve)",
@@ -119,8 +147,19 @@ pub fn format_pool(
     let region_count = iparams.region_count();
 
     for (j, path) in parity.iter().enumerate() {
-        let dev = FileDev::open(path, true)
+        let dev = open_locked_file(path)
             .with_context(|| format!("open parity disk p{j} ({})", path.display()))?;
+        if let Some(anchor) = smol::block_on(probe_anchor(&dev))
+            .map_err(|e| anyhow::anyhow!("probe parity disk p{j} ({}): {e}", path.display()))?
+        {
+            bail!(
+                "parity disk p{j} ({}) already carries a ferraid member anchor \
+                 (array {}, disk {}); refusing to overwrite it",
+                path.display(),
+                anchor.array_guid,
+                anchor.disk_guid
+            );
+        }
         let geom = parity_geometry(dev.len_bytes(), region_size)
             .map_err(|e| anyhow::anyhow!("parity disk p{j} ({}): {e}", path.display()))?;
         if geom.usable() < parity_cover {
@@ -214,6 +253,19 @@ pub fn format_pool(
         disks: report_disks,
         parity_cover,
         regions_to_sync: region_count,
+    })
+}
+
+fn open_locked_file(path: &std::path::Path) -> Result<FileDev> {
+    FileDev::open_locked(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            anyhow::anyhow!(
+                "device {} is locked by another running ferraid process",
+                path.display()
+            )
+        } else {
+            anyhow::Error::from(e)
+        }
     })
 }
 
@@ -388,6 +440,91 @@ mod tests {
         };
         assert!(
             format!("{err:#}").contains("belongs to array"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn create_rejects_existing_anchor() {
+        let dir = TmpDir::new("existinganchor");
+        let (data, parity) = setup(&dir);
+        format_pool("first", &data, &parity, GRANULE, REGION).unwrap();
+
+        // Re-running create on the same disks must refuse instead of clobbering.
+        let err = format_pool("second", &data, &parity, GRANULE, REGION).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already carries a ferraid member anchor"),
+            "got: {err:#}"
+        );
+
+        // Even a single anchored disk mixed with fresh disks must be rejected.
+        let fresh_d0 = dir.join("fresh_d0.img");
+        let fresh_p0 = dir.join("fresh_p0.img");
+        make_disk(&fresh_d0, DATA_LEN);
+        make_disk(&fresh_p0, PARITY_LEN);
+        let err = format_pool(
+            "mixed",
+            &[fresh_d0.clone(), data[1].clone()],
+            std::slice::from_ref(&fresh_p0),
+            GRANULE,
+            REGION,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already carries a ferraid member anchor"),
+            "got: {err:#}"
+        );
+        // Same check when the parity disk already carries an anchor.
+        let err = format_pool(
+            "mixed-p",
+            &[fresh_d0],
+            &[parity[0].clone()],
+            GRANULE,
+            REGION,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already carries a ferraid member anchor"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn create_rejects_duplicate_devices() {
+        let dir = TmpDir::new("dupdev");
+        let (data, parity) = setup(&dir);
+        // Duplicate within --data (via symlink resolving to the same file).
+        let link = dir.join("data0_link.img");
+        std::os::unix::fs::symlink(&data[0], &link).unwrap();
+        let err =
+            format_pool("dup-d", &[data[0].clone(), link], &parity, GRANULE, REGION).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate device"),
+            "got: {err:#}"
+        );
+        // Same device passed as both --data and --parity.
+        let err = format_pool(
+            "dup-dp",
+            &[data[0].clone()],
+            &[data[0].clone()],
+            GRANULE,
+            REGION,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate device"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn create_rejects_flock_locked_device() {
+        let dir = TmpDir::new("flocked");
+        let (data, parity) = setup(&dir);
+        let _held = FileDev::open_locked(&data[0]).unwrap();
+        let err = format_pool("locked", &data, &parity, GRANULE, REGION).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("locked by another running ferraid process"),
             "got: {err:#}"
         );
     }

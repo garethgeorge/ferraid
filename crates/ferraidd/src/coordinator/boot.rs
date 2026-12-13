@@ -39,9 +39,14 @@ use crate::uring_dev::{UringDev, UringReactor};
 pub struct CoordinatorBoot {
     pub handle: CoordHandle,
     pub join: std::thread::JoinHandle<Result<()>>,
-    /// vdev sizes = each data member's USABLE length (below its tail
-    /// metadata reserve), in `DiskRef::Data` order.
+    /// vdev sizes = each data member's logical USABLE length (clamped to its
+    /// recorded `MemberMeta.geom.usable()` so larger spares never silently
+    /// grow a vdev or `parity_cover`), in `DiskRef::Data` order.
     pub vdev_sizes: Vec<u64>,
+    /// Effective logical IO alignment per data vdev (`max(vdev_align,
+    /// max_parity_align)`), in `DiskRef::Data` order — advertised via ublk
+    /// `logical_bs_shift` so 4Kn / mixed block-size backing disks work cleanly.
+    pub vdev_io_aligns: Vec<u32>,
     /// Data member names from the config, matching `vdev_sizes`.
     pub vdev_names: Vec<String>,
     /// The adopted config document.
@@ -58,6 +63,7 @@ pub struct CoordinatorBoot {
 /// service loop is about to start (recovery still pending).
 pub(super) struct AssembledInfo {
     pub(super) vdev_sizes: Vec<u64>,
+    pub(super) vdev_io_aligns: Vec<u32>,
     pub(super) vdev_names: Vec<String>,
     pub(super) meta: ArrayMeta,
     pub(super) seqno: u64,
@@ -108,6 +114,7 @@ pub(super) struct BootAssembly {
     pub(super) mirror: ConfigMirror<UringDev>,
     pub(super) fanout: BTreeMap<Guid, (UringDev, MetaGeometry)>,
     pub(super) dev_paths: BTreeMap<Guid, String>,
+    pub(super) dev_inodes: BTreeMap<Guid, (u64, u64)>,
     pub(super) iparams: IntentParams,
     /// Parity cover in bytes: every parity member's usable prefix must be at
     /// least this (the replace pre-validation's size requirement for a
@@ -137,13 +144,23 @@ pub(super) fn assemble_core(
     let array_guid = meta.array_guid;
     let uuid = array_guid.uuid16();
 
-    // Data members: the vdev exposes the USABLE prefix (below the tail
-    // tail metadata reserve) through a zero-based window.
+    // Data members: expose the logical USABLE prefix clamped to the member's
+    // recorded `MemberMeta.geom.usable()`. A larger replacement spare still
+    // carries its tail config slots at `md.geom` (actual physical tail), while
+    // its exposed vdev size and `parity_cover` stay invariant across reboots.
     let mut data: Vec<Dev> = Vec::with_capacity(assembly.data.len());
     let mut vdev_names: Vec<String> = Vec::with_capacity(assembly.data.len());
     for md in &assembly.data {
+        let recorded_usable = md.member.geom.usable();
+        anyhow::ensure!(
+            md.geom.usable() >= recorded_usable,
+            "data member {} shrank below its recorded usable size ({} < {})",
+            md.member.name,
+            md.geom.usable(),
+            recorded_usable
+        );
         data.push(
-            WindowedDev::new(md.dev.clone(), 0, md.geom.usable())
+            WindowedDev::new(md.dev.clone(), 0, recorded_usable)
                 .map_err(|e| anyhow::anyhow!("window {}: {e}", md.member.name))?,
         );
         vdev_names.push(md.member.name.clone());
@@ -153,10 +170,13 @@ pub(super) fn assemble_core(
     // Parity members: the usable prefix is the parity member; the tail
     // window carries that disk's own write-intent log. Same UringDev handle
     // (cheap clone) — every byte of IO goes through the one ring.
+    // Skip opening/formatting intent logs for parity members that are ALREADY
+    // `Failed` (including inert stand-ins): zero IO reaches dead parity disks
+    // or `/tmp` stand-ins during boot.
     let parity_cover = layout.required_parity_len(vdev_sizes.iter().copied());
     let iparams = crate::member_format::intent_params(uuid, layout.region_size(), parity_cover);
     let mut parity: Vec<Dev> = Vec::with_capacity(assembly.parity.len());
-    let mut parity_meta: Vec<(UringDev, MetaGeometry, String)> =
+    let mut parity_meta: Vec<Option<(UringDev, MetaGeometry, String)>> =
         Vec::with_capacity(assembly.parity.len());
     for md in &assembly.parity {
         parity.push(
@@ -164,40 +184,47 @@ pub(super) fn assemble_core(
                 .parity_data(md.dev.clone())
                 .map_err(|e| anyhow::anyhow!("parity window {}: {e}", md.member.name))?,
         );
-        parity_meta.push((md.dev.clone(), md.geom, md.member.name.clone()));
+        if md.member.state == MemberState::Failed || md.standin {
+            log::warn!(
+                "holding parity member {} failed per the config{} — skipping intent-log IO",
+                md.member.name,
+                if md.standin { " (inert stand-in)" } else { "" }
+            );
+            parity_meta.push(None);
+        } else {
+            parity_meta.push(Some((md.dev.clone(), md.geom, md.member.name.clone())));
+        }
     }
 
-    // Open each parity disk's own intent log, or recreate it ALL-DIRTY when
-    // it is missing / damaged / geometry-stale (a torn offline `add`/`remove`
-    // — the staleness check lives inside `open_parity_intent` itself): that
-    // disk's parity is recovery-suspect in full, and the recover() below
-    // rebuilds it. This IO parks on the ring.
-    let intents: Vec<IntentLog<Dev>> = drive_to_completion(exe, reactor, {
+    // Open each live parity disk's own intent log, or recreate it ALL-DIRTY
+    // when it is missing / damaged / geometry-stale. Failed/stand-in parity
+    // slots stay `None` and start `Failed` in `ArrayCore`.
+    let intents: Vec<Option<IntentLog<Dev>>> = drive_to_completion(exe, reactor, {
         let iparams = iparams.clone();
         async move {
             let mut intents = Vec::with_capacity(parity_meta.len());
-            for (dev, geom, name) in parity_meta {
-                intents.push(
-                    crate::member_format::open_or_recreate_parity_intent(
-                        dev, &geom, &iparams, &name,
-                    )
-                    .await?,
-                );
+            for entry in parity_meta {
+                match entry {
+                    Some((dev, geom, name)) => {
+                        intents.push(Some(
+                            crate::member_format::open_or_recreate_parity_intent(
+                                dev, &geom, &iparams, &name,
+                            )
+                            .await?,
+                        ));
+                    }
+                    None => intents.push(None),
+                }
             }
             Ok::<_, anyhow::Error>(intents)
         }
     })??;
 
-    let core: Rc<Core> = ArrayCore::new(layout, data, parity, intents)
+    let core: Rc<Core> = ArrayCore::new_with_optional_intents(layout, data, parity, intents)
         .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
 
-    // Apply Failed states BEFORE recovery so the core never trusts (or writes)
-    // those members. A DATA member is failed here when it is a stand-in (the
-    // disk was absent — a degraded start) or the config marks it Failed
-    // (present but failed): degraded recovery reconstructs its regions from the
-    // survivors rather than reading it, and reads route through the degraded
-    // path. Without `--allow-degraded`, discovery already refused to assemble
-    // around a missing/failed data member, so this loop is a no-op then.
+    // Apply Failed/Absent states for data members BEFORE recovery (failed
+    // parity slots already started Failed via `new_with_optional_intents`).
     for (i, md) in assembly.data.iter().enumerate() {
         let dref = DiskRef::Data(i as u32);
         if md.standin {
@@ -210,8 +237,9 @@ pub(super) fn assemble_core(
             );
             core.mark_absent(dref);
         } else if md.member.state == MemberState::Failed {
-            // Present but config-failed: its device still holds frozen bytes,
-            // so recovery reads it; only reads route through reconstruction.
+            // Present but config-failed: its device may hold frozen bytes, so
+            // recovery attempts a direct read and falls back to reconstruction
+            // on fatal IO errors; live reads route through reconstruction.
             log::warn!(
                 "holding data member {} failed — reads reconstruct via parity; \
                  `replace`/`reattach` it to restore redundancy",
@@ -220,20 +248,20 @@ pub(super) fn assemble_core(
             core.fail_disk(dref);
         }
     }
-    // Parity members: a stand-in or config-Failed parity is held failed too.
+    // Idempotent backstop for parity members.
     for (j, md) in assembly.parity.iter().enumerate() {
-        if md.member.state == MemberState::Failed {
-            log::warn!(
-                "holding parity member {} failed per the config{}",
-                md.member.name,
-                if md.standin { " (inert stand-in)" } else { "" }
-            );
+        if md.member.state == MemberState::Failed || md.standin {
             core.fail_disk(DiskRef::Parity(j as u32));
         }
     }
 
-    // The live fan-out set (only Ok, real disks are ever written) and the
-    // member GUID -> device-path map, keyed by member GUID.
+    let vdev_io_aligns: Vec<u32> = (0..vdev_sizes.len())
+        .map(|i| core.vdev_io_align(i).unwrap_or(512))
+        .collect();
+
+    // The live fan-out set (only Ok, real disks are ever written), the
+    // member GUID -> device-path map, and the member GUID -> (st_dev, st_ino)
+    // map (for self-replace `flock` detection).
     let fanout: BTreeMap<Guid, (UringDev, MetaGeometry)> = assembly
         .data
         .iter()
@@ -248,9 +276,17 @@ pub(super) fn assemble_core(
         .chain(assembly.parity.iter())
         .map(|md| (md.member.guid, md.path.display().to_string()))
         .collect();
+    let dev_inodes: BTreeMap<Guid, (u64, u64)> = assembly
+        .data
+        .iter()
+        .chain(assembly.parity.iter())
+        .filter(|md| !md.standin)
+        .filter_map(|md| md.dev.dev_inode().map(|ino| (md.member.guid, ino)))
+        .collect();
 
     let info = AssembledInfo {
         vdev_sizes,
+        vdev_io_aligns,
         vdev_names,
         meta,
         seqno: assembly.seqno,
@@ -262,6 +298,7 @@ pub(super) fn assemble_core(
         mirror: assembly.mirror,
         fanout,
         dev_paths,
+        dev_inodes,
         iparams,
         parity_cover,
         // Scrub totals for the acceptance-time progress placeholder.
@@ -292,7 +329,15 @@ pub(crate) fn drive_to_completion<T: 'static>(
         }
         // Stalled: must be waiting on ring IO (ALL IO, intent-log metadata
         // included, goes through UringDev on this ring).
-        anyhow::ensure!(reactor.has_inflight(), "stalled with no in-flight IO");
-        reactor.submit_and_drain()?;
+        if !reactor.has_inflight() {
+            anyhow::bail!("stalled with no in-flight IO");
+        }
+        if let Err(e) = reactor.submit_and_drain() {
+            // Cancel and drain all in-flight SQEs BEFORE returning so `exe`
+            // never drops futures while kernel ops still reference their
+            // `AlignedBuf`s.
+            reactor.cancel_and_drain();
+            return Err(e);
+        }
     }
 }

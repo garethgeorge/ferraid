@@ -11,6 +11,7 @@
 //! `disks_failed` count live on the disk that produced the error.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use crate::array::DiskHealth;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
@@ -21,26 +22,22 @@ pub struct ManagedDisk<D: BlockDev> {
     /// This disk's identity (role + role-local index), used for failure
     /// logging and metric attribution.
     id: DiskRef,
-    /// RefCell so `replace_dev` can swap in a spare; only ever borrowed mutably
-    /// when the disk is Failed (no IO can be touching it).
-    dev: RefCell<D>,
-    len: u64,
+    /// `Rc`-wrapped device inside a `RefCell` so `replace_dev` can swap in a
+    /// spare without ever conflicting with in-flight IO: every async IO method
+    /// clones the `Rc` and drops the `RefCell` borrow BEFORE `.await`.
+    dev: RefCell<Rc<D>>,
+    len: Cell<u64>,
     health: Cell<DiskHealth>,
     metrics: Cell<DiskMetrics>,
 }
 
-// Holding the dev `Ref` across the await is deliberate and sound: everything
-// runs on one cooperative thread, shared borrows may overlap freely, and the
-// only `borrow_mut` (`replace_dev`) is gated on the disk being Failed — a state
-// in which no IO path touches the device.
-#[allow(clippy::await_holding_refcell_ref)]
 impl<D: BlockDev> ManagedDisk<D> {
     pub fn new(id: DiskRef, dev: D) -> Self {
         let len = dev.len_bytes();
         Self {
             id,
-            dev: RefCell::new(dev),
-            len,
+            dev: RefCell::new(Rc::new(dev)),
+            len: Cell::new(len),
             health: Cell::new(DiskHealth::Healthy),
             metrics: Cell::new(DiskMetrics::default()),
         }
@@ -53,7 +50,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// The disk's length in bytes (a device size, not a collection length).
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> u64 {
-        self.len
+        self.len.get()
     }
 
     pub fn health(&self) -> DiskHealth {
@@ -147,45 +144,58 @@ impl<D: BlockDev> ManagedDisk<D> {
         }
     }
 
+    /// Record a device IO error (bumping this disk's read/write error counter
+    /// and, if fatal, marking the disk `Failed`). Shared by `ManagedDisk`'s
+    /// own IO methods and by `ParityDiskManager`'s tail intent-log IO so all
+    /// IO to a physical disk shares one failure/metric boundary.
+    pub fn record_io_error(&self, err: &DevError, is_write: bool) {
+        self.bump(|m| {
+            if is_write {
+                m.write_errors += 1;
+            } else {
+                m.read_errors += 1;
+            }
+        });
+        if err.is_fatal() {
+            self.mark_failed(err);
+        }
+    }
+
     /// Apply the failure policy to an IO result: any error bumps this disk's
     /// error counter (`is_write` picks which — flush counts as a write); a
     /// fatal error ([`DevError::is_fatal`]) additionally marks this disk
     /// Failed before it propagates.
     fn fail_on_fatal(&self, res: DevResult<()>, is_write: bool) -> DevResult<()> {
         if let Err(e) = &res {
-            self.bump(|m| {
-                if is_write {
-                    m.write_errors += 1;
-                } else {
-                    m.read_errors += 1;
-                }
-            });
-            if e.is_fatal() {
-                self.mark_failed(e);
-            }
+            self.record_io_error(e, is_write);
         }
         res
     }
 
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let res = self.dev.borrow().read_at(off, buf).await;
+        let dev = self.dev.borrow().clone();
+        self.note_read();
+        let res = dev.read_at(off, buf).await;
         self.fail_on_fatal(res, false)
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        let res = self.dev.borrow().write_at(off, buf).await;
+        let dev = self.dev.borrow().clone();
+        self.note_write();
+        let res = dev.write_at(off, buf).await;
         self.fail_on_fatal(res, true)
     }
 
     pub async fn flush(&self) -> DevResult<()> {
-        let res = self.dev.borrow().flush().await;
+        let dev = self.dev.borrow().clone();
+        let res = dev.flush().await;
         self.fail_on_fatal(res, true)
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.
     pub async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let want = buf.len();
-        let avail = self.len.saturating_sub(off).min(want as u64) as usize;
+        let avail = self.len.get().saturating_sub(off).min(want as u64) as usize;
         if avail == want {
             return self.read_at(off, buf).await;
         }
@@ -199,9 +209,15 @@ impl<D: BlockDev> ManagedDisk<D> {
         Ok(())
     }
 
-    /// Swap in a fresh device. The caller guarantees the disk is Failed (so no
-    /// IO holds a borrow); it is responsible for the subsequent `set_health`.
+    /// Swap in a fresh device. Infallible because no IO method holds a
+    /// `RefCell` borrow across `.await` (in-flight ops hold their own `Rc`
+    /// clone of the old device). For parity members, updates the cached length
+    /// to the replacement's length; data members keep their fixed logical vdev
+    /// length. The caller is responsible for the subsequent `set_health`.
     pub fn replace_dev(&self, new: D) {
-        *self.dev.borrow_mut() = new;
+        if matches!(self.id, DiskRef::Parity(_)) {
+            self.len.set(new.len_bytes());
+        }
+        *self.dev.borrow_mut() = Rc::new(new);
     }
 }

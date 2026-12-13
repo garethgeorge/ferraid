@@ -34,3 +34,6 @@ canary-skip-intent = []
 # acked). Only observable when a write actually fails, so it is caught only by
 # the fault-injection fuzz phase — the falsifiability proof for that coverage.
 canary-ignore-write-error = []
+# Skips the pre-clear whole-device flush in `ArrayCore::clear_idle`. Deliberate
+# write-hole bug for proving `clear_idle` fuzz coverage is falsifiable.
+canary-clear-idle-no-flush = []

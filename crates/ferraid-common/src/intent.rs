@@ -123,9 +123,26 @@ const fn bits_len(region_count: u64) -> usize {
     region_count.div_ceil(8) as usize
 }
 
-/// Minimum device length to hold header + all bitmap pairs.
+/// Checked minimum device length to hold header + all bitmap pairs. Returns
+/// `None` if `region_count` would overflow `u64` byte arithmetic.
+pub const fn checked_device_len_required(region_count: u64) -> Option<u64> {
+    let pairs = num_pairs(region_count);
+    let Some(two_pairs) = pairs.checked_mul(2) else {
+        return None;
+    };
+    let Some(pages) = two_pairs.checked_add(2) else {
+        return None;
+    };
+    pages.checked_mul(PAGE_SIZE as u64)
+}
+
+/// Minimum device length to hold header + all bitmap pairs (saturates to
+/// `u64::MAX` on overflow so bounds comparisons safely fail `DeviceTooSmall`).
 pub const fn device_len_required(region_count: u64) -> u64 {
-    (2 + 2 * num_pairs(region_count)) * PAGE_SIZE as u64
+    match checked_device_len_required(region_count) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
 }
 
 /// Device page number of header slot `slot` (0 = A, 1 = B).
@@ -461,16 +478,22 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
     let mut max_epoch = hdr.epoch;
     let uuid = hdr.uuid;
     let region_count = hdr.region_count;
-    if region_count == 0 || hdr.region_size == 0 {
+    if region_count == 0
+        || hdr.region_size == 0
+        || region_count.checked_mul(hdr.region_size).is_none()
+    {
         return Err(IntentError::CorruptHeader);
     }
-    if dev.len_bytes() < device_len_required(region_count) {
+    let req_len = checked_device_len_required(region_count).ok_or(IntentError::CorruptHeader)?;
+    if dev.len_bytes() < req_len {
         return Err(IntentError::DeviceTooSmall);
     }
 
     let np = num_pairs(region_count);
-    let mut bits = vec![0u8; bits_len(region_count)];
-    let mut pair_live = vec![0u8; np as usize];
+    let blen = usize::try_from(region_count.div_ceil(8)).map_err(|_| IntentError::CorruptHeader)?;
+    let np_usize = usize::try_from(np).map_err(|_| IntentError::CorruptHeader)?;
+    let mut bits = vec![0u8; blen];
+    let mut pair_live = vec![0u8; np_usize];
     let mut invalid_pairs = 0u64;
 
     for k in 0..np {
@@ -600,10 +623,18 @@ impl<D: BlockDev> IntentLog<D> {
     /// both A/B slots written for every page, then flushed.
     pub async fn create(dev: D, params: IntentParams) -> Result<Self, IntentError> {
         check_alignment(&dev)?;
-        if params.region_count == 0 || params.region_size == 0 {
+        if params.region_count == 0
+            || params.region_size == 0
+            || params
+                .region_count
+                .checked_mul(params.region_size)
+                .is_none()
+        {
             return Err(IntentError::InvalidParams);
         }
-        if dev.len_bytes() < params.device_len_required() {
+        let req_len =
+            checked_device_len_required(params.region_count).ok_or(IntentError::InvalidParams)?;
+        if dev.len_bytes() < req_len {
             return Err(IntentError::DeviceTooSmall);
         }
 
@@ -1000,5 +1031,16 @@ mod tests {
         assert_eq!(pick_newer(None, None), None);
         // Tie -> slot A (unreachable with unique epochs, but defined).
         assert_eq!(pick_newer(Some(3), Some(3)), Some(0));
+    }
+
+    #[test]
+    fn checked_device_len_handles_extreme_region_counts() {
+        // Even at u64::MAX regions, 2*PAGE_SIZE / REGIONS_PER_PAGE < 1 so
+        // checked arithmetic computes the exact byte length without panicking
+        // or wrapping.
+        let max_len = checked_device_len_required(u64::MAX).expect("exact u64 length");
+        assert_eq!(device_len_required(u64::MAX), max_len);
+        assert!(max_len > (1u64 << 60));
+        assert_eq!(checked_device_len_required(1), Some(4 * PAGE_SIZE as u64));
     }
 }

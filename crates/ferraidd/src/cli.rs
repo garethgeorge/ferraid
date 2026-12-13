@@ -281,13 +281,13 @@ fn dispatch_unit(cli: Cli) -> Result<()> {
         Command::Status {
             pool: _,
             scan_dir,
+            socket,
             json,
-            ..
         } => {
             // A named pool was already routed in `dispatch`; only the
             // offline listing reaches here.
             anyhow::ensure!(!json, "--json requires a pool name");
-            crate::cli_control::cmd_status_offline(scan_dir)
+            crate::cli_control::cmd_status_offline(scan_dir, socket)
         }
         Command::Fail { pool, disk, socket } => {
             crate::cli_control::cmd_fail(&resolve_socket(&pool, socket), &disk)

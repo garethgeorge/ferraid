@@ -101,7 +101,7 @@ pub fn serve(
 
     let thread = {
         let stop = stop.clone();
-        std::thread::spawn(move || accept_loop(listener, &stop, handler.as_ref()))
+        std::thread::spawn(move || accept_loop(listener, &stop, handler))
     };
 
     Ok(IpcServer {
@@ -157,18 +157,21 @@ fn socket_is_live(path: &Path) -> bool {
 }
 
 /// Poll `accept` (the listener is nonblocking) until the shutdown flag is set,
-/// handling one connection at a time.
-fn accept_loop(
-    listener: UnixListener,
-    stop: &AtomicBool,
-    handler: &(impl Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static),
-) {
+/// dispatching each accepted connection onto its own short-lived thread so a
+/// stalled client or a slow admin RPC never freezes `Ping`/`Status`/`Stop`.
+fn accept_loop<F>(listener: UnixListener, stop: &AtomicBool, handler: Arc<F>)
+where
+    F: Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static,
+{
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                if let Err(e) = handle_conn(stream, handler) {
-                    log::warn!("ipc connection error: {e:#}");
-                }
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_conn(stream, handler.as_ref()) {
+                        log::warn!("ipc connection error: {e:#}");
+                    }
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL);

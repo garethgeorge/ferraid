@@ -14,31 +14,42 @@
 
 use std::cell::RefCell;
 use std::ops::{Deref, Range};
+use std::rc::Rc;
 
 use crate::bitset::Bitset;
-use crate::blockdev::BlockDev;
+use crate::blockdev::{BlockDev, DevError};
 use crate::disk::ManagedDisk;
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 
 pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
     disk: ManagedDisk<D>,
-    /// This disk's own write-intent log. `RefCell` so `replace_log` can swap in
-    /// a fresh log during replace; the only `borrow_mut` is that swap, gated on
-    /// the disk being Failed and using `try_borrow_mut` (an in-flight mark on
-    /// the dying disk surfaces as a retryable error, never a panic).
-    intent: RefCell<IntentLog<M>>,
+    /// This disk's own write-intent log, `Rc`-wrapped inside a `RefCell` so
+    /// every async intent method clones the `Rc` and drops the `RefCell`
+    /// borrow BEFORE `.await` — `replace_log` is therefore infallible and no
+    /// borrow ever crosses a suspension point. `None` is only used for parity
+    /// slots booted already `Failed` (avoiding IO to dead disks or stand-ins).
+    intent: RefCell<Option<Rc<IntentLog<M>>>>,
 }
 
-// The intent `Ref` is held across awaits in the mark/clear methods: the same
-// single-threaded cooperative soundness argument as `ManagedDisk::dev` (the
-// only `borrow_mut`, `replace_log`, is gated Failed + `try_borrow_mut`).
-#[allow(clippy::await_holding_refcell_ref)]
 impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     pub fn new(id: DiskRef, dev: D, intent: IntentLog<M>) -> Self {
         Self {
             disk: ManagedDisk::new(id, dev),
-            intent: RefCell::new(intent),
+            intent: RefCell::new(Some(Rc::new(intent))),
+        }
+    }
+
+    /// Construct a parity slot with NO opened intent log (used for parity
+    /// members that are already `Failed` at boot — including dead drives and
+    /// inert stand-ins — so boot issues zero IO to them). Starts `Failed`
+    /// immediately so no IO path can touch it until replaced.
+    pub fn new_failed_without_intent(id: DiskRef, dev: D) -> Self {
+        let disk = ManagedDisk::new(id, dev);
+        disk.fail();
+        Self {
+            disk,
+            intent: RefCell::new(None),
         }
     }
 
@@ -55,46 +66,75 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     // ---- intent-log façade ------------------------------------------------
 
     pub fn region_count(&self) -> u64 {
-        self.intent.borrow().params().region_count()
+        self.intent
+            .borrow()
+            .as_ref()
+            .map_or(0, |l| l.params().region_count())
     }
 
     pub fn was_clean_shutdown(&self) -> bool {
-        self.intent.borrow().was_clean_shutdown()
+        self.intent
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| l.was_clean_shutdown())
     }
 
     pub fn is_dirty(&self, region: u64) -> bool {
-        self.intent.borrow().is_dirty(region)
+        self.intent
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| l.is_dirty(region))
     }
 
     pub fn dirty_regions(&self) -> Vec<u64> {
-        self.intent.borrow().dirty_regions()
+        self.intent
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.dirty_regions())
     }
 
     pub fn union_dirty_into(&self, acc: &mut Bitset) {
-        self.intent.borrow().union_dirty_into(acc)
+        if let Some(log) = self.intent.borrow().as_ref() {
+            log.union_dirty_into(acc);
+        }
+    }
+
+    fn classify_intent_result(&self, res: Result<(), IntentError>) -> Result<(), IntentError> {
+        if let Err(IntentError::Dev(e)) = &res {
+            self.disk.record_io_error(e, true);
+        }
+        res
     }
 
     pub async fn mark_dirty(&self, regions: Range<u64>) -> Result<(), IntentError> {
-        self.intent.borrow().mark_dirty(regions).await
+        let Some(log) = self.intent.borrow().clone() else {
+            return Err(IntentError::Dev(DevError::Dead));
+        };
+        let res = log.mark_dirty(regions).await;
+        self.classify_intent_result(res)
     }
 
     pub async fn clear_dirty(&self, regions: &[u64]) -> Result<(), IntentError> {
-        self.intent.borrow().clear_dirty(regions).await
+        let Some(log) = self.intent.borrow().clone() else {
+            return Err(IntentError::Dev(DevError::Dead));
+        };
+        let res = log.clear_dirty(regions).await;
+        self.classify_intent_result(res)
     }
 
     pub async fn set_clean_shutdown(&self) -> Result<(), IntentError> {
-        self.intent.borrow().set_clean_shutdown().await
+        let Some(log) = self.intent.borrow().clone() else {
+            return Err(IntentError::Dev(DevError::Dead));
+        };
+        let res = log.set_clean_shutdown().await;
+        self.classify_intent_result(res)
     }
 
-    /// Swap in a fresh intent log during parity replace. Returns `false`
-    /// (retryable) if an in-flight mark on the dying disk still holds the
-    /// borrow; `true` once the swap is done.
+    /// Swap in a fresh intent log during parity replace. Always succeeds
+    /// because no async intent method holds a `RefCell` borrow across `.await`.
     #[must_use]
     pub fn replace_log(&self, new: IntentLog<M>) -> bool {
-        let Ok(mut slot) = self.intent.try_borrow_mut() else {
-            return false;
-        };
-        *slot = new;
+        *self.intent.borrow_mut() = Some(Rc::new(new));
         true
     }
 }

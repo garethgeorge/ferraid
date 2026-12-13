@@ -27,6 +27,27 @@ use ferraid_common::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use io_uring::{IoUring, opcode, types};
 
 const DOORBELL_USER_DATA: u64 = u64::MAX;
+const CANCEL_USER_DATA: u64 = u64::MAX - 1;
+
+fn submit_retry_eintr(ring: &IoUring) -> std::io::Result<usize> {
+    loop {
+        match ring.submit() {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn submit_and_wait_retry_eintr(ring: &IoUring, want: usize) -> std::io::Result<usize> {
+    loop {
+        match ring.submit_and_wait(want) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 enum OpSlot {
     /// In flight; waker parked when the future has been polled.
@@ -51,7 +72,7 @@ impl ReactorInner {
         // the coordinator for the reactor's lifetime.
         unsafe {
             if self.ring.submission().push(&sqe).is_err() {
-                self.ring.submit().context("submit to drain sq")?;
+                submit_retry_eintr(&self.ring).context("submit to drain sq")?;
                 self.ring
                     .submission()
                     .push(&sqe)
@@ -105,17 +126,22 @@ impl UringReactor {
     pub fn submit_and_drain(&self) -> Result<bool> {
         {
             let mut inner = self.inner.borrow_mut();
-            inner.ring.submit_and_wait(1).context("submit_and_wait")?;
+            submit_and_wait_retry_eintr(&inner.ring, 1).context("submit_and_wait")?;
             let cqes: Vec<(u64, i32)> = inner
                 .ring
                 .completion()
                 .map(|c| (c.user_data(), c.result()))
                 .collect();
             for (user_data, res) in cqes {
-                if user_data == DOORBELL_USER_DATA {
-                    anyhow::ensure!(res == 8, "doorbell read failed: {res}");
-                    inner.doorbell_fired = true;
+                if user_data == CANCEL_USER_DATA {
                     continue;
+                }
+                if user_data == DOORBELL_USER_DATA {
+                    if res == 8 || res == -libc::EINTR {
+                        inner.doorbell_fired = true;
+                        continue;
+                    }
+                    anyhow::bail!("doorbell read failed: {res}");
                 }
                 let slot = user_data as usize;
                 match inner.ops[slot].take() {
@@ -141,6 +167,60 @@ impl UringReactor {
     pub fn has_inflight(&self) -> bool {
         let inner = self.inner.borrow();
         inner.ops.iter().filter(|s| s.is_some()).count() > 0
+    }
+
+    /// Cancel every in-flight op on the ring and drain all CQEs until the ring
+    /// is quiescent. Called on early error teardown (e.g. `drive_to_completion`
+    /// error paths) BEFORE dropping futures so the kernel never writes into
+    /// freed `AlignedBuf`s.
+    pub fn cancel_and_drain(&self) {
+        let mut inner = self.inner.borrow_mut();
+        let mut to_cancel = Vec::new();
+        let mut to_free = Vec::new();
+        for (slot, entry) in inner.ops.iter_mut().enumerate() {
+            match entry {
+                Some(OpSlot::Submitted(_)) => {
+                    *entry = Some(OpSlot::Orphaned);
+                    to_cancel.push(slot);
+                }
+                Some(OpSlot::Done(_)) => {
+                    *entry = None;
+                    to_free.push(slot);
+                }
+                Some(OpSlot::Orphaned) => to_cancel.push(slot),
+                None => {}
+            }
+        }
+        inner.free.extend(to_free);
+        for slot in to_cancel {
+            let sqe = opcode::AsyncCancel::new(slot as u64)
+                .build()
+                .user_data(CANCEL_USER_DATA);
+            if let Err(e) = inner.push_sqe(sqe) {
+                log::warn!("failed to push AsyncCancel for slot {slot}: {e}");
+            }
+        }
+        while inner.ops.iter().any(|s| s.is_some()) {
+            if let Err(e) = submit_and_wait_retry_eintr(&inner.ring, 1) {
+                log::error!("cancel_and_drain submit_and_wait failed: {e}");
+                break;
+            }
+            let cqes: Vec<(u64, i32)> = inner
+                .ring
+                .completion()
+                .map(|c| (c.user_data(), c.result()))
+                .collect();
+            for (user_data, _res) in cqes {
+                if user_data == DOORBELL_USER_DATA || user_data == CANCEL_USER_DATA {
+                    continue;
+                }
+                let slot = user_data as usize;
+                if slot < inner.ops.len() {
+                    inner.ops[slot] = None;
+                    inner.free.push(slot);
+                }
+            }
+        }
     }
 
     fn submit_op(&self, sqe_for_slot: impl FnOnce(u64) -> io_uring::squeue::Entry) -> OpFuture {
@@ -222,15 +302,34 @@ pub struct UringDev {
 }
 
 impl UringDev {
-    /// Open `path` read-write. Sizing follows the pass-through rules:
-    /// regular file length (512-truncated) or BLKGETSIZE64; alignment 512
-    /// for files, the logical block size for block devices.
+    /// Open `path` read-write and acquire a non-blocking exclusive `flock`
+    /// (`LOCK_EX | LOCK_NB`) so two ferraid processes (daemon or offline CLI)
+    /// cannot concurrently modify the same member device regardless of
+    /// `--socket`. Sizing follows the pass-through rules: regular file length
+    /// (512-truncated) or BLKGETSIZE64; alignment 512 for files, logical block
+    /// size for block devices.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
+        Self::open_with_lock(path, reactor, true)
+    }
+
+    /// Open `path` read-write WITHOUT acquiring `flock`. Used ONLY for
+    /// self-replace (`reattach` / replacing a failed member onto its own
+    /// already-opened device) where this very process already owns the
+    /// exclusive lock on the old fd; the caller re-acquires `flock` once the
+    /// old fd is swapped out and dropped.
+    pub fn open_unlocked(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
+        Self::open_with_lock(path, reactor, false)
+    }
+
+    fn open_with_lock(path: &std::path::Path, reactor: UringReactor, lock: bool) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
+        if lock {
+            flock_exclusive(&file, path)?;
+        }
         let geo = crate::passthrough::backing_geometry(&file)?;
         Ok(Self {
             reactor,
@@ -240,21 +339,51 @@ impl UringDev {
         })
     }
 
+    /// Acquire a non-blocking exclusive `flock` on this open handle (used
+    /// after self-replace drops the old fd).
+    pub fn try_lock_exclusive(&self, label: &str) -> Result<()> {
+        flock_exclusive(&self.file, std::path::Path::new(label))
+    }
+
+    /// `(st_dev, st_ino)` identity of the underlying open file/device, used to
+    /// detect self-replace (`reattach`) reliably even across symlinks.
+    pub fn dev_inode(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let md = self.file.metadata().ok()?;
+        Some((md.dev(), md.ino()))
+    }
+
     fn fd(&self) -> i32 {
         self.file.as_raw_fd()
     }
 
     fn check(&self, off: u64, len: usize) -> DevResult<()> {
         let a = self.io_align as u64;
-        if len == 0
-            || !off.is_multiple_of(a)
-            || !(len as u64).is_multiple_of(a)
-            || off + len as u64 > self.len
-        {
+        if len == 0 || u32::try_from(len).is_err() {
+            return Err(DevError::InvalidRange);
+        }
+        let end = off.checked_add(len as u64).ok_or(DevError::InvalidRange)?;
+        if !off.is_multiple_of(a) || !(len as u64).is_multiple_of(a) || end > self.len {
             return Err(DevError::InvalidRange);
         }
         Ok(())
     }
+}
+
+fn flock_exclusive(file: &File, path: &std::path::Path) -> Result<()> {
+    // Safety: standard flock(2) on our own valid fd.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            anyhow::bail!(
+                "device {} is locked by another running ferraid process",
+                path.display()
+            );
+        }
+        return Err(err).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok(())
 }
 
 fn map_res(res: i32, want: usize) -> DevResult<()> {

@@ -84,11 +84,18 @@ pub struct MemberStatus {
 }
 
 /// One in-flight background operation: the core's typed progress plus how
-/// long it has been running (daemon-stamped — the core has no wall clock).
+/// long it has been running (daemon-stamped — the core has no wall clock) and
+/// optional live counters from the in-flight core report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpProgress {
     pub progress: Progress,
     pub elapsed_ms: u64,
+    /// In-flight parity repairs observed so far (scrub ops only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_parity: Option<u64>,
+    /// In-flight survivor read errors observed so far (rebuild ops only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_errors: Option<u64>,
 }
 
 /// Outcome of the most recently completed rebuild (from a replace or

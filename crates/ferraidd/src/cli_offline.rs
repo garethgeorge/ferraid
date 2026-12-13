@@ -113,7 +113,7 @@ pub fn cmd_remove(
     }
     if report.parity_resync {
         println!(
-            "NOTE: removing a data member changes the array geometry, so ALL parity is \
+            "NOTE: removing a member changes the array geometry, so ALL remaining parity is \
              now invalid. The next `start` runs a FULL parity resync before the pool \
              serves IO — expect it to take a while."
         );

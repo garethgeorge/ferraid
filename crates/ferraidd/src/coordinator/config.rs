@@ -21,12 +21,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use ferraid_common::config_store::ConfigMirror;
+use ferraid_common::async_mutex::AsyncMutex;
+use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::{ArrayMeta, Guid, MemberRole};
+use ferraid_common::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_common::meta_region::MetaGeometry;
-
-use ferraid_common::meta::MemberState;
 
 use crate::uring_dev::UringDev;
 
@@ -46,20 +45,20 @@ pub(crate) struct ConfigMember {
     pub(crate) dev_path: String,
 }
 
-/// The config mirror over the live member disks. Admin updates are kept
-/// single-flight without holding a `RefCell` borrow across an await: an
-/// updater TAKES the mirror out of the cell, awaits the commit, and puts it
-/// back (concurrent updates get a retryable error — admin verbs are rare).
+/// The config mirror over the live member disks, serialized across concurrent
+/// admin/reconciler tasks via [`AsyncMutex`] and taken out of its `RefCell`
+/// during the await so no borrow ever crosses a suspension point.
 type Mirror = ConfigMirror<UringDev>;
 
 pub(crate) struct ConfigManager {
-    /// Single-flight commit discipline: an updater TAKES the mirror out,
-    /// awaits the commit, puts it back.
+    /// Serializes concurrent commits (`ReplaceJob`, `on_fail`,
+    /// `reconcile_failed_members`) so they queue cleanly instead of colliding
+    /// with a fail-fast error.
+    commit_lock: AsyncMutex,
+    /// Single-flight cell: inside `commit_lock`, the active updater TAKES the
+    /// mirror out, awaits the update, and puts it back.
     mirror: RefCell<Option<Mirror>>,
     /// Committed document + seqno, cached for lock-free `Status` reads.
-    /// Private: it exists only because the mirror is absent from its cell
-    /// mid-commit, so `current()`/`Status` cannot read the seqno/doc off the
-    /// mirror itself during an update.
     cache: RefCell<(ArrayMeta, u64)>,
     /// Live mirror fan-out set, keyed by member GUID. Handlers edit this (drop
     /// a failed disk, adopt a spare); every commit re-syncs the mirror's disk
@@ -67,6 +66,10 @@ pub(crate) struct ConfigManager {
     fanout: RefCell<BTreeMap<Guid, (UringDev, MetaGeometry)>>,
     /// Member GUID -> device path it was opened from, for `Status`.
     dev_paths: RefCell<BTreeMap<Guid, String>>,
+    /// Member GUID -> `(st_dev, st_ino)` of its open backing device, so
+    /// self-replace (`reattach` / replacing onto the member's own path) can
+    /// recognize our own process's `flock`.
+    dev_inodes: RefCell<BTreeMap<Guid, (u64, u64)>>,
 }
 
 impl ConfigManager {
@@ -76,45 +79,73 @@ impl ConfigManager {
         seqno: u64,
         fanout: BTreeMap<Guid, (UringDev, MetaGeometry)>,
         dev_paths: BTreeMap<Guid, String>,
+        dev_inodes: BTreeMap<Guid, (u64, u64)>,
     ) -> Self {
         Self {
+            commit_lock: AsyncMutex::new(),
             mirror: RefCell::new(Some(mirror)),
             cache: RefCell::new((doc, seqno)),
             fanout: RefCell::new(fanout),
             dev_paths: RefCell::new(dev_paths),
+            dev_inodes: RefCell::new(dev_inodes),
         }
     }
 
-    /// Commit one config edit through the mirror: take the mirror out of its
-    /// cell (single-flight), re-sync its disk fan-out from the live set, write
-    /// seqno+1 to every disk, refresh the doc cache, and put the mirror back.
+    /// Commit one config edit through the mirror: queue on `commit_lock`
+    /// (`AsyncMutex`), take the mirror out of its cell, re-sync its disk
+    /// fan-out from the live set, write the next monotonic seqno to every disk,
+    /// refresh the doc cache, and put the mirror back.
     ///
-    /// No `RefCell` borrow is held across the `.await`: the take/put pattern is
-    /// the mechanism, and it must be preserved precisely.
+    /// If a disk in the fan-out fails fatally mid-commit, that peer is pruned
+    /// from `fanout` and the commit retries on the remaining active disks with
+    /// a fresh monotonic seqno — so `ReplaceJob`'s completing commit succeeds
+    /// as long as at least one mirror disk survives.
     ///
-    /// NOT cancellation-safe: if a `commit` future is dropped mid-await, the
-    /// mirror is never put back in its cell and every later commit fails
-    /// "another config update is in flight" forever. That is currently
-    /// unreachable — commits run only inside detached, inflight-counted
-    /// coordinator tasks that are always polled to completion (the service
-    /// loop exits only once `inflight == 0`), never dropped mid-flight.
-    /// Revisit this before giving coordinator tasks timeouts or cancellation.
-    pub(crate) async fn commit(&self, edit: impl FnOnce(&mut ArrayMeta)) -> Result<u64, String> {
-        let Some(mut mirror) = self.mirror.borrow_mut().take() else {
-            return Err("another config update is in flight; retry".into());
-        };
-        let disks: Vec<(UringDev, MetaGeometry)> = self.fanout.borrow().values().cloned().collect();
-        mirror.set_disks(disks);
-        let res = mirror.update(edit).await;
-        let out = match res {
-            Ok(seqno) => {
-                *self.cache.borrow_mut() = (mirror.current(), seqno);
-                Ok(seqno)
+    /// No `RefCell` borrow is held across any `.await`.
+    pub(crate) async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
+        let _guard = self.commit_lock.lock().await;
+        loop {
+            let Some(mut mirror) = self.mirror.borrow_mut().take() else {
+                return Err("config mirror unavailable (internal error)".into());
+            };
+            let fanout_entries: Vec<(Guid, UringDev, MetaGeometry)> = self
+                .fanout
+                .borrow()
+                .iter()
+                .map(|(&g, (d, geom))| (g, d.clone(), *geom))
+                .collect();
+            if fanout_entries.is_empty() {
+                *self.mirror.borrow_mut() = Some(mirror);
+                return Err("config update failed: no active mirror disks remain".into());
             }
-            Err(e) => Err(format!("config update failed: {e}")),
-        };
-        *self.mirror.borrow_mut() = Some(mirror);
-        out
+            let disks: Vec<(UringDev, MetaGeometry)> = fanout_entries
+                .iter()
+                .map(|(_, d, geom)| (d.clone(), *geom))
+                .collect();
+            mirror.set_disks(disks);
+            let res = mirror.update_reporting_failed(|m| edit(m)).await;
+            match res {
+                Ok(seqno) => {
+                    *self.cache.borrow_mut() = (mirror.current(), seqno);
+                    *self.mirror.borrow_mut() = Some(mirror);
+                    return Ok(seqno);
+                }
+                Err((Some(idx), ConfigStoreError::Dev(e))) if e.is_fatal() => {
+                    let dead_guid = fanout_entries[idx].0;
+                    log::warn!(
+                        "config commit failed fatally on member {dead_guid}: {e}; \
+                         dropping it from mirror fan-out and retrying"
+                    );
+                    self.fanout.borrow_mut().remove(&dead_guid);
+                    *self.mirror.borrow_mut() = Some(mirror);
+                    continue;
+                }
+                Err((_, e)) => {
+                    *self.mirror.borrow_mut() = Some(mirror);
+                    return Err(format!("config update failed: {e}"));
+                }
+            }
+        }
     }
 
     /// The cached committed document + seqno (what `on_status` reads).
@@ -122,11 +153,9 @@ impl ConfigManager {
         self.cache.borrow().clone()
     }
 
-    /// True while a config commit is in flight (the mirror is taken out of
-    /// its cell). Lets best-effort callers — the tick-driven health
-    /// reconciler — skip a round instead of colliding with the single-flight
-    /// discipline; a `commit` attempted anyway fails fast with a retryable
-    /// error, never queues.
+    /// True while a config commit is actively awaiting disk IO. Lets the
+    /// best-effort tick reconciler skip redundant ticks instead of queueing
+    /// behind an already-running commit.
     pub(crate) fn commit_in_flight(&self) -> bool {
         self.mirror.borrow().is_none()
     }
@@ -141,6 +170,11 @@ impl ConfigManager {
             .get(&guid)
             .filter(|p| !p.is_empty())
             .cloned()
+    }
+
+    /// `(st_dev, st_ino)` recorded for `guid`, if backed by a real device.
+    pub(crate) fn dev_inode(&self, guid: Guid) -> Option<(u64, u64)> {
+        self.dev_inodes.borrow().get(&guid).copied()
     }
 
     /// Resolve a `disk` spec (config member NAME first, then an unambiguous
@@ -167,12 +201,23 @@ impl ConfigManager {
         self.fanout.borrow_mut().insert(guid, (dev, geom));
     }
 
-    /// Swap a member's device-path entry (rebuild completion: the spare's path
-    /// replaces the old disk's).
-    pub(crate) fn replace_dev_path(&self, old: Guid, new: Guid, path: String) {
+    /// Swap a member's device-path and inode entries (rebuild completion: the
+    /// spare's path/inode replaces the old disk's).
+    pub(crate) fn replace_dev_path(
+        &self,
+        old: Guid,
+        new: Guid,
+        path: String,
+        inode: Option<(u64, u64)>,
+    ) {
         let mut paths = self.dev_paths.borrow_mut();
         paths.remove(&old);
         paths.insert(new, path);
+        let mut inodes = self.dev_inodes.borrow_mut();
+        inodes.remove(&old);
+        if let Some(ino) = inode {
+            inodes.insert(new, ino);
+        }
     }
 
     /// Project the committed document's members onto the `Status` wire type,
@@ -194,5 +239,152 @@ impl ConfigManager {
                 dev_path: paths.get(&m.guid).cloned().unwrap_or_default(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::boot::drive_to_completion;
+    use crate::member_format::config_slot_bytes;
+    use crate::pool_create::format_pool;
+    use crate::uring_dev::UringReactor;
+    use ferraid_common::blockdev::BlockDev;
+    use ferraid_common::meta_region::{META_RESERVE_BYTES, probe_anchor};
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TmpDir {
+        path: PathBuf,
+    }
+
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!("ferraid_cfg_{}_{}_{tag}", std::process::id(), id));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn config_manager_serializes_concurrent_commits_without_collision() {
+        let dir = TmpDir::new("serial");
+        let d0 = dir.join("d0.img");
+        let p0 = dir.join("p0.img");
+        for (p, len) in [
+            (&d0, META_RESERVE_BYTES + (1 << 20)),
+            (&p0, META_RESERVE_BYTES + (16 << 20)),
+        ] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(len).unwrap();
+        }
+        format_pool(
+            "tank",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            16384,
+        )
+        .unwrap();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+
+        let (dev0, dev1) = (
+            UringDev::open(&d0, reactor.clone()).unwrap(),
+            UringDev::open(&p0, reactor.clone()).unwrap(),
+        );
+        let (mgr, first_guid) = drive_to_completion(&exe, &reactor, async move {
+            let a0 = probe_anchor(&dev0).await.unwrap().unwrap();
+            let a1 = probe_anchor(&dev1).await.unwrap().unwrap();
+            let g0 =
+                MetaGeometry::from_meta_len(dev0.len_bytes(), a0.meta_len, config_slot_bytes())
+                    .unwrap();
+            let g1 =
+                MetaGeometry::from_meta_len(dev1.len_bytes(), a1.meta_len, config_slot_bytes())
+                    .unwrap();
+            let (mirror, rep) = ConfigMirror::assemble(
+                vec![(dev0.clone(), g0), (dev1.clone(), g1)],
+                Some(&a0.array_guid),
+            )
+            .await
+            .unwrap();
+            let doc = mirror.current();
+            let mut fanout = BTreeMap::new();
+            fanout.insert(a0.disk_guid, (dev0, g0));
+            fanout.insert(a1.disk_guid, (dev1, g1));
+            let mgr = Rc::new(ConfigManager::new(
+                mirror,
+                doc,
+                rep.adopted_seqno,
+                fanout,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ));
+            (mgr, a0.disk_guid)
+        })
+        .unwrap();
+
+        // Launch two concurrent commits on the same LocalExecutor; the
+        // AsyncMutex must serialize them so BOTH succeed with distinct
+        // monotonic seqnos and neither fails fast.
+        let mgr_a = mgr.clone();
+        let mgr_b = mgr.clone();
+        let exe_inner = exe.clone();
+        let (r1, r2) = drive_to_completion(&exe, &reactor, async move {
+            let t1 = exe_inner.spawn(async move {
+                mgr_a
+                    .commit(|m| {
+                        m.array_name = "tank-renamed".into();
+                    })
+                    .await
+            });
+            let t2 = exe_inner.spawn(async move {
+                mgr_b
+                    .commit(|m| {
+                        for mm in &mut m.members {
+                            if mm.guid == first_guid {
+                                mm.state = MemberState::Failed;
+                            }
+                        }
+                    })
+                    .await
+            });
+            (t1.await, t2.await)
+        })
+        .unwrap();
+
+        let s1 = r1.expect("first concurrent commit must succeed");
+        let s2 = r2.expect("second concurrent commit must succeed");
+        assert_ne!(s1, s2);
+        assert_eq!(s1.min(s2), 2);
+        assert_eq!(s1.max(s2), 3);
+
+        let (final_doc, final_seq) = mgr.current();
+        assert_eq!(final_seq, 3);
+        assert_eq!(final_doc.array_name, "tank-renamed");
+        assert_eq!(
+            final_doc
+                .members
+                .iter()
+                .find(|m| m.guid == first_guid)
+                .unwrap()
+                .state,
+            MemberState::Failed
+        );
     }
 }

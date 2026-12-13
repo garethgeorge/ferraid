@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockdev::BlockDev;
+use crate::blockdev::{BlockDev, DevError};
 use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 
@@ -85,8 +85,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         if new_dev.len_bytes() < required {
             return Err(ArrayError::Geometry("replacement device too small"));
         }
-        match (disk, new_intent) {
-            (DiskRef::Data(_), None) => {}
+        // Validate intent geometry BEFORE mutating any disk state so the
+        // intent + device swap below is atomic.
+        let parity_swap = match (disk, new_intent) {
+            (DiskRef::Data(_), None) => None,
             (DiskRef::Data(_), Some(_)) => {
                 return Err(ArrayError::Geometry("data replace takes no intent log"));
             }
@@ -102,18 +104,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 {
                     return Err(ArrayError::Geometry("replacement intent log geometry"));
                 }
-                // The member is Failed, so `mark_regions_dirty` skips it —
-                // but a mark that was already mid-flight on the dying disk
-                // may still hold a borrow; surface that as a retryable
-                // error instead of panicking.
-                if !self.parity[j as usize].replace_log(intent) {
-                    return Err(ArrayError::Geometry(
-                        "intent log busy (in-flight IO on the failed disk); retry",
-                    ));
-                }
+                Some((j as usize, intent))
             }
+        };
+        // Both `replace_log` and `replace_dev` are infallible `Rc` swaps
+        // (no `RefCell` borrow is ever held across `.await`).
+        if let Some((j, intent)) = parity_swap {
+            let swapped = self.parity[j].replace_log(intent);
+            debug_assert!(swapped);
         }
-        // Safe: the member is Failed, so no IO holds a borrow on its dev.
         m.replace_dev(new_dev);
         m.set_health(DiskHealth::Rebuilding);
         let total = match disk {
@@ -166,9 +165,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         };
         let target = st.report.target;
         let res = self.rebuild_step_inner(st, max_granules).await;
-        if res.is_err() && self.member(target).health() == DiskHealth::Failed {
-            // The spare itself died: this rebuild can never complete.
-            // Clear the state so replace can run again with a new spare.
+        if res.is_err() && self.member(target).health() != DiskHealth::Rebuilding {
+            // The spare died (or was administratively failed): this rebuild
+            // can never complete. Clear the state so replace can run again.
             *self.rebuild.borrow_mut() = None;
         }
         res
@@ -183,6 +182,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let target = self.member(st.report.target);
         let total = st.report.progress.total;
 
+        if target.health() != DiskHealth::Rebuilding {
+            *self.rebuild.borrow_mut() = None;
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+
         for _ in 0..max_granules {
             if st.report.progress.cursor >= total {
                 break;
@@ -191,7 +195,16 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let gstart = self.layout.granule_start(granule);
             {
                 let _guard = self.locks.lock(granule..granule + 1).await;
+                if target.health() != DiskHealth::Rebuilding {
+                    *self.rebuild.borrow_mut() = None;
+                    return Err(ArrayError::Dev(DevError::Dead));
+                }
                 let mut rebuilt = self.reconstruct_missing(granule).await?;
+                if target.health() != DiskHealth::Rebuilding {
+                    self.recycle_reconstructed(rebuilt);
+                    *self.rebuild.borrow_mut() = None;
+                    return Err(ArrayError::Dev(DevError::Dead));
+                }
                 let idx = rebuilt
                     .iter()
                     .position(|(d, _)| *d == st.report.target)
@@ -218,7 +231,17 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         st = self.refresh(st);
         st.report.progress.done = st.report.progress.cursor >= total;
         if st.report.progress.done {
+            if target.health() != DiskHealth::Rebuilding {
+                *self.rebuild.borrow_mut() = None;
+                return Err(ArrayError::Dev(DevError::Dead));
+            }
             target.flush().await?;
+            // Re-check after the flush await: an admin `fail` during flush
+            // must never be overwritten back to `Healthy`.
+            if target.health() != DiskHealth::Rebuilding {
+                *self.rebuild.borrow_mut() = None;
+                return Err(ArrayError::Dev(DevError::Dead));
+            }
             target.set_health(DiskHealth::Healthy);
             *self.rebuild.borrow_mut() = None;
             log::info!(

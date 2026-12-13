@@ -31,7 +31,7 @@
 //!   satisfy the core's positional geometry; the coordinator fails it before
 //!   recovery, so the core never issues IO to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -39,6 +39,8 @@ use anyhow::{Context, Result, bail};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::config_store::{AssembleReport, ConfigMirror};
 use ferraid_common::file_dev::FileDev;
+use ferraid_common::format::svp::PAGE_SIZE;
+use ferraid_common::layout::align_up;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
 use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 
@@ -87,14 +89,12 @@ pub struct ProbedMember<D> {
     pub geom: MetaGeometry,
 }
 
-/// What [`probe_pool`] agreed: the adopted config, its seqno, the assembled
-/// mirror, the mirror's own agreement report, and the per-path probed
-/// members (device handles keyed by position; the caller maps them to GUIDs).
+/// What [`probe_pool`] agreed (read-only pass — roll-forward runs AFTER the
+/// caller classifies and filters out `Failed`/ejected disks).
 pub struct ProbedPool<D: BlockDev> {
     pub meta: ArrayMeta,
     pub seqno: u64,
     pub mirror: ConfigMirror<D>,
-    pub report: AssembleReport,
     pub members: Vec<ProbedMember<D>>,
 }
 
@@ -130,24 +130,26 @@ impl PoolIoDriver for RingDriver<'_> {
     }
 }
 
-/// Probe every member path, require they all belong to one array, and agree
-/// on the mirrored config document — the single on-disk encoding of "a valid
-/// ferraid pool", shared by offline `open_pool` ([`FileDev`]) and online
-/// `assemble` ([`UringDev`]).
+/// Probe every member path, require they all belong to one array, and perform
+/// the read-only config-mirror agreement pass ([`ConfigMirror::read_agree`]) —
+/// the single on-disk encoding of "a valid ferraid pool", shared by offline
+/// `open_pool` ([`FileDev`]) and online `assemble` ([`UringDev`]).
 ///
-/// - `open` opens the (device-specific) serving handle for a path.
-/// - `driver` drives every member-IO future (anchor probe + mirror assemble).
-/// - `expected_name`, when given, hard-errors if the adopted config's
-///   `array_name` disagrees (offline pool addressing; the online path defers
-///   the name check to `start`).
-/// - `render_multi_array` builds the (caller-specific) error when the probed
-///   anchors span more than one array GUID.
+/// No writes are issued here: callers classify members, filter `mirror` via
+/// [`ConfigMirror::retain_disks`] to active `Ok` members only, and then call
+/// [`ConfigMirror::roll_forward`] so `Failed` and stale/ejected disks are
+/// never mutated.
+///
+/// When `tolerate_io_errors` is `true` (online `--allow-degraded` boot),
+/// non-lock IO errors opening/probing an individual path are logged and
+/// skipped so an unreadable failed disk does not wedge degraded start.
 pub fn probe_pool<D, Drv>(
     paths: &[PathBuf],
     empty_msg: &str,
     driver: &Drv,
     open: impl Fn(&Path) -> Result<D>,
     expected_name: Option<&str>,
+    tolerate_io_errors: bool,
     render_multi_array: impl FnOnce(&[ProbedMember<D>]) -> anyhow::Error,
 ) -> Result<ProbedPool<D>>
 where
@@ -156,14 +158,43 @@ where
 {
     anyhow::ensure!(!paths.is_empty(), "{empty_msg}");
 
-    // 1. Open + probe every path (the probe parks on the driver's executor).
-    let mut members: Vec<ProbedMember<D>> = Vec::with_capacity(paths.len());
+    // Deduplicate canonical paths so passing the same device twice (or two
+    // symlinks to one device) never double-opens / self-deadlocks `flock`.
+    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
     for path in paths {
-        let dev = open(path)?;
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if seen_canon.insert(key) {
+            unique_paths.push(path.clone());
+        }
+    }
+
+    // 1. Open + probe every path (the probe parks on the driver's executor).
+    let mut members: Vec<ProbedMember<D>> = Vec::with_capacity(unique_paths.len());
+    for path in &unique_paths {
+        let dev = match open(path) {
+            Ok(d) => d,
+            Err(e) if tolerate_io_errors && !is_lock_contention(&e) => {
+                log::warn!(
+                    "degraded probe: skipping unreadable device {}: {e:#}",
+                    path.display()
+                );
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let probe_dev = dev.clone();
-        let anchor = driver
-            .drive(async move { probe_anchor(&probe_dev).await })?
-            .map_err(|e| anyhow::anyhow!("probe {}: {e}", path.display()))?;
+        let anchor = match driver.drive(async move { probe_anchor(&probe_dev).await })? {
+            Ok(a) => a,
+            Err(e) if tolerate_io_errors => {
+                log::warn!(
+                    "degraded probe: skipping {} after anchor IO error: {e}",
+                    path.display()
+                );
+                continue;
+            }
+            Err(e) => bail!("probe {}: {e}", path.display()),
+        };
         let Some(anchor) = anchor else {
             bail!(
                 "{} is not a ferraid member (no valid anchor page)",
@@ -186,6 +217,7 @@ where
             geom,
         });
     }
+    anyhow::ensure!(!members.is_empty(), "no readable member devices found");
 
     // 2. All anchors must belong to one array.
     let array_guid = members[0].anchor.array_guid;
@@ -193,17 +225,18 @@ where
         return Err(render_multi_array(&members));
     }
 
-    // 3./4. Config-mirror agreement over every probed disk (adopt the highest
-    // valid seqno, roll it forward to stale disks).
+    // 3. Read-only config-mirror agreement over every probed disk (adopt the
+    // highest valid seqno; roll-forward runs AFTER the caller filters out
+    // Failed / stale / ejected disks).
     let mirror_input: Vec<(D, MetaGeometry)> =
         members.iter().map(|m| (m.dev.clone(), m.geom)).collect();
-    let (mirror, report) = driver
-        .drive(async move { ConfigMirror::assemble(mirror_input, Some(&array_guid)).await })?
+    let mirror = driver
+        .drive(async move { ConfigMirror::read_agree(mirror_input, Some(&array_guid)).await })?
         .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
     let meta = mirror.current();
     let seqno = mirror.seqno();
 
-    // 5. Optional name verification (offline pool addressing).
+    // 4. Optional name verification (offline pool addressing).
     if let Some(name) = expected_name
         && meta.array_name != name
     {
@@ -217,9 +250,13 @@ where
         meta,
         seqno,
         mirror,
-        report,
         members,
     })
+}
+
+fn is_lock_contention(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("locked by another running ferraid process")
 }
 
 /// Assemble a pool from explicit device paths (see the module docs for the
@@ -242,6 +279,7 @@ pub fn assemble(
         &driver,
         |path| UringDev::open(path, reactor.clone()),
         None, // `start` verifies the pool name against `boot.meta`, not here.
+        allow_degraded,
         |members| {
             let mut groups: BTreeMap<Guid, Vec<&Path>> = BTreeMap::new();
             for m in members {
@@ -267,18 +305,8 @@ pub fn assemble(
         meta,
         seqno,
         mut mirror,
-        report: assemble_report,
         members: probed,
     } = probed;
-    if assemble_report.torn_adopted {
-        log::warn!(
-            "config seqno {} was not on every disk (torn admin update); rolled forward to disk(s) {:?}",
-            assemble_report.adopted_seqno,
-            assemble_report.repropagated
-        );
-    } else {
-        log::info!("adopted config seqno {}", assemble_report.adopted_seqno);
-    }
 
     let by_guid: BTreeMap<Guid, usize> = probed
         .iter()
@@ -411,7 +439,7 @@ pub fn assemble(
     let layout = meta
         .to_layout()
         .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
-    let parity_cover = layout.required_parity_len(data.iter().map(|d| d.geom.usable()));
+    let parity_cover = layout.required_parity_len(data.iter().map(|d| d.member.geom.usable()));
 
     let mut parity: Vec<MemberDisk> = Vec::new();
     for m in meta.members_of(MemberRole::Parity) {
@@ -466,20 +494,35 @@ pub fn assemble(
         }
     }
 
-    // 6. Narrow the mirror to the active (ok, present) member disks: config
-    // updates fan out to exactly these; the next assembly rolls the newest
-    // doc forward to anything that missed one.
-    let active: Vec<(UringDev, MetaGeometry)> = data
+    // 6. Narrow the mirror to the active (ok, present, non-standin) member
+    // disks BEFORE rolling the adopted config forward, so Failed and
+    // stale/ejected disks are NEVER written during assembly.
+    let active_guids: BTreeSet<Guid> = data
         .iter()
         .chain(parity.iter())
         .filter(|d| d.member.state == MemberState::Ok && !d.standin)
-        .map(|d| (d.dev.clone(), d.geom))
+        .map(|d| d.member.guid)
         .collect();
     anyhow::ensure!(
-        !active.is_empty(),
+        !active_guids.is_empty(),
         "no active member disks to mirror the config to"
     );
-    mirror.set_disks(active);
+    mirror.retain_disks(|i| active_guids.contains(&probed[i].anchor.disk_guid));
+    let (mirror, assemble_report) = driver
+        .drive(async move {
+            let report = mirror.roll_forward().await?;
+            Ok::<_, ferraid_common::config_store::ConfigStoreError>((mirror, report))
+        })?
+        .map_err(|e| anyhow::anyhow!("roll forward mirrored config: {e}"))?;
+    if assemble_report.torn_adopted {
+        log::warn!(
+            "config seqno {} was not on every active disk (torn admin update); rolled forward to disk(s) {:?}",
+            assemble_report.adopted_seqno,
+            assemble_report.repropagated
+        );
+    } else {
+        log::info!("adopted config seqno {}", assemble_report.adopted_seqno);
+    }
 
     Ok(PoolAssembly {
         meta,
@@ -558,8 +601,8 @@ pub fn scan(dir: &Path) -> Result<Vec<(PathBuf, Anchor)>> {
 /// One pool found by [`scan_groups`]: the member paths carrying its anchors,
 /// plus a best-effort read of its mirrored config.
 pub struct ScanGroup {
-    /// Best config document found (from the first member disk yielding a
-    /// valid slot); `None` if no located disk holds a readable config.
+    /// Best config document found (highest-seqno valid slot across all located
+    /// disks); `None` if no located disk holds a readable config.
     pub meta: Option<ArrayMeta>,
     /// The seqno of `meta` (0 when `meta` is `None`).
     pub seqno: u64,
@@ -579,8 +622,7 @@ pub fn scan_groups(dir: &Path) -> Result<BTreeMap<Guid, ScanGroup>> {
                 seqno: 0,
                 members: Vec::new(),
             });
-        if group.meta.is_none()
-            && let Ok(fdev) = FileDev::open(&path, false)
+        if let Ok(fdev) = FileDev::open(&path, false)
             && let Ok(geom) =
                 MetaGeometry::from_meta_len(fdev.len_bytes(), anchor.meta_len, config_slot_bytes())
             && let Ok(Some(doc)) = smol::block_on(ferraid_common::config_store::read_best(
@@ -588,6 +630,7 @@ pub fn scan_groups(dir: &Path) -> Result<BTreeMap<Guid, ScanGroup>> {
                 &geom,
                 Some(&anchor.array_guid),
             ))
+            && (group.meta.is_none() || doc.seqno > group.seqno)
         {
             group.seqno = doc.seqno;
             group.meta = Some(doc.meta);
@@ -685,13 +728,14 @@ fn make_standin(
     region_size: u64,
     reactor: &UringReactor,
 ) -> Result<(UringDev, MetaGeometry)> {
-    let mut len = parity_cover + (8 << 20);
-    let geom = loop {
-        match MetaGeometry::parity(len, region_size, MetaParams::default()) {
-            Ok(g) if g.usable() >= parity_cover => break g,
-            _ => len += 1 << 20,
-        }
-    };
+    let params = MetaParams::default();
+    let page = PAGE_SIZE as u64;
+    let usable = parity_cover.max(region_size);
+    let len = align_up(usable, page)
+        .checked_add(params.reserve_bytes)
+        .ok_or_else(|| anyhow::anyhow!("parity stand-in size overflow for {member_name}"))?;
+    let geom = MetaGeometry::parity(len, region_size, params)
+        .map_err(|e| anyhow::anyhow!("parity stand-in geometry for {member_name}: {e}"))?;
     // Base in the canonical temp dir (env::temp_dir() honors $TMPDIR). A tmpfs
     // /tmp is fine here: the stand-in is sparse, unlinked immediately, and never
     // receives IO (the coordinator fails the member before recovery), so it
@@ -716,4 +760,88 @@ fn make_standin(
     // Unlink now: the open fd keeps it alive; nothing outlives the daemon.
     let _ = std::fs::remove_file(&path);
     Ok((dev, geom))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool_create::format_pool;
+    use ferraid_common::config_store::ConfigMirror;
+    use ferraid_common::meta_region::META_RESERVE_BYTES;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TmpDir {
+        path: PathBuf,
+    }
+
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!("ferraid_disc_{}_{}_{tag}", std::process::id(), id));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn scan_groups_picks_highest_seqno_across_disks() {
+        let dir = TmpDir::new("maxseq");
+        let stale = dir.join("00_stale.img");
+        let fresh = dir.join("zz_fresh.img");
+        let parity = dir.join("mm_parity.img");
+        for (p, len) in [
+            (&stale, META_RESERVE_BYTES + (1 << 20)),
+            (&fresh, META_RESERVE_BYTES + (1 << 20)),
+            (&parity, META_RESERVE_BYTES + (16 << 20)),
+        ] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(len).unwrap();
+        }
+        let created = format_pool(
+            "tank-old",
+            &[stale.clone(), fresh.clone()],
+            std::slice::from_ref(&parity),
+            4096,
+            16384,
+        )
+        .unwrap();
+
+        // Advance seqno ONLY on `zz_fresh.img` (which sorts AFTER `00_stale.img`)
+        // to seqno 2 with a renamed array_name. `00_stale.img` stays at seqno 1.
+        {
+            let dev = FileDev::open(&fresh, true).unwrap();
+            let anchor = smol::block_on(probe_anchor(&dev)).unwrap().unwrap();
+            let geom =
+                MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
+                    .unwrap();
+            let (mirror, _) =
+                smol::block_on(ConfigMirror::assemble(vec![(dev, geom)], None)).unwrap();
+            let seq = smol::block_on(mirror.update(|m| {
+                m.array_name = "tank-new".into();
+            }))
+            .unwrap();
+            assert_eq!(seq, 2);
+        }
+
+        let groups = scan_groups(&dir.path).unwrap();
+        let group = groups.get(&created.array_guid).expect("array found");
+        assert_eq!(group.seqno, 2, "must adopt highest seqno across all disks");
+        assert_eq!(
+            group.meta.as_ref().unwrap().array_name,
+            "tank-new",
+            "must adopt metadata from highest-seqno disk"
+        );
+    }
 }

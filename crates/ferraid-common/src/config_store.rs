@@ -241,24 +241,37 @@ pub async fn write_slot<D: BlockDev>(
     Ok(())
 }
 
+/// Read the best (highest-seqno valid) slot on one disk's tail region,
+/// returning both the decoded document and the slot index (`0` or `1`) it
+/// came from so callers can write the next version to `1 - slot`.
+pub async fn read_best_with_slot<D: BlockDev>(
+    dev: &D,
+    geom: &MetaGeometry,
+    expect_guid: Option<&Guid>,
+) -> Result<Option<(SlotDoc, u8)>, ConfigStoreError> {
+    let mut best: Option<(SlotDoc, u8)> = None;
+    for slot in 0..2u8 {
+        let win = geom.config_slot(dev, slot)?;
+        if let Some(doc) = read_slot(&win, expect_guid).await?
+            && best
+                .as_ref()
+                .is_none_or(|(b, _)| (doc.seqno, doc.epoch) > (b.seqno, b.epoch))
+        {
+            best = Some((doc, slot));
+        }
+    }
+    Ok(best)
+}
+
 /// Read the best (highest-seqno valid) slot on one disk's tail region.
 pub async fn read_best<D: BlockDev>(
     dev: &D,
     geom: &MetaGeometry,
     expect_guid: Option<&Guid>,
 ) -> Result<Option<SlotDoc>, ConfigStoreError> {
-    let mut best: Option<SlotDoc> = None;
-    for slot in 0..2u8 {
-        let win = geom.config_slot(dev, slot)?;
-        if let Some(doc) = read_slot(&win, expect_guid).await?
-            && best
-                .as_ref()
-                .is_none_or(|b| (doc.seqno, doc.epoch) > (b.seqno, b.epoch))
-        {
-            best = Some(doc);
-        }
-    }
-    Ok(best)
+    Ok(read_best_with_slot(dev, geom, expect_guid)
+        .await?
+        .map(|(doc, _)| doc))
 }
 
 /// Write `meta` at `seqno` to its slot (`seqno % 2`) on one disk.
@@ -290,7 +303,19 @@ pub struct AssembleReport {
 pub struct ConfigMirror<D: BlockDev> {
     /// `(disk, its tail geometry)` for every LIVE member being mirrored to.
     disks: Vec<(D, MetaGeometry)>,
+    /// Parallel to `disks`: `Some((seqno, live_slot))` for the most recent
+    /// valid slot observed or written on each disk (`None` if blank or reset
+    /// via `set_disks`, in which case the next write probes `read_best_with_slot`
+    /// so it always targets `1 - live_slot` and never clobbers a disk's sole
+    /// valid slot even if a failed update skipped a seqno).
+    disk_slots: RefCell<Vec<Option<(u64, u8)>>>,
+    /// The latest seqno committed to ALL disks in `disks`.
     seqno: RefCell<u64>,
+    /// Next seqno to allocate on `update()`. Incremented monotonically on
+    /// every ATTEMPT (before writing disk 0) so a partially-failed update's
+    /// seqno is NEVER reused for a different `ArrayMeta` (preventing
+    /// `ConfigStoreError::Diverged` split-brain).
+    next_seqno: RefCell<u64>,
     /// Monotonic SVP epoch for header pages (shared across disks; only a
     /// tiebreak).
     next_epoch: RefCell<u64>,
@@ -298,8 +323,8 @@ pub struct ConfigMirror<D: BlockDev> {
 }
 
 impl<D: BlockDev> ConfigMirror<D> {
-    /// Format-time: write `meta` at seqno 1 to every disk's slot B... (slot
-    /// `1 % 2 == 1`), then construct the mirror.
+    /// Format-time: write `meta` at seqno 1 to every disk's slot 1 (`1 % 2`),
+    /// then construct the mirror.
     pub async fn format(
         disks: Vec<(D, MetaGeometry)>,
         meta: ArrayMeta,
@@ -308,66 +333,131 @@ impl<D: BlockDev> ConfigMirror<D> {
         for (dev, geom) in &disks {
             write_next(dev, geom, 1, 1, &meta).await?;
         }
+        let slots = vec![Some((1, 1)); disks.len()];
         Ok(Self {
             disks,
+            disk_slots: RefCell::new(slots),
             seqno: RefCell::new(1),
+            next_seqno: RefCell::new(2),
             next_epoch: RefCell::new(1),
             current: RefCell::new(meta),
         })
     }
 
-    /// Assembly-time agreement: adopt the highest valid seqno on any disk,
-    /// error on same-seqno divergence, roll the adopted doc forward to every
-    /// stale disk. See the module docs for why max-not-quorum.
-    pub async fn assemble(
+    /// Phase 1 of assembly (strictly READ-ONLY): read every disk's best config
+    /// slot, adopt the highest valid seqno found on any disk, and error on
+    /// same-seqno content divergence (`Diverged`). Issues ZERO writes so
+    /// callers can classify and drop `Failed`/ejected disks (via
+    /// [`Self::retain_disks`]) before calling [`Self::roll_forward`].
+    pub async fn read_agree(
         disks: Vec<(D, MetaGeometry)>,
         expect_guid: Option<&Guid>,
-    ) -> Result<(Self, AssembleReport), ConfigStoreError> {
-        let mut per_disk: Vec<Option<SlotDoc>> = Vec::with_capacity(disks.len());
+    ) -> Result<Self, ConfigStoreError> {
+        let mut per_disk: Vec<Option<(SlotDoc, u8)>> = Vec::with_capacity(disks.len());
         for (dev, geom) in &disks {
-            per_disk.push(read_best(dev, geom, expect_guid).await?);
+            per_disk.push(read_best_with_slot(dev, geom, expect_guid).await?);
         }
 
         let best = per_disk
             .iter()
             .flatten()
+            .map(|(d, _)| d)
             .max_by_key(|d| (d.seqno, d.epoch))
             .cloned()
             .ok_or(ConfigStoreError::NoValidConfig)?;
         // Same seqno, different content ⇒ split brain. Never guess.
-        for doc in per_disk.iter().flatten() {
+        for (doc, _) in per_disk.iter().flatten() {
             if doc.seqno == best.seqno && doc.meta != best.meta {
                 return Err(ConfigStoreError::Diverged { seqno: best.seqno });
             }
         }
-        let max_epoch = per_disk.iter().flatten().map(|d| d.epoch).max().unwrap();
+        let max_epoch = per_disk
+            .iter()
+            .flatten()
+            .map(|(d, _)| d.epoch)
+            .max()
+            .unwrap();
+        let disk_slots: Vec<Option<(u64, u8)>> = per_disk
+            .into_iter()
+            .map(|opt| opt.map(|(d, slot)| (d.seqno, slot)))
+            .collect();
 
-        // Roll forward: rewrite the adopted doc on every disk that lacks it.
+        Ok(Self {
+            disks,
+            disk_slots: RefCell::new(disk_slots),
+            seqno: RefCell::new(best.seqno),
+            next_seqno: RefCell::new(best.seqno + 1),
+            next_epoch: RefCell::new(max_epoch),
+            current: RefCell::new(best.meta),
+        })
+    }
+
+    /// Filter the mirror's disk list in place by index, preserving each
+    /// retained disk's observed `(seqno, live_slot)`. Call between
+    /// [`Self::read_agree`] and [`Self::roll_forward`] so `Failed` and
+    /// stale/ejected disks are never written during roll-forward.
+    pub fn retain_disks(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let mut idx = 0usize;
+        let mut kept_flags = Vec::with_capacity(self.disks.len());
+        self.disks.retain(|_| {
+            let k = keep(idx);
+            kept_flags.push(k);
+            idx += 1;
+            k
+        });
+        let mut slots = self.disk_slots.borrow_mut();
+        let mut sidx = 0usize;
+        slots.retain(|_| {
+            let k = kept_flags[sidx];
+            sidx += 1;
+            k
+        });
+    }
+
+    /// Phase 2 of assembly: roll the agreed document forward onto every disk
+    /// currently in the mirror whose observed seqno is older than the adopted
+    /// seqno. Writes to `1 - live_slot` on each stale disk so a torn
+    /// roll-forward never clobbers that disk's prior valid slot.
+    pub async fn roll_forward(&self) -> Result<AssembleReport, ConfigStoreError> {
+        let adopted_seqno = *self.seqno.borrow();
+        let meta = self.current.borrow().clone();
         let mut repropagated = Vec::new();
-        let mut epoch = max_epoch;
-        for (i, (dev, geom)) in disks.iter().enumerate() {
-            let stale = per_disk[i].as_ref().is_none_or(|d| d.seqno < best.seqno);
+        for (i, (dev, geom)) in self.disks.iter().enumerate() {
+            let observed = self.disk_slots.borrow()[i];
+            let stale = observed.is_none_or(|(s, _)| s < adopted_seqno);
             if stale {
-                epoch += 1;
-                write_next(dev, geom, best.seqno, epoch, &best.meta).await?;
+                let target_slot = observed
+                    .map(|(_, slot)| 1 - slot)
+                    .unwrap_or((adopted_seqno % 2) as u8);
+                let epoch = {
+                    let mut e = self.next_epoch.borrow_mut();
+                    *e += 1;
+                    *e
+                };
+                let win = geom.config_slot(dev, target_slot)?;
+                write_slot(&win, adopted_seqno, epoch, &meta).await?;
+                self.disk_slots.borrow_mut()[i] = Some((adopted_seqno, target_slot));
                 repropagated.push(i);
             }
         }
-
-        let report = AssembleReport {
-            adopted_seqno: best.seqno,
+        Ok(AssembleReport {
+            adopted_seqno,
             torn_adopted: !repropagated.is_empty(),
             repropagated,
-        };
-        Ok((
-            Self {
-                disks,
-                seqno: RefCell::new(best.seqno),
-                next_epoch: RefCell::new(epoch),
-                current: RefCell::new(best.meta),
-            },
-            report,
-        ))
+        })
+    }
+
+    /// Assembly-time agreement: adopt the highest valid seqno on any disk,
+    /// error on same-seqno divergence, roll the adopted doc forward to every
+    /// stale disk. Convenience wrapper over [`Self::read_agree`] +
+    /// [`Self::roll_forward`].
+    pub async fn assemble(
+        disks: Vec<(D, MetaGeometry)>,
+        expect_guid: Option<&Guid>,
+    ) -> Result<(Self, AssembleReport), ConfigStoreError> {
+        let mirror = Self::read_agree(disks, expect_guid).await?;
+        let report = mirror.roll_forward().await?;
+        Ok((mirror, report))
     }
 
     /// The current committed document.
@@ -376,10 +466,13 @@ impl<D: BlockDev> ConfigMirror<D> {
     }
 
     /// Replace the mirror's disk set (admin path: a member died or a spare
-    /// was adopted). Future updates fan out to exactly these disks; the next
-    /// assembly rolls the newest doc forward to any disk that missed one.
+    /// was adopted). Future updates fan out to exactly these disks; unknown
+    /// per-disk live slots are probed lazily before writing so `1 - live_slot`
+    /// alternation is always preserved.
     pub fn set_disks(&mut self, disks: Vec<(D, MetaGeometry)>) {
+        let len = disks.len();
         self.disks = disks;
+        *self.disk_slots.borrow_mut() = vec![None; len];
     }
 
     /// The current committed seqno.
@@ -387,28 +480,69 @@ impl<D: BlockDev> ConfigMirror<D> {
         *self.seqno.borrow()
     }
 
-    /// Committed update: apply `edit` to a copy, validate, write seqno+1 to
-    /// EVERY disk in the mirror set (blob→header→flush each), and only then
-    /// commit in RAM. On failure nothing is committed in RAM; the partial
-    /// on-disk update is a torn update that the next assembly rolls forward
-    /// (the caller may simply retry — rewriting the same seqno+slot is
-    /// idempotent). Returns the new seqno.
+    /// Committed update: apply `edit` to a copy, validate, allocate a fresh
+    /// monotonic `seqno` (never reused even if this update fails partway),
+    /// write to `1 - live_slot` on EVERY disk in the mirror set
+    /// (blob→header→flush each), and only then commit in RAM. Returns the new
+    /// seqno.
     pub async fn update<F: FnOnce(&mut ArrayMeta)>(
         &self,
         edit: F,
     ) -> Result<u64, ConfigStoreError> {
+        self.update_reporting_failed(edit)
+            .await
+            .map_err(|(_, err)| err)
+    }
+
+    /// Like [`Self::update`], but on a disk error also reports the failing
+    /// disk's index in `self.disks` so the coordinator can drop a fatally dead
+    /// peer from its fan-out and retry with a fresh monotonic seqno.
+    pub async fn update_reporting_failed<F: FnOnce(&mut ArrayMeta)>(
+        &self,
+        edit: F,
+    ) -> Result<u64, (Option<usize>, ConfigStoreError)> {
         let mut next = self.current.borrow().clone();
         edit(&mut next);
-        next.validate().map_err(ConfigStoreError::Invalid)?;
-        let seqno = *self.seqno.borrow() + 1;
+        next.validate()
+            .map_err(|e| (None, ConfigStoreError::Invalid(e)))?;
 
-        for (dev, geom) in &self.disks {
+        // Allocate the seqno monotonically BEFORE touching any disk so a
+        // partial failure followed by a different edit NEVER reuses the same
+        // seqno (which would cause `ConfigStoreError::Diverged` on reboot).
+        let seqno = {
+            let mut ns = self.next_seqno.borrow_mut();
+            let s = *ns;
+            *ns += 1;
+            s
+        };
+
+        for (i, (dev, geom)) in self.disks.iter().enumerate() {
+            let cached_slot = self.disk_slots.borrow()[i];
+            let live_slot = match cached_slot {
+                Some((_, slot)) => Some(slot),
+                None => {
+                    // Disk set was replaced via `set_disks`: probe this disk's
+                    // current live slot so we write to `1 - live_slot` and
+                    // never clobber its sole valid slot if a prior seqno failed.
+                    let probed = read_best_with_slot(dev, geom, Some(&next.array_guid))
+                        .await
+                        .map_err(|e| (Some(i), e))?;
+                    probed.map(|(_, slot)| slot)
+                }
+            };
+            let target_slot = live_slot.map_or((seqno % 2) as u8, |s| 1 - s);
             let epoch = {
                 let mut e = self.next_epoch.borrow_mut();
                 *e += 1;
                 *e
             };
-            write_next(dev, geom, seqno, epoch, &next).await?;
+            let win = geom
+                .config_slot(dev, target_slot)
+                .map_err(|e| (Some(i), ConfigStoreError::Dev(e)))?;
+            write_slot(&win, seqno, epoch, &next)
+                .await
+                .map_err(|e| (Some(i), e))?;
+            self.disk_slots.borrow_mut()[i] = Some((seqno, target_slot));
         }
 
         *self.seqno.borrow_mut() = seqno;

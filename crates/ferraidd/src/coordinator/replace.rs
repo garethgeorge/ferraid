@@ -61,6 +61,7 @@
 //! inflight-counted and a clean `Shutdown` waits for it; all of its IO parks
 //! on the coordinator's ring.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -95,6 +96,9 @@ pub(crate) struct ReplaceJob {
     /// each step's typed [`Progress`] for `Status` and releases the slot via
     /// `finish`/`abort`.
     job: Rc<BackgroundJob<RebuildSummary>>,
+    /// Coordinator shutdown flag observed between `rebuild_step` batches so
+    /// clean `stop` exits promptly instead of blocking for the whole rebuild.
+    shutdown_flag: Rc<Cell<bool>>,
     // Per-replacement state:
     /// The user's disk spec, kept for log messages and the outcome record.
     disk: String,
@@ -104,6 +108,10 @@ pub(crate) struct ReplaceJob {
     spare_guid: Guid,
     dev: UringDev,
     spare_path: String,
+    /// True when `dev` was opened against the failed member's own inode
+    /// (`reattach` / self-replace), so `flock` is re-acquired right after
+    /// `core.replace_disk` drops the old fd.
+    self_replace: bool,
     // Ambient array facts:
     array_guid: Guid,
     iparams: IntentParams,
@@ -132,6 +140,7 @@ impl ReplaceJob {
         spare_guid: Guid,
         dev: UringDev,
         spare_path: String,
+        self_replace: bool,
     ) -> Self {
         let (dref, old_guid, role) = resolved;
         let granule = state.core.layout().granule_size();
@@ -146,6 +155,7 @@ impl ReplaceJob {
             core: state.core.clone(),
             config: state.config.clone(),
             job: state.rebuild.clone(),
+            shutdown_flag: state.shutdown_flag.clone(),
             disk,
             dref,
             role,
@@ -153,6 +163,7 @@ impl ReplaceJob {
             spare_guid,
             dev,
             spare_path,
+            self_replace,
             array_guid: state.array_guid,
             iparams: state.iparams.clone(),
             region_size: state.core.layout().region_size(),
@@ -231,6 +242,19 @@ impl ReplaceJob {
         if a.array_guid == self.array_guid && a.disk_guid == self.old_guid {
             return Ok(()); // reattach / self-replace of this very member.
         }
+        // Also allow retrying a replacement onto the same spare already
+        // recorded in `replacements` for `self.old_guid` (e.g. after an
+        // interrupted or failed attempt).
+        if a.array_guid == self.array_guid {
+            let (doc, _) = self.config.current();
+            if doc
+                .replacements
+                .iter()
+                .any(|r| r.old == self.old_guid && r.new == a.disk_guid)
+            {
+                return Ok(());
+            }
+        }
         let whose = if a.array_guid == self.array_guid {
             "another member of this pool"
         } else {
@@ -274,12 +298,19 @@ impl ReplaceJob {
         // hole. See [`Self::check_spare_anchor`] for the reattach/self-replace
         // exception.
         self.check_spare_anchor().await?;
+        // Re-check core preconditions right before writing any durable metadata
+        // to the spare or config.
+        self.validate()?;
         let (geom, member_dev, intent): (MetaGeometry, Dev, Option<IntentLog<Dev>>) =
             match self.role {
                 MemberRole::Data => {
                     let geom = data_geometry(self.dev.len_bytes())
                         .map_err(|e| format!("spare too small for the data tail reserve: {e}"))?;
-                    let wdev = WindowedDev::new(self.dev.clone(), 0, geom.usable())
+                    // Clamp the exposed data window to the member's logical
+                    // vdev size (`self.required_len`): a larger spare keeps
+                    // its tail config slots at `geom` while the vdev size and
+                    // `parity_cover` stay invariant.
+                    let wdev = WindowedDev::new(self.dev.clone(), 0, self.required_len)
                         .map_err(|e| e.to_string())?;
                     (geom, wdev, None)
                 }
@@ -344,28 +375,37 @@ impl ReplaceJob {
             }
             return Err(e.to_string());
         }
+        if self.self_replace
+            && let Err(e) = self.dev.try_lock_exclusive(&self.spare_path)
+        {
+            log::warn!(
+                "could not re-acquire exclusive lock on reattached device {}: {e}",
+                self.spare_path
+            );
+        }
         Ok(geom)
     }
 
-    /// Background rebuild driver: step until the rebuild reports done,
-    /// publishing each step's typed progress for `Status`. IO parks on the
-    /// ring, so the coordinator loop stays live. Returns the last report the
-    /// core produced (the final one on success; the high-water snapshot on a
-    /// mid-flight failure) alongside the error, so the summary is built from
-    /// the report itself rather than scraped back out of the progress cell.
-    async fn drive_rebuild(&self) -> (Option<RebuildReport>, Option<ArrayError>) {
+    /// Background rebuild driver: step until the rebuild reports done (or
+    /// `shutdown_flag` is observed between steps), publishing each step's
+    /// typed progress and live read-error count for `Status`.
+    async fn drive_rebuild(&self) -> RebuildRunOutcome {
         let mut last: Option<RebuildReport> = None;
         loop {
+            if self.shutdown_flag.get() {
+                return RebuildRunOutcome::Interrupted(last);
+            }
             match self.core.rebuild_step(16).await {
                 Ok(r) => {
-                    self.job.publish(r.progress);
+                    self.job
+                        .publish_counters(r.progress, None, Some(r.read_errors));
                     let done = r.progress.done;
                     last = Some(r);
                     if done {
-                        return (last, None);
+                        return RebuildRunOutcome::Done(last.expect("just set"));
                     }
                 }
-                Err(e) => return (last, Some(e)),
+                Err(e) => return RebuildRunOutcome::Failed(last, e),
             }
         }
     }
@@ -401,12 +441,8 @@ impl ReplaceJob {
                 geom
             }
         };
-        let (report, err) = self.drive_rebuild().await;
-        // The summary body is the core's own report (its cursor is the
-        // high-water mark, == total on success) — never scraped back out of
-        // the progress cell. A rebuild that died before its first step gets
-        // a synthesized zero report.
-        let report = report.unwrap_or(RebuildReport {
+        let outcome = self.drive_rebuild().await;
+        let zero_report = || RebuildReport {
             target: self.dref,
             progress: Progress {
                 kind: OpKind::Rebuild,
@@ -416,13 +452,14 @@ impl ReplaceJob {
                 done: false,
             },
             read_errors: 0,
-        });
+        };
         // Consume the owned pieces the completion arms need (`dev` is moved
         // into the fan-out; `spare_path` into the dev-path map on success).
         let ReplaceJob {
             config,
             job,
             disk,
+            role,
             old_guid,
             spare_guid,
             dev,
@@ -430,25 +467,31 @@ impl ReplaceJob {
             ..
         } = self;
         let dev_path = spare_path.clone();
-        let error = match err {
-            None => {
+        let spare_inode = dev.dev_inode();
+        let (report, error) = match outcome {
+            RebuildRunOutcome::Done(report) => {
                 // The completing config update IS the atomic "rebuild done"
                 // commit: swap the spare into the member slot (keep the name),
-                // drop the replacement record, and adopt the spare into the
-                // mirror fan-out (the old disk is already gone).
+                // update `mm.geom` for parity spares (data spares preserve
+                // their logical vdev usable geometry `mm.geom`), drop the
+                // replacement record, and adopt the spare into the mirror
+                // fan-out.
                 config.add_to_fanout(spare_guid, dev, geom);
                 let commit = config
                     .commit(|m| {
                         if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == old_guid) {
                             mm.guid = spare_guid;
                             mm.state = MemberState::Ok;
+                            if role == MemberRole::Parity {
+                                mm.geom = geom;
+                            }
                         }
                         m.replacements.retain(|r| r.new != spare_guid);
                     })
                     .await;
-                match commit {
+                let err = match commit {
                     Ok(seqno) => {
-                        config.replace_dev_path(old_guid, spare_guid, spare_path);
+                        config.replace_dev_path(old_guid, spare_guid, spare_path, spare_inode);
                         log::info!("rebuild of {disk} complete (config seqno {seqno})");
                         None
                     }
@@ -461,9 +504,19 @@ impl ReplaceJob {
                             "rebuild completed but the config commit failed: {e}"
                         ))
                     }
-                }
+                };
+                (report, err)
             }
-            Some(e) => {
+            RebuildRunOutcome::Interrupted(last) => {
+                log::info!(
+                    "rebuild of {disk} interrupted by shutdown; re-run replace on next start"
+                );
+                (
+                    last.unwrap_or_else(zero_report),
+                    Some("rebuild interrupted by shutdown".into()),
+                )
+            }
+            RebuildRunOutcome::Failed(last, e) => {
                 // The core self-marked a fatally failed spare and dropped the
                 // rebuild state; the replacement record stays in the config
                 // (the next assembly reports it) and the operator re-runs
@@ -471,7 +524,7 @@ impl ReplaceJob {
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
-                Some(e.to_string())
+                (last.unwrap_or_else(zero_report), Some(e.to_string()))
             }
         };
         // Record the outcome and release the slot; `finish` stores the
@@ -485,4 +538,10 @@ impl ReplaceJob {
             error,
         }));
     }
+}
+
+enum RebuildRunOutcome {
+    Done(RebuildReport),
+    Interrupted(Option<RebuildReport>),
+    Failed(Option<RebuildReport>, ArrayError),
 }

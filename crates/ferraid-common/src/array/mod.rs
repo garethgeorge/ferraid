@@ -44,7 +44,7 @@
 //! degraded read of never-written space would "reconstruct" garbage.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -195,6 +195,18 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
     now_ticks: Cell<u64>,
+    /// Monotonic write generation counter. Bumped under the stripe lock BEFORE
+    /// `disk.write_at` and again on write exit so `clear_idle` can detect any
+    /// write that overlapped or followed `flush_all_writable()` — even when
+    /// `dwell_ticks == 0` or a parity write failed transiently.
+    write_gen: Cell<u64>,
+    /// Per-region latest `write_gen` observed under the stripe lock.
+    region_write_gen: RefCell<BTreeMap<u64, u64>>,
+    /// Regions where `disk.write_at` succeeded but a writable parity write
+    /// failed transiently (leaving `data != parity` in that region). Pinned
+    /// here so `clear_idle` and `settle_parity_logs` NEVER clear their dirty
+    /// bits until `recover()` recomputes parity from data.
+    parity_unsettled: RefCell<BTreeSet<u64>>,
     /// Per-region tick of the most recent write, for dwell-based clearing.
     /// Absent entry == "not written since open" (idle).
     ///
@@ -225,6 +237,25 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         parity_devs: Vec<D>,
         intents: Vec<IntentLog<M>>,
     ) -> Result<Rc<Self>, ArrayError> {
+        Self::new_with_optional_intents(
+            layout,
+            data_devs,
+            parity_devs,
+            intents.into_iter().map(Some).collect(),
+        )
+    }
+
+    /// Construct an `ArrayCore` where parity slots that are already `Failed`
+    /// at boot (dead drives or inert stand-ins) may supply `None` instead of
+    /// opening/formatting an intent log. Any `None` parity slot starts
+    /// `DiskHealth::Failed` immediately so zero IO ever reaches it until
+    /// `replace_disk` installs a fresh device and intent log.
+    pub fn new_with_optional_intents(
+        layout: ArrayLayout,
+        data_devs: Vec<D>,
+        parity_devs: Vec<D>,
+        intents: Vec<Option<IntentLog<M>>>,
+    ) -> Result<Rc<Self>, ArrayError> {
         if data_devs.len() != layout.num_data() as usize {
             return Err(ArrayError::Geometry("data device count != layout"));
         }
@@ -244,7 +275,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
         let code =
             ParityCode::new(data_devs.len(), parity_devs.len()).map_err(ArrayError::Parity)?;
-        for intent in &intents {
+        for intent in intents.iter().flatten() {
             if intent.params().region_size() != layout.region_size() {
                 return Err(ArrayError::Geometry("intent log region size != layout"));
             }
@@ -262,7 +293,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             .into_iter()
             .zip(intents)
             .enumerate()
-            .map(|(j, (d, intent))| ParityDiskManager::new(DiskRef::Parity(j as u32), d, intent))
+            .map(|(j, (d, intent))| match intent {
+                Some(log) => ParityDiskManager::new(DiskRef::Parity(j as u32), d, log),
+                None => ParityDiskManager::new_failed_without_intent(DiskRef::Parity(j as u32), d),
+            })
             .collect();
 
         Ok(Rc::new(Self {
@@ -276,6 +310,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             scrub: RefCell::new(None),
             recover_state: RefCell::new(None),
             now_ticks: Cell::new(0),
+            write_gen: Cell::new(0),
+            region_write_gen: RefCell::new(BTreeMap::new()),
+            parity_unsettled: RefCell::new(BTreeSet::new()),
             last_write: RefCell::new(BTreeMap::new()),
             // 32 buffers comfortably covers the deepest realistic op overlap
             // (queue-depth writes at 3-ish buffers each is bounded by the
@@ -291,6 +328,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     pub fn vdev_len(&self, vdev: usize) -> Option<u64> {
         self.data.get(vdev).map(|d| d.len())
+    }
+
+    /// Effective logical IO alignment for `vdev`: the maximum of `vdev`'s own
+    /// alignment and every parity member's alignment (since RMW writes touch
+    /// parity at the exact `[off, off+len)` of the guest write).
+    pub fn vdev_io_align(&self, vdev: usize) -> Option<u32> {
+        let d_align = self.data.get(vdev)?.io_align();
+        let p_align = self
+            .parity
+            .iter()
+            .map(|p| p.io_align())
+            .max()
+            .unwrap_or(d_align);
+        Some(d_align.max(p_align))
     }
 
     /// Array-level activity totals, summed on demand from every disk's own
@@ -333,6 +384,44 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.parity.iter().filter(|p| p.accepts_writes())
     }
 
+    /// Strictly healthy parity disks — the ONLY parity disks eligible to clear
+    /// dirty bits or record a clean shutdown (`clear_idle` and
+    /// `settle_parity_logs`). A `Rebuilding` parity disk must keep its
+    /// all-dirty log intact until rebuild finishes and promotes it to `Healthy`.
+    fn healthy_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
+        self.parity.iter().filter(|p| p.healthy())
+    }
+
+    /// Regions dirty on ANY strictly-healthy parity member's log (used by
+    /// `clear_idle` so a `Rebuilding` parity disk's all-dirty bitmap neither
+    /// gets cleared nor triggers useless flush passes).
+    fn healthy_dirty_region_union(&self) -> Bitset {
+        let max_rc = self
+            .healthy_parity()
+            .map(|p| p.region_count())
+            .max()
+            .unwrap_or(0);
+        let mut acc = Bitset::new(max_rc);
+        for p in self.healthy_parity() {
+            p.union_dirty_into(&mut acc);
+        }
+        acc
+    }
+
+    /// Stamp `write_gen`, `region_write_gen`, and `last_write` for `regions`
+    /// (caller holds the stripe lock).
+    fn stamp_regions(&self, regions: Range<u64>) {
+        let wgen = self.write_gen.get().wrapping_add(1);
+        self.write_gen.set(wgen);
+        let now = self.now_ticks.get();
+        let mut rgen = self.region_write_gen.borrow_mut();
+        let mut lw = self.last_write.borrow_mut();
+        for r in regions {
+            rgen.insert(r, wgen);
+            lw.insert(r, now);
+        }
+    }
+
     /// Live (non-Failed) data disks — those that receive flushes. A Rebuilding
     /// data disk is flushed to make its rebuilt content durable even though it
     /// rejects guest writes.
@@ -361,22 +450,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     /// Durably mark `regions` dirty on every WRITABLE parity member's own
     /// log, returning only when each mark is durable on its own disk. A
-    /// fatal log-IO error fails that parity member (its log shares the
-    /// disk); a transient error fails the request. Zero writable parity
-    /// members ⇒ nothing to protect, no IO (guest writes proceed exactly as
-    /// they did when parity write failures degraded redundancy).
-    // Shared intent borrows are held across awaits: single-threaded
-    // cooperative model, and the only borrow_mut (replace) is gated on
-    // Failed + try_borrow_mut. See `intents` field docs.
-    #[allow(clippy::await_holding_refcell_ref)]
+    /// fatal log-IO error fails that parity member (classified and recorded
+    /// inside `ParityDiskManager::mark_dirty`); a transient error fails the
+    /// request. Zero writable parity members ⇒ nothing to protect, no IO.
     async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
         for p in self.writable_parity() {
             match p.mark_dirty(regions.clone()).await {
                 Ok(()) => {}
-                // Intent IO bypasses ManagedDisk (the log owns its own tail
-                // window on the same physical disk), so unlike data/parity IO
-                // the disk does NOT self-mark — classify and mark here.
-                Err(IntentError::Dev(e)) if e.is_fatal() => p.mark_failed(&e),
+                // Already recorded error + marked Failed by ParityDiskManager.
+                Err(IntentError::Dev(e)) if e.is_fatal() => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -434,7 +516,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
         let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
-        let align = disk.io_align() as u64;
+        let align = self.vdev_io_align(vdev).unwrap_or(disk.io_align()) as u64;
         if len == 0
             || !off.is_multiple_of(align)
             || !(len as u64).is_multiple_of(align)
@@ -458,7 +540,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         buf: &mut AlignedBuf,
     ) -> Result<(), ArrayError> {
         self.check_request(vdev, off, buf.len())?;
-        self.data[vdev].note_read();
 
         if !self.data[vdev].healthy() {
             return self.degraded_read(vdev, off, buf).await;
@@ -562,6 +643,26 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // The delta's last read was the parity patch above.
         self.scratch.borrow_mut().put(delta);
 
+        // Stamp regions BEFORE issuing `disk.write_at` and again on every exit
+        // path (via `_stamp_guard`, which drops BEFORE `_guard` releases the
+        // stripe lock): guarantees `clear_idle` never clears a region whose
+        // write overlapped or followed its flush, even on transient errors or
+        // when `dwell_ticks == 0`.
+        struct WriteStampGuard<'a, D: BlockDev, M: BlockDev> {
+            core: &'a ArrayCore<D, M>,
+            regions: Range<u64>,
+        }
+        impl<D: BlockDev, M: BlockDev> Drop for WriteStampGuard<'_, D, M> {
+            fn drop(&mut self) {
+                self.core.stamp_regions(self.regions.clone());
+            }
+        }
+        self.stamp_regions(regions.clone());
+        let _stamp_guard = WriteStampGuard {
+            core: self,
+            regions: regions.clone(),
+        };
+
         // Write new data and new parity (exact range). The ordering is
         // load-bearing: a FATAL data write failure marks the disk Failed
         // (self-marked in ManagedDisk) and fails the request BEFORE any
@@ -578,8 +679,17 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         disk.write_at(off, data).await?;
         #[cfg(feature = "canary-ignore-write-error")]
         let _ = disk.write_at(off, data).await;
-        self.for_each_writable_parity(async |j, p| p.write_at(off, &old_parity[j]).await)
-            .await?;
+        if let Err(e) = self
+            .for_each_writable_parity(async |j, p| p.write_at(off, &old_parity[j]).await)
+            .await
+        {
+            // Data write landed (at least in volatile cache), but a parity
+            // write failed transiently (`data != parity` in these regions).
+            // Pin them unsettled so `clear_idle` and `settle_parity_logs`
+            // never clear their dirty bits — recovery must recompute parity.
+            self.parity_unsettled.borrow_mut().extend(regions);
+            return Err(e);
+        }
         {
             let mut pool = self.scratch.borrow_mut();
             for b in old_parity {
@@ -587,17 +697,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             }
         }
 
-        // Stamp the touched regions for dwell-based clearing (still under
-        // the stripe lock, so `clear_idle`'s under-lock re-check sees it).
-        {
-            let now = self.now_ticks.get();
-            let mut lw = self.last_write.borrow_mut();
-            for r in regions {
-                lw.insert(r, now);
-            }
-        }
-
-        self.data[vdev].note_write();
         Ok(())
     }
 
@@ -623,39 +722,59 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// (whole devices — no ranged barrier exists). This is the FIRST half of
     /// the settlement ordering invariant: dirty intent bits may only be
     /// cleared once the data and parity they cover are durable, so a torn
-    /// clear can only ever re-run recovery (the safe direction). Errors
-    /// propagate (a fatal one already marked its disk Failed).
+    /// clear can only ever re-run recovery (the safe direction). Parity flush
+    /// uses the degrade-and-continue policy so one dying parity disk on `P>=2`
+    /// never blocks settling survivors.
     async fn flush_all_writable(&self) -> Result<(), ArrayError> {
         for d in self.writable_data() {
             d.flush().await?;
         }
-        for p in self.writable_parity() {
-            p.flush().await?;
-        }
+        self.for_each_writable_parity(async |_, p| p.flush().await)
+            .await?;
         Ok(())
     }
 
-    /// The SECOND half of the settlement invariant: each writable parity
-    /// member's log clears its own dirty bits and records its own clean
-    /// shutdown — LAST, strictly after the covering flushes. Callers must
-    /// have flushed first: [`Self::flush_all_writable`] on the guest paths,
-    /// or recovery's parity-only flush (recovery never writes data disks, so
-    /// their durable contents are already the ground truth it read).
-    // Shared intent borrows across awaits: see `intents` field docs.
-    #[allow(clippy::await_holding_refcell_ref)]
+    /// The SECOND half of the settlement invariant: each strictly-HEALTHY
+    /// parity member's log clears its own settled dirty bits and records its
+    /// own clean shutdown — LAST, strictly after the covering flushes.
+    ///
+    /// - `Rebuilding` parity members are skipped: their all-dirty intent log
+    ///   must remain intact until rebuild finishes and promotes them `Healthy`.
+    /// - Regions pinned in `parity_unsettled` (from a transient parity write
+    ///   error) stay dirty, and `set_clean_shutdown` is skipped for any parity
+    ///   disk that still carries dirty bits so the next boot's `recover()`
+    ///   recomputes them from data.
+    /// - A fatal intent-log IO error marks that parity disk `Failed` (via
+    ///   `ParityDiskManager`) and continues to the surviving parity disks so
+    ///   one flaky parity disk never wedges recovery or clean stop on `P>=2`.
     async fn settle_parity_logs(&self) -> Result<(), ArrayError> {
-        for p in self.writable_parity() {
-            let dirty = p.dirty_regions();
+        let unsettled = self.parity_unsettled.borrow().clone();
+        for p in self.healthy_parity() {
+            let dirty: Vec<u64> = p
+                .dirty_regions()
+                .into_iter()
+                .filter(|r| !unsettled.contains(r))
+                .collect();
             if !dirty.is_empty() {
-                p.clear_dirty(&dirty).await?;
+                match p.clear_dirty(&dirty).await {
+                    Ok(()) => {}
+                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            p.set_clean_shutdown().await?;
+            if p.dirty_regions().is_empty() {
+                match p.set_clean_shutdown().await {
+                    Ok(()) => {}
+                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         Ok(())
     }
 
     /// Full settle for clean shutdown: flush every device, then clear every
-    /// writable parity member's log and record its clean shutdown (the
+    /// strictly-healthy parity member's log and record its clean shutdown (the
     /// flush-first/clear-last invariant — see [`Self::flush_all_writable`]).
     /// The caller guarantees quiescence (no in-flight writes).
     pub async fn settle(&self) -> Result<(), ArrayError> {
@@ -666,20 +785,21 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     }
 
     /// Dwell-based lazy clearing: durably clear regions that have been
-    /// write-idle for at least `dwell_ticks`. `now_ticks` is caller-injected
-    /// logical time (the daemon passes a monotonic millisecond clock from
-    /// its periodic tick; the sim passes whatever it likes — no wall clock
-    /// in this crate); it also refreshes the clock used to stamp writes.
-    /// Bounds crash-recovery cost on long-running arrays without paying
-    /// intent IO on the hot path. Returns the number of regions cleared.
+    /// write-idle for at least `dwell_ticks` on strictly-healthy parity disks.
+    /// `now_ticks` is caller-injected logical time (the daemon passes a
+    /// monotonic millisecond clock from its periodic tick; the sim passes
+    /// whatever it likes — no wall clock in this crate); it also refreshes the
+    /// clock used to stamp writes. Bounds crash-recovery cost on long-running
+    /// arrays without paying intent IO on the hot path. Returns the number of
+    /// regions cleared.
     ///
-    /// Ordering per region (the settle rule, made concurrent-safe): flush
-    /// data + parity FIRST (once, for the whole batch), then re-check
-    /// idleness under the region's stripe lock (a write that landed after
-    /// the flush re-stamped it and is skipped), then clear. A torn clear
-    /// merely re-runs recovery for that region — the safe direction.
-    // Shared intent borrows across awaits: see `intents` field docs.
-    #[allow(clippy::await_holding_refcell_ref)]
+    /// Ordering per region (the settle rule, made concurrent-safe): snapshot
+    /// `write_gen` and flush data + parity FIRST (once, for the whole batch),
+    /// then under each region's stripe lock skip if the region is pinned
+    /// unsettled, if any write touched it since before the flush
+    /// (`region_write_gen[r] > gen_before` — closes `dwell_ticks == 0` too),
+    /// or if it is no longer idle; only then clear on `healthy_parity()`. A
+    /// torn clear merely re-runs recovery for that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
         self.now_ticks.set(now_ticks);
         let now = now_ticks;
@@ -688,12 +808,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 .is_none_or(|&t| now.saturating_sub(t) >= dwell_ticks)
         };
 
-        // Candidate pass (no locks): dirty on any writable log AND idle.
+        // Snapshot write generation BEFORE flushing so any write whose data
+        // could land during/after `flush_all_writable` is unconditionally
+        // detected under the per-region stripe lock below (even if
+        // `dwell_ticks == 0`).
+        let gen_before = self.write_gen.get();
+
+        // Candidate pass (no locks): dirty on any strictly-HEALTHY parity log,
+        // not pinned unsettled, and idle past the dwell.
         let candidates: Vec<u64> = {
             let lw = self.last_write.borrow();
-            self.dirty_region_union()
+            let unsettled = self.parity_unsettled.borrow();
+            self.healthy_dirty_region_union()
                 .ones()
-                .filter(|&r| is_idle(&lw, r))
+                .filter(|&r| !unsettled.contains(&r) && is_idle(&lw, r))
                 .collect()
         };
         if candidates.is_empty() {
@@ -702,6 +830,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
         // One whole-device flush pass covers every candidate's data+parity
         // (flush-first half of the settlement invariant).
+        // CANARY: skips the flush so the fuzz harness proves it catches a
+        // `clear_idle` write hole. Never ships enabled.
+        #[cfg(not(feature = "canary-clear-idle-no-flush"))]
         self.flush_all_writable().await?;
 
         let gpr = self.layout.granules_per_region();
@@ -710,18 +841,34 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             // One region at a time: the stripe lock is all-or-nothing over
             // one contiguous range (no hold-and-wait ⇒ no deadlock).
             let _guard = self.locks.lock(r * gpr..(r + 1) * gpr).await;
-            // Re-check under the lock: a write that landed after our flush
-            // re-stamped the region (its data may be unflushed — skip it).
-            if !is_idle(&self.last_write.borrow(), r) {
+            // Re-check under the lock: skip if pinned unsettled, if any write
+            // touched this region since before our flush (handles `dwell == 0`
+            // and transient errors), or if re-stamped within the dwell.
+            if self.parity_unsettled.borrow().contains(&r)
+                || self
+                    .region_write_gen
+                    .borrow()
+                    .get(&r)
+                    .is_some_and(|&g| g > gen_before)
+                || !is_idle(&self.last_write.borrow(), r)
+            {
                 continue;
             }
-            for p in self.writable_parity() {
+            let mut cleared_any = false;
+            for p in self.healthy_parity() {
                 if p.is_dirty(r) {
-                    p.clear_dirty(&[r]).await?;
+                    match p.clear_dirty(&[r]).await {
+                        Ok(()) => cleared_any = true,
+                        // Already recorded error + marked Failed by ParityDiskManager.
+                        Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
-            self.last_write.borrow_mut().remove(&r);
-            cleared += 1;
+            if cleared_any {
+                self.last_write.borrow_mut().remove(&r);
+                cleared += 1;
+            }
         }
         Ok(cleared)
     }

@@ -953,7 +953,8 @@ fn remove_end_to_end() {
     );
     let seqno0 = parse_seqno(&out);
 
-    // 4. remove p1 (an ok PARITY member): allowed, no resync, wipe reminder.
+    // 4. remove p1 (an ok PARITY member): allowed, marks remaining parity all-dirty
+    //    (P=2 -> P=1 transitions RS -> XOR), wipe reminder.
     let out = cli_ok(
         &binary,
         &[
@@ -980,8 +981,8 @@ fn remove_end_to_end() {
         "parity removal must remind to wipe the stale anchor:\n{out}"
     );
     assert!(
-        !out.contains("FULL parity resync"),
-        "removing a parity member needs no resync:\n{out}"
+        out.contains("FULL parity resync"),
+        "removing a parity member must mark remaining parity for full resync:\n{out}"
     );
     let seqno1 = parse_seqno(&out);
     assert!(
@@ -1015,15 +1016,15 @@ fn remove_end_to_end() {
         "the scan's seqno must match the remove commit:\n{out}"
     );
 
-    // 6. restart on the surviving 3 members: parity removal ⇒ NO resync (clean
-    //    recovery), and the marker on d0 is intact.
+    // 6. restart on the surviving 3 members: parity removal ⇒ full parity
+    //    resync (P=2 -> P=1 transitions RS -> XOR), and the marker on d0 is intact.
     {
         let devices = [d0.clone(), d1.clone(), p0.clone()];
         let daemon = DaemonChild::spawn(&binary, RPOOL, &devices, Some(&socket), 2)
             .expect("spawn daemon after parity removal");
         assert!(
-            daemon.online_line.contains("clean=true"),
-            "parity removal needs no resync; restart must be clean: {}",
+            daemon.online_line.contains("clean=false"),
+            "parity removal forces a full resync; restart must recover: {}",
             daemon.online_line
         );
         wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");

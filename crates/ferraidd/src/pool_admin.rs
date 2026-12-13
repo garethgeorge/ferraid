@@ -11,7 +11,7 @@
 //! handled by recreating the log; the daemon's open path treats a params
 //! mismatch as "no valid log" and recreates it all-dirty.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -47,9 +47,23 @@ pub struct LocatedDisk {
     pub geom: MetaGeometry,
 }
 
+fn open_locked_file(path: &Path) -> Result<FileDev> {
+    FileDev::open_locked(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            anyhow::anyhow!(
+                "device {} is locked by another running ferraid process",
+                path.display()
+            )
+        } else {
+            anyhow::Error::from(e).context(format!("open {}", path.display()))
+        }
+    })
+}
+
 /// Open `pool` offline from explicit member device paths: probe every
-/// anchor, require a single array, assemble the mirrored config, and verify
-/// the config's `array_name` matches.
+/// anchor, require a single array, assemble the mirrored config, roll forward
+/// ONLY onto active `Ok` members (never mutating `Failed` or ejected disks),
+/// and verify the config's `array_name` matches.
 pub fn open_pool(pool: &str, devices: &[PathBuf]) -> Result<LocatedPool> {
     // The probe/agree algorithm is shared with the online `discovery::assemble`
     // path — one on-disk encoding of "a valid ferraid pool", driven here over
@@ -58,8 +72,9 @@ pub fn open_pool(pool: &str, devices: &[PathBuf]) -> Result<LocatedPool> {
         devices,
         "no member devices given",
         &crate::discovery::BlockOnDriver,
-        |path| FileDev::open(path, true).with_context(|| format!("open {}", path.display())),
+        open_locked_file,
         Some(pool),
+        false,
         |members| {
             // Offline addressing: name the FIRST device carrying a foreign
             // array (the same single-line message this path has always used).
@@ -76,6 +91,18 @@ pub fn open_pool(pool: &str, devices: &[PathBuf]) -> Result<LocatedPool> {
             )
         },
     )?;
+
+    let active_guids: BTreeSet<Guid> = probed
+        .meta
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Ok)
+        .map(|m| m.guid)
+        .collect();
+    let mut mirror = probed.mirror;
+    mirror.retain_disks(|i| active_guids.contains(&probed.members[i].anchor.disk_guid));
+    smol::block_on(mirror.roll_forward())
+        .map_err(|e| anyhow::anyhow!("roll forward mirrored config: {e}"))?;
 
     let disks: BTreeMap<Guid, LocatedDisk> = probed
         .members
@@ -94,7 +121,7 @@ pub fn open_pool(pool: &str, devices: &[PathBuf]) -> Result<LocatedPool> {
     Ok(LocatedPool {
         meta: probed.meta,
         seqno: probed.seqno,
-        mirror: probed.mirror,
+        mirror,
         disks,
     })
 }
@@ -135,17 +162,19 @@ fn fanout_disks(
     out
 }
 
-/// Recreate every located `state: ok` parity member's intent log ALL-DIRTY
-/// with `iparams` (the geometry for the NEW config). Returns how many logs
-/// were rewritten. Callers run this BEFORE their config commit — the
-/// ordering invariant is stated in the [`crate::member_format`] module doc.
+/// Recreate every located `state: ok` parity member's intent log (except
+/// `exclude`, if given) ALL-DIRTY with `iparams` (the geometry for the NEW
+/// config). Returns how many logs were rewritten. Callers run this BEFORE
+/// their config commit — the ordering invariant is stated in the
+/// [`crate::member_format`] module doc.
 fn mark_all_parity_dirty(
     lp: &LocatedPool,
     iparams: &ferraid_common::intent::IntentParams,
+    exclude: Option<Guid>,
 ) -> Result<usize> {
     let mut rewritten = 0usize;
     for m in &lp.meta.members {
-        if m.role != MemberRole::Parity || m.state != MemberState::Ok {
+        if m.role != MemberRole::Parity || m.state != MemberState::Ok || Some(m.guid) == exclude {
             continue;
         }
         let Some(d) = lp.disks.get(&m.guid) else {
@@ -221,9 +250,28 @@ pub fn add_data_disks(
         .max()
         .map(|n| n + 1)
         .unwrap_or_else(|| lp.meta.members_of(MemberRole::Data).count() as u64);
+    // Reject duplicate devices among `new_data` and against existing members.
+    let mut seen_devs: BTreeSet<PathBuf> = lp
+        .disks
+        .values()
+        .map(|d| std::fs::canonicalize(&d.path).unwrap_or_else(|_| d.path.clone()))
+        .collect();
+    for path in new_data {
+        let canon = std::fs::canonicalize(path)
+            .with_context(|| format!("resolve device path {}", path.display()))?;
+        if !seen_devs.insert(canon.clone()) {
+            bail!(
+                "duplicate device {} (resolves to {}): each new disk must be distinct from \
+                 existing members and other new disks",
+                path.display(),
+                canon.display()
+            );
+        }
+    }
+
     let mut new_disks: Vec<NewDisk> = Vec::with_capacity(new_data.len());
     for (next_index, path) in (first_index..).zip(new_data.iter()) {
-        let dev = FileDev::open(path, true).with_context(|| format!("open {}", path.display()))?;
+        let dev = open_locked_file(path)?;
         if smol::block_on(probe_anchor(&dev))
             .map_err(|e| anyhow::anyhow!("probe {}: {e}", path.display()))?
             .is_some()
@@ -301,7 +349,7 @@ pub fn add_data_disks(
     //    ordering invariant, stated in the `member_format` module doc).
     let iparams =
         member_format::intent_params(array_guid.uuid16(), lp.meta.region_size, parity_cover);
-    let parity_marked = mark_all_parity_dirty(&lp, &iparams)?;
+    let parity_marked = mark_all_parity_dirty(&lp, &iparams, None)?;
 
     // 3. Commit the config update to old + new disks.
     let extra: Vec<(FileDev, MetaGeometry)> =
@@ -379,15 +427,17 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
     // absent when it is failed.
     require_ok_members_present(&lp, Some(target.guid))?;
 
-    // Removing a DATA member changes N ⇒ all parity is stale: mark every
-    // parity log all-dirty BEFORE the config commit.
-    let parity_resync = target.role == MemberRole::Data;
-    if parity_resync {
+    // Removing ANY member (data OR parity) changes (N, P) or shifts positional
+    // parity indices (and P=2->1 switches RS to XOR; P=3->2 changes Leopard-RS
+    // FFT order), invalidating existing parity bytes: unconditionally mark
+    // every REMAINING writable parity log all-dirty BEFORE the config commit.
+    let parity_resync = true;
+    {
         let data_usables: Vec<u64> = lp
             .meta
             .members_of(MemberRole::Data)
             .filter(|m| m.guid != target.guid)
-            .map(|m| lp.disks[&m.guid].geom.usable())
+            .map(|m| m.geom.usable())
             .collect();
         let layout = ArrayLayout::new(
             lp.meta.granule_size,
@@ -402,7 +452,7 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
             lp.meta.region_size,
             parity_cover,
         );
-        mark_all_parity_dirty(&lp, &iparams)?;
+        mark_all_parity_dirty(&lp, &iparams, Some(target.guid))?;
     }
 
     // Commit: drop the member and any replacement records touching it; fan
@@ -438,4 +488,264 @@ pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::member_format::{config_slot_bytes, open_parity_intent, parity_geometry};
+    use crate::pool_create::format_pool;
+    use ferraid_common::config_store::read_best;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TmpDir {
+        path: PathBuf,
+    }
+
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!("ferraid_admin_{}_{}_{tag}", std::process::id(), id));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_disk(path: &Path, len: u64) {
+        let f = std::fs::File::create(path).unwrap();
+        f.set_len(len).unwrap();
+    }
+
+    const DATA_LEN: u64 = META_RESERVE_BYTES + (1 << 20);
+    const PARITY_LEN: u64 = META_RESERVE_BYTES + (16 << 20);
+    const GRANULE: u64 = 4096;
+    const REGION: u64 = 16384;
+
+    #[test]
+    fn remove_parity_marks_remaining_parity_all_dirty() {
+        let dir = TmpDir::new("rmparity");
+        let d0 = dir.join("d0.img");
+        let d1 = dir.join("d1.img");
+        let p0 = dir.join("p0.img");
+        let p1 = dir.join("p1.img");
+        for p in [&d0, &d1] {
+            make_disk(p, DATA_LEN);
+        }
+        for p in [&p0, &p1] {
+            make_disk(p, PARITY_LEN);
+        }
+        let created = format_pool(
+            "tank",
+            &[d0.clone(), d1.clone()],
+            &[p0.clone(), p1.clone()],
+            GRANULE,
+            REGION,
+        )
+        .unwrap();
+
+        // Pretend p0 was clean-settled before removing p1 (so we verify
+        // remove_disk actively rewrites p0's intent log all-dirty).
+        {
+            let dev = FileDev::open(&p0, true).unwrap();
+            let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
+            let window = geom.intent_window(dev).unwrap();
+            let intent = smol::block_on(open_parity_intent(
+                window,
+                created.array_guid.uuid16(),
+                None,
+            ))
+            .unwrap()
+            .expect("valid intent");
+            let all: Vec<u64> = intent.dirty_regions();
+            smol::block_on(intent.clear_dirty(&all)).unwrap();
+            smol::block_on(intent.set_clean_shutdown()).unwrap();
+            assert!(intent.was_clean_shutdown());
+            assert!(intent.dirty_regions().is_empty());
+        }
+
+        // Remove p1 (P=2 -> P=1 shifts RS to XOR): p0 MUST be marked all-dirty.
+        let rep = remove_disk(
+            "tank",
+            &[d0.clone(), d1.clone(), p0.clone(), p1.clone()],
+            "p1",
+        )
+        .unwrap();
+        assert_eq!(rep.removed.name, "p1");
+        assert!(rep.parity_resync, "parity removal must require full resync");
+
+        let dev = FileDev::open(&p0, true).unwrap();
+        let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
+        let window = geom.intent_window(dev).unwrap();
+        let intent = smol::block_on(open_parity_intent(
+            window,
+            created.array_guid.uuid16(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid intent");
+        assert!(!intent.was_clean_shutdown());
+        assert_eq!(intent.dirty_regions().len() as u64, created.regions_to_sync);
+    }
+
+    #[test]
+    fn remove_with_second_absent_failed_data_member_does_not_panic() {
+        let dir = TmpDir::new("twofailed");
+        let d0 = dir.join("d0.img");
+        let d1 = dir.join("d1.img");
+        let d2 = dir.join("d2.img");
+        let p0 = dir.join("p0.img");
+        let p1 = dir.join("p1.img");
+        for p in [&d0, &d1, &d2] {
+            make_disk(p, DATA_LEN);
+        }
+        for p in [&p0, &p1] {
+            make_disk(p, PARITY_LEN);
+        }
+        format_pool(
+            "tank",
+            &[d0.clone(), d1.clone(), d2.clone()],
+            &[p0.clone(), p1.clone()],
+            GRANULE,
+            REGION,
+        )
+        .unwrap();
+
+        // Mark BOTH d1 and d2 as Failed in the committed config.
+        {
+            let mut lp = open_pool(
+                "tank",
+                &[d0.clone(), d1.clone(), d2.clone(), p0.clone(), p1.clone()],
+            )
+            .unwrap();
+            let fanout = fanout_disks(&lp, None, &[]);
+            lp.mirror.set_disks(fanout);
+            smol::block_on(lp.mirror.update(|m| {
+                for mm in &mut m.members {
+                    if mm.name == "d1" || mm.name == "d2" {
+                        mm.state = MemberState::Failed;
+                    }
+                }
+            }))
+            .unwrap();
+        }
+
+        // Now remove d1 while BOTH d1 and d2 are absent from member_devices.
+        // Previously this panicked indexing `lp.disks[&d2.guid]`.
+        let rep = remove_disk("tank", &[d0.clone(), p0.clone(), p1.clone()], "d1").unwrap();
+        assert_eq!(rep.removed.name, "d1");
+        assert!(rep.parity_resync);
+
+        let lp = open_pool("tank", &[d0, p0, p1]).unwrap();
+        let names: Vec<&str> = lp.meta.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["d0", "d2", "p0", "p1"]);
+    }
+
+    #[test]
+    fn open_pool_skips_roll_forward_on_failed_disk() {
+        let dir = TmpDir::new("norollfailed");
+        let d0 = dir.join("d0.img");
+        let d1 = dir.join("d1.img");
+        let p0 = dir.join("p0.img");
+        make_disk(&d0, DATA_LEN);
+        make_disk(&d1, DATA_LEN);
+        make_disk(&p0, PARITY_LEN);
+        let created = format_pool(
+            "tank",
+            &[d0.clone(), d1.clone()],
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+        )
+        .unwrap();
+
+        // Mark d1 Failed and commit ONLY to [d0, p0], leaving d1 at seqno 1.
+        {
+            let mut lp = open_pool("tank", &[d0.clone(), d1.clone(), p0.clone()]).unwrap();
+            let d1_guid = lp
+                .meta
+                .members
+                .iter()
+                .find(|m| m.name == "d1")
+                .unwrap()
+                .guid;
+            let fanout = fanout_disks(&lp, Some(d1_guid), &[]);
+            lp.mirror.set_disks(fanout);
+            let seq = smol::block_on(lp.mirror.update(|m| {
+                for mm in &mut m.members {
+                    if mm.guid == d1_guid {
+                        mm.state = MemberState::Failed;
+                    }
+                }
+            }))
+            .unwrap();
+            assert_eq!(seq, 2);
+        }
+
+        // Re-open the pool with d1 still attached; roll_forward must NOT touch d1.
+        let lp = open_pool("tank", &[d0, d1.clone(), p0]).unwrap();
+        assert_eq!(lp.seqno, 2);
+        drop(lp);
+
+        let dev = FileDev::open(&d1, false).unwrap();
+        let anchor = smol::block_on(probe_anchor(&dev)).unwrap().unwrap();
+        let geom =
+            MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
+                .unwrap();
+        let doc = smol::block_on(read_best(&dev, &geom, Some(&created.array_guid)))
+            .unwrap()
+            .expect("d1 config still readable");
+        assert_eq!(
+            doc.seqno, 1,
+            "Failed member d1 must NOT be rolled forward during open_pool"
+        );
+    }
+
+    #[test]
+    fn add_data_disks_rejects_duplicate_paths() {
+        let dir = TmpDir::new("adddup");
+        let d0 = dir.join("d0.img");
+        let p0 = dir.join("p0.img");
+        let d1 = dir.join("d1.img");
+        make_disk(&d0, DATA_LEN);
+        make_disk(&p0, PARITY_LEN);
+        make_disk(&d1, DATA_LEN);
+        format_pool(
+            "tank",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+        )
+        .unwrap();
+
+        // Duplicate within new_data.
+        let err = add_data_disks("tank", &[d0.clone(), p0.clone()], &[d1.clone(), d1.clone()])
+            .err()
+            .expect("duplicate new_data must fail");
+        assert!(
+            format!("{err:#}").contains("duplicate device"),
+            "got: {err:#}"
+        );
+
+        // Existing member passed again as new_data.
+        let err = add_data_disks("tank", &[d0.clone(), p0.clone()], &[d0])
+            .err()
+            .expect("existing member as new_data must fail");
+        assert!(
+            format!("{err:#}").contains("duplicate device"),
+            "got: {err:#}"
+        );
+    }
 }

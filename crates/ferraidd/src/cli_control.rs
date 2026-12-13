@@ -24,8 +24,10 @@ const VANISH_GRACE: Duration = Duration::from_secs(5);
 pub fn cmd_stop(socket: &Path) -> Result<()> {
     match ipc::request(socket, &RpcRequest::Stop)? {
         RpcResponse::Stopping => {
-            // Wait for the daemon to actually go away.
-            for _ in 0..150 {
+            // Wait for the daemon to finish draining/settling and close its
+            // socket. Bound exceeds `SETTLE_TIMEOUT` (300 s) so a busy settle
+            // does not spuriously time out `ferraidd stop`.
+            for _ in 0..1600 {
                 if ipc::request(socket, &RpcRequest::Ping).is_err() {
                     println!("stopped");
                     return Ok(());
@@ -82,19 +84,20 @@ fn poll_interval() -> Duration {
 }
 
 /// `status <pool>`: render the shared status document (or dump it as JSON).
-/// Returns the process exit code: 0 healthy, 2 needs attention.
+/// Returns the process exit code: 0 healthy, 2 needs attention (honored for
+/// `--json` as well as human output).
 pub fn cmd_status_pool(socket: &Path, json: bool) -> Result<u8> {
     let info = fetch_status(socket)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&info)?);
-        return Ok(0);
+        return Ok(render::status_outcome(&info.status).code());
     }
     Ok(render::render_status(&info, socket).code())
 }
 
 /// Offline listing: scan for anchors, group them by array, and describe each
 /// pool found (config members vs. devices present, daemon liveness).
-pub fn cmd_status_offline(scan_dir: Option<PathBuf>) -> Result<()> {
+pub fn cmd_status_offline(scan_dir: Option<PathBuf>, socket: Option<PathBuf>) -> Result<()> {
     let dir = scan_dir_or_default(scan_dir);
     let groups = discovery::scan_groups(&dir)?;
     if groups.is_empty() {
@@ -121,7 +124,7 @@ pub fn cmd_status_offline(scan_dir: Option<PathBuf>) -> Result<()> {
             guid_short(&guid.to_hex()),
             group.seqno
         );
-        let sock = resolve_socket(&meta.array_name, None);
+        let sock = resolve_socket(&meta.array_name, socket.clone());
         let daemon = match ipc::request(&sock, &RpcRequest::Ping) {
             Ok(RpcResponse::Pong) => format!("running ({})", sock.display()),
             _ if sock.exists() => format!("socket present but not answering ({})", sock.display()),

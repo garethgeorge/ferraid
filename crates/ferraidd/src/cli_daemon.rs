@@ -147,6 +147,7 @@ pub fn cmd_start(
 
     install_signal_handlers();
     let stop_requested = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::new(AtomicBool::new(false));
     // Published vdev list: empty until recovery completes and the ublk
     // devices exist; the RPC server serves status meanwhile.
     let vdev_infos: Arc<Mutex<Vec<VdevInfo>>> = Arc::new(Mutex::new(Vec::new()));
@@ -155,9 +156,18 @@ pub fn cmd_start(
     let server = {
         let coord = boot.handle.clone();
         let stop = stop_requested.clone();
+        let stopping = stopping.clone();
         let vdev_infos = vdev_infos.clone();
         ipc::serve(&socket, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Stop => {
+                stop.store(true, Ordering::Release);
+                stopping.store(true, Ordering::Release);
+                RpcResponse::Stopping
+            }
+            _ if stopping.load(Ordering::Acquire) => RpcResponse::Error {
+                message: "daemon is stopping".into(),
+            },
             RpcRequest::Status => match coord.status() {
                 Ok(status) => {
                     let vdevs = vdev_infos.lock().unwrap().clone();
@@ -197,10 +207,6 @@ pub fn cmd_start(
                     message: format!("{e:#}"),
                 },
             },
-            RpcRequest::Stop => {
-                stop.store(true, Ordering::Relaxed);
-                RpcResponse::Stopping
-            }
         })?
     };
     println!("control socket: {}", socket.display());
@@ -239,8 +245,9 @@ pub fn cmd_start(
         match boot.waiter.wait_timeout(poll) {
             Some(Ok(outcome)) => break outcome,
             Some(Err(e)) => {
-                server.shutdown()?;
+                stopping.store(true, Ordering::Release);
                 abort_boot(boot);
+                server.shutdown()?;
                 let _ = std::fs::remove_file(&socket);
                 return Err(e);
             }
@@ -250,8 +257,9 @@ pub fn cmd_start(
                         r.finish();
                     }
                     println!("stopping during recovery...");
-                    server.shutdown()?;
+                    stopping.store(true, Ordering::Release);
                     abort_boot(boot);
+                    server.shutdown()?;
                     let _ = std::fs::remove_file(&socket);
                     println!("stopped cleanly (recovery resumes on the next start)");
                     return Ok(());
@@ -272,7 +280,15 @@ pub fn cmd_start(
     if let Some(r) = reporter.as_mut() {
         r.finish();
     }
-    let handle = array_target::attach_vdevs(boot, outcome)?;
+    let handle = match array_target::attach_vdevs(boot, outcome) {
+        Ok(h) => h,
+        Err(e) => {
+            stopping.store(true, Ordering::Release);
+            let _ = server.shutdown();
+            let _ = std::fs::remove_file(&socket);
+            return Err(e);
+        }
+    };
     println!(
         "array '{}' online (guid {}, config seqno {}, recovery: clean={} regions={})",
         array_name, array_guid, handle.seqno, handle.was_clean, handle.recovered_regions
@@ -319,9 +335,16 @@ pub fn cmd_start(
     // (see `on_signal`), and unsettled regions recover on the next start. Each
     // teardown phase logs at info (`RUST_LOG=info`) to pinpoint a slow stop.
     println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
-    server.shutdown()?;
-    handle.stop()?;
+    // Keep the IPC server alive (answering Ping while refusing mutating RPCs)
+    // until `handle.stop()` has ACTUALLY drained ublk queues, settled parity,
+    // and joined the coordinator — so `ferraidd stop` only sees Ping fail and
+    // returns once the daemon has truly released the pool and member locks.
+    stopping.store(true, Ordering::Release);
+    let stop_res = handle.stop();
+    let srv_res = server.shutdown();
     let _ = std::fs::remove_file(&socket);
+    stop_res?;
+    srv_res?;
     println!("stopped cleanly");
     Ok(())
 }

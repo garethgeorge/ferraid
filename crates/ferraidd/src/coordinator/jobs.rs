@@ -44,6 +44,10 @@ use super::Core;
 pub(crate) struct BackgroundJob<O> {
     running: Cell<bool>,
     progress: Cell<Option<Progress>>,
+    /// Live in-flight counters (scrub `repaired_parity`, rebuild `read_errors`),
+    /// surfaced in `Status` while the job runs.
+    repaired_parity: Cell<Option<u64>>,
+    read_errors: Cell<Option<u64>>,
     last: RefCell<Option<O>>,
     /// When the current run was claimed/born — the tracker owns the
     /// orchestration wall clock, so `Status` reports each op's elapsed time
@@ -56,6 +60,8 @@ impl<O> BackgroundJob<O> {
         Self {
             running: Cell::new(false),
             progress: Cell::new(None),
+            repaired_parity: Cell::new(None),
+            read_errors: Cell::new(None),
             last: RefCell::new(None),
             started: Cell::new(None),
         }
@@ -71,6 +77,8 @@ impl<O> BackgroundJob<O> {
         Self {
             running: Cell::new(true),
             progress: Cell::new(Some(initial)),
+            repaired_parity: Cell::new(None),
+            read_errors: Cell::new(None),
             last: RefCell::new(None),
             started: Cell::new(Some(Instant::now())),
         }
@@ -107,6 +115,18 @@ impl<O> BackgroundJob<O> {
         self.progress.set(Some(progress));
     }
 
+    /// Publish in-flight progress along with live scrub/rebuild counters.
+    pub(crate) fn publish_counters(
+        &self,
+        progress: Progress,
+        repaired_parity: Option<u64>,
+        read_errors: Option<u64>,
+    ) {
+        self.progress.set(Some(progress));
+        self.repaired_parity.set(repaired_parity);
+        self.read_errors.set(read_errors);
+    }
+
     /// Complete the run: record `outcome` into `last` FIRST, then clear
     /// progress, then clear the running flag — the ordering that makes
     /// "progress gone" imply "outcome visible". `finish(None)` overwrites any
@@ -114,12 +134,19 @@ impl<O> BackgroundJob<O> {
     pub(crate) fn finish(&self, outcome: Option<O>) {
         *self.last.borrow_mut() = outcome;
         self.progress.set(None);
+        self.repaired_parity.set(None);
+        self.read_errors.set(None);
         self.running.set(false);
     }
 
     /// Current in-flight typed progress, or `None` when idle.
     pub(crate) fn progress(&self) -> Option<Progress> {
         self.progress.get()
+    }
+
+    /// Current in-flight live counters `(repaired_parity, read_errors)`.
+    pub(crate) fn live_counters(&self) -> (Option<u64>, Option<u64>) {
+        (self.repaired_parity.get(), self.read_errors.get())
     }
 
     /// Milliseconds since the current run was claimed (for `Status`'s
@@ -140,27 +167,36 @@ impl<O: Clone> BackgroundJob<O> {
     }
 }
 
-/// Background scrub driver: step until the scrub reports done, publishing the
-/// latest progress to `job` after each step. Returns the last report the core
-/// produced (the final one on success; the high-water snapshot on a mid-flight
-/// failure) alongside the error, so a failure's summary still carries the
-/// report it got to.
+/// Outcome of driving a scrub: completed, interrupted by shutdown, or errored.
+pub(crate) enum ScrubRunOutcome {
+    Done(ScrubReport),
+    Interrupted(Option<ScrubReport>),
+    Failed(Option<ScrubReport>, ArrayError),
+}
+
+/// Background scrub driver: step until the scrub reports done (or `shutdown`
+/// is observed between steps), publishing the latest progress and live repair
+/// count to `job` after each step.
 pub(crate) async fn run_scrub<O>(
     core: &Core,
     job: &BackgroundJob<O>,
-) -> (Option<ScrubReport>, Option<ArrayError>) {
+    shutdown: &Cell<bool>,
+) -> ScrubRunOutcome {
     let mut last: Option<ScrubReport> = None;
     loop {
+        if shutdown.get() {
+            return ScrubRunOutcome::Interrupted(last);
+        }
         match core.scrub_step(32).await {
             Ok(r) => {
-                job.publish(r.progress);
+                job.publish_counters(r.progress, Some(r.repaired_parity), None);
                 let done = r.progress.done;
                 last = Some(r);
                 if done {
-                    return (last, None);
+                    return ScrubRunOutcome::Done(last.expect("just set"));
                 }
             }
-            Err(e) => return (last, Some(e)),
+            Err(e) => return ScrubRunOutcome::Failed(last, e),
         }
     }
 }

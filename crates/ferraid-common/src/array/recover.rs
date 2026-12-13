@@ -104,9 +104,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// the survivors cannot cover is counted `unrecoverable` and skipped. But
     /// a fatal read error on a member believed HEALTHY still aborts with it
     /// marked Failed: recovery cannot trust a codeword it could not read.
-    // Shared intent borrows across awaits: see the `intent` field docs on
-    // `ParityDiskManager`.
-    #[allow(clippy::await_holding_refcell_ref)]
     pub async fn recover_step(&self, max_regions: u64) -> Result<RecoveryReport, ArrayError> {
         // First call: snapshot the dirty union as the (dense) work list.
         if self.recover_state.borrow().is_none() {
@@ -159,16 +156,18 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let rstart = region * self.layout.region_size();
             let rend = (rstart + self.layout.region_size()).min(self.parity_cover);
             let mut gstart = rstart;
+            let mut region_unrecoverable = false;
             while gstart < rend {
                 // Rebuild the codeword at this granule position from data.
                 // Healthy all-data path reads every data disk directly; a
                 // fatal DATA-disk read error aborts recovery (the disk marked
                 // itself Failed): data is ground truth and parity cannot be
-                // recomputed without it. Degraded start (a Failed data member)
-                // reconstructs the missing shard from the survivors + parity
-                // instead — a granule the survivors cannot cover (more members
-                // missing than parity can absorb) is skipped, not aborted, so
-                // the array still comes online for the reachable data.
+                // recomputed without it. Degraded start (an Absent or
+                // unreadable Failed data member) reconstructs the missing
+                // shard from the survivors + parity instead — a granule the
+                // survivors cannot cover (more members missing than parity can
+                // absorb) is skipped, not aborted, so the array still comes
+                // online for the reachable data.
                 let granule = self.layout.granule_index(gstart);
                 if self
                     .recover_gather_codeword(granule, gstart, &mut shards)
@@ -189,8 +188,12 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     report.granules_rewritten += 1;
                 } else {
                     report.unrecoverable_granules += 1;
+                    region_unrecoverable = true;
                 }
                 gstart += g;
+            }
+            if !region_unrecoverable {
+                self.parity_unsettled.borrow_mut().remove(&region);
             }
             report.progress.cursor += 1;
             // Persist progress after every region so an error retry (or a
@@ -229,46 +232,65 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     /// Fill `shards` with the data codeword at granule `granule` (byte start
     /// `gstart`) for recovery. The healthy path reads every data disk directly;
-    /// when a data member is Failed (a degraded start) its shard is
-    /// reconstructed from the surviving members + parity, so parity can still
-    /// be recomputed without it. Returns `Ok(false)` when more members are
-    /// missing than parity can absorb — the codeword is unrecoverable and the
-    /// caller leaves that granule's parity untouched.
+    /// when a data member is `Absent` (or is `Failed` and returns a fatal read
+    /// error) its shard is reconstructed from the surviving members + parity,
+    /// so parity can still be recomputed without it. Present-but-`Failed` disks
+    /// whose bytes ARE still readable are read directly first so torn-region
+    /// truth is preserved. Returns `Ok(false)` when more members are missing
+    /// than parity can absorb — the codeword is unrecoverable and the caller
+    /// leaves that granule's parity untouched.
     async fn recover_gather_codeword(
         &self,
         granule: u64,
         gstart: u64,
         shards: &mut [AlignedBuf],
     ) -> Result<bool, ArrayError> {
-        // No absent disk: read every data disk directly. This covers a
-        // Failed-but-PRESENT data disk too — its device still holds the frozen
-        // truth recovery must fold into parity (reconstructing it instead would
-        // give the wrong bytes in a torn region). Only an ABSENT disk (a
-        // vanished disk's zero stand-in) must not be read.
-        if !self.data.iter().any(|d| d.is_absent()) {
+        if self.data.iter().all(|d| d.healthy()) {
             self.read_data_codeword(gstart, shards).await?;
             return Ok(true);
         }
-        // Degraded start: reconstruct the ABSENT members' shards from the
-        // survivors + parity, reading the present ones (healthy or frozen)
-        // directly. More members missing than parity can absorb come back as
-        // `Dead` — unrecoverable, so skip this granule (its data is lost
-        // regardless of the dirty bit).
+
+        let mut need_reconstruct = vec![false; self.data.len()];
+        let mut any_reconstruct = false;
+        for (i, d) in self.data.iter().enumerate() {
+            if d.is_absent() {
+                need_reconstruct[i] = true;
+                any_reconstruct = true;
+            } else if !d.healthy() {
+                // Present but Failed (e.g. degraded start with a flaky drive):
+                // read its frozen bytes when readable, fall back to
+                // reconstruction on a fatal read error instead of wedging boot.
+                match d.read_zero_extended(gstart, &mut shards[i]).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_fatal() => {
+                        need_reconstruct[i] = true;
+                        any_reconstruct = true;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                // Unexpected fatal read error on a Healthy disk still aborts.
+                d.read_zero_extended(gstart, &mut shards[i]).await?;
+            }
+        }
+
+        if !any_reconstruct {
+            return Ok(true);
+        }
+
         let rebuilt = match self.reconstruct_missing(granule).await {
             Ok(r) => r,
             Err(ArrayError::Dev(DevError::Dead)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        for (i, d) in self.data.iter().enumerate() {
-            if d.is_absent() {
+        for (i, &needs) in need_reconstruct.iter().enumerate() {
+            if needs {
                 let content = rebuilt
                     .iter()
                     .find(|(dref, _)| *dref == DiskRef::Data(i as u32))
                     .map(|(_, b)| b)
                     .ok_or(ArrayError::Dev(DevError::Dead))?;
                 shards[i].as_mut_slice().copy_from_slice(content.as_slice());
-            } else {
-                d.read_zero_extended(gstart, &mut shards[i]).await?;
             }
         }
         self.recycle_reconstructed(rebuilt);

@@ -92,19 +92,28 @@ async fn vd_io_task(
         let off = iod.start_sector << 9;
         let bytes = iod.nr_sectors << 9;
 
-        let vop = match op {
-            libublk::sys::UBLK_IO_OP_READ => Some(VdevOp::Read { off, len: bytes }),
-            libublk::sys::UBLK_IO_OP_WRITE => {
-                // Draw the data-in copy from this queue thread's pool (contents
-                // undefined; the copy below fully overwrites it) — write replies
-                // return the buffer here for reuse (see below).
-                let mut data = pool.borrow_mut().get(bytes as usize);
-                data.as_mut_slice()
-                    .copy_from_slice(&buf.as_slice()[..bytes as usize]);
-                Some(VdevOp::Write { off, data })
+        let vop = if bytes as usize > buf.len() {
+            log::warn!(
+                "ublk op {op} len {} exceeds max_io_buf_bytes {}",
+                bytes,
+                buf.len()
+            );
+            None
+        } else {
+            match op {
+                libublk::sys::UBLK_IO_OP_READ => Some(VdevOp::Read { off, len: bytes }),
+                libublk::sys::UBLK_IO_OP_WRITE => {
+                    // Draw the data-in copy from this queue thread's pool (contents
+                    // undefined; the copy below fully overwrites it) — write replies
+                    // return the buffer here for reuse (see below).
+                    let mut data = pool.borrow_mut().get(bytes as usize);
+                    data.as_mut_slice()
+                        .copy_from_slice(&buf.as_slice()[..bytes as usize]);
+                    Some(VdevOp::Write { off, data })
+                }
+                libublk::sys::UBLK_IO_OP_FLUSH => Some(VdevOp::Flush),
+                _ => None,
             }
-            libublk::sys::UBLK_IO_OP_FLUSH => Some(VdevOp::Flush),
-            _ => None,
         };
 
         let res = match vop {
@@ -450,24 +459,46 @@ pub fn attach_vdevs(
 
     for (i, name) in boot.vdev_names.iter().enumerate() {
         let size = boot.vdev_sizes[i];
-        let bridge = QueueBridge::new()?;
+        let io_align = boot.vdev_io_aligns.get(i).copied().unwrap_or(512);
+        let bridge = match QueueBridge::new() {
+            Ok(b) => b,
+            Err(e) => {
+                cleanup_partial_attach(&vdevs, &mut dev_threads, &boot.handle, boot.join);
+                return Err(e);
+            }
+        };
         let coord = boot.handle.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<i32, String>>();
 
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name(format!("ferraid-vd{i}"))
             .spawn(move || {
-                if let Err(e) = run_vdev_device(i, size, coord, bridge, &ready_tx) {
+                if let Err(e) = run_vdev_device(i, size, io_align, coord, bridge, &ready_tx) {
                     log::error!("vdev {i} failed: {e:#}");
                     let _ = ready_tx.send(Err(format!("{e:#}")));
                 }
             })
-            .context("spawn vdev thread")?;
+            .context("spawn vdev thread")
+        {
+            Ok(t) => t,
+            Err(e) => {
+                cleanup_partial_attach(&vdevs, &mut dev_threads, &boot.handle, boot.join);
+                return Err(e);
+            }
+        };
 
-        let dev_id = ready_rx
+        let dev_id = match ready_rx
             .recv()
-            .context("vdev thread died before ready")?
-            .map_err(|e| anyhow::anyhow!(e))?;
+            .context("vdev thread died before ready")
+            .and_then(|r| r.map_err(|e| anyhow::anyhow!(e)))
+        {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = thread.join();
+                cleanup_partial_attach(&vdevs, &mut dev_threads, &boot.handle, boot.join);
+                return Err(e);
+            }
+        };
 
         vdevs.push(VdevInfo {
             name: name.clone(),
@@ -497,13 +528,34 @@ pub fn attach_vdevs(
     })
 }
 
+fn cleanup_partial_attach(
+    vdevs: &[VdevInfo],
+    dev_threads: &mut Vec<JoinHandle<()>>,
+    coord: &CoordHandle,
+    coord_join: JoinHandle<Result<()>>,
+) {
+    for v in vdevs {
+        if let Ok(ctrl) = UblkCtrl::new_simple(v.dev_id) {
+            let _ = ctrl.kill_dev();
+        }
+    }
+    for t in dev_threads.drain(..) {
+        let _ = t.join();
+    }
+    coord.shutdown();
+    let _ = coord_join.join();
+}
+
 fn run_vdev_device(
     vdev: usize,
     size: u64,
+    io_align: u32,
     coord: CoordHandle,
     bridge: Arc<QueueBridge>,
     ready_tx: &mpsc::Sender<Result<i32, String>>,
 ) -> Result<()> {
+    let lbs_shift = io_align.max(512).trailing_zeros() as u8;
+    let pbs_shift = lbs_shift.max(12);
     let ctrl = libublk::ctrl::UblkCtrlBuilder::default()
         .name("ferraid")
         .id(-1)
@@ -532,10 +584,10 @@ fn run_vdev_device(
                 // through 20k+ guest fsyncs because none of them ever
                 // arrived.
                 attrs: libublk::sys::UBLK_ATTR_VOLATILE_CACHE,
-                logical_bs_shift: 9,
-                physical_bs_shift: 12,
-                io_opt_shift: 12,
-                io_min_shift: 9,
+                logical_bs_shift: lbs_shift,
+                physical_bs_shift: pbs_shift,
+                io_opt_shift: pbs_shift,
+                io_min_shift: lbs_shift,
                 max_sectors: dev.dev_info.max_io_buf_bytes >> 9,
                 dev_sectors: size >> 9,
                 ..Default::default()

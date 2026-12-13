@@ -68,7 +68,7 @@ pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
 pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome};
 use config::ConfigManager;
-use jobs::{BackgroundJob, run_scrub};
+use jobs::{BackgroundJob, ScrubRunOutcome, run_scrub};
 pub use mailbox::{CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp};
 use replace::ReplaceJob;
 
@@ -123,6 +123,7 @@ pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorB
             handle,
             join,
             vdev_sizes: info.vdev_sizes,
+            vdev_io_aligns: info.vdev_io_aligns,
             vdev_names: info.vdev_names,
             meta: info.meta,
             seqno: info.seqno,
@@ -298,15 +299,29 @@ impl CoordState {
             })
             .collect();
         let ops: Vec<OpProgress> = [
-            (self.recovery.progress(), self.recovery.elapsed_ms()),
-            (self.rebuild.progress(), self.rebuild.elapsed_ms()),
-            (self.scrub.progress(), self.scrub.elapsed_ms()),
+            (
+                self.recovery.progress(),
+                self.recovery.elapsed_ms(),
+                self.recovery.live_counters(),
+            ),
+            (
+                self.rebuild.progress(),
+                self.rebuild.elapsed_ms(),
+                self.rebuild.live_counters(),
+            ),
+            (
+                self.scrub.progress(),
+                self.scrub.elapsed_ms(),
+                self.scrub.live_counters(),
+            ),
         ]
         .into_iter()
-        .filter_map(|(p, elapsed_ms)| {
+        .filter_map(|(p, elapsed_ms, (repaired_parity, read_errors))| {
             p.map(|progress| OpProgress {
                 progress,
                 elapsed_ms,
+                repaired_parity,
+                read_errors,
             })
         })
         .collect();
@@ -397,10 +412,34 @@ impl CoordState {
     /// the ring) and checked against the core's replace preconditions.
     fn prepare_replace_job(&self, disk: String, path: PathBuf) -> Result<ReplaceJob, String> {
         let resolved = self.config.resolve(&disk)?;
-        let dev = UringDev::open(&path, self.reactor.clone()).map_err(|e| format!("{e:#}"))?;
+        let old_guid = resolved.1;
+        // Detect self-replace (`reattach`, or `replace` onto the member's own
+        // backing device): this process already holds `flock(LOCK_EX)` on the
+        // old fd in `ArrayCore`, so open unlocked and re-acquire the lock once
+        // `core.replace_disk` swaps out and drops the old fd.
+        let target_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).ok().map(|md| (md.dev(), md.ino()))
+        };
+        let self_replace =
+            target_inode.is_some() && target_inode == self.config.dev_inode(old_guid);
+        let dev = if self_replace {
+            UringDev::open_unlocked(&path, self.reactor.clone())
+        } else {
+            UringDev::open(&path, self.reactor.clone())
+        }
+        .map_err(|e| format!("{e:#}"))?;
         let spare_guid = crate::member_format::generate_guid().map_err(|e| format!("{e:#}"))?;
         let spare_path = path.display().to_string();
-        let job = ReplaceJob::new(self, disk, resolved, spare_guid, dev, spare_path);
+        let job = ReplaceJob::new(
+            self,
+            disk,
+            resolved,
+            spare_guid,
+            dev,
+            spare_path,
+            self_replace,
+        );
         job.validate()?;
         Ok(job)
     }
@@ -497,22 +536,29 @@ impl CoordState {
         let _ = done.send(Ok(()));
         let core = self.core.clone();
         let scrub = self.scrub.clone();
+        let shutdown_flag = self.shutdown_flag.clone();
         let total = self.scrub_total_granules;
         self.spawn(async move {
-            let (report, err) = run_scrub(&core, &scrub).await;
-            // The summary is the core's own report (the final one, or the
-            // high-water snapshot if the sweep died — synthesized zero report
-            // if it died before the first step) + the daemon-stamped wall
-            // clock and error. `finish` records it BEFORE clearing progress,
-            // so "progress gone" implies "outcome visible".
-            let report = report.unwrap_or_else(|| empty_scrub_report(total));
-            let error = err.map(|e| {
-                log::error!("scrub failed: {e}");
-                e.to_string()
-            });
-            if error.is_none() {
-                log::info!("scrub complete: {report:?}");
-            }
+            let (report, error) = match run_scrub(&core, &scrub, &shutdown_flag).await {
+                ScrubRunOutcome::Done(report) => {
+                    log::info!("scrub complete: {report:?}");
+                    (report, None)
+                }
+                ScrubRunOutcome::Interrupted(last) => {
+                    log::info!("scrub interrupted by shutdown");
+                    (
+                        last.unwrap_or_else(|| empty_scrub_report(total)),
+                        Some("scrub interrupted by shutdown".into()),
+                    )
+                }
+                ScrubRunOutcome::Failed(last, e) => {
+                    log::error!("scrub failed: {e}");
+                    (
+                        last.unwrap_or_else(|| empty_scrub_report(total)),
+                        Some(e.to_string()),
+                    )
+                }
+            };
             scrub.finish(Some(ScrubSummary {
                 report,
                 duration_ms: scrub.elapsed_ms(),
@@ -719,6 +765,7 @@ fn run(
             seqno,
             boot.fanout,
             boot.dev_paths,
+            boot.dev_inodes,
         )),
         rebuild: Rc::new(BackgroundJob::new()),
         scrub: Rc::new(BackgroundJob::new()),

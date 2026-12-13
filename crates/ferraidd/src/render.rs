@@ -284,7 +284,8 @@ impl StatusOutcome {
 }
 
 /// Whether the document warrants exit code 2: any non-healthy state, failed
-/// or config-failed member, recorded op error, or accumulated IO errors.
+/// or config-failed member, recorded op error (including idle-clear errors),
+/// unrecoverable recovery granules, or accumulated IO errors.
 fn needs_attention(st: &ArrayStatus) -> bool {
     st.state != ArrayState::Healthy
         || st
@@ -294,7 +295,24 @@ fn needs_attention(st: &ArrayStatus) -> bool {
         || st.stats.read_errors + st.stats.write_errors > 0
         || st.last_rebuild.as_ref().is_some_and(|r| r.error.is_some())
         || st.last_scrub.as_ref().is_some_and(|s| s.error.is_some())
-        || st.last_recovery.as_ref().is_some_and(|r| r.error.is_some())
+        || st
+            .last_recovery
+            .as_ref()
+            .is_some_and(|r| r.error.is_some() || r.report.unrecoverable_granules > 0)
+        || st
+            .last_idle_clear
+            .as_ref()
+            .is_some_and(|c| c.error.is_some())
+}
+
+/// Exit-code classification for `status` (shared by human rendering and
+/// `--json` output so both honor the exit-code 2 monitoring contract).
+pub(crate) fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
+    if needs_attention(st) {
+        StatusOutcome::NeedsAttention
+    } else {
+        StatusOutcome::Healthy
+    }
 }
 
 /// Render one in-flight op line pair for the `operations` section.
@@ -314,6 +332,16 @@ fn print_op(op: &OpProgress, granule_size: u64, region_size: u64) {
         let remaining = total_b.saturating_sub(done_b);
         let eta_ms = (remaining as f64 / (done_b as f64 / op.elapsed_ms as f64)) as u64;
         tail.push_str(&format!("   ETA {}", human_duration_ms(eta_ms)));
+    }
+    if let Some(repaired) = op.repaired_parity
+        && repaired > 0
+    {
+        tail.push_str(&format!("   ({repaired} parity repaired)"));
+    }
+    if let Some(errs) = op.read_errors
+        && errs > 0
+    {
+        tail.push_str(&format!("   ({errs} read errors)"));
     }
     println!(
         "  {:<8} {:>3}%  {}  {} / {}   elapsed {}{}",
@@ -341,8 +369,16 @@ pub(crate) fn print_recovery_summary(prefix: &str, r: &RecoverySummary) {
             human_duration_ms(r.duration_ms)
         );
     } else {
+        let unrec = if r.report.unrecoverable_granules > 0 {
+            format!(
+                ", {} UNRECOVERABLE granule(s)",
+                r.report.unrecoverable_granules
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "{prefix}recovery  synced {} dirty region(s), {} granule(s) rewritten, in {}",
+            "{prefix}recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {}",
             r.report.progress.cursor,
             r.report.granules_rewritten,
             human_duration_ms(r.duration_ms)
@@ -590,7 +626,12 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
         st.stats.disks_failed
     );
 
-    if st.last_recovery.is_some() || st.last_scrub.is_some() || st.last_rebuild.is_some() {
+    let idle_clear_err = st.last_idle_clear.as_ref().filter(|c| c.error.is_some());
+    if st.last_recovery.is_some()
+        || st.last_scrub.is_some()
+        || st.last_rebuild.is_some()
+        || idle_clear_err.is_some()
+    {
         println!();
         println!("recent");
         if let Some(r) = &st.last_recovery {
@@ -602,13 +643,17 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
         if let Some(r) = &st.last_rebuild {
             print_rebuild_recent("  ", r, st.granule_size);
         }
+        if let Some(c) = idle_clear_err
+            && let Some(e) = &c.error
+        {
+            println!(
+                "  idle-clr  FAILED after {}: {e}",
+                human_duration_ms(c.duration_ms)
+            );
+        }
     }
 
-    if needs_attention(st) {
-        StatusOutcome::NeedsAttention
-    } else {
-        StatusOutcome::Healthy
-    }
+    status_outcome(st)
 }
 
 #[cfg(test)]
@@ -631,5 +676,64 @@ mod tests {
         assert_eq!(bar(0).len(), 24);
         assert_eq!(bar(100).len(), 24);
         assert!(bar(50).starts_with("[###########"));
+    }
+
+    fn base_status() -> ArrayStatus {
+        ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: ferraid_common::meta::Guid([1; 32]),
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ferraid_common::array::ArrayStats::default(),
+            dirty_regions: 0,
+            members: Vec::new(),
+            ops: Vec::new(),
+            last_rebuild: None,
+            last_scrub: None,
+            last_recovery: None,
+            last_idle_clear: None,
+            granule_size: 4096,
+            region_size: 16384,
+            parity_cover: 1 << 20,
+        }
+    }
+
+    #[test]
+    fn status_outcome_flags_idle_clear_error_and_unrecoverable_granules() {
+        let ok = base_status();
+        assert_eq!(status_outcome(&ok), StatusOutcome::Healthy);
+        assert_eq!(status_outcome(&ok).code(), 0);
+
+        let mut with_idle_err = base_status();
+        with_idle_err.last_idle_clear = Some(ferraid_common::status::IdleClearSummary {
+            cleared_regions: 0,
+            duration_ms: 12,
+            error: Some("transient write error".into()),
+        });
+        assert_eq!(
+            status_outcome(&with_idle_err),
+            StatusOutcome::NeedsAttention
+        );
+        assert_eq!(status_outcome(&with_idle_err).code(), 2);
+
+        let mut with_unrec = base_status();
+        with_unrec.last_recovery = Some(RecoverySummary {
+            report: ferraid_common::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 1,
+                    total: 1,
+                    done: true,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 3,
+                was_clean: false,
+            },
+            duration_ms: 5,
+            error: None,
+        });
+        assert_eq!(status_outcome(&with_unrec), StatusOutcome::NeedsAttention);
+        assert_eq!(status_outcome(&with_unrec).code(), 2);
     }
 }

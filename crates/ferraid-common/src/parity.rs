@@ -194,14 +194,13 @@ impl std::error::Error for ParityError {}
 pub fn xor_into(dst: &mut [u8], src: &[u8]) {
     assert_eq!(dst.len(), src.len(), "xor_into length mismatch");
     // Word-at-a-time over the aligned body, byte-wise over the tail.
-    let mut dchunks = dst.chunks_exact_mut(8);
-    let mut schunks = src.chunks_exact(8);
-    for (d, s) in dchunks.by_ref().zip(schunks.by_ref()) {
-        let x =
-            u64::from_ne_bytes(d.try_into().unwrap()) ^ u64::from_ne_bytes(s.try_into().unwrap());
-        d.copy_from_slice(&x.to_ne_bytes());
+    let (dchunks, drem) = dst.as_chunks_mut::<8>();
+    let (schunks, srem) = src.as_chunks::<8>();
+    for (d, s) in dchunks.iter_mut().zip(schunks) {
+        let x = u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s);
+        *d = x.to_ne_bytes();
     }
-    for (d, s) in dchunks.into_remainder().iter_mut().zip(schunks.remainder()) {
+    for (d, s) in drem.iter_mut().zip(srem) {
         *d ^= *s;
     }
 }

@@ -43,7 +43,8 @@ impl Guid {
             return Err(MetaError::BadGuid);
         }
         let mut out = [0u8; 32];
-        for (o, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (o, pair) in out.iter_mut().zip(pairs) {
             let hi = hex_val(pair[0]).ok_or(MetaError::BadGuid)?;
             let lo = hex_val(pair[1]).ok_or(MetaError::BadGuid)?;
             *o = (hi << 4) | lo;

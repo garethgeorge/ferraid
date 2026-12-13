@@ -44,6 +44,39 @@ impl FileDev {
         })
     }
 
+    /// Acquire a non-blocking exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`)
+    /// on this open file description. Fails with `ErrorKind::WouldBlock` if
+    /// another process (e.g. a live `ferraidd` daemon or offline admin command)
+    /// already holds an exclusive lock on the same backing file/device.
+    pub fn try_lock_exclusive(&self) -> io::Result<()> {
+        use std::ffi::c_int;
+        use std::os::unix::io::AsRawFd;
+
+        // LOCK_EX = 2, LOCK_NB = 4 on both Linux and macOS/BSD.
+        const LOCK_EX: c_int = 2;
+        const LOCK_NB: c_int = 4;
+
+        unsafe extern "C" {
+            fn flock(fd: c_int, operation: c_int) -> c_int;
+        }
+
+        // Safety: standard flock syscall on our own valid fd.
+        let rc = unsafe { flock(self.inner.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Open `path` read-write and immediately acquire a non-blocking exclusive
+    /// `flock`. Returns an error naming contention if another ferraid process
+    /// holds the device.
+    pub fn open_locked(path: &Path) -> io::Result<Self> {
+        let dev = Self::open(path, true)?;
+        dev.try_lock_exclusive()?;
+        Ok(dev)
+    }
+
     /// Create (or truncate) a regular file and size it to exactly `len` bytes.
     /// Used to format the SSD intent-log file before
     /// [`crate::intent::IntentLog::create`] writes into it.

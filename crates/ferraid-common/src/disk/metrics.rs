@@ -10,9 +10,9 @@
 /// Serde value type: appears per-member in status carried over the wire.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiskMetrics {
-    /// Guest read requests served from this data disk (0 for parity disks).
+    /// Physical read operations issued against this disk (data and parity alike).
     pub reads: u64,
-    /// Guest write requests accepted for this data disk (0 for parity disks).
+    /// Physical write operations issued against this disk (data and parity alike).
     pub writes: u64,
     /// Guest reads on this data disk served by reconstruction while it was
     /// unhealthy (0 for parity disks).
