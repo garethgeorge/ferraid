@@ -25,6 +25,16 @@ Fast paths:
 - *"I want to continue the work"* → 01 → 02 → 06, then 03/04 as needed.
   Pick a gap from 06 §1/§3; the conventions in 02 §7 say where code goes.
 
+## Next-phase design specs (`docs/designs/`)
+
+Approved architectural specs for upcoming phases (not yet implemented unless noted):
+
+| Doc | Scope |
+|---|---|
+| [designs/01-zero-touch-metadata-and-config.md](designs/01-zero-touch-metadata-and-config.md) | Zero-touch data disks, native GPT `ParityMeta` (explicit Partition 1/2 Type GUIDs) & `OffArray` modes, pure `HostConfigStore`, 2PC `ConfigMirror`, stale-parity `parity_epoch` fencing, foreign `pool import`, and partial-final-granule lifting |
+| [designs/02-control-plane-telemetry-and-cli.md](designs/02-control-plane-telemetry-and-cli.md) | Per-pool `systemd` workers (`ferraid serve`), `/run/ferraid/pools/<guid>/pool.sock` + `ublk.json` (`UBLK_F_USER_RECOVERY`), `SO_PEERCRED` rings of trust, pure/OS telemetry split, separate `crates/ferraid-web` bridge, ZFS-style `ferraid` CLI, and live `ferraid top` / `status --watch` TUI |
+| [designs/03-nonraid-compat-mode.md](designs/03-nonraid-compat-mode.md) | `qvr/nonraid` / Unraid compatibility (`P=1` XOR + `P=2` `NonraidPq` GF(2⁸) `0x11d` sparse fixed slots), `OffArray` lossless rollback, `super.dat` / `--from-nmdctl` / `--slot` import, read-only `nonraid verify`, and one-way `--to-native` conversion |
+
 ## Milestone → commit map (archaeology)
 
 Built in one planned campaign (see `git log`); each commit message is a
