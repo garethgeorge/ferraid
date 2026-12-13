@@ -311,10 +311,13 @@ pub async fn verify_all(
     Ok(())
 }
 
-/// Parity codeword audit on durable snapshots over `[0, pcover)` — everything
-/// above the usable prefix is the tail metadata window, not parity. When
-/// `live` is `Some`, only those parity indices are checked (a failed member's
-/// bytes prove nothing). Returns `Err(context)` on the first inconsistency.
+/// Parity codeword audit on durable snapshots over `[0, parity_cover)` —
+/// where `parity_cover = align_up(max_data_len, max_io_align)` and the final
+/// partial granule is clamped to `(parity_cover - gstart).min(granule)`.
+/// Everything above `parity_cover` (including the tail metadata window) is not
+/// parity. When `live` is `Some`, only those parity indices are checked (a
+/// failed member's bytes prove nothing). Returns `Err(context)` on the first
+/// inconsistency.
 ///
 /// Pure over durable images: no executor, no RNG. Safe to call at any time.
 pub fn check_parity(
@@ -328,30 +331,39 @@ pub fn check_parity(
     let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
     let psnaps: Vec<Vec<u8>> = parity.iter().map(|p| p.durable_snapshot()).collect();
     let gsize = granule as usize;
-    let pc = pcover(data_lens, granule) as usize;
+    let io_align = data
+        .iter()
+        .chain(parity.iter())
+        .map(|d| d.io_align() as u64)
+        .max()
+        .unwrap_or(ferraid_common::blockdev::BLOCK_ALIGN as u64)
+        .max(2);
+    let max_data = data_lens.iter().copied().max().unwrap_or(0);
+    let pc = ferraid_common::layout::align_up(max_data, io_align) as usize;
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
     let mut code = ParityCode::new(data_lens.len(), n_parity).unwrap();
-    for gpos in 0..pc / gsize {
+    for gpos in 0..pc.div_ceil(gsize) {
         let gs = gpos * gsize;
+        let span = (pc - gs).min(gsize);
         let shards: Vec<Vec<u8>> = dsnaps
             .iter()
             .map(|s| {
-                let mut v = vec![0u8; gsize];
+                let mut v = vec![0u8; span];
                 if gs < s.len() {
-                    let n = (s.len() - gs).min(gsize);
+                    let n = (s.len() - gs).min(span);
                     v[..n].copy_from_slice(&s[gs..gs + n]);
                 }
                 v
             })
             .collect();
         let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
-        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; gsize]).collect();
+        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
         let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
         code.encode(&refs, &mut prefs).unwrap();
         for &j in indices {
-            if pout[j].as_slice() != &psnaps[j][gs..gs + gsize] {
+            if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
                 return Err(format!("parity {j} inconsistent at granule {gpos}"));
             }
         }

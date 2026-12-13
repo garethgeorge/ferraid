@@ -110,8 +110,10 @@ const PAIR_BYTES: u64 = PAYLOAD_CAPACITY as u64;
 // [16..24) region_count     u64
 // [24..32) region_size      u64
 // [32]     clean_shutdown   u8  (0 or 1)
+// [33..41) parity_epoch     u64 (v2; legacy v1 33-byte payloads decode as 0)
 
-const HDR_LEN: usize = 33;
+const LEGACY_HDR_LEN: usize = 33;
+const HDR_LEN: usize = 41;
 
 /// Number of bitmap page pairs needed to cover `region_count` regions.
 const fn num_pairs(region_count: u64) -> u64 {
@@ -187,6 +189,7 @@ struct HeaderSlot {
     region_count: u64,
     region_size: u64,
     clean_shutdown: bool,
+    parity_epoch: u64,
 }
 
 fn encode_header(
@@ -194,23 +197,30 @@ fn encode_header(
     region_count: u64,
     region_size: u64,
     clean_shutdown: bool,
+    parity_epoch: u64,
 ) -> Vec<u8> {
     let mut b = vec![0u8; HDR_LEN];
     b[0..16].copy_from_slice(uuid);
     b[16..24].copy_from_slice(&region_count.to_le_bytes());
     b[24..32].copy_from_slice(&region_size.to_le_bytes());
     b[32] = clean_shutdown as u8;
+    b[33..41].copy_from_slice(&parity_epoch.to_le_bytes());
     b
 }
 
 /// Decode a header payload, cross-checking its UUID against the SVP header's.
+///
+/// Accepts both v1 (`LEGACY_HDR_LEN = 33` bytes, decoding `parity_epoch = 0`)
+/// and v2 (`HDR_LEN = 41` bytes, decoding `parity_epoch` at `[33..41)`).
 fn decode_header(
     header_uuid: &[u8; 16],
     payload: &[u8],
-) -> Result<([u8; 16], u64, u64, bool), IntentError> {
-    if payload.len() < HDR_LEN {
-        return Err(IntentError::CorruptHeader);
-    }
+) -> Result<([u8; 16], u64, u64, bool, u64), IntentError> {
+    let parity_epoch = match payload.len() {
+        LEGACY_HDR_LEN => 0,
+        HDR_LEN => u64::from_le_bytes(payload[33..41].try_into().unwrap()),
+        _ => return Err(IntentError::CorruptHeader),
+    };
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&payload[0..16]);
     if &uuid != header_uuid {
@@ -219,7 +229,13 @@ fn decode_header(
     let region_count = u64::from_le_bytes(payload[16..24].try_into().unwrap());
     let region_size = u64::from_le_bytes(payload[24..32].try_into().unwrap());
     let clean_shutdown = payload[32] != 0;
-    Ok((uuid, region_count, region_size, clean_shutdown))
+    Ok((
+        uuid,
+        region_count,
+        region_size,
+        clean_shutdown,
+        parity_epoch,
+    ))
 }
 
 /// Geometry the intent log persists in its header. Fields are private; build
@@ -229,18 +245,27 @@ pub struct IntentParams {
     array_uuid: [u8; 16],
     region_size: u64,
     region_count: u64,
+    parity_epoch: u64,
 }
 
 impl IntentParams {
     /// Build params. `region_size` is the dirty-region unit (metadata for the
     /// array core; the log only records it). `region_count` regions are
-    /// tracked, one bit each.
+    /// tracked, one bit each. `parity_epoch` defaults to `0` (chain
+    /// [`Self::with_epoch`] to bind a specific parity epoch).
     pub fn new(array_uuid: [u8; 16], region_size: u64, region_count: u64) -> Self {
         Self {
             array_uuid,
             region_size,
             region_count,
+            parity_epoch: 0,
         }
+    }
+
+    /// Bind this intent log to `epoch` (persisted in the v2 header).
+    pub fn with_epoch(mut self, epoch: u64) -> Self {
+        self.parity_epoch = epoch;
+        self
     }
 
     /// The array UUID.
@@ -256,6 +281,11 @@ impl IntentParams {
     /// The number of regions tracked.
     pub fn region_count(&self) -> u64 {
         self.region_count
+    }
+
+    /// The parity member epoch bound into the header (`0` for legacy v1 logs).
+    pub fn parity_epoch(&self) -> u64 {
+        self.parity_epoch
     }
 
     /// Minimum device length in bytes required to hold this log.
@@ -410,7 +440,13 @@ impl State {
                 page_no: header_page_no(slot),
                 role: PageRole::IntentLog,
                 epoch: self.next_epoch,
-                payload: encode_header(&params.array_uuid, rc, params.region_size, false),
+                payload: encode_header(
+                    &params.array_uuid,
+                    rc,
+                    params.region_size,
+                    false,
+                    params.parity_epoch,
+                ),
             });
             Some(slot)
         } else {
@@ -427,6 +463,7 @@ struct IntentImage {
     region_count: u64,
     region_size: u64,
     clean_shutdown: bool,
+    parity_epoch: u64,
     /// Flat bitmap (both-slots-invalid pairs already forced all-dirty, per
     /// the conservative rule).
     bits: Vec<u8>,
@@ -457,7 +494,7 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
         if header.role != PageRole::IntentLog.as_u8() {
             continue;
         }
-        let Ok((uuid, region_count, region_size, clean_shutdown)) =
+        let Ok((uuid, region_count, region_size, clean_shutdown, parity_epoch)) =
             decode_header(&header.uuid, payload)
         else {
             continue;
@@ -468,6 +505,7 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
             region_count,
             region_size,
             clean_shutdown,
+            parity_epoch,
         });
     }
     let Some(live) = pick_newer(hdr_slots[0].map(|h| h.epoch), hdr_slots[1].map(|h| h.epoch))
@@ -539,6 +577,7 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
         region_count,
         region_size: hdr.region_size,
         clean_shutdown: hdr.clean_shutdown,
+        parity_epoch: hdr.parity_epoch,
         bits,
         header_live: live,
         pair_live,
@@ -567,6 +606,7 @@ async fn write_full_image<D: BlockDev>(
         params.region_count,
         params.region_size,
         clean_shutdown,
+        params.parity_epoch,
     );
     for slot in 0..2u64 {
         epoch += 1;
@@ -669,7 +709,8 @@ impl<D: BlockDev> IntentLog<D> {
     pub async fn open(dev: D) -> Result<Self, IntentError> {
         check_alignment(&dev)?;
         let img = read_image(&dev).await?.ok_or(IntentError::NoValidHeader)?;
-        let params = IntentParams::new(img.uuid, img.region_size, img.region_count);
+        let params = IntentParams::new(img.uuid, img.region_size, img.region_count)
+            .with_epoch(img.parity_epoch);
 
         let state = State {
             bits: Bitset::from_bytes(img.region_count, &img.bits),
@@ -852,6 +893,7 @@ impl<D: BlockDev> IntentLog<D> {
                         self.params.region_count,
                         self.params.region_size,
                         true,
+                        self.params.parity_epoch,
                     ),
                 };
                 Ok(Some((vec![job], slot)))
@@ -991,31 +1033,70 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let payload = encode_header(&UUID, 12345, 64 * 1024 * 1024, false);
+        let payload = encode_header(&UUID, 12345, 64 * 1024 * 1024, false, 0x0123_4567_89AB_CDEF);
         assert_eq!(payload.len(), HDR_LEN);
-        let (uuid, rc, rs, cs) = decode_header(&UUID, &payload).unwrap();
+        assert_eq!(HDR_LEN, 41);
+        let (uuid, rc, rs, cs, pe) = decode_header(&UUID, &payload).unwrap();
         assert_eq!(uuid, UUID);
         assert_eq!(rc, 12345);
         assert_eq!(rs, 64 * 1024 * 1024);
         assert!(!cs);
+        assert_eq!(pe, 0x0123_4567_89AB_CDEF);
 
-        let clean = encode_header(&UUID, 1, 1, true);
-        assert!(decode_header(&UUID, &clean).unwrap().3);
+        let clean = encode_header(&UUID, 1, 1, true, 0);
+        let (_, _, _, cs, pe) = decode_header(&UUID, &clean).unwrap();
+        assert!(cs);
+        assert_eq!(pe, 0);
     }
 
     #[test]
-    fn header_rejects_wrong_uuid_and_short_payload() {
-        let payload = encode_header(&UUID, 1, 1, true);
+    fn header_decodes_legacy_v1_33_byte_payload_as_epoch_zero() {
+        let mut v1 = vec![0u8; LEGACY_HDR_LEN];
+        v1[0..16].copy_from_slice(&UUID);
+        v1[16..24].copy_from_slice(&512u64.to_le_bytes());
+        v1[24..32].copy_from_slice(&(1u64 << 20).to_le_bytes());
+        v1[32] = 1;
+
+        let (uuid, rc, rs, cs, pe) = decode_header(&UUID, &v1).unwrap();
+        assert_eq!(uuid, UUID);
+        assert_eq!(rc, 512);
+        assert_eq!(rs, 1 << 20);
+        assert!(cs);
+        assert_eq!(pe, 0);
+    }
+
+    #[test]
+    fn header_rejects_wrong_uuid_and_invalid_lengths() {
+        let payload = encode_header(&UUID, 1, 1, true, 7);
         let mut other = UUID;
         other[0] ^= 1;
         assert_eq!(
             decode_header(&other, &payload),
             Err(IntentError::CorruptHeader)
         );
+        // Short (< 33), mid (34..40), and overlong (> 41) lengths must be rejected.
+        for bad_len in [0usize, 10, 32, 34, 40] {
+            assert_eq!(
+                decode_header(&UUID, &payload[..bad_len]),
+                Err(IntentError::CorruptHeader),
+                "expected CorruptHeader for len {bad_len}"
+            );
+        }
+        let mut too_long = payload.clone();
+        too_long.push(0);
         assert_eq!(
-            decode_header(&UUID, &payload[..10]),
+            decode_header(&UUID, &too_long),
             Err(IntentError::CorruptHeader)
         );
+    }
+
+    #[test]
+    fn intent_params_epoch_builder_defaults_to_zero() {
+        let p0 = IntentParams::new(UUID, 65536, 16);
+        assert_eq!(p0.parity_epoch(), 0);
+        let p5 = p0.clone().with_epoch(5);
+        assert_eq!(p5.parity_epoch(), 5);
+        assert_ne!(p0, p5);
     }
 
     #[test]

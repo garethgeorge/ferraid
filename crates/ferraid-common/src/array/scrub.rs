@@ -61,7 +61,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
         let g = self.layout.granule_size();
         let gsize = g as usize;
-        let total = self.parity_cover / g;
+        let total = self.parity_cover.div_ceil(g);
         // The report IS the resumable state: mutated in place, stored back
         // after every granule so a status snapshot always sees the truth.
         let mut report = self.scrub.borrow().clone().unwrap_or(ScrubReport {
@@ -89,6 +89,16 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             }
             let granule = report.progress.cursor;
             let gstart = self.layout.granule_start(granule);
+            let span = (self.parity_cover - gstart).min(g) as usize;
+            for s in &mut shards {
+                s.set_len(span);
+            }
+            for sp in &mut stored_parity {
+                sp.set_len(span);
+            }
+            for po in &mut parity_out {
+                po.set_len(span);
+            }
             // The lock serializes against live RMW writes over the same
             // parity bytes; without it a read-check-rewrite could clobber a
             // concurrent write's parity delta.

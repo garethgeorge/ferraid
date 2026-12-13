@@ -12,7 +12,7 @@
 //! `RefCell<IntentLog>`; shared device/health/metric/IO methods are reached
 //! through `Deref` to the embedded [`ManagedDisk`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
@@ -22,6 +22,35 @@ use crate::disk::ManagedDisk;
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 
+/// Where this parity disk's write-intent log physically resides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntentLocation {
+    /// Intent log lives on the parity disk itself (`TailAll` / `ParityMeta`).
+    /// Fatal intent IO errors record a disk IO error and fail the parity disk.
+    #[default]
+    OnParityDisk,
+    /// Intent log lives off-array on host storage (`OffArray`).
+    /// Intent IO errors never fail the healthy parity disk; they latch
+    /// `intent_degraded` instead.
+    OffArray,
+}
+
+/// Write-path failure policy when an [`IntentLocation::OffArray`] intent log
+/// encounters a device IO error (`EIO` / `ENOSPC` / `Dead`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OffArrayIntentErrorPolicy {
+    /// Latch `intent_degraded = true`, treat all regions as conservatively
+    /// dirty, suppress clears and clean-shutdown writes, and allow guest writes
+    /// to continue updating data + parity (an unclean crash triggers a full
+    /// parity resync).
+    #[default]
+    DegradeIntent,
+    /// Latch `intent_degraded = true`, suppress clears and clean-shutdown
+    /// writes, and propagate `IntentError::Dev(e)` to fail guest writes whose
+    /// region is not yet durable-dirty while keeping the parity disk `Healthy`.
+    FailClosed,
+}
+
 pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
     disk: ManagedDisk<D>,
     /// This disk's own write-intent log, `Rc`-wrapped inside a `RefCell` so
@@ -30,6 +59,9 @@ pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
     /// borrow ever crosses a suspension point. `None` is only used for parity
     /// slots booted already `Failed` (avoiding IO to dead disks or stand-ins).
     intent: RefCell<Option<Rc<IntentLog<M>>>>,
+    intent_location: Cell<IntentLocation>,
+    offarray_policy: Cell<OffArrayIntentErrorPolicy>,
+    intent_degraded: Cell<bool>,
 }
 
 impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
@@ -37,6 +69,9 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         Self {
             disk: ManagedDisk::new(id, dev),
             intent: RefCell::new(Some(Rc::new(intent))),
+            intent_location: Cell::new(IntentLocation::OnParityDisk),
+            offarray_policy: Cell::new(OffArrayIntentErrorPolicy::DegradeIntent),
+            intent_degraded: Cell::new(false),
         }
     }
 
@@ -50,11 +85,38 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         Self {
             disk,
             intent: RefCell::new(None),
+            intent_location: Cell::new(IntentLocation::OnParityDisk),
+            offarray_policy: Cell::new(OffArrayIntentErrorPolicy::DegradeIntent),
+            intent_degraded: Cell::new(false),
         }
     }
 
     pub fn disk(&self) -> &ManagedDisk<D> {
         &self.disk
+    }
+
+    /// Configure whether this parity disk's intent log resides on the parity
+    /// disk itself or off-array on host storage, and the off-array error policy.
+    pub fn set_intent_location(&self, loc: IntentLocation, policy: OffArrayIntentErrorPolicy) {
+        self.intent_location.set(loc);
+        self.offarray_policy.set(policy);
+    }
+
+    /// Configured physical location of this parity disk's intent log.
+    pub fn intent_location(&self) -> IntentLocation {
+        self.intent_location.get()
+    }
+
+    /// Configured off-array intent error policy.
+    pub fn offarray_policy(&self) -> OffArrayIntentErrorPolicy {
+        self.offarray_policy.get()
+    }
+
+    /// True if an [`IntentLocation::OffArray`] intent log experienced a device
+    /// IO error and latched degraded mode (all regions conservatively dirty;
+    /// clears and clean-shutdown markers suppressed until [`Self::replace_log`]).
+    pub fn intent_degraded(&self) -> bool {
+        self.intent_degraded.get()
     }
 
     /// Parity delta writes are accepted while the disk is not Failed (a
@@ -73,6 +135,9 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     }
 
     pub fn was_clean_shutdown(&self) -> bool {
+        if self.intent_degraded.get() {
+            return false;
+        }
         self.intent
             .borrow()
             .as_ref()
@@ -80,6 +145,9 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     }
 
     pub fn is_dirty(&self, region: u64) -> bool {
+        if self.intent_degraded.get() {
+            return region < self.region_count();
+        }
         self.intent
             .borrow()
             .as_ref()
@@ -87,6 +155,9 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     }
 
     pub fn dirty_regions(&self) -> Vec<u64> {
+        if self.intent_degraded.get() {
+            return (0..self.region_count()).collect();
+        }
         self.intent
             .borrow()
             .as_ref()
@@ -94,14 +165,42 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     }
 
     pub fn union_dirty_into(&self, acc: &mut Bitset) {
+        if self.intent_degraded.get() {
+            acc.set_range(0..self.region_count());
+            return;
+        }
         if let Some(log) = self.intent.borrow().as_ref() {
             log.union_dirty_into(acc);
         }
     }
 
-    fn classify_intent_result(&self, res: Result<(), IntentError>) -> Result<(), IntentError> {
+    fn classify_intent_result(
+        &self,
+        res: Result<(), IntentError>,
+        is_mark: bool,
+    ) -> Result<(), IntentError> {
         if let Err(IntentError::Dev(e)) = &res {
-            self.disk.record_io_error(e, true);
+            match self.intent_location.get() {
+                IntentLocation::OnParityDisk => {
+                    self.disk.record_io_error(e, true);
+                }
+                IntentLocation::OffArray => {
+                    if !self.intent_degraded.replace(true) {
+                        log::warn!(
+                            "parity disk {:?} off-array intent log IO error ({e}); \
+                             latching intent_degraded (policy={:?}); parity disk stays {:?}",
+                            self.disk.id(),
+                            self.offarray_policy.get(),
+                            self.disk.health(),
+                        );
+                    }
+                    if !is_mark
+                        || self.offarray_policy.get() == OffArrayIntentErrorPolicy::DegradeIntent
+                    {
+                        return Ok(());
+                    }
+                }
+            }
         }
         res
     }
@@ -110,31 +209,50 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         let Some(log) = self.intent.borrow().clone() else {
             return Err(IntentError::Dev(DevError::Dead));
         };
+        if self.intent_degraded.get()
+            && self.intent_location.get() == IntentLocation::OffArray
+            && self.offarray_policy.get() == OffArrayIntentErrorPolicy::DegradeIntent
+        {
+            if regions.start < regions.end && regions.end > log.params().region_count() {
+                return Err(IntentError::RegionOutOfRange {
+                    region: regions.end - 1,
+                });
+            }
+            return Ok(());
+        }
         let res = log.mark_dirty(regions).await;
-        self.classify_intent_result(res)
+        self.classify_intent_result(res, true)
     }
 
     pub async fn clear_dirty(&self, regions: &[u64]) -> Result<(), IntentError> {
+        if self.intent_degraded.get() {
+            return Ok(());
+        }
         let Some(log) = self.intent.borrow().clone() else {
             return Err(IntentError::Dev(DevError::Dead));
         };
         let res = log.clear_dirty(regions).await;
-        self.classify_intent_result(res)
+        self.classify_intent_result(res, false)
     }
 
     pub async fn set_clean_shutdown(&self) -> Result<(), IntentError> {
+        if self.intent_degraded.get() {
+            return Ok(());
+        }
         let Some(log) = self.intent.borrow().clone() else {
             return Err(IntentError::Dev(DevError::Dead));
         };
         let res = log.set_clean_shutdown().await;
-        self.classify_intent_result(res)
+        self.classify_intent_result(res, false)
     }
 
     /// Swap in a fresh intent log during parity replace. Always succeeds
     /// because no async intent method holds a `RefCell` borrow across `.await`.
+    /// Clears any latched `intent_degraded` flag.
     #[must_use]
     pub fn replace_log(&self, new: IntentLog<M>) -> bool {
         *self.intent.borrow_mut() = Some(Rc::new(new));
+        self.intent_degraded.set(false);
         true
     }
 }

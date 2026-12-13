@@ -169,6 +169,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 // absorb) is skipped, not aborted, so the array still comes
                 // online for the reachable data.
                 let granule = self.layout.granule_index(gstart);
+                let span = (self.parity_cover - gstart).min(g) as usize;
+                for s in &mut shards {
+                    s.set_len(span);
+                }
+                for p in &mut parity_out {
+                    p.set_len(span);
+                }
                 if self
                     .recover_gather_codeword(granule, gstart, &mut shards)
                     .await?
@@ -190,7 +197,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     report.unrecoverable_granules += 1;
                     region_unrecoverable = true;
                 }
-                gstart += g;
+                gstart += span as u64;
             }
             if !region_unrecoverable {
                 self.parity_unsettled.borrow_mut().remove(&region);

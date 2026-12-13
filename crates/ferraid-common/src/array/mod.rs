@@ -30,11 +30,13 @@
 //! 6. return (ack) — durability is `flush`'s job
 //!
 //! ## Zero-extension convention
-//! Parity is defined over granule-aligned content. A data disk whose length
-//! is not granule-aligned (or which is shorter than the longest data disk)
-//! contributes implicit zeros up to `parity_cover`; parity devices must
-//! cover `align_up(max data len, granule)`. Recovery, reconstruction, and
-//! scrub must apply the same convention.
+//! Parity is defined over `io_align`-aligned content up to `parity_cover =
+//! align_up(max data len, io_align)`. A data disk shorter than `parity_cover`
+//! contributes implicit zeros up to `parity_cover`; parity devices must cover
+//! `parity_cover`, and the final granule is clamped to `span = (parity_cover -
+//! gstart).min(granule_size)` when `parity_cover` is not a multiple of
+//! `granule_size`. Recovery, reconstruction, rebuild, and scrub all apply this
+//! same convention.
 //!
 //! ## Initial sync
 //! Freshly-created arrays have never-synced parity, and nothing else in the
@@ -160,6 +162,7 @@ impl DiskHealth {
 }
 
 use crate::blockdev::DevResult;
+pub use crate::disk::parity::{IntentLocation, OffArrayIntentErrorPolicy};
 use crate::disk::{DataDiskManager, DiskMetrics, ManagedDisk, ParityDiskManager};
 use std::cell::Cell;
 
@@ -184,7 +187,7 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     data: Vec<DataDiskManager<D>>,
     /// Each parity disk owns its own write-intent log (see `ParityDiskManager`).
     parity: Vec<ParityDiskManager<D, M>>,
-    /// Granule-aligned parity coverage: `align_up(max data len, granule)`.
+    /// IO-aligned parity coverage: `align_up(max data len, io_align)`.
     parity_cover: u64,
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
@@ -267,10 +270,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
         let g = layout.granule_size();
         let max_data_len = data_devs.iter().map(|d| d.len_bytes()).max().unwrap_or(0);
-        let parity_cover = crate::layout::align_up(max_data_len, g);
+        let io_align = data_devs
+            .iter()
+            .chain(parity_devs.iter())
+            .map(|d| d.io_align() as u64)
+            .max()
+            .unwrap_or(crate::blockdev::BLOCK_ALIGN as u64)
+            .max(2);
+        if !io_align.is_power_of_two() || io_align > g {
+            return Err(ArrayError::Geometry("unsupported device io_align"));
+        }
+        let parity_cover = crate::layout::align_up(max_data_len, io_align);
         if parity_devs.iter().any(|p| p.len_bytes() < parity_cover) {
             return Err(ArrayError::Geometry(
-                "parity device smaller than granule-aligned max data length",
+                "parity device smaller than aligned max data length",
             ));
         }
         let code =
@@ -324,6 +337,37 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     pub fn layout(&self) -> &ArrayLayout {
         &self.layout
+    }
+
+    /// IO-aligned byte extent covered by parity (`align_up(max data len, io_align)`).
+    pub fn parity_cover(&self) -> u64 {
+        self.parity_cover
+    }
+
+    /// Byte length of the codeword at `granule` (clamped to `parity_cover` on
+    /// the final partial granule). Always non-zero, even, and a multiple of
+    /// `io_align` for `granule < parity_cover.div_ceil(granule_size)`.
+    pub(super) fn granule_span(&self, granule: u64) -> usize {
+        let g = self.layout.granule_size();
+        let gstart = self.layout.granule_start(granule);
+        self.parity_cover.saturating_sub(gstart).min(g) as usize
+    }
+
+    /// Configure the intent-log physical location and off-array error policy
+    /// for parity disk `idx`.
+    pub fn set_parity_intent_location(
+        &self,
+        idx: usize,
+        loc: IntentLocation,
+        policy: OffArrayIntentErrorPolicy,
+    ) {
+        self.parity[idx].set_intent_location(loc, policy);
+    }
+
+    /// True if parity disk `idx` has latched `intent_degraded` after an
+    /// off-array intent log IO error.
+    pub fn parity_intent_degraded(&self, idx: usize) -> bool {
+        self.parity.get(idx).is_some_and(|p| p.intent_degraded())
     }
 
     pub fn vdev_len(&self, vdev: usize) -> Option<u64> {
@@ -384,12 +428,16 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.parity.iter().filter(|p| p.accepts_writes())
     }
 
-    /// Strictly healthy parity disks — the ONLY parity disks eligible to clear
-    /// dirty bits or record a clean shutdown (`clear_idle` and
-    /// `settle_parity_logs`). A `Rebuilding` parity disk must keep its
-    /// all-dirty log intact until rebuild finishes and promotes it to `Healthy`.
+    /// Strictly healthy parity disks with non-degraded intent logs — the ONLY
+    /// parity disks eligible to clear dirty bits or record a clean shutdown
+    /// (`clear_idle` and `settle_parity_logs`). A `Rebuilding` parity disk must
+    /// keep its all-dirty log intact until rebuild finishes and promotes it to
+    /// `Healthy`; an `OffArray` parity disk with `intent_degraded == true` must
+    /// never clear dirty bits or claim `clean_shutdown = true`.
     fn healthy_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
-        self.parity.iter().filter(|p| p.healthy())
+        self.parity
+            .iter()
+            .filter(|p| p.healthy() && !p.intent_degraded())
     }
 
     /// Regions dirty on ANY strictly-healthy parity member's log (used by
@@ -458,8 +506,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         for p in self.writable_parity() {
             match p.mark_dirty(regions.clone()).await {
                 Ok(()) => {}
-                // Already recorded error + marked Failed by ParityDiskManager.
-                Err(IntentError::Dev(e)) if e.is_fatal() => {}
+                // OnParityDisk: fatal intent IO error already recorded and
+                // marked this parity disk Failed (`!p.accepts_writes()`).
+                // OffArray + FailClosed keeps the parity disk Healthy and MUST
+                // propagate the error to fail the guest write closed.
+                Err(IntentError::Dev(e)) if e.is_fatal() && !p.accepts_writes() => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -751,6 +802,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     async fn settle_parity_logs(&self) -> Result<(), ArrayError> {
         let unsettled = self.parity_unsettled.borrow().clone();
         for p in self.healthy_parity() {
+            if p.intent_degraded() {
+                continue;
+            }
             let dirty: Vec<u64> = p
                 .dirty_regions()
                 .into_iter()
@@ -763,7 +817,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            if p.dirty_regions().is_empty() {
+            if !p.intent_degraded() && p.dirty_regions().is_empty() {
                 match p.set_clean_shutdown().await {
                     Ok(()) => {}
                     Err(IntentError::Dev(e)) if e.is_fatal() => continue,
@@ -870,9 +924,16 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             #[cfg(feature = "canary-rebuilding-parity-clear")]
             let parity_iter = self.writable_parity();
             for p in parity_iter {
+                if p.intent_degraded() {
+                    continue;
+                }
                 if p.is_dirty(r) {
                     match p.clear_dirty(&[r]).await {
-                        Ok(()) => cleared_any = true,
+                        Ok(()) => {
+                            if !p.intent_degraded() {
+                                cleared_any = true;
+                            }
+                        }
                         // Already recorded error + marked Failed by ParityDiskManager.
                         Err(IntentError::Dev(e)) if e.is_fatal() => continue,
                         Err(e) => return Err(e.into()),
@@ -887,19 +948,26 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         Ok(cleared)
     }
 
-    /// Read the data half of the codeword at granule start `gstart`: one
-    /// granule-sized shard per data disk, applying the zero-extension
-    /// convention unconditionally via `read_zero_extended` (a disk shorter
-    /// than the offset contributes implicit zeros — see the module docs;
-    /// this is THE definition, don't re-derive it with length guards at call
-    /// sites). A fatal read error marks the disk Failed (self-marked) and
-    /// propagates; the caller decides whether that aborts the sweep.
+    /// Read the data half of the codeword at granule start `gstart`: one shard
+    /// per data disk matching each buffer's current visible length (`span <=
+    /// granule_size`, clamped to `parity_cover` on the final partial granule),
+    /// applying the zero-extension convention unconditionally via
+    /// `read_zero_extended` (a disk shorter than the offset contributes
+    /// implicit zeros — see the module docs; this is THE definition, don't
+    /// re-derive it with length guards at call sites). A fatal read error marks
+    /// the disk Failed (self-marked) and propagates; the caller decides whether
+    /// that aborts the sweep.
     async fn read_data_codeword(
         &self,
         gstart: u64,
         shards: &mut [AlignedBuf],
     ) -> Result<(), ArrayError> {
         debug_assert_eq!(shards.len(), self.data.len());
+        debug_assert!(
+            shards
+                .iter()
+                .all(|s| !s.is_empty() && s.len() as u64 <= self.layout.granule_size())
+        );
         for (disk, shard) in self.data.iter().zip(shards.iter_mut()) {
             disk.read_zero_extended(gstart, shard).await?;
         }
@@ -919,7 +987,8 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         Ok(())
     }
 
-    /// Reconstruct the full granule contents of every non-healthy member at
+    /// Reconstruct the codeword contents (exact `span = (parity_cover -
+    /// gstart).min(granule_size)` bytes) of every non-healthy member at
     /// `granule` from the healthy survivors. Exact when the survivors are
     /// intact (erasure repair of known-missing members); with no content
     /// hashes there is no way to detect a silently-corrupt survivor. Fails
@@ -928,8 +997,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         &self,
         granule: u64,
     ) -> Result<Vec<(DiskRef, AlignedBuf)>, ArrayError> {
-        let gsize = self.layout.granule_size() as usize;
         let gstart = self.layout.granule_start(granule);
+        let span = self.granule_span(granule);
+        if span == 0 {
+            return Err(ArrayError::InvalidRequest);
+        }
         let n = self.data.len();
         let total = n + self.parity.len();
 
@@ -958,13 +1030,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     // its shard is identically zero regardless of health, so
                     // treat it as present zeros rather than wasting a parity
                     // shard or reconstructing against stale parity.
-                    let mut buf = self.scratch.borrow_mut().get(gsize);
+                    let mut buf = self.scratch.borrow_mut().get(span);
                     buf.zero();
                     present_bufs.push((id, buf));
                 } else if m.healthy() {
                     // Pool scratch: read_zero_extended fully overwrites
                     // (zero-filling its own tail past the device end).
-                    let mut buf = self.scratch.borrow_mut().get(gsize);
+                    let mut buf = self.scratch.borrow_mut().get(span);
                     if let Err(e) = m.read_zero_extended(gstart, &mut buf).await {
                         if e.is_fatal() {
                             continue 'retry;
@@ -979,7 +1051,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             for (j, m) in self.parity.iter().enumerate() {
                 let id = DiskRef::Parity(j as u32);
                 if m.healthy() {
-                    let mut buf = self.scratch.borrow_mut().get(gsize);
+                    let mut buf = self.scratch.borrow_mut().get(span);
                     if let Err(e) = m.read_at(gstart, &mut buf).await {
                         if e.is_fatal() {
                             continue 'retry;
@@ -1011,7 +1083,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // shard in full (XOR copies-then-xors; RS decode copy_from_slices).
         let mut missing_bufs: Vec<AlignedBuf> = {
             let mut pool = self.scratch.borrow_mut();
-            (0..missing_ids.len()).map(|_| pool.get(gsize)).collect()
+            (0..missing_ids.len()).map(|_| pool.get(span)).collect()
         };
         {
             let to_shard = |d: DiskRef| match d {
@@ -1028,7 +1100,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 .map(|(d, b)| (to_shard(*d), b.as_mut_slice()))
                 .collect();
             let mut code = self.code.borrow_mut();
-            code.reconstruct(gsize, &present, &mut missing)?;
+            code.reconstruct(span, &present, &mut missing)?;
         }
 
         // Survivor shards are done; recycle them. The reconstructed buffers
@@ -1085,7 +1157,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         buf: &mut AlignedBuf,
     ) -> Result<(), ArrayError> {
         self.data[vdev].note_degraded_read();
-        let g = self.layout.granule_size();
         let end = off + buf.len() as u64;
         let want = DiskRef::Data(vdev as u32);
 
@@ -1097,7 +1168,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 .ok_or(ArrayError::Dev(DevError::Dead))?;
             let gstart = self.layout.granule_start(granule);
             let from = off.max(gstart);
-            let to = end.min(gstart + g);
+            let to = end.min(gstart + content.len() as u64);
             buf.as_mut_slice()[(from - off) as usize..(to - off) as usize].copy_from_slice(
                 &content.as_slice()[(from - gstart) as usize..(to - gstart) as usize],
             );

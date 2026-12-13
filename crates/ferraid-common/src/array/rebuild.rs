@@ -117,7 +117,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         m.set_health(DiskHealth::Rebuilding);
         let total = match disk {
             DiskRef::Data(_) => m.len().div_ceil(self.layout.granule_size()),
-            DiskRef::Parity(_) => self.parity_cover / self.layout.granule_size(),
+            DiskRef::Parity(_) => self.parity_cover.div_ceil(self.layout.granule_size()),
         };
         *self.rebuild.borrow_mut() = Some(RebuildState {
             report: RebuildReport {
@@ -213,10 +213,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
                 // Write the reconstructed granule directly (no staging
                 // copy), its visible length clamped to the device end for a
-                // data disk's tail granule.
+                // data disk's tail granule or `parity_cover` for a parity
+                // disk's partial final granule.
                 let write_len = match st.report.target {
                     DiskRef::Data(_) => (target.len() - gstart).min(g) as usize,
-                    DiskRef::Parity(_) => g as usize,
+                    DiskRef::Parity(_) => (self.parity_cover - gstart).min(g) as usize,
                 };
                 content.set_len(write_len);
                 target.write_at(gstart, &content).await?;

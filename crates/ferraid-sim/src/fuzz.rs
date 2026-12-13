@@ -1646,10 +1646,11 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
     // recomputed parity.
     let j = rng.random_range(0..h.rig.parity.len());
     let dev = &h.rig.parity[j];
-    let granule = rng.random_range(0..h.pcover() / h.geo.granule);
+    let pc = h.rig.core.parity_cover();
+    let granule = rng.random_range(0..pc.div_ceil(h.geo.granule));
     let gstart = granule * h.geo.granule;
-    let span = h.geo.granule;
-    let len = rng.random_range(64..=span.min(2048));
+    let span = (pc - gstart).min(h.geo.granule);
+    let len = rng.random_range(64.min(span)..=span.min(2048));
     let off = gstart + rng.random_range(0..=(span - len));
     let mut crng = substream(h.seed, &format!("corrupt-{}", h.summary.corruptions));
     dev.corrupt_durable(off, len, &mut crng);
@@ -3726,16 +3727,17 @@ fn chaos_phantom_misdirected_scenario(
 
     let use_misdirected = prng.random_bool(0.5);
     let action = if use_misdirected {
-        let pc = h.pcover();
+        let pc = h.rig.core.parity_cover();
         let g = h.geo.granule;
         let par_align = align.max(h.rig.parity[j].atomic_unit() as u64);
         let target_off = if pc > g {
             let cur_g = off / g;
-            let ng = pc / g;
+            let ng = pc.div_ceil(g);
             let other_g = (cur_g + prng.random_range(1..ng)) % ng;
-            other_g * g
+            let max_start = pc.saturating_sub(len);
+            (other_g * g).min(max_start - (max_start % par_align))
         } else {
-            let slots = pc / par_align;
+            let slots = (pc / par_align).max(1);
             let cur_s = off / par_align;
             let other_s = (cur_s + 1) % slots;
             other_s * par_align

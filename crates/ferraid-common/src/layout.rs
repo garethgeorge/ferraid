@@ -283,6 +283,25 @@ impl ArrayLayout {
         let max = data_lens.into_iter().max().unwrap_or(0);
         self.align_up_granule(max)
     }
+
+    /// Minimum parity-disk length required to protect data disks of the given
+    /// lengths when clamping the final partial granule to `io_align`: the
+    /// largest data length rounded up to `io_align.max(2)` (since `ParityCode`
+    /// only requires non-zero even shard lengths). `io_align` must be a power
+    /// of two (or 0/1, which clamps to 2). Returns 0 for an empty set.
+    pub fn required_parity_len_aligned(
+        &self,
+        data_lens: impl IntoIterator<Item = u64>,
+        io_align: u64,
+    ) -> u64 {
+        let align = io_align.max(2);
+        debug_assert!(
+            align.is_power_of_two(),
+            "io_align must be a power of two (got {io_align})"
+        );
+        let max = data_lens.into_iter().max().unwrap_or(0);
+        align_up(max, align)
+    }
 }
 
 /// Half-open range of `unit`-sized cells touched by `[offset, offset + len)`.
@@ -513,5 +532,33 @@ mod tests {
         assert_eq!(l.required_parity_len([]), 0);
         // single disk
         assert_eq!(l.required_parity_len([1]), 4096);
+    }
+
+    #[test]
+    fn required_parity_len_aligned_uses_io_align() {
+        let l = ArrayLayout::new(64 * 1024, 64 * 1024, 2, 1).unwrap();
+        // 132 KiB is 4 KiB-aligned but NOT 64 KiB-aligned: stays 132 KiB
+        // under io_align = 4 KiB (legacy required_parity_len rounds to 192 KiB).
+        assert_eq!(l.required_parity_len([132 * 1024, 68 * 1024]), 192 * 1024);
+        assert_eq!(
+            l.required_parity_len_aligned([132 * 1024, 68 * 1024], 4096),
+            132 * 1024
+        );
+        // Non-4 KiB, 512 B-aligned tail (e.g. 64 KiB + 512 B).
+        assert_eq!(
+            l.required_parity_len_aligned([65_536 + 512], 512),
+            65_536 + 512
+        );
+        // Same disk with 4 KiB io_align rounds up to 64 KiB + 4 KiB.
+        assert_eq!(
+            l.required_parity_len_aligned([65_536 + 512], 4096),
+            65_536 + 4096
+        );
+        // Small io_align (0 or 1) clamps to even minimum of 2 bytes.
+        assert_eq!(l.required_parity_len_aligned([1], 0), 2);
+        assert_eq!(l.required_parity_len_aligned([1], 1), 2);
+        assert_eq!(l.required_parity_len_aligned([3], 2), 4);
+        // Empty set -> zero.
+        assert_eq!(l.required_parity_len_aligned([], 4096), 0);
     }
 }
