@@ -50,6 +50,33 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn subscriber_read_timeout(interval_ms: u64) -> Duration {
+    Duration::from_millis((interval_ms.saturating_mul(2)).max(12_000))
+}
+
+fn update_subscriber_cursor(
+    frame: &StreamFrame,
+    last_boot_id: &mut Option<u64>,
+    last_event_seq: &mut Option<u64>,
+) {
+    match frame {
+        StreamFrame::Snapshot(info) => {
+            if last_boot_id.is_some_and(|prev| prev != info.boot_id) {
+                *last_event_seq = None;
+            }
+            *last_boot_id = Some(info.boot_id);
+        }
+        StreamFrame::Event(ev) => {
+            if last_boot_id.is_some_and(|prev| prev != ev.boot_id) {
+                *last_event_seq = None;
+            }
+            *last_boot_id = Some(ev.boot_id);
+            *last_event_seq = Some(ev.seq);
+        }
+        _ => {}
+    }
+}
+
 fn spawn_subscriber_thread(
     pool_idx: usize,
     sock: PathBuf,
@@ -61,19 +88,19 @@ fn spawn_subscriber_thread(
         .name(format!("ferraid-tui-sub-{pool_idx}"))
         .spawn(move || {
             let client = IpcClient::new(sock);
-            let mut last_seq: Option<u64> = None;
+            let read_timeout = subscriber_read_timeout(interval_ms);
+            let mut last_event_seq: Option<u64> = None;
+            let mut last_boot_id: Option<u64> = None;
             while !stop.load(Ordering::Acquire) {
                 let stop_inner = Arc::clone(&stop);
                 let tx_inner = tx.clone();
                 let res = client.subscribe(
-                    last_seq,
+                    last_event_seq,
                     Some(interval_ms),
                     Some(10_000),
-                    Some(Duration::from_secs(3)),
+                    Some(read_timeout),
                     |frame| {
-                        if let StreamFrame::Event(ref ev) = frame {
-                            last_seq = Some(ev.seq);
-                        }
+                        update_subscriber_cursor(&frame, &mut last_boot_id, &mut last_event_seq);
                         if tx_inner
                             .send(StreamMsg::Frame(pool_idx, Box::new(frame)))
                             .is_err()
@@ -601,5 +628,82 @@ mod tests {
             ro_text.contains(READ_ONLY_NOTICE),
             "read-only footer notice must render:\n{ro_text}"
         );
+    }
+
+    #[test]
+    fn subscriber_read_timeout_and_boot_id_cursor_reset() {
+        assert_eq!(subscriber_read_timeout(500), Duration::from_millis(12_000));
+        assert_eq!(
+            subscriber_read_timeout(3_500),
+            Duration::from_millis(12_000)
+        );
+        assert_eq!(
+            subscriber_read_timeout(5_000),
+            Duration::from_millis(12_000)
+        );
+        assert_eq!(
+            subscriber_read_timeout(10_000),
+            Duration::from_millis(20_000)
+        );
+
+        let mut last_boot_id = None;
+        let mut last_event_seq = None;
+
+        // Initial boot_id=10 snapshot + event seq=42.
+        update_subscriber_cursor(
+            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 10, false))),
+            &mut last_boot_id,
+            &mut last_event_seq,
+        );
+        assert_eq!(last_boot_id, Some(10));
+        assert_eq!(last_event_seq, None);
+
+        update_subscriber_cursor(
+            &StreamFrame::Event(ArrayEvent {
+                seq: 42,
+                boot_id: 10,
+                timestamp_unix_ms: 1_700_000_010_000,
+                uptime_ms: 10_000,
+                severity: Severity::Info,
+                kind: EventKind::JobStarted { op: OpKind::Scrub },
+            }),
+            &mut last_boot_id,
+            &mut last_event_seq,
+        );
+        assert_eq!(last_event_seq, Some(42));
+
+        // Same boot_id snapshot preserves last_event_seq.
+        update_subscriber_cursor(
+            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 10, false))),
+            &mut last_boot_id,
+            &mut last_event_seq,
+        );
+        assert_eq!(last_event_seq, Some(42));
+
+        // Restarted worker (new boot_id=11) resets last_event_seq to None!
+        update_subscriber_cursor(
+            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 11, false))),
+            &mut last_boot_id,
+            &mut last_event_seq,
+        );
+        assert_eq!(last_boot_id, Some(11));
+        assert_eq!(last_event_seq, None);
+
+        // New boot's events start at seq=1 cleanly.
+        update_subscriber_cursor(
+            &StreamFrame::Event(ArrayEvent {
+                seq: 1,
+                boot_id: 11,
+                timestamp_unix_ms: 1_700_000_020_000,
+                uptime_ms: 500,
+                severity: Severity::Info,
+                kind: EventKind::WorkerRecovered {
+                    reattached_vdevs: 1,
+                },
+            }),
+            &mut last_boot_id,
+            &mut last_event_seq,
+        );
+        assert_eq!(last_event_seq, Some(1));
     }
 }

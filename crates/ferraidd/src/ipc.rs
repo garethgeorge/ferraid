@@ -95,16 +95,18 @@ where
 
 /// Running non-blocking `smol` control-socket server. Dropping or calling
 /// [`Self::shutdown`] cleanly wakes the reactor, closes active streams, joins
-/// the thread, and unlinks the socket path.
+/// the thread, and unlinks the socket path when `unlink_on_drop` is true.
 pub struct IpcServer {
     shutdown_tx: Option<smol::channel::Sender<()>>,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    path: PathBuf,
+    path: Option<PathBuf>,
+    unlink_on_drop: bool,
 }
 
 impl IpcServer {
-    /// Stop the server cleanly, join its reactor thread, and remove the socket.
+    /// Stop the server cleanly, join its reactor thread, and remove the socket
+    /// when `unlink_on_drop` was set.
     pub fn shutdown(mut self) -> Result<()> {
         self.do_shutdown()
     }
@@ -117,7 +119,11 @@ impl IpcServer {
                 .join()
                 .map_err(|_| anyhow!("ipc reactor thread panicked"))?;
         }
-        let _ = std::fs::remove_file(&self.path);
+        if self.unlink_on_drop
+            && let Some(ref path) = self.path
+        {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(())
     }
 }
@@ -187,10 +193,45 @@ pub fn serve_v2<H: IpcHandler>(
         );
     }
 
+    serve_v2_listener_inner(
+        listener,
+        Some(socket_path.to_path_buf()),
+        policy,
+        true,
+        handler,
+    )
+}
+
+/// Serve a full Protocol v2 [`IpcHandler`] over an already-bound listening
+/// [`UnixListener`] (e.g. a systemd socket-activated fd from `LISTEN_FDS`).
+///
+/// When `unlink_on_drop` is `false`, shutting down or dropping the returned
+/// [`IpcServer`] stops the accept reactor without unlinking the filesystem
+/// socket path (preserving systemd-managed sockets such as
+/// `/run/ferraid/admin.sock`).
+pub fn serve_v2_listener<H: IpcHandler>(
+    listener: UnixListener,
+    policy: GroupPolicy,
+    unlink_on_drop: bool,
+    handler: H,
+) -> Result<IpcServer> {
+    let path = listener
+        .local_addr()
+        .ok()
+        .and_then(|addr| addr.as_pathname().map(Path::to_path_buf));
+    serve_v2_listener_inner(listener, path, policy, unlink_on_drop, handler)
+}
+
+fn serve_v2_listener_inner<H: IpcHandler>(
+    listener: UnixListener,
+    path: Option<PathBuf>,
+    policy: GroupPolicy,
+    unlink_on_drop: bool,
+    handler: H,
+) -> Result<IpcServer> {
     let (shutdown_tx, shutdown_rx) = smol::channel::bounded::<()>(1);
     let stopping = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(handler);
-    let path = socket_path.to_path_buf();
 
     let thread = {
         let stopping = stopping.clone();
@@ -209,6 +250,7 @@ pub fn serve_v2<H: IpcHandler>(
         stopping,
         thread: Some(thread),
         path,
+        unlink_on_drop,
     })
 }
 
@@ -1588,5 +1630,53 @@ mod tests {
         );
 
         server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn serve_v2_listener_preserves_socket_when_unlink_on_drop_false() {
+        let path = sock_path("prebound_keep");
+        let _ = std::fs::remove_file(&path);
+        // Simulate systemd holding the listening fd while handing a dup'd fd
+        // to the socket-activated service.
+        let systemd_listener = UnixListener::bind(&path).unwrap();
+        let handoff = systemd_listener.try_clone().unwrap();
+
+        let server = serve_v2_listener(
+            handoff,
+            admin_policy_for_self(),
+            false,
+            FnHandler(test_handler),
+        )
+        .unwrap();
+        assert!(matches!(
+            request(&path, &RpcRequest::Ping).unwrap(),
+            RpcResponse::Pong
+        ));
+
+        // Shutting down must NOT unlink the pre-bound socket path.
+        server.shutdown().unwrap();
+        assert!(
+            path.exists(),
+            "socket path must survive shutdown when unlink_on_drop=false"
+        );
+
+        // A second activation on systemd's original listener works immediately
+        // and unlinks cleanly when unlink_on_drop=true.
+        let server2 = serve_v2_listener(
+            systemd_listener,
+            admin_policy_for_self(),
+            true,
+            FnHandler(test_handler),
+        )
+        .unwrap();
+        assert!(matches!(
+            request(&path, &RpcRequest::Ping).unwrap(),
+            RpcResponse::Pong
+        ));
+        server2.shutdown().unwrap();
+        assert!(
+            !path.exists(),
+            "socket path must be unlinked when unlink_on_drop=true"
+        );
     }
 }

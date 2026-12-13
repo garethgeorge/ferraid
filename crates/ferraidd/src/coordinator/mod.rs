@@ -677,8 +677,9 @@ impl CoordState {
     }
 
     /// Observe `ArrayState` changes and emit `EventKind::StateChanged` +
-    /// `Snapshot` broadcast when transitioning.
-    fn check_state_transition(&self) {
+    /// `Snapshot` broadcast when transitioning. Returns `true` if a transition
+    /// occurred (and a fresh `Snapshot` was already broadcast).
+    fn check_state_transition(&self) -> bool {
         let health = self.core.health();
         let next = ArrayState::derive(self.recovery.running(), health.iter().map(|&(_, h)| h));
         let prev = self.last_array_state.get();
@@ -696,6 +697,20 @@ impl CoordState {
                     to: next,
                 },
             );
+            let info = self.build_status_info();
+            self.events.broadcast_snapshot(&info);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Broadcast an immediate `StreamFrame::Snapshot` whenever a background job
+    /// (`Recovery`, `Rebuild`, `Scrub`, `Verify`) finishes so active
+    /// `Subscribe` clients observe cleared `ops` and populated `last_*` summary
+    /// without waiting for the periodic snapshot interval.
+    fn broadcast_job_finished_snapshot(&self) {
+        if !self.check_state_transition() {
             let info = self.build_status_info();
             self.events.broadcast_snapshot(&info);
         }
@@ -1055,7 +1070,13 @@ impl CoordState {
             return;
         }
         match self.prepare_replace_job(disk, path) {
-            Ok(job) => self.spawn(job.run(reply)),
+            Ok(job) => {
+                let state = Rc::clone(self);
+                self.spawn(async move {
+                    job.run(reply).await;
+                    state.broadcast_job_finished_snapshot();
+                });
+            }
             Err(e) => {
                 self.rebuild.abort();
                 reply(Err(e));
@@ -1133,7 +1154,13 @@ impl CoordState {
             .recorded_dev_path(&disk)
             .and_then(|path| self.prepare_replace_job(disk, path))
         {
-            Ok(job) => self.spawn(job.run(reply)),
+            Ok(job) => {
+                let state = Rc::clone(self);
+                self.spawn(async move {
+                    job.run(reply).await;
+                    state.broadcast_job_finished_snapshot();
+                });
+            }
             Err(e) => {
                 self.rebuild.abort();
                 reply(Err(e));
@@ -1190,11 +1217,16 @@ impl CoordState {
             plan.spare_path.display()
         );
         let disk_name = plan.member_name;
-        self.spawn(job.run(move |res| {
-            if let Err(e) = res {
-                log::error!("resumed rebuild of {disk_name} failed to start: {e}");
-            }
-        }));
+        let state = Rc::clone(self);
+        self.spawn(async move {
+            job.run(move |res| {
+                if let Err(e) = res {
+                    log::error!("resumed rebuild of {disk_name} failed to start: {e}");
+                }
+            })
+            .await;
+            state.broadcast_job_finished_snapshot();
+        });
     }
 
     fn recorded_dev_path(&self, disk: &str) -> Result<PathBuf, String> {
@@ -1210,7 +1242,11 @@ impl CoordState {
             })
     }
 
-    fn on_scrub(&self, verify_only: bool, done: mpsc::Sender<Result<OpKind, CoordRpcError>>) {
+    fn on_scrub(
+        self: &Rc<Self>,
+        verify_only: bool,
+        done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
+    ) {
         if !verify_only && self.read_only {
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::InvalidState,
@@ -1262,50 +1298,51 @@ impl CoordState {
                 .emit(Severity::Info, EventKind::JobStarted { op: OpKind::Verify });
             let _ = done.send(Ok(OpKind::Verify));
 
-            let core = self.core.clone();
-            let verify = self.verify.clone();
-            let events = self.events.clone();
-            let shutdown_flag = self.shutdown_flag.clone();
+            let state = Rc::clone(self);
             self.spawn(async move {
-                let events_mm = events.clone();
-                let (report, error, aborted) =
-                    match run_verify(&core, &verify, &shutdown_flag, |granule| {
+                let events_mm = state.events.clone();
+                let (report, error, aborted) = match run_verify(
+                    &state.core,
+                    &state.verify,
+                    &state.shutdown_flag,
+                    |granule| {
                         events_mm.emit(Severity::Warn, EventKind::VerifyMismatch { granule });
-                    })
-                    .await
-                    {
-                        VerifyRunOutcome::Done(report) => {
-                            log::info!("verify complete: {report:?}");
-                            (report, None, false)
-                        }
-                        VerifyRunOutcome::Cancelled(last) => {
-                            log::info!("verify cancelled");
-                            let mut rep = last.unwrap_or_else(|| empty_verify_report(total));
-                            rep.aborted = true;
-                            (rep, None, true)
-                        }
-                        VerifyRunOutcome::Interrupted(last) => {
-                            log::info!("verify interrupted by shutdown");
-                            let mut rep = last.unwrap_or_else(|| empty_verify_report(total));
-                            rep.aborted = true;
-                            (rep, Some("verify interrupted by shutdown".into()), true)
-                        }
-                        VerifyRunOutcome::Failed(last, e) => {
-                            log::error!("verify failed: {e}");
-                            (
-                                last.unwrap_or_else(|| empty_verify_report(total)),
-                                Some(e.to_string()),
-                                false,
-                            )
-                        }
-                    };
+                    },
+                )
+                .await
+                {
+                    VerifyRunOutcome::Done(report) => {
+                        log::info!("verify complete: {report:?}");
+                        (report, None, false)
+                    }
+                    VerifyRunOutcome::Cancelled(last) => {
+                        log::info!("verify cancelled");
+                        let mut rep = last.unwrap_or_else(|| empty_verify_report(total));
+                        rep.aborted = true;
+                        (rep, None, true)
+                    }
+                    VerifyRunOutcome::Interrupted(last) => {
+                        log::info!("verify interrupted by shutdown");
+                        let mut rep = last.unwrap_or_else(|| empty_verify_report(total));
+                        rep.aborted = true;
+                        (rep, Some("verify interrupted by shutdown".into()), true)
+                    }
+                    VerifyRunOutcome::Failed(last, e) => {
+                        log::error!("verify failed: {e}");
+                        (
+                            last.unwrap_or_else(|| empty_verify_report(total)),
+                            Some(e.to_string()),
+                            false,
+                        )
+                    }
+                };
                 let event_err = if aborted { None } else { error.clone() };
-                verify.finish(Some(VerifySummary {
+                state.verify.finish(Some(VerifySummary {
                     report,
-                    duration_ms: verify.elapsed_ms(),
+                    duration_ms: state.verify.elapsed_ms(),
                     error,
                 }));
-                events.emit(
+                state.events.emit(
                     if event_err.is_some() {
                         Severity::Error
                     } else if aborted {
@@ -1319,6 +1356,7 @@ impl CoordState {
                         aborted,
                     },
                 );
+                state.broadcast_job_finished_snapshot();
             });
             return;
         }
@@ -1358,14 +1396,11 @@ impl CoordState {
             .emit(Severity::Info, EventKind::JobStarted { op: OpKind::Scrub });
         let _ = done.send(Ok(OpKind::Scrub));
 
-        let core = self.core.clone();
-        let scrub = self.scrub.clone();
-        let events = self.events.clone();
-        let shutdown_flag = self.shutdown_flag.clone();
+        let state = Rc::clone(self);
         self.spawn(async move {
-            let events_rep = events.clone();
+            let events_rep = state.events.clone();
             let (report, error, aborted) =
-                match run_scrub(&core, &scrub, &shutdown_flag, |granule| {
+                match run_scrub(&state.core, &state.scrub, &state.shutdown_flag, |granule| {
                     events_rep.emit(Severity::Warn, EventKind::ScrubRepaired { granule });
                 })
                 .await
@@ -1396,12 +1431,12 @@ impl CoordState {
                     }
                 };
             let event_err = if aborted { None } else { error.clone() };
-            scrub.finish(Some(ScrubSummary {
+            state.scrub.finish(Some(ScrubSummary {
                 report,
-                duration_ms: scrub.elapsed_ms(),
+                duration_ms: state.scrub.elapsed_ms(),
                 error,
             }));
-            events.emit(
+            state.events.emit(
                 if event_err.is_some() {
                     Severity::Error
                 } else if aborted {
@@ -1415,6 +1450,7 @@ impl CoordState {
                     aborted,
                 },
             );
+            state.broadcast_job_finished_snapshot();
         });
     }
 
@@ -1585,7 +1621,6 @@ impl CoordState {
             reply(Err(format!("member name '{new_name}' is already in use")));
             return;
         }
-        let pool_name = doc.array_name.clone();
         let old_name = doc
             .member(guid)
             .map(|m| m.name.clone())
@@ -1608,6 +1643,7 @@ impl CoordState {
             match res {
                 Ok(seqno) => {
                     log::info!("renamed disk '{old_name}' -> '{new_name}' (config seqno {seqno})");
+                    let pool_name = state.config.current().0.array_name;
                     if role == MemberRole::Data
                         && let DiskRef::Data(idx) = dref
                     {
@@ -2382,7 +2418,7 @@ fn run(
             duration_ms: state.recovery.elapsed_ms(),
             error: None,
         }));
-        state.check_state_transition();
+        state.broadcast_job_finished_snapshot();
         let _ = ready_tx.send(Ok(RecoveryOutcome {
             recovered_regions: 0,
             was_clean: read_only_was_clean,
@@ -2422,7 +2458,7 @@ fn run(
                             aborted: false,
                         },
                     );
-                    st.check_state_transition();
+                    st.broadcast_job_finished_snapshot();
                     if let Some(plan) = resume_rebuild {
                         st.start_resumed_rebuild(plan);
                     }
@@ -4169,5 +4205,86 @@ mod tests {
         assert_eq!(r1, 8192);
         assert_eq!(b1.unwrap(), vec![0xE7; 8192]);
         stop_clean(boot_res);
+    }
+
+    #[test]
+    fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
+        let fx = create_parity_meta_fixture("job_finish_snap", "jfsnap");
+        let opts = StartOptions {
+            host_config_dir: Some(fx.pools_dir.clone()),
+            ..Default::default()
+        };
+        let boot =
+            spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+        boot.waiter.wait().unwrap();
+
+        // Register a subscriber with NO periodic metrics/status intervals so
+        // any Snapshot after the initial one must come from an explicit push!
+        let queue = SubscriberQueue::new();
+        boot.handle.register_subscriber(SubscriberRegistration {
+            id: 77,
+            since_event_seq: None,
+            metrics_interval_ms: None,
+            status_interval_ms: None,
+            queue: queue.clone(),
+        });
+
+        let next_with_timeout = |q: &Arc<SubscriberQueue>| -> Option<StreamFrame> {
+            smol::block_on(smol::future::race(async { q.next_frame().await }, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                None
+            }))
+        };
+
+        // Drain initial Snapshot.
+        assert!(matches!(
+            next_with_timeout(&queue),
+            Some(StreamFrame::Snapshot(_))
+        ));
+
+        // 1. Run Verify -> must broadcast an immediate Snapshot with ops == [] and last_verify == Some.
+        boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap();
+        let _ = wait_verify_done(&boot.handle);
+        let mut saw_verify_snap = false;
+        for _ in 0..10 {
+            let Some(frame) = next_with_timeout(&queue) else {
+                break;
+            };
+            if let StreamFrame::Snapshot(info) = frame
+                && info.status.ops.is_empty()
+                && info.status.last_verify.is_some()
+            {
+                saw_verify_snap = true;
+                break;
+            }
+        }
+        assert!(
+            saw_verify_snap,
+            "subscriber must receive an immediate Snapshot after verify finishes"
+        );
+
+        // 2. Run Scrub -> must broadcast an immediate Snapshot with ops == [] and last_scrub == Some.
+        boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap();
+        let _ = wait_scrub_done(&boot.handle);
+        let mut saw_scrub_snap = false;
+        for _ in 0..10 {
+            let Some(frame) = next_with_timeout(&queue) else {
+                break;
+            };
+            if let StreamFrame::Snapshot(info) = frame
+                && info.status.ops.is_empty()
+                && info.status.last_scrub.is_some()
+            {
+                saw_scrub_snap = true;
+                break;
+            }
+        }
+        assert!(
+            saw_scrub_snap,
+            "subscriber must receive an immediate Snapshot after scrub finishes"
+        );
+
+        boot.handle.unregister_subscriber(77);
+        stop_clean(boot);
     }
 }

@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -46,11 +48,12 @@ use crate::pool_create::{
     self, CreateOptions, DataInitMode, resolve_mirror_on_data_path, try_read_gpt_any_lbs,
 };
 use crate::pool_lock::{
-    DEFAULT_BY_FERRAID_DIR, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta,
-    admin_sock_path, meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path, read_ublk_table,
-    remove_pool_symlinks, remove_runtime_meta, remove_ublk_table, resolve_run_dir,
-    scan_runtime_pools, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
-    ublk_json_path, validate_safe_name, write_runtime_meta,
+    BootStartHints, DEFAULT_BY_FERRAID_DIR, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError,
+    RuntimeMeta, admin_sock_path, consume_boot_start_hints, meta_json_path, pool_lock_path,
+    pool_run_dir, pool_sock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
+    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify,
+    sd_notify_ready, sd_notify_status, sd_notify_watchdog, start_opts_json_path, ublk_json_path,
+    validate_safe_name, write_boot_start_hints, write_runtime_meta, write_ublk_table,
 };
 
 // ---- Structured CLI exit codes (Design 02 §7.2) -----------------------------
@@ -772,6 +775,7 @@ struct PoolIpcHandler {
     stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
     next_sub_id: AtomicU64,
     meta_path: PathBuf,
+    ublk_path: PathBuf,
     runtime_meta: Arc<Mutex<RuntimeMeta>>,
 }
 
@@ -788,17 +792,53 @@ impl PoolIpcHandler {
         streams.lock().unwrap().clear();
     }
 
-    fn refresh_runtime_meta_name(&self) {
-        if let Ok(st) = self.coord.status() {
+    /// Synchronize atomic runtime files (`meta.json` pool name + `ublk.json`
+    /// member names) after any online `Execute` mutation so
+    /// `ferraid internal udev-link` and discovery reflect online renames
+    /// immediately.
+    fn refresh_runtime_files(&self) {
+        let Ok(info) = self.coord.status_info() else {
+            return;
+        };
+        {
             let mut guard = self.runtime_meta.lock().unwrap();
-            if guard.pool_name != st.array_name {
-                guard.pool_name = st.array_name;
+            if guard.pool_name != info.status.array_name {
+                guard.pool_name = info.status.array_name.clone();
                 if let Err(e) = write_runtime_meta(&self.meta_path, &guard) {
                     log::warn!(
                         "failed to update {} after online pool rename: {e:#}",
                         self.meta_path.display()
                     );
                 }
+            }
+        }
+        if let Ok(Some(mut table)) = read_ublk_table(&self.ublk_path) {
+            let mut changed = false;
+            for entry in &mut table.devices {
+                let new_name = info
+                    .vdevs
+                    .iter()
+                    .find(|v| v.dev_id == entry.dev_id)
+                    .map(|v| v.name.as_str())
+                    .or_else(|| {
+                        info.status
+                            .members
+                            .iter()
+                            .find(|m| m.guid.to_hex() == entry.member_guid)
+                            .map(|m| m.name.as_str())
+                    });
+                if let Some(name) = new_name
+                    && entry.name != name
+                {
+                    entry.name = name.to_string();
+                    changed = true;
+                }
+            }
+            if changed && let Err(e) = write_ublk_table(&self.ublk_path, &table) {
+                log::warn!(
+                    "failed to update {} after online disk rename: {e:#}",
+                    self.ublk_path.display()
+                );
             }
         }
     }
@@ -897,11 +937,11 @@ impl IpcHandler for PoolIpcHandler {
                 confirm,
             } => match self.coord.execute_rpc(plan_token, confirm) {
                 Ok(Ok(ExecuteOutcome::Ok)) => {
-                    self.refresh_runtime_meta_name();
+                    self.refresh_runtime_files();
                     HandlerAction::Reply(RpcResponse::Ok)
                 }
                 Ok(Ok(ExecuteOutcome::Accepted { job })) => {
-                    self.refresh_runtime_meta_name();
+                    self.refresh_runtime_files();
                     HandlerAction::Reply(RpcResponse::Accepted { job })
                 }
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
@@ -1027,12 +1067,44 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
     }
 }
 
+/// Merge one-shot `start_opts.json` boot hints (written by non-foreground
+/// `ferraid up` or Ring-3 `StartPool`) into `cfg`, removing the hint file
+/// atomically.
+fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfig) -> Result<bool> {
+    let hint_path = start_opts_json_path(run_dir, guid);
+    let Some(hint) = consume_boot_start_hints(&hint_path)? else {
+        return Ok(false);
+    };
+    log::info!(
+        "applied one-shot boot hints from {} (allow_degraded={}, read_only={})",
+        hint_path.display(),
+        hint.allow_degraded,
+        hint.read_only
+    );
+    cfg.allow_degraded |= hint.allow_degraded;
+    cfg.read_only |= hint.read_only;
+    Ok(true)
+}
+
+/// Write `start_opts.json` when `allow_degraded || read_only` is set, or remove
+/// any stale `start_opts.json` otherwise, before invoking
+/// `systemctl start ferraid@<guid>.service`.
+fn sync_boot_start_hints(run_dir: &Path, guid: Guid, hints: BootStartHints) -> Result<PathBuf> {
+    let path = start_opts_json_path(run_dir, guid);
+    if hints.allow_degraded || hints.read_only {
+        write_boot_start_hints(&path, &hints)?;
+    } else {
+        remove_boot_start_hints(&path)?;
+    }
+    Ok(path)
+}
+
 /// Shared runtime runner powering both `ferraid serve <pool>` and
 /// `ferraid up <pool> --foreground` (Design 02 §2.1–§2.5).
 pub struct PoolService;
 
 impl PoolService {
-    pub fn run(cfg: PoolServiceConfig) -> Result<()> {
+    pub fn run(mut cfg: PoolServiceConfig) -> Result<()> {
         let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
         let host_base = host_pools_dir(cfg.host_config_dir.as_deref());
         let query = cfg.pool.trim().to_string();
@@ -1119,7 +1191,9 @@ impl PoolService {
             .map(|e| &e.meta)
             .or_else(|| probed_meta.as_ref().map(|(_, m)| m));
 
-        let known_guid: Option<Guid> = pre_meta.map(|m| m.array_guid);
+        let known_guid: Option<Guid> = pre_meta
+            .map(|m| m.array_guid)
+            .or_else(|| Guid::parse(&query).ok());
 
         if let Some(meta) = pre_meta {
             if !match_pool_query_against_meta(&query, meta) {
@@ -1150,17 +1224,6 @@ impl PoolService {
                 )
                 .into());
             }
-            if meta.parity_scheme == ParityScheme::NonraidPq && !cfg.read_only {
-                return Err(CliExitError::conflict(
-                    format!(
-                        "pool '{}' uses nonraid-compat parity and is unverified; run \
-                         `ferraid nonraid verify {}` or start with `--read-only`",
-                        meta.array_name, meta.array_name
-                    ),
-                    Some(ConflictReason::UnverifiedNonraidPool),
-                )
-                .into());
-            }
         }
 
         // 3. Acquire `PoolLockGuard` (`pool.lock` + sorted member fds by
@@ -1188,6 +1251,27 @@ impl PoolService {
         } else {
             None
         };
+
+        // Consume one-shot `start_opts.json` hints ONLY after owning `pool.lock`
+        // (and BEFORE checking `NonraidPq && !cfg.read_only` or assembling!).
+        if let Some(guid) = known_guid {
+            apply_boot_start_hints(&run_dir, guid, &mut cfg)?;
+        }
+
+        if let Some(meta) = pre_meta
+            && meta.parity_scheme == ParityScheme::NonraidPq
+            && !cfg.read_only
+        {
+            return Err(CliExitError::conflict(
+                format!(
+                    "pool '{}' uses nonraid-compat parity and is unverified; run \
+                     `ferraid nonraid verify {}` or start with `--read-only`",
+                    meta.array_name, meta.array_name
+                ),
+                Some(ConflictReason::UnverifiedNonraidPool),
+            )
+            .into());
+        }
 
         if !devices.is_empty() {
             let member_probe = PoolLockGuard::acquire(None, &devices).map_err(|e| {
@@ -1347,6 +1431,7 @@ impl PoolService {
                 stop_streams: stop_streams.clone(),
                 next_sub_id: AtomicU64::new(0),
                 meta_path: meta_path.clone(),
+                ublk_path: ublk_path.clone(),
                 runtime_meta: shared_rmeta.clone(),
             },
         ) {
@@ -1655,18 +1740,30 @@ pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
     }
 
     let _ = host_base;
+    let hints_path = sync_boot_start_hints(
+        &run_dir,
+        target.pool_guid,
+        BootStartHints {
+            allow_degraded: cfg.allow_degraded,
+            read_only: cfg.read_only,
+        },
+    )?;
     let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
     println!(
         "starting systemd unit {unit} for pool '{}'...",
         target.pool_name
     );
-    let status = Command::new("systemctl")
-        .args(["start", &unit])
-        .status()
-        .with_context(|| {
-            format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
-        })?;
+    let status = match Command::new("systemctl").args(["start", &unit]).status() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = remove_boot_start_hints(&hints_path);
+            return Err(e).with_context(|| {
+                format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
+            });
+        }
+    };
     if !status.success() {
+        let _ = remove_boot_start_hints(&hints_path);
         bail!("`systemctl start {unit}` failed with {status}");
     }
     println!("pool '{}' is online ({unit})", target.pool_name);
@@ -2251,7 +2348,7 @@ impl IpcHandler for AdminHelperHandler {
             }
             RpcRequest::StartPool {
                 pool,
-                allow_degraded: _,
+                allow_degraded,
                 read_only,
             } => {
                 let all = discover_all_pools(
@@ -2287,17 +2384,46 @@ impl IpcHandler for AdminHelperHandler {
                         ConflictReason::UnverifiedNonraidPool,
                     ));
                 }
+                if target.is_live {
+                    return HandlerAction::Reply(RpcResponse::Conflict(
+                        ConflictReason::PoolLocked {
+                            holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
+                        },
+                    ));
+                }
+                let hints_path = match sync_boot_start_hints(
+                    &self.run_dir,
+                    target.pool_guid,
+                    BootStartHints {
+                        allow_degraded,
+                        read_only,
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HandlerAction::Reply(RpcResponse::Error {
+                            code: RpcErrorCode::Internal,
+                            message: format!("write boot start hints: {e:#}"),
+                        });
+                    }
+                };
                 let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
                 match Command::new("systemctl").args(["start", &unit]).status() {
                     Ok(s) if s.success() => HandlerAction::Reply(RpcResponse::Ok),
-                    Ok(s) => HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::Internal,
-                        message: format!("systemctl start {unit} failed with {s}"),
-                    }),
-                    Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::Internal,
-                        message: format!("failed to run systemctl start {unit}: {e}"),
-                    }),
+                    Ok(s) => {
+                        let _ = remove_boot_start_hints(&hints_path);
+                        HandlerAction::Reply(RpcResponse::Error {
+                            code: RpcErrorCode::Internal,
+                            message: format!("systemctl start {unit} failed with {s}"),
+                        })
+                    }
+                    Err(e) => {
+                        let _ = remove_boot_start_hints(&hints_path);
+                        HandlerAction::Reply(RpcResponse::Error {
+                            code: RpcErrorCode::Internal,
+                            message: format!("failed to run systemctl start {unit}: {e}"),
+                        })
+                    }
                 }
             }
             _ => HandlerAction::Reply(RpcResponse::Error {
@@ -2309,10 +2435,172 @@ impl IpcHandler for AdminHelperHandler {
     }
 }
 
+const SD_LISTEN_FDS_START: RawFd = 3;
+const LISTEN_PID_ENV: &str = "LISTEN_PID";
+const LISTEN_FDS_ENV: &str = "LISTEN_FDS";
+const LISTEN_FDNAMES_ENV: &str = "LISTEN_FDNAMES";
+
+/// Verify that `fd` is an open listening `AF_UNIX` `SOCK_STREAM` socket and
+/// mark it `FD_CLOEXEC` so child processes (`systemctl start`) never inherit
+/// systemd's listening descriptor.
+fn validate_unix_stream_listener_fd(fd: RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fcntl(F_GETFD) on systemd activation fd {fd}"));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fcntl(F_SETFD, FD_CLOEXEC) on fd {fd}"));
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fstat systemd activation fd {fd}"));
+    }
+    ensure!(
+        (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK,
+        "systemd activation fd {fd} is not a socket"
+    );
+
+    let mut domain: libc::c_int = 0;
+    let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut domain as *mut libc::c_int).cast(),
+            &mut optlen,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("getsockopt(SO_DOMAIN) on fd {fd}"));
+    }
+    ensure!(
+        domain == libc::AF_UNIX,
+        "systemd activation fd {fd} domain {domain} != AF_UNIX"
+    );
+
+    let mut sock_type: libc::c_int = 0;
+    optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut optlen,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("getsockopt(SO_TYPE) on fd {fd}"));
+    }
+    ensure!(
+        sock_type == libc::SOCK_STREAM,
+        "systemd activation fd {fd} type {sock_type} != SOCK_STREAM"
+    );
+
+    let mut accepting: libc::c_int = 0;
+    optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(),
+            &mut optlen,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("getsockopt(SO_ACCEPTCONN) on fd {fd}"));
+    }
+    ensure!(
+        accepting != 0,
+        "systemd activation fd {fd} is not a listening socket"
+    );
+    Ok(())
+}
+
+fn adopt_systemd_listener_from(
+    listen_pid: Option<&str>,
+    listen_fds: Option<&str>,
+    current_pid: u32,
+    start_fd: RawFd,
+) -> Result<Option<UnixListener>> {
+    let Some(pid_str) = listen_pid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return Ok(None);
+    };
+    if pid != current_pid {
+        return Ok(None);
+    }
+    let Some(fds_str) = listen_fds.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let fds = fds_str
+        .parse::<usize>()
+        .with_context(|| format!("invalid {LISTEN_FDS_ENV} value {fds_str:?}"))?;
+    if fds < 1 {
+        return Ok(None);
+    }
+
+    validate_unix_stream_listener_fd(start_fd)?;
+    for extra in 1..fds {
+        let efd = start_fd + extra as RawFd;
+        let flags = unsafe { libc::fcntl(efd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(efd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+    // Safety: `start_fd` was handed off to this exact PID by systemd and
+    // verified as a listening AF_UNIX SOCK_STREAM socket.
+    Ok(Some(unsafe { UnixListener::from_raw_fd(start_fd) }))
+}
+
+fn adopt_systemd_admin_listener() -> Result<Option<UnixListener>> {
+    let listen_pid = std::env::var(LISTEN_PID_ENV).ok();
+    let listen_fds = std::env::var(LISTEN_FDS_ENV).ok();
+    let adopted = adopt_systemd_listener_from(
+        listen_pid.as_deref(),
+        listen_fds.as_deref(),
+        std::process::id(),
+        SD_LISTEN_FDS_START,
+    )?;
+    if adopted.is_some() {
+        // Clear systemd socket-activation variables before spawning reactor
+        // threads or child processes (`systemctl start`).
+        // Safety: invoked during single-threaded `admin-helper` startup before
+        // any threads are spawned.
+        unsafe {
+            std::env::remove_var(LISTEN_PID_ENV);
+            std::env::remove_var(LISTEN_FDS_ENV);
+            std::env::remove_var(LISTEN_FDNAMES_ENV);
+        }
+    }
+    Ok(adopted)
+}
+
 /// Run the optional stateless Ring-3 `admin-helper` socket server on
-/// `<run_dir>/admin.sock`, exiting cleanly after `cfg.idle_timeout` with zero
-/// active clients and zero unexpired plans (Design 02 §3.2).
+/// `<run_dir>/admin.sock` (or an inherited systemd `LISTEN_FDS` socket fd 3
+/// without re-binding or unlinking it on exit), exiting cleanly after
+/// `cfg.idle_timeout` with zero active clients and zero unexpired plans
+/// (Design 02 §3.2).
 pub fn run_admin_helper(cfg: AdminHelperConfig) -> Result<()> {
+    let activated = adopt_systemd_admin_listener()?;
+    run_admin_helper_inner(cfg, activated)
+}
+
+fn run_admin_helper_inner(
+    cfg: AdminHelperConfig,
+    activated_listener: Option<UnixListener>,
+) -> Result<()> {
     let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
     let sock_path = admin_sock_path(&run_dir);
     let policy = cfg.policy.unwrap_or_else(GroupPolicy::from_system);
@@ -2329,11 +2617,18 @@ pub fn run_admin_helper(cfg: AdminHelperConfig) -> Result<()> {
         in_flight: Arc::clone(&in_flight),
     };
 
-    let server = ipc::serve_v2(&sock_path, policy, handler)?;
-    // Tighten admin.sock permissions to 0660 per Design 02 §2.2 & §3.2.
-    if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660)) {
-        log::warn!("could not chmod 0660 {}: {e}", sock_path.display());
-    }
+    let server = if let Some(listener) = activated_listener {
+        log::info!("admin-helper adopted systemd socket-activation listener");
+        ipc::serve_v2_listener(listener, policy, false, handler)?
+    } else {
+        let srv = ipc::serve_v2(&sock_path, policy, handler)?;
+        // Tighten admin.sock permissions to 0660 per Design 02 §2.2 & §3.2.
+        if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660))
+        {
+            log::warn!("could not chmod 0660 {}: {e}", sock_path.display());
+        }
+        srv
+    };
 
     reset_signal_counter();
     install_signal_handlers();
@@ -2711,5 +3006,286 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wiped.wiped_devices.len(), 1);
+    }
+
+    #[test]
+    fn systemd_socket_activation_validation_and_admin_helper_lifecycle() {
+        use std::os::unix::io::{AsRawFd, IntoRawFd};
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = TmpDir::new("admin_sd_activate");
+        let run_dir = dir.path().join("run");
+        let var_dir = dir.path().join("var");
+        let scan_dir = dir.path().join("scan");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&var_dir).unwrap();
+        std::fs::create_dir_all(&scan_dir).unwrap();
+
+        // 1. Regular file and SOCK_DGRAM sockets are rejected by validator.
+        let reg_path = dir.path().join("not_a_sock");
+        let reg_file = File::create(&reg_path).unwrap();
+        assert!(validate_unix_stream_listener_fd(reg_file.as_raw_fd()).is_err());
+
+        let dgram_path = dir.path().join("dgram.sock");
+        let dgram = UnixDatagram::bind(&dgram_path).unwrap();
+        assert!(validate_unix_stream_listener_fd(dgram.as_raw_fd()).is_err());
+
+        // 2. Pre-bound AF_UNIX SOCK_STREAM listener validates, sets FD_CLOEXEC,
+        //    and respects PID / LISTEN_FDS gating.
+        let sock = admin_sock_path(&run_dir);
+        let systemd_listener = UnixListener::bind(&sock).unwrap();
+        let pid = std::process::id();
+        let pid_str = pid.to_string();
+
+        // Wrong LISTEN_PID returns Ok(None) without taking ownership.
+        assert!(
+            adopt_systemd_listener_from(
+                Some("999999"),
+                Some("1"),
+                pid,
+                systemd_listener.as_raw_fd()
+            )
+            .unwrap()
+            .is_none()
+        );
+        // LISTEN_FDS=0 returns Ok(None).
+        assert!(
+            adopt_systemd_listener_from(
+                Some(&pid_str),
+                Some("0"),
+                pid,
+                systemd_listener.as_raw_fd()
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Matching PID + LISTEN_FDS=1 adopts a cloned fd and sets FD_CLOEXEC.
+        let handoff_fd = systemd_listener.try_clone().unwrap().into_raw_fd();
+        let adopted = adopt_systemd_listener_from(Some(&pid_str), Some("1"), pid, handoff_fd)
+            .unwrap()
+            .expect("should adopt pre-bound listening socket");
+        let fd_flags = unsafe { libc::fcntl(adopted.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
+
+        // 3. Running admin-helper with the adopted listener serves Ping/ScanSystem
+        //    and exits on idle timeout WITHOUT unlinking systemd's admin.sock!
+        let cur_gid = unsafe { libc::getegid() };
+        let cfg = AdminHelperConfig {
+            idle_timeout: Duration::from_millis(250),
+            run_dir: Some(run_dir),
+            host_config_dir: Some(var_dir),
+            scan_dir: Some(scan_dir),
+            policy: Some(GroupPolicy {
+                admin_gid: Some(cur_gid),
+                mon_gid: None,
+            }),
+        };
+        let handle = std::thread::spawn(move || run_admin_helper_inner(cfg, Some(adopted)));
+        assert!(matches!(
+            ipc::request(&sock, &RpcRequest::Ping).unwrap(),
+            RpcResponse::Pong
+        ));
+        assert!(matches!(
+            ipc::request(&sock, &RpcRequest::ScanSystem).unwrap(),
+            RpcResponse::SystemScan(_)
+        ));
+        handle.join().unwrap().unwrap();
+        assert!(
+            sock.exists(),
+            "socket-activated admin-helper must NOT unlink systemd's admin.sock on idle exit"
+        );
+        drop(systemd_listener);
+    }
+
+    #[test]
+    fn boot_start_hints_sync_and_merge_into_pool_service_config() {
+        let dir = TmpDir::new("boot_hints");
+        let run_dir = dir.path().join("run");
+        let guid = Guid([0x55; 32]);
+
+        // Writing non-default hints creates start_opts.json; consuming merges
+        // both flags and unlinks the file.
+        let path = sync_boot_start_hints(
+            &run_dir,
+            guid,
+            BootStartHints {
+                allow_degraded: true,
+                read_only: true,
+            },
+        )
+        .unwrap();
+        assert!(path.exists());
+
+        let mut cfg = PoolServiceConfig::for_pool(guid.to_hex());
+        assert!(!cfg.allow_degraded && !cfg.read_only);
+        assert!(apply_boot_start_hints(&run_dir, guid, &mut cfg).unwrap());
+        assert!(cfg.allow_degraded);
+        assert!(cfg.read_only);
+        assert!(!path.exists());
+        // Second call is a clean no-op.
+        assert!(!apply_boot_start_hints(&run_dir, guid, &mut cfg).unwrap());
+
+        // Writing default (false, false) hints clears any stale file cleanly.
+        sync_boot_start_hints(
+            &run_dir,
+            guid,
+            BootStartHints {
+                allow_degraded: true,
+                read_only: false,
+            },
+        )
+        .unwrap();
+        assert!(path.exists());
+        sync_boot_start_hints(&run_dir, guid, BootStartHints::default()).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn online_disk_rename_refreshes_ublk_json_for_udev_link() {
+        let dir = TmpDir::new("rename_ublk");
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
+        let by_ferraid = dir.path().join("by-ferraid");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&d0, &p0] {
+            let f = File::create(p).unwrap();
+            f.set_len(20 << 20).unwrap();
+        }
+        let created = pool_create::format_pool_with_options(
+            "renpool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            64 << 10,
+            &CreateOptions {
+                metadata_mode: MetadataMode::ParityMeta,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let opts = StartOptions {
+            host_config_dir: Some(host_dir),
+            symlink_base_dir: Some(by_ferraid.clone()),
+            ..Default::default()
+        };
+        let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+        boot.waiter.wait().unwrap();
+
+        let guid = boot.meta.array_guid;
+        let d0_guid = boot.vdev_guids[0];
+        let meta_path = meta_json_path(&run_dir, guid);
+        let ublk_path = ublk_json_path(&run_dir, guid);
+        let rmeta = RuntimeMeta {
+            pool_guid: guid.to_hex(),
+            pool_name: "renpool".into(),
+            pid: std::process::id(),
+            boot_id: boot.boot_id,
+            protocol_version: PROTOCOL_VERSION,
+            started_at_unix: 1_700_000_000,
+        };
+        write_runtime_meta(&meta_path, &rmeta).unwrap();
+        write_ublk_table(
+            &ublk_path,
+            &UblkRecoveryTable {
+                schema_version: UBLK_TABLE_SCHEMA_VERSION,
+                pool_guid: guid.to_hex(),
+                recovery_reissue: true,
+                devices: vec![UblkDeviceEntry {
+                    member_guid: d0_guid.to_hex(),
+                    name: "d0".into(),
+                    dev_id: 5,
+                    size_bytes: boot.vdev_sizes[0],
+                }],
+            },
+        )
+        .unwrap();
+        let initial_link = crate::pool_lock::ensure_member_symlink(
+            &by_ferraid,
+            "renpool",
+            "d0",
+            Path::new("/dev/ublkb5"),
+        )
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&initial_link).is_ok());
+        boot.handle.set_vdevs(
+            vec![coordinator::AttachedVdevBinding {
+                name: "d0".into(),
+                dev_id: 5,
+                bdev_path: "/dev/ublkb5".into(),
+                symlink_path: Some(initial_link.display().to_string()),
+                size_bytes: boot.vdev_sizes[0],
+                guest_telemetry: Arc::new(crate::metered_dev::GuestVdevTelemetry::new()),
+            }],
+            false,
+            0,
+        );
+
+        let handler = PoolIpcHandler {
+            coord: boot.handle.clone(),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            stop_streams: Arc::new(Mutex::new(Vec::new())),
+            next_sub_id: AtomicU64::new(0),
+            meta_path,
+            ublk_path: ublk_path.clone(),
+            runtime_meta: Arc::new(Mutex::new(rmeta)),
+        };
+        let admin_peer = PeerAuth {
+            pid: std::process::id() as i32,
+            uid: 0,
+            gid: 0,
+            role: PeerRole::Admin,
+        };
+
+        // Two-step Plan -> Execute online DiskRename through PoolIpcHandler.
+        let plan = match handler.handle(
+            admin_peer,
+            RpcRequest::Plan {
+                action: PlanAction::DiskRename {
+                    disk: "d0".into(),
+                    new_name: "media0".into(),
+                },
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Plan(p)) => p,
+            _ => panic!("expected Plan reply"),
+        };
+        assert!(matches!(
+            handler.handle(
+                admin_peer,
+                RpcRequest::Execute {
+                    plan_token: plan.plan_token,
+                    confirm: ConfirmFlags::default(),
+                },
+            ),
+            HandlerAction::Reply(RpcResponse::Ok)
+        ));
+
+        // 1. Symlink rotated from d0 -> media0.
+        assert!(std::fs::symlink_metadata(by_ferraid.join("renpool/d0")).is_err());
+        assert_eq!(
+            std::fs::read_link(by_ferraid.join("renpool/media0")).unwrap(),
+            PathBuf::from("/dev/ublkb5")
+        );
+        // 2. ublk.json updated atomically & udev-link immediately sees media0!
+        let updated = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(updated.devices[0].name, "media0");
+        assert_eq!(
+            udev_link_lookup("ublkb5", &run_dir).unwrap(),
+            Some(("renpool".into(), "media0".into()))
+        );
+        assert_eq!(created.array_guid, guid);
+
+        boot.handle.settle().unwrap();
+        boot.handle.shutdown();
+        boot.join.join().unwrap().unwrap();
     }
 }

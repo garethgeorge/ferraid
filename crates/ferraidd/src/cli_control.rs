@@ -649,17 +649,12 @@ pub fn cmd_job_control(
 
 // ---- Ring-2 online Plan -> Execute mutations -------------------------------
 
-fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Result<()> {
-    if no_wait {
-        println!("poll `ferraid status {pool_name}` for progress and the outcome");
-        return Ok(());
-    }
-    println!(
-        "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
-         re-check with `ferraid status {pool_name}`)"
-    );
+fn wait_for_rebuild_completion(
+    socket: &Path,
+    emit_progress: bool,
+) -> Result<(ferraid_common::status::RebuildSummary, u64)> {
     let granule_size = fetch_status_watch(socket)?.status.granule_size;
-    let mut reporter = ProgressReporter::new("rebuild", granule_size);
+    let mut reporter = emit_progress.then(|| ProgressReporter::new("rebuild", granule_size));
     let res = crate::array_target::poll_rebuild_to_completion(
         poll_interval(),
         || {
@@ -669,10 +664,28 @@ fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Res
                 info.status.last_rebuild.clone(),
             ))
         },
-        |r: OpProgress| reporter.update(r.progress()),
+        |r: OpProgress| {
+            if let Some(rep) = reporter.as_mut() {
+                rep.update(r.progress());
+            }
+        },
     );
-    reporter.finish();
-    let s = res?;
+    if let Some(rep) = reporter.as_mut() {
+        rep.finish();
+    }
+    Ok((res?, granule_size))
+}
+
+fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Result<()> {
+    if no_wait {
+        println!("poll `ferraid status {pool_name}` for progress and the outcome");
+        return Ok(());
+    }
+    println!(
+        "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
+         re-check with `ferraid status {pool_name}`)"
+    );
+    let (s, granule_size) = wait_for_rebuild_completion(socket, true)?;
     let bytes = s.bytes_rebuilt(granule_size);
     println!("rebuild complete:");
     println!("  member:    {} (now on {})", s.disk, s.dev_path);
@@ -694,6 +707,20 @@ fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Res
         human_rate(bytes, s.duration_ms)
     );
     Ok(())
+}
+
+fn rebuild_summary_json(
+    summary: &ferraid_common::status::RebuildSummary,
+    granule_size: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "disk": summary.disk,
+        "dev_path": summary.dev_path,
+        "rebuilt_granules": summary.report.progress.cursor,
+        "rebuilt_bytes": summary.bytes_rebuilt(granule_size),
+        "read_errors": summary.report.read_errors,
+        "duration_ms": summary.duration_ms,
+    })
 }
 
 /// Shared two-step `Plan -> Execute` helper for all online Ring-2 verbs on
@@ -755,10 +782,22 @@ pub fn cmd_disk_fail(
         plan_args,
     )?;
     if ran {
-        println!("disk {disk} marked failed in pool '{}'", target.pool_name);
-        println!(
-            "  the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy"
-        );
+        if plan_args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "ok",
+                    "pool": target.pool_name,
+                    "array_guid": target.pool_guid.to_hex(),
+                    "disk": disk,
+                }))?
+            );
+        } else {
+            println!("disk {disk} marked failed in pool '{}'", target.pool_name);
+            println!(
+                "  the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy"
+            );
+        }
     }
     Ok(EXIT_OK)
 }
@@ -790,12 +829,45 @@ pub fn cmd_disk_replace(
         plan_args,
     )?;
     if ran {
-        println!(
-            "rebuild of {old} onto {} started in pool '{}'",
-            new_dev.display(),
-            target.pool_name
-        );
-        watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+        if plan_args.json {
+            if no_wait {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "accepted",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "disk": old,
+                        "new_dev": new_dev.display().to_string(),
+                        "job": "rebuild",
+                        "waited": false,
+                    }))?
+                );
+            } else {
+                let (summary, granule_size) =
+                    wait_for_rebuild_completion(&target.pool_sock, false)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "disk": old,
+                        "new_dev": new_dev.display().to_string(),
+                        "job": "rebuild",
+                        "waited": true,
+                        "rebuild": rebuild_summary_json(&summary, granule_size),
+                    }))?
+                );
+            }
+        } else {
+            println!(
+                "rebuild of {old} onto {} started in pool '{}'",
+                new_dev.display(),
+                target.pool_name
+            );
+            watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+        }
     }
     Ok(EXIT_OK)
 }
@@ -819,11 +891,42 @@ pub fn cmd_disk_reattach(
         plan_args,
     )?;
     if ran {
-        println!(
-            "full rebuild of {disk} onto its recorded device started in pool '{}'",
-            target.pool_name
-        );
-        watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+        if plan_args.json {
+            if no_wait {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "accepted",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "disk": disk,
+                        "job": "rebuild",
+                        "waited": false,
+                    }))?
+                );
+            } else {
+                let (summary, granule_size) =
+                    wait_for_rebuild_completion(&target.pool_sock, false)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "disk": disk,
+                        "job": "rebuild",
+                        "waited": true,
+                        "rebuild": rebuild_summary_json(&summary, granule_size),
+                    }))?
+                );
+            }
+        } else {
+            println!(
+                "full rebuild of {disk} onto its recorded device started in pool '{}'",
+                target.pool_name
+            );
+            watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+        }
     }
     Ok(EXIT_OK)
 }
@@ -1116,6 +1219,94 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(crate::pool_service::classify_error_exit(&down_err).0, 3);
+
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn online_disk_fail_replace_reattach_json_execution() {
+        use ferraid_common::meta::Guid;
+        use ferraid_common::rpc::{ActionPlan, PROTOCOL_VERSION};
+
+        let run_dir_guard = TmpDir::short();
+        let run_dir = run_dir_guard.path.clone();
+        let dir = TmpDir::new("online_json");
+        let var_dir = dir.join("var");
+        std::fs::create_dir_all(&var_dir).unwrap();
+
+        let guid = Guid([0x88; 32]);
+        let sock = crate::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = crate::pool_lock::meta_json_path(&run_dir, guid);
+        crate::pool_lock::write_runtime_meta(
+            &meta_path,
+            &crate::pool_lock::RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "jsonpool".into(),
+                pid: std::process::id(),
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        let cur_gid = unsafe { libc::getegid() };
+        let policy = crate::peer_auth::GroupPolicy {
+            admin_gid: Some(cur_gid),
+            mon_gid: None,
+        };
+        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Plan { action } => RpcResponse::Plan(ActionPlan {
+                plan_token: "a".repeat(64),
+                ttl_secs: 120,
+                summary: format!("plan {action:?}"),
+                target_fingerprint: "b".repeat(64),
+                impacts: Vec::new(),
+                required_confirmations: ConfirmFlags::default(),
+            }),
+            RpcRequest::Execute { .. } => RpcResponse::Ok,
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let json_yes = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+
+        assert_eq!(
+            cmd_disk_fail("jsonpool", "d0", json_yes, Some(&run_dir), Some(&var_dir)).unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            cmd_disk_replace(
+                "jsonpool",
+                "d0",
+                Path::new("/dev/null"),
+                true,
+                false,
+                json_yes,
+                Some(&run_dir),
+                Some(&var_dir),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            cmd_disk_reattach(
+                "jsonpool",
+                "d0",
+                true,
+                json_yes,
+                Some(&run_dir),
+                Some(&var_dir),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
 
         server.shutdown().unwrap();
     }

@@ -37,6 +37,8 @@ pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 pub const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
+/// Per-pool one-shot systemd boot hint filename (`allow_degraded`, `read_only`).
+pub const START_OPTS_JSON_FILENAME: &str = "start_opts.json";
 /// Optional Ring-3 systemd socket-activated admin helper socket filename.
 pub const ADMIN_SOCK_FILENAME: &str = "admin.sock";
 
@@ -47,6 +49,7 @@ const RUN_DIR_MODE: u32 = 0o755;
 const POOL_LOCK_MODE: u32 = 0o600;
 const META_JSON_MODE: u32 = 0o644;
 const UBLK_JSON_MODE: u32 = 0o600;
+const START_OPTS_JSON_MODE: u32 = 0o600;
 
 // ---- Safe pool / member name validation ----------------------------------
 
@@ -134,6 +137,11 @@ pub fn meta_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
 /// `<run_dir>/pools/<pool_guid_hex>/ublk.json`
 pub fn ublk_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(UBLK_JSON_FILENAME)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/start_opts.json`
+pub fn start_opts_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(START_OPTS_JSON_FILENAME)
 }
 
 /// `<run_dir>/admin.sock`
@@ -225,6 +233,46 @@ pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
 /// Remove `ublk.json` if present and fsync its parent directory.
 pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_and_fsync_parent(path)
+}
+
+/// One-shot boot start hints written to
+/// `<run_dir>/pools/<pool_guid>/start_opts.json` (`0600`) before starting
+/// `ferraid@<guid>.service`, and consumed (read + unlinked) by
+/// [`crate::pool_service::PoolService::run`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootStartHints {
+    #[serde(default)]
+    pub allow_degraded: bool,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Atomically write `start_opts.json` (`0600`) via
+/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+pub fn write_boot_start_hints(path: &Path, hints: &BootStartHints) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(hints).context("serialize BootStartHints")?;
+    bytes.push(b'\n');
+    atomic_write_file(path, &bytes, START_OPTS_JSON_MODE)
+        .with_context(|| format!("write boot start hints {}", path.display()))
+}
+
+/// Remove `start_opts.json` if present and fsync its parent directory.
+pub fn remove_boot_start_hints(path: &Path) -> Result<()> {
+    remove_file_and_fsync_parent(path)
+}
+
+/// Atomically consume (read + unlink) `start_opts.json` if present.
+/// Returns `Ok(None)` when the file does not exist.
+pub fn consume_boot_start_hints(path: &Path) -> Result<Option<BootStartHints>> {
+    let data = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    remove_file_and_fsync_parent(path)?;
+    let hints = serde_json::from_slice(&data)
+        .with_context(|| format!("parse BootStartHints JSON {}", path.display()))?;
+    Ok(Some(hints))
 }
 
 /// Scan `<run_dir>/pools/*/meta.json` and return every valid
@@ -333,12 +381,36 @@ pub struct PoolLockGuard {
 
 impl PoolLockGuard {
     /// Acquire `pool.lock` (when `Some`) followed by exclusive `flock` on every
-    /// unique underlying target in `member_paths` in strictly ascending
+    /// unique underlying target in `member_paths` — plus any kernel child
+    /// partitions of whole-disk block devices discovered under
+    /// `/sys/dev/block/<maj>:<min>/` — in strictly ascending
     /// `(is_block, st_rdev, st_dev, st_ino)` order.
+    ///
+    /// Locking a partition (e.g. `/dev/loopNp1`) locks only that partition so
+    /// independent pools on sibling partitions do not collide; locking a whole
+    /// disk (e.g. `/dev/loopN`) locks both the whole disk and all its child
+    /// partitions, colliding cleanly (`EWOULDBLOCK`) with any worker holding a
+    /// child partition.
     ///
     /// If any lock fails with `EWOULDBLOCK`, all previously acquired fds are
     /// dropped immediately before returning [`PoolLockedError`].
     pub fn acquire(pool_lock_path: Option<&Path>, member_paths: &[PathBuf]) -> Result<Self> {
+        Self::acquire_with_child_resolver(pool_lock_path, member_paths, |_path, st, is_block| {
+            if is_block {
+                let maj = libc::major(st.st_rdev);
+                let min = libc::minor(st.st_rdev);
+                discover_child_partition_paths(maj, min)
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn acquire_with_child_resolver(
+        pool_lock_path: Option<&Path>,
+        member_paths: &[PathBuf],
+        mut resolve_children: impl FnMut(&Path, &libc::stat, bool) -> Vec<PathBuf>,
+    ) -> Result<Self> {
         let mut acquired_pool_lock: Option<File> = None;
         let acquired_pool_lock_path = pool_lock_path.map(Path::to_path_buf);
 
@@ -385,7 +457,8 @@ impl PoolLockGuard {
             acquired_pool_lock = Some(lock_file);
         }
 
-        // 2. Open each member target read-only, inspect fstat, deduplicate, and sort.
+        // 2. Open each member target (and child partitions of whole block
+        //    devices) read-only, inspect fstat, deduplicate, and sort.
         let mut pending: Vec<PendingMemberLock> = Vec::with_capacity(member_paths.len());
         for path in member_paths {
             let file = OpenOptions::new()
@@ -396,6 +469,7 @@ impl PoolLockGuard {
             let st =
                 fstat_fd(file.as_raw_fd()).with_context(|| format!("fstat {}", path.display()))?;
             let is_block = (st.st_mode & libc::S_IFMT) == libc::S_IFBLK;
+            let child_paths = resolve_children(path, &st, is_block);
             pending.push(PendingMemberLock {
                 path: path.clone(),
                 file,
@@ -404,6 +478,37 @@ impl PoolLockGuard {
                 st_dev: st.st_dev as u64,
                 st_ino: st.st_ino as u64,
             });
+            for child_path in child_paths {
+                let child_file = match OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_CLOEXEC)
+                    .open(&child_path)
+                {
+                    Ok(f) => f,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.raw_os_error() == Some(libc::ENXIO) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("open child partition for lock {}", child_path.display())
+                        });
+                    }
+                };
+                let child_st = fstat_fd(child_file.as_raw_fd())
+                    .with_context(|| format!("fstat {}", child_path.display()))?;
+                let child_is_block = (child_st.st_mode & libc::S_IFMT) == libc::S_IFBLK;
+                pending.push(PendingMemberLock {
+                    path: child_path,
+                    file: child_file,
+                    is_block: child_is_block,
+                    st_rdev: child_st.st_rdev as u64,
+                    st_dev: child_st.st_dev as u64,
+                    st_ino: child_st.st_ino as u64,
+                });
+            }
         }
 
         pending.sort_by_key(PendingMemberLock::sort_key);
@@ -489,6 +594,92 @@ fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
         return Err(io::Error::last_os_error());
     }
     Ok(st)
+}
+
+fn parse_sysfs_maj_min(raw: &str) -> Option<(u32, u32)> {
+    let (maj_s, min_s) = raw.trim().split_once(':')?;
+    let maj = maj_s.trim().parse::<u32>().ok()?;
+    let min = min_s.trim().parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
+fn read_sysfs_devname(dir: &Path) -> Option<String> {
+    let uevent = fs::read_to_string(dir.join("uevent")).ok()?;
+    uevent
+        .lines()
+        .find_map(|line| line.strip_prefix("DEVNAME="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Discover kernel child partition paths under `<sys_block_root>/<maj>:<min>/`
+/// for a whole block device.
+///
+/// When `<sys_dir>/partition` exists, `(major, minor)` is already a partition
+/// and returns an empty `Vec` so independent pools on sibling partitions do not
+/// block each other.
+fn discover_child_partition_paths_in(
+    sys_block_root: &Path,
+    dev_root: &Path,
+    major: u32,
+    minor: u32,
+) -> Vec<PathBuf> {
+    let sys_dir = sys_block_root.join(format!("{major}:{minor}"));
+    if sys_dir.join("partition").exists() {
+        return Vec::new();
+    }
+    let parent_name = read_sysfs_devname(&sys_dir).or_else(|| {
+        fs::canonicalize(&sys_dir)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    });
+    let Ok(entries) = fs::read_dir(&sys_dir) else {
+        return Vec::new();
+    };
+
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let child_dir = entry.path();
+        let child_entry_name = entry.file_name().to_string_lossy().into_owned();
+        let has_partition_attr = child_dir.join("partition").is_file();
+        let dev_attr = fs::read_to_string(child_dir.join("dev"))
+            .ok()
+            .and_then(|s| parse_sysfs_maj_min(&s));
+        let matches_parent_prefix = parent_name.as_deref().is_some_and(|p| {
+            let p_sys = p.replace('/', "!");
+            child_entry_name.starts_with(&p_sys) && child_entry_name.len() > p_sys.len()
+        });
+
+        if !has_partition_attr && !(matches_parent_prefix && dev_attr.is_some()) {
+            continue;
+        }
+
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(devname) = read_sysfs_devname(&child_dir) {
+            candidates.push(dev_root.join(devname));
+        }
+        candidates.push(dev_root.join(child_entry_name.replace('!', "/")));
+        if let Some((cmaj, cmin)) = dev_attr {
+            candidates.push(dev_root.join("block").join(format!("{cmaj}:{cmin}")));
+        }
+        if let Some(found) = candidates.into_iter().find(|p| fs::metadata(p).is_ok()) {
+            children.push(found);
+        }
+    }
+    children.sort();
+    children.dedup();
+    children
+}
+
+fn discover_child_partition_paths(major: u32, minor: u32) -> Vec<PathBuf> {
+    discover_child_partition_paths_in(Path::new("/sys/dev/block"), Path::new("/dev"), major, minor)
 }
 
 // ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------
@@ -1356,5 +1547,155 @@ mod tests {
         assert!(sd_notify_watchdog().is_err());
 
         unsafe { std::env::remove_var(NOTIFY_SOCKET_ENV) };
+    }
+
+    #[test]
+    fn boot_start_hints_write_consume_and_remove_roundtrip() {
+        let tmp = TmpDir::new("start_opts");
+        let g = test_guid(21);
+        let p = start_opts_json_path(&tmp.path, g);
+        assert_eq!(
+            p,
+            tmp.path
+                .join(POOLS_SUBDIR)
+                .join(g.to_hex())
+                .join(START_OPTS_JSON_FILENAME)
+        );
+        assert_eq!(consume_boot_start_hints(&p).unwrap(), None);
+
+        let hints = BootStartHints {
+            allow_degraded: true,
+            read_only: true,
+        };
+        write_boot_start_hints(&p, &hints).unwrap();
+        let mode = fs::metadata(&p).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Consuming returns hints once and removes the file atomically.
+        assert_eq!(consume_boot_start_hints(&p).unwrap(), Some(hints));
+        assert!(!p.exists());
+        assert_eq!(consume_boot_start_hints(&p).unwrap(), None);
+
+        // Write + explicit remove_boot_start_hints is idempotent.
+        write_boot_start_hints(&p, &hints).unwrap();
+        assert!(p.exists());
+        remove_boot_start_hints(&p).unwrap();
+        assert!(!p.exists());
+        remove_boot_start_hints(&p).unwrap();
+    }
+
+    #[test]
+    fn sysfs_child_partition_discovery_and_whole_disk_vs_partition_lock_aliasing() {
+        let tmp = TmpDir::new("sysfs_parts");
+        let sys_block = tmp.path.join("sys_dev_block");
+        let dev_root = tmp.path.join("dev");
+        fs::create_dir_all(sys_block.join("7:0/loop0p1")).unwrap();
+        fs::create_dir_all(sys_block.join("7:0/loop0p2")).unwrap();
+        fs::create_dir_all(sys_block.join("7:0/loop0p3")).unwrap();
+        fs::create_dir_all(sys_block.join("7:0/holders")).unwrap();
+        fs::create_dir_all(sys_block.join("7:0/queue")).unwrap();
+        fs::create_dir_all(sys_block.join("259:0")).unwrap();
+        fs::create_dir_all(dev_root.join("block")).unwrap();
+
+        // Whole disk 7:0 (`loop0`) with 3 child partitions:
+        // - loop0p1 via uevent DEVNAME + partition file
+        // - loop0p2 via sysfs dir name + dev file (no partition file, matches prefix)
+        // - loop0p3 fallback via /dev/block/259:2 (no /dev/loop0p3 node)
+        fs::write(
+            sys_block.join("7:0/uevent"),
+            "DEVNAME=loop0\nDEVTYPE=disk\n",
+        )
+        .unwrap();
+        fs::write(sys_block.join("7:0/loop0p1/partition"), "1\n").unwrap();
+        fs::write(sys_block.join("7:0/loop0p1/dev"), "259:0\n").unwrap();
+        fs::write(
+            sys_block.join("7:0/loop0p1/uevent"),
+            "DEVNAME=loop0p1\nDEVTYPE=partition\n",
+        )
+        .unwrap();
+        fs::write(sys_block.join("7:0/loop0p2/dev"), "259:1\n").unwrap();
+        fs::write(sys_block.join("7:0/loop0p3/partition"), "3\n").unwrap();
+        fs::write(sys_block.join("7:0/loop0p3/dev"), "259:2\n").unwrap();
+
+        // Partition 259:0 itself has a `partition` attribute -> must yield no children.
+        fs::write(sys_block.join("259:0/partition"), "1\n").unwrap();
+
+        let dev_loop0 = dev_root.join("loop0");
+        let dev_p1 = dev_root.join("loop0p1");
+        let dev_p2 = dev_root.join("loop0p2");
+        let dev_p3_blk = dev_root.join("block/259:2");
+        for p in [&dev_loop0, &dev_p1, &dev_p2, &dev_p3_blk] {
+            fs::write(p, b"img").unwrap();
+        }
+
+        let found_whole = discover_child_partition_paths_in(&sys_block, &dev_root, 7, 0);
+        assert_eq!(
+            found_whole,
+            vec![dev_p3_blk.clone(), dev_p1.clone(), dev_p2.clone()]
+        );
+        assert!(
+            discover_child_partition_paths_in(&sys_block, &dev_root, 259, 0).is_empty(),
+            "locking a partition must not expand into sibling partitions or parent"
+        );
+
+        // Simulated partition vs whole-disk locking with child resolver:
+        let resolver = |path: &Path, _st: &libc::stat, _is_blk: bool| -> Vec<PathBuf> {
+            if path == dev_loop0 {
+                vec![dev_p1.clone(), dev_p2.clone()]
+            } else {
+                Vec::new()
+            }
+        };
+
+        // Independent pools on sibling partitions p1 & p2 succeed concurrently.
+        let g_p1 = PoolLockGuard::acquire_with_child_resolver(
+            None,
+            std::slice::from_ref(&dev_p1),
+            resolver,
+        )
+        .unwrap();
+        let g_p2 = PoolLockGuard::acquire_with_child_resolver(
+            None,
+            std::slice::from_ref(&dev_p2),
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(g_p1.locked_member_count(), 1);
+        assert_eq!(g_p2.locked_member_count(), 1);
+
+        // Whole-disk opener MUST collide with held child partition p1/p2 -> PoolLockedError
+        // and roll back `dev_loop0` cleanly!
+        let err = PoolLockGuard::acquire_with_child_resolver(
+            None,
+            std::slice::from_ref(&dev_loop0),
+            resolver,
+        )
+        .unwrap_err();
+        let locked = err
+            .downcast_ref::<PoolLockedError>()
+            .expect("whole-disk lock must fail with PoolLockedError when child partition is held");
+        assert!(
+            locked.path == dev_p1 || locked.path == dev_p2,
+            "expected contention on child partition, got {}",
+            locked.path.display()
+        );
+
+        // Confirm rollback: whole-disk inode itself is NOT leaked locked.
+        let g_raw_only = PoolLockGuard::acquire(None, std::slice::from_ref(&dev_loop0)).unwrap();
+        g_raw_only.release();
+
+        g_p1.release();
+        g_p2.release();
+
+        // Passing whole disk + explicit child partition deduplicates cleanly
+        // without self-deadlock and locks all 3 unique targets.
+        let g_both = PoolLockGuard::acquire_with_child_resolver(
+            None,
+            &[dev_loop0.clone(), dev_p1.clone()],
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(g_both.locked_member_count(), 3);
+        g_both.release();
     }
 }

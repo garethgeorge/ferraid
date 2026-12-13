@@ -10,8 +10,14 @@ Type=simple
 # mutations from the WebUI, override via a systemd drop-in with:
 #   Group=ferraid
 #   SupplementaryGroups=ferraid-mon
+#
+# Authentication is fail-closed by default: set FERRAID_WEB_TOKEN in
+# /etc/ferraid/web.env, or override ExecStart via a drop-in to pass
+# `--token-file <PATH>` or `--trust-proxy-header <HEADER>` behind an
+# authenticating reverse proxy.
 User=ferraid-web
 Group=ferraid-mon
+EnvironmentFile=-/etc/ferraid/web.env
 ExecStart=/usr/bin/ferraid-web
 Restart=on-failure
 RestartSec=2s
