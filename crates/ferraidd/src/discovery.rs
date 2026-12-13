@@ -31,6 +31,9 @@
 //!   satisfy the core's positional geometry; the coordinator fails it before
 //!   recovery, so the core never issues IO to it.
 
+#[path = "identity_bind.rs"]
+pub mod identity_bind;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,9 +45,12 @@ use ferraid_common::file_dev::FileDev;
 use ferraid_common::format::svp::PAGE_SIZE;
 use ferraid_common::layout::align_up;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
+use ferraid_common::meta_region::{
+    Anchor, FERRAID_META_TYPE_GUID, MetaGeometry, MetaParams, parse_gpt_guid, probe_anchor,
+};
 
-use crate::member_format::config_slot_bytes;
+use crate::discovery::identity_bind::CandidateDevice;
+use crate::member_format::geometry_from_anchor;
 use crate::uring_dev::{UringDev, UringReactor};
 
 /// One assembled member slot: the config entry plus the open device serving
@@ -158,13 +164,22 @@ where
 {
     anyhow::ensure!(!paths.is_empty(), "{empty_msg}");
 
-    // Deduplicate canonical paths so passing the same device twice (or two
-    // symlinks to one device) never double-opens / self-deadlocks `flock`.
+    // Deduplicate canonical devices so passing the same device twice (or two
+    // symlinks / hardlinks / device nodes to one device) never double-opens or
+    // self-deadlocks `flock`.
+    let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
     let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
     for path in paths {
-        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if seen_canon.insert(key) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let is_new = match std::fs::metadata(&canon)
+            .ok()
+            .and_then(|md| device_key_for(&md))
+        {
+            Some((key, _, _)) => seen_keys.insert(key),
+            None => seen_canon.insert(canon),
+        };
+        if is_new {
             unique_paths.push(path.clone());
         }
     }
@@ -201,15 +216,13 @@ where
                 path.display()
             );
         };
-        let geom =
-            MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}: anchor meta_len {} invalid: {e}",
-                        path.display(),
-                        anchor.meta_len
-                    )
-                })?;
+        let geom = geometry_from_anchor(dev.len_bytes(), &anchor).map_err(|e| {
+            anyhow::anyhow!(
+                "{}: anchor meta_len {} invalid: {e}",
+                path.display(),
+                anchor.meta_len
+            )
+        })?;
         members.push(ProbedMember {
             path: path.clone(),
             anchor,
@@ -537,68 +550,328 @@ pub fn assemble(
     })
 }
 
-/// Default device-scan directory: stable-by-id symlinks to every disk.
+/// Default device-scan directory: stable-by-id symlinks to every disk and
+/// partition (`-partN` included).
 pub const DEFAULT_SCAN_DIR: &str = "/dev/disk/by-id";
 
-/// True for `/dev/disk/by-id`-style PARTITION entry names (`...-partN`) —
-/// ferraid members are whole devices; partitions are never probed.
-fn is_partition_name(name: &str) -> bool {
-    match name.rfind("-part") {
-        Some(i) => {
-            let digits = &name[i + "-part".len()..];
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => false,
+/// Default udev `/dev/disk/by-partuuid` symlink directory.
+pub const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
+
+/// Default udev `/dev/disk/by-parttypeuuid` symlink directory (used for $O(P)$
+/// `ParityMeta` fast-path discovery).
+pub const DEFAULT_PARTTYPEUUID_DIR: &str = "/dev/disk/by-parttypeuuid";
+
+/// Default host config store base directory (`/var/lib/ferraid/pools`).
+pub const DEFAULT_HOST_CONFIG_DIR: &str = "/var/lib/ferraid/pools";
+
+/// Whether a discovered pool is registered locally on this host or foreign
+/// (discovered on disk with no local `config.json`, requiring
+/// `ferraid pool import` per Doc 1 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolLocality {
+    /// Matching `<host_config_dir>/<array_guid>/config.json` exists locally.
+    Local,
+    /// Discovered on disk with no matching local `config.json`.
+    Foreign,
+}
+
+/// Classify `array_guid` as [`PoolLocality::Local`] or
+/// [`PoolLocality::Foreign`] based on whether
+/// `<host_config_dir>/<array_guid>/config.json` exists on disk (Doc 1 §4.2).
+pub fn classify_pool_locality(array_guid: Guid, host_config_dir: &Path) -> PoolLocality {
+    let config_path = host_config_dir
+        .join(array_guid.to_hex())
+        .join("config.json");
+    if config_path.is_file() {
+        PoolLocality::Local
+    } else {
+        PoolLocality::Foreign
     }
 }
 
-/// Read-only device scan: probe every entry under `dir` (default
-/// [`DEFAULT_SCAN_DIR`]) for a ferraid member anchor. Never writes. Skips
-/// partition entries (`-partN`), dedupes symlinks by canonical target, and
-/// silently skips anything that is not a block device or regular file, or
-/// that cannot be opened/probed (logged at debug).
-pub fn scan(dir: &Path) -> Result<Vec<(PathBuf, Anchor)>> {
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("scan directory {}", dir.display()))?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut hits = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_partition_name(&name) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(canon) = std::fs::canonicalize(&path) else {
-            log::debug!("scan: cannot resolve {}", path.display());
-            continue;
-        };
-        if !seen.insert(canon.clone()) {
-            continue; // another name for a device we already probed
-        }
-        let Ok(md) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        {
-            use std::os::unix::fs::FileTypeExt;
-            let ft = md.file_type();
-            // Whole block devices are the production target; regular files
-            // are accepted so file-backed test pools are scannable too.
-            if !ft.is_block_device() && !ft.is_file() {
-                continue;
-            }
-        }
-        let Ok(fdev) = FileDev::open(&canon, false) else {
-            log::debug!("scan: cannot open {}", canon.display());
-            continue;
-        };
-        match smol::block_on(probe_anchor(&fdev)) {
-            Ok(Some(anchor)) => hits.push((canon, anchor)),
-            Ok(None) => {}
-            Err(e) => log::debug!("scan: probe {}: {e}", canon.display()),
+/// Canonical deduplication key for scanned block devices and regular test
+/// files: `(major, minor)` for block nodes, `(st_dev, st_ino)` for regular
+/// files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeviceKey {
+    Block(u32, u32),
+    File(u64, u64),
+}
+
+fn device_key_for(md: &std::fs::Metadata) -> Option<(DeviceKey, (u32, u32), bool)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let ft = md.file_type();
+    if ft.is_block_device() {
+        let rdev = md.rdev();
+        let maj = libc::major(rdev);
+        let min = libc::minor(rdev);
+        Some((DeviceKey::Block(maj, min), (maj, min), true))
+    } else if ft.is_file() {
+        let dev = md.dev();
+        let ino = md.ino();
+        let dev_num = (
+            (dev as u32) ^ ((dev >> 32) as u32),
+            (ino as u32) ^ ((ino >> 32) as u32),
+        );
+        Some((DeviceKey::File(dev, ino), dev_num, false))
+    } else {
+        None
+    }
+}
+
+fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
+    let (maj, min) = s.split_once(':')?;
+    Some((maj.parse().ok()?, min.parse().ok()?))
+}
+
+fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
+    let sys_node = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+    if !sys_node.join("partition").exists() {
+        return None;
+    }
+    let parent_dev = std::fs::read_to_string(sys_node.join("../dev")).ok()?;
+    parse_sysfs_dev_num(parent_dev.trim())
+}
+
+/// Directories consulted by [`scan_candidates_in`].
+#[derive(Debug, Clone)]
+pub struct ScanDirs {
+    /// `/dev/disk/by-id`-style directory whose entry basenames (including
+    /// `-partN`) are aggregated into `CandidateDevice::hw_ids`.
+    pub by_id: Option<PathBuf>,
+    /// Optional `/dev/disk/by-partuuid`-style directory whose entry basenames
+    /// populate `CandidateDevice::part_uuid`.
+    pub by_partuuid: Option<PathBuf>,
+    /// Optional `/dev/disk/by-parttypeuuid`-style directory populating
+    /// `CandidateDevice::gpt_type_guid` (and `part_uuid` when encoded as
+    /// `<type_guid>.<part_uuid>` or `<type_guid>/<part_uuid>`).
+    pub by_parttypeuuid: Option<PathBuf>,
+}
+
+impl Default for ScanDirs {
+    fn default() -> Self {
+        Self {
+            by_id: Some(PathBuf::from(DEFAULT_SCAN_DIR)),
+            by_partuuid: Some(PathBuf::from(DEFAULT_PARTUUID_DIR)),
+            by_parttypeuuid: Some(PathBuf::from(DEFAULT_PARTTYPEUUID_DIR)),
         }
     }
-    Ok(hits)
+}
+
+struct CandidateAcc {
+    path: PathBuf,
+    dev_num: (u32, u32),
+    is_block: bool,
+    hw_ids: BTreeSet<String>,
+    part_uuid: Option<String>,
+    gpt_type_guid: Option<String>,
+}
+
+fn upsert_candidate_path<'a>(
+    map: &'a mut BTreeMap<DeviceKey, CandidateAcc>,
+    path: &Path,
+) -> Option<&'a mut CandidateAcc> {
+    let canon = match std::fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => {
+            log::debug!("scan: cannot resolve {}", path.display());
+            return None;
+        }
+    };
+    let md = std::fs::metadata(&canon).ok()?;
+    let (key, dev_num, is_block) = device_key_for(&md)?;
+    Some(map.entry(key).or_insert_with(|| CandidateAcc {
+        path: canon,
+        dev_num,
+        is_block,
+        hw_ids: BTreeSet::new(),
+        part_uuid: None,
+        gpt_type_guid: None,
+    }))
+}
+
+/// Parse a `/dev/disk/by-parttypeuuid/` flat entry name:
+/// - `<type_guid>.<part_uuid>` (standard systemd-udev naming)
+/// - `<type_guid>`
+fn parse_parttypeuuid_entry_name(name: &str) -> Option<(String, Option<String>)> {
+    if let Some((type_part, uuid_part)) = name.split_once('.') {
+        if parse_gpt_guid(type_part).is_some() {
+            let part_uuid = parse_gpt_guid(uuid_part).map(|_| uuid_part.to_ascii_lowercase());
+            return Some((type_part.to_ascii_lowercase(), part_uuid));
+        }
+        return None;
+    }
+    parse_gpt_guid(name).map(|_| (name.to_ascii_lowercase(), None))
+}
+
+fn collect_parttypeuuid_dir(
+    dir: &Path,
+    filter_type_guid: Option<&str>,
+    accs: &mut BTreeMap<DeviceKey, CandidateAcc>,
+) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            log::debug!("scan: skipping by-parttypeuuid {}: {e}", dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+        if entry_path.is_dir() && parse_gpt_guid(&name).is_some() {
+            if let Some(wanted) = filter_type_guid
+                && !name.eq_ignore_ascii_case(wanted)
+            {
+                continue;
+            }
+            let type_guid = name.to_ascii_lowercase();
+            let Ok(children) = std::fs::read_dir(&entry_path) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let child_name = child.file_name().to_string_lossy().into_owned();
+                if let Some(acc) = upsert_candidate_path(accs, &child.path()) {
+                    acc.gpt_type_guid = Some(type_guid.clone());
+                    if acc.part_uuid.is_none() && parse_gpt_guid(&child_name).is_some() {
+                        acc.part_uuid = Some(child_name.to_ascii_lowercase());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((type_guid, opt_part_uuid)) = parse_parttypeuuid_entry_name(&name) {
+            if let Some(wanted) = filter_type_guid
+                && !type_guid.eq_ignore_ascii_case(wanted)
+            {
+                continue;
+            }
+            if let Some(acc) = upsert_candidate_path(accs, &entry_path) {
+                acc.gpt_type_guid = Some(type_guid);
+                if acc.part_uuid.is_none() {
+                    acc.part_uuid = opt_part_uuid;
+                }
+            }
+        }
+    }
+}
+
+fn finalize_candidates(accs: BTreeMap<DeviceKey, CandidateAcc>) -> Vec<CandidateDevice> {
+    let mut out = Vec::with_capacity(accs.len());
+    for acc in accs.into_values() {
+        let Ok(fdev) = FileDev::open(&acc.path, false) else {
+            log::debug!("scan: cannot open {}", acc.path.display());
+            continue;
+        };
+        let dev_len_bytes = fdev.len_bytes();
+        let anchor = match smol::block_on(probe_anchor(&fdev)) {
+            Ok(a) => a,
+            Err(e) => {
+                log::debug!("scan: probe {}: {e}", acc.path.display());
+                None
+            }
+        };
+        let parent_dev_num = if acc.is_block {
+            resolve_parent_dev_num(acc.dev_num.0, acc.dev_num.1)
+        } else {
+            None
+        };
+        out.push(CandidateDevice {
+            path: acc.path,
+            dev_len_bytes,
+            dev_num: acc.dev_num,
+            parent_dev_num,
+            part_uuid: acc.part_uuid,
+            gpt_disk_guid: None,
+            gpt_type_guid: acc.gpt_type_guid,
+            hw_ids: acc.hw_ids.into_iter().collect(),
+            fs_sig: None,
+            anchor,
+        });
+    }
+    out
+}
+
+/// Read-only partition-aware candidate scan across [`ScanDirs`] (Doc 1 §5.3).
+///
+/// Scans `/dev/disk/by-id/*` **including `-partN`**, optional
+/// `/dev/disk/by-partuuid/*`, and optional `/dev/disk/by-parttypeuuid/*`,
+/// deduplicating by `(major(st_rdev), minor(st_rdev))` for block devices (or
+/// `(st_dev, st_ino)` for regular files) and aggregating all `by-id` basenames
+/// for each device into sorted, deduplicated `hw_ids`. Never writes.
+pub fn scan_candidates_in(dirs: &ScanDirs) -> Result<Vec<CandidateDevice>> {
+    let mut accs: BTreeMap<DeviceKey, CandidateAcc> = BTreeMap::new();
+
+    if let Some(ref by_id_dir) = dirs.by_id {
+        let entries = std::fs::read_dir(by_id_dir)
+            .with_context(|| format!("scan directory {}", by_id_dir.display()))?;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(acc) = upsert_candidate_path(&mut accs, &entry.path()) {
+                acc.hw_ids.insert(name);
+            }
+        }
+    }
+
+    if let Some(ref by_partuuid_dir) = dirs.by_partuuid {
+        match std::fs::read_dir(by_partuuid_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(acc) = upsert_candidate_path(&mut accs, &entry.path()) {
+                        acc.part_uuid = Some(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            Err(e) => {
+                log::debug!(
+                    "scan: skipping by-partuuid {}: {e}",
+                    by_partuuid_dir.display()
+                );
+            }
+        }
+    }
+
+    if let Some(ref by_parttypeuuid_dir) = dirs.by_parttypeuuid {
+        collect_parttypeuuid_dir(by_parttypeuuid_dir, None, &mut accs);
+    }
+
+    Ok(finalize_candidates(accs))
+}
+
+/// Read-only partition-aware scan of a single `by-id`-style directory
+/// (`-partN` included), deduplicated by `(major, minor)` / `(st_dev, st_ino)`
+/// with aggregated sorted `hw_ids`.
+pub fn scan_candidates(dir: &Path) -> Result<Vec<CandidateDevice>> {
+    scan_candidates_in(&ScanDirs {
+        by_id: Some(dir.to_path_buf()),
+        by_partuuid: None,
+        by_parttypeuuid: None,
+    })
+}
+
+/// Fast-path $O(P)$ `ParityMeta` Partition 2 discovery (Doc 1 §5.3): scans
+/// ONLY entries under `parttypeuuid_dir` matching [`FERRAID_META_TYPE_GUID`]
+/// (supporting both `<dir>/<TYPE_GUID>/*` and `<dir>/<TYPE_GUID>.<PART_UUID>`)
+/// without opening data disks or unrelated drives.
+pub fn scan_parity_meta_fast_path(parttypeuuid_dir: &Path) -> Result<Vec<CandidateDevice>> {
+    let mut accs: BTreeMap<DeviceKey, CandidateAcc> = BTreeMap::new();
+    collect_parttypeuuid_dir(parttypeuuid_dir, Some(FERRAID_META_TYPE_GUID), &mut accs);
+    Ok(finalize_candidates(accs))
+}
+
+/// Read-only device scan: probe every entry under `dir` (default
+/// [`DEFAULT_SCAN_DIR`], including `-partN` partition entries) for a ferraid
+/// member anchor. Never writes. Deduplicates symlinks/hardlinks/device nodes
+/// by `(major, minor)` (or `(st_dev, st_ino)` for regular files), and silently
+/// skips anything that is not a block device or regular file or that cannot be
+/// opened/probed (logged at debug).
+pub fn scan(dir: &Path) -> Result<Vec<(PathBuf, Anchor)>> {
+    Ok(scan_candidates(dir)?
+        .into_iter()
+        .filter_map(|c| c.anchor.map(|a| (c.path, a)))
+        .collect())
 }
 
 /// One pool found by [`scan_groups`]: the member paths carrying its anchors,
@@ -626,8 +899,7 @@ pub fn scan_groups(dir: &Path) -> Result<BTreeMap<Guid, ScanGroup>> {
                 members: Vec::new(),
             });
         if let Ok(fdev) = FileDev::open(&path, false)
-            && let Ok(geom) =
-                MetaGeometry::from_meta_len(fdev.len_bytes(), anchor.meta_len, config_slot_bytes())
+            && let Ok(geom) = geometry_from_anchor(fdev.len_bytes(), &anchor)
             && let Ok(Some(doc)) = smol::block_on(ferraid_common::config_store::read_best(
                 &fdev,
                 &geom,
@@ -768,9 +1040,12 @@ fn make_standin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::member_format::{
+        config_slot_bytes, generate_guid, parity_meta_geometry, write_member_anchor_v2,
+    };
     use crate::pool_create::format_pool;
     use ferraid_common::config_store::ConfigMirror;
-    use ferraid_common::meta_region::META_RESERVE_BYTES;
+    use ferraid_common::meta_region::{META_RESERVE_BYTES, PARITY_META_TAIL_BYTES};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TmpDir {
@@ -846,5 +1121,264 @@ mod tests {
             "tank-new",
             "must adopt metadata from highest-seqno disk"
         );
+    }
+
+    #[test]
+    fn scan_includes_partn_entries_and_deduplicates_symlinks_into_hw_ids() {
+        use std::os::unix::fs::symlink;
+
+        let root = TmpDir::new("partn_dedup");
+        let backing = root.join("backing");
+        let by_id = root.join("by-id");
+        let by_partuuid = root.join("by-partuuid");
+        let by_parttypeuuid = root.join("by-parttypeuuid");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&by_id).unwrap();
+        std::fs::create_dir_all(&by_partuuid).unwrap();
+        std::fs::create_dir_all(&by_parttypeuuid).unwrap();
+
+        // Create a dedicated Partition 2 backing file stamped with a v2 anchor.
+        let p2_file = backing.join("sda2.img");
+        let f = std::fs::File::create(&p2_file).unwrap();
+        f.set_len(PARITY_META_TAIL_BYTES).unwrap();
+        drop(f);
+        let dev = FileDev::open(&p2_file, true).unwrap();
+        let geom = parity_meta_geometry(dev.len_bytes(), 16 << 20, 16384).unwrap();
+        let array_guid = generate_guid().unwrap();
+        let disk_guid = generate_guid().unwrap();
+        smol::block_on(write_member_anchor_v2(
+            &dev,
+            &geom,
+            array_guid,
+            disk_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap();
+        drop(dev);
+
+        // Create an unrelated blank partition file to verify fast-path ignores it.
+        let other_file = backing.join("sdb1.img");
+        let f2 = std::fs::File::create(&other_file).unwrap();
+        f2.set_len(4 << 20).unwrap();
+        drop(f2);
+
+        // Multiple `-partN` by-id symlinks pointing to the same file must
+        // NOT be skipped and must deduplicate into sorted `hw_ids`.
+        symlink(&p2_file, by_id.join("wwn-0x5000-part2")).unwrap();
+        symlink(&p2_file, by_id.join("ata-WDC_PARITY-part2")).unwrap();
+        symlink(&p2_file, by_id.join("scsi-35000-part2")).unwrap();
+        symlink(&other_file, by_id.join("ata-DATA0-part1")).unwrap();
+
+        let p2_partuuid = "12345678-1234-4123-8123-123456789abc";
+        symlink(&p2_file, by_partuuid.join(p2_partuuid)).unwrap();
+        symlink(
+            &p2_file,
+            by_parttypeuuid.join(format!("{}.{p2_partuuid}", FERRAID_META_TYPE_GUID)),
+        )
+        .unwrap();
+        symlink(
+            &other_file,
+            by_parttypeuuid
+                .join("0fc63daf-8483-4772-8e79-3d69d8477de4.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        )
+        .unwrap();
+
+        // 1. Legacy `scan(&by_id)` must find `-part2` once (not skipped, deduplicated).
+        let hits = scan(&by_id).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "-part2 anchor must be found and deduplicated"
+        );
+        assert_eq!(hits[0].1.array_guid, array_guid);
+        assert_eq!(hits[0].1.disk_guid, disk_guid);
+        assert!(hits[0].1.is_dedicated_partition());
+
+        // 2. `scan_candidates_in` must aggregate all 3 by-id aliases + partuuid + type GUID.
+        let cands = scan_candidates_in(&ScanDirs {
+            by_id: Some(by_id.clone()),
+            by_partuuid: Some(by_partuuid),
+            by_parttypeuuid: Some(by_parttypeuuid.clone()),
+        })
+        .unwrap();
+        assert_eq!(cands.len(), 2, "2 distinct backing files expected");
+        let p2_cand = cands
+            .iter()
+            .find(|c| c.anchor.is_some())
+            .expect("p2 candidate");
+        assert_eq!(
+            p2_cand.hw_ids,
+            vec![
+                "ata-WDC_PARITY-part2".to_string(),
+                "scsi-35000-part2".to_string(),
+                "wwn-0x5000-part2".to_string(),
+            ]
+        );
+        assert_eq!(p2_cand.part_uuid.as_deref(), Some(p2_partuuid));
+        assert_eq!(
+            p2_cand.gpt_type_guid.as_deref(),
+            Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase().as_str())
+        );
+
+        // 3. Fast-path scans ONLY FERRAID_META_TYPE_GUID entries.
+        let fast = scan_parity_meta_fast_path(&by_parttypeuuid).unwrap();
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].anchor.unwrap().array_guid, array_guid);
+        assert_eq!(fast[0].part_uuid.as_deref(), Some(p2_partuuid));
+
+        // 4. Also verify directory-nested `<type_guid>/<part_uuid>` layout works.
+        let nested_dir = root.join("by-parttypeuuid-nested");
+        let meta_subdir = nested_dir.join(FERRAID_META_TYPE_GUID.to_ascii_lowercase());
+        std::fs::create_dir_all(&meta_subdir).unwrap();
+        symlink(&p2_file, meta_subdir.join(p2_partuuid)).unwrap();
+        let fast_nested = scan_parity_meta_fast_path(&nested_dir).unwrap();
+        assert_eq!(fast_nested.len(), 1);
+        assert_eq!(fast_nested[0].anchor.unwrap().disk_guid, disk_guid);
+        assert_eq!(fast_nested[0].part_uuid.as_deref(), Some(p2_partuuid));
+    }
+
+    #[test]
+    fn classify_pool_locality_distinguishes_local_vs_foreign() {
+        let dir = TmpDir::new("locality");
+        let local_guid = generate_guid().unwrap();
+        let foreign_guid = generate_guid().unwrap();
+
+        // Missing host dir -> Foreign (never panics).
+        assert_eq!(
+            classify_pool_locality(local_guid, &dir.join("nonexistent")),
+            PoolLocality::Foreign
+        );
+
+        // Directory without config.json -> Foreign.
+        let pool_dir = dir.join(&local_guid.to_hex());
+        std::fs::create_dir_all(&pool_dir).unwrap();
+        assert_eq!(
+            classify_pool_locality(local_guid, &dir.path),
+            PoolLocality::Foreign
+        );
+
+        // Present config.json -> Local; other GUID -> Foreign.
+        std::fs::write(pool_dir.join("config.json"), "{}").unwrap();
+        assert_eq!(
+            classify_pool_locality(local_guid, &dir.path),
+            PoolLocality::Local
+        );
+        assert_eq!(
+            classify_pool_locality(foreign_guid, &dir.path),
+            PoolLocality::Foreign
+        );
+    }
+
+    #[test]
+    fn scan_groups_reads_v2_parity_meta_partition_behind_partn_symlink() {
+        use ferraid_common::meta::{
+            ARRAY_META_FORMAT_V2, DataDiskIdentity, MetadataMode, ParityScheme,
+        };
+        use std::os::unix::fs::symlink;
+
+        let root = TmpDir::new("v2_part2_groups");
+        let backing = root.join("backing");
+        let by_id = root.join("by-id");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&by_id).unwrap();
+
+        let p2_file = backing.join("parity_part2.img");
+        let f = std::fs::File::create(&p2_file).unwrap();
+        f.set_len(PARITY_META_TAIL_BYTES).unwrap();
+        drop(f);
+
+        let dev = FileDev::open(&p2_file, true).unwrap();
+        let geom = parity_meta_geometry(dev.len_bytes(), 16 << 20, 16384).unwrap();
+        let array_guid = generate_guid().unwrap();
+        let data_guid = generate_guid().unwrap();
+        let parity_guid = generate_guid().unwrap();
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::ParityMeta,
+            parity_scheme: ParityScheme::Native,
+            array_guid,
+            array_name: "zero-touch".into(),
+            granule_size: 4096,
+            region_size: 16384,
+            members: vec![
+                MemberMeta {
+                    guid: data_guid,
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 16 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: 16 << 20,
+                        part_uuid: Some("11111111-1111-4111-8111-111111111111".into()),
+                        gpt_disk_guid: None,
+                        hw_ids: vec!["ata-D0-part1".into()],
+                        fs_sig: None,
+                        file_hint: None,
+                    }),
+                },
+                MemberMeta {
+                    guid: parity_guid,
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 16 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: Some(geom),
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: 16 << 20,
+                        part_uuid: Some("22222222-2222-4222-8222-222222222222".into()),
+                        gpt_disk_guid: None,
+                        hw_ids: vec!["ata-P0-part1".into()],
+                        fs_sig: None,
+                        file_hint: None,
+                    }),
+                },
+            ],
+            replacements: vec![],
+            lineage: vec![],
+        };
+        meta.validate().unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(dev.clone(), geom)],
+            meta.clone(),
+        ))
+        .unwrap();
+        smol::block_on(write_member_anchor_v2(
+            &dev,
+            &geom,
+            array_guid,
+            parity_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap();
+        drop(dev);
+
+        symlink(&p2_file, by_id.join("ata-P0-part2")).unwrap();
+        symlink(&p2_file, by_id.join("wwn-0x9999-part2")).unwrap();
+
+        let groups = scan_groups(&by_id).unwrap();
+        let group = groups.get(&array_guid).expect("v2 pool found");
+        assert_eq!(group.seqno, 1);
+        assert_eq!(group.members.len(), 1, "duplicate symlinks must dedup");
+        assert_eq!(group.meta.as_ref().unwrap().array_name, "zero-touch");
+        assert_eq!(
+            group.meta.as_ref().unwrap().metadata_mode,
+            MetadataMode::ParityMeta
+        );
+    }
+
+    #[test]
+    fn parse_sysfs_dev_num_handles_valid_and_invalid_strings() {
+        assert_eq!(parse_sysfs_dev_num("8:0"), Some((8, 0)));
+        assert_eq!(parse_sysfs_dev_num("259:12"), Some((259, 12)));
+        assert_eq!(parse_sysfs_dev_num("bad"), None);
+        assert_eq!(parse_sysfs_dev_num("8:"), None);
     }
 }

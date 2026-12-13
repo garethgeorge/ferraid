@@ -61,7 +61,8 @@ use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_common::meta::{Guid, MemberRole};
 use ferraid_common::meta_region::{
-    Anchor, AnchorError, META_RESERVE_BYTES, MetaGeometry, MetaParams, MetaRegionError,
+    ANCHOR_FLAG_DEDICATED_PARTITION, Anchor, AnchorError, META_RESERVE_BYTES, MetaGeometry,
+    MetaParams, MetaRegionError,
 };
 
 /// Config-slot size of the v1 on-disk format. Anchors record only
@@ -86,12 +87,54 @@ pub fn parity_geometry(dev_len: u64, region_size: u64) -> Result<MetaGeometry, M
     MetaGeometry::parity(dev_len, region_size, MetaParams::default())
 }
 
+/// Dedicated Partition 2 metadata geometry for a `ParityMeta` parity member
+/// at the default config-slot size (`256 KiB`).
+pub fn parity_meta_geometry(
+    part_len: u64,
+    parity_usable_len: u64,
+    region_size: u64,
+) -> Result<MetaGeometry, MetaRegionError> {
+    MetaGeometry::dedicated_partition(
+        part_len,
+        parity_usable_len,
+        region_size,
+        MetaParams::default(),
+    )
+}
+
+/// Reconstruct the [`MetaGeometry`] of a probed device from its [`Anchor`],
+/// handling both legacy v1 `TailAll` anchors and v2 dedicated Partition 2
+/// (`ParityMeta`) anchors with explicit `config_slot_bytes`.
+pub fn geometry_from_anchor(
+    dev_len: u64,
+    anchor: &Anchor,
+) -> Result<MetaGeometry, MetaRegionError> {
+    let slot_bytes = anchor.effective_config_slot_bytes();
+    if anchor.is_dedicated_partition() {
+        MetaGeometry::from_dedicated_partition(dev_len, anchor.meta_len, slot_bytes)
+    } else {
+        MetaGeometry::from_meta_len(dev_len, anchor.meta_len, slot_bytes)
+    }
+}
+
 /// The array-wide intent geometry: one dirty-region bit per region of parity
 /// coverage. Shared by every format and open path so they can never
 /// disagree. The uuid is the array GUID's 16-byte prefix
 /// ([`Guid::uuid16`]).
 pub fn intent_params(uuid: [u8; 16], region_size: u64, parity_cover: u64) -> IntentParams {
     IntentParams::new(uuid, region_size, parity_cover.div_ceil(region_size).max(1))
+}
+
+/// Like [`intent_params`], additionally binding `parity_epoch` into the v2
+/// intent header (`MemberMeta.parity_epoch`) for stale-parity fencing (Doc 1
+/// §4.1 Layer 2).
+pub fn intent_params_with_epoch(
+    uuid: [u8; 16],
+    region_size: u64,
+    parity_cover: u64,
+    parity_epoch: u64,
+) -> IntentParams {
+    intent_params(uuid, region_size, parity_cover).with_epoch(parity_epoch)
 }
 
 /// Create a fresh intent log in `window` and durably mark EVERY region
@@ -111,7 +154,7 @@ pub async fn format_parity_intent<D: BlockDev>(
 
 /// Durably write `dev`'s write-once identity anchor, recording the
 /// geometry's own `meta_len` (the open-time layout authority — see the
-/// module doc).
+/// module doc). Legacy v1 (`MetadataMode::TailAll`).
 pub async fn write_member_anchor<D: BlockDev>(
     dev: &D,
     geom: &MetaGeometry,
@@ -122,6 +165,33 @@ pub async fn write_member_anchor<D: BlockDev>(
     geom.write_anchor(
         dev,
         &Anchor::v1(array_guid, disk_guid, geom.meta_len(), role),
+    )
+    .await
+}
+
+/// Durably write `dev`'s v2 write-once identity anchor for a dedicated
+/// `MetadataMode::ParityMeta` Partition 2 container (`aligned_end == meta_len`,
+/// [`ANCHOR_FLAG_DEDICATED_PARTITION`], explicit `config_slot_bytes`).
+pub async fn write_member_anchor_v2<D: BlockDev>(
+    dev: &D,
+    geom: &MetaGeometry,
+    array_guid: Guid,
+    disk_guid: Guid,
+    role: MemberRole,
+) -> Result<(), AnchorError> {
+    if geom.aligned_end() != geom.meta_len() {
+        return Err(AnchorError::Corrupt);
+    }
+    geom.write_anchor(
+        dev,
+        &Anchor::v2(
+            array_guid,
+            disk_guid,
+            geom.meta_len(),
+            role,
+            ANCHOR_FLAG_DEDICATED_PARTITION,
+            geom.config_slot_bytes(),
+        ),
     )
     .await
 }
@@ -157,6 +227,15 @@ pub async fn open_parity_intent<D: BlockDev>(
                         p.region_size(),
                         exp.region_count(),
                         exp.region_size()
+                    );
+                    return Ok(None);
+                }
+                if p.parity_epoch() != exp.parity_epoch() {
+                    log::warn!(
+                        "intent log parity_epoch ({}) disagrees with config parity_epoch ({}); \
+                         fencing stale parity log and treating it as no valid log",
+                        p.parity_epoch(),
+                        exp.parity_epoch()
                     );
                     return Ok(None);
                 }
@@ -353,6 +432,136 @@ mod tests {
         assert_eq!(anchor.disk_guid, disk_guid);
         assert_eq!(anchor.role, MemberRole::Parity);
         assert_eq!(anchor.meta_len, geom.meta_len());
+    }
+
+    #[test]
+    fn stale_parity_epoch_reads_as_no_valid_log_and_recreates_all_dirty() {
+        let disk = TmpDisk::new("stale_epoch", PARITY_LEN);
+        let dev = FileDev::open(&disk.path, true).unwrap();
+        let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
+        let uuid = [9u8; 16];
+        let epoch0 = intent_params_with_epoch(uuid, REGION, 64 * REGION, 0);
+
+        // Format at epoch 0 and mark everything clean (simulating a clean
+        // shutdown before the parity disk was removed and degraded writes
+        // bumped parity_epoch in config).
+        let log = smol::block_on(format_parity_intent(
+            geom.intent_window(dev.clone()).unwrap(),
+            &epoch0,
+        ))
+        .unwrap();
+        let all_regions: Vec<u64> = (0..epoch0.region_count()).collect();
+        smol::block_on(log.clear_dirty(&all_regions)).unwrap();
+        smol::block_on(log.set_clean_shutdown()).unwrap();
+        assert_eq!(log.dirty_regions().len(), 0);
+        drop(log);
+
+        // Reopening at the same epoch succeeds with 0 dirty regions.
+        let reopened = smol::block_on(open_parity_intent(
+            geom.intent_window(dev.clone()).unwrap(),
+            uuid,
+            Some(&epoch0),
+        ))
+        .unwrap()
+        .expect("matching epoch must open");
+        assert_eq!(reopened.params().parity_epoch(), 0);
+        assert_eq!(reopened.dirty_regions().len(), 0);
+        drop(reopened);
+
+        // Reopening with a bumped config parity_epoch MUST fence the stale log
+        // (returning Ok(None)) so open_or_recreate recreates it ALL-DIRTY at
+        // the new epoch.
+        let epoch1 = intent_params_with_epoch(uuid, REGION, 64 * REGION, 1);
+        let fenced = smol::block_on(open_parity_intent(
+            geom.intent_window(dev.clone()).unwrap(),
+            uuid,
+            Some(&epoch1),
+        ))
+        .unwrap();
+        assert!(
+            fenced.is_none(),
+            "mismatched parity_epoch must filter to None"
+        );
+
+        let recreated = smol::block_on(open_or_recreate_parity_intent(
+            dev.clone(),
+            &geom,
+            &epoch1,
+            "p0",
+        ))
+        .unwrap();
+        assert_eq!(recreated.params().parity_epoch(), 1);
+        assert_eq!(
+            recreated.dirty_regions().len(),
+            epoch1.region_count() as usize,
+            "recreated intent log must be ALL-DIRTY"
+        );
+        drop(recreated);
+
+        // Subsequent reopen at epoch 1 reads the recreated all-dirty log cleanly.
+        let reopened1 = smol::block_on(open_parity_intent(
+            geom.intent_window(dev).unwrap(),
+            uuid,
+            Some(&epoch1),
+        ))
+        .unwrap()
+        .expect("recreated log at epoch 1 must reopen");
+        assert_eq!(reopened1.params().parity_epoch(), 1);
+        assert_eq!(
+            reopened1.dirty_regions().len(),
+            epoch1.region_count() as usize
+        );
+    }
+
+    #[test]
+    fn anchor_v2_dedicated_roundtrips_via_probe() {
+        use ferraid_common::meta_region::{META_FORMAT_VERSION_V2, PARITY_META_TAIL_BYTES};
+
+        let disk = TmpDisk::new("anchor_v2", PARITY_META_TAIL_BYTES);
+        let dev = FileDev::open(&disk.path, true).unwrap();
+        let geom = parity_meta_geometry(dev.len_bytes(), 16 << 20, REGION).unwrap();
+        assert_eq!(geom.usable(), 0);
+        assert_eq!(geom.aligned_end(), geom.meta_len());
+
+        let array_guid = generate_guid().unwrap();
+        let disk_guid = generate_guid().unwrap();
+        smol::block_on(write_member_anchor_v2(
+            &dev,
+            &geom,
+            array_guid,
+            disk_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap();
+
+        let anchor = smol::block_on(probe_anchor(&dev))
+            .unwrap()
+            .expect("v2 anchor present");
+        assert_eq!(anchor.format_version, META_FORMAT_VERSION_V2);
+        assert!(anchor.is_dedicated_partition());
+        assert_eq!(anchor.array_guid, array_guid);
+        assert_eq!(anchor.disk_guid, disk_guid);
+        assert_eq!(anchor.role, MemberRole::Parity);
+        assert_eq!(anchor.meta_len, geom.meta_len());
+        assert_eq!(anchor.config_slot_bytes, geom.config_slot_bytes());
+        assert_eq!(
+            geometry_from_anchor(dev.len_bytes(), &anchor).unwrap(),
+            geom
+        );
+
+        // Non-dedicated TailAll geometry must be rejected by write_member_anchor_v2.
+        let tail_disk = TmpDisk::new("anchor_v2_reject", PARITY_LEN);
+        let tail_dev = FileDev::open(&tail_disk.path, true).unwrap();
+        let tail_geom = parity_geometry(tail_dev.len_bytes(), REGION).unwrap();
+        let err = smol::block_on(write_member_anchor_v2(
+            &tail_dev,
+            &tail_geom,
+            array_guid,
+            disk_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap_err();
+        assert_eq!(err, AnchorError::Corrupt);
     }
 
     #[test]
