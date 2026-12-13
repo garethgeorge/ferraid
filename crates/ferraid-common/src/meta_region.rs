@@ -153,22 +153,40 @@ impl MetaGeometry {
     /// `aligned_end` — each slice sits directly below the one above it, exactly
     /// as the module diagram reads. This is the one place offsets are computed.
     fn map(&self) -> TailMap {
+        let page = PAGE_SIZE as u64;
+        let anchor_off = self
+            .aligned_end
+            .checked_sub(page)
+            .expect("MetaGeometry invariant: aligned_end >= PAGE_SIZE");
         let anchor = Slice {
-            off: self.aligned_end - PAGE_SIZE as u64,
-            len: PAGE_SIZE as u64,
+            off: anchor_off,
+            len: page,
         };
+        let config_b_off = anchor
+            .off
+            .checked_sub(self.config_slot_bytes)
+            .expect("MetaGeometry invariant: anchor.off >= config_slot_bytes");
         let config_b = Slice {
-            off: anchor.off - self.config_slot_bytes,
+            off: config_b_off,
             len: self.config_slot_bytes,
         };
+        let config_a_off = config_b
+            .off
+            .checked_sub(self.config_slot_bytes)
+            .expect("MetaGeometry invariant: config_b.off >= config_slot_bytes");
         let config_a = Slice {
-            off: config_b.off - self.config_slot_bytes,
+            off: config_a_off,
             len: self.config_slot_bytes,
         };
         // The intent window fills the gap between the usable prefix and slot A.
+        let usable = self.usable();
+        let intent_len = config_a
+            .off
+            .checked_sub(usable)
+            .expect("MetaGeometry invariant: config_a.off >= usable");
         let intent = Slice {
-            off: self.usable(),
-            len: config_a.off - self.usable(),
+            off: usable,
+            len: intent_len,
         };
         TailMap {
             anchor,
@@ -188,15 +206,24 @@ impl MetaGeometry {
         min_usable: u64,
     ) -> Result<Self, MetaRegionError> {
         let page = PAGE_SIZE as u64;
+        let Some(min_meta) = config_slot_bytes
+            .checked_mul(2)
+            .and_then(|slots| slots.checked_add(page))
+        else {
+            return Err(MetaRegionError::InvalidParams);
+        };
         if !meta_len.is_multiple_of(page)
             || !config_slot_bytes.is_multiple_of(page)
             || config_slot_bytes < page
-            || meta_len < page + 2 * config_slot_bytes
+            || meta_len < min_meta
         {
             return Err(MetaRegionError::InvalidParams);
         }
         let aligned_end = align_down(dev_len, page);
-        if aligned_end < meta_len + min_usable {
+        let Some(min_dev) = meta_len.checked_add(min_usable) else {
+            return Err(MetaRegionError::DiskTooSmall);
+        };
+        if aligned_end < min_dev {
             return Err(MetaRegionError::DiskTooSmall);
         }
         Ok(Self {
@@ -267,7 +294,9 @@ impl MetaGeometry {
 
     /// Usable (parity-data) length: everything below the metadata region.
     pub fn usable(&self) -> u64 {
-        self.aligned_end - self.meta_len
+        self.aligned_end
+            .checked_sub(self.meta_len)
+            .expect("MetaGeometry invariant: aligned_end >= meta_len")
     }
 
     /// Re-impose the [`Self::assemble`] invariants on a geometry that came from
@@ -577,5 +606,58 @@ mod tests {
         let g = MetaGeometry::parity(1 << 30, 1 << 20, small()).unwrap();
         let max_regions = g.usable().div_ceil(1 << 20);
         assert!(g.intent_window_len() >= crate::intent::device_len_required(max_regions));
+    }
+
+    #[test]
+    fn overflow_params_rejected_without_panic_or_wrap() {
+        // 2 * config_slot_bytes overflows u64 even though config_slot_bytes is
+        // page-aligned.
+        let slot_overflow = 1u64 << 63;
+        assert_eq!(
+            MetaGeometry::data(2 << 20, 3 * 4096, slot_overflow),
+            Err(MetaRegionError::InvalidParams)
+        );
+        let hostile_slot: MetaGeometry = serde_json::from_str(&format!(
+            r#"{{"aligned_end": 2097152, "meta_len": 12288, "config_slot_bytes": {slot_overflow}}}"#
+        ))
+        .unwrap();
+        assert_eq!(hostile_slot.check(), Err(MetaRegionError::InvalidParams));
+
+        // meta_len + min_usable overflows u64 even though meta_len is
+        // page-aligned.
+        let meta_overflow = u64::MAX - 4095;
+        assert_eq!(
+            MetaGeometry::data(2 << 20, meta_overflow, 4096),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+        let hostile_meta: MetaGeometry = serde_json::from_str(&format!(
+            r#"{{"aligned_end": 2097152, "meta_len": {meta_overflow}, "config_slot_bytes": 4096}}"#
+        ))
+        .unwrap();
+        assert_eq!(hostile_meta.check(), Err(MetaRegionError::DiskTooSmall));
+
+        // Both near u64::MAX/2: 2 * slot fits, + page fits, + min_usable overflows.
+        let half_slot = (u64::MAX / 2) & !4095;
+        assert_eq!(
+            MetaGeometry::data(u64::MAX, meta_overflow, half_slot),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+
+        // Parity with huge region_size or reserve_bytes.
+        assert_eq!(
+            MetaGeometry::parity(2 << 20, u64::MAX, small()),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+        assert_eq!(
+            MetaGeometry::parity(
+                u64::MAX,
+                4096,
+                MetaParams {
+                    reserve_bytes: meta_overflow,
+                    config_slot_bytes: 4096,
+                }
+            ),
+            Err(MetaRegionError::DiskTooSmall)
+        );
     }
 }

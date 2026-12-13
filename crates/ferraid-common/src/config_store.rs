@@ -86,6 +86,9 @@ pub enum ConfigStoreError {
     /// Two disks present the same seqno with different content — split
     /// brain or corruption; manual intervention (see module docs).
     Diverged { seqno: u64 },
+    /// A config `seqno` or SVP `epoch` counter reached `u64::MAX` and cannot
+    /// advance monotonically.
+    CounterOverflow,
     /// serde_json failed to serialize (a bug if reachable).
     Encode(String),
 }
@@ -101,6 +104,9 @@ impl std::fmt::Display for ConfigStoreError {
                 f,
                 "config seqno {seqno} has divergent content across disks (split brain?)"
             ),
+            ConfigStoreError::CounterOverflow => {
+                f.write_str("config seqno or epoch counter overflow")
+            }
             ConfigStoreError::Encode(e) => write!(f, "config serialization failed: {e}"),
         }
     }
@@ -378,6 +384,13 @@ impl<D: BlockDev> ConfigMirror<D> {
             .map(|(d, _)| d.epoch)
             .max()
             .unwrap();
+        let next_seqno = best
+            .seqno
+            .checked_add(1)
+            .ok_or(ConfigStoreError::CounterOverflow)?;
+        if max_epoch.checked_add(1).is_none() {
+            return Err(ConfigStoreError::CounterOverflow);
+        }
         let disk_slots: Vec<Option<(u64, u8)>> = per_disk
             .into_iter()
             .map(|opt| opt.map(|(d, slot)| (d.seqno, slot)))
@@ -387,7 +400,7 @@ impl<D: BlockDev> ConfigMirror<D> {
             disks,
             disk_slots: RefCell::new(disk_slots),
             seqno: RefCell::new(best.seqno),
-            next_seqno: RefCell::new(best.seqno + 1),
+            next_seqno: RefCell::new(next_seqno),
             next_epoch: RefCell::new(max_epoch),
             current: RefCell::new(best.meta),
         })
@@ -422,6 +435,15 @@ impl<D: BlockDev> ConfigMirror<D> {
     pub async fn roll_forward(&self) -> Result<AssembleReport, ConfigStoreError> {
         let adopted_seqno = *self.seqno.borrow();
         let meta = self.current.borrow().clone();
+        let stale_count = self
+            .disk_slots
+            .borrow()
+            .iter()
+            .filter(|observed| observed.is_none_or(|(s, _)| s < adopted_seqno))
+            .count() as u64;
+        if self.next_epoch.borrow().checked_add(stale_count).is_none() {
+            return Err(ConfigStoreError::CounterOverflow);
+        }
         let mut repropagated = Vec::new();
         for (i, (dev, geom)) in self.disks.iter().enumerate() {
             let observed = self.disk_slots.borrow()[i];
@@ -432,8 +454,9 @@ impl<D: BlockDev> ConfigMirror<D> {
                     .unwrap_or((adopted_seqno % 2) as u8);
                 let epoch = {
                     let mut e = self.next_epoch.borrow_mut();
-                    *e += 1;
-                    *e
+                    let next = e.checked_add(1).ok_or(ConfigStoreError::CounterOverflow)?;
+                    *e = next;
+                    next
                 };
                 let win = geom.config_slot(dev, target_slot)?;
                 write_slot(&win, adopted_seqno, epoch, &meta).await?;
@@ -507,6 +530,17 @@ impl<D: BlockDev> ConfigMirror<D> {
         next.validate()
             .map_err(|e| (None, ConfigStoreError::Invalid(e)))?;
 
+        // Fail fast before allocating a seqno or touching any disk if the
+        // epoch counter cannot cover this fan-out.
+        if self
+            .next_epoch
+            .borrow()
+            .checked_add(self.disks.len() as u64)
+            .is_none()
+        {
+            return Err((None, ConfigStoreError::CounterOverflow));
+        }
+
         // Allocate the seqno monotonically BEFORE touching any disk so a
         // partial failure followed by a different edit NEVER reuses the same
         // seqno (which would cause `ConfigStoreError::Diverged` on reboot).
@@ -514,7 +548,10 @@ impl<D: BlockDev> ConfigMirror<D> {
         let seqno = {
             let mut ns = self.next_seqno.borrow_mut();
             let s = *ns;
-            *ns += 1;
+            let next_after = s
+                .checked_add(1)
+                .ok_or((None, ConfigStoreError::CounterOverflow))?;
+            *ns = next_after;
             s
         };
         // CANARY: reuses committed `seqno + 1` instead of monotonic `next_seqno`,
@@ -522,7 +559,12 @@ impl<D: BlockDev> ConfigMirror<D> {
         // content at the same seqno (`ConfigStoreError::Diverged` on reopen).
         // Never ships enabled.
         #[cfg(feature = "canary-config-reuse-seqno")]
-        let seqno = *self.seqno.borrow() + 1;
+        let seqno = self
+            .seqno
+            .borrow()
+            .checked_add(1)
+            .filter(|&s| s < u64::MAX)
+            .ok_or((None, ConfigStoreError::CounterOverflow))?;
 
         for (i, (dev, geom)) in self.disks.iter().enumerate() {
             let cached_slot = self.disk_slots.borrow()[i];
@@ -541,8 +583,11 @@ impl<D: BlockDev> ConfigMirror<D> {
             let target_slot = live_slot.map_or((seqno % 2) as u8, |s| 1 - s);
             let epoch = {
                 let mut e = self.next_epoch.borrow_mut();
-                *e += 1;
-                *e
+                let next_e = e
+                    .checked_add(1)
+                    .ok_or((None, ConfigStoreError::CounterOverflow))?;
+                *e = next_e;
+                next_e
             };
             let win = geom
                 .config_slot(dev, target_slot)
@@ -620,5 +665,142 @@ mod tests {
         for s in 1..10u64 {
             assert_ne!(s % 2, (s + 1) % 2);
         }
+    }
+
+    #[derive(Clone)]
+    struct MemDev(std::rc::Rc<RefCell<Vec<u8>>>);
+
+    impl MemDev {
+        fn new(len: usize) -> Self {
+            Self(std::rc::Rc::new(RefCell::new(vec![0u8; len])))
+        }
+    }
+
+    impl BlockDev for MemDev {
+        fn len_bytes(&self) -> u64 {
+            self.0.borrow().len() as u64
+        }
+
+        fn io_align(&self) -> u32 {
+            PAGE_SIZE as u32
+        }
+
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+            let start = off as usize;
+            let end = start + buf.len();
+            buf.as_mut_slice()
+                .copy_from_slice(&self.0.borrow()[start..end]);
+            Ok(())
+        }
+
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> Result<(), DevError> {
+            let start = off as usize;
+            let end = start + buf.len();
+            self.0.borrow_mut()[start..end].copy_from_slice(buf.as_slice());
+            Ok(())
+        }
+
+        async fn flush(&self) -> Result<(), DevError> {
+            Ok(())
+        }
+    }
+
+    fn slot_meta() -> (ArrayMeta, MetaGeometry) {
+        let geom = MetaGeometry::data(2 << 20, 20 * 4096, 8 * 4096).unwrap();
+        let m = ArrayMeta {
+            array_guid: guid(0xAA),
+            array_name: "tank".into(),
+            granule_size: 4096,
+            region_size: 16384,
+            members: vec![
+                MemberMeta {
+                    guid: guid(1),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    geom,
+                },
+                MemberMeta {
+                    guid: guid(2),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    geom,
+                },
+            ],
+            replacements: vec![],
+        };
+        (m, geom)
+    }
+
+    #[test]
+    fn counter_overflow_rejected_cleanly() {
+        smol::block_on(async {
+            let (m, geom) = slot_meta();
+
+            // 1. seqno == u64::MAX rejected at read_agree (no panic or wrap).
+            let dev = MemDev::new(2 << 20);
+            write_next(&dev, &geom, u64::MAX, 1, &m).await.unwrap();
+            let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
+                Err(e) => e,
+                Ok(_) => panic!("expected CounterOverflow for seqno == u64::MAX"),
+            };
+            assert!(matches!(err, ConfigStoreError::CounterOverflow));
+
+            // 2. epoch == u64::MAX rejected at read_agree.
+            let dev = MemDev::new(2 << 20);
+            write_next(&dev, &geom, 1, u64::MAX, &m).await.unwrap();
+            let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
+                Err(e) => e,
+                Ok(_) => panic!("expected CounterOverflow for epoch == u64::MAX"),
+            };
+            assert!(matches!(err, ConfigStoreError::CounterOverflow));
+
+            // 3. seqno == u64::MAX - 1 opens cleanly, but update() rejects
+            //    overflowing next_seqno instead of panicking or wrapping.
+            let dev = MemDev::new(2 << 20);
+            write_next(&dev, &geom, u64::MAX - 1, 1, &m).await.unwrap();
+            let mirror = ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid))
+                .await
+                .unwrap();
+            let err = mirror
+                .update(|doc| doc.array_name = "tank2".into())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ConfigStoreError::CounterOverflow));
+
+            // 4. epoch == u64::MAX - 1: roll_forward onto 2 stale disks hits
+            //    CounterOverflow on the second disk without panicking or wrapping.
+            let d0 = MemDev::new(2 << 20);
+            let d1 = MemDev::new(2 << 20);
+            let d2 = MemDev::new(2 << 20);
+            write_next(&d0, &geom, 2, u64::MAX - 1, &m).await.unwrap();
+            write_next(&d1, &geom, 1, 1, &m).await.unwrap();
+            write_next(&d2, &geom, 1, 1, &m).await.unwrap();
+            let mirror = ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom), (d2, geom)],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            let err = mirror.roll_forward().await.unwrap_err();
+            assert!(matches!(err, ConfigStoreError::CounterOverflow));
+
+            // 5. epoch == u64::MAX - 1 on a 2-disk agreed mirror: update() fails
+            //    fast with CounterOverflow before writing any disk.
+            let d0 = MemDev::new(2 << 20);
+            let d1 = MemDev::new(2 << 20);
+            write_next(&d0, &geom, 2, u64::MAX - 1, &m).await.unwrap();
+            write_next(&d1, &geom, 2, u64::MAX - 1, &m).await.unwrap();
+            let mirror =
+                ConfigMirror::read_agree(vec![(d0, geom), (d1, geom)], Some(&m.array_guid))
+                    .await
+                    .unwrap();
+            let err = mirror
+                .update(|doc| doc.array_name = "tank3".into())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ConfigStoreError::CounterOverflow));
+        });
     }
 }

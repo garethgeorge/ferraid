@@ -953,7 +953,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             // the remaining survivors; a transient error propagates.
             for (i, m) in self.data.iter().enumerate() {
                 let id = DiskRef::Data(i as u32);
-                if m.healthy() {
+                if gstart >= m.len() {
+                    // Ragged-array zero-extension: past this data disk's end
+                    // its shard is identically zero regardless of health, so
+                    // treat it as present zeros rather than wasting a parity
+                    // shard or reconstructing against stale parity.
+                    let mut buf = self.scratch.borrow_mut().get(gsize);
+                    buf.zero();
+                    present_bufs.push((id, buf));
+                } else if m.healthy() {
                     // Pool scratch: read_zero_extended fully overwrites
                     // (zero-filling its own tail past the device end).
                     let mut buf = self.scratch.borrow_mut().get(gsize);
@@ -989,6 +997,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         if present_bufs.len() < n {
             // More failures than parity can absorb.
             return Err(ArrayError::Dev(DevError::Dead));
+        }
+
+        if missing_ids.is_empty() {
+            let mut pool = self.scratch.borrow_mut();
+            for (_, b) in present_bufs.drain(..) {
+                pool.put(b);
+            }
+            return Ok(Vec::new());
         }
 
         // Pool scratch is safe: both codec paths overwrite every missing

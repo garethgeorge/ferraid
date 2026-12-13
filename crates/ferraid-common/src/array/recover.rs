@@ -253,6 +253,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let mut need_reconstruct = vec![false; self.data.len()];
         let mut any_reconstruct = false;
         for (i, d) in self.data.iter().enumerate() {
+            if gstart >= d.len() {
+                // Ragged-array zero-extension: past this data disk's end its
+                // shard is identically zero regardless of health. Never treat
+                // it as missing or reconstruct it against torn/stale parity.
+                shards[i].zero();
+                continue;
+            }
             if d.is_absent() {
                 need_reconstruct[i] = true;
                 any_reconstruct = true;
