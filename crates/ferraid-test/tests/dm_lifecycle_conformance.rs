@@ -62,6 +62,17 @@ const POOL: &str = "rig";
 /// Locate the built `ferraid` binary, or build it into an isolated target dir
 /// (`cargo test -p ferraid-test` builds ferraidd's lib, not its bin).
 fn ferraid_binary() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("FERRAID_BIN")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        anyhow::ensure!(
+            path.is_file(),
+            "FERRAID_BIN points to missing binary: {}",
+            path.display()
+        );
+        return Ok(path);
+    }
     let exe = std::env::current_exe().context("current_exe")?;
     if let Some(target_bin) = exe
         .parent()
@@ -70,6 +81,18 @@ fn ferraid_binary() -> Result<PathBuf> {
         && target_bin.exists()
     {
         return Ok(target_bin);
+    }
+    if let Some(parent) = exe.parent() {
+        for anc in parent.ancestors() {
+            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
+                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
+                    && target_bin.exists()
+                {
+                    return Ok(target_bin);
+                }
+                break;
+            }
+        }
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
@@ -118,17 +141,26 @@ fn pipe_child_output(child: &mut Child) -> mpsc::Receiver<String> {
     rx
 }
 
-fn spawn_start(binary: &Path, devices: &[PathBuf], run_dir: &Path) -> Result<Child> {
+fn spawn_start(
+    binary: &Path,
+    devices: &[PathBuf],
+    run_dir: &Path,
+    var_dir: &Path,
+) -> Result<Child> {
+    let host_config_dir = var_dir.join("pools");
     let mut cmd = Command::new(binary);
     cmd.arg("up")
         .arg(POOL)
         .arg("--foreground")
         .arg("--run-dir")
-        .arg(run_dir);
+        .arg(run_dir)
+        .arg("--host-config-dir")
+        .arg(&host_config_dir);
     for d in devices {
         cmd.arg("--device").arg(d);
     }
-    cmd.env("RUST_LOG", "info")
+    cmd.env("FERRAID_VAR_DIR", var_dir)
+        .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -163,10 +195,11 @@ impl DaemonChild {
         binary: &Path,
         devices: &[PathBuf],
         run_dir: &Path,
+        var_dir: &Path,
         socket: &Path,
         num_vdevs: usize,
     ) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, run_dir)?;
+        let mut child = spawn_start(binary, devices, run_dir, var_dir)?;
         let rx = pipe_child_output(&mut child);
         let mut me = Self {
             child,
@@ -259,8 +292,14 @@ struct RecoveringDaemon {
 }
 
 impl RecoveringDaemon {
-    fn spawn(binary: &Path, devices: &[PathBuf], run_dir: &Path, socket: &Path) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, run_dir)?;
+    fn spawn(
+        binary: &Path,
+        devices: &[PathBuf],
+        run_dir: &Path,
+        var_dir: &Path,
+        socket: &Path,
+    ) -> Result<Self> {
+        let mut child = spawn_start(binary, devices, run_dir, var_dir)?;
         let _ = pipe_child_output(&mut child); // drain pipes; we watch via RPC
         Ok(Self {
             child,
@@ -452,9 +491,13 @@ fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
 
 /// Run the ferraidd CLI (offline verbs), returning combined output; `Err`
 /// carries the output on a non-zero exit.
-fn cli(binary: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
+fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
+    let host_config_dir = var_dir.join("pools");
     let out = Command::new(binary)
+        .arg("--host-config-dir")
+        .arg(&host_config_dir)
         .args(args)
+        .env("FERRAID_VAR_DIR", var_dir)
         .env("RUST_LOG", "info")
         .output()
         .with_context(|| format!("run ferraidd {args:?}"))?;
@@ -582,6 +625,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
+    let var_dir = scratch.join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
 
     let wl = WorkloadConfig {
         seed: 0xF00D,
@@ -591,8 +636,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
     };
 
     // ---- Phase 1: pool up, mkfs + mount + workload (which fsyncs) ----------
-    let mut daemon =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("spawn daemon #1");
+    let mut daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1)
+        .expect("spawn daemon #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let vdev1 = PathBuf::from(daemon.vdev(0).to_string());
     let dev_ids1 = daemon.dev_ids();
@@ -643,8 +688,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
     drop(mount_live);
 
     // ---- Phase 3: restart (new device ids) + remount SAME filesystem -------
-    let daemon2 =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("spawn daemon #2");
+    let daemon2 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1)
+        .expect("spawn daemon #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let vdev2 = PathBuf::from(daemon2.vdev(0).to_string());
     log::info!("restarted daemon exposes {}", vdev2.display());
@@ -698,6 +743,7 @@ fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
 fn offline_add_data(
     binary: &Path,
     run_dir: &Path,
+    var_dir: &Path,
     existing: &[PathBuf],
     new_file: &Path,
 ) -> Result<()> {
@@ -716,7 +762,7 @@ fn offline_add_data(
         args.push(os("--device"));
         args.push(dev.as_os_str());
     }
-    let out = cli(binary, &args)?;
+    let out = cli(binary, var_dir, &args)?;
     anyhow::ensure!(
         out.contains("added data disk"),
         "offline add output unexpected:\n{out}"
@@ -744,6 +790,8 @@ fn dm_kill9_during_initial_recovery() {
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
+    let var_dir = scratch.join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
     let marker: Vec<u8> = (0..REC_MARK_LEN).map(|i| (i as u8) ^ 0x6B).collect();
 
     // Running device list (data members then parity); grows with each add.
@@ -752,8 +800,8 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 1: start #1 completes the initial sync; write marker; stop --
     {
-        let daemon =
-            DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("start #1");
+        let daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
+            .expect("start #1");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
         assert!(
             daemon.online_line.contains("clean=false"),
@@ -767,7 +815,8 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Re-dirty every region so start #2 runs a multi-second resync ------
     let added = scratch.join("added_kill.img");
-    offline_add_data(&binary, &run_dir, &devices, &added).expect("offline add for resync");
+    offline_add_data(&binary, &run_dir, &var_dir, &devices, &added)
+        .expect("offline add for resync");
     devices.push(added);
     // add appends the new member AFTER the data disks but the daemon's device
     // list is data-then-parity; rebuild it so parity stays last.
@@ -776,8 +825,8 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 2: kill -9 MID-recovery, then restart to completion ---------
     {
-        let mut rec =
-            RecoveringDaemon::spawn(&binary, &devices, &run_dir, &socket).expect("start #2");
+        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &run_dir, &var_dir, &socket)
+            .expect("start #2");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync in flight");
         log::info!("kill -9 mid parity resync");
@@ -785,8 +834,8 @@ fn dm_kill9_during_initial_recovery() {
         drop(rec); // frees the control socket for the restart
     }
 
-    let daemon3 =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("restart #3");
+    let daemon3 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
+        .expect("restart #3");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #3");
     assert!(
         daemon3.online_line.contains("clean=false"),
@@ -817,15 +866,15 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 3: the stop-mid-recovery leg (fresh full resync) ------------
     let added2 = scratch.join("added_stop.img");
-    offline_add_data(&binary, &run_dir, &devices, &added2)
+    offline_add_data(&binary, &run_dir, &var_dir, &devices, &added2)
         .expect("offline add for stop-leg resync");
     devices.push(added2);
     devices = reorder_data_then_parity(&rig, &devices);
     num_vdevs += 1;
 
     {
-        let mut rec =
-            RecoveringDaemon::spawn(&binary, &devices, &run_dir, &socket).expect("start #4");
+        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &run_dir, &var_dir, &socket)
+            .expect("start #4");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
         log::info!("stop mid parity resync");
@@ -839,8 +888,8 @@ fn dm_kill9_during_initial_recovery() {
     }
 
     // The next start redoes the aborted resync to completion.
-    let daemon5 =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("restart #5");
+    let daemon5 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
+        .expect("restart #5");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #5");
     assert!(
         daemon5.online_line.contains("clean=false"),
@@ -898,10 +947,13 @@ fn dm_clear_idle_ticker() {
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
+    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
     // Start #1 completes the initial sync and installs the ticker.
-    let daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("start #1");
+    let daemon =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1).expect("start #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let dev_ids = daemon.dev_ids();
 
@@ -941,7 +993,8 @@ fn dm_clear_idle_ticker() {
     drop(daemon);
     wait_devices_gone(&dev_ids, Duration::from_secs(15));
 
-    let daemon2 = DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("restart #2");
+    let daemon2 =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1).expect("restart #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let info = rpc_status(&socket).expect("status #2");
     let rec = info

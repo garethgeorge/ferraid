@@ -364,6 +364,7 @@ struct Shared {
     shutdown: AtomicBool,
     pause: AtomicBool,
     parked: AtomicU64,
+    alive_workers: AtomicU64,
     stats: Stats,
     t0: Instant,
 }
@@ -412,14 +413,43 @@ impl Shared {
     }
 }
 
+/// Tracks a live worker thread so [`ShutdownGuard`] can wait briefly for
+/// workers to drop their `/dev/ublkb*` fds before `DaemonChild::drop` runs.
+struct WorkerAliveGuard<'a>(&'a AtomicU64);
+
+impl<'a> WorkerAliveGuard<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WorkerAliveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Dropped at the end of the `thread::scope` closure on EVERY path
-/// (including panics), releasing the workers before the scope joins them.
+/// (including panics), stopping workers and giving them a chance to close
+/// `/dev/ublkb*` fds BEFORE `Driver`/`DaemonChild::drop` tears down the daemon.
 struct ShutdownGuard<'a>(&'a Shared);
 
 impl Drop for ShutdownGuard<'_> {
     fn drop(&mut self) {
+        match self.0.model.lock() {
+            Ok(mut m) => m.daemon_up = false,
+            Err(poisoned) => poisoned.into_inner().daemon_up = false,
+        }
         self.0.shutdown.store(true, Ordering::SeqCst);
         self.0.pause.store(false, Ordering::SeqCst);
+        // Bounded wait so live workers exit and close `/dev/ublkb*` fds before
+        // `DaemonChild::drop` runs `cleanup_quiesced_in_run_dir`, without ever
+        // deadlocking if a worker is already blocked on a dead daemon.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.0.alive_workers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -561,9 +591,14 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
         }
         if sh.pause.load(Ordering::SeqCst) {
             // Final fsync before parking so the driver's settle points see
-            // maximally-advanced floors, then drop the (soon stale) fds.
-            for (name, (_, fd)) in fds.iter() {
-                fsync_member(sh, name, fd, widx);
+            // maximally-advanced floors (only while the daemon is live — after
+            // `op_kill9` sets `daemon_up = false`, skip fsync and drop the
+            // `/dev/ublkb*` fds immediately).
+            let daemon_up = sh.model.lock().unwrap().daemon_up;
+            if daemon_up {
+                for (name, (_, fd)) in fds.iter() {
+                    fsync_member(sh, name, fd, widx);
+                }
             }
             fds.clear();
             since_sync = 0;
@@ -669,11 +704,17 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
                     t.name, t.lane
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            if !sh.pause.load(Ordering::SeqCst) && !sh.shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            continue;
         }
 
         since_sync += 1;
-        if since_sync >= 12 {
+        if since_sync >= 12
+            && !sh.pause.load(Ordering::SeqCst)
+            && !sh.shutdown.load(Ordering::SeqCst)
+        {
             since_sync = 0;
             for (name, (_, fd)) in fds.iter() {
                 fsync_member(sh, name, fd, widx);
@@ -743,7 +784,9 @@ fn reader_thread(sh: &Shared, seed: u64) {
         if !read_ok {
             sh.stats.reads_err.fetch_add(1, Ordering::Relaxed);
             fds.remove(&t.name);
-            std::thread::sleep(Duration::from_millis(25));
+            if !sh.pause.load(Ordering::SeqCst) && !sh.shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             continue;
         }
         sh.stats.reads_ok.fetch_add(1, Ordering::Relaxed);
@@ -908,18 +951,23 @@ impl DaemonChild {
         binary: &Path,
         devices: &[PathBuf],
         run_dir: &Path,
+        var_dir: &Path,
         num_vdevs: usize,
     ) -> Result<Self, String> {
+        let host_config_dir = var_dir.join("pools");
         let mut cmd = Command::new(binary);
         cmd.arg("up")
             .arg(POOL)
             .arg("--foreground")
             .arg("--run-dir")
-            .arg(run_dir);
+            .arg(run_dir)
+            .arg("--host-config-dir")
+            .arg(&host_config_dir);
         for d in devices {
             cmd.arg("--device").arg(d);
         }
         let mut child = cmd
+            .env("FERRAID_VAR_DIR", var_dir)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1224,9 +1272,13 @@ fn unique_name(prefix: &str) -> String {
 
 /// Run the ferraidd CLI binary (offline verbs), returning combined output;
 /// `Err` carries the output on a non-zero exit.
-fn cli(binary: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
+fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
+    let host_config_dir = var_dir.join("pools");
     let out = Command::new(binary)
+        .arg("--host-config-dir")
+        .arg(&host_config_dir)
         .args(args)
+        .env("FERRAID_VAR_DIR", var_dir)
         .env("RUST_LOG", "info")
         .output()
         .map_err(|e| format!("run ferraidd {args:?}: {e}"))?;
@@ -1250,9 +1302,21 @@ fn os(s: &str) -> &std::ffi::OsStr {
 }
 
 /// Locate the built `ferraid` binary (same strategy as array_conformance):
-/// prefer the sibling of the test executable, else build into an isolated
-/// target dir.
+/// prefer `FERRAID_BIN` or the sibling of the test executable, else build into
+/// an isolated target dir.
 fn ferraid_binary() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("FERRAID_BIN")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        if !path.is_file() {
+            return Err(format!(
+                "FERRAID_BIN points to missing binary: {}",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     if let Some(target_bin) = exe
         .parent()
@@ -1261,6 +1325,18 @@ fn ferraid_binary() -> Result<PathBuf, String> {
         && target_bin.exists()
     {
         return Ok(target_bin);
+    }
+    if let Some(parent) = exe.parent() {
+        for anc in parent.ancestors() {
+            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
+                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
+                    && target_bin.exists()
+                {
+                    return Ok(target_bin);
+                }
+                break;
+            }
+        }
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
@@ -1293,6 +1369,7 @@ struct Driver<'a> {
     rng: SmallRng,
     binary: PathBuf,
     run_dir: PathBuf,
+    var_dir: PathBuf,
     socket: PathBuf,
     scratch: PathBuf,
     parity_dev: PathBuf,
@@ -1327,7 +1404,7 @@ impl Driver<'_> {
     fn start_daemon(&mut self) -> Result<String, String> {
         let devices = self.device_list();
         let n = self.data_member_count();
-        let d = DaemonChild::spawn(&self.binary, &devices, &self.run_dir, n)?;
+        let d = DaemonChild::spawn(&self.binary, &devices, &self.run_dir, &self.var_dir, n)?;
         let online = d.online_line.clone();
         self.socket = d.socket_path.clone();
         wait_for_ping(&self.socket, Duration::from_secs(60))?;
@@ -1752,15 +1829,25 @@ impl Driver<'_> {
             .take()
             .ok_or_else(|| "kill9: no daemon".to_string())?;
         self.tr("kill -9 the daemon (writers mid-flight)".into());
+        // Mark the daemon down and signal workers to park BEFORE `kill9()` so
+        // no worker starts new IO or re-opens `/dev/ublkb*` fds while quiesced
+        // devices are torn down; once `kill_dev()` unblocks any in-flight IO,
+        // workers skip fsync (`!daemon_up`), drop their fds, and park cleanly.
+        {
+            let mut m = self.sh.model.lock().unwrap();
+            m.daemon_up = false;
+        }
+        self.sh.pause.store(true, Ordering::SeqCst);
         d.kill9();
         drop(d);
-        wait_devices_gone(&dev_ids, Duration::from_secs(15));
         self.pause_workers()?;
+        wait_devices_gone(&dev_ids, Duration::from_secs(15));
         {
             // A crash invalidates every exactness claim: acked-not-flushed
             // sectors may legally revert or tear; floors (durability) hold.
+            // Cleared AFTER workers are parked so no late-completing pre-kill
+            // write can race and restore `exact`.
             let mut m = self.sh.model.lock().unwrap();
-            m.daemon_up = false;
             for mem in m.members.iter_mut() {
                 for l in mem.lanes.iter_mut() {
                     l.exact = None;
@@ -1879,7 +1966,7 @@ impl Driver<'_> {
                 args.push(os("--device"));
                 args.push(dev.as_os_str());
             }
-            let out = cli(&self.binary, &args)?;
+            let out = cli(&self.binary, &self.var_dir, &args)?;
             if !out.contains("added data disk d3") {
                 return Err(format!("offline add output unexpected:\n{out}"));
             }
@@ -1931,7 +2018,7 @@ impl Driver<'_> {
                 args.push(os("--device"));
                 args.push(dev.as_os_str());
             }
-            let out = cli(&self.binary, &args)?;
+            let out = cli(&self.binary, &self.var_dir, &args)?;
             if !out.contains("removed data member d3") {
                 return Err(format!("offline remove output unexpected:\n{out}"));
             }
@@ -2127,6 +2214,8 @@ fn dm_soak_random_walk() {
         .tempdir_in("/tmp")
         .expect("short run_dir under /tmp (fits SUN_LEN)");
     let run_dir = _run_dir_guard.path().to_path_buf();
+    let var_dir = dir.join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create soak var_dir/pools");
 
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
@@ -2149,7 +2238,7 @@ fn dm_soak_random_walk() {
         args.push(parity_dev.as_os_str());
         args.push(os("--region-size"));
         args.push(os(&region));
-        cli(&binary, &args).expect("create pool");
+        cli(&binary, &var_dir, &args).expect("create pool");
     }
 
     // ---- shared shadow model + workers ---------------------------------
@@ -2168,6 +2257,7 @@ fn dm_soak_random_walk() {
         shutdown: AtomicBool::new(false),
         pause: AtomicBool::new(false),
         parked: AtomicU64::new(0),
+        alive_workers: AtomicU64::new(0),
         stats: Stats::default(),
         t0: Instant::now(),
     };
@@ -2178,20 +2268,16 @@ fn dm_soak_random_walk() {
     ));
 
     let result: Result<String, String> = std::thread::scope(|scope| {
-        // Dropped on every exit path of this closure (before the scope
-        // joins), releasing the workers.
-        let _guard = ShutdownGuard(&shared);
-        let sh = &shared;
-        for w in 0..NWRITERS {
-            scope.spawn(move || writer_thread(sh, w, seed));
-        }
-        scope.spawn(move || reader_thread(sh, seed));
-
+        // Declared BEFORE `_guard` so on every exit path (normal, error, or
+        // panic), `_guard` drops FIRST — signalling worker threads to exit and
+        // close their `/dev/ublkb*` fds BEFORE `driver` (`DaemonChild::drop`)
+        // kills the daemon and cleans up quiesced vdevs.
         let mut driver = Driver {
             sh: &shared,
             rng: SmallRng::seed_from_u64(seed),
             binary: binary.clone(),
             run_dir: run_dir.clone(),
+            var_dir: var_dir.clone(),
             socket: PathBuf::new(),
             scratch: dir.clone(),
             parity_dev: parity_dev.clone(),
@@ -2203,6 +2289,23 @@ fn dm_soak_random_walk() {
             d3_counter: 0,
             op_counts: BTreeMap::new(),
         };
+
+        let _guard = ShutdownGuard(&shared);
+        let sh = &shared;
+        for w in 0..NWRITERS {
+            let alive = WorkerAliveGuard::new(&shared.alive_workers);
+            scope.spawn(move || {
+                let _alive = alive;
+                writer_thread(sh, w, seed);
+            });
+        }
+        {
+            let alive = WorkerAliveGuard::new(&shared.alive_workers);
+            scope.spawn(move || {
+                let _alive = alive;
+                reader_thread(sh, seed);
+            });
+        }
 
         // First start performs the initial parity sync (create marks all
         // regions dirty) and must therefore report clean=false.

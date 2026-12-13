@@ -233,11 +233,15 @@ fn array_unclean_restart_recovers() {
     const MARK_LEN: usize = 1024 * 1024; // 1 MiB
     let marker: Vec<u8> = (0..MARK_LEN).map(|i| (i as u8) ^ 0x5A).collect();
 
+    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+
     // Phase 1: run the real daemon and crash it.
     let mut daemon = DaemonChild::spawn(
         &binary,
         &rig.device_paths(),
         rig.run_dir(),
+        &var_dir,
         rig.control_socket(),
         2,
     )
@@ -774,12 +778,16 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
+    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+
     // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
     let dev_ids: Vec<i32> = {
         let daemon = DaemonChild::spawn(
             &binary,
             &rig.device_paths(),
             rig.run_dir(),
+            &var_dir,
             rig.control_socket(),
             2,
         )
@@ -947,12 +955,16 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare = rig.make_spare(1).expect("data spare for d1");
 
+    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
+    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+
     // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
     let dev_ids: Vec<i32> = {
         let daemon = DaemonChild::spawn(
             &binary,
             &rig.device_paths(),
             rig.run_dir(),
+            &var_dir,
             rig.control_socket(),
             2,
         )
@@ -1008,6 +1020,9 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         "the interrupted DATA replacement must be recorded on disk: {:?}",
         lp.meta.replacements
     );
+    // Release `LocatedPool._locks` exclusive member `flock`s before `rig.start()`
+    // re-opens the same devices.
+    drop(lp);
 
     // ---- Phase 2: restart with the ORIGINAL devices must FAIL --------------
     // (`ArrayHandle` is not `Debug`, so map the Ok away before `expect_err`.)
@@ -1017,7 +1032,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         .expect_err("assembly with a crashed-mid-rebuild failed data member must be refused");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("replace the failed data disk before starting"),
+        msg.contains("is marked failed") && msg.contains("--allow-degraded"),
         "the trap must name the failed-data-disk refusal, got: {msg}"
     );
 }
@@ -1280,25 +1295,30 @@ struct DaemonChild {
 }
 
 impl DaemonChild {
-    /// Spawn `binary up rig --foreground --run-dir <run_dir> --device <p>...`
+    /// Spawn `binary up rig --foreground --run-dir <run_dir> --host-config-dir <var_dir>/pools --device <p>...`
     /// and wait (bounded) until it prints `num_vdevs` vdev lines on stdout.
     fn spawn(
         binary: &Path,
         devices: &[PathBuf],
         run_dir: &Path,
+        var_dir: &Path,
         socket: &Path,
         num_vdevs: usize,
     ) -> Result<Self> {
+        let host_config_dir = var_dir.join("pools");
         let mut cmd = Command::new(binary);
         cmd.arg("up")
             .arg("rig")
             .arg("--foreground")
             .arg("--run-dir")
-            .arg(run_dir);
+            .arg(run_dir)
+            .arg("--host-config-dir")
+            .arg(&host_config_dir);
         for d in devices {
             cmd.arg("--device").arg(d);
         }
         let mut child = cmd
+            .env("FERRAID_VAR_DIR", var_dir)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1394,8 +1414,19 @@ fn dev_id_from_path(path: &str) -> Option<i32> {
 /// build ferraidd's *bin* target (only its lib), so fall back to building it
 /// into an isolated target dir.
 fn ferraid_binary() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("FERRAID_BIN")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        anyhow::ensure!(
+            path.is_file(),
+            "FERRAID_BIN points to missing binary: {}",
+            path.display()
+        );
+        return Ok(path);
+    }
     let exe = std::env::current_exe().context("current_exe")?;
-    // target/<profile>/deps/<test-exe>  ->  target/<profile>/ferraid
+    // target/<profile>/deps/<test-exe> or target/<profile>/build/<pkg>/<hash>/out/<test-exe>
     if let Some(target_bin) = exe
         .parent()
         .and_then(|p| p.parent())
@@ -1403,6 +1434,18 @@ fn ferraid_binary() -> Result<PathBuf> {
         && target_bin.exists()
     {
         return Ok(target_bin);
+    }
+    if let Some(parent) = exe.parent() {
+        for anc in parent.ancestors() {
+            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
+                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
+                    && target_bin.exists()
+                {
+                    return Ok(target_bin);
+                }
+                break;
+            }
+        }
     }
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());

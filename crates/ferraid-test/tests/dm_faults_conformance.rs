@@ -35,7 +35,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::DiskHealth;
+use ferraid_common::array::{DiskHealth, OpKind};
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_common::meta::MemberState;
@@ -283,6 +283,7 @@ fn dm_dust_silent_bad_sectors() {
     // returned bytes must equal the original marker (never wrong bytes).
     let handle = array_target::start_array(&devices).expect("start #2");
     let vdev1 = handle.vdevs()[1].bdev_path.clone();
+    let dev1 = DiskRef::Data(1);
     flush_bufs(&vdev1).expect("flushbufs dust vdev");
 
     match read_dev(&vdev1, off, mark.len()) {
@@ -293,10 +294,33 @@ fn dm_dust_silent_bad_sectors() {
         Err(e) => log::info!("dust read returned a clean error (acceptable): {e:#}"),
     }
 
-    // A scrub of the (possibly degraded) array must still complete.
+    // Reading the bad sectors fails d1 cleanly, and the coordinator refuses
+    // scrub on a degraded array. Verify d1 failed, replace/rebuild it onto a
+    // clean spare, wait until healthy, then run a full scrub (matching
+    // `dm_flakey_transient_eio`).
+    assert_eq!(
+        member_health(&handle, dev1),
+        Some(DiskHealth::Failed),
+        "reading dm-dust bad sectors must fail d1"
+    );
+    let spare = dir.join("spare_data1.img");
+    make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
+    handle
+        .replace("d1", &spare)
+        .expect("replace failed dust member");
+    wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
+
+    flush_bufs(&vdev1).expect("flushbufs rebuilt vdev");
+    assert_eq!(
+        read_dev(&vdev1, off, mark.len()).expect("read marker after rebuild"),
+        mark,
+        "rebuilt d1 must preserve the original marker"
+    );
+
+    // Array is healthy again: a full scrub must complete cleanly.
     let summary = handle
         .scrub()
-        .expect("scrub must complete over dust bad sectors");
+        .expect("scrub must complete after replacing dust member");
     assert!(
         summary.report.progress.total > 0,
         "scrub covered no granules"
@@ -718,12 +742,19 @@ fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
         .map(|m| m.health)
 }
 
-/// Poll status until member `disk` is Healthy again (rebuild complete), or fail.
+/// Poll status until member `disk` is Healthy again and rebuild has retired, or fail.
 fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if member_health(handle, disk) == Some(DiskHealth::Healthy) {
-            return Ok(());
+        if let Ok(snap) = handle.status() {
+            let health = snap
+                .members
+                .iter()
+                .find(|m| m.dref == disk)
+                .map(|m| m.health);
+            if health == Some(DiskHealth::Healthy) && snap.op(OpKind::Rebuild).is_none() {
+                return Ok(());
+            }
         }
         anyhow::ensure!(
             Instant::now() < deadline,

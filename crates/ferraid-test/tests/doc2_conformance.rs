@@ -49,35 +49,90 @@ const NOBODY_GID: u32 = 65_534;
 
 // ---- Binary Discovery Helpers ----------------------------------------------
 
-fn workspace_target_profile_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let deps_dir = exe.parent()?;
-    if deps_dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
-        deps_dir.parent().map(Path::to_path_buf)
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn workspace_target_profile_dir_from(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if matches!(
+        parent.file_name().and_then(|n| n.to_str()),
+        Some("deps" | "out")
+    ) {
+        parent.parent().map(Path::to_path_buf)
     } else {
-        Some(deps_dir.to_path_buf())
+        Some(parent.to_path_buf())
     }
 }
 
-fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os(env_var) {
+/// Candidate directories where workspace binaries (`ferraid`, `ferraid-web`)
+/// may live relative to a test executable `exe`:
+/// 1. `workspace_target_profile_dir_from(exe)` — handles both classic
+///    `target/<profile>/deps/<exe>` (`target/<profile>`) and Cargo 1.100.1+
+///    `target/<profile>/build/<pkg>/<hash>/out/<exe>` where `nix/run-conformance.sh`
+///    hardlinks binaries into `.../<hash>/`.
+/// 2. The `target/<profile>` ancestor above `.../build/...` when running under
+///    Cargo 1.100.1+ directly without hardlinks.
+fn workspace_binary_search_dirs(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(primary) = workspace_target_profile_dir_from(exe) {
+        dirs.push(primary);
+    }
+    if let Some(parent) = exe.parent() {
+        for anc in parent.ancestors() {
+            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
+                if let Some(profile_dir) = anc.parent().map(Path::to_path_buf)
+                    && !dirs.contains(&profile_dir)
+                {
+                    dirs.push(profile_dir);
+                }
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+fn workspace_target_profile_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    workspace_target_profile_dir_from(&exe)
+}
+
+fn find_workspace_binary_with(
+    env_override: Option<&std::ffi::OsStr>,
+    exe: Option<&Path>,
+    pkg: &str,
+    bin: &str,
+    env_var: &str,
+) -> Result<PathBuf> {
+    if let Some(p) = env_override
+        && !p.is_empty()
+    {
         let path = PathBuf::from(p);
         ensure!(
-            path.is_file(),
-            "{env_var} points to non-existent binary {}",
+            is_executable_file(&path),
+            "{env_var} points to missing or non-executable binary {}",
             path.display()
         );
         return Ok(path);
     }
 
-    if let Some(dir) = workspace_target_profile_dir() {
+    let search_dirs = exe
+        .map(workspace_binary_search_dirs)
+        .unwrap_or_else(|| workspace_target_profile_dir().into_iter().collect());
+
+    for dir in &search_dirs {
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Ok(candidate);
         }
+    }
 
+    if let Some(profile_dir) = search_dirs.last() {
         // Build on demand in matching profile (debug vs release).
-        let is_release = dir
+        let is_release = profile_dir
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == "release");
@@ -90,14 +145,23 @@ fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf>
             .status()
             .with_context(|| format!("failed to build {pkg}/{bin} via cargo"))?;
         ensure!(status.success(), "cargo build -p {pkg} --bin {bin} failed");
-        if candidate.is_file() {
-            return Ok(candidate);
+        for dir in &search_dirs {
+            let candidate = dir.join(bin);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
         }
     }
 
     bail!(
         "could not locate '{bin}' binary (set {env_var} or build with `cargo build -p {pkg} --bin {bin}`)"
     )
+}
+
+fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf> {
+    let env_override = std::env::var_os(env_var);
+    let exe = std::env::current_exe().ok();
+    find_workspace_binary_with(env_override.as_deref(), exe.as_deref(), pkg, bin, env_var)
 }
 
 fn find_ferraid_binary() -> Result<PathBuf> {
@@ -125,6 +189,30 @@ fn run_cmd_ok(cmd: &mut Command) -> Result<String> {
         String::from_utf8_lossy(&out.stderr),
     );
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
+    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+        for (dir, _) in entries {
+            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            }
+        }
+    }
+}
+
+/// RAII guard that tears down any quiesced `/dev/ublkb*` devices recorded under
+/// `run_dir` if a test exits early or panics while a worker was running.
+struct QuiescedCleanupGuard {
+    run_dir: PathBuf,
+}
+
+impl Drop for QuiescedCleanupGuard {
+    fn drop(&mut self) {
+        cleanup_quiesced_in_run_dir(&self.run_dir);
+    }
 }
 
 struct ChildGuard {
@@ -317,13 +405,23 @@ impl Doc2PoolFixture {
             .context("create doc2 scratch dir")?;
 
         // Ensure traversal permissions so unprivileged peer-cred / ferraid-web
-        // child processes can reach var_dir/pools/*/config.json.
+        // child processes (`nobody:ferraid-mon`) can reach
+        // `run_dir/pools/*/pool.sock` and `var_dir/pools/*/config.json`.
+        // `PosixHostConfigStore` creates `pools/<guid>` as `0750 root:ferraid-mon`
+        // while leaving the parent `pools` directory subject to umask, so create
+        // and explicitly chmod both `pools` parent dirs to `0755`.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
         let run_dir_guard = create_short_run_dir()?;
         let run_dir = run_dir_guard.path().to_path_buf();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755))?;
+        let run_pools_dir = run_dir.join("pools");
+        fs::create_dir_all(&run_pools_dir)?;
+        fs::set_permissions(&run_pools_dir, fs::Permissions::from_mode(0o755))?;
         let var_dir = dir.path().join("var");
-        fs::create_dir_all(&var_dir)?;
+        let var_pools_dir = var_dir.join("pools");
+        fs::create_dir_all(&var_pools_dir)?;
         fs::set_permissions(&var_dir, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&var_pools_dir, fs::Permissions::from_mode(0o755))?;
 
         let mut data_loops = Vec::with_capacity(data_count);
         for i in 0..data_count {
@@ -352,6 +450,12 @@ impl Doc2PoolFixture {
         }
         create_cmd.arg("--yes");
         run_cmd_ok(&mut create_cmd).context("ferraid pool create")?;
+        // Wait for udev to populate `/dev/disk/by-partuuid/*` and
+        // `by-parttypeuuid/*` after `pool create`'s `BLKRRPART` before `up` /
+        // `serve` scans without `--device`.
+        let _ = Command::new("udevadm")
+            .args(["settle", "--timeout=5"])
+            .status();
 
         Ok(Self {
             data_loops,
@@ -448,6 +552,15 @@ impl Doc2PoolFixture {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+impl Drop for Doc2PoolFixture {
+    fn drop(&mut self) {
+        // Runs before fields (`data_loops`, `parity_loops`, `_run_dir`, `_dir`)
+        // drop so any quiesced ublk devices left by an aborted test are deleted
+        // while `ublk.json` still exists and before loop devices detach.
+        cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 }
 
@@ -871,6 +984,69 @@ fn doc2_openmetrics_text_parser_validates_families_and_histogram_monotonicity() 
     assert!(
         validate_openmetrics_text(broken_hist, &["ferraid_disk_io_latency_microseconds"]).is_err()
     );
+}
+
+#[test]
+fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make_exec = |p: &Path| {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Explicit env var takes top priority and returns immediately without cargo.
+    let env_bin = tmp.path().join("custom/ferraid");
+    make_exec(&env_bin);
+    let found = find_workspace_binary_with(
+        Some(env_bin.as_os_str()),
+        None,
+        "ferraidd",
+        "ferraid",
+        "FERRAID_BIN",
+    )
+    .unwrap();
+    assert_eq!(found, env_bin);
+
+    // 2. Classic `target/debug/deps/<test-exe>` layout.
+    let deps_profile = tmp.path().join("classic/target/debug");
+    let deps_exe = deps_profile.join("deps/doc2_conformance-deadbeef");
+    let deps_bin = deps_profile.join("ferraid");
+    make_exec(&deps_exe);
+    make_exec(&deps_bin);
+    let found =
+        find_workspace_binary_with(None, Some(&deps_exe), "ferraidd", "ferraid", "FERRAID_BIN")
+            .unwrap();
+    assert_eq!(found, deps_bin);
+
+    // 3. Cargo 1.100.1+ `target/debug/build/ferraid-test/<hash>/out/<exe>` with hardlink in `<hash>/`.
+    let out_hash = tmp
+        .path()
+        .join("new_hardlink/target/debug/build/ferraid-test/abc123");
+    let out_exe = out_hash.join("out/doc2_conformance");
+    let out_bin = out_hash.join("ferraid-web");
+    make_exec(&out_exe);
+    make_exec(&out_bin);
+    let found = find_workspace_binary_with(
+        None,
+        Some(&out_exe),
+        "ferraid-web",
+        "ferraid-web",
+        "FERRAID_WEB_BIN",
+    )
+    .unwrap();
+    assert_eq!(found, out_bin);
+
+    // 4. Cargo 1.100.1+ `.../out/<exe>` without hardlink — walks ancestor to `target/debug/`.
+    let walk_profile = tmp.path().join("new_walk/target/debug");
+    let walk_exe = walk_profile.join("build/ferraid-test/def456/out/doc2_conformance");
+    let walk_bin = walk_profile.join("ferraid");
+    make_exec(&walk_exe);
+    make_exec(&walk_bin);
+    let found =
+        find_workspace_binary_with(None, Some(&walk_exe), "ferraidd", "ferraid", "FERRAID_BIN")
+            .unwrap();
+    assert_eq!(found, walk_bin);
 }
 
 #[test]
@@ -1530,6 +1706,12 @@ fn conformance_web_readonly() -> Result<()> {
 
     let fx = Doc2PoolFixture::create("webro", 2, 1, SMALL_DISK_BYTES)?;
     let guid = fx.find_pool_guid()?;
+    // Declared before `worker` so on early exit/panic `worker` drops (kills
+    // the daemon) first and then `_quiesced_cleanup` deletes any quiesced
+    // `/dev/ublkb*` devices before `fx` tears down `run_dir`/loops.
+    let _quiesced_cleanup = QuiescedCleanupGuard {
+        run_dir: fx.run_dir.clone(),
+    };
     let mut worker = fx.spawn_foreground()?;
     fx.wait_ready(&guid, Duration::from_secs(30))?;
 
