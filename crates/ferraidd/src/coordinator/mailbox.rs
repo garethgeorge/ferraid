@@ -1,6 +1,6 @@
 //! The queue↔coordinator transport: the mailbox, its doorbell eventfd, the
-//! per-queue completion bridges, and the message/wire types that travel over
-//! them.
+//! per-queue completion bridges, bounded per-subscriber streaming queues, and
+//! the message/wire types that travel over them.
 //!
 //! ublk queue threads forward every guest op to the coordinator through the
 //! mailbox ([`CoordHandle`]) + eventfd doorbell; completions travel back
@@ -8,9 +8,7 @@
 //! directions ring an [`EventfdDoorbell`] — a fresh eventfd whose only two
 //! `unsafe` uses (create it, fire it) live in that one wrapper.
 //!
-//! No array logic lives here: this module is purely the wire. The
-//! service-loop, liveness, and identity/assembly story stays on the
-//! coordinator module header.
+//! No array logic lives here: this module is purely the wire.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -20,29 +18,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use ferraid_common::array::OpKind;
 use ferraid_common::blockdev::AlignedBuf;
+use ferraid_common::rpc::{
+    ActionPlan, ArrayEvent, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction,
+    RpcErrorCode, Severity, StatusInfo, StreamFrame,
+};
 use ferraid_common::status::ArrayStatus;
 
-// Bounded round-trip waits for the `CoordHandle` verbs. Every verb is a sync
-// mpsc round-trip into the coordinator mailbox; if the coordinator thread is
-// dead or wedged, an unbounded `recv()` would block the caller forever —
-// `ferraidd stop` would hang inside `ArrayHandle::stop` at `settle()`, and
-// the IPC accept loop would wedge on any admin verb. The mailbox is
-// Arc-owned, so an unserviced message never drops its reply sender: a
-// timeout genuinely means "coordinator not responding", never a racing
-// channel teardown.
+use crate::metered_dev::GuestVdevTelemetry;
 
-/// `Status` is computed inline in the service loop (no IO, never spawned);
-/// the timeout only covers mailbox/scheduling slack on a loaded machine.
+/// Per-subscriber bounded frame queue capacity (Design 02 §4.1).
+pub const SUBSCRIBER_QUEUE_CAP: usize = 64;
+
+/// `Status` / `Events` / `Heartbeat` are computed inline in the service loop
+/// (no IO, never spawned); the timeout only covers mailbox/scheduling slack.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// `Fail`/`Replace`/`Reattach`/`Scrub` replies each cost at most a bounded
-/// amount of metadata IO (a mirrored-config commit; for `Replace`/`Reattach`
-/// also formatting the spare's intent log and writing its anchor) — never
-/// data-sized work.
+/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`Plan`/`Execute` replies each
+/// cost at most a bounded amount of metadata IO (a mirrored-config commit; for
+/// `Replace`/`Reattach` also formatting the spare's intent log and anchor).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// `Settle` flushes every member disk and settles all intent logs behind
-/// whatever guest IO is still draining; on busy spinning disks that is real
-/// work, so it gets a deliberately generous bound.
+/// whatever guest IO is still draining.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Wait (bounded) for a coordinator round-trip reply; a timeout or a dead
@@ -64,9 +61,7 @@ fn recv_reply<T>(
 }
 
 /// A single-count wakeup eventfd, wrapping the only `unsafe` this transport
-/// needs: creating the fd and firing it with an 8-byte write. Used both for
-/// the queue→coordinator doorbell ([`CoordHandle`]) and for each
-/// coordinator→queue completion signal ([`QueueBridge`]).
+/// needs: creating the fd and firing it with an 8-byte write.
 pub(crate) struct EventfdDoorbell(OwnedFd);
 
 impl EventfdDoorbell {
@@ -108,7 +103,7 @@ pub struct IoReply {
     pub tag: u16,
     /// ublk result convention: bytes transferred, or negative errno.
     pub result: i32,
-    /// Filled for successful reads.
+    /// Filled for successful reads (and returned write staging buffers).
     pub data: Option<AlignedBuf>,
 }
 
@@ -136,13 +131,6 @@ impl QueueBridge {
     }
 
     pub(crate) fn complete(&self, reply: IoReply) {
-        // Edge-triggered doorbell — same argument as `CoordHandle::send`
-        // below: the queue pump (`drain`) empties the whole `VecDeque` to
-        // empty under this lock on every wakeup, so a reply pushed while the
-        // queue is already non-empty is covered by the wake the
-        // empty->non-empty push already scheduled. Ring only on that
-        // transition, decided UNDER THE SAME LOCK as the push so it cannot
-        // race the pump's drain.
         let was_empty = {
             let mut incoming = self.incoming.lock().unwrap();
             let was_empty = incoming.is_empty();
@@ -155,79 +143,280 @@ impl QueueBridge {
     }
 }
 
+/// Metadata + lock-free guest latency handle for one attached ublk data vdev,
+/// registered with the coordinator once vdevs come online.
+#[derive(Clone)]
+pub struct AttachedVdevBinding {
+    pub name: String,
+    pub dev_id: i32,
+    pub bdev_path: String,
+    pub symlink_path: Option<String>,
+    pub size_bytes: u64,
+    pub guest_telemetry: Arc<GuestVdevTelemetry>,
+}
+
+struct SubQueueInner {
+    frames: VecDeque<StreamFrame>,
+    pending_lagged: u64,
+    snapshot_sent: bool,
+    closed: bool,
+}
+
+/// Bounded per-subscriber outbound frame queue (`CAP = 64`, Design 02 §4.1).
+///
+/// Producers (`CoordState`) push frames without ever blocking. If a subscriber
+/// falls behind and fills `cap`, oldest queued delta frames (`MetricsTick` /
+/// `Event`) are dropped and `pending_lagged` is incremented so the reader
+/// emits a [`StreamFrame::Lagged`] notice before resuming fresher frames.
+pub struct SubscriberQueue {
+    cap: usize,
+    inner: Mutex<SubQueueInner>,
+    notify_tx: smol::channel::Sender<()>,
+    notify_rx: smol::channel::Receiver<()>,
+}
+
+impl SubscriberQueue {
+    /// Construct a new bounded queue with default `SUBSCRIBER_QUEUE_CAP` (64).
+    pub fn new() -> Arc<Self> {
+        Self::with_capacity(SUBSCRIBER_QUEUE_CAP)
+    }
+
+    /// Construct a bounded queue with an explicit frame cap (used by tests).
+    pub fn with_capacity(cap: usize) -> Arc<Self> {
+        let (notify_tx, notify_rx) = smol::channel::bounded(1);
+        Arc::new(Self {
+            cap: cap.max(1),
+            inner: Mutex::new(SubQueueInner {
+                frames: VecDeque::with_capacity(cap.min(64)),
+                pending_lagged: 0,
+                snapshot_sent: false,
+                closed: false,
+            }),
+            notify_tx,
+            notify_rx,
+        })
+    }
+
+    /// Non-blocking enqueue from the coordinator thread. Returns `false` if the
+    /// subscriber has disconnected/closed (so the coordinator prunes it).
+    pub fn push(&self, frame: StreamFrame) -> bool {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return false;
+            }
+            if inner.frames.len() < self.cap {
+                inner.frames.push_back(frame);
+            } else {
+                // Evict oldest delta frame first (preserving an unsent initial
+                // Snapshot if present); otherwise drop front.
+                if let Some(pos) = inner
+                    .frames
+                    .iter()
+                    .position(|f| matches!(f, StreamFrame::MetricsTick(_) | StreamFrame::Event(_)))
+                {
+                    inner.frames.remove(pos);
+                } else if let Some(StreamFrame::Lagged { skipped_events }) = inner.frames.front() {
+                    let prev = *skipped_events;
+                    inner.frames.pop_front();
+                    inner.pending_lagged = inner.pending_lagged.saturating_add(prev);
+                } else {
+                    inner.frames.pop_front();
+                }
+                inner.pending_lagged = inner.pending_lagged.saturating_add(1);
+                inner.frames.push_back(frame);
+            }
+        }
+        let _ = self.notify_tx.try_send(());
+        true
+    }
+
+    /// Pop the next ready frame without blocking, emitting a coalesced
+    /// [`StreamFrame::Lagged`] frame whenever delta frames were dropped.
+    pub fn try_pop(&self) -> Option<StreamFrame> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.snapshot_sent && inner.pending_lagged > 0 {
+            let skipped_events = std::mem::take(&mut inner.pending_lagged);
+            return Some(StreamFrame::Lagged { skipped_events });
+        }
+        let frame = inner.frames.pop_front()?;
+        if matches!(frame, StreamFrame::Snapshot(_)) {
+            inner.snapshot_sent = true;
+        }
+        Some(frame)
+    }
+
+    /// Asynchronously await the next outbound frame (or `None` when closed and
+    /// drained).
+    pub async fn next_frame(&self) -> Option<StreamFrame> {
+        loop {
+            if let Some(frame) = self.try_pop() {
+                return Some(frame);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            if self.notify_rx.recv().await.is_err() {
+                return self.try_pop();
+            }
+        }
+    }
+
+    /// Mark the subscriber closed (disconnect or server shutdown) and wake any
+    /// awaiting reader.
+    pub fn close(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+        }
+        self.notify_tx.close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
+    }
+}
+
+/// Registration payload sent to the coordinator when a `Subscribe` client
+/// attaches.
+pub struct SubscriberRegistration {
+    pub id: u64,
+    pub since_event_seq: Option<u64>,
+    pub metrics_interval_ms: Option<u64>,
+    pub status_interval_ms: Option<u64>,
+    pub queue: Arc<SubscriberQueue>,
+}
+
+/// Structured coordinator error carrying an [`RpcErrorCode`] or
+/// [`ConflictReason`] for clean wire mapping.
+#[derive(Debug, Clone)]
+pub enum CoordRpcError {
+    Conflict(ConflictReason),
+    Error { code: RpcErrorCode, message: String },
+}
+
+impl CoordRpcError {
+    pub fn err(code: RpcErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CoordRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(c) => write!(f, "conflict: {c:?}"),
+            Self::Error { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CoordRpcError {}
+
+/// Successful result of `CoordMsg::Execute`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecuteOutcome {
+    Ok,
+    Accepted { job: Option<OpKind> },
+}
+
 pub enum CoordMsg {
-    /// The guest data path: one forwarded ublk op (read/write/flush) against
-    /// data vdev `vdev`. Runs through `ArrayCore`; the result travels back to
-    /// the originating queue via `reply` (its `QueueBridge`), tagged with
-    /// `tag` so the queue can match it to the in-flight ublk request.
+    /// Guest data path: one forwarded ublk op against data vdev `vdev`.
     Io {
         vdev: usize,
         tag: u16,
         op: VdevOp,
         reply: Arc<QueueBridge>,
     },
-    /// Durably quiesce the array to a clean point (`core.settle()`): flush
-    /// in-flight IO and settle pending intent state. `done` fires once the
-    /// array is quiescent.
+    /// Lightweight inline liveness probe for systemd watchdog verification.
+    Heartbeat { done: mpsc::Sender<()> },
+    /// Durably quiesce the array to a clean point (`core.settle()`).
     Settle {
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Sample current array state for the admin/CLI: the shared
-    /// [`ArrayStatus`] document, built inline from the cached committed
-    /// config + core getters. A lock-free read that never blocks the loop.
+    /// Sample current array status document (inline, lock-free).
     Status { done: mpsc::Sender<ArrayStatus> },
-    /// Administratively fail a member disk (`disk` is a config member name
-    /// or a >= 8-hex-char GUID prefix). Flips the core state AND durably
-    /// records `state: failed` in the mirrored config; `done` fires after
-    /// the config commit.
+    /// Sample full Protocol v2 [`StatusInfo`] including OS histograms, live
+    /// rates, vdevs + live mounts, and recent events (inline, lock-free).
+    StatusInfo { done: mpsc::Sender<StatusInfo> },
+    /// Query bounded [`ArrayEvent`] ring (`CAP = 256`).
+    Events {
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+        done: mpsc::Sender<(Vec<ArrayEvent>, u64)>,
+    },
+    /// Register a `Subscribe` stream client (coordinator immediately sends
+    /// initial `Snapshot` + missed events and steps ticker cadence as needed).
+    RegisterSubscriber { sub: SubscriberRegistration },
+    /// Unregister a disconnected `Subscribe` client (drops ticker back to idle
+    /// `1000 ms` once no fast subscribers remain).
+    UnregisterSubscriber { id: u64 },
+    /// Publish attached ublk vdevs + guest latency handles into coordinator
+    /// state (also records `user_recovery_unavailable` and `WorkerRecovered`).
+    SetVdevs {
+        vdevs: Vec<AttachedVdevBinding>,
+        user_recovery_unavailable: bool,
+        reattached_count: usize,
+    },
+    /// Emit an external operational event (e.g. stale `ublk.json` fallback
+    /// warning) into the coordinator event ring and subscriber fanout.
+    EmitEvent { severity: Severity, kind: EventKind },
+    /// Administratively fail a member disk.
     Fail {
         disk: String,
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Swap a fresh backing device in for a failed member (`disk` is a
-    /// config member name or a >= 8-hex-char GUID prefix) and drive the
-    /// background rebuild. Rejected up front — before any durable side
-    /// effect touches the spare or the config — while recovering, while
-    /// another replace/rebuild runs, when the target member is not Failed,
-    /// or when the spare is too small. Once accepted, the spare gets an
-    /// anchor + (for parity) a fresh all-dirty intent log, and the config
-    /// records the in-flight replacement before the core swap. `done` fires
-    /// once the swap is accepted; the rebuild then proceeds asynchronously
-    /// (poll `Status` for progress and `last_rebuild` for the outcome) and
-    /// its completion commits the member swap.
+    /// Replace a failed member disk and start checkpointed background rebuild.
     Replace {
         disk: String,
         path: PathBuf,
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Rebuild a failed member onto its OWN recorded device — a self-replace
-    /// for a disk that dropped at runtime (e.g. a cable pull) and is available
-    /// again at the same path. The coordinator resolves the member's recorded
-    /// device path and funnels into the exact `Replace` machinery (fresh
-    /// device open, fresh GUID, all-dirty intent log for parity,
-    /// `ReplacementMeta` crash-visibility, full rebuild, completing config
-    /// commit). Rejected like `Replace` — while recovering, while another
-    /// replace/rebuild runs, or when the member is not Failed — and
-    /// additionally when the member has no recorded device path (it was
-    /// assembled with a stand-in for a missing disk; use `Replace` with an
-    /// explicit device). `done` fires once the swap is accepted.
+    /// Rebuild a failed member onto its own recorded device.
     Reattach {
         disk: String,
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Start a background scrub pass. `done` fires as soon as the scrub is
-    /// ACCEPTED (rejected while recovering, while another scrub runs, or on
-    /// an unhealthy array); progress and outcome are then served by `Status`
-    /// (`scrub` / `last_scrub`).
+    /// Start a background scrub (`verify_only = false`) or read-only parity
+    /// verification (`verify_only = true`).
     Scrub {
+        verify_only: bool,
+        done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
+    },
+    /// Cooperatively pause, resume, or cancel a running background job.
+    JobControl {
+        op: OpKind,
+        action: JobAction,
+        done: mpsc::Sender<Result<(), CoordRpcError>>,
+    },
+    /// Online pool rename (`ConfigMirror` commit + optional symlink rotation).
+    PoolRename {
+        new_name: String,
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Periodic heartbeat from the ticker thread: drive dwell-based lazy
-    /// intent clearing. `now_ms` is the ticker's monotonic clock.
+    /// Online member rename (`ConfigMirror` commit + optional symlink update).
+    DiskRename {
+        disk: String,
+        new_name: String,
+        done: mpsc::Sender<Result<(), String>>,
+    },
+    /// Phase 1 of two-step `ActionPlan -> Execute` guard for Ring-2 actions.
+    Plan {
+        action: PlanAction,
+        done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
+    },
+    /// Phase 2 of two-step `ActionPlan -> Execute` guard for Ring-2 actions.
+    Execute {
+        plan_token: String,
+        confirm: ConfirmFlags,
+        done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
+    },
+    /// Periodic heartbeat from the adaptive ticker thread (`500 ms` active /
+    /// `1000 ms` idle; clamped subscriber min `>= 250 ms`).
     Tick { now_ms: u64 },
-    /// Request a graceful shutdown: stop accepting new work and exit the
-    /// service loop once all in-flight tasks and ring IO have drained (and the
-    /// ticker thread is stopped). Fire-and-forget; no reply.
+    /// Request a graceful shutdown (wakes any paused background jobs too).
     Shutdown,
 }
 
@@ -238,9 +427,6 @@ pub struct CoordHandle {
 }
 
 impl CoordHandle {
-    /// Create an empty mailbox and its doorbell eventfd. The coordinator
-    /// thread arms the doorbell fd ([`Self::doorbell_raw`]) and drains the
-    /// mailbox ([`Self::take_all`]); every other thread only [`Self::send`]s.
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             mailbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -248,33 +434,15 @@ impl CoordHandle {
         })
     }
 
-    /// Drain every queued message (the coordinator loop's per-iteration
-    /// mailbox pickup). The lock is held only for the drain.
     pub(crate) fn take_all(&self) -> Vec<CoordMsg> {
         self.mailbox.lock().unwrap().drain(..).collect()
     }
 
-    /// The raw doorbell fd, for the coordinator to arm on its ring.
     pub(crate) fn doorbell_raw(&self) -> i32 {
         self.doorbell.as_raw_fd()
     }
 
     pub fn send(&self, msg: CoordMsg) {
-        // Edge-triggered doorbell: ring only when this push takes the mailbox
-        // from empty to non-empty. The reader (coordinator loop) drains the
-        // WHOLE mailbox to empty under this same lock (`take_all`) on every
-        // wakeup, so a message pushed while the mailbox is already non-empty
-        // is already covered by the wake the empty->non-empty push scheduled.
-        //
-        // The empty-check is made UNDER THE SAME LOCK as the push so it cannot
-        // race the reader's drain: relative to `take_all`'s locked drain this
-        // push is atomic — either it lands first (then `take_all` drains it and
-        // its wake is still pending/consumed by the reader before it blocks) or
-        // it observes the post-drain empty mailbox and rings. Deciding
-        // `was_empty` OUTSIDE the lock would let a drain slip between the push
-        // and the check and consume the only wake, stranding the message —
-        // violating the liveness rule that every non-empty queue has a pending
-        // doorbell wake (docs/02 §4, docs/03 §ring/liveness).
         let was_empty = {
             let mut mailbox = self.mailbox.lock().unwrap();
             let was_empty = mailbox.is_empty();
@@ -286,6 +454,14 @@ impl CoordHandle {
         }
     }
 
+    /// Lightweight mailbox liveness probe for systemd `WatchdogSec` petting.
+    pub fn heartbeat(&self, timeout: Duration) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::Heartbeat { done: tx });
+        rx.recv_timeout(timeout)
+            .context("coordinator heartbeat timed out")
+    }
+
     pub fn settle(&self) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Settle { done: tx });
@@ -295,11 +471,62 @@ impl CoordHandle {
     pub fn status(&self) -> Result<ArrayStatus> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Status { done: tx });
-        // Infallible reply payload, so this one skips `recv_reply`; the
-        // bounded wait serves the same liveness contract (see the timeout
-        // constants above).
         rx.recv_timeout(STATUS_TIMEOUT)
             .context("coordinator not responding")
+    }
+
+    /// Full Protocol v2 [`StatusInfo`] snapshot.
+    pub fn status_info(&self) -> Result<StatusInfo> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::StatusInfo { done: tx });
+        rx.recv_timeout(STATUS_TIMEOUT)
+            .context("coordinator not responding")
+    }
+
+    /// Query events from the bounded event ring.
+    pub fn events(
+        &self,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<ArrayEvent>, u64)> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::Events {
+            since_seq,
+            limit,
+            done: tx,
+        });
+        rx.recv_timeout(STATUS_TIMEOUT)
+            .context("coordinator not responding")
+    }
+
+    /// Register a `Subscribe` stream client with the coordinator.
+    pub fn register_subscriber(&self, sub: SubscriberRegistration) {
+        self.send(CoordMsg::RegisterSubscriber { sub });
+    }
+
+    /// Unregister a disconnected `Subscribe` client.
+    pub fn unregister_subscriber(&self, id: u64) {
+        self.send(CoordMsg::UnregisterSubscriber { id });
+    }
+
+    /// Publish attached ublk vdevs and guest telemetry handles into the
+    /// coordinator (called after `attach_or_recover_vdevs`).
+    pub fn set_vdevs(
+        &self,
+        vdevs: Vec<AttachedVdevBinding>,
+        user_recovery_unavailable: bool,
+        reattached_count: usize,
+    ) {
+        self.send(CoordMsg::SetVdevs {
+            vdevs,
+            user_recovery_unavailable,
+            reattached_count,
+        });
+    }
+
+    /// Record an operational event into the coordinator's bounded ring.
+    pub fn emit_event(&self, severity: Severity, kind: EventKind) {
+        self.send(CoordMsg::EmitEvent { severity, kind });
     }
 
     /// Administratively fail the member named `disk`.
@@ -310,8 +537,7 @@ impl CoordHandle {
     }
 
     /// Replace the failed member named `disk` with a fresh backing device at
-    /// `path` and start a background rebuild. Returns once the swap is
-    /// accepted (rebuild runs on).
+    /// `path` and start a background rebuild.
     pub fn replace(&self, disk: String, path: PathBuf) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Replace {
@@ -322,22 +548,99 @@ impl CoordHandle {
         recv_reply(&rx, ADMIN_TIMEOUT, "replace")
     }
 
-    /// Rebuild the failed member named `disk` onto its own recorded device
-    /// (a self-replace; see [`CoordMsg::Reattach`]). Returns once the swap is
-    /// accepted (the full rebuild runs on).
+    /// Rebuild the failed member named `disk` onto its own recorded device.
     pub fn reattach(&self, disk: String) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Reattach { disk, done: tx });
         recv_reply(&rx, ADMIN_TIMEOUT, "reattach")
     }
 
-    /// Start a background scrub; returns once it is accepted. Poll
-    /// [`Self::status`] for progress (`scrub`) and the outcome
-    /// (`last_scrub`).
+    /// Start a background scrub (`verify_only = false`).
     pub fn scrub(&self) -> Result<()> {
+        self.scrub_or_verify(false).map(|_| ())
+    }
+
+    /// Start a background scrub (`verify_only = false`) or read-only parity
+    /// verification (`verify_only = true`), returning the structured
+    /// coordinator RPC result.
+    pub fn scrub_or_verify_rpc(&self, verify_only: bool) -> Result<Result<OpKind, CoordRpcError>> {
         let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Scrub { done: tx });
-        recv_reply(&rx, ADMIN_TIMEOUT, "scrub")
+        self.send(CoordMsg::Scrub {
+            verify_only,
+            done: tx,
+        });
+        rx.recv_timeout(ADMIN_TIMEOUT)
+            .context("coordinator did not answer scrub/verify")
+    }
+
+    /// Start a background scrub or verify sweep, collapsing errors into `anyhow`.
+    pub fn scrub_or_verify(&self, verify_only: bool) -> Result<OpKind> {
+        self.scrub_or_verify_rpc(verify_only)?
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Cooperatively pause, resume, or cancel a running background job.
+    pub fn job_control_rpc(
+        &self,
+        op: OpKind,
+        action: JobAction,
+    ) -> Result<Result<(), CoordRpcError>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::JobControl {
+            op,
+            action,
+            done: tx,
+        });
+        rx.recv_timeout(ADMIN_TIMEOUT)
+            .context("coordinator did not answer job_control")
+    }
+
+    /// Cooperatively pause, resume, or cancel a running background job.
+    pub fn job_control(&self, op: OpKind, action: JobAction) -> Result<()> {
+        self.job_control_rpc(op, action)?
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Rename the live pool online.
+    pub fn pool_rename(&self, new_name: String) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::PoolRename { new_name, done: tx });
+        recv_reply(&rx, ADMIN_TIMEOUT, "pool_rename")
+    }
+
+    /// Rename a member disk online.
+    pub fn disk_rename(&self, disk: String, new_name: String) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::DiskRename {
+            disk,
+            new_name,
+            done: tx,
+        });
+        recv_reply(&rx, ADMIN_TIMEOUT, "disk_rename")
+    }
+
+    /// Phase 1 (`Plan`) for a Ring-2 online action.
+    pub fn plan_rpc(&self, action: PlanAction) -> Result<Result<ActionPlan, CoordRpcError>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::Plan { action, done: tx });
+        rx.recv_timeout(ADMIN_TIMEOUT)
+            .context("coordinator did not answer plan")
+    }
+
+    /// Phase 2 (`Execute`) for a Ring-2 online action.
+    pub fn execute_rpc(
+        &self,
+        plan_token: String,
+        confirm: ConfirmFlags,
+    ) -> Result<Result<ExecuteOutcome, CoordRpcError>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(CoordMsg::Execute {
+            plan_token,
+            confirm,
+            done: tx,
+        });
+        rx.recv_timeout(ADMIN_TIMEOUT)
+            .context("coordinator did not answer execute")
     }
 
     pub fn shutdown(&self) {

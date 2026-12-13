@@ -1,90 +1,66 @@
 //! The mirrored-config concern, extracted from the coordinator loop into a
 //! single owner: [`ConfigManager`].
 //!
-//! It bundles the four pieces of state that together implement the array's
-//! durable identity/membership on the coordinator thread:
-//!
-//! - the config **mirror** over the live member disks, held under a
-//!   single-flight commit discipline (an updater TAKES the mirror out of its
-//!   cell, awaits the commit, and puts it back — no `RefCell` borrow is ever
-//!   held across the `.await`, which is what keeps the executor live);
-//! - the committed **document + seqno cache**, so `Status` reads are lock-free
-//!   even while the mirror is momentarily absent from its cell mid-commit;
-//! - the live mirror **fan-out set**, keyed by member GUID — every commit
-//!   re-syncs the mirror's disk list from it, so dropping a failed disk or
-//!   adopting a spare takes effect on the next write;
-//! - the member GUID → **device-path** map, for `Status` reporting.
-//!
-//! Everything here is single-threaded `RefCell` state; handlers share it as
-//! `Rc<ConfigManager>` and never leave the coordinator thread.
+//! Bundles:
+//! - the config **mirror** over the live member disks + optional host store,
+//!   serialized via `AsyncMutex` and taken out of its `RefCell` across awaits;
+//! - the committed **document + seqno cache** for lock-free `Status` reads;
+//! - the live mirror **fan-out set**, keyed by member GUID;
+//! - the member GUID → **device-path / metadata-path / inode** maps;
+//! - per-member `IoClass::Config` write-latency recording into the member's
+//!   shared `Rc<Cell<DevOsTelemetry>>`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
 
 use ferraid_common::async_mutex::AsyncMutex;
 use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::{ArrayMeta, Guid, MemberRole, MemberState};
+use ferraid_common::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode};
 use ferraid_common::meta_region::MetaGeometry;
+use ferraid_common::status::MetadataStatus;
+use ferraid_common::telemetry::IoClass;
 
 use crate::discovery::UringSlice;
 use crate::host_config::PosixHostConfigStore;
+use crate::metered_dev::DevOsTelemetry;
 use crate::uring_dev::UringDev;
 
-/// One config member as the committed document records it (identity + dev
-/// path only — live health and per-disk metrics are joined in by the status
-/// handler, which owns the core).
+/// One config member as the committed document records it (identity + layout +
+/// dev path only — live health and per-disk metrics are joined in by the
+/// status handler, which owns the core).
 pub(crate) struct ConfigMember {
     pub(crate) name: String,
     pub(crate) guid: Guid,
     pub(crate) role: MemberRole,
     pub(crate) state: MemberState,
-    /// The member's array-wide position (role-local index), derived from the
-    /// document's canonical order via `ArrayMeta::members_with_refs`.
     pub(crate) dref: DiskRef,
-    /// Device path the member was opened from (empty when unknown — e.g. a
-    /// missing failed disk served by a stand-in).
     pub(crate) dev_path: String,
+    pub(crate) slot: Option<u32>,
+    pub(crate) io_offset: u64,
 }
 
-/// The config mirror over the live member disks + optional POSIX host store,
-/// serialized across concurrent admin/reconciler tasks via [`AsyncMutex`] and
-/// taken out of its `RefCell` during the await so no borrow ever crosses a
-/// suspension point. Monomorphized (zero `dyn Trait`).
 type Mirror = ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>;
+type TelemetryMap = Rc<RefCell<BTreeMap<DiskRef, Rc<Cell<DevOsTelemetry>>>>>;
 
 pub(crate) struct ConfigManager {
-    /// Serializes concurrent commits (`ReplaceJob`, `on_fail`,
-    /// `reconcile_failed_members`) so they queue cleanly instead of colliding
-    /// with a fail-fast error.
     commit_lock: AsyncMutex,
-    /// Single-flight cell: inside `commit_lock`, the active updater TAKES the
-    /// mirror out, awaits the update, and puts it back.
     mirror: RefCell<Option<Mirror>>,
-    /// Committed document + seqno, cached for lock-free `Status` reads.
     cache: RefCell<(ArrayMeta, u64)>,
-    /// Live mirror fan-out set, keyed by member GUID. Handlers edit this (drop
-    /// a failed disk, adopt a spare); every commit re-syncs the mirror's disk
-    /// list from it.
     fanout: RefCell<BTreeMap<Guid, (UringSlice, MetaGeometry)>>,
-    /// Member GUID -> device path it was opened from, for `Status`.
     dev_paths: RefCell<BTreeMap<Guid, String>>,
-    /// Optional separate Partition 2 metadata path (kernel partition nodes in
-    /// `ParityMeta`), keyed by member GUID, for `reattach`.
     meta_paths: RefCell<BTreeMap<Guid, PathBuf>>,
-    /// Member GUID -> `(st_dev, st_ino)` of its open backing device, so
-    /// self-replace (`reattach` / replacing onto the member's own path) can
-    /// recognize our own process's `flock`.
     dev_inodes: RefCell<BTreeMap<Guid, (u64, u64)>>,
-    /// Cached `SingleOffArrayCopy` warning for lock-free `Status` while a
-    /// commit temporarily holds `mirror`.
     redundancy_warning: RefCell<Option<String>>,
-    /// `(st_dev, st_ino)` of each `OffArray` parity slot's currently-open
-    /// `<meta_dir>/intent_p{j}.img` file, used to detect self-lock ownership
-    /// when replacing a failed parity member in place.
     offarray_intent_inodes: RefCell<BTreeMap<u16, (u64, u64)>>,
+    offarray_meta_dir: Option<PathBuf>,
+    /// Optional reference to per-member OS telemetry cells so config mirror
+    /// commits record `IoClass::Config` latency and errors.
+    dev_telemetry: RefCell<Option<TelemetryMap>>,
 }
 
 impl ConfigManager {
@@ -98,6 +74,7 @@ impl ConfigManager {
         meta_paths: BTreeMap<Guid, PathBuf>,
         dev_inodes: BTreeMap<Guid, (u64, u64)>,
         redundancy_warning: Option<String>,
+        offarray_meta_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             commit_lock: AsyncMutex::new(),
@@ -109,13 +86,15 @@ impl ConfigManager {
             dev_inodes: RefCell::new(dev_inodes),
             redundancy_warning: RefCell::new(redundancy_warning),
             offarray_intent_inodes: RefCell::new(BTreeMap::new()),
+            offarray_meta_dir,
+            dev_telemetry: RefCell::new(None),
         }
     }
 
-    /// Seed the map of `OffArray` intent-file inodes owned by this coordinator
-    /// (recorded at boot so parity replace can safely reopen its own locked
-    /// `intent_p{j}.img` and re-acquire `flock` once `core.replace_disk` drops
-    /// the old handle).
+    pub(crate) fn attach_telemetry(&self, telemetry: TelemetryMap) {
+        *self.dev_telemetry.borrow_mut() = Some(telemetry);
+    }
+
     pub(crate) fn set_offarray_intent_inodes(&self, inodes: BTreeMap<u16, (u64, u64)>) {
         *self.offarray_intent_inodes.borrow_mut() = inodes;
     }
@@ -139,19 +118,30 @@ impl ConfigManager {
         }
     }
 
-    /// Commit one config edit through the mirror: queue on `commit_lock`
-    /// (`AsyncMutex`), take the mirror out of its cell, re-sync its disk
-    /// fan-out from the live set, write the next monotonic seqno via 2PC across
-    /// every active replica (disks + enabled host store), refresh the doc
-    /// cache, and put the mirror back.
-    ///
-    /// If a disk in the fan-out fails fatally mid-commit, that peer is pruned
-    /// from `fanout` and the commit retries on the remaining active replicas
-    /// with a fresh monotonic seqno — so `ReplaceJob`'s completing commit
-    /// succeeds as long as at least one config replica (disk or host store)
-    /// survives.
-    ///
-    /// No `RefCell` borrow is held across any `.await`.
+    fn record_config_io_timing(&self, guids: &[Guid], us: u64, failed_guid: Option<Guid>) {
+        let Some(ref telem_rc) = *self.dev_telemetry.borrow() else {
+            return;
+        };
+        let doc = self.cache.borrow().0.clone();
+        let telem_map = telem_rc.borrow();
+        let now = Instant::now();
+        for (m, dref) in doc.members_with_refs() {
+            if guids.contains(&m.guid)
+                && let Some(cell) = telem_map.get(&dref)
+            {
+                let mut st = cell.get();
+                st.record_write_us(IoClass::Config, us);
+                if failed_guid == Some(m.guid) {
+                    st.record_error(now);
+                }
+                cell.set(st);
+            }
+        }
+    }
+
+    /// Commit one config edit through the mirror. Prunes fatally failed member
+    /// replicas from `fanout` and retries on remaining replicas; records
+    /// `IoClass::Config` latency for every fanned-out replica.
     pub(crate) async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
         let _guard = self.commit_lock.lock().await;
         loop {
@@ -164,6 +154,7 @@ impl ConfigManager {
                 .iter()
                 .map(|(&g, (s, geom))| (g, s.clone(), *geom))
                 .collect();
+            let fanout_guids: Vec<Guid> = fanout_entries.iter().map(|(g, _, _)| *g).collect();
             if fanout_entries.is_empty() && !mirror.host().is_enabled() {
                 *self.mirror.borrow_mut() = Some(mirror);
                 return Err("config update failed: no active config replicas remain".into());
@@ -180,13 +171,16 @@ impl ConfigManager {
                 }
             }
             mirror.set_disks(disks);
+            let t0 = Instant::now();
             let res = mirror.update_reporting_failed(|m| edit(m)).await;
+            let us = t0.elapsed().as_micros() as u64;
             match res {
                 Ok(seqno) => {
                     *self.cache.borrow_mut() = (mirror.current(), seqno);
                     *self.redundancy_warning.borrow_mut() =
                         mirror.host().check_offarray_redundancy();
                     *self.mirror.borrow_mut() = Some(mirror);
+                    self.record_config_io_timing(&fanout_guids, us, None);
                     return Ok(seqno);
                 }
                 Err((Some(idx), ConfigStoreError::Dev(e))) if e.is_fatal() => {
@@ -197,10 +191,12 @@ impl ConfigManager {
                     );
                     self.fanout.borrow_mut().remove(&dead_guid);
                     *self.mirror.borrow_mut() = Some(mirror);
+                    self.record_config_io_timing(&fanout_guids, us, Some(dead_guid));
                     continue;
                 }
                 Err((_, e)) => {
                     *self.mirror.borrow_mut() = Some(mirror);
+                    self.record_config_io_timing(&fanout_guids, us, None);
                     return Err(format!("config update failed: {e}"));
                 }
             }
@@ -216,22 +212,72 @@ impl ConfigManager {
         }
     }
 
-    /// The cached committed document + seqno (what `on_status` reads).
+    /// Build structured [`MetadataStatus`] for `ArrayStatus::metadata`.
+    pub(crate) fn metadata_status(&self) -> MetadataStatus {
+        let doc = self.cache.borrow().0.clone();
+        let fanout_count = self.fanout.borrow().len();
+        match doc.metadata_mode {
+            MetadataMode::TailAll => MetadataStatus::LegacyTailAll {
+                copies: fanout_count,
+            },
+            MetadataMode::ParityMeta => {
+                let is_head = doc
+                    .members_of(MemberRole::Parity)
+                    .filter_map(|m| m.tail_geom)
+                    .any(|g| g.meta_len() <= (1 << 20));
+                let placement = if is_head {
+                    "head_960k".to_string()
+                } else {
+                    "tail_16m".to_string()
+                };
+                let host_copy = self
+                    .mirror
+                    .borrow()
+                    .as_ref()
+                    .map(|m| usize::from(m.host().is_enabled()))
+                    .unwrap_or(1);
+                MetadataStatus::ParityMeta {
+                    placement,
+                    copies: fanout_count + host_copy,
+                }
+            }
+            MetadataMode::OffArray => {
+                let meta_dir = self
+                    .offarray_meta_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let backup_paths: Vec<String> = self
+                    .mirror
+                    .borrow()
+                    .as_ref()
+                    .map(|m| {
+                        m.host()
+                            .secondary_mirrors()
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let config_copies = 1 + backup_paths.len();
+                MetadataStatus::OffArray {
+                    meta_dir,
+                    config_copies,
+                    backup_paths,
+                }
+            }
+        }
+    }
+
+    /// The cached committed document + seqno (lock-free).
     pub(crate) fn current(&self) -> (ArrayMeta, u64) {
         self.cache.borrow().clone()
     }
 
-    /// True while a config commit is actively awaiting disk IO. Lets the
-    /// best-effort tick reconciler skip redundant ticks instead of queueing
-    /// behind an already-running commit.
     pub(crate) fn commit_in_flight(&self) -> bool {
         self.mirror.borrow().is_none()
     }
 
-    /// The device path member `guid` was opened from, if one is recorded.
-    /// `None` when the member is unknown OR was assembled with a stand-in for
-    /// a missing disk (stand-ins record an empty path — there is no real
-    /// device to reopen).
     pub(crate) fn dev_path(&self, guid: Guid) -> Option<String> {
         self.dev_paths
             .borrow()
@@ -240,14 +286,10 @@ impl ConfigManager {
             .cloned()
     }
 
-    /// `(st_dev, st_ino)` recorded for `guid`, if backed by a real device.
     pub(crate) fn dev_inode(&self, guid: Guid) -> Option<(u64, u64)> {
         self.dev_inodes.borrow().get(&guid).copied()
     }
 
-    /// Resolve a `disk` spec (config member NAME first, then an unambiguous
-    /// member-GUID hex prefix of >= 8 characters) to its `DiskRef` (role-local
-    /// position), GUID and role.
     pub(crate) fn resolve(&self, spec: &str) -> Result<(DiskRef, Guid, MemberRole), String> {
         let cache = self.cache.borrow();
         let doc = &cache.0;
@@ -258,25 +300,18 @@ impl ConfigManager {
             .ok_or_else(|| format!("no such member: {spec}"))
     }
 
-    /// Drop a member from the fan-out set (a failed disk is never written
-    /// again; a replaced disk is superseded by its spare).
     pub(crate) fn drop_from_fanout(&self, guid: Guid) {
         self.fanout.borrow_mut().remove(&guid);
     }
 
-    /// Adopt a device slice into the fan-out set (a rebuilt spare taking over a slot).
     pub(crate) fn add_to_fanout(&self, guid: Guid, slice: UringSlice, geom: MetaGeometry) {
         self.fanout.borrow_mut().insert(guid, (slice, geom));
     }
 
-    /// Separate metadata partition path recorded for `guid`, if any (kernel
-    /// partition nodes in `ParityMeta`).
     pub(crate) fn meta_path(&self, guid: Guid) -> Option<PathBuf> {
         self.meta_paths.borrow().get(&guid).cloned()
     }
 
-    /// Swap a member's device-path, optional metadata-path, and inode entries
-    /// (rebuild completion: the spare's path/inode replaces the old disk's).
     pub(crate) fn replace_dev_path(
         &self,
         old: Guid,
@@ -300,11 +335,6 @@ impl ConfigManager {
         }
     }
 
-    /// Project the committed document's members onto the `Status` wire type,
-    /// attaching each member's `DiskRef` (via `ArrayMeta::members_with_refs`,
-    /// the one authority for the config-order -> role-local-position map) and
-    /// its device path (empty when unknown — e.g. a missing failed disk
-    /// served by a stand-in).
     pub(crate) fn member_statuses(&self) -> Vec<ConfigMember> {
         let cache = self.cache.borrow();
         let doc = &cache.0;
@@ -317,6 +347,8 @@ impl ConfigManager {
                 state: m.state,
                 dref,
                 dev_path: paths.get(&m.guid).cloned().unwrap_or_default(),
+                slot: m.slot,
+                io_offset: m.io_offset,
             })
             .collect()
     }
@@ -421,14 +453,12 @@ mod tests {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 None,
+                None,
             ));
             (mgr, a0.disk_guid)
         })
         .unwrap();
 
-        // Launch two concurrent commits on the same LocalExecutor; the
-        // AsyncMutex must serialize them so BOTH succeed with distinct
-        // monotonic seqnos and neither fails fast.
         let mgr_a = mgr.clone();
         let mgr_b = mgr.clone();
         let exe_inner = exe.clone();

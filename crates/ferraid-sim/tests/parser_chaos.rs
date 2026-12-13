@@ -34,7 +34,9 @@ use ferraid_common::meta_region::{
     Anchor, META_FORMAT_VERSION, META_FORMAT_VERSION_V2, MetaGeometry, probe_anchor,
 };
 use ferraid_common::rpc::{
-    ArrayState, MemberStatus, RpcRequest, RpcResponse, StatusInfo, VdevInfo,
+    ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist, MemberStatus,
+    MetadataStatus, PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
+    VdevStatus, WireRequest, WireResponse,
 };
 use ferraid_common::status::ArrayStatus;
 use ferraid_sim::testkit::drive;
@@ -892,21 +894,50 @@ fn fuzz_rpc_json_deserialization() {
     let req_samples: Vec<Vec<u8>> = vec![
         RpcRequest::Ping,
         RpcRequest::Status,
-        RpcRequest::Stop,
-        RpcRequest::Fail { disk: "d0".into() },
-        RpcRequest::Replace {
-            disk: "d0".into(),
-            path: "/dev/null".into(),
+        RpcRequest::Events {
+            since_seq: Some(0),
+            limit: Some(16),
         },
-        RpcRequest::Scrub,
-        RpcRequest::Reattach { disk: "p0".into() },
+        RpcRequest::Subscribe {
+            since_event_seq: Some(0),
+            metrics_interval_ms: Some(500),
+            status_interval_ms: Some(10_000),
+        },
+        RpcRequest::Stop {
+            force: false,
+            timeout_ms: 30_000,
+        },
+        RpcRequest::Plan {
+            action: PlanAction::DiskFail { disk: "d0".into() },
+        },
+        RpcRequest::Plan {
+            action: PlanAction::DiskReplace {
+                disk: "d0".into(),
+                new_dev: "/dev/null".into(),
+            },
+        },
+        RpcRequest::Plan {
+            action: PlanAction::DiskReattach { disk: "p0".into() },
+        },
+        RpcRequest::Execute {
+            plan_token: "aa".repeat(32),
+            confirm: ConfirmFlags::default(),
+        },
+        RpcRequest::Scrub { verify_only: false },
+        RpcRequest::Scrub { verify_only: true },
+        RpcRequest::JobControl {
+            op: ferraid_common::array::OpKind::Scrub,
+            action: JobAction::Pause,
+        },
     ]
     .into_iter()
-    .map(|r| serde_json::to_vec(&r).unwrap())
+    .map(|r| serde_json::to_vec(&WireRequest::new(r)).unwrap())
     .collect();
 
     let status_sample = StatusInfo {
         version: "0.1.0".into(),
+        pid: 1234,
+        boot_id: 99,
         uptime_secs: 42,
         status: ArrayStatus {
             array_name: "tank".into(),
@@ -925,48 +956,65 @@ fn fuzz_rpc_json_deserialization() {
                 health: DiskHealth::Healthy,
                 size_bytes: 65536,
                 metrics: DiskMetrics::default(),
+                slot: None,
+                io_offset: 0,
+                failure_reason: None,
             }],
             ops: vec![],
             last_rebuild: None,
             last_scrub: None,
+            last_verify: None,
             last_recovery: None,
             last_idle_clear: None,
             granule_size: 4096,
             region_size: 16384,
             parity_cover: 65536,
             metadata_mode: Default::default(),
+            metadata: MetadataStatus::default(),
             parity_scheme: Default::default(),
             read_only: false,
+            intent_degraded: false,
             intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
             config_redundancy_warning: None,
         },
-        vdevs: vec![VdevInfo {
+        array_totals: ArrayLiveTotals::default(),
+        disk_os: Vec::new(),
+        vdevs: vec![VdevStatus {
             name: "d0".into(),
+            dev_id: 0,
             bdev_path: "/dev/ublkb0".into(),
+            symlink_path: None,
             size_bytes: 65536,
+            mounts: Vec::new(),
+            guest_lat: LatencyHist::default(),
+            guest_rates: DiskLiveRates::default(),
         }],
-        vdev_mounts: vec!["".into()],
+        recent_events: Vec::new(),
     };
 
     let resp_samples: Vec<Vec<u8>> = vec![
         RpcResponse::Pong,
         RpcResponse::Status(status_sample),
-        RpcResponse::Stopping,
+        RpcResponse::Accepted {
+            job: Some(ferraid_common::array::OpKind::Scrub),
+        },
         RpcResponse::Ok,
         RpcResponse::Error {
+            code: RpcErrorCode::Internal,
             message: "boom".into(),
         },
     ]
     .into_iter()
-    .map(|r| serde_json::to_vec(&r).unwrap())
+    .map(|r| serde_json::to_vec(&WireResponse::new(Some(1), r)).unwrap())
     .collect();
 
     // Sanity roundtrip on every valid variant.
     for b in &req_samples {
-        assert!(serde_json::from_slice::<RpcRequest>(b).is_ok());
+        assert!(serde_json::from_slice::<WireRequest>(b).is_ok());
     }
     for b in &resp_samples {
-        assert!(serde_json::from_slice::<RpcResponse>(b).is_ok());
+        assert!(serde_json::from_slice::<WireResponse>(b).is_ok());
     }
 
     // Explicit hostile payloads: deep nesting, oversized strings, extreme numbers,
@@ -1012,6 +1060,9 @@ fn fuzz_rpc_json_deserialization() {
     for buf in &hostile {
         let _ = serde_json::from_slice::<RpcRequest>(buf);
         let _ = serde_json::from_slice::<RpcResponse>(buf);
+        let _ = serde_json::from_slice::<WireRequest>(buf);
+        let _ = serde_json::from_slice::<WireResponse>(buf);
+        let _ = serde_json::from_slice::<StreamFrame>(buf);
     }
 }
 

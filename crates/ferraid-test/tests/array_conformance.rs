@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use ferraid_common::array::{DiskHealth, OpKind};
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{MemberRole, MemberState};
-use ferraid_common::rpc::{RpcRequest, RpcResponse};
+use ferraid_common::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
 use ferraid_common::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
@@ -655,7 +655,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
     loop {
         match ipc::request(sock, &RpcRequest::Status).context("status during rebuild")? {
             RpcResponse::Status(info) => match info.status.op(OpKind::Rebuild) {
-                Some(rb) if rb.progress.cursor > 0 => return Ok(RebuildWindow::InFlight),
+                Some(rb) if rb.progress().cursor > 0 => return Ok(RebuildWindow::InFlight),
                 Some(_) => {} // accepted, no granule rebuilt yet — keep polling
                 None => {
                     // No rebuild in flight: either it completed (success
@@ -671,7 +671,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
                     }
                 }
             },
-            RpcResponse::Error { message } => anyhow::bail!("status error: {message}"),
+            RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
             other => anyhow::bail!("unexpected status reply: {other:?}"),
         }
         anyhow::ensure!(
@@ -682,13 +682,15 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
     }
 }
 
-/// Send an admin RPC that replies [`RpcResponse::Ok`] on acceptance
-/// (Fail/Replace), erroring on anything else.
-fn admin_rpc(sock: &Path, req: &RpcRequest) -> Result<()> {
-    match ipc::request(sock, req).with_context(|| format!("{req:?} rpc"))? {
-        RpcResponse::Ok => Ok(()),
-        RpcResponse::Error { message } => anyhow::bail!("{req:?} rejected: {message}"),
-        other => anyhow::bail!("unexpected reply to {req:?}: {other:?}"),
+/// Execute a Ring-2 admin action (`Plan -> Execute`), accepting `Ok` or `Accepted`.
+fn admin_plan_exec(sock: &Path, action: PlanAction) -> Result<()> {
+    match ipc::plan_and_execute(sock, action.clone(), ConfirmFlags::default())
+        .with_context(|| format!("{action:?} plan+exec"))?
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
+        RpcResponse::Error { message, .. } => anyhow::bail!("{action:?} rejected: {message}"),
+        RpcResponse::Conflict(reason) => anyhow::bail!("{action:?} conflict: {reason:?}"),
+        other => anyhow::bail!("unexpected reply to {action:?}: {other:?}"),
     }
 }
 
@@ -782,12 +784,12 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         // then replace it. The Replace RPC returns on ACCEPTANCE (the
         // ReplacementMeta row is already durably committed), the rebuild runs
         // in the background.
-        admin_rpc(sock, &RpcRequest::Fail { disk: "p0".into() }).expect("fail p0");
-        admin_rpc(
+        admin_plan_exec(sock, PlanAction::DiskFail { disk: "p0".into() }).expect("fail p0");
+        admin_plan_exec(
             sock,
-            &RpcRequest::Replace {
+            PlanAction::DiskReplace {
                 disk: "p0".into(),
-                path: spare1.to_string_lossy().into_owned(),
+                new_dev: spare1.to_string_lossy().into_owned(),
             },
         )
         .expect("replace p0 accepted");
@@ -940,12 +942,12 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
 
-        admin_rpc(sock, &RpcRequest::Fail { disk: "d1".into() }).expect("fail d1");
-        admin_rpc(
+        admin_plan_exec(sock, PlanAction::DiskFail { disk: "d1".into() }).expect("fail d1");
+        admin_plan_exec(
             sock,
-            &RpcRequest::Replace {
+            PlanAction::DiskReplace {
                 disk: "d1".into(),
-                path: spare.to_string_lossy().into_owned(),
+                new_dev: spare.to_string_lossy().into_owned(),
             },
         )
         .expect("replace d1 accepted");

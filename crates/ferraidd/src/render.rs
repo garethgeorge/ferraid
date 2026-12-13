@@ -351,7 +351,7 @@ pub(crate) fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
 
 /// Render one in-flight op line for the `operations` section.
 fn write_op(out: &mut String, op: &OpProgress, granule_size: u64, region_size: u64) {
-    let p = op.progress;
+    let p = op.progress();
     let unit_bytes = match p.unit {
         OpUnit::Granules => granule_size,
         OpUnit::Regions => region_size,
@@ -359,21 +359,33 @@ fn write_op(out: &mut String, op: &OpProgress, granule_size: u64, region_size: u
     let done_b = p.cursor.saturating_mul(unit_bytes);
     let total_b = p.total.saturating_mul(unit_bytes);
     let mut tail = String::new();
-    if op.elapsed_ms > 500 && p.cursor > 0 {
+    if op.paused {
+        tail.push_str("   [PAUSED]");
+    } else if op.rate.bytes_per_sec > 0 {
+        tail.push_str(&format!("   {}/s", human_bytes(op.rate.bytes_per_sec)));
+        if let Some(eta_ms) = op.rate.eta_ms {
+            tail.push_str(&format!("   ETA {}", human_duration_ms(eta_ms)));
+        }
+    } else if op.elapsed_ms > 500 && p.cursor > 0 {
         tail.push_str(&format!("   {}", human_rate(done_b, op.elapsed_ms)));
         let remaining = total_b.saturating_sub(done_b);
         let eta_ms = (remaining as f64 / (done_b as f64 / op.elapsed_ms as f64)) as u64;
         tail.push_str(&format!("   ETA {}", human_duration_ms(eta_ms)));
     }
-    if let Some(repaired) = op.repaired_parity
+    if let Some(repaired) = op.repaired_parity()
         && repaired > 0
     {
         tail.push_str(&format!("   ({repaired} parity repaired)"));
     }
-    if let Some(errs) = op.read_errors
+    if let Some(errs) = op.read_errors()
         && errs > 0
     {
         tail.push_str(&format!("   ({errs} read errors)"));
+    }
+    if let Some(mm) = op.mismatched_granules()
+        && mm > 0
+    {
+        tail.push_str(&format!("   ({mm} mismatches)"));
     }
     let _ = writeln!(
         out,
@@ -599,7 +611,7 @@ pub(crate) fn format_status(
         if m.health == ferraid_common::array::DiskHealth::Rebuilding
             && let Some(op) = st.op(OpKind::Rebuild)
         {
-            health.push_str(&format!(" ({}%)", op.progress.pct()));
+            health.push_str(&format!(" ({}%)", op.progress().pct()));
         }
         if m.state == ferraid_common::meta::MemberState::Failed
             && !matches!(
@@ -642,13 +654,16 @@ pub(crate) fn format_status(
             &["NAME", "SIZE", "DEVICE", "MOUNT"],
             &[Align::Left, Align::Right, Align::Left, Align::Left],
         );
-        for (i, v) in info.vdevs.iter().enumerate() {
-            let mount = info
-                .vdev_mounts
-                .get(i)
-                .filter(|m| !m.is_empty())
-                .cloned()
-                .unwrap_or_else(|| "(not mounted)".to_string());
+        for v in &info.vdevs {
+            let mount = if v.mounts.is_empty() {
+                "(not mounted)".to_string()
+            } else {
+                v.mounts
+                    .iter()
+                    .map(|m| m.mountpoint.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             t.row(vec![
                 v.name.clone(),
                 human_bytes(v.size_bytes),
@@ -858,15 +873,19 @@ mod tests {
             ops: Vec::new(),
             last_rebuild: None,
             last_scrub: None,
+            last_verify: None,
             last_recovery: None,
             last_idle_clear: None,
             granule_size: 4096,
             region_size: 16384,
             parity_cover: 1 << 20,
             metadata_mode: Default::default(),
+            metadata: Default::default(),
             parity_scheme: Default::default(),
             read_only: false,
+            intent_degraded: false,
             intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
             config_redundancy_warning: None,
         }
     }
@@ -874,10 +893,14 @@ mod tests {
     fn wrap_info(status: ArrayStatus) -> StatusInfo {
         StatusInfo {
             version: "0.1.0".into(),
+            pid: 1,
+            boot_id: 1,
             uptime_secs: 42,
             status,
+            array_totals: Default::default(),
+            disk_os: Vec::new(),
             vdevs: Vec::new(),
-            vdev_mounts: Vec::new(),
+            recent_events: Vec::new(),
         }
     }
 

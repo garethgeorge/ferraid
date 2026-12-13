@@ -17,7 +17,9 @@ use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::file_dev::FileDev;
 use ferraid_common::meta::{ArrayMeta, Guid, MetadataMode};
 use ferraid_common::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
-use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo};
+use ferraid_common::rpc::{
+    ConfirmFlags, ConflictReason, PlanAction, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
+};
 use ferraid_common::status::OpProgress;
 
 use crate::cli::{guid_short, resolve_socket, scan_dir_or_default};
@@ -37,18 +39,32 @@ use crate::render::{
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
 pub fn cmd_stop(socket: &Path) -> Result<()> {
-    match ipc::request(socket, &RpcRequest::Stop)? {
-        RpcResponse::Stopping => {
-            for _ in 0..1600 {
-                if ipc::request(socket, &RpcRequest::Ping).is_err() {
-                    println!("stopped");
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            anyhow::bail!("daemon acknowledged stop but is still running");
+    match ipc::stop_stream(socket, false, 300_000, |frame| {
+        if let StreamFrame::StopPhase { detail, .. } = frame {
+            println!("{detail}");
         }
-        other => anyhow::bail!("unexpected response: {other:?}"),
+    })? {
+        ipc::StopClientOutcome::Done { exit_code: 0, .. } => {
+            println!("stopped");
+            Ok(())
+        }
+        ipc::StopClientOutcome::Done { exit_code, message } => {
+            let msg = message.unwrap_or_else(|| format!("stop failed with exit code {exit_code}"));
+            anyhow::bail!("{msg}");
+        }
+        ipc::StopClientOutcome::Conflict(ConflictReason::MountedVdevs { vdevs }) => {
+            let mut details = Vec::new();
+            for (name, mounts) in vdevs {
+                let mpts: Vec<String> = mounts.into_iter().map(|m| m.mountpoint).collect();
+                details.push(format!("{name} ({})", mpts.join(", ")));
+            }
+            anyhow::bail!(
+                "refusing to stop pool while vdev(s) are mounted: {} (unmount first)",
+                details.join("; ")
+            );
+        }
+        ipc::StopClientOutcome::Conflict(other) => anyhow::bail!("stop conflict: {other:?}"),
+        ipc::StopClientOutcome::Error { message, .. } => anyhow::bail!("{message}"),
     }
 }
 
@@ -56,7 +72,7 @@ pub fn cmd_stop(socket: &Path) -> Result<()> {
 fn fetch_status(socket: &Path) -> Result<StatusInfo> {
     match ipc::request(socket, &RpcRequest::Status)? {
         RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
 }
@@ -69,7 +85,7 @@ fn fetch_status_watch(socket: &Path) -> Result<StatusInfo> {
     loop {
         match ipc::request(socket, &RpcRequest::Status) {
             Ok(RpcResponse::Status(info)) => return Ok(info),
-            Ok(RpcResponse::Error { message }) => anyhow::bail!("{message}"),
+            Ok(RpcResponse::Error { message, .. }) => anyhow::bail!("{message}"),
             Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
             Err(e) => {
                 if Instant::now() >= deadline {
@@ -318,13 +334,14 @@ pub fn cmd_status_offline(
 }
 
 pub fn cmd_fail(socket: &Path, disk: &str) -> Result<()> {
-    match ipc::request(
+    match ipc::plan_and_execute(
         socket,
-        &RpcRequest::Fail {
+        PlanAction::DiskFail {
             disk: disk.to_string(),
         },
+        ConfirmFlags::default(),
     )? {
-        RpcResponse::Ok => {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {
             println!("disk {disk} marked failed");
             println!(
                 "  the array is now degraded — reads reconstruct via parity; \
@@ -332,21 +349,24 @@ pub fn cmd_fail(socket: &Path, disk: &str) -> Result<()> {
             );
             Ok(())
         }
-        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
+        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
 }
 
 pub fn cmd_replace(socket: &Path, old: &str, new: &Path, no_wait: bool) -> Result<()> {
-    match ipc::request(
+    match ipc::plan_and_execute(
         socket,
-        &RpcRequest::Replace {
+        PlanAction::DiskReplace {
             disk: old.to_string(),
-            path: new.display().to_string(),
+            new_dev: new.display().to_string(),
         },
+        ConfirmFlags::default(),
     )? {
-        RpcResponse::Ok => {}
-        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
+        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
     println!("rebuild of {old} onto {} started", new.display());
@@ -354,14 +374,16 @@ pub fn cmd_replace(socket: &Path, old: &str, new: &Path, no_wait: bool) -> Resul
 }
 
 pub fn cmd_reattach(socket: &Path, disk: &str, no_wait: bool) -> Result<()> {
-    match ipc::request(
+    match ipc::plan_and_execute(
         socket,
-        &RpcRequest::Reattach {
+        PlanAction::DiskReattach {
             disk: disk.to_string(),
         },
+        ConfirmFlags::default(),
     )? {
-        RpcResponse::Ok => {}
-        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
+        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
     println!("full rebuild of {disk} onto its recorded device started");
@@ -387,11 +409,11 @@ fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
         || {
             let info = fetch_status_watch(socket)?;
             Ok((
-                info.status.op(OpKind::Rebuild).copied(),
+                info.status.op(OpKind::Rebuild).cloned(),
                 info.status.last_rebuild.clone(),
             ))
         },
-        |r: OpProgress| reporter.update(r.progress),
+        |r: OpProgress| reporter.update(r.progress()),
     );
     reporter.finish();
     let s = res?;
@@ -419,9 +441,9 @@ fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
 }
 
 pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
-    match ipc::request(socket, &RpcRequest::Scrub)? {
-        RpcResponse::Ok => {}
-        RpcResponse::Error { message } => anyhow::bail!("{message}"),
+    match ipc::request(socket, &RpcRequest::Scrub { verify_only: false })? {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
     println!("scrub started");
@@ -440,11 +462,11 @@ pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
         || {
             let info = fetch_status_watch(socket)?;
             Ok((
-                info.status.op(OpKind::Scrub).copied(),
+                info.status.op(OpKind::Scrub).cloned(),
                 info.status.last_scrub.clone(),
             ))
         },
-        |s: OpProgress| reporter.update(s.progress),
+        |s: OpProgress| reporter.update(s.progress()),
     );
     reporter.finish();
     let summary = res?;

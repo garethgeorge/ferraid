@@ -1,25 +1,32 @@
 //! `start`: assemble the pool (by scan or explicit devices across `TailAll`,
-//! `ParityMeta`, and `OffArray`), bring the RPC server up IMMEDIATELY
-//! (status/ping answer while crash recovery — possibly a multi-hour initial
-//! sync — is still running), then create the vdevs and serve until a signal or
-//! a `stop` request arrives.
+//! `ParityMeta`, and `OffArray`), bring the Protocol v2 `smol` RPC server up
+//! IMMEDIATELY (status/ping/events/subscribe answer while crash recovery —
+//! possibly a multi-hour initial sync — is still running), then create/recover
+//! the ublk vdevs and serve until a signal or a mount-aware phased `stop`
+//! request arrives.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use ferraid_common::array::{OffArrayIntentErrorPolicy, OpKind};
 use ferraid_common::meta::MetadataMode;
-use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo, VdevInfo};
-use ferraid_common::status::ArrayStatus;
+use ferraid_common::rpc::{
+    ConflictReason, RpcErrorCode, RpcRequest, RpcResponse, StopPhaseKind, StreamFrame,
+};
 
 use crate::cli::{default_socket, locate_pool_devices};
-use crate::coordinator::StartOptions;
+use crate::coordinator::{
+    CoordHandle, CoordRpcError, ExecuteOutcome, StartOptions, SubscriberQueue,
+    SubscriberRegistration,
+};
 use crate::discovery::ScanDirs;
 use crate::discovery::identity_bind::BindPolicy;
 use crate::host_config::{host_pools_dir, scan_host_configs};
+use crate::ipc::{HandlerAction, IpcHandler};
+use crate::peer_auth::{GroupPolicy, PeerAuth};
 use crate::pool_create::resolve_mirror_on_data_path;
 use crate::{array_target, coordinator, ipc};
 
@@ -41,25 +48,14 @@ pub struct StartCmdArgs {
     pub offarray_policy: OffArrayIntentErrorPolicy,
 }
 
-/// Count of INT/TERM signals received. The first begins a clean stop; the
-/// handler prints an acknowledgment for every one, and once the count reaches
-/// [`FORCE_QUIT_AFTER`] it force-exits — so a stop wedged on a dead member's
-/// IO (the two unbounded joins in `ArrayHandle::stop`) can always be killed
-/// from the same terminal without a separate `kill -9`.
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Repeated INT/TERM presses that force an immediate `_exit`. The first press
-/// starts the graceful stop; this many *total* presses hard-exit.
 const FORCE_QUIT_AFTER: usize = 3;
 
-/// True once at least one INT/TERM has been received (the graceful-stop flag).
 fn signalled() -> bool {
     SIGNAL_COUNT.load(Ordering::Relaxed) > 0
 }
 
 extern "C" fn on_signal(_sig: libc::c_int) {
-    // Async-signal-safe only: an atomic add, `write(2)` of a static string,
-    // and `_exit(2)`. No allocation, no locks, no `println!`.
     let n = SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     let msg: &[u8] = if n == 1 {
         b"\nreceived signal; stopping cleanly (press Ctrl-C again to force-quit)...\n"
@@ -77,52 +73,12 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 }
 
 fn install_signal_handlers() {
-    // Safety: installing an async-signal-safe handler (atomic add + write +
-    // _exit only).
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 }
 
-/// Best-effort mountpoint per vdev from /proc/self/mounts (matched by the
-/// device path; empty string = not mounted).
-fn vdev_mountpoints(vdevs: &[VdevInfo]) -> Vec<String> {
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    vdevs
-        .iter()
-        .map(|v| {
-            mounts
-                .lines()
-                .find_map(|line| {
-                    let mut it = line.split_whitespace();
-                    let dev = it.next()?;
-                    let mnt = it.next()?;
-                    (dev == v.bdev_path).then(|| mnt.to_string())
-                })
-                .unwrap_or_default()
-        })
-        .collect()
-}
-
-/// Wrap the shared [`ArrayStatus`] document in the wire `StatusInfo`,
-/// adding the process/OS facts only this daemon knows: its version and
-/// uptime, the published vdev list (empty while recovery still runs — the
-/// ublk devices are created only afterwards), and the vdevs' best-effort
-/// mountpoints.
-fn status_info(status: ArrayStatus, vdevs: &[VdevInfo], uptime_secs: u64) -> StatusInfo {
-    StatusInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        uptime_secs,
-        status,
-        vdev_mounts: vdev_mountpoints(vdevs),
-        vdevs: vdevs.to_vec(),
-    }
-}
-
-/// Stop a coordinator whose vdevs were never created (recovery still
-/// running or failed): no settle — the dirty regions stay marked and the
-/// next start's recovery redoes them.
 fn abort_boot(boot: coordinator::CoordinatorBoot) {
     boot.handle.shutdown();
     match boot.join.join() {
@@ -132,11 +88,154 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
     }
 }
 
+fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
+    match err {
+        CoordRpcError::Conflict(reason) => RpcResponse::Conflict(reason),
+        CoordRpcError::Error { code, message } => RpcResponse::Error { code, message },
+    }
+}
+
+struct PoolIpcHandler {
+    coord: CoordHandle,
+    stop_requested: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
+    next_sub_id: AtomicU64,
+}
+
+impl PoolIpcHandler {
+    fn broadcast_stop_frame(
+        streams: &Mutex<Vec<smol::channel::Sender<StreamFrame>>>,
+        frame: StreamFrame,
+    ) {
+        let mut guard = streams.lock().unwrap();
+        guard.retain(|tx| tx.send_blocking(frame.clone()).is_ok());
+    }
+
+    fn close_stop_streams(streams: &Mutex<Vec<smol::channel::Sender<StreamFrame>>>) {
+        streams.lock().unwrap().clear();
+    }
+}
+
+impl IpcHandler for PoolIpcHandler {
+    fn handle(&self, _peer: PeerAuth, req: RpcRequest) -> HandlerAction {
+        match req {
+            RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
+            RpcRequest::Stop { force, .. } => {
+                if !force && let Ok(info) = self.coord.status_info() {
+                    let mounted: Vec<_> = info
+                        .vdevs
+                        .into_iter()
+                        .filter(|v| !v.mounts.is_empty())
+                        .map(|v| (v.name, v.mounts))
+                        .collect();
+                    if !mounted.is_empty() {
+                        return HandlerAction::Reply(RpcResponse::Conflict(
+                            ConflictReason::MountedVdevs { vdevs: mounted },
+                        ));
+                    }
+                }
+                let (tx, rx) = smol::channel::bounded(16);
+                self.stop_streams.lock().unwrap().push(tx);
+                self.stop_requested.store(true, Ordering::Release);
+                self.stopping.store(true, Ordering::Release);
+                HandlerAction::StopStream { rx }
+            }
+            _ if self.stopping.load(Ordering::Acquire) => {
+                HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::InvalidState,
+                    message: "daemon is stopping".into(),
+                })
+            }
+            RpcRequest::Status => match self.coord.status_info() {
+                Ok(info) => HandlerAction::Reply(RpcResponse::Status(info)),
+                Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    message: format!("{e:#}"),
+                }),
+            },
+            RpcRequest::Events { since_seq, limit } => match self.coord.events(since_seq, limit) {
+                Ok((events, latest_seq)) => {
+                    HandlerAction::Reply(RpcResponse::Events { events, latest_seq })
+                }
+                Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    message: format!("{e:#}"),
+                }),
+            },
+            RpcRequest::Subscribe {
+                since_event_seq,
+                metrics_interval_ms,
+                status_interval_ms,
+            } => {
+                let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let queue = SubscriberQueue::new();
+                self.coord.register_subscriber(SubscriberRegistration {
+                    id: sub_id,
+                    since_event_seq,
+                    metrics_interval_ms,
+                    status_interval_ms,
+                    queue: queue.clone(),
+                });
+                HandlerAction::Stream { sub_id, queue }
+            }
+            RpcRequest::Scrub { verify_only } => {
+                match self.coord.scrub_or_verify_rpc(verify_only) {
+                    Ok(Ok(op)) => HandlerAction::Reply(RpcResponse::Accepted { job: Some(op) }),
+                    Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
+                    Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                        code: RpcErrorCode::Internal,
+                        message: format!("{e:#}"),
+                    }),
+                }
+            }
+            RpcRequest::JobControl { op, action } => match self.coord.job_control_rpc(op, action) {
+                Ok(Ok(())) => HandlerAction::Reply(RpcResponse::Ok),
+                Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
+                Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    message: format!("{e:#}"),
+                }),
+            },
+            RpcRequest::Plan { action } => match self.coord.plan_rpc(action) {
+                Ok(Ok(plan)) => HandlerAction::Reply(RpcResponse::Plan(plan)),
+                Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
+                Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    message: format!("{e:#}"),
+                }),
+            },
+            RpcRequest::Execute {
+                plan_token,
+                confirm,
+            } => match self.coord.execute_rpc(plan_token, confirm) {
+                Ok(Ok(ExecuteOutcome::Ok)) => HandlerAction::Reply(RpcResponse::Ok),
+                Ok(Ok(ExecuteOutcome::Accepted { job })) => {
+                    HandlerAction::Reply(RpcResponse::Accepted { job })
+                }
+                Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
+                Err(e) => HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    message: format!("{e:#}"),
+                }),
+            },
+            RpcRequest::ScanSystem | RpcRequest::StartPool { .. } => {
+                HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::InvalidRequest,
+                    message: "Ring-3 host operations are only supported on admin.sock".into(),
+                })
+            }
+        }
+    }
+
+    fn on_unsubscribe(&self, sub_id: u64) {
+        self.coord.unregister_subscriber(sub_id);
+    }
+}
+
 pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
     let pool = args.pool.as_str();
 
-    // Refuse a SECOND daemon for a pool that is already being served BEFORE
-    // opening any disk.
     let extra: Vec<&Path> = args.socket.as_deref().into_iter().collect();
     if let Some(sock) = crate::pool_admin::pool_daemon_running(pool, &extra) {
         anyhow::bail!(
@@ -146,9 +245,6 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
         );
     }
 
-    // Check host configs so v2 pools (`ParityMeta` / `OffArray`) can resolve
-    // their GUID (for `--config-mirror-on-data`) and scan without dropping
-    // zero-touch data disks.
     let host_base = host_pools_dir(args.host_config_dir.as_deref());
     let matched_host = scan_host_configs(&host_base)
         .into_iter()
@@ -169,9 +265,6 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
         .as_ref()
         .is_some_and(|env| env.meta.metadata_mode != MetadataMode::TailAll)
     {
-        // v2 pool (`ParityMeta` or `OffArray`): let `assemble_with_options`
-        // scan all candidate devices (both anchored parity P2s and zero-touch
-        // data/parity disks) using `scan_dirs` or default udev dirs.
         let sdirs = args.scan_dir.map(|d| ScanDirs {
             by_id: Some(d),
             by_partuuid: None,
@@ -179,7 +272,6 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
         });
         (Vec::new(), sdirs)
     } else {
-        // Legacy `TailAll` or foreign anchored pool discovered via scan_dir.
         let located = locate_pool_devices(pool, &[], args.scan_dir.clone())?;
         let sdirs = args.scan_dir.map(|d| ScanDirs {
             by_id: Some(d),
@@ -206,6 +298,7 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
         scan_dirs,
         offarray_policy: args.offarray_policy,
         clean_flag_only: args.clean_flag_only,
+        ..Default::default()
     };
 
     let boot = coordinator::spawn_with_options(devices, start_opts)?;
@@ -221,73 +314,28 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
     install_signal_handlers();
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
-    let vdev_infos: Arc<Mutex<Vec<VdevInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
-    let daemon_started = std::time::Instant::now();
-    let server = {
-        let coord = boot.handle.clone();
-        let stop = stop_requested.clone();
-        let stopping = stopping.clone();
-        let vdev_infos = vdev_infos.clone();
-        ipc::serve(&socket, move |req| match req {
-            RpcRequest::Ping => RpcResponse::Pong,
-            RpcRequest::Stop => {
-                stop.store(true, Ordering::Release);
-                stopping.store(true, Ordering::Release);
-                RpcResponse::Stopping
-            }
-            _ if stopping.load(Ordering::Acquire) => RpcResponse::Error {
-                message: "daemon is stopping".into(),
-            },
-            RpcRequest::Status => match coord.status() {
-                Ok(status) => {
-                    let vdevs = vdev_infos.lock().unwrap().clone();
-                    RpcResponse::Status(status_info(
-                        status,
-                        &vdevs,
-                        daemon_started.elapsed().as_secs(),
-                    ))
-                }
-                Err(e) => RpcResponse::Error {
-                    message: format!("{e:#}"),
-                },
-            },
-            RpcRequest::Fail { disk } => match coord.fail(disk) {
-                Ok(()) => RpcResponse::Ok,
-                Err(e) => RpcResponse::Error {
-                    message: format!("{e:#}"),
-                },
-            },
-            RpcRequest::Replace { disk, path } => match coord.replace(disk, PathBuf::from(&path)) {
-                Ok(()) => RpcResponse::Ok,
-                Err(e) => RpcResponse::Error {
-                    message: format!("{e:#}"),
-                },
-            },
-            RpcRequest::Reattach { disk } => match coord.reattach(disk) {
-                Ok(()) => RpcResponse::Ok,
-                Err(e) => RpcResponse::Error {
-                    message: format!("{e:#}"),
-                },
-            },
-            RpcRequest::Scrub => match coord.scrub() {
-                Ok(()) => RpcResponse::Ok,
-                Err(e) => RpcResponse::Error {
-                    message: format!("{e:#}"),
-                },
-            },
-        })?
-    };
+    let server = ipc::serve_v2(
+        &socket,
+        GroupPolicy::from_system(),
+        PoolIpcHandler {
+            coord: boot.handle.clone(),
+            stop_requested: stop_requested.clone(),
+            stopping: stopping.clone(),
+            stop_streams: stop_streams.clone(),
+            next_sub_id: AtomicU64::new(0),
+        },
+    )?;
     println!("control socket: {}", socket.display());
 
     if let Ok(snap) = boot.handle.status()
         && let Some(op) = snap.op(OpKind::Recovery)
     {
-        let extent = if op.progress.total > 0 {
-            format!(
-                "{}/{} regions to sync",
-                op.progress.cursor, op.progress.total
-            )
+        let p = op.progress();
+        let extent = if p.total > 0 {
+            format!("{}/{} regions to sync", p.cursor, p.total)
         } else {
             "sizing the dirty-region work list".to_string()
         };
@@ -319,7 +367,31 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
                     }
                     println!("stopping during recovery...");
                     stopping.store(true, Ordering::Release);
+                    PoolIpcHandler::broadcast_stop_frame(
+                        &stop_streams,
+                        StreamFrame::StopPhase {
+                            phase: StopPhaseKind::SyncingMetadata,
+                            detail: "stopping coordinator during recovery".into(),
+                        },
+                    );
                     abort_boot(boot);
+                    PoolIpcHandler::broadcast_stop_frame(
+                        &stop_streams,
+                        StreamFrame::StopPhase {
+                            phase: StopPhaseKind::Complete,
+                            detail: "stopped cleanly during recovery".into(),
+                        },
+                    );
+                    PoolIpcHandler::broadcast_stop_frame(
+                        &stop_streams,
+                        StreamFrame::Done {
+                            exit_code: 0,
+                            message: Some(
+                                "stopped cleanly (recovery resumes on next start)".into(),
+                            ),
+                        },
+                    );
+                    PoolIpcHandler::close_stop_streams(&stop_streams);
                     server.shutdown()?;
                     let _ = std::fs::remove_file(&socket);
                     println!("stopped cleanly (recovery resumes on the next start)");
@@ -332,7 +404,7 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
                         .get_or_insert_with(|| {
                             crate::render::ProgressReporter::new("recovering", snap.region_size)
                         })
-                        .update(op.progress);
+                        .update(op.progress());
                 }
             }
         }
@@ -378,23 +450,47 @@ pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
             println!("WARNING: {warn}");
         }
     }
-    *vdev_infos.lock().unwrap() = handle
-        .vdevs()
-        .iter()
-        .map(|v| VdevInfo {
-            name: v.name.clone(),
-            bdev_path: v.bdev_path.display().to_string(),
-            size_bytes: v.size_bytes,
-        })
-        .collect();
 
     while !signalled() && !stop_requested.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(200));
     }
 
     println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
     stopping.store(true, Ordering::Release);
-    let stop_res = handle.stop();
+
+    // Keep `pool.sock` open through the entire teardown so phased `Stop`
+    // clients receive every `StopPhase` frame and final `Done` before EOF.
+    let stop_res = handle.stop_with_phases(|phase, detail| {
+        PoolIpcHandler::broadcast_stop_frame(
+            &stop_streams,
+            StreamFrame::StopPhase {
+                phase,
+                detail: detail.to_string(),
+            },
+        );
+    });
+    match &stop_res {
+        Ok(()) => {
+            PoolIpcHandler::broadcast_stop_frame(
+                &stop_streams,
+                StreamFrame::Done {
+                    exit_code: 0,
+                    message: Some("stopped cleanly".into()),
+                },
+            );
+        }
+        Err(e) => {
+            PoolIpcHandler::broadcast_stop_frame(
+                &stop_streams,
+                StreamFrame::Done {
+                    exit_code: 1,
+                    message: Some(format!("{e:#}")),
+                },
+            );
+        }
+    }
+    PoolIpcHandler::close_stop_streams(&stop_streams);
+
     let srv_res = server.shutdown();
     let _ = std::fs::remove_file(&socket);
     stop_res?;

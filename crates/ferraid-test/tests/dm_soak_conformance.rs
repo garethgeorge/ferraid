@@ -800,18 +800,34 @@ fn rpc(sock: &Path, req: &RpcRequest) -> Result<RpcResponse, String> {
     ipc::request(sock, req).map_err(|e| format!("{req:?} rpc failed: {e:#}"))
 }
 
-fn rpc_admin_ok(sock: &Path, req: &RpcRequest) -> Result<(), String> {
-    match rpc(sock, req)? {
-        RpcResponse::Ok => Ok(()),
-        RpcResponse::Error { message } => Err(format!("{req:?} rejected: {message}")),
-        other => Err(format!("unexpected reply to {req:?}: {other:?}")),
+fn rpc_plan_exec_ok(sock: &Path, action: ferraid_common::rpc::PlanAction) -> Result<(), String> {
+    match ipc::plan_and_execute(
+        sock,
+        action.clone(),
+        ferraid_common::rpc::ConfirmFlags::default(),
+    )
+    .map_err(|e| format!("{action:?} plan+exec failed: {e:#}"))?
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
+        RpcResponse::Error { message, .. } => Err(format!("{action:?} rejected: {message}")),
+        RpcResponse::Conflict(reason) => Err(format!("{action:?} conflict: {reason:?}")),
+        other => Err(format!("unexpected reply to {action:?}: {other:?}")),
+    }
+}
+
+fn rpc_stop_clean(sock: &Path) -> Result<(), String> {
+    match ipc::stop_stream(sock, false, 60_000, |_| {})
+        .map_err(|e| format!("stop rpc failed: {e:#}"))?
+    {
+        ipc::StopClientOutcome::Done { exit_code: 0, .. } => Ok(()),
+        other => Err(format!("stop must finish cleanly, got {other:?}")),
     }
 }
 
 fn rpc_status(sock: &Path) -> Result<StatusInfo, String> {
     match rpc(sock, &RpcRequest::Status)? {
         RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message } => Err(format!("status error: {message}")),
+        RpcResponse::Error { message, .. } => Err(format!("status error: {message}")),
         other => Err(format!("unexpected status reply: {other:?}")),
     }
 }
@@ -1351,9 +1367,9 @@ impl Driver<'_> {
     fn scrub_assert_zero(&self, why: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
-            match rpc(&self.socket, &RpcRequest::Scrub)? {
-                RpcResponse::Ok => break,
-                RpcResponse::Error { message } if message.contains("recover") => {
+            match rpc(&self.socket, &RpcRequest::Scrub { verify_only: false })? {
+                RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
+                RpcResponse::Error { message, .. } if message.contains("recover") => {
                     if Instant::now() >= deadline {
                         return Err(format!(
                             "scrub never accepted (still recovering): {message}"
@@ -1361,7 +1377,11 @@ impl Driver<'_> {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                other => return Err(format!("scrub kick-off must reply Ok, got {other:?}")),
+                other => {
+                    return Err(format!(
+                        "scrub kick-off must reply Accepted/Ok, got {other:?}"
+                    ));
+                }
             }
         }
         wait_status(
@@ -1575,9 +1595,9 @@ impl Driver<'_> {
     fn reattach_with_retry(&self, name: &str) -> Result<(), String> {
         let mut last = String::new();
         for attempt in 0..4 {
-            match rpc_admin_ok(
+            match rpc_plan_exec_ok(
                 &self.socket,
-                &RpcRequest::Reattach {
+                ferraid_common::rpc::PlanAction::DiskReattach {
                     disk: name.to_string(),
                 },
             ) {
@@ -1619,7 +1639,10 @@ impl Driver<'_> {
             m.members[i].name.clone()
         };
         self.quiesce_member(&name);
-        rpc_admin_ok(&self.socket, &RpcRequest::Fail { disk: name.clone() })?;
+        rpc_plan_exec_ok(
+            &self.socket,
+            ferraid_common::rpc::PlanAction::DiskFail { disk: name.clone() },
+        )?;
         self.tr(format!(
             "admin fail {name} (writes quiesced on it; survivors hammering)"
         ));
@@ -1640,11 +1663,11 @@ impl Driver<'_> {
                 .join(format!("spare_{}_{}.img", name, self.spare_counter));
             create_sized_file(&spare, data_backing_len(DATA_USABLE))
                 .map_err(|e| format!("create spare: {e:#}"))?;
-            rpc_admin_ok(
+            rpc_plan_exec_ok(
                 &self.socket,
-                &RpcRequest::Replace {
+                ferraid_common::rpc::PlanAction::DiskReplace {
                     disk: name.clone(),
-                    path: spare.to_string_lossy().into_owned(),
+                    new_dev: spare.to_string_lossy().into_owned(),
                 },
             )?;
             {
@@ -1758,10 +1781,7 @@ impl Driver<'_> {
     fn op_clean_restart(&mut self) -> Result<(), String> {
         self.wait_healthy(Duration::from_secs(180))?;
         self.pause_workers()?; // park path fsyncs -> floors = exact
-        match rpc(&self.socket, &RpcRequest::Stop)? {
-            RpcResponse::Stopping => {}
-            other => return Err(format!("stop must reply Stopping, got {other:?}")),
-        }
+        rpc_stop_clean(&self.socket)?;
         let d = self
             .daemon
             .take()
@@ -1807,10 +1827,7 @@ impl Driver<'_> {
         if !have_d3 {
             // ---- offline ADD -------------------------------------------
             self.pause_workers()?;
-            match rpc(&self.socket, &RpcRequest::Stop)? {
-                RpcResponse::Stopping => {}
-                other => return Err(format!("stop must reply Stopping, got {other:?}")),
-            }
+            rpc_stop_clean(&self.socket)?;
             let d = self
                 .daemon
                 .take()
@@ -1855,13 +1872,13 @@ impl Driver<'_> {
         } else {
             // ---- offline REMOVE (a data member must be failed first) ----
             self.quiesce_member("d3");
-            rpc_admin_ok(&self.socket, &RpcRequest::Fail { disk: "d3".into() })?;
+            rpc_plan_exec_ok(
+                &self.socket,
+                ferraid_common::rpc::PlanAction::DiskFail { disk: "d3".into() },
+            )?;
             self.tr("admin fail d3 (prerequisite for offline remove)".into());
             self.pause_workers()?;
-            match rpc(&self.socket, &RpcRequest::Stop)? {
-                RpcResponse::Stopping => {}
-                other => return Err(format!("stop must reply Stopping, got {other:?}")),
-            }
+            rpc_stop_clean(&self.socket)?;
             let d = self
                 .daemon
                 .take()
@@ -1980,10 +1997,7 @@ impl Driver<'_> {
         self.scrub_assert_zero("final scrub")?;
         self.pause_workers()?;
         self.verify_all_lanes(false, "final")?;
-        match rpc(&self.socket, &RpcRequest::Stop)? {
-            RpcResponse::Stopping => {}
-            other => return Err(format!("final stop must reply Stopping, got {other:?}")),
-        }
+        rpc_stop_clean(&self.socket)?;
         if let Some(d) = self.daemon.take() {
             d.wait_exit(Duration::from_secs(60))?;
         }

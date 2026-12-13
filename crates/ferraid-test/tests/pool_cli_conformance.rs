@@ -282,13 +282,17 @@ fn pool_cli_end_to_end() {
         // its initial sync, so retry a "recovering" rejection.
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            match ipc::request(&conv_sock, &RpcRequest::Scrub).expect("scrub rpc") {
-                RpcResponse::Ok => break,
-                RpcResponse::Error { message } if message.contains("recovering") => {
+            match ipc::request(&conv_sock, &RpcRequest::Scrub { verify_only: false })
+                .expect("scrub rpc")
+            {
+                RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
+                RpcResponse::Error { message, .. } if message.contains("recovering") => {
                     assert!(Instant::now() < deadline, "array never finished recovering");
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                other => panic!("scrub must reply Ok (or a recovering error), got {other:?}"),
+                other => {
+                    panic!("scrub must reply Accepted/Ok (or a recovering error), got {other:?}")
+                }
             }
         }
         // Poll until the scrub finishes (tolerate it finishing between
@@ -301,9 +305,10 @@ fn pool_cli_end_to_end() {
                 RpcResponse::Status(info) => {
                     if let Some(s) = info.status.op(OpKind::Scrub) {
                         // The typed op carries its unit and total.
-                        assert_eq!(s.progress.unit, OpUnit::Granules);
+                        assert_eq!(s.progress().unit, OpUnit::Granules);
                         assert_eq!(
-                            s.progress.total, expected_granules,
+                            s.progress().total,
+                            expected_granules,
                             "scrub op must cover the whole parity extent: {:?}",
                             info.status.ops
                         );
@@ -452,7 +457,7 @@ fn pool_cli_end_to_end() {
                                 }
                             }
                         }
-                        Ok(RpcResponse::Error { message }) => {
+                        Ok(RpcResponse::Error { message, .. }) => {
                             errors.push(format!("status error response: {message}"))
                         }
                         Ok(other) => errors.push(format!("unexpected status reply: {other:?}")),
@@ -1467,7 +1472,7 @@ fn wait_for_status(
         match ipc::request(sock, &RpcRequest::Status)? {
             RpcResponse::Status(info) if pred(&info) => return Ok(()),
             RpcResponse::Status(_) => {}
-            RpcResponse::Error { message } => anyhow::bail!("status error: {message}"),
+            RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
             other => anyhow::bail!("unexpected status reply: {other:?}"),
         }
         anyhow::ensure!(Instant::now() < deadline, "status predicate never held");

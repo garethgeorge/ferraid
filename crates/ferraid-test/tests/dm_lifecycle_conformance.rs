@@ -199,9 +199,9 @@ impl DaemonChild {
 
     /// Clean stop via RPC, then reap the process (bounded).
     fn stop(mut self, socket: &Path) -> Result<()> {
-        match ipc::request(socket, &RpcRequest::Stop).context("stop rpc")? {
-            RpcResponse::Stopping => {}
-            other => anyhow::bail!("stop must reply Stopping, got {other:?}"),
+        match ipc::stop_stream(socket, false, 60_000, |_| {}).context("stop rpc")? {
+            ipc::StopClientOutcome::Done { exit_code: 0, .. } => {}
+            other => anyhow::bail!("stop must finish cleanly, got {other:?}"),
         }
         self.wait_exit(Duration::from_secs(60))
     }
@@ -328,7 +328,7 @@ fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<()> {
 fn rpc_status(sock: &Path) -> Result<StatusInfo> {
     match ipc::request(sock, &RpcRequest::Status).context("status rpc")? {
         RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message } => anyhow::bail!("status error: {message}"),
+        RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
         other => anyhow::bail!("unexpected status reply: {other:?}"),
     }
 }
@@ -362,13 +362,13 @@ fn wait_status(
 fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        match ipc::request(sock, &RpcRequest::Scrub).context("scrub rpc")? {
-            RpcResponse::Ok => break,
-            RpcResponse::Error { message } if message.contains("recover") => {
+        match ipc::request(sock, &RpcRequest::Scrub { verify_only: false }).context("scrub rpc")? {
+            RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
+            RpcResponse::Error { message, .. } if message.contains("recover") => {
                 anyhow::ensure!(Instant::now() < deadline, "scrub never accepted: {message}");
                 std::thread::sleep(Duration::from_millis(200));
             }
-            other => anyhow::bail!("scrub kick-off must reply Ok, got {other:?}"),
+            other => anyhow::bail!("scrub kick-off must reply Accepted/Ok, got {other:?}"),
         }
     }
     wait_status(sock, "scrub completion", Duration::from_secs(300), |i| {
@@ -660,7 +660,7 @@ fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
         i.status.state == ArrayState::Recovering
             && i.status
                 .op(OpKind::Recovery)
-                .is_some_and(|o| o.progress.cursor > 0)
+                .is_some_and(|o| o.progress().cursor > 0)
     })
     .map(|_| ())
 }
@@ -783,9 +783,9 @@ fn dm_kill9_during_initial_recovery() {
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
         log::info!("stop mid parity resync");
-        match ipc::request(&socket, &RpcRequest::Stop).expect("stop rpc") {
-            RpcResponse::Stopping => {}
-            other => panic!("stop must reply Stopping, got {other:?}"),
+        match ipc::stop_stream(&socket, false, 60_000, |_| {}).expect("stop rpc") {
+            ipc::StopClientOutcome::Done { exit_code: 0, .. } => {}
+            other => panic!("stop must finish cleanly, got {other:?}"),
         }
         rec.wait_exit(Duration::from_secs(60))
             .expect("daemon aborts recovery and exits cleanly");

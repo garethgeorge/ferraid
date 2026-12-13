@@ -1,156 +1,307 @@
-//! One reusable bookkeeping cell for a class of background work, plus the
-//! scrub-job plumbing built on it.
+//! Reusable bookkeeping cell for background work (`Recovery`, `Rebuild`,
+//! `Scrub`, `Verify`, `IdleClear`), plus the cooperative `Cancel`/`Pause`
+//! tokens, 8-sample [`RateWindow`] tracking, and scrub/verify drivers
+//! (Design 02 §5.4).
 //!
-//! Several coordinator concerns share the exact same shape — "at most one of
-//! these runs at a time; here is its in-flight progress for `Status`; here is
-//! the outcome of the last completed run". [`BackgroundJob`] captures that
-//! shape once and, crucially, encodes the two correctness-sensitive orderings
-//! the scrub path documented inline:
-//!
-//! 1. **Acceptance before reply.** A caller publishes "started" progress
-//!    ([`publish`](BackgroundJob::publish)) BEFORE it sends the acceptance
-//!    reply, so a `Status` poll that races the acceptance never sees an
-//!    accepted job as absent.
-//! 2. **Outcome before progress clears.** [`finish`](BackgroundJob::finish)
-//!    records the outcome into `last` FIRST, then clears progress, then clears
-//!    the running flag — so "progress gone" always implies "outcome visible".
-//!    `finish(None)` deliberately overwrites any stale outcome with `None` (a
-//!    failed scrub must not leave the previous success visible as its result).
-//!
-//! Progress is the core's own typed [`Progress`] value (kind + unit + cursor)
-//! published verbatim from each step's report — the daemon never re-derives
-//! or re-tuples it. The cell (rather than reading the core getters directly
-//! in `Status`) exists for one reason: the final `*_step` clears the core's
-//! RAM state BEFORE the driver records the outcome, and this cell's `finish`
-//! ordering is what keeps that window invisible to pollers.
+//! Preserves the two load-bearing publication orderings:
+//! 1. **Acceptance before reply:** call [`publish_snapshot`] BEFORE replying
+//!    acceptance so a racing `Status` never sees an accepted job as absent.
+//! 2. **Outcome before progress clears:** [`finish`] records `last` FIRST,
+//!    then clears the in-flight snapshot and running flag so "progress gone"
+//!    always implies "outcome visible".
 
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use ferraid_common::array::{ArrayError, Progress, ScrubReport};
+use ferraid_common::array::{ArrayError, ScrubReport, VerifyReport};
+use ferraid_common::status::{LiveJobSnapshot, OpProgress};
+use ferraid_common::telemetry::RateWindow;
 
 use super::Core;
 
-/// Bookkeeping for one class of background work: an at-most-one-running flag,
-/// its in-flight typed [`Progress`] for `Status`, and the last completed
-/// outcome.
+/// Cooperative single-threaded `Cancel` / `Pause` / `Resume` control tokens.
 ///
-/// The two orderings every user must respect are baked into the methods (see
-/// the module docs): [`publish`](Self::publish) the "started" progress before
-/// replying acceptance, and let [`finish`](Self::finish) record the outcome
-/// before it clears progress. All fields are single-threaded `Cell`/`RefCell`;
-/// no method awaits, so callers hold no borrow across a suspension point.
+/// Checked strictly between `*_step()` batches (never while holding a stripe
+/// lock). Pausing parks the driver future on a single `Cell<Option<Waker>>`
+/// until resumed, cancelled, or shut down.
+pub(crate) struct JobControlTokens {
+    cancelled: Cell<bool>,
+    paused: Cell<bool>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl JobControlTokens {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancelled: Cell::new(false),
+            paused: Cell::new(false),
+            waker: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.cancelled.set(false);
+        self.paused.set(false);
+        let _ = self.waker.take();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    pub(crate) fn request_cancel(&self) {
+        self.cancelled.set(true);
+        self.paused.set(false);
+        self.wake();
+    }
+
+    /// Returns `true` if transitioned from running -> paused.
+    pub(crate) fn request_pause(&self) -> bool {
+        if self.paused.get() || self.cancelled.get() {
+            return false;
+        }
+        self.paused.set(true);
+        true
+    }
+
+    /// Returns `true` if transitioned from paused -> running.
+    pub(crate) fn request_resume(&self) -> bool {
+        if !self.paused.get() {
+            return false;
+        }
+        self.paused.set(false);
+        self.wake();
+        true
+    }
+
+    /// Wake any parked paused task (e.g. on coordinator shutdown).
+    pub(crate) fn wake(&self) {
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
+
+    /// Park cleanly while paused until resumed, cancelled, or `shutdown` flips
+    /// to `true`. Never holds a stripe lock.
+    pub(crate) async fn wait_if_paused(&self, shutdown: &Cell<bool>) {
+        struct PauseWait<'a> {
+            tokens: &'a JobControlTokens,
+            shutdown: &'a Cell<bool>,
+        }
+        impl Future for PauseWait<'_> {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if !self.tokens.paused.get() || self.tokens.cancelled.get() || self.shutdown.get() {
+                    return Poll::Ready(());
+                }
+                self.tokens.waker.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        }
+        PauseWait {
+            tokens: self,
+            shutdown,
+        }
+        .await;
+    }
+}
+
+/// Bookkeeping for one class of background work: an at-most-one-running flag,
+/// its full in-flight [`LiveJobSnapshot`], 8-sample [`RateWindow`],
+/// cooperative [`JobControlTokens`], and the last completed outcome `O`.
 pub(crate) struct BackgroundJob<O> {
     running: Cell<bool>,
-    progress: Cell<Option<Progress>>,
-    /// Live in-flight counters (scrub `repaired_parity`, rebuild `read_errors`),
-    /// surfaced in `Status` while the job runs.
-    repaired_parity: Cell<Option<u64>>,
-    read_errors: Cell<Option<u64>>,
+    cancellable: Cell<bool>,
+    unit_bytes: Cell<u64>,
+    snapshot: RefCell<Option<LiveJobSnapshot>>,
+    rate_window: RefCell<RateWindow>,
+    tokens: JobControlTokens,
     last: RefCell<Option<O>>,
-    /// When the current run was claimed/born — the tracker owns the
-    /// orchestration wall clock, so `Status` reports each op's elapsed time
-    /// and drivers stamp `duration_ms` from the same instant.
     started: Cell<Option<Instant>>,
 }
 
 impl<O> BackgroundJob<O> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(unit_bytes: u64, cancellable: bool) -> Self {
         Self {
             running: Cell::new(false),
-            progress: Cell::new(None),
-            repaired_parity: Cell::new(None),
-            read_errors: Cell::new(None),
+            cancellable: Cell::new(cancellable),
+            unit_bytes: Cell::new(unit_bytes),
+            snapshot: RefCell::new(None),
+            rate_window: RefCell::new(RateWindow::new()),
+            tokens: JobControlTokens::new(),
             last: RefCell::new(None),
             started: Cell::new(None),
         }
     }
 
-    /// A job born already running, for work that starts with the daemon
-    /// rather than on demand (the boot recovery driver). `running()` is true
-    /// from construction until the driver's `finish`, giving the recovery
-    /// gate exactly the lifetime the old standalone `recovering` flag had;
-    /// `initial` is the pre-first-step progress placeholder so a racing
-    /// `Status` never sees a running job as absent.
-    pub(crate) fn new_running(initial: Progress) -> Self {
+    /// A job born already running (boot recovery driver).
+    pub(crate) fn new_running(
+        initial: LiveJobSnapshot,
+        unit_bytes: u64,
+        cancellable: bool,
+    ) -> Self {
+        let start_bytes = initial.progress().cursor.saturating_mul(unit_bytes);
         Self {
             running: Cell::new(true),
-            progress: Cell::new(Some(initial)),
-            repaired_parity: Cell::new(None),
-            read_errors: Cell::new(None),
+            cancellable: Cell::new(cancellable),
+            unit_bytes: Cell::new(unit_bytes),
+            snapshot: RefCell::new(Some(initial)),
+            rate_window: RefCell::new(RateWindow::with_start(start_bytes, 0)),
+            tokens: JobControlTokens::new(),
             last: RefCell::new(None),
             started: Cell::new(Some(Instant::now())),
         }
     }
 
-    /// Claim the single running slot: `false` if a run is already in flight
-    /// (caller should reject), else marks it running and returns `true`.
+    /// Claim the single running slot; resets control tokens and rate window.
     pub(crate) fn try_begin(&self) -> bool {
         if self.running.get() {
             return false;
         }
         self.running.set(true);
+        self.tokens.reset();
         self.started.set(Some(Instant::now()));
+        self.rate_window.borrow_mut().reset();
         true
     }
 
-    /// Roll back a [`try_begin`](Self::try_begin) that must not proceed because
-    /// a later pre-flight check rejected the job. Clears the running flag ONLY,
-    /// leaving progress and the last outcome untouched (so a stale `last`
-    /// survives a rejection, unlike [`finish`](Self::finish)).
+    /// Anchor the 8-sample [`RateWindow`] at a known starting cursor (important
+    /// for checkpoint-resumed rebuilds starting at `cursor_granule > 0`).
+    pub(crate) fn anchor_rate_start(&self, start_units: u64) {
+        let start_bytes = start_units.saturating_mul(self.unit_bytes.get());
+        *self.rate_window.borrow_mut() = RateWindow::with_start(start_bytes, self.elapsed_ms());
+    }
+
+    /// Roll back a [`Self::try_begin`] rejected by a pre-flight check without
+    /// disturbing `last`.
     pub(crate) fn abort(&self) {
+        self.tokens.reset();
         self.running.set(false);
     }
 
-    /// Whether a run is in flight (claimed/born-running and not yet
-    /// finished/aborted).
     pub(crate) fn running(&self) -> bool {
         self.running.get()
     }
 
-    /// Publish in-flight progress — each step's `report.progress`, verbatim.
-    /// Used both for the pre-acceptance placeholder and per-step updates.
-    pub(crate) fn publish(&self, progress: Progress) {
-        self.progress.set(Some(progress));
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.tokens.is_cancelled()
     }
 
-    /// Publish in-flight progress along with live scrub/rebuild counters.
-    pub(crate) fn publish_counters(
-        &self,
-        progress: Progress,
-        repaired_parity: Option<u64>,
-        read_errors: Option<u64>,
-    ) {
-        self.progress.set(Some(progress));
-        self.repaired_parity.set(repaired_parity);
-        self.read_errors.set(read_errors);
+    pub(crate) fn request_cancel(&self) -> bool {
+        if !self.running.get() || !self.cancellable.get() {
+            return false;
+        }
+        self.tokens.request_cancel();
+        true
     }
 
-    /// Complete the run: record `outcome` into `last` FIRST, then clear
-    /// progress, then clear the running flag — the ordering that makes
-    /// "progress gone" imply "outcome visible". `finish(None)` overwrites any
-    /// stale outcome with `None`.
+    pub(crate) fn request_pause(&self) -> bool {
+        if !self.running.get() || !self.cancellable.get() {
+            return false;
+        }
+        if self.tokens.request_pause() {
+            self.rate_window.borrow_mut().pause();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn request_resume(&self) -> bool {
+        if !self.running.get() || !self.cancellable.get() {
+            return false;
+        }
+        if self.tokens.request_resume() {
+            let cursor_bytes = self
+                .snapshot
+                .borrow()
+                .as_ref()
+                .map(|s| s.progress().cursor.saturating_mul(self.unit_bytes.get()))
+                .unwrap_or(0);
+            self.rate_window
+                .borrow_mut()
+                .resume(cursor_bytes, self.elapsed_ms());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn wake_for_shutdown(&self) {
+        self.tokens.wake();
+    }
+
+    pub(crate) async fn wait_if_paused(&self, shutdown: &Cell<bool>) {
+        self.tokens.wait_if_paused(shutdown).await;
+    }
+
+    /// Publish an updated in-flight [`LiveJobSnapshot`] and feed the sliding
+    /// rate window.
+    pub(crate) fn publish_snapshot(&self, snap: LiveJobSnapshot) {
+        let cursor_bytes = snap.progress().cursor.saturating_mul(self.unit_bytes.get());
+        let elapsed = self.elapsed_ms();
+        *self.snapshot.borrow_mut() = Some(snap);
+        self.rate_window.borrow_mut().observe_with_pause(
+            cursor_bytes,
+            elapsed,
+            self.tokens.is_paused(),
+        );
+    }
+
+    /// Periodic tick hook: advances the 8-sample [`RateWindow`] even when a
+    /// step batch hasn't finished yet, preserving accurate pause/resume math.
+    pub(crate) fn tick_rate(&self) {
+        if !self.running.get() {
+            return;
+        }
+        let Some(cursor) = self.snapshot.borrow().as_ref().map(|s| s.progress().cursor) else {
+            return;
+        };
+        let cursor_bytes = cursor.saturating_mul(self.unit_bytes.get());
+        self.rate_window.borrow_mut().observe_with_pause(
+            cursor_bytes,
+            self.elapsed_ms(),
+            self.tokens.is_paused(),
+        );
+    }
+
+    /// Complete the run: record `outcome` into `last` FIRST, then clear the
+    /// snapshot, reset control tokens, and clear the running flag.
     pub(crate) fn finish(&self, outcome: Option<O>) {
         *self.last.borrow_mut() = outcome;
-        self.progress.set(None);
-        self.repaired_parity.set(None);
-        self.read_errors.set(None);
+        *self.snapshot.borrow_mut() = None;
+        self.rate_window.borrow_mut().reset();
+        self.tokens.reset();
         self.running.set(false);
     }
 
-    /// Current in-flight typed progress, or `None` when idle.
-    pub(crate) fn progress(&self) -> Option<Progress> {
-        self.progress.get()
+    /// Build the wire [`OpProgress`] for `StatusInfo` / `MetricsTick`, or
+    /// `None` when idle.
+    pub(crate) fn op_progress(&self) -> Option<OpProgress> {
+        let snapshot = self.snapshot.borrow().clone()?;
+        let p = snapshot.progress();
+        let remaining_bytes = p
+            .total
+            .saturating_sub(p.cursor)
+            .saturating_mul(self.unit_bytes.get());
+        let rate = self.rate_window.borrow().compute(remaining_bytes);
+        Some(OpProgress {
+            snapshot,
+            elapsed_ms: self.elapsed_ms(),
+            rate,
+            paused: self.tokens.is_paused(),
+            cancellable: self.cancellable.get(),
+        })
     }
 
-    /// Current in-flight live counters `(repaired_parity, read_errors)`.
-    pub(crate) fn live_counters(&self) -> (Option<u64>, Option<u64>) {
-        (self.repaired_parity.get(), self.read_errors.get())
-    }
-
-    /// Milliseconds since the current run was claimed (for `Status`'s
-    /// per-op elapsed time and for stamping a summary's `duration_ms`).
     pub(crate) fn elapsed_ms(&self) -> u64 {
         self.started
             .get()
@@ -160,43 +311,103 @@ impl<O> BackgroundJob<O> {
 }
 
 impl<O: Clone> BackgroundJob<O> {
-    /// The last completed outcome, or `None` if none has completed (or the last
-    /// run failed).
     pub(crate) fn last(&self) -> Option<O> {
         self.last.borrow().clone()
     }
 }
 
-/// Outcome of driving a scrub: completed, interrupted by shutdown, or errored.
+/// Outcome of driving a scrub: completed, cancelled, interrupted by shutdown,
+/// or errored.
 pub(crate) enum ScrubRunOutcome {
     Done(ScrubReport),
+    Cancelled(Option<ScrubReport>),
     Interrupted(Option<ScrubReport>),
     Failed(Option<ScrubReport>, ArrayError),
 }
 
-/// Background scrub driver: step until the scrub reports done (or `shutdown`
-/// is observed between steps), publishing the latest progress and live repair
-/// count to `job` after each step.
+/// Background scrub driver: step until done, cooperatively pausing/cancelling
+/// between `scrub_step` batches (never holding stripe locks while paused) and
+/// notifying `on_repaired` for each newly repaired granule in the sample.
 pub(crate) async fn run_scrub<O>(
     core: &Core,
     job: &BackgroundJob<O>,
     shutdown: &Cell<bool>,
+    mut on_repaired: impl FnMut(u64),
 ) -> ScrubRunOutcome {
     let mut last: Option<ScrubReport> = None;
+    let mut reported_items = 0usize;
     loop {
+        job.wait_if_paused(shutdown).await;
+        if job.is_cancelled() {
+            let cancelled = core.cancel_scrub().or(last);
+            return ScrubRunOutcome::Cancelled(cancelled);
+        }
         if shutdown.get() {
             return ScrubRunOutcome::Interrupted(last);
         }
         match core.scrub_step(32).await {
             Ok(r) => {
-                job.publish_counters(r.progress, Some(r.repaired_parity), None);
+                if r.repairs.items.len() > reported_items {
+                    for &g in &r.repairs.items[reported_items..] {
+                        on_repaired(g);
+                    }
+                    reported_items = r.repairs.items.len();
+                }
                 let done = r.progress.done;
+                job.publish_snapshot(LiveJobSnapshot::Scrub(r.clone()));
                 last = Some(r);
                 if done {
                     return ScrubRunOutcome::Done(last.expect("just set"));
                 }
             }
             Err(e) => return ScrubRunOutcome::Failed(last, e),
+        }
+    }
+}
+
+/// Outcome of driving a read-only parity verification sweep.
+pub(crate) enum VerifyRunOutcome {
+    Done(VerifyReport),
+    Cancelled(Option<VerifyReport>),
+    Interrupted(Option<VerifyReport>),
+    Failed(Option<VerifyReport>, ArrayError),
+}
+
+/// Background read-only verify driver: steps `ArrayCore::verify_step` with
+/// cooperative pause/cancel between batches and zero disk writes.
+pub(crate) async fn run_verify<O>(
+    core: &Core,
+    job: &BackgroundJob<O>,
+    shutdown: &Cell<bool>,
+    mut on_mismatch: impl FnMut(u64),
+) -> VerifyRunOutcome {
+    let mut last: Option<VerifyReport> = None;
+    let mut reported_items = 0usize;
+    loop {
+        job.wait_if_paused(shutdown).await;
+        if job.is_cancelled() {
+            let cancelled = core.cancel_verify().or(last);
+            return VerifyRunOutcome::Cancelled(cancelled);
+        }
+        if shutdown.get() {
+            return VerifyRunOutcome::Interrupted(last);
+        }
+        match core.verify_step(32).await {
+            Ok(r) => {
+                if r.mismatches.items.len() > reported_items {
+                    for &g in &r.mismatches.items[reported_items..] {
+                        on_mismatch(g);
+                    }
+                    reported_items = r.mismatches.items.len();
+                }
+                let done = r.progress.done;
+                job.publish_snapshot(LiveJobSnapshot::Verify(r.clone()));
+                last = Some(r);
+                if done {
+                    return VerifyRunOutcome::Done(last.expect("just set"));
+                }
+            }
+            Err(e) => return VerifyRunOutcome::Failed(last, e),
         }
     }
 }

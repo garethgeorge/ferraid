@@ -1,71 +1,26 @@
-//! One in-flight disk replacement, from spare prep through the completing
-//! config commit — the whole lifecycle lifted out of the coordinator's
-//! `on_replace` handler into a self-contained [`ReplaceJob`] so the handler
-//! shrinks to the guard/validation gate plus `spawn(job.run(done))`.
+//! One in-flight disk replacement, from spare prep through checkpointed
+//! rebuild and the completing config commit (Design 02 §5.4).
 //!
-//! ## Validation before durable side effects
-//!
-//! `on_replace` claims the single rebuild slot (`BackgroundJob::try_begin`)
-//! and runs [`ReplaceJob::validate`] BEFORE the job is spawned: the target
-//! member must be Failed and the spare must be geometrically large enough —
-//! the same preconditions `ArrayCore::replace_disk` enforces. A replace that
-//! would be rejected therefore never stamps the spare's anchor and never
-//! commits a `ReplacementMeta` row (either would read as a crash-mid-rebuild
-//! at the next assembly). The core's own checks remain the authoritative
-//! backstop; if the swap still fails there (a transient, e.g. an in-flight
-//! intent borrow on the dying disk), [`ReplaceJob::prep_and_swap`] rolls the
-//! just-committed replacement row back, best-effort.
-//!
-//! One precondition needs an async device read rather than pure computation,
-//! so it lives at the very top of [`ReplaceJob::prep_and_swap`] (still before
-//! any durable write): [`ReplaceJob::check_spare_anchor`] refuses a spare that
-//! already carries a foreign array's anchor — or another member's anchor of
-//! this array — so a mis-typed `replace <pool> <member> /dev/wrong-disk` can
-//! never silently destroy a disk that belongs to another pool. The lone
-//! exception is `reattach`/self-replace, where the device carries THIS array's
-//! anchor for the very member being rebuilt.
-//!
-//! ## Crash-safety narrative
-//!
-//! The replacement is bracketed by two mirrored-config commits, and the ORDER
-//! of those commits against the core swap is the crash-safety contract:
-//!
-//! - We record the replacement in the config (a `ReplacementMeta` row) BEFORE
-//!   the core swap, so a crash mid-rebuild is visible to the next assembly —
-//!   the half-done replacement is on disk and the operator can re-run it.
-//!   That commit also supersedes (removes) any previous replacement row for
-//!   the same member, so a re-run after a failed rebuild never accumulates
-//!   dangling rows.
-//! - The completing config update — swap the spare's GUID into the member
-//!   slot, set the member state back to `Ok`, and drop the replacement row —
-//!   IS the atomic "rebuild done" commit. Until it lands the array still reads
-//!   as mid-replacement; once it lands the spare is a full member and the old
-//!   disk is gone. The spare is adopted into the mirror fan-out just BEFORE
-//!   that commit (so the commit writes it) and its device-path entry is swapped
-//!   only AFTER the commit succeeds.
-//!
-//! ## Acceptance semantics and the `BackgroundJob` protocol
-//!
-//! [`ReplaceJob::run`] sends its `done` reply exactly once, the instant the
-//! swap is accepted (after prep + config record + `core.replace_disk`) and
-//! BEFORE any rebuild step runs. It follows the [`BackgroundJob`] orderings:
-//! "started" progress is published BEFORE the acceptance reply (a `Status`
-//! poll racing the acceptance never sees health `Rebuilding` with no rebuild
-//! op), and the outcome — success or failure, as a [`RebuildSummary`] — is
-//! recorded via `finish` BEFORE the progress clears. A prep/record/swap
-//! failure sends `Err`, releases the rebuild slot (`abort`), and the task
-//! ends. A rebuild that fails mid-flight (the core self-marks a fatally
-//! failed spare and drops the rebuild state) is caught, recorded, and logged
-//! — the coordinator stays healthy and the operator can re-run replace with
-//! a fresh device. The job runs under `CoordState::spawn`, so it is
-//! inflight-counted and a clean `Shutdown` waits for it; all of its IO parks
-//! on the coordinator's ring.
+//! Features:
+//! - Wraps the replacement device and (for parity) its intent log in
+//!   [`MeteredUringDev`] sharing one `Rc<Cell<DevOsTelemetry>>`.
+//! - Publishes full [`LiveJobSnapshot::Rebuild`] snapshots on every step batch.
+//! - Supports cooperative `Pause` / `Resume` / `Cancel` between `rebuild_step`
+//!   batches (never holding stripe locks while paused). On `Cancel`, calls
+//!   `ArrayCore::cancel_rebuild`, rolls back `ReplacementMeta` via
+//!   `ConfigManager::commit`, releases the replacement fd, and emits
+//!   `EventKind::JobFinished { aborted: true }`.
+//! - Persists `ReplacementMeta.cursor_granule` checkpoints (flushing the spare
+//!   BEFORE committing `ConfigMirror`) every `1 GiB` written or `60 s` elapsed
+//!   (configurable for tests), and supports resuming from `cursor_granule` on
+//!   boot via `ArrayCore::replace_disk_at_cursor`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use ferraid_common::array::{ArrayError, DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_common::blockdev::BlockDev;
@@ -80,13 +35,13 @@ use ferraid_common::meta_region::{
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MetaGeometry,
     PARITY_META_TAIL_BYTES, probe_anchor,
 };
+use ferraid_common::status::{EventKind, FailureReason, LiveJobSnapshot, RebuildSummary, Severity};
+use ferraid_common::telemetry::IoClass;
 
-use ferraid_common::status::RebuildSummary;
-
-use super::boot::make_ephemeral_intent_dev;
+use super::boot::{PendingResumeRebuild, make_ephemeral_intent_dev};
 use super::config::ConfigManager;
 use super::jobs::BackgroundJob;
-use super::{Core, Dev};
+use super::{Core, Dev, EventBus};
 use crate::discovery::UringSlice;
 use crate::gpt::{
     GptTable, generate_gpt_uuid, plan_fresh_data_gpt, plan_parity_head_gpt, plan_parity_tail_gpt,
@@ -94,60 +49,35 @@ use crate::gpt::{
 };
 use crate::member_format::{
     data_geometry, ensure_offarray_intent_file, format_parity_intent, intent_params_with_epoch,
-    offarray_intent_path, parity_geometry, parity_meta_geometry, write_member_anchor,
-    write_member_anchor_v2,
+    offarray_intent_path, open_parity_intent, parity_geometry, parity_meta_geometry,
+    write_member_anchor, write_member_anchor_v2,
 };
+use crate::metered_dev::{DevOsTelemetry, MeteredUringDev};
 use crate::passthrough::backing_geometry;
 use crate::preflight::format_uuid_be;
 use crate::uring_dev::{UringDev, UringReactor};
 
-/// Per-mode metadata produced by [`ReplaceJob::prep_and_swap`] and consumed by
-/// the completing config commit once `drive_rebuild` finishes.
 struct PreparedSpare {
-    /// On-disk config replica slice + geometry to adopt into `ConfigManager`
-    /// fanout on completion (`Some` for `TailAll` and `ParityMeta` parity;
-    /// `None` for `ParityMeta` data and `OffArray`).
     fanout_meta: Option<(UringSlice, MetaGeometry)>,
-    /// `tail_geom` to persist on `MemberMeta` on completion (`Some` for
-    /// `TailAll` parity and `ParityMeta` parity; `None` otherwise).
     new_tail_geom: Option<MetaGeometry>,
-    /// Zero-touch `DataDiskIdentity` for `ParityMeta` / `OffArray` spares.
     new_identity: Option<DataDiskIdentity>,
-    /// Logical `io_offset` persisted on `MemberMeta` for v2 modes.
     new_io_offset: u64,
-    /// Byte offset inside `spare_path_buf` where payload starts (used to
-    /// re-probe `fs_sig` on a rebuilt data spare before the completing commit).
     payload_offset: u64,
-    /// Optional separate Partition 2 path (kernel partition pair in `ParityMeta`).
     meta_path: Option<PathBuf>,
-    /// Extra device/file opened unlocked because this coordinator's old failed
-    /// member handle still holds `flock` (e.g. `ParityMeta` P2 reattach or
-    /// `OffArray` `intent_p{j}.img`), to re-lock once `core.replace_disk` drops
-    /// the old handle.
     relock_extra: Option<(UringDev, PathBuf)>,
-    /// Updated `OffArray` intent-file `(st_dev, st_ino)` for parity slot `j`.
     new_intent_inode: Option<(u16, (u64, u64))>,
 }
 
-/// One in-flight disk replacement. Bundles the `Rc` handles the lifecycle
-/// touches (core, config, the rebuild job cell) with the per-replacement
-/// identity and the ambient array facts needed to prep the spare, so the
-/// steps read everything off `self` instead of threading a dozen arguments
-/// around.
 pub(crate) struct ReplaceJob {
     core: Rc<Core>,
     config: Rc<ConfigManager>,
     reactor: UringReactor,
-    /// The rebuild `BackgroundJob`: `on_replace` claimed its running slot
-    /// (`try_begin`) before constructing this job; [`Self::run`] publishes
-    /// each step's typed [`Progress`] for `Status` and releases the slot via
-    /// `finish`/`abort`.
     job: Rc<BackgroundJob<RebuildSummary>>,
-    /// Coordinator shutdown flag observed between `rebuild_step` batches so
-    /// clean `stop` exits promptly instead of blocking for the whole rebuild.
+    events: Rc<EventBus>,
+    dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Rc<Cell<DevOsTelemetry>>>>>,
+    failure_reasons: Rc<RefCell<BTreeMap<Guid, FailureReason>>>,
     shutdown_flag: Rc<Cell<bool>>,
     // Per-replacement state:
-    /// The user's disk spec, kept for log messages and the outcome record.
     disk: String,
     dref: DiskRef,
     role: MemberRole,
@@ -155,33 +85,32 @@ pub(crate) struct ReplaceJob {
     old_member: MemberMeta,
     spare_guid: Guid,
     dev: UringDev,
+    spare_telem: Rc<Cell<DevOsTelemetry>>,
     spare_path_buf: PathBuf,
     spare_path: String,
-    /// True when `dev` was opened against the failed member's own inode
-    /// (`reattach` / self-replace), so `flock` is re-acquired right after
-    /// `core.replace_disk` drops the old fd.
     self_replace: bool,
+    /// Starting granule cursor (`0` for fresh replaces; `r.cursor_granule` when
+    /// resumed from a flushed checkpoint on boot).
+    start_granule: u64,
+    /// True when resuming an existing `ReplacementMeta` already persisted on disk.
+    resuming: bool,
     // Ambient array facts:
     metadata_mode: MetadataMode,
     array_name: String,
     array_guid: Guid,
     iparams: IntentParams,
+    granule_size: u64,
     region_size: u64,
     parity_cover: u64,
     offarray_meta_dir: Option<PathBuf>,
     clean_flag_only: bool,
-    /// What the spare's member window must provide, in bytes — the core's
-    /// `replace_disk` size requirement (data: the replaced member's usable
-    /// length; parity: the parity cover).
     required_len: u64,
-    /// The rebuild's granule total (for the pre-acceptance progress
-    /// placeholder), mirroring how `replace_disk` computes it.
     total_granules: u64,
+    checkpoint_bytes: u64,
+    checkpoint_interval: Duration,
 }
 
 impl ReplaceJob {
-    /// Build a job from the coordinator state and the freshly resolved/opened
-    /// replacement inputs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         state: &super::CoordState,
@@ -193,25 +122,80 @@ impl ReplaceJob {
         spare_path: String,
         self_replace: bool,
     ) -> Result<Self, String> {
+        Self::with_cursor(
+            state,
+            disk,
+            resolved,
+            spare_guid,
+            dev,
+            spare_path_buf,
+            spare_path,
+            self_replace,
+            0,
+            false,
+        )
+    }
+
+    /// Construct a resumed [`ReplaceJob`] starting at `plan.cursor_granule` for
+    /// an in-flight `ReplacementMeta` whose spare was discovered on boot.
+    pub(crate) fn new_resumed(
+        state: &super::CoordState,
+        plan: &PendingResumeRebuild,
+        dev: UringDev,
+    ) -> Result<Self, String> {
+        let spare_path = plan.spare_path.display().to_string();
+        Self::with_cursor(
+            state,
+            plan.member_name.clone(),
+            (plan.dref, plan.old_guid, plan.role),
+            plan.spare_guid,
+            dev,
+            plan.spare_path.clone(),
+            spare_path,
+            false,
+            plan.cursor_granule,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_cursor(
+        state: &super::CoordState,
+        disk: String,
+        resolved: (DiskRef, Guid, MemberRole),
+        spare_guid: Guid,
+        dev: UringDev,
+        spare_path_buf: PathBuf,
+        spare_path: String,
+        self_replace: bool,
+        start_granule: u64,
+        resuming: bool,
+    ) -> Result<Self, String> {
         let (dref, old_guid, role) = resolved;
         let (doc, _) = state.config.current();
         let old_member = doc
             .member(old_guid)
             .cloned()
             .ok_or_else(|| format!("replace target '{}' ({old_guid}) not in config", disk))?;
-        let granule = state.core.layout().granule_size();
+        let granule_size = state.core.layout().granule_size();
         let (required_len, total_granules) = match dref {
             DiskRef::Data(i) => {
                 let len = state.vdev_sizes[i as usize];
-                (len, len.div_ceil(granule))
+                (len, len.div_ceil(granule_size))
             }
-            DiskRef::Parity(_) => (state.parity_cover, state.parity_cover.div_ceil(granule)),
+            DiskRef::Parity(_) => (
+                state.parity_cover,
+                state.parity_cover.div_ceil(granule_size),
+            ),
         };
         Ok(Self {
             core: state.core.clone(),
             config: state.config.clone(),
             reactor: state.reactor.clone(),
             job: state.rebuild.clone(),
+            events: state.events.clone(),
+            dev_telemetry: state.dev_telemetry.clone(),
+            failure_reasons: state.failure_reasons.clone(),
             shutdown_flag: state.shutdown_flag.clone(),
             disk,
             dref,
@@ -220,19 +204,25 @@ impl ReplaceJob {
             old_member,
             spare_guid,
             dev,
+            spare_telem: Rc::new(Cell::new(DevOsTelemetry::default())),
             spare_path_buf,
             spare_path,
             self_replace,
+            start_granule: start_granule.min(total_granules),
+            resuming,
             metadata_mode: doc.metadata_mode,
             array_name: doc.array_name,
             array_guid: state.array_guid,
             iparams: state.iparams.clone(),
+            granule_size,
             region_size: state.core.layout().region_size(),
             parity_cover: state.parity_cover,
             offarray_meta_dir: state.offarray_meta_dir.clone(),
             clean_flag_only: state.clean_flag_only,
             required_len,
             total_granules,
+            checkpoint_bytes: state.rebuild_checkpoint_bytes,
+            checkpoint_interval: state.rebuild_checkpoint_interval,
         })
     }
 
@@ -249,9 +239,21 @@ impl ReplaceJob {
         u64::from(self.dev.io_align()).max(512)
     }
 
-    /// Pre-validate the swap against `ArrayCore::replace_disk`'s deterministic
-    /// preconditions — target member Failed/Absent and spare geometrically
-    /// large enough for this pool's `MetadataMode` — WITHOUT any side effect.
+    fn metered_payload(&self, base: u64, len: u64) -> Result<Dev, String> {
+        let class = match self.role {
+            MemberRole::Data => IoClass::Data,
+            MemberRole::Parity => IoClass::Parity,
+        };
+        let mdev =
+            MeteredUringDev::with_telemetry(self.dev.clone(), self.spare_telem.clone(), class);
+        WindowedDev::new(mdev, base, len).map_err(|e| e.to_string())
+    }
+
+    fn metered_intent(&self, dev: UringDev, base: u64, len: u64) -> Result<Dev, String> {
+        let mdev = MeteredUringDev::with_telemetry(dev, self.spare_telem.clone(), IoClass::Intent);
+        WindowedDev::new(mdev, base, len).map_err(|e| e.to_string())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         let health = self
             .core
@@ -259,8 +261,6 @@ impl ReplaceJob {
             .into_iter()
             .find(|&(d, _)| d == self.dref)
             .map(|(_, h)| h);
-        // Failed (present but bad) or Absent (a degraded start's vanished disk)
-        // are both replaceable; anything else is in service.
         if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
             return Err(format!(
                 "replace target '{}' is not failed (health: {health:?})",
@@ -291,7 +291,7 @@ impl ReplaceJob {
             MetadataMode::ParityMeta => match self.role {
                 MemberRole::Data => {
                     let is_part = is_block_partition(&self.spare_path_buf);
-                    if self.self_replace || is_part {
+                    if self.self_replace || self.resuming || is_part {
                         let available = existing_data_usable(
                             &self.spare_path_buf,
                             dev_len,
@@ -320,7 +320,7 @@ impl ReplaceJob {
                                 .ok_or_else(|| {
                                     format!(
                                         "replacement data disk too small ({dev_len} bytes) for GPT \
-                                     Partition 1 covering {} bytes",
+                                         Partition 1 covering {} bytes",
                                         self.required_len
                                     )
                                 })?;
@@ -403,20 +403,20 @@ impl ReplaceJob {
         Ok(())
     }
 
-    /// Check that an existing anchor on `dev` (whole-disk `TailAll` or
-    /// `ParityMeta` Partition 2) is safe to overwrite (none, this member's own
-    /// anchor for `reattach`, or a prior in-flight replacement retry).
     async fn check_anchor_on<D: BlockDev>(&self, dev: &D) -> Result<(), String> {
         let anchor = probe_anchor(dev)
             .await
             .map_err(|e| format!("probe replacement device anchor: {e}"))?;
         let Some(a) = anchor else {
-            return Ok(()); // blank/foreign-torn: nothing to protect.
+            return Ok(());
         };
         if a.array_guid == self.array_guid && a.disk_guid == self.old_guid {
-            return Ok(()); // reattach / self-replace of this very member.
+            return Ok(());
         }
         if a.array_guid == self.array_guid {
+            if self.resuming && a.disk_guid == self.spare_guid {
+                return Ok(());
+            }
             let (doc, _) = self.config.current();
             if doc
                 .replacements
@@ -439,8 +439,6 @@ impl ReplaceJob {
         ))
     }
 
-    /// Prepare the spare according to `self.metadata_mode`, record the
-    /// `ReplacementMeta` row in the mirrored config, and swap into `ArrayCore`.
     async fn prep_and_swap(&self) -> Result<PreparedSpare, String> {
         self.validate()?;
 
@@ -451,35 +449,45 @@ impl ReplaceJob {
                 MetadataMode::OffArray => self.prep_offarray().await?,
             };
 
-        // The old disk is dead (core-failed); config commits must not depend on
-        // it. (If it was admin-failed it is already out of the fan-out set.)
         self.config.drop_from_fanout(self.old_guid);
-        self.config
-            .commit(|m| {
-                m.replacements.retain(|r| r.old != self.old_guid);
-                m.replacements.push(ReplacementMeta {
-                    old: self.old_guid,
-                    new: self.spare_guid,
-                    role: self.role,
-                    cursor_granule: 0,
-                });
-            })
-            .await?;
+        if !self.resuming {
+            self.config
+                .commit(|m| {
+                    m.replacements.retain(|r| r.old != self.old_guid);
+                    m.replacements.push(ReplacementMeta {
+                        old: self.old_guid,
+                        new: self.spare_guid,
+                        role: self.role,
+                        cursor_granule: self.start_granule,
+                    });
+                })
+                .await?;
+        }
 
-        if let Err(e) = self.core.replace_disk(self.dref, member_dev, intent) {
-            if let Err(re) = self
-                .config
-                .commit(|m| m.replacements.retain(|r| r.new != self.spare_guid))
-                .await
+        if let Err(e) =
+            self.core
+                .replace_disk_at_cursor(self.dref, member_dev, intent, self.start_granule)
+        {
+            if !self.resuming
+                && let Err(re) = self
+                    .config
+                    .commit(|m| m.replacements.retain(|r| r.new != self.spare_guid))
+                    .await
             {
                 log::error!(
-                    "replace of {} rejected by the core AND the record rollback failed: {re} \
-                     (a stale replacement record remains; the next assembly will report it)",
+                    "replace of {} rejected by the core AND the record rollback failed: {re}",
                     self.disk
                 );
             }
             return Err(e.to_string());
         }
+
+        // Bind the spare's OS latency cell to this DiskRef slot so live rebuild
+        // IOPS/latency surface immediately in StatusInfo.disk_os & MetricsTick.
+        self.dev_telemetry
+            .borrow_mut()
+            .insert(self.dref, self.spare_telem.clone());
+
         if self.self_replace
             && let Err(e) = self.dev.try_lock_exclusive(&self.spare_path)
         {
@@ -509,34 +517,60 @@ impl ReplaceJob {
                 MemberRole::Data => {
                     let geom = data_geometry(self.dev.len_bytes())
                         .map_err(|e| format!("spare too small for the data tail reserve: {e}"))?;
-                    let wdev = WindowedDev::new(self.dev.clone(), 0, self.required_len)
-                        .map_err(|e| e.to_string())?;
+                    let wdev = self.metered_payload(0, self.required_len)?;
                     (geom, wdev, None)
                 }
                 MemberRole::Parity => {
                     let geom = parity_geometry(self.dev.len_bytes(), self.region_size)
                         .map_err(|e| e.to_string())?;
-                    let window = geom
-                        .intent_window(self.dev.clone())
-                        .map_err(|e| e.to_string())?;
-                    let log = format_parity_intent(window, &self.member_iparams())
-                        .await
-                        .map_err(|e| format!("format spare intent log: {e}"))?;
-                    let pdev = geom
-                        .parity_data(self.dev.clone())
-                        .map_err(|e| e.to_string())?;
+                    let iparams = self.member_iparams();
+                    let log = if self.resuming {
+                        let open_win = self.metered_intent(
+                            self.dev.clone(),
+                            geom.usable(),
+                            geom.intent_window_len(),
+                        )?;
+                        match open_parity_intent(open_win, self.array_guid.uuid16(), Some(&iparams))
+                            .await
+                            .map_err(|e| format!("open resumed spare intent log: {e}"))?
+                        {
+                            Some(existing) => existing,
+                            None => {
+                                let fmt_win = self.metered_intent(
+                                    self.dev.clone(),
+                                    geom.usable(),
+                                    geom.intent_window_len(),
+                                )?;
+                                format_parity_intent(fmt_win, &iparams)
+                                    .await
+                                    .map_err(|e| format!("format spare intent log: {e}"))?
+                            }
+                        }
+                    } else {
+                        let window = self.metered_intent(
+                            self.dev.clone(),
+                            geom.usable(),
+                            geom.intent_window_len(),
+                        )?;
+                        format_parity_intent(window, &iparams)
+                            .await
+                            .map_err(|e| format!("format spare intent log: {e}"))?
+                    };
+                    let pdev = self.metered_payload(0, geom.usable())?;
                     (geom, pdev, Some(log))
                 }
             };
-        write_member_anchor(
-            &self.dev,
-            &geom,
-            self.array_guid,
-            self.spare_guid,
-            self.role,
-        )
-        .await
-        .map_err(|e| format!("write spare anchor: {e}"))?;
+        if !self.resuming {
+            write_member_anchor(
+                &self.dev,
+                &geom,
+                self.array_guid,
+                self.spare_guid,
+                self.role,
+            )
+            .await
+            .map_err(|e| format!("write spare anchor: {e}"))?;
+        }
 
         let prepared = PreparedSpare {
             fanout_meta: Some((UringSlice::whole(self.dev.clone()), geom)),
@@ -558,12 +592,11 @@ impl ReplaceJob {
         let lbs = self.spare_logical_bs();
         match self.role {
             MemberRole::Data => {
-                // Zero ferraid bytes on data spares: write standard UEFI GPT
-                // Partition 1 on blank whole-disk/regular spares (or preserve
-                // existing partition/GPT layout on self-replace or kernel
-                // partition targets), and record DataDiskIdentity.
                 let is_part = is_block_partition(&self.spare_path_buf);
-                let (payload_offset, new_io_offset, identity) = if !self.self_replace && !is_part {
+                let (payload_offset, new_io_offset, identity) = if !self.self_replace
+                    && !self.resuming
+                    && !is_part
+                {
                     let label = format!("ferraid-data-{}", self.array_name);
                     let specs = plan_fresh_data_gpt(dev_len, lbs, &label, PARITY_META_TAIL_BYTES)
                         .ok()
@@ -612,8 +645,7 @@ impl ReplaceJob {
                         self.old_member.identity.as_ref(),
                     )?
                 };
-                let wdev = WindowedDev::new(self.dev.clone(), payload_offset, self.required_len)
-                    .map_err(|e| e.to_string())?;
+                let wdev = self.metered_payload(payload_offset, self.required_len)?;
                 let prepared = PreparedSpare {
                     fanout_meta: None,
                     new_tail_geom: None,
@@ -641,9 +673,11 @@ impl ReplaceJob {
                     let p2_len = p2_dev.len_bytes();
                     let p2_geom = parity_meta_geometry(p2_len, self.required_len, self.region_size)
                         .map_err(|e| format!("parity Partition 2 geometry: {e}"))?;
-                    let intent_win = p2_geom
-                        .intent_window(p2_dev.clone())
-                        .map_err(|e| format!("parity intent window: {e}"))?;
+                    let intent_win = self.metered_intent(
+                        p2_dev.clone(),
+                        p2_geom.usable(),
+                        p2_geom.intent_window_len(),
+                    )?;
                     let log = format_parity_intent(intent_win, &member_iparams)
                         .await
                         .map_err(|e| format!("format parity spare intent log: {e}"))?;
@@ -656,12 +690,8 @@ impl ReplaceJob {
                     )
                     .await
                     .map_err(|e| format!("write parity v2 anchor: {e}"))?;
-                    let pdev = WindowedDev::new(
-                        self.dev.clone(),
-                        self.old_member.io_offset,
-                        self.required_len,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let pdev =
+                        self.metered_payload(self.old_member.io_offset, self.required_len)?;
                     let prepared = PreparedSpare {
                         fanout_meta: Some((UringSlice::whole(p2_dev.clone()), p2_geom)),
                         new_tail_geom: Some(p2_geom),
@@ -682,7 +712,7 @@ impl ReplaceJob {
                     .open(&self.spare_path_buf)
                     .map_err(|e| format!("open parity spare {}: {e}", self.spare_path))?;
 
-                let existing_table = if self.self_replace {
+                let existing_table = if self.self_replace || self.resuming {
                     read_gpt_any_lbs(&file, dev_len, lbs)
                         .filter(|t| parity_gpt_is_reusable(t, self.required_len, self.region_size))
                 } else {
@@ -756,26 +786,57 @@ impl ReplaceJob {
 
                 let p2_geom = parity_meta_geometry(p2_len, self.required_len, self.region_size)
                     .map_err(|e| format!("parity Partition 2 geometry: {e}"))?;
-                let intent_win =
-                    WindowedDev::new(self.dev.clone(), p2_start, p2_geom.intent_window_len())
-                        .map_err(|e| format!("parity P2 intent window: {e}"))?;
-                let log = format_parity_intent(intent_win, &member_iparams)
+                let log = if self.resuming {
+                    let open_win = self.metered_intent(
+                        self.dev.clone(),
+                        p2_start,
+                        p2_geom.intent_window_len(),
+                    )?;
+                    match open_parity_intent(
+                        open_win,
+                        self.array_guid.uuid16(),
+                        Some(&member_iparams),
+                    )
                     .await
-                    .map_err(|e| format!("format parity spare intent log: {e}"))?;
-                let p2_win = WindowedDev::new(self.dev.clone(), p2_start, p2_len)
-                    .map_err(|e| format!("parity P2 window: {e}"))?;
-                write_member_anchor_v2(
-                    &p2_win,
-                    &p2_geom,
-                    self.array_guid,
-                    self.spare_guid,
-                    MemberRole::Parity,
-                )
-                .await
-                .map_err(|e| format!("write parity v2 anchor: {e}"))?;
+                    .map_err(|e| format!("open resumed parity spare intent log: {e}"))?
+                    {
+                        Some(existing) => existing,
+                        None => {
+                            let fmt_win = self.metered_intent(
+                                self.dev.clone(),
+                                p2_start,
+                                p2_geom.intent_window_len(),
+                            )?;
+                            format_parity_intent(fmt_win, &member_iparams)
+                                .await
+                                .map_err(|e| format!("format parity spare intent log: {e}"))?
+                        }
+                    }
+                } else {
+                    let intent_win = self.metered_intent(
+                        self.dev.clone(),
+                        p2_start,
+                        p2_geom.intent_window_len(),
+                    )?;
+                    format_parity_intent(intent_win, &member_iparams)
+                        .await
+                        .map_err(|e| format!("format parity spare intent log: {e}"))?
+                };
+                if !self.resuming {
+                    let p2_win = WindowedDev::new(self.dev.clone(), p2_start, p2_len)
+                        .map_err(|e| format!("parity P2 window: {e}"))?;
+                    write_member_anchor_v2(
+                        &p2_win,
+                        &p2_geom,
+                        self.array_guid,
+                        self.spare_guid,
+                        MemberRole::Parity,
+                    )
+                    .await
+                    .map_err(|e| format!("write parity v2 anchor: {e}"))?;
+                }
 
-                let pdev = WindowedDev::new(self.dev.clone(), p1_start, self.required_len)
-                    .map_err(|e| e.to_string())?;
+                let pdev = self.metered_payload(p1_start, self.required_len)?;
                 let identity = DataDiskIdentity {
                     dev_len_bytes: p1_len,
                     part_uuid: Some(p1.part_uuid_str()),
@@ -805,7 +866,6 @@ impl ReplaceJob {
     async fn prep_offarray(&self) -> Result<(Dev, Option<IntentLog<Dev>>, PreparedSpare), String> {
         let dev_len = self.dev.len_bytes();
         let lbs = self.spare_logical_bs();
-        // Zero ferraid bytes on OffArray spares (both data and parity).
         let (payload_offset, new_io_offset, identity) = inspect_existing_payload_identity(
             &self.spare_path_buf,
             dev_len,
@@ -814,8 +874,7 @@ impl ReplaceJob {
             self.required_len,
             self.old_member.identity.as_ref(),
         )?;
-        let member_dev = WindowedDev::new(self.dev.clone(), payload_offset, self.required_len)
-            .map_err(|e| e.to_string())?;
+        let member_dev = self.metered_payload(payload_offset, self.required_len)?;
 
         let mut relock_extra: Option<(UringDev, PathBuf)> = None;
         let mut new_intent_inode: Option<(u16, (u64, u64))> = None;
@@ -829,9 +888,8 @@ impl ReplaceJob {
                         &self.reactor,
                     )
                     .map_err(|e| format!("{e:#}"))?;
-                    let win = UringSlice::whole(edev)
-                        .to_window()
-                        .map_err(|e| format!("{e:#}"))?;
+                    let elen = edev.len_bytes();
+                    let win = self.metered_intent(edev, 0, elen)?;
                     format_parity_intent(win, &member_iparams)
                         .await
                         .map_err(|e| format!("format ephemeral clean-flag intent: {e}"))?
@@ -859,9 +917,8 @@ impl ReplaceJob {
                     if let Some(ino) = idev.dev_inode() {
                         new_intent_inode = Some((j as u16, ino));
                     }
-                    let win = UringSlice::whole(idev)
-                        .to_window()
-                        .map_err(|e| format!("{e:#}"))?;
+                    let ilen = idev.len_bytes();
+                    let win = self.metered_intent(idev, 0, ilen)?;
                     format_parity_intent(win, &member_iparams)
                         .await
                         .map_err(|e| format!("format off-array spare intent log: {e}"))?
@@ -883,23 +940,77 @@ impl ReplaceJob {
         Ok((member_dev, intent, prepared))
     }
 
-    /// Background rebuild driver: step until the rebuild reports done (or
-    /// `shutdown_flag` is observed between steps), publishing each step's
-    /// typed progress and live read-error count for `Status`.
+    async fn flush_and_checkpoint(&self, cursor: u64) {
+        if let Err(e) = self.dev.flush().await {
+            log::warn!(
+                "rebuild checkpoint flush of {} at granule {cursor} failed: {e}",
+                self.disk
+            );
+            return;
+        }
+        let spare_guid = self.spare_guid;
+        match self
+            .config
+            .commit(|m| {
+                if let Some(r) = m.replacements.iter_mut().find(|r| r.new == spare_guid) {
+                    r.cursor_granule = cursor;
+                }
+            })
+            .await
+        {
+            Ok(seqno) => {
+                log::info!(
+                    "persisted rebuild checkpoint for {} at granule {cursor} (config seqno {seqno})",
+                    self.disk
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "rebuild checkpoint config commit for {} at granule {cursor} failed: {e}",
+                    self.disk
+                );
+            }
+        }
+    }
+
+    /// Background rebuild driver: steps `ArrayCore::rebuild_step(16)`, honors
+    /// cooperative pause/cancel between steps (never holding stripe locks),
+    /// publishes full [`LiveJobSnapshot::Rebuild`] snapshots, and checkpoints
+    /// `ReplacementMeta.cursor_granule` every `checkpoint_bytes` written or
+    /// `checkpoint_interval` elapsed.
     async fn drive_rebuild(&self) -> RebuildRunOutcome {
         let mut last: Option<RebuildReport> = None;
+        let mut last_ckpt_cursor = self.start_granule;
+        let mut last_ckpt_at = Instant::now();
+
         loop {
+            self.job.wait_if_paused(&self.shutdown_flag).await;
+            if self.job.is_cancelled() {
+                let cancelled = self.core.cancel_rebuild().or(last);
+                return RebuildRunOutcome::Cancelled(cancelled);
+            }
             if self.shutdown_flag.get() {
                 return RebuildRunOutcome::Interrupted(last);
             }
             match self.core.rebuild_step(16).await {
                 Ok(r) => {
-                    self.job
-                        .publish_counters(r.progress, None, Some(r.read_errors));
                     let done = r.progress.done;
+                    let cursor = r.progress.cursor;
+                    self.job.publish_snapshot(LiveJobSnapshot::Rebuild(r));
                     last = Some(r);
                     if done {
                         return RebuildRunOutcome::Done(last.expect("just set"));
+                    }
+                    let written_since_ckpt = cursor
+                        .saturating_sub(last_ckpt_cursor)
+                        .saturating_mul(self.granule_size);
+                    if cursor > last_ckpt_cursor
+                        && (written_since_ckpt >= self.checkpoint_bytes
+                            || last_ckpt_at.elapsed() >= self.checkpoint_interval)
+                    {
+                        self.flush_and_checkpoint(cursor).await;
+                        last_ckpt_cursor = cursor;
+                        last_ckpt_at = Instant::now();
                     }
                 }
                 Err(e) => return RebuildRunOutcome::Failed(last, e),
@@ -907,36 +1018,48 @@ impl ReplaceJob {
         }
     }
 
-    /// Run the whole replacement: prep + swap (replying `Ok` on acceptance,
-    /// `Err` on failure — before any rebuild step), then drive the rebuild, then
-    /// the completing config commit. See the module doc for the ordering
-    /// contract and acceptance semantics.
-    pub(crate) async fn run(self, done: mpsc::Sender<Result<(), String>>) {
+    /// Run the whole replacement, invoking `on_accept` as soon as
+    /// `prep_and_swap` accepts or rejects (BEFORE driving the background
+    /// rebuild loop).
+    pub(crate) async fn run(self, on_accept: impl FnOnce(Result<(), String>)) {
         let mut prepared = match self.prep_and_swap().await {
             Err(e) => {
                 self.job.abort();
-                let _ = done.send(Err(e));
+                on_accept(Err(e));
                 return;
             }
             Ok(prepared) => {
-                self.job.publish(Progress {
-                    kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: 0,
-                    total: self.total_granules,
-                    done: false,
-                });
-                let _ = done.send(Ok(()));
+                let initial = RebuildReport {
+                    target: self.dref,
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: self.start_granule,
+                        total: self.total_granules,
+                        done: false,
+                    },
+                    read_errors: 0,
+                };
+                self.job.anchor_rate_start(self.start_granule);
+                self.job.publish_snapshot(LiveJobSnapshot::Rebuild(initial));
+                self.events.emit(
+                    Severity::Info,
+                    EventKind::JobStarted {
+                        op: OpKind::Rebuild,
+                    },
+                );
+                on_accept(Ok(()));
                 prepared
             }
         };
+
         let outcome = self.drive_rebuild().await;
         let zero_report = || RebuildReport {
             target: self.dref,
             progress: Progress {
                 kind: OpKind::Rebuild,
                 unit: OpUnit::Granules,
-                cursor: 0,
+                cursor: self.start_granule,
                 total: self.total_granules,
                 done: false,
             },
@@ -945,6 +1068,8 @@ impl ReplaceJob {
         let ReplaceJob {
             config,
             job,
+            events,
+            failure_reasons,
             disk,
             role,
             old_guid,
@@ -958,10 +1083,8 @@ impl ReplaceJob {
         } = self;
         let dev_path = spare_path.clone();
         let spare_inode = dev.dev_inode();
-        let (report, error) = match outcome {
+        let (report, error, aborted) = match outcome {
             RebuildRunOutcome::Done(report) => {
-                // Re-probe rebuilt data spare's filesystem superblock so
-                // DataDiskIdentity.fs_sig reflects the reconstructed payload.
                 if role == MemberRole::Data
                     && let Some(ref mut id) = prepared.new_identity
                     && let Ok(f) = std::fs::File::open(&spare_path_buf)
@@ -1001,37 +1124,56 @@ impl ReplaceJob {
                             prepared.meta_path,
                             spare_inode,
                         );
+                        failure_reasons.borrow_mut().remove(&old_guid);
                         log::info!("rebuild of {disk} complete (config seqno {seqno})");
                         None
                     }
                     Err(e) => {
-                        log::error!(
-                            "rebuild of {disk} complete but the config commit failed: {e} (the \
-                             replacement record remains; the next assembly will report it)"
-                        );
+                        log::error!("rebuild of {disk} complete but the config commit failed: {e}");
                         Some(format!(
                             "rebuild completed but the config commit failed: {e}"
                         ))
                     }
                 };
-                (report, err)
+                (report, err, false)
+            }
+            RebuildRunOutcome::Cancelled(last) => {
+                // Drop spare fd and roll back ReplacementMeta via ConfigMirror.
+                drop(dev);
+                drop(prepared);
+                if let Err(e) = config
+                    .commit(|m| m.replacements.retain(|r| r.new != spare_guid))
+                    .await
+                {
+                    log::error!(
+                        "rebuild of {disk} cancelled but ReplacementMeta rollback failed: {e}"
+                    );
+                }
+                log::info!("rebuild of {disk} cancelled; member remains failed");
+                (
+                    last.unwrap_or_else(zero_report),
+                    Some("rebuild cancelled".into()),
+                    true,
+                )
             }
             RebuildRunOutcome::Interrupted(last) => {
                 log::info!(
-                    "rebuild of {disk} interrupted by shutdown; re-run replace on next start"
+                    "rebuild of {disk} interrupted by shutdown; resumes from checkpoint on next start"
                 );
                 (
                     last.unwrap_or_else(zero_report),
                     Some("rebuild interrupted by shutdown".into()),
+                    true,
                 )
             }
             RebuildRunOutcome::Failed(last, e) => {
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
-                (last.unwrap_or_else(zero_report), Some(e.to_string()))
+                (last.unwrap_or_else(zero_report), Some(e.to_string()), false)
             }
         };
+        let event_err = if aborted { None } else { error.clone() };
         job.finish(Some(RebuildSummary {
             disk,
             dev_path,
@@ -1039,6 +1181,20 @@ impl ReplaceJob {
             duration_ms: job.elapsed_ms(),
             error,
         }));
+        events.emit(
+            if event_err.is_some() {
+                Severity::Error
+            } else if aborted {
+                Severity::Warn
+            } else {
+                Severity::Info
+            },
+            EventKind::JobFinished {
+                op: OpKind::Rebuild,
+                error: event_err,
+                aborted,
+            },
+        );
     }
 }
 
@@ -1108,8 +1264,6 @@ fn inspect_existing_payload_identity(
         .is_block_device();
     let is_part = is_block && is_block_partition(&canon);
 
-    // If a whole-disk/regular spare already carries a GPT with Partition 1
-    // covering `required_len` and `io_offset == 0`, bind to Partition 1.
     if io_offset == 0
         && !is_part
         && let Some(gpt) = read_gpt_any_lbs(&file, dev_len, lbs)
@@ -1130,7 +1284,6 @@ fn inspect_existing_payload_identity(
         }
     }
 
-    // Kernel partition or raw device/file: preserve `io_offset` and build identity.
     let end = io_offset
         .checked_add(required_len)
         .ok_or_else(|| "spare payload range overflow".to_string())?;
@@ -1244,6 +1397,7 @@ fn probe_fs_sig_at(file: &std::fs::File, base: u64, len: u64) -> Option<FsSignat
 
 enum RebuildRunOutcome {
     Done(RebuildReport),
+    Cancelled(Option<RebuildReport>),
     Interrupted(Option<RebuildReport>),
     Failed(Option<RebuildReport>, ArrayError),
 }
