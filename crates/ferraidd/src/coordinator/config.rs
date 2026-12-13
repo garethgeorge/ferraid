@@ -20,13 +20,17 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use ferraid_common::async_mutex::AsyncMutex;
 use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
+use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_common::meta_region::MetaGeometry;
 
+use crate::discovery::UringSlice;
+use crate::host_config::PosixHostConfigStore;
 use crate::uring_dev::UringDev;
 
 /// One config member as the committed document records it (identity + dev
@@ -45,10 +49,11 @@ pub(crate) struct ConfigMember {
     pub(crate) dev_path: String,
 }
 
-/// The config mirror over the live member disks, serialized across concurrent
-/// admin/reconciler tasks via [`AsyncMutex`] and taken out of its `RefCell`
-/// during the await so no borrow ever crosses a suspension point.
-type Mirror = ConfigMirror<UringDev>;
+/// The config mirror over the live member disks + optional POSIX host store,
+/// serialized across concurrent admin/reconciler tasks via [`AsyncMutex`] and
+/// taken out of its `RefCell` during the await so no borrow ever crosses a
+/// suspension point. Monomorphized (zero `dyn Trait`).
+type Mirror = ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>;
 
 pub(crate) struct ConfigManager {
     /// Serializes concurrent commits (`ReplaceJob`, `on_fail`,
@@ -63,23 +68,36 @@ pub(crate) struct ConfigManager {
     /// Live mirror fan-out set, keyed by member GUID. Handlers edit this (drop
     /// a failed disk, adopt a spare); every commit re-syncs the mirror's disk
     /// list from it.
-    fanout: RefCell<BTreeMap<Guid, (UringDev, MetaGeometry)>>,
+    fanout: RefCell<BTreeMap<Guid, (UringSlice, MetaGeometry)>>,
     /// Member GUID -> device path it was opened from, for `Status`.
     dev_paths: RefCell<BTreeMap<Guid, String>>,
+    /// Optional separate Partition 2 metadata path (kernel partition nodes in
+    /// `ParityMeta`), keyed by member GUID, for `reattach`.
+    meta_paths: RefCell<BTreeMap<Guid, PathBuf>>,
     /// Member GUID -> `(st_dev, st_ino)` of its open backing device, so
     /// self-replace (`reattach` / replacing onto the member's own path) can
     /// recognize our own process's `flock`.
     dev_inodes: RefCell<BTreeMap<Guid, (u64, u64)>>,
+    /// Cached `SingleOffArrayCopy` warning for lock-free `Status` while a
+    /// commit temporarily holds `mirror`.
+    redundancy_warning: RefCell<Option<String>>,
+    /// `(st_dev, st_ino)` of each `OffArray` parity slot's currently-open
+    /// `<meta_dir>/intent_p{j}.img` file, used to detect self-lock ownership
+    /// when replacing a failed parity member in place.
+    offarray_intent_inodes: RefCell<BTreeMap<u16, (u64, u64)>>,
 }
 
 impl ConfigManager {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mirror: Mirror,
         doc: ArrayMeta,
         seqno: u64,
-        fanout: BTreeMap<Guid, (UringDev, MetaGeometry)>,
+        fanout: BTreeMap<Guid, (UringSlice, MetaGeometry)>,
         dev_paths: BTreeMap<Guid, String>,
+        meta_paths: BTreeMap<Guid, PathBuf>,
         dev_inodes: BTreeMap<Guid, (u64, u64)>,
+        redundancy_warning: Option<String>,
     ) -> Self {
         Self {
             commit_lock: AsyncMutex::new(),
@@ -87,19 +105,51 @@ impl ConfigManager {
             cache: RefCell::new((doc, seqno)),
             fanout: RefCell::new(fanout),
             dev_paths: RefCell::new(dev_paths),
+            meta_paths: RefCell::new(meta_paths),
             dev_inodes: RefCell::new(dev_inodes),
+            redundancy_warning: RefCell::new(redundancy_warning),
+            offarray_intent_inodes: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// Seed the map of `OffArray` intent-file inodes owned by this coordinator
+    /// (recorded at boot so parity replace can safely reopen its own locked
+    /// `intent_p{j}.img` and re-acquire `flock` once `core.replace_disk` drops
+    /// the old handle).
+    pub(crate) fn set_offarray_intent_inodes(&self, inodes: BTreeMap<u16, (u64, u64)>) {
+        *self.offarray_intent_inodes.borrow_mut() = inodes;
+    }
+
+    pub(crate) fn offarray_intent_inode(&self, parity_idx: u16) -> Option<(u64, u64)> {
+        self.offarray_intent_inodes
+            .borrow()
+            .get(&parity_idx)
+            .copied()
+    }
+
+    pub(crate) fn set_offarray_intent_inode(&self, parity_idx: u16, inode: Option<(u64, u64)>) {
+        let mut map = self.offarray_intent_inodes.borrow_mut();
+        match inode {
+            Some(ino) => {
+                map.insert(parity_idx, ino);
+            }
+            None => {
+                map.remove(&parity_idx);
+            }
         }
     }
 
     /// Commit one config edit through the mirror: queue on `commit_lock`
     /// (`AsyncMutex`), take the mirror out of its cell, re-sync its disk
-    /// fan-out from the live set, write the next monotonic seqno to every disk,
-    /// refresh the doc cache, and put the mirror back.
+    /// fan-out from the live set, write the next monotonic seqno via 2PC across
+    /// every active replica (disks + enabled host store), refresh the doc
+    /// cache, and put the mirror back.
     ///
     /// If a disk in the fan-out fails fatally mid-commit, that peer is pruned
-    /// from `fanout` and the commit retries on the remaining active disks with
-    /// a fresh monotonic seqno — so `ReplaceJob`'s completing commit succeeds
-    /// as long as at least one mirror disk survives.
+    /// from `fanout` and the commit retries on the remaining active replicas
+    /// with a fresh monotonic seqno — so `ReplaceJob`'s completing commit
+    /// succeeds as long as at least one config replica (disk or host store)
+    /// survives.
     ///
     /// No `RefCell` borrow is held across any `.await`.
     pub(crate) async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
@@ -108,25 +158,34 @@ impl ConfigManager {
             let Some(mut mirror) = self.mirror.borrow_mut().take() else {
                 return Err("config mirror unavailable (internal error)".into());
             };
-            let fanout_entries: Vec<(Guid, UringDev, MetaGeometry)> = self
+            let fanout_entries: Vec<(Guid, UringSlice, MetaGeometry)> = self
                 .fanout
                 .borrow()
                 .iter()
-                .map(|(&g, (d, geom))| (g, d.clone(), *geom))
+                .map(|(&g, (s, geom))| (g, s.clone(), *geom))
                 .collect();
-            if fanout_entries.is_empty() {
+            if fanout_entries.is_empty() && !mirror.host().is_enabled() {
                 *self.mirror.borrow_mut() = Some(mirror);
-                return Err("config update failed: no active mirror disks remain".into());
+                return Err("config update failed: no active config replicas remain".into());
             }
-            let disks: Vec<(UringDev, MetaGeometry)> = fanout_entries
-                .iter()
-                .map(|(_, d, geom)| (d.clone(), *geom))
-                .collect();
+            let mut disks: Vec<(WindowedDev<UringDev>, MetaGeometry)> =
+                Vec::with_capacity(fanout_entries.len());
+            for (_, slice, geom) in &fanout_entries {
+                match slice.to_window() {
+                    Ok(win) => disks.push((win, *geom)),
+                    Err(e) => {
+                        *self.mirror.borrow_mut() = Some(mirror);
+                        return Err(format!("config window build failed: {e}"));
+                    }
+                }
+            }
             mirror.set_disks(disks);
             let res = mirror.update_reporting_failed(|m| edit(m)).await;
             match res {
                 Ok(seqno) => {
                     *self.cache.borrow_mut() = (mirror.current(), seqno);
+                    *self.redundancy_warning.borrow_mut() =
+                        mirror.host().check_offarray_redundancy();
                     *self.mirror.borrow_mut() = Some(mirror);
                     return Ok(seqno);
                 }
@@ -145,6 +204,15 @@ impl ConfigManager {
                     return Err(format!("config update failed: {e}"));
                 }
             }
+        }
+    }
+
+    /// Lock-free `SingleOffArrayCopy` redundancy warning check for `Status`.
+    pub(crate) fn check_offarray_redundancy(&self) -> Option<String> {
+        if let Some(mirror) = self.mirror.borrow().as_ref() {
+            mirror.host().check_offarray_redundancy()
+        } else {
+            self.redundancy_warning.borrow().clone()
         }
     }
 
@@ -196,23 +264,35 @@ impl ConfigManager {
         self.fanout.borrow_mut().remove(&guid);
     }
 
-    /// Adopt a device into the fan-out set (a rebuilt spare taking over a slot).
-    pub(crate) fn add_to_fanout(&self, guid: Guid, dev: UringDev, geom: MetaGeometry) {
-        self.fanout.borrow_mut().insert(guid, (dev, geom));
+    /// Adopt a device slice into the fan-out set (a rebuilt spare taking over a slot).
+    pub(crate) fn add_to_fanout(&self, guid: Guid, slice: UringSlice, geom: MetaGeometry) {
+        self.fanout.borrow_mut().insert(guid, (slice, geom));
     }
 
-    /// Swap a member's device-path and inode entries (rebuild completion: the
-    /// spare's path/inode replaces the old disk's).
+    /// Separate metadata partition path recorded for `guid`, if any (kernel
+    /// partition nodes in `ParityMeta`).
+    pub(crate) fn meta_path(&self, guid: Guid) -> Option<PathBuf> {
+        self.meta_paths.borrow().get(&guid).cloned()
+    }
+
+    /// Swap a member's device-path, optional metadata-path, and inode entries
+    /// (rebuild completion: the spare's path/inode replaces the old disk's).
     pub(crate) fn replace_dev_path(
         &self,
         old: Guid,
         new: Guid,
         path: String,
+        meta_path: Option<PathBuf>,
         inode: Option<(u64, u64)>,
     ) {
         let mut paths = self.dev_paths.borrow_mut();
         paths.remove(&old);
         paths.insert(new, path);
+        let mut mpaths = self.meta_paths.borrow_mut();
+        mpaths.remove(&old);
+        if let Some(mp) = meta_path {
+            mpaths.insert(new, mp);
+        }
         let mut inodes = self.dev_inodes.borrow_mut();
         inodes.remove(&old);
         if let Some(ino) = inode {
@@ -317,16 +397,21 @@ mod tests {
             let g1 =
                 MetaGeometry::from_meta_len(dev1.len_bytes(), a1.meta_len, config_slot_bytes())
                     .unwrap();
-            let (mirror, rep) = ConfigMirror::assemble(
-                vec![(dev0.clone(), g0), (dev1.clone(), g1)],
+            let (mirror, rep) = ConfigMirror::assemble_with_host(
+                vec![
+                    (UringSlice::whole(dev0.clone()).to_window().unwrap(), g0),
+                    (UringSlice::whole(dev1.clone()).to_window().unwrap(), g1),
+                ],
+                PosixHostConfigStore::disabled(),
                 Some(&a0.array_guid),
+                false,
             )
             .await
             .unwrap();
             let doc = mirror.current();
             let mut fanout = BTreeMap::new();
-            fanout.insert(a0.disk_guid, (dev0, g0));
-            fanout.insert(a1.disk_guid, (dev1, g1));
+            fanout.insert(a0.disk_guid, (UringSlice::whole(dev0), g0));
+            fanout.insert(a1.disk_guid, (UringSlice::whole(dev1), g1));
             let mgr = Rc::new(ConfigManager::new(
                 mirror,
                 doc,
@@ -334,6 +419,8 @@ mod tests {
                 fanout,
                 BTreeMap::new(),
                 BTreeMap::new(),
+                BTreeMap::new(),
+                None,
             ));
             (mgr, a0.disk_guid)
         })

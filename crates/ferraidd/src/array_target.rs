@@ -72,10 +72,12 @@ impl Future for TagReply<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn vd_io_task(
     q: &UblkQueue<'_>,
     tag: u16,
     vdev: usize,
+    read_only: bool,
     coord: &CoordHandle,
     bridge: &Arc<QueueBridge>,
     router: &ReplyRouter,
@@ -91,6 +93,19 @@ async fn vd_io_task(
         let op = iod.op_flags & 0xff;
         let off = iod.start_sector << 9;
         let bytes = iod.nr_sectors << 9;
+
+        if read_only
+            && matches!(
+                op,
+                libublk::sys::UBLK_IO_OP_WRITE
+                    | libublk::sys::UBLK_IO_OP_DISCARD
+                    | libublk::sys::UBLK_IO_OP_WRITE_ZEROES
+            )
+        {
+            q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), -libc::EROFS)
+                .await?;
+            continue;
+        }
 
         let vop = if bytes as usize > buf.len() {
             log::warn!(
@@ -178,7 +193,14 @@ async fn vd_pump_task(bridge: Arc<QueueBridge>, router: Rc<ReplyRouter>) {
     }
 }
 
-fn vd_queue_fn(qid: u16, dev: &UblkDev, vdev: usize, coord: CoordHandle, bridge: Arc<QueueBridge>) {
+fn vd_queue_fn(
+    qid: u16,
+    dev: &UblkDev,
+    vdev: usize,
+    read_only: bool,
+    coord: CoordHandle,
+    bridge: Arc<QueueBridge>,
+) {
     let depth = dev.dev_info.queue_depth;
     let q_rc = Rc::new(UblkQueue::new(qid, dev).unwrap());
     let exe_rc = Rc::new(smol::LocalExecutor::new());
@@ -197,7 +219,7 @@ fn vd_queue_fn(qid: u16, dev: &UblkDev, vdev: usize, coord: CoordHandle, bridge:
         let router = router.clone();
         let pool = pool.clone();
         f_vec.push(exe.spawn(async move {
-            match vd_io_task(&q, tag, vdev, &coord, &bridge, &router, &pool).await {
+            match vd_io_task(&q, tag, vdev, read_only, &coord, &bridge, &router, &pool).await {
                 Err(UblkError::QueueIsDown) | Ok(_) => {}
                 Err(e) => log::error!("vd_io_task failed for tag {}: {}", tag, e),
             }
@@ -235,6 +257,8 @@ pub struct ArrayHandle {
     pub meta: ArrayMeta,
     /// Its committed seqno at boot.
     pub seqno: u64,
+    /// True when the array is served strictly read-only.
+    pub read_only: bool,
 }
 
 /// Poll a scrub to completion, owning the invariant both the in-process
@@ -432,9 +456,16 @@ impl Drop for ArrayHandle {
 /// that want to serve status DURING recovery use [`coordinator::spawn`] +
 /// [`attach_vdevs`] directly (as `cmd_start` does).
 pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
-    // The simple attach path is never degraded; degraded start goes through
-    // `coordinator::spawn` + `attach_vdevs` directly (as `cmd_start` does).
-    let boot = coordinator::spawn(devices.to_vec(), false)?;
+    start_array_with_options(devices, coordinator::StartOptions::default())
+}
+
+/// Assemble and start the array with full [`coordinator::StartOptions`]
+/// (`allow_degraded`, `read_only`, `allow_foreign`, `OffArray` options, etc.).
+pub fn start_array_with_options(
+    devices: &[PathBuf],
+    opts: coordinator::StartOptions,
+) -> Result<ArrayHandle> {
+    let boot = coordinator::spawn_with_options(devices.to_vec(), opts)?;
     let outcome = match boot.waiter.wait() {
         Ok(o) => o,
         Err(e) => {
@@ -456,6 +487,7 @@ pub fn attach_vdevs(
 ) -> Result<ArrayHandle> {
     let mut vdevs = Vec::new();
     let mut dev_threads = Vec::new();
+    let read_only = boot.read_only;
 
     for (i, name) in boot.vdev_names.iter().enumerate() {
         let size = boot.vdev_sizes[i];
@@ -473,7 +505,9 @@ pub fn attach_vdevs(
         let thread = match std::thread::Builder::new()
             .name(format!("ferraid-vd{i}"))
             .spawn(move || {
-                if let Err(e) = run_vdev_device(i, size, io_align, coord, bridge, &ready_tx) {
+                if let Err(e) =
+                    run_vdev_device(i, size, io_align, read_only, coord, bridge, &ready_tx)
+                {
                     log::error!("vdev {i} failed: {e:#}");
                     let _ = ready_tx.send(Err(format!("{e:#}")));
                 }
@@ -510,8 +544,9 @@ pub fn attach_vdevs(
     }
 
     log::info!(
-        "array online: {} vdevs, recovery clean={} regions={}",
+        "array online: {} vdevs, read_only={}, recovery clean={} regions={}",
         vdevs.len(),
+        read_only,
         outcome.was_clean,
         outcome.recovered_regions
     );
@@ -525,6 +560,7 @@ pub fn attach_vdevs(
         was_clean: outcome.was_clean,
         meta: boot.meta,
         seqno: boot.seqno,
+        read_only,
     })
 }
 
@@ -550,12 +586,18 @@ fn run_vdev_device(
     vdev: usize,
     size: u64,
     io_align: u32,
+    read_only: bool,
     coord: CoordHandle,
     bridge: Arc<QueueBridge>,
     ready_tx: &mpsc::Sender<Result<i32, String>>,
 ) -> Result<()> {
     let lbs_shift = io_align.max(512).trailing_zeros() as u8;
     let pbs_shift = lbs_shift.max(12);
+    let attrs = if read_only {
+        libublk::sys::UBLK_ATTR_VOLATILE_CACHE | libublk::sys::UBLK_ATTR_READ_ONLY
+    } else {
+        libublk::sys::UBLK_ATTR_VOLATILE_CACHE
+    };
     let ctrl = libublk::ctrl::UblkCtrlBuilder::default()
         .name("ferraid")
         .id(-1)
@@ -583,7 +625,7 @@ fn run_vdev_device(
                 // a parity member on an all-error dm table stayed "healthy"
                 // through 20k+ guest fsyncs because none of them ever
                 // arrived.
-                attrs: libublk::sys::UBLK_ATTR_VOLATILE_CACHE,
+                attrs,
                 logical_bs_shift: lbs_shift,
                 physical_bs_shift: pbs_shift,
                 io_opt_shift: pbs_shift,
@@ -605,7 +647,7 @@ fn run_vdev_device(
     };
 
     let q_handler = move |qid: u16, dev: &UblkDev| {
-        vd_queue_fn(qid, dev, vdev, coord.clone(), bridge.clone());
+        vd_queue_fn(qid, dev, vdev, read_only, coord.clone(), bridge.clone());
     };
 
     ctrl.run_target(tgt_init, q_handler, device_fn)

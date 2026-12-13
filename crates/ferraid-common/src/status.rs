@@ -17,7 +17,7 @@ use crate::array::status::{OpKind, Progress};
 use crate::array::{ArrayStats, DiskHealth, RebuildReport, RecoveryReport, ScrubReport};
 use crate::disk::DiskMetrics;
 use crate::disk_ref::DiskRef;
-use crate::meta::{Guid, MemberRole, MemberState};
+use crate::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
 
 /// Array-level health, derived from member health + the recovery gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,11 +198,64 @@ pub struct ArrayStatus {
     pub region_size: u64,
     /// Bytes of each parity disk covering data (the parity extent).
     pub parity_cover: u64,
+    /// Pool metadata persistence mode (`tail_all`, `parity_meta`, `off_array`).
+    #[serde(default)]
+    pub metadata_mode: MetadataMode,
+    /// Positional parity coding scheme (`native`, `nonraid_pq`).
+    #[serde(default)]
+    pub parity_scheme: ParityScheme,
+    /// True when the array is mounted/served strictly read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Parity member names whose off-array intent log latched `intent_degraded`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent_degraded_members: Vec<String>,
+    /// Non-fatal config redundancy warning (e.g. `SingleOffArrayCopy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_redundancy_warning: Option<String>,
 }
 
 impl ArrayStatus {
     /// The in-flight operation of `kind`, if one is running.
     pub fn op(&self, kind: OpKind) -> Option<&OpProgress> {
         self.ops.iter().find(|o| o.progress.kind == kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_status_additive_fields_deserialize_with_defaults() {
+        // Legacy JSON omitting the v2 additive fields must deserialize cleanly.
+        let legacy = serde_json::json!({
+            "array_name": "tank",
+            "array_guid": Guid([0x11; 32]).to_hex(),
+            "config_seqno": 3,
+            "state": "healthy",
+            "stats": ArrayStats::default(),
+            "dirty_regions": 0,
+            "members": [],
+            "ops": [],
+            "last_rebuild": null,
+            "last_scrub": null,
+            "last_recovery": null,
+            "last_idle_clear": null,
+            "granule_size": 4096,
+            "region_size": 16384,
+            "parity_cover": 65536
+        });
+        let st: ArrayStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(st.metadata_mode, MetadataMode::TailAll);
+        assert_eq!(st.parity_scheme, ParityScheme::Native);
+        assert!(!st.read_only);
+        assert!(st.intent_degraded_members.is_empty());
+        assert_eq!(st.config_redundancy_warning, None);
+
+        // Empty optional vectors/options are skipped on serialization.
+        let serialized = serde_json::to_value(&st).unwrap();
+        assert!(serialized.get("intent_degraded_members").is_none());
+        assert!(serialized.get("config_redundancy_warning").is_none());
     }
 }

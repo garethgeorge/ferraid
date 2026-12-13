@@ -934,6 +934,11 @@ fn fuzz_rpc_json_deserialization() {
             granule_size: 4096,
             region_size: 16384,
             parity_cover: 65536,
+            metadata_mode: Default::default(),
+            parity_scheme: Default::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            config_redundancy_warning: None,
         },
         vdevs: vec![VdevInfo {
             name: "d0".into(),

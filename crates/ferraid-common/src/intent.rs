@@ -292,6 +292,24 @@ impl IntentParams {
     pub fn device_len_required(&self) -> u64 {
         device_len_required(self.region_count)
     }
+
+    /// Whether these persisted intent-log parameters match `expected`:
+    /// compares `array_uuid`, `region_size`, `region_count`, and (unless the
+    /// `canary-stale-parity-epoch` falsifiability bug is compiled in)
+    /// `parity_epoch`.
+    pub fn matches_expected(&self, expected: &IntentParams) -> bool {
+        if self.array_uuid != expected.array_uuid
+            || self.region_size != expected.region_size
+            || self.region_count != expected.region_count
+        {
+            return false;
+        }
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        if self.parity_epoch != expected.parity_epoch {
+            return false;
+        }
+        true
+    }
 }
 
 /// Errors from the intent log.
@@ -1097,6 +1115,24 @@ mod tests {
         let p5 = p0.clone().with_epoch(5);
         assert_eq!(p5.parity_epoch(), 5);
         assert_ne!(p0, p5);
+    }
+
+    #[test]
+    fn intent_params_matches_expected_checks_geometry_and_epoch() {
+        let base = IntentParams::new(UUID, 65536, 16).with_epoch(2);
+        assert!(base.matches_expected(&base));
+
+        let mut other_uuid = UUID;
+        other_uuid[0] ^= 0xFF;
+        assert!(!base.matches_expected(&IntentParams::new(other_uuid, 65536, 16).with_epoch(2)));
+        assert!(!base.matches_expected(&IntentParams::new(UUID, 32768, 16).with_epoch(2)));
+        assert!(!base.matches_expected(&IntentParams::new(UUID, 65536, 32).with_epoch(2)));
+
+        let stale_epoch = IntentParams::new(UUID, 65536, 16).with_epoch(3);
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        assert!(!base.matches_expected(&stale_epoch));
+        #[cfg(feature = "canary-stale-parity-epoch")]
+        assert!(base.matches_expected(&stale_epoch));
     }
 
     #[test]

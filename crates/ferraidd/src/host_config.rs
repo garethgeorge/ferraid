@@ -42,8 +42,29 @@ const TENTATIVE_TMP_FILENAME: &str = "config.tentative.tmp";
 /// Host-local secondary mirror target list inside a pool directory.
 pub const MIRRORS_CONF_FILENAME: &str = "mirrors.conf";
 
+/// Durable clean-shutdown state file for `OffArray --clean-flag-only` mode.
+pub const CLEAN_STATE_FILENAME: &str = "clean_state.json";
+const CLEAN_STATE_TMP_FILENAME: &str = "clean_state.tmp";
+
+/// Optional pointer file inside `<pool_dir>` naming an operator-configured
+/// `--meta-dir` for `OffArray` intent logs / `clean_state.json`.
+pub const META_DIR_LINK_FILENAME: &str = "meta_dir.link";
+
+/// Environment variable overriding the `/var/lib/ferraid` base directory
+/// (`$FERRAID_VAR_DIR/pools`).
+pub const FERRAID_VAR_DIR_ENV: &str = "FERRAID_VAR_DIR";
+
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
+
+/// Durable clean-shutdown flag persisted in `clean_state.json` for
+/// `MetadataMode::OffArray` pools running with `--clean-flag-only`
+/// (Design 01 §2.3 item 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CleanState {
+    pub seqno: u64,
+    pub clean: bool,
+}
 
 /// Outcome of the most recent secondary-mirror fan-out performed by
 /// [`PosixHostConfigStore::commit`].
@@ -66,12 +87,31 @@ pub struct MirrorReport {
 /// secondary mirror paths.
 #[derive(Debug, Clone)]
 pub struct PosixHostConfigStore {
+    enabled: bool,
     pool_dir: PathBuf,
     secondary_mirrors: Vec<PathBuf>,
     last_mirror_report: Arc<Mutex<MirrorReport>>,
 }
 
 impl PosixHostConfigStore {
+    /// Construct a disabled no-op host store (`is_enabled() == false`) so
+    /// legacy `TailAll` pools share the exact monomorphized
+    /// `ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>` type with
+    /// zero `dyn Trait`.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            pool_dir: PathBuf::new(),
+            secondary_mirrors: Vec::new(),
+            last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
+        }
+    }
+
+    /// True if this store is active (`false` for [`Self::disabled`]).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Construct a store at the default production path
     /// `/var/lib/ferraid/pools/<pool_guid_hex>/`.
     pub fn new(pool_guid: Guid) -> Self {
@@ -87,6 +127,7 @@ impl PosixHostConfigStore {
     /// Construct a store directly from a pool directory path.
     pub fn from_pool_dir(pool_dir: impl Into<PathBuf>) -> Self {
         Self {
+            enabled: true,
             pool_dir: pool_dir.into(),
             secondary_mirrors: Vec::new(),
             last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
@@ -139,6 +180,80 @@ impl PosixHostConfigStore {
             .clone()
     }
 
+    /// Check secondary-mirror redundancy for `MetadataMode::OffArray` pools
+    /// (Design 01 §2.3): emits an actionable `SingleOffArrayCopy` warning if 0
+    /// secondary mirror targets are configured or reachable.
+    pub fn check_offarray_redundancy(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        if self.secondary_mirrors.is_empty() {
+            return Some(
+                "SingleOffArrayCopy: OffArray pool config has no secondary mirror targets \
+                 configured (only 1 copy exists on the host); configure a backup mirror via \
+                 --config-mirror <path> or mirrors.conf"
+                    .to_string(),
+            );
+        }
+        let report = self.last_mirror_report();
+        if report.configured > 0 {
+            if report.reachable == 0 {
+                return Some(format!(
+                    "SingleOffArrayCopy: 0 of {} configured secondary config mirror target(s) \
+                     were reachable on the last commit; check target availability or add another \
+                     mirror via --config-mirror <path>",
+                    report.configured
+                ));
+            }
+            return None;
+        }
+        let reachable = self
+            .secondary_mirrors
+            .iter()
+            .filter(|p| secondary_mirror_is_reachable(p))
+            .count();
+        if reachable == 0 {
+            return Some(format!(
+                "SingleOffArrayCopy: 0 of {} configured secondary config mirror target(s) \
+                 are currently reachable; ensure a mirror target is mounted or add one via \
+                 --config-mirror <path>",
+                self.secondary_mirrors.len()
+            ));
+        }
+        None
+    }
+
+    /// Full path to `clean_state.json` inside this pool's directory.
+    pub fn clean_state_path(&self) -> PathBuf {
+        self.pool_dir.join(CLEAN_STATE_FILENAME)
+    }
+
+    /// Read `clean_state.json` from this pool's directory.
+    pub fn read_clean_state(&self) -> Result<Option<CleanState>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        read_clean_state(&self.pool_dir)
+    }
+
+    /// Atomically mark `clean_state.json` dirty (`clean = false`) before
+    /// serving writable IO in `OffArray --clean-flag-only` mode.
+    pub fn mark_dirty_for_boot(&self, seqno: u64) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        mark_dirty_for_boot(&self.pool_dir, seqno)
+    }
+
+    /// Atomically mark `clean_state.json` clean (`clean = true`) on clean
+    /// shutdown after all disks have flushed in `OffArray --clean-flag-only` mode.
+    pub fn mark_clean_on_shutdown(&self, seqno: u64) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        mark_clean_on_shutdown(&self.pool_dir, seqno)
+    }
+
     fn fan_out_mirrors(&self, env: &ConfigEnvelope, pretty_bytes: &[u8]) {
         let mut report = MirrorReport {
             configured: self.secondary_mirrors.len(),
@@ -170,15 +285,28 @@ impl PosixHostConfigStore {
 }
 
 impl HostConfigStore for PosixHostConfigStore {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError> {
+        if !self.enabled {
+            return Ok(None);
+        }
         read_envelope_file(&self.config_path(), CommitPhase::Committed)
     }
 
     async fn read_tentative(&self) -> Result<Option<ConfigEnvelope>, DevError> {
+        if !self.enabled {
+            return Ok(None);
+        }
         read_envelope_file(&self.tentative_path(), CommitPhase::Tentative)
     }
 
     async fn write_tentative(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
+        if !self.enabled {
+            return Ok(());
+        }
         ensure_dir_mode(&self.pool_dir, DIR_MODE).map_err(map_io_err)?;
         let bytes = serialize_envelope_pretty(env)?;
         atomic_write_in_dir(
@@ -191,6 +319,9 @@ impl HostConfigStore for PosixHostConfigStore {
     }
 
     async fn commit(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
+        if !self.enabled {
+            return Ok(());
+        }
         ensure_dir_mode(&self.pool_dir, DIR_MODE).map_err(map_io_err)?;
         let bytes = serialize_envelope_pretty(env)?;
         atomic_write_in_dir(&self.pool_dir, CONFIG_TMP_FILENAME, CONFIG_FILENAME, &bytes)
@@ -211,6 +342,9 @@ impl HostConfigStore for PosixHostConfigStore {
     }
 
     async fn discard_tentative(&self) -> Result<(), DevError> {
+        if !self.enabled {
+            return Ok(());
+        }
         let tent = self.tentative_path();
         match fs::remove_file(&tent) {
             Ok(()) => {}
@@ -219,6 +353,146 @@ impl HostConfigStore for PosixHostConfigStore {
         }
         fsync_dir(&self.pool_dir).map_err(map_io_err)
     }
+}
+
+// ---- Host directory, pool store construction, and clean-flag helpers -----
+
+fn host_pools_dir_inner(
+    override_dir: Option<&Path>,
+    var_dir_env: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(var_dir) = var_dir_env
+        && !var_dir.is_empty()
+    {
+        return PathBuf::from(var_dir).join("pools");
+    }
+    PathBuf::from(DEFAULT_POOLS_DIR)
+}
+
+/// Resolve the host pools base directory with precedence:
+/// `override_dir` -> `$FERRAID_VAR_DIR/pools` -> [`DEFAULT_POOLS_DIR`].
+pub fn host_pools_dir(override_dir: Option<&Path>) -> PathBuf {
+    host_pools_dir_inner(override_dir, std::env::var_os(FERRAID_VAR_DIR_ENV))
+}
+
+/// Construct a [`PosixHostConfigStore`] for `pool_guid` under
+/// `host_pools_dir(base_dir)`, loading secondary targets from `mirrors.conf`
+/// and appending deduplicated `extra_mirrors`.
+pub fn store_for_pool(
+    base_dir: Option<&Path>,
+    pool_guid: Guid,
+    extra_mirrors: &[PathBuf],
+) -> Result<PosixHostConfigStore> {
+    let pools_base = host_pools_dir(base_dir);
+    let mut store =
+        PosixHostConfigStore::in_base_dir(pools_base, pool_guid).with_mirrors_from_conf()?;
+    if !extra_mirrors.is_empty() {
+        let mut mirrors = store.secondary_mirrors().to_vec();
+        for m in extra_mirrors {
+            if !mirrors.contains(m) {
+                mirrors.push(m.clone());
+            }
+        }
+        store.set_secondary_mirrors(mirrors);
+    }
+    Ok(store)
+}
+
+/// Resolve the `OffArray` metadata directory for intent files and
+/// `clean_state.json`: `override_meta_dir` -> `<pool_dir>/meta_dir.link` ->
+/// `pool_dir`.
+pub fn resolve_offarray_meta_dir(
+    pool_dir: &Path,
+    override_meta_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(dir) = override_meta_dir {
+        return Ok(dir.to_path_buf());
+    }
+    let link_file = pool_dir.join(META_DIR_LINK_FILENAME);
+    match fs::read_to_string(&link_file) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(pool_dir.to_path_buf())
+            } else {
+                Ok(PathBuf::from(trimmed))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(pool_dir.to_path_buf()),
+        Err(e) => Err(e).with_context(|| format!("read {}", link_file.display())),
+    }
+}
+
+/// Read `<meta_dir>/clean_state.json` for `OffArray --clean-flag-only`.
+/// Missing or corrupt JSON returns `Ok(None)` (callers treat `None` as dirty).
+pub fn read_clean_state(meta_dir: &Path) -> Result<Option<CleanState>> {
+    let path = meta_dir.join(CLEAN_STATE_FILENAME);
+    let data = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    match serde_json::from_slice::<CleanState>(&data) {
+        Ok(st) => Ok(Some(st)),
+        Err(e) => {
+            log::warn!(
+                "corrupt clean_state.json at {}: {e}; treating pool as dirty",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Crash-safe atomic write of `<meta_dir>/clean_state.json`
+/// (`tmp -> fchmod -> sync_data -> rename -> fsync(dir)`).
+pub fn write_clean_state(meta_dir: &Path, state: &CleanState) -> Result<()> {
+    ensure_dir_mode(meta_dir, DIR_MODE)
+        .with_context(|| format!("create meta dir {}", meta_dir.display()))?;
+    let mut bytes = serde_json::to_vec_pretty(state).context("serialize clean_state.json")?;
+    bytes.push(b'\n');
+    atomic_write_in_dir(
+        meta_dir,
+        CLEAN_STATE_TMP_FILENAME,
+        CLEAN_STATE_FILENAME,
+        &bytes,
+    )
+    .with_context(|| format!("write {}", meta_dir.join(CLEAN_STATE_FILENAME).display()))
+}
+
+/// Atomically persist `CleanState { seqno, clean: false }` before serving
+/// writable guest IO in `OffArray --clean-flag-only` mode.
+pub fn mark_dirty_for_boot(meta_dir: &Path, seqno: u64) -> Result<()> {
+    write_clean_state(
+        meta_dir,
+        &CleanState {
+            seqno,
+            clean: false,
+        },
+    )
+}
+
+/// Atomically persist `CleanState { seqno, clean: true }` on clean shutdown
+/// after all array devices have been flushed in `OffArray --clean-flag-only` mode.
+pub fn mark_clean_on_shutdown(meta_dir: &Path, seqno: u64) -> Result<()> {
+    write_clean_state(meta_dir, &CleanState { seqno, clean: true })
+}
+
+fn secondary_mirror_is_reachable(target: &Path) -> bool {
+    if target.is_dir() {
+        return true;
+    }
+    let is_json_file = target
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        || target.is_file();
+    is_json_file
+        && target
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty() && p.is_dir())
 }
 
 // ---- Ring-1 discovery scan & mirrors.conf helpers ------------------------
@@ -977,5 +1251,138 @@ mod tests {
 
         // Missing mirrors.conf reads as empty.
         assert!(read_mirrors_conf(s2.pool_dir()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn disabled_host_store_is_noop() {
+        let store = PosixHostConfigStore::disabled();
+        assert!(!store.is_enabled());
+        assert!(!HostConfigStore::is_enabled(&store));
+        assert!(store.check_offarray_redundancy().is_none());
+
+        let pool_guid = guid(21);
+        let (meta, _) = make_v2_parity_meta(pool_guid, "disabled", 256 << 10);
+        let env = ConfigEnvelope::new(1, 1, CommitPhase::Committed, Hash128::ZERO, meta).unwrap();
+        assert!(smol::block_on(store.read_committed()).unwrap().is_none());
+        assert!(smol::block_on(store.read_tentative()).unwrap().is_none());
+        smol::block_on(store.write_tentative(&env)).unwrap();
+        smol::block_on(store.commit(&env)).unwrap();
+        smol::block_on(store.discard_tentative()).unwrap();
+    }
+
+    #[test]
+    fn host_pools_dir_precedence_and_store_for_pool_dedup_and_redundancy() {
+        // Precedence: override_dir -> $FERRAID_VAR_DIR/pools -> DEFAULT_POOLS_DIR.
+        assert_eq!(
+            host_pools_dir_inner(Some(Path::new("/custom/pools")), Some("/env/var".into())),
+            PathBuf::from("/custom/pools")
+        );
+        assert_eq!(
+            host_pools_dir_inner(None, Some("/env/var".into())),
+            PathBuf::from("/env/var/pools")
+        );
+        assert_eq!(
+            host_pools_dir_inner(None, Some("".into())),
+            PathBuf::from(DEFAULT_POOLS_DIR)
+        );
+        assert_eq!(
+            host_pools_dir_inner(None, None),
+            PathBuf::from(DEFAULT_POOLS_DIR)
+        );
+
+        let tmp = TmpDir::new("store_for_pool");
+        let pools_base = tmp.path.join("pools");
+        let m1 = tmp.path.join("mirror1");
+        let m2 = tmp.path.join("mirror2");
+        let missing = tmp.path.join("not_mounted");
+        fs::create_dir_all(&m1).unwrap();
+        fs::create_dir_all(&m2).unwrap();
+
+        let g = guid(22);
+        let pool_dir = pools_base.join(g.to_hex());
+        write_mirrors_conf(&pool_dir, std::slice::from_ref(&m1)).unwrap();
+
+        // store_for_pool loads mirrors.conf and appends deduplicated extra_mirrors.
+        let store =
+            store_for_pool(Some(&pools_base), g, &[m1.clone(), m2.clone(), m2.clone()]).unwrap();
+        assert_eq!(store.secondary_mirrors(), &[m1.clone(), m2.clone()]);
+        assert!(
+            store.check_offarray_redundancy().is_none(),
+            "reachable mirrors must suppress SingleOffArrayCopy"
+        );
+
+        // No secondary mirrors -> SingleOffArrayCopy warning.
+        let lonely = store_for_pool(Some(&pools_base), guid(23), &[]).unwrap();
+        let warn = lonely
+            .check_offarray_redundancy()
+            .expect("expected SingleOffArrayCopy warning");
+        assert!(warn.contains("SingleOffArrayCopy"), "got: {warn}");
+
+        // Only unreachable mirror -> SingleOffArrayCopy warning.
+        let unreach =
+            store_for_pool(Some(&pools_base), guid(24), std::slice::from_ref(&missing)).unwrap();
+        let warn2 = unreach
+            .check_offarray_redundancy()
+            .expect("expected SingleOffArrayCopy warning for unreachable mirror");
+        assert!(warn2.contains("SingleOffArrayCopy"), "got: {warn2}");
+    }
+
+    #[test]
+    fn clean_state_atomic_roundtrip_and_corrupt_fallback() {
+        let tmp = TmpDir::new("clean_state");
+        let meta_dir = tmp.path.join("meta");
+
+        // Missing -> None.
+        assert_eq!(read_clean_state(&meta_dir).unwrap(), None);
+
+        // Mark dirty for boot.
+        mark_dirty_for_boot(&meta_dir, 5).unwrap();
+        assert_eq!(
+            read_clean_state(&meta_dir).unwrap(),
+            Some(CleanState {
+                seqno: 5,
+                clean: false,
+            })
+        );
+        let mode = fs::metadata(meta_dir.join(CLEAN_STATE_FILENAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, FILE_MODE);
+
+        // Mark clean on shutdown.
+        mark_clean_on_shutdown(&meta_dir, 7).unwrap();
+        assert_eq!(
+            read_clean_state(&meta_dir).unwrap(),
+            Some(CleanState {
+                seqno: 7,
+                clean: true,
+            })
+        );
+
+        // Corrupt clean_state.json -> safely degrades to Ok(None) (dirty).
+        fs::write(meta_dir.join(CLEAN_STATE_FILENAME), b"not json").unwrap();
+        assert_eq!(read_clean_state(&meta_dir).unwrap(), None);
+
+        // resolve_offarray_meta_dir honors override -> meta_dir.link -> pool_dir.
+        let pool_dir = tmp.path.join("pool");
+        fs::create_dir_all(&pool_dir).unwrap();
+        assert_eq!(
+            resolve_offarray_meta_dir(&pool_dir, None).unwrap(),
+            pool_dir
+        );
+        let linked = tmp.path.join("external_meta");
+        fs::write(
+            pool_dir.join(META_DIR_LINK_FILENAME),
+            format!("{}\n", linked.display()),
+        )
+        .unwrap();
+        assert_eq!(resolve_offarray_meta_dir(&pool_dir, None).unwrap(), linked);
+        let explicit = tmp.path.join("override_meta");
+        assert_eq!(
+            resolve_offarray_meta_dir(&pool_dir, Some(&explicit)).unwrap(),
+            explicit
+        );
     }
 }

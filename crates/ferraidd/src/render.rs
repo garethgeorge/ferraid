@@ -695,6 +695,11 @@ mod tests {
             granule_size: 4096,
             region_size: 16384,
             parity_cover: 1 << 20,
+            metadata_mode: Default::default(),
+            parity_scheme: Default::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            config_redundancy_warning: None,
         }
     }
 

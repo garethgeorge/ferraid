@@ -55,6 +55,8 @@
 //! the spare's log then its anchor before the recording commit. All three are
 //! safe because nothing trusts a disk until the config commit that follows.
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result, bail};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::dev_adapters::WindowedDev;
@@ -196,13 +198,50 @@ pub async fn write_member_anchor_v2<D: BlockDev>(
     .await
 }
 
+/// Conventional file path for an `OffArray` parity member's off-array
+/// binary SVP intent log (`<meta_dir>/intent_p{parity_idx}.img`, Doc 1 §2.3).
+pub fn offarray_intent_path(meta_dir: &Path, parity_idx: usize) -> PathBuf {
+    meta_dir.join(format!("intent_p{parity_idx}.img"))
+}
+
+/// Ensure an `OffArray` intent-log file exists with mode `0600` and is at
+/// least `min_len` bytes long (without truncating an already-large-enough
+/// existing file).
+pub fn ensure_offarray_intent_file(path: &Path, min_len: u64) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create off-array meta dir {}", parent.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open/create off-array intent file {}", path.display()))?;
+    let cur_len = f
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if cur_len < min_len {
+        f.set_len(min_len)
+            .with_context(|| format!("size off-array intent file {}", path.display()))?;
+        f.sync_data()
+            .with_context(|| format!("sync off-array intent file {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Open one parity disk's intent log, validating the stored array UUID (the
 /// array GUID's 16-byte prefix). `Ok(None)` means the tail window holds no
 /// USABLE log — never formatted, damaged beyond both header slots, or (when
-/// `expected` is given) carrying a region size/count that disagrees with the
-/// expected geometry (an offline `add`/`remove` torn before its config
-/// commit left a log describing the wrong region grid). The caller recreates
-/// it all-dirty ([`format_parity_intent`]) and recovers this disk in full.
+/// `expected` is given) failing [`IntentParams::matches_expected`] (geometry
+/// or `parity_epoch` mismatch). The caller recreates it all-dirty
+/// ([`format_parity_intent`]) and recovers this disk in full.
 pub async fn open_parity_intent<D: BlockDev>(
     window: D,
     uuid: [u8; 16],
@@ -219,24 +258,27 @@ pub async fn open_parity_intent<D: BlockDev>(
             }
             if let Some(exp) = expected {
                 let p = intent.params();
-                if p.region_size() != exp.region_size() || p.region_count() != exp.region_count() {
-                    log::warn!(
-                        "intent log geometry ({} regions of {}) disagrees with the \
-                         config ({} regions of {}); treating it as no valid log",
-                        p.region_count(),
-                        p.region_size(),
-                        exp.region_count(),
-                        exp.region_size()
-                    );
-                    return Ok(None);
-                }
                 if p.parity_epoch() != exp.parity_epoch() {
                     log::warn!(
                         "intent log parity_epoch ({}) disagrees with config parity_epoch ({}); \
-                         fencing stale parity log and treating it as no valid log",
+                         fencing stale parity log",
                         p.parity_epoch(),
                         exp.parity_epoch()
                     );
+                }
+                if !p.matches_expected(exp) {
+                    if p.region_size() != exp.region_size()
+                        || p.region_count() != exp.region_count()
+                    {
+                        log::warn!(
+                            "intent log geometry ({} regions of {}) disagrees with the \
+                             config ({} regions of {}); treating it as no valid log",
+                            p.region_count(),
+                            p.region_size(),
+                            exp.region_count(),
+                            exp.region_size()
+                        );
+                    }
                     return Ok(None);
                 }
             }

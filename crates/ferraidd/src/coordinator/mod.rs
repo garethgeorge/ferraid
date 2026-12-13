@@ -45,12 +45,13 @@ use std::sync::mpsc;
 
 use anyhow::{Context, Result};
 use ferraid_common::array::{
-    ArrayCore, ArrayError, DiskHealth, OpKind, OpUnit, Progress, RecoveryReport,
+    ArrayCore, ArrayError, DiskHealth, OffArrayIntentErrorPolicy, OpKind, OpUnit, Progress,
+    RecoveryReport,
 };
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::{Guid, MemberState};
+use ferraid_common::meta::{Guid, MemberRole, MemberState, MetadataMode};
 use ferraid_common::status::{
     ArrayState, ArrayStatus, IdleClearSummary, MemberStatus, OpProgress, RebuildSummary,
     RecoverySummary, ScrubSummary,
@@ -66,7 +67,7 @@ mod replace;
 
 pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
-pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome};
+pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions};
 use config::ConfigManager;
 use jobs::{BackgroundJob, ScrubRunOutcome, run_scrub};
 pub use mailbox::{CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp};
@@ -91,6 +92,19 @@ const TICK_MS: u64 = 2_000;
 /// Assembly happens ON the coordinator thread: `UringDev` handles are
 /// `Rc`-based and cannot cross threads, so only the paths do.
 pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorBoot> {
+    spawn_with_options(
+        devices,
+        StartOptions {
+            allow_degraded,
+            ..Default::default()
+        },
+    )
+}
+
+/// Spawn the coordinator with full [`StartOptions`] (mode-aware assembly,
+/// degraded R/W fencing vs `--read-only`, `OffArray` intent policy &
+/// `clean_flag_only`, foreign pool handling, custom host config dir).
+pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<CoordinatorBoot> {
     let handle = CoordHandle::new()?;
 
     let (assembled_tx, assembled_rx) = mpsc::channel::<Result<AssembledInfo, String>>();
@@ -102,7 +116,7 @@ pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorB
         .spawn(move || {
             let res = run(
                 devices,
-                allow_degraded,
+                opts,
                 thread_handle,
                 assembled_tx.clone(),
                 ready_tx.clone(),
@@ -127,6 +141,7 @@ pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorB
             vdev_names: info.vdev_names,
             meta: info.meta,
             seqno: info.seqno,
+            read_only: info.read_only,
             waiter: BootWaiter { rx: ready_rx },
         }),
         Ok(Err(e)) => Err(anyhow::anyhow!("coordinator failed to start: {e}")),
@@ -182,6 +197,16 @@ struct CoordState {
     /// every parity spare) must provide.
     parity_cover: u64,
     scrub_total_granules: u64,
+    /// True when mounted/served strictly read-only (`-EROFS` on writes, all
+    /// mutating RPCs and background config/intent writes disabled).
+    read_only: bool,
+    /// Resolved `OffArray` metadata directory for `intent_p*.img` / `clean_state.json`.
+    offarray_meta_dir: Option<PathBuf>,
+    /// True when `OffArray --clean-flag-only` mode is active.
+    clean_flag_only: bool,
+    /// `OffArray` intent error policy (retained for parity replaces).
+    #[allow(dead_code)]
+    offarray_policy: OffArrayIntentErrorPolicy,
 }
 
 impl CoordState {
@@ -237,6 +262,27 @@ impl CoordState {
             });
             return;
         }
+        if self.read_only {
+            match op {
+                VdevOp::Write { data, .. } => {
+                    reply.complete(IoReply {
+                        tag,
+                        result: -libc::EROFS,
+                        data: Some(data),
+                    });
+                    return;
+                }
+                VdevOp::Flush => {
+                    reply.complete(IoReply {
+                        tag,
+                        result: 0,
+                        data: None,
+                    });
+                    return;
+                }
+                VdevOp::Read { .. } => {}
+            }
+        }
         let core = self.core.clone();
         self.spawn(async move {
             let (result, data) = handle_io(&core, vdev, op).await;
@@ -249,9 +295,47 @@ impl CoordState {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
+        if self.read_only {
+            // Strictly read-only: zero writes to disks, intent logs, or clean_state.json.
+            let _ = done.send(Ok(()));
+            return;
+        }
         let core = self.core.clone();
+        let config = self.config.clone();
+        let clean_flag_only = self.clean_flag_only;
+        let offarray_meta_dir = self.offarray_meta_dir.clone();
         self.spawn(async move {
             let res = core.settle().await.map_err(|e| e.to_string());
+            let res = match res {
+                Ok(()) => {
+                    if clean_flag_only
+                        && let Some(ref meta_dir) = offarray_meta_dir
+                    {
+                        let (doc, seqno) = config.current();
+                        let n_parity = doc.members_of(MemberRole::Parity).count();
+                        let any_intent_degraded =
+                            (0..n_parity).any(|j| core.parity_intent_degraded(j));
+                        if !any_intent_degraded && core.dirty_region_union().is_empty() {
+                            if let Err(e) =
+                                crate::host_config::mark_clean_on_shutdown(meta_dir, seqno)
+                            {
+                                let _ = done.send(Err(format!(
+                                    "mark clean_state.json clean on shutdown: {e:#}"
+                                )));
+                                return;
+                            }
+                        } else {
+                            log::warn!(
+                                "skipping clean_state.json clean mark (intent_degraded={} dirty={})",
+                                any_intent_degraded,
+                                core.dirty_region_union().count_ones()
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
             let _ = done.send(res);
         });
     }
@@ -326,6 +410,17 @@ impl CoordState {
         })
         .collect();
         let state = ArrayState::derive(self.recovery.running(), members.iter().map(|m| m.health));
+        let intent_degraded_members: Vec<String> = doc
+            .members_of(MemberRole::Parity)
+            .enumerate()
+            .filter(|&(j, _)| self.core.parity_intent_degraded(j))
+            .map(|(_, m)| m.name.clone())
+            .collect();
+        let config_redundancy_warning = if doc.metadata_mode == MetadataMode::OffArray {
+            self.config.check_offarray_redundancy()
+        } else {
+            None
+        };
         let _ = done.send(ArrayStatus {
             array_name: doc.array_name.clone(),
             array_guid: doc.array_guid,
@@ -342,10 +437,19 @@ impl CoordState {
             granule_size: self.core.layout().granule_size(),
             region_size: self.core.layout().region_size(),
             parity_cover: self.parity_cover,
+            metadata_mode: doc.metadata_mode,
+            parity_scheme: doc.parity_scheme,
+            read_only: self.read_only,
+            intent_degraded_members,
+            config_redundancy_warning,
         });
     }
 
     fn on_fail(&self, disk: String, done: mpsc::Sender<Result<(), String>>) {
+        if self.read_only {
+            let _ = done.send(Err("array is mounted read-only; `fail` is disabled".into()));
+            return;
+        }
         if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
@@ -377,6 +481,12 @@ impl CoordState {
     }
 
     fn on_replace(&self, disk: String, path: PathBuf, done: mpsc::Sender<Result<(), String>>) {
+        if self.read_only {
+            let _ = done.send(Err(
+                "array is mounted read-only; `replace` is disabled".into()
+            ));
+            return;
+        }
         if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
@@ -412,7 +522,9 @@ impl CoordState {
     /// the ring) and checked against the core's replace preconditions.
     fn prepare_replace_job(&self, disk: String, path: PathBuf) -> Result<ReplaceJob, String> {
         let resolved = self.config.resolve(&disk)?;
-        let old_guid = resolved.1;
+        let (_dref, old_guid, role) = resolved;
+        let (doc, _) = self.config.current();
+        let metadata_mode = doc.metadata_mode;
         // Detect self-replace (`reattach`, or `replace` onto the member's own
         // backing device): this process already holds `flock(LOCK_EX)` on the
         // old fd in `ArrayCore`, so open unlocked and re-acquire the lock once
@@ -423,6 +535,25 @@ impl CoordState {
         };
         let self_replace =
             target_inode.is_some() && target_inode == self.config.dev_inode(old_guid);
+
+        // In v2 modes (`ParityMeta` / `OffArray`), run Design 01 §5.4 pre-flight
+        // safety guards BEFORE opening the spare R/W (so mount/holder/flock/
+        // O_EXCL/foreign-signature refusals happen before taking flock or
+        // touching the disk). Self-replace legitimately reuses the failed
+        // member's own device and skips non-blank signature refusal.
+        if !self_replace && metadata_mode != MetadataMode::TailAll {
+            let target_role = match role {
+                MemberRole::Data => crate::preflight::TargetRole::DataReplace,
+                MemberRole::Parity => crate::preflight::TargetRole::Parity,
+            };
+            let pf_opts = crate::preflight::PreflightOpts {
+                off_array: metadata_mode == MetadataMode::OffArray,
+                ..Default::default()
+            };
+            crate::preflight::preflight_check_target(&path, target_role, pf_opts)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+
         let dev = if self_replace {
             UringDev::open_unlocked(&path, self.reactor.clone())
         } else {
@@ -437,9 +568,10 @@ impl CoordState {
             resolved,
             spare_guid,
             dev,
+            path,
             spare_path,
             self_replace,
-        );
+        )?;
         job.validate()?;
         Ok(job)
     }
@@ -456,6 +588,12 @@ impl CoordState {
     /// the completing config commit, with no second code path to keep
     /// correct.
     fn on_reattach(&self, disk: String, done: mpsc::Sender<Result<(), String>>) {
+        if self.read_only {
+            let _ = done.send(Err(
+                "array is mounted read-only; `reattach` is disabled".into()
+            ));
+            return;
+        }
         if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
@@ -499,6 +637,10 @@ impl CoordState {
     }
 
     fn on_scrub(&self, done: mpsc::Sender<Result<(), String>>) {
+        if self.read_only {
+            let _ = done.send(Err("array is mounted read-only; `scrub` is disabled".into()));
+            return;
+        }
         if self.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
@@ -568,11 +710,15 @@ impl CoordState {
     }
 
     fn on_tick(&self, now_ms: u64) {
+        if self.read_only {
+            // Read-only mode issues zero config commits and zero intent-log writes.
+            return;
+        }
         // Health→config reconciliation runs on EVERY tick, recovery included
         // (see its doc comment for why); only the dwell clearing below is
         // suppressed while recovery owns the intent state.
         self.reconcile_failed_members();
-        if self.recovery.running() {
+        if self.recovery.running() || self.clean_flag_only {
             return;
         }
         // Dwell-based lazy clearing; at most one driver in flight.
@@ -726,7 +872,7 @@ impl CoordState {
 
 fn run(
     devices: Vec<PathBuf>,
-    allow_degraded: bool,
+    opts: StartOptions,
     handle: CoordHandle,
     assembled_tx: mpsc::Sender<Result<AssembledInfo, String>>,
     ready_tx: mpsc::Sender<Result<RecoveryOutcome, String>>,
@@ -736,14 +882,16 @@ fn run(
     let exe = Rc::new(smol::LocalExecutor::new());
 
     // One-shot boot/assembly on this thread (the `UringDev` handles are
-    // `Rc`-based and cannot cross threads): assemble the pool, build the
-    // windows, open/recreate the intent logs, construct the core, and apply
-    // the config's durable Failed states. See `boot::assemble_core`.
-    let boot = assemble_core(&devices, allow_degraded, &reactor, &exe)?;
+    // `Rc`-based and cannot cross threads): assemble the pool, apply pre-write
+    // fencing / identity refreshes, build windows, open/recreate intent logs,
+    // construct the core, and apply durable Failed/Absent states.
+    let boot = assemble_core(&devices, &opts, &reactor, &exe)?;
     let meta = boot.info.meta.clone();
     let seqno = boot.info.seqno;
     let array_guid = meta.array_guid;
     let vdev_sizes = boot.info.vdev_sizes.clone();
+    let read_only = boot.read_only;
+    let read_only_was_clean = boot.read_only_was_clean;
 
     // Assembly succeeded and the service loop is about to start: report back
     // now, BEFORE recovery — the caller serves `Status` while recovery runs.
@@ -754,19 +902,24 @@ fn run(
     // keyed by member GUID, the progress cells, and the recovery/shutdown
     // flags. Bundled into `CoordState` so each handler clones only what it
     // needs (see the `CoordState` doc comment).
+    let config = Rc::new(ConfigManager::new(
+        boot.mirror,
+        meta,
+        seqno,
+        boot.fanout,
+        boot.dev_paths,
+        boot.meta_paths,
+        boot.dev_inodes,
+        boot.config_redundancy_warning,
+    ));
+    config.set_offarray_intent_inodes(boot.offarray_intent_inodes);
+
     let state = CoordState {
         core: boot.core.clone(),
         exe: exe.clone(),
         reactor: reactor.clone(),
         inflight: Rc::new(Cell::new(0usize)),
-        config: Rc::new(ConfigManager::new(
-            boot.mirror,
-            meta,
-            seqno,
-            boot.fanout,
-            boot.dev_paths,
-            boot.dev_inodes,
-        )),
+        config,
         rebuild: Rc::new(BackgroundJob::new()),
         scrub: Rc::new(BackgroundJob::new()),
         // Born running with a zero-total placeholder: a `Status` racing the
@@ -785,6 +938,10 @@ fn run(
         array_guid,
         parity_cover: boot.parity_cover,
         scrub_total_granules: boot.scrub_total_granules,
+        read_only,
+        offarray_meta_dir: boot.offarray_meta_dir,
+        clean_flag_only: boot.clean_flag_only,
+        offarray_policy: boot.offarray_policy,
     };
     let mut shutting_down = false;
 
@@ -794,11 +951,31 @@ fn run(
         &mut *doorbell_buf as *mut u64 as *mut u8,
     )?;
 
-    // Recovery driver: resumable steps whose IO parks on the ring, so the
-    // service loop below stays live (and serves Status) throughout. Counted
-    // in `inflight` (via `state.spawn`) so a clean Shutdown waits for it to
-    // bail.
-    {
+    // Recovery driver: in `--read-only` mode we NEVER write to parity disks or
+    // intent logs, so we finish recovery immediately with zero writes.
+    if read_only {
+        let report = RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Regions,
+                cursor: 0,
+                total: 0,
+                done: true,
+            },
+            granules_rewritten: 0,
+            unrecoverable_granules: 0,
+            was_clean: read_only_was_clean,
+        };
+        state.recovery.finish(Some(RecoverySummary {
+            report,
+            duration_ms: state.recovery.elapsed_ms(),
+            error: None,
+        }));
+        let _ = ready_tx.send(Ok(RecoveryOutcome {
+            recovered_regions: 0,
+            was_clean: read_only_was_clean,
+        }));
+    } else {
         let core = state.core.clone();
         let recovery = state.recovery.clone();
         let shutdown_flag = state.shutdown_flag.clone();
@@ -975,5 +1152,983 @@ async fn run_recovery<O>(
         if r.progress.done {
             return Ok(Some(r));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::fs::{FileExt, symlink};
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use ferraid_common::config_store::ConfigMirror;
+    use ferraid_common::file_dev::FileDev;
+    use ferraid_common::meta::{
+        ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, MemberMeta, ParityScheme,
+    };
+    use ferraid_common::meta_region::{
+        FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, PARITY_META_TAIL_BYTES,
+        probe_anchor,
+    };
+
+    use crate::gpt::{
+        generate_gpt_uuid, plan_fresh_data_gpt, plan_parity_tail_gpt, read_gpt, write_gpt_layout,
+    };
+    use crate::host_config::{
+        CLEAN_STATE_FILENAME, CleanState, PosixHostConfigStore, read_clean_state,
+        read_verified_config_file,
+    };
+    use crate::member_format::{
+        format_parity_intent, generate_guid, intent_params_with_epoch, offarray_intent_path,
+        open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
+    };
+
+    struct TmpDir {
+        path: PathBuf,
+    }
+
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!("ferraid_w3a_{}_{}_{tag}", std::process::id(), id));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_sparse(path: &Path, len: u64) {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        f.set_len(len).unwrap();
+    }
+
+    fn send_io(handle: &CoordHandle, vdev: usize, op: VdevOp) -> IoReply {
+        let bridge = QueueBridge::new().unwrap();
+        handle.send(CoordMsg::Io {
+            vdev,
+            tag: 0,
+            op,
+            reply: bridge.clone(),
+        });
+        let mut counter = 0u64;
+        // Wait for the queue bridge eventfd to fire.
+        let rc = unsafe {
+            libc::read(
+                bridge.eventfd_raw(),
+                &mut counter as *mut u64 as *mut libc::c_void,
+                8,
+            )
+        };
+        assert_eq!(rc, 8, "QueueBridge eventfd read");
+        bridge.drain().pop().expect("one IoReply")
+    }
+
+    fn write_vdev(handle: &CoordHandle, vdev: usize, off: u64, fill: u8, len: usize) -> i32 {
+        let mut buf = AlignedBuf::new(len);
+        buf.as_mut_slice().fill(fill);
+        send_io(handle, vdev, VdevOp::Write { off, data: buf }).result
+    }
+
+    fn read_vdev(handle: &CoordHandle, vdev: usize, off: u64, len: u32) -> (i32, Option<Vec<u8>>) {
+        let reply = send_io(handle, vdev, VdevOp::Read { off, len });
+        (reply.result, reply.data.map(|b| b.as_slice().to_vec()))
+    }
+
+    fn flush_vdev(handle: &CoordHandle, vdev: usize) -> i32 {
+        send_io(handle, vdev, VdevOp::Flush).result
+    }
+
+    fn stop_clean(boot: CoordinatorBoot) {
+        boot.handle.settle().unwrap();
+        boot.handle.shutdown();
+        boot.join.join().unwrap().unwrap();
+    }
+
+    fn stop_unclean(boot: CoordinatorBoot) {
+        boot.handle.shutdown();
+        boot.join.join().unwrap().unwrap();
+    }
+
+    fn wait_rebuild_done(handle: &CoordHandle) -> RebuildSummary {
+        for _ in 0..400 {
+            let st = handle.status().unwrap();
+            if st.op(OpKind::Rebuild).is_none()
+                && let Some(last) = st.last_rebuild
+            {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("rebuild did not finish in time");
+    }
+
+    /// Format a 2-data + 1-parity `ParityMeta` pool on regular `.img` GPT files
+    /// (20 MiB disks: 1 MiB head + 2 MiB P1 + 16 MiB P2 + Backup GPT).
+    struct ParityMetaFixture {
+        _dir: TmpDir,
+        pools_dir: PathBuf,
+        d0: PathBuf,
+        d1: PathBuf,
+        p0: PathBuf,
+        array_guid: Guid,
+        p1_start: u64,
+        p1_len: u64,
+        p2_start: u64,
+        p2_len: u64,
+        region_size: u64,
+    }
+
+    fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
+        let dir = TmpDir::new(tag);
+        let pools_dir = dir.join("pools");
+        let d0 = dir.join("d0.img");
+        let d1 = dir.join("d1.img");
+        let p0 = dir.join("p0.img");
+        // 20 MiB total: [0..1 MiB) GPT, [1..3 MiB) P1 (2 MiB), [3..19 MiB) P2 (16 MiB), tail Backup GPT.
+        let disk_len: u64 = 20 << 20;
+        let lbs: u64 = 512;
+        let granule: u64 = 4096;
+        let region: u64 = 64 << 10;
+
+        for p in [&d0, &d1, &p0] {
+            make_sparse(p, disk_len);
+        }
+
+        let mut data_parts = Vec::new();
+        for (i, path) in [&d0, &d1].iter().enumerate() {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let specs = plan_fresh_data_gpt(
+                disk_len,
+                lbs,
+                &format!("ferraid-data-{name}"),
+                PARITY_META_TAIL_BYTES,
+            )
+            .unwrap();
+            let dg = generate_gpt_uuid().unwrap();
+            let tbl = write_gpt_layout(&f, disk_len, lbs, dg, &specs).unwrap();
+            let p1 = tbl.partition(1).unwrap();
+            data_parts.push((
+                format!("d{i}"),
+                p1.start_bytes(lbs),
+                p1.len_bytes(lbs),
+                p1.part_uuid_str(),
+                tbl.disk_guid_str(),
+            ));
+        }
+
+        let pf = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
+        let p_specs = plan_parity_tail_gpt(disk_len, lbs, name, PARITY_META_TAIL_BYTES).unwrap();
+        let p_dg = generate_gpt_uuid().unwrap();
+        let p_tbl = write_gpt_layout(&pf, disk_len, lbs, p_dg, &p_specs).unwrap();
+        let p1 = p_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
+        let p2 = p_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
+        let p1_start = p1.start_bytes(lbs);
+        let p1_len = p1.len_bytes(lbs);
+        let p2_start = p2.start_bytes(lbs);
+        let p2_len = p2.len_bytes(lbs);
+        assert_eq!(data_parts[0].2, p1_len);
+        assert_eq!(data_parts[1].2, p1_len);
+
+        let array_guid = generate_guid().unwrap();
+        let d0_guid = generate_guid().unwrap();
+        let d1_guid = generate_guid().unwrap();
+        let p0_guid = generate_guid().unwrap();
+        let p2_geom = parity_meta_geometry(p2_len, p1_len, region).unwrap();
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::ParityMeta,
+            parity_scheme: ParityScheme::Native,
+            array_guid,
+            array_name: name.to_string(),
+            granule_size: granule,
+            region_size: region,
+            members: vec![
+                MemberMeta {
+                    guid: d0_guid,
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: p1_len,
+                        part_uuid: Some(data_parts[0].3.clone()),
+                        gpt_disk_guid: Some(data_parts[0].4.clone()),
+                        hw_ids: Vec::new(),
+                        fs_sig: None,
+                        file_hint: None,
+                    }),
+                },
+                MemberMeta {
+                    guid: d1_guid,
+                    name: "d1".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: p1_len,
+                        part_uuid: Some(data_parts[1].3.clone()),
+                        gpt_disk_guid: Some(data_parts[1].4.clone()),
+                        hw_ids: Vec::new(),
+                        fs_sig: None,
+                        file_hint: None,
+                    }),
+                },
+                MemberMeta {
+                    guid: p0_guid,
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: Some(p2_geom),
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: p1_len,
+                        part_uuid: Some(p1.part_uuid_str()),
+                        gpt_disk_guid: Some(p_tbl.disk_guid_str()),
+                        hw_ids: Vec::new(),
+                        fs_sig: None,
+                        file_hint: None,
+                    }),
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        meta.validate().unwrap();
+
+        let p0_fdev = FileDev::open(&p0, true).unwrap();
+        let p2_win = WindowedDev::new(p0_fdev.clone(), p2_start, p2_len).unwrap();
+        let intent_win = WindowedDev::new(p0_fdev, p2_start, p2_geom.intent_window_len()).unwrap();
+        let iparams = intent_params_with_epoch(array_guid.uuid16(), region, p1_len, 0);
+        smol::block_on(format_parity_intent(intent_win, &iparams)).unwrap();
+        smol::block_on(write_member_anchor_v2(
+            &p2_win,
+            &p2_geom,
+            array_guid,
+            p0_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap();
+        let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+        smol::block_on(ConfigMirror::format_with_host(
+            vec![(p2_win, p2_geom)],
+            store,
+            meta,
+        ))
+        .unwrap();
+
+        ParityMetaFixture {
+            _dir: dir,
+            pools_dir,
+            d0,
+            d1,
+            p0,
+            array_guid,
+            p1_start,
+            p1_len,
+            p2_start,
+            p2_len,
+            region_size: region,
+        }
+    }
+
+    fn read_file_range(path: &Path, off: u64, len: usize) -> Vec<u8> {
+        let f = File::open(path).unwrap();
+        let mut buf = vec![0u8; len];
+        f.read_exact_at(&mut buf, off).unwrap();
+        buf
+    }
+
+    #[test]
+    fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
+        let fx = create_parity_meta_fixture("pm_io", "pmpool");
+        let file_len = fs::metadata(&fx.d0).unwrap().len();
+        let p1_end = fx.p1_start + fx.p1_len;
+
+        // Snapshot every byte outside Partition 1 on both data disks (head GPT + trailing slack + backup GPT).
+        let d0_head_before = read_file_range(&fx.d0, 0, fx.p1_start as usize);
+        let d0_tail_before = read_file_range(&fx.d0, p1_end, (file_len - p1_end) as usize);
+        let d1_head_before = read_file_range(&fx.d1, 0, fx.p1_start as usize);
+        let d1_tail_before = read_file_range(&fx.d1, p1_end, (file_len - p1_end) as usize);
+
+        let opts = StartOptions {
+            host_config_dir: Some(fx.pools_dir.clone()),
+            ..Default::default()
+        };
+
+        // 1. First boot: initial parity sync + IO + clean shutdown.
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        let outcome = boot.waiter.wait().unwrap();
+        assert!(!outcome.was_clean);
+        assert!(outcome.recovered_regions > 0);
+
+        let st = boot.handle.status().unwrap();
+        assert_eq!(st.metadata_mode, MetadataMode::ParityMeta);
+        assert_eq!(st.parity_scheme, ParityScheme::Native);
+        assert!(!st.read_only);
+        assert!(st.intent_degraded_members.is_empty());
+        assert_eq!(st.config_redundancy_warning, None);
+        assert_eq!(st.state, ArrayState::Healthy);
+
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0xA5, 8192), 8192);
+        assert_eq!(write_vdev(&boot.handle, 1, 4096, 0x5A, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 0), 0);
+        assert_eq!(flush_vdev(&boot.handle, 1), 0);
+
+        let (r0, b0) = read_vdev(&boot.handle, 0, 0, 8192);
+        assert_eq!(r0, 8192);
+        assert_eq!(b0.unwrap(), vec![0xA5; 8192]);
+        let (r1, b1) = read_vdev(&boot.handle, 1, 4096, 8192);
+        assert_eq!(r1, 8192);
+        assert_eq!(b1.unwrap(), vec![0x5A; 8192]);
+        stop_clean(boot);
+
+        // Zero ferraid bytes touched outside Partition 1 on both data disks.
+        assert_eq!(
+            read_file_range(&fx.d0, 0, fx.p1_start as usize),
+            d0_head_before
+        );
+        assert_eq!(
+            read_file_range(&fx.d0, p1_end, (file_len - p1_end) as usize),
+            d0_tail_before
+        );
+        assert_eq!(
+            read_file_range(&fx.d1, 0, fx.p1_start as usize),
+            d1_head_before
+        );
+        assert_eq!(
+            read_file_range(&fx.d1, p1_end, (file_len - p1_end) as usize),
+            d1_tail_before
+        );
+
+        // 2. Restart cleanly: 0 regions recovered, data persists, test ReplaceJob on d1 & p0.
+        let boot2 = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        let outcome2 = boot2.waiter.wait().unwrap();
+        assert!(outcome2.was_clean);
+        assert_eq!(outcome2.recovered_regions, 0);
+
+        // Fail d1 and verify degraded read reconstructs 0x5A via parity.
+        boot2.handle.fail("d1".into()).unwrap();
+        let (rd, bd) = read_vdev(&boot2.handle, 1, 4096, 8192);
+        assert_eq!(rd, 8192);
+        assert_eq!(bd.unwrap(), vec![0x5A; 8192]);
+
+        // Preflight rejects non-blank spare (e.g. XFS magic at offset 0).
+        let dirty_spare = fx._dir.join("dirty_spare.img");
+        make_sparse(&dirty_spare, file_len);
+        {
+            let f = OpenOptions::new().write(true).open(&dirty_spare).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+        }
+        let err = boot2.handle.replace("d1".into(), dirty_spare).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not blank"),
+            "preflight must reject non-blank spare: {err:#}"
+        );
+
+        // Blank data spare succeeds: gets GPT P1 + zero ferraid anchors + rebuilt data.
+        let d1_spare = fx._dir.join("d1_spare.img");
+        make_sparse(&d1_spare, file_len);
+        boot2.handle.replace("d1".into(), d1_spare.clone()).unwrap();
+        let d1_rep = wait_rebuild_done(&boot2.handle);
+        assert_eq!(d1_rep.error, None, "d1 rebuild failed: {d1_rep:?}");
+
+        // Verify d1_spare has GPT P1 and ZERO ferraid anchor anywhere.
+        let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
+        assert!(smol::block_on(probe_anchor(&spare_fdev)).unwrap().is_none());
+        let spare_file = File::open(&d1_spare).unwrap();
+        let spare_gpt = read_gpt(&spare_file, file_len, 512)
+            .unwrap()
+            .expect("GPT on data spare");
+        assert_eq!(spare_gpt.partitions.len(), 1);
+
+        // Fail p0 and replace onto a blank ParityMeta parity spare (gets GPT P1+P2 + Anchor::v2).
+        boot2.handle.fail("p0".into()).unwrap();
+        let p0_spare = fx._dir.join("p0_spare.img");
+        make_sparse(&p0_spare, file_len);
+        boot2.handle.replace("p0".into(), p0_spare.clone()).unwrap();
+        let p0_rep = wait_rebuild_done(&boot2.handle);
+        assert_eq!(p0_rep.error, None, "p0 rebuild failed: {p0_rep:?}");
+        stop_clean(boot2);
+
+        // 3. Reboot with replaced d1_spare + p0_spare and verify both data & parity!
+        let boot3 = spawn_with_options(vec![fx.d0.clone(), d1_spare, p0_spare], opts).unwrap();
+        let outcome3 = boot3.waiter.wait().unwrap();
+        assert!(outcome3.was_clean);
+        assert_eq!(outcome3.recovered_regions, 0);
+        let (_, b0) = read_vdev(&boot3.handle, 0, 0, 8192);
+        assert_eq!(b0.unwrap(), vec![0xA5; 8192]);
+        let (_, b1) = read_vdev(&boot3.handle, 1, 4096, 8192);
+        assert_eq!(b1.unwrap(), vec![0x5A; 8192]);
+        stop_clean(boot3);
+    }
+
+    #[test]
+    fn parity_meta_foreign_pool_refused_unless_allow_foreign() {
+        let fx = create_parity_meta_fixture("pm_foreign", "traveler");
+        let empty_host_dir = fx._dir.join("empty_pools");
+        fs::create_dir_all(&empty_host_dir).unwrap();
+
+        let err = match spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            StartOptions {
+                host_config_dir: Some(empty_host_dir.clone()),
+                allow_foreign: false,
+                ..Default::default()
+            },
+        ) {
+            Ok(_) => panic!("foreign pool must be refused without allow_foreign"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("FOREIGN") && msg.contains("ferraidd import traveler"),
+            "unexpected foreign refusal error: {msg}"
+        );
+        // Refusal must NOT create local config.json.
+        assert!(
+            !empty_host_dir
+                .join(fx.array_guid.to_hex())
+                .join("config.json")
+                .exists()
+        );
+
+        // Explicit allow_foreign permits boot.
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            StartOptions {
+                host_config_dir: Some(empty_host_dir),
+                allow_foreign: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+        stop_clean(boot);
+    }
+
+    #[test]
+    fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
+        let fx = create_parity_meta_fixture("pm_fence", "fencepool");
+        let base_opts = StartOptions {
+            host_config_dir: Some(fx.pools_dir.clone()),
+            pool_hint: Some("fencepool".into()),
+            ..Default::default()
+        };
+
+        // Initial clean setup: write 0x11 on d0, settle & stop cleanly (seqno=1, epoch=0).
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            base_opts.clone(),
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0x11, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 0), 0);
+        stop_clean(boot);
+
+        // ---- Part A: --read-only degraded boot with sole parity p0 ABSENT ----
+        let ro_boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone()],
+            StartOptions {
+                allow_degraded: true,
+                read_only: true,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+        assert!(ro_boot.read_only);
+        let ro_outcome = ro_boot.waiter.wait().unwrap();
+        assert_eq!(ro_outcome.recovered_regions, 0);
+
+        let ro_st = ro_boot.handle.status().unwrap();
+        assert!(ro_st.read_only);
+        assert_eq!(ro_st.config_seqno, 1, "read-only must NOT commit config");
+        let p0_st = ro_st.members.iter().find(|m| m.name == "p0").unwrap();
+        assert_eq!(p0_st.state, MemberState::Ok);
+        assert_eq!(p0_st.health, DiskHealth::Absent);
+
+        // Reads succeed; writes fail with -EROFS; mutating RPCs are rejected.
+        let (r, bytes) = read_vdev(&ro_boot.handle, 0, 0, 8192);
+        assert_eq!(r, 8192);
+        assert_eq!(bytes.unwrap(), vec![0x11; 8192]);
+        assert_eq!(write_vdev(&ro_boot.handle, 0, 0, 0x99, 8192), -libc::EROFS);
+        assert!(ro_boot.handle.fail("d0".into()).is_err());
+        assert!(ro_boot.handle.scrub().is_err());
+        assert!(ro_boot.handle.reattach("p0".into()).is_err());
+        assert!(ro_boot.handle.replace("p0".into(), fx.p0.clone()).is_err());
+        stop_clean(ro_boot);
+
+        // Verify host config.json was completely untouched (seqno=1, p0 Ok, epoch=0).
+        let host_cfg = read_verified_config_file(
+            &fx.pools_dir
+                .join(fx.array_guid.to_hex())
+                .join("config.json"),
+        )
+        .unwrap();
+        assert_eq!(host_cfg.seqno, 1);
+        let host_p0 = host_cfg
+            .meta
+            .members
+            .iter()
+            .find(|m| m.name == "p0")
+            .unwrap();
+        assert_eq!(host_p0.state, MemberState::Ok);
+        assert_eq!(host_p0.parity_epoch, 0);
+
+        // Replug p0 after --read-only degraded boot -> 0 fence, 0 resync!
+        let rejoin_boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            base_opts.clone(),
+        )
+        .unwrap();
+        let rejoin_out = rejoin_boot.waiter.wait().unwrap();
+        assert!(
+            rejoin_out.was_clean,
+            "replug after --read-only must stay clean"
+        );
+        assert_eq!(rejoin_out.recovered_regions, 0);
+        stop_clean(rejoin_boot);
+
+        // ---- Part B: Degraded R/W boot with p0 ABSENT -> pre-write fence ----
+        let rw_deg = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone()],
+            StartOptions {
+                allow_degraded: true,
+                read_only: false,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+        rw_deg.waiter.wait().unwrap();
+
+        // Pre-write fence MUST already be durable on host config.json BEFORE any write!
+        let fenced_cfg = read_verified_config_file(
+            &fx.pools_dir
+                .join(fx.array_guid.to_hex())
+                .join("config.json"),
+        )
+        .unwrap();
+        assert_eq!(fenced_cfg.seqno, 2);
+        let fenced_p0 = fenced_cfg
+            .meta
+            .members
+            .iter()
+            .find(|m| m.name == "p0")
+            .unwrap();
+        assert_eq!(fenced_p0.state, MemberState::Failed);
+        assert_eq!(fenced_p0.parity_epoch, 1);
+
+        // Land guest write 0x22 on d0 while p0 is absent (making stale p0 obsolete).
+        assert_eq!(write_vdev(&rw_deg.handle, 0, 0, 0x22, 8192), 8192);
+        assert_eq!(flush_vdev(&rw_deg.handle, 0), 0);
+        stop_clean(rw_deg);
+
+        // Layer 2 check: stale p0's intent log at epoch 0 is rejected when expecting epoch 1.
+        {
+            let p0_fdev = FileDev::open(&fx.p0, false).unwrap();
+            let p2_geom = parity_meta_geometry(fx.p2_len, fx.p1_len, fx.region_size).unwrap();
+            let intent_win =
+                WindowedDev::new(p0_fdev, fx.p2_start, p2_geom.intent_window_len()).unwrap();
+            let exp1 =
+                intent_params_with_epoch(fx.array_guid.uuid16(), fx.region_size, fx.p1_len, 1);
+            let opened = smol::block_on(open_parity_intent(
+                intent_win,
+                fx.array_guid.uuid16(),
+                Some(&exp1),
+            ))
+            .unwrap();
+            assert!(
+                opened.is_none(),
+                "stale epoch 0 intent log must be fenced when expecting epoch 1"
+            );
+        }
+
+        // Replug stale p0: assembly adopts seqno=2 and holds p0 Failed (NEVER trusts stale p0).
+        let stale_return = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            base_opts.clone(),
+        )
+        .unwrap();
+        stale_return.waiter.wait().unwrap();
+        let st_ret = stale_return.handle.status().unwrap();
+        assert_eq!(st_ret.config_seqno, 2);
+        let p0_ret = st_ret.members.iter().find(|m| m.name == "p0").unwrap();
+        assert_eq!(p0_ret.state, MemberState::Failed);
+        assert_eq!(p0_ret.health, DiskHealth::Failed);
+
+        // Reattach p0 -> rebuilds p0 in full at parity_epoch=1 -> verifies reconstruction of 0x22.
+        stale_return.handle.reattach("p0".into()).unwrap();
+        let reattach_rep = wait_rebuild_done(&stale_return.handle);
+        assert_eq!(
+            reattach_rep.error, None,
+            "reattach p0 failed: {reattach_rep:?}"
+        );
+        stop_clean(stale_return);
+
+        // Reboot cleanly, fail d0, verify degraded read reconstructs NEW 0x22 (not stale 0x11)!
+        let verify_boot =
+            spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], base_opts)
+                .unwrap();
+        let verify_out = verify_boot.waiter.wait().unwrap();
+        assert!(verify_out.was_clean);
+        assert_eq!(verify_out.recovered_regions, 0);
+        verify_boot.handle.fail("d0".into()).unwrap();
+        let (rr, rbytes) = read_vdev(&verify_boot.handle, 0, 0, 8192);
+        assert_eq!(rr, 8192);
+        assert_eq!(rbytes.unwrap(), vec![0x22; 8192]);
+        stop_clean(verify_boot);
+    }
+
+    struct OffArrayFixture {
+        _dir: TmpDir,
+        pools_dir: PathBuf,
+        d0: PathBuf,
+        d1: PathBuf,
+        p0: PathBuf,
+        array_guid: Guid,
+        disk_len: u64,
+    }
+
+    fn create_offarray_fixture(tag: &str, name: &str) -> OffArrayFixture {
+        let dir = TmpDir::new(tag);
+        let pools_dir = dir.join("pools");
+        let d0 = dir.join("d0.img");
+        let d1 = dir.join("d1.img");
+        let p0 = dir.join("p0.img");
+        let disk_len: u64 = 1 << 20; // 1 MiB raw files, 0 ferraid bytes on all disks
+        for p in [&d0, &d1, &p0] {
+            make_sparse(p, disk_len);
+        }
+        let d0 = fs::canonicalize(&d0).unwrap();
+        let d1 = fs::canonicalize(&d1).unwrap();
+        let p0 = fs::canonicalize(&p0).unwrap();
+
+        let array_guid = generate_guid().unwrap();
+        let make_member = |mname: &str, role: MemberRole, path: &Path| MemberMeta {
+            guid: generate_guid().unwrap(),
+            name: mname.into(),
+            role,
+            state: MemberState::Ok,
+            usable_bytes: disk_len,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: None,
+            identity: Some(DataDiskIdentity {
+                dev_len_bytes: disk_len,
+                part_uuid: None,
+                gpt_disk_guid: None,
+                hw_ids: Vec::new(),
+                fs_sig: None,
+                file_hint: Some(path.display().to_string()),
+            }),
+        };
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::OffArray,
+            parity_scheme: ParityScheme::Native,
+            array_guid,
+            array_name: name.to_string(),
+            granule_size: 4096,
+            region_size: 64 << 10,
+            members: vec![
+                make_member("d0", MemberRole::Data, &d0),
+                make_member("d1", MemberRole::Data, &d1),
+                make_member("p0", MemberRole::Parity, &p0),
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        meta.validate().unwrap();
+
+        let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+        smol::block_on(ConfigMirror::format_with_host(
+            Vec::<(FileDev, ferraid_common::meta_region::MetaGeometry)>::new(),
+            store,
+            meta,
+        ))
+        .unwrap();
+
+        OffArrayFixture {
+            _dir: dir,
+            pools_dir,
+            d0,
+            d1,
+            p0,
+            array_guid,
+            disk_len,
+        }
+    }
+
+    fn create_sealable_memfd(name: &str) -> OwnedFd {
+        let cname = std::ffi::CString::new(name).unwrap();
+        // Safety: standard Linux memfd_create with valid NUL-terminated name.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                cname.as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "memfd_create failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // Safety: newly created valid owned fd.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
+    }
+
+    #[test]
+    fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
+        let fx = create_offarray_fixture("offarray_all", "offpool");
+        let meta_dir = fx.pools_dir.join(fx.array_guid.to_hex());
+
+        // ---- Part A: SingleOffArrayCopy warning, intent_p0.img, mirror suppression, replace ----
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            StartOptions {
+                host_config_dir: Some(fx.pools_dir.clone()),
+                pool_hint: Some("offpool".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = boot.waiter.wait().unwrap();
+        assert!(!out.was_clean);
+        assert!(out.recovered_regions > 0);
+        assert!(offarray_intent_path(&meta_dir, 0).is_file());
+
+        let st = boot.handle.status().unwrap();
+        assert_eq!(st.metadata_mode, MetadataMode::OffArray);
+        assert!(
+            st.config_redundancy_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("SingleOffArrayCopy")),
+            "expected SingleOffArrayCopy warning, got {:?}",
+            st.config_redundancy_warning
+        );
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0xCC, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 0), 0);
+        stop_clean(boot);
+
+        // Zero ferraid anchors on all 3 disks.
+        for p in [&fx.d0, &fx.d1, &fx.p0] {
+            let fdev = FileDev::open(p, false).unwrap();
+            assert!(smol::block_on(probe_anchor(&fdev)).unwrap().is_none());
+        }
+
+        // Reboot with a reachable secondary mirror -> SingleOffArrayCopy clears, clean restart!
+        let mirror_dir = fx._dir.join("secondary_mirror");
+        fs::create_dir_all(&mirror_dir).unwrap();
+        let boot2 = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            StartOptions {
+                host_config_dir: Some(fx.pools_dir.clone()),
+                pool_hint: Some("offpool".into()),
+                extra_config_mirrors: vec![mirror_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out2 = boot2.waiter.wait().unwrap();
+        assert!(out2.was_clean);
+        assert_eq!(out2.recovered_regions, 0);
+        assert_eq!(
+            boot2.handle.status().unwrap().config_redundancy_warning,
+            None
+        );
+
+        // Test OffArray parity ReplaceJob: zero metadata bytes written to spare.
+        boot2.handle.fail("p0".into()).unwrap();
+        let p0_new = fx._dir.join("p0_new.img");
+        make_sparse(&p0_new, fx.disk_len);
+        boot2.handle.replace("p0".into(), p0_new.clone()).unwrap();
+        let rep = wait_rebuild_done(&boot2.handle);
+        assert_eq!(rep.error, None, "OffArray p0 replace failed: {rep:?}");
+        stop_clean(boot2);
+        let p0_new_fdev = FileDev::open(&p0_new, false).unwrap();
+        assert!(
+            smol::block_on(probe_anchor(&p0_new_fdev))
+                .unwrap()
+                .is_none()
+        );
+
+        // ---- Part B: intent_degraded on off-array EPERM (DegradeIntent & FailClosed) ----
+        for policy in [
+            OffArrayIntentErrorPolicy::DegradeIntent,
+            OffArrayIntentErrorPolicy::FailClosed,
+        ] {
+            let memfd = create_sealable_memfd("offarray_intent");
+            let intent_dir = fx._dir.path.join(format!("intent_memfd_{policy:?}"));
+            fs::create_dir_all(&intent_dir).unwrap();
+            let intent_link = offarray_intent_path(&intent_dir, 0);
+            use std::os::unix::io::AsRawFd;
+            symlink(format!("/proc/self/fd/{}", memfd.as_raw_fd()), &intent_link).unwrap();
+
+            let b = spawn_with_options(
+                vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
+                StartOptions {
+                    host_config_dir: Some(fx.pools_dir.clone()),
+                    pool_hint: Some("offpool".into()),
+                    offarray_meta_dir: Some(intent_dir.clone()),
+                    offarray_policy: policy,
+                    extra_config_mirrors: vec![mirror_dir.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            b.waiter.wait().unwrap();
+            assert!(
+                b.handle
+                    .status()
+                    .unwrap()
+                    .intent_degraded_members
+                    .is_empty()
+            );
+
+            // Seal the off-array intent memfd read-only so the next mark_dirty
+            // hits a real kernel -EPERM through io_uring!
+            let rc =
+                unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
+            assert_eq!(rc, 0, "F_ADD_SEALS(F_SEAL_WRITE) failed");
+
+            // Write into an untouched region (offset 128 KiB = region 2) so mark_dirty writes to intent.
+            let wres = write_vdev(&b.handle, 0, 128 << 10, 0x77, 4096);
+            match policy {
+                OffArrayIntentErrorPolicy::DegradeIntent => assert_eq!(wres, 4096),
+                OffArrayIntentErrorPolicy::FailClosed => {
+                    assert!(wres < 0, "FailClosed must fail write")
+                }
+            }
+            let st_deg = b.handle.status().unwrap();
+            assert_eq!(st_deg.intent_degraded_members, vec!["p0".to_string()]);
+            let p0_h = st_deg
+                .members
+                .iter()
+                .find(|m| m.name == "p0")
+                .unwrap()
+                .health;
+            assert_eq!(
+                p0_h,
+                DiskHealth::Healthy,
+                "OffArray intent IO error must NEVER fail the healthy parity disk"
+            );
+            stop_unclean(b);
+        }
+
+        // ---- Part C: OffArray --clean-flag-only (clean_state.json, no intent_p0.img) ----
+        let cf_meta_dir = fx._dir.join("clean_flag_meta");
+        fs::create_dir_all(&cf_meta_dir).unwrap();
+        let cf_opts = StartOptions {
+            host_config_dir: Some(fx.pools_dir.clone()),
+            pool_hint: Some("offpool".into()),
+            offarray_meta_dir: Some(cf_meta_dir.clone()),
+            clean_flag_only: true,
+            extra_config_mirrors: vec![mirror_dir],
+            ..Default::default()
+        };
+
+        // Boot 1: missing clean_state.json -> dirty -> full recovery; marks dirty before serving.
+        let cf1 = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
+            cf_opts.clone(),
+        )
+        .unwrap();
+        let cf1_out = cf1.waiter.wait().unwrap();
+        assert!(!cf1_out.was_clean);
+        assert!(cf1_out.recovered_regions > 0);
+        assert!(
+            !offarray_intent_path(&cf_meta_dir, 0).exists(),
+            "clean_flag_only must NOT create intent_p0.img"
+        );
+        let mid_state = read_clean_state(&cf_meta_dir).unwrap().unwrap();
+        assert_eq!(
+            mid_state,
+            CleanState {
+                seqno: cf1.seqno,
+                clean: false,
+            }
+        );
+        assert_eq!(write_vdev(&cf1.handle, 1, 0, 0x33, 4096), 4096);
+        assert_eq!(flush_vdev(&cf1.handle, 1), 0);
+        stop_clean(cf1);
+
+        // Clean stop flipped clean_state.json -> clean: true.
+        assert!(cf_meta_dir.join(CLEAN_STATE_FILENAME).is_file());
+        let clean_st = read_clean_state(&cf_meta_dir).unwrap().unwrap();
+        assert!(clean_st.clean);
+
+        // Boot 2: clean restart (0 regions recovered), then UNCLEAN crash (no settle).
+        let cf2 = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
+            cf_opts.clone(),
+        )
+        .unwrap();
+        let cf2_out = cf2.waiter.wait().unwrap();
+        assert!(
+            cf2_out.was_clean,
+            "clean_flag_only must restart cleanly after clean stop"
+        );
+        assert_eq!(cf2_out.recovered_regions, 0);
+        assert!(!read_clean_state(&cf_meta_dir).unwrap().unwrap().clean);
+        stop_unclean(cf2);
+
+        // After unclean crash, clean_state.json stays clean=false -> Boot 3 forces ALL-DIRTY resync!
+        assert!(!read_clean_state(&cf_meta_dir).unwrap().unwrap().clean);
+        let cf3 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), p0_new], cf_opts).unwrap();
+        let cf3_out = cf3.waiter.wait().unwrap();
+        assert!(
+            !cf3_out.was_clean,
+            "unclean crash in clean_flag_only must force full resync"
+        );
+        assert!(cf3_out.recovered_regions > 0);
+        stop_clean(cf3);
     }
 }

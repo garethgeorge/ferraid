@@ -452,6 +452,8 @@ pub enum MetaError {
     BadMemberIdentity(Guid),
     /// `lineage` exceeds [`MAX_LINEAGE_ENTRIES`] or has non-increasing seqnos.
     InvalidLineage,
+    /// A parity member's `parity_epoch` reached `u64::MAX` and cannot advance.
+    ParityEpochOverflow(Guid),
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
     Layout(LayoutError),
 }
@@ -492,6 +494,9 @@ impl std::fmt::Display for MetaError {
                 write!(f, "member {g} has missing or invalid disk identity")
             }
             MetaError::InvalidLineage => f.write_str("config lineage ring is invalid"),
+            MetaError::ParityEpochOverflow(g) => {
+                write!(f, "member {g} parity_epoch overflow")
+            }
             MetaError::Layout(e) => write!(f, "geometry error: {e}"),
         }
     }
@@ -748,6 +753,74 @@ impl ArrayMeta {
                 "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
             )),
         }
+    }
+
+    /// Fence absent `MemberState::Ok` parity members before serving degraded
+    /// R/W writes (Design 01 §4.1 Layer 1): transitions every matching parity
+    /// member from `Ok` to `Failed` and increments its `parity_epoch` via
+    /// `checked_add(1)` (atomically pre-checked for overflow).
+    ///
+    /// Under the `canary-stale-parity-epoch` falsifiability feature, the
+    /// `parity_epoch` bump is deliberately skipped so stale-parity tests prove
+    /// they catch missing epoch fencing.
+    ///
+    /// Returns the GUIDs transitioned from `Ok -> Failed`.
+    pub fn fence_absent_parity_for_rw_degraded(
+        &mut self,
+        absent_parity_guids: &[Guid],
+    ) -> Result<Vec<Guid>, MetaError> {
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        for m in &self.members {
+            if m.role == MemberRole::Parity
+                && m.state == MemberState::Ok
+                && absent_parity_guids.contains(&m.guid)
+                && m.parity_epoch.checked_add(1).is_none()
+            {
+                return Err(MetaError::ParityEpochOverflow(m.guid));
+            }
+        }
+
+        let mut fenced = Vec::new();
+        for m in &mut self.members {
+            if m.role == MemberRole::Parity
+                && m.state == MemberState::Ok
+                && absent_parity_guids.contains(&m.guid)
+            {
+                m.state = MemberState::Failed;
+                #[cfg(not(feature = "canary-stale-parity-epoch"))]
+                {
+                    m.parity_epoch = m
+                        .parity_epoch
+                        .checked_add(1)
+                        .ok_or(MetaError::ParityEpochOverflow(m.guid))?;
+                }
+                fenced.push(m.guid);
+            }
+        }
+        Ok(fenced)
+    }
+
+    /// Increment `parity_epoch` on every parity member via `checked_add(1)`
+    /// (used by non-`--assume-clean` foreign pool `import`, Design 01 §4.2).
+    /// Atomic on overflow: leaves `self` unchanged if any parity member would
+    /// overflow `u64::MAX`. Returns the number of parity members bumped.
+    pub fn bump_all_parity_epochs(&mut self) -> Result<usize, MetaError> {
+        for m in &self.members {
+            if m.role == MemberRole::Parity && m.parity_epoch.checked_add(1).is_none() {
+                return Err(MetaError::ParityEpochOverflow(m.guid));
+            }
+        }
+        let mut count = 0usize;
+        for m in &mut self.members {
+            if m.role == MemberRole::Parity {
+                m.parity_epoch = m
+                    .parity_epoch
+                    .checked_add(1)
+                    .ok_or(MetaError::ParityEpochOverflow(m.guid))?;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -1186,5 +1259,89 @@ mod tests {
             })
             .collect();
         assert_eq!(bad.validate(), Err(MetaError::InvalidLineage));
+    }
+
+    #[test]
+    fn metadata_mode_and_parity_scheme_defaults() {
+        assert_eq!(MetadataMode::default(), MetadataMode::TailAll);
+        assert_eq!(ParityScheme::default(), ParityScheme::Native);
+    }
+
+    #[test]
+    fn fence_absent_parity_for_rw_degraded_transitions_ok_only_and_bumps_epoch() {
+        let mut meta = base();
+        meta.members.push(member(4, "p1", MemberRole::Parity));
+        meta.members[3].state = MemberState::Failed;
+        meta.members[3].parity_epoch = 7;
+
+        let d0_guid = meta.members[0].guid;
+        let p0_guid = meta.members[2].guid;
+        let p1_guid = meta.members[3].guid;
+
+        // Data member GUID and already-Failed parity GUID must be ignored;
+        // only Ok parity members in `absent_parity_guids` transition Ok -> Failed.
+        let fenced = meta
+            .fence_absent_parity_for_rw_degraded(&[d0_guid, p0_guid, p1_guid])
+            .unwrap();
+        assert_eq!(fenced, vec![p0_guid]);
+        assert_eq!(meta.members[0].state, MemberState::Ok);
+        assert_eq!(meta.members[2].state, MemberState::Failed);
+        assert_eq!(meta.members[3].state, MemberState::Failed);
+        assert_eq!(meta.members[3].parity_epoch, 7);
+
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        assert_eq!(meta.members[2].parity_epoch, 1);
+        #[cfg(feature = "canary-stale-parity-epoch")]
+        assert_eq!(meta.members[2].parity_epoch, 0);
+
+        // Calling again is a no-op (p0 is already Failed).
+        let fenced_again = meta
+            .fence_absent_parity_for_rw_degraded(&[p0_guid])
+            .unwrap();
+        assert!(fenced_again.is_empty());
+
+        // Overflow is rejected atomically without mutating state.
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        {
+            let mut ov = base();
+            ov.members.push(member(4, "p1", MemberRole::Parity));
+            ov.members[3].parity_epoch = u64::MAX;
+            let p0 = ov.members[2].guid;
+            let p1 = ov.members[3].guid;
+            assert_eq!(
+                ov.fence_absent_parity_for_rw_degraded(&[p0, p1]),
+                Err(MetaError::ParityEpochOverflow(p1))
+            );
+            assert_eq!(ov.members[2].state, MemberState::Ok);
+            assert_eq!(ov.members[2].parity_epoch, 0);
+            assert_eq!(ov.members[3].state, MemberState::Ok);
+            assert_eq!(ov.members[3].parity_epoch, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn bump_all_parity_epochs_increments_every_parity_and_guards_overflow() {
+        let mut meta = base();
+        meta.members.push(member(4, "p1", MemberRole::Parity));
+        meta.members[2].parity_epoch = 2;
+        meta.members[3].state = MemberState::Failed;
+        meta.members[3].parity_epoch = 5;
+
+        let bumped = meta.bump_all_parity_epochs().unwrap();
+        assert_eq!(bumped, 2);
+        assert_eq!(meta.members[0].parity_epoch, 0);
+        assert_eq!(meta.members[1].parity_epoch, 0);
+        assert_eq!(meta.members[2].parity_epoch, 3);
+        assert_eq!(meta.members[3].parity_epoch, 6);
+
+        // Overflow is rejected atomically (p0 stays at 3).
+        meta.members[3].parity_epoch = u64::MAX;
+        let p1_guid = meta.members[3].guid;
+        assert_eq!(
+            meta.bump_all_parity_epochs(),
+            Err(MetaError::ParityEpochOverflow(p1_guid))
+        );
+        assert_eq!(meta.members[2].parity_epoch, 3);
+        assert_eq!(meta.members[3].parity_epoch, u64::MAX);
     }
 }
