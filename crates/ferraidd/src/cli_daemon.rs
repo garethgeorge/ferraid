@@ -1,7 +1,8 @@
-//! `start`: assemble the pool (by scan or explicit devices), bring the RPC
-//! server up IMMEDIATELY (status/ping answer while crash recovery — possibly
-//! a multi-hour initial sync — is still running), then create the vdevs and
-//! serve until a signal or a `stop` request arrives.
+//! `start`: assemble the pool (by scan or explicit devices across `TailAll`,
+//! `ParityMeta`, and `OffArray`), bring the RPC server up IMMEDIATELY
+//! (status/ping answer while crash recovery — possibly a multi-hour initial
+//! sync — is still running), then create the vdevs and serve until a signal or
+//! a `stop` request arrives.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,12 +10,36 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use ferraid_common::array::OpKind;
+use ferraid_common::array::{OffArrayIntentErrorPolicy, OpKind};
+use ferraid_common::meta::MetadataMode;
 use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo, VdevInfo};
 use ferraid_common::status::ArrayStatus;
 
 use crate::cli::{default_socket, locate_pool_devices};
+use crate::coordinator::StartOptions;
+use crate::discovery::ScanDirs;
+use crate::discovery::identity_bind::BindPolicy;
+use crate::host_config::{host_pools_dir, scan_host_configs};
+use crate::pool_create::resolve_mirror_on_data_path;
 use crate::{array_target, coordinator, ipc};
+
+/// Arguments parsed by `ferraidd start`.
+pub struct StartCmdArgs {
+    pub pool: String,
+    pub devices: Vec<PathBuf>,
+    pub scan_dir: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+    pub allow_degraded: bool,
+    pub read_only: bool,
+    pub host_config_dir: Option<PathBuf>,
+    pub meta_dir: Option<PathBuf>,
+    pub allow_grown: bool,
+    pub accept_fs_change: bool,
+    pub allow_cloned_disk: bool,
+    pub clean_flag_only: bool,
+    pub config_mirror_on_data: Option<PathBuf>,
+    pub offarray_policy: OffArrayIntentErrorPolicy,
+}
 
 /// Count of INT/TERM signals received. The first begins a clean stop; the
 /// handler prints an acknowledgment for every one, and once the count reaches
@@ -107,23 +132,12 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
     }
 }
 
-pub fn cmd_start(
-    pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
-    socket: Option<PathBuf>,
-    allow_degraded: bool,
-) -> Result<()> {
-    // Refuse a SECOND daemon for a pool that is already being served. A live
-    // daemon holds the member disks open read-write; a second `start` would
-    // open them again from another process (a double-mount-class corruption
-    // hazard) and, once past assembly, `ipc::serve` would try to steal the
-    // running daemon's control socket. Probe BEFORE opening any disk — the
-    // same Ping-based liveness check `add`/`remove` use to stay offline-only,
-    // over the pool's conventional sockets plus any explicit `--socket`. (Note
-    // `ipc::serve` re-checks the socket itself as a backstop; this earlier gate
-    // is what protects the member disks, since assembly opens them first.)
-    let extra: Vec<&Path> = socket.as_deref().into_iter().collect();
+pub fn cmd_start(args: StartCmdArgs) -> Result<()> {
+    let pool = args.pool.as_str();
+
+    // Refuse a SECOND daemon for a pool that is already being served BEFORE
+    // opening any disk.
+    let extra: Vec<&Path> = args.socket.as_deref().into_iter().collect();
     if let Some(sock) = crate::pool_admin::pool_daemon_running(pool, &extra) {
         anyhow::bail!(
             "pool '{pool}' is already being served by a running daemon (control socket {}); \
@@ -132,24 +146,81 @@ pub fn cmd_start(
         );
     }
 
-    let devices = locate_pool_devices(pool, devices, scan_dir)?;
-    let boot = coordinator::spawn(devices, allow_degraded)?;
-    if boot.meta.array_name != pool {
-        // Explicit --device paths can point anywhere; keep pool addressing
-        // honest (the socket convention keys off the name).
+    // Check host configs so v2 pools (`ParityMeta` / `OffArray`) can resolve
+    // their GUID (for `--config-mirror-on-data`) and scan without dropping
+    // zero-touch data disks.
+    let host_base = host_pools_dir(args.host_config_dir.as_deref());
+    let matched_host = scan_host_configs(&host_base)
+        .into_iter()
+        .find(|(_, env)| {
+            env.meta.array_name == pool || env.meta.array_guid.to_hex().eq_ignore_ascii_case(pool)
+        })
+        .map(|(_, env)| env);
+
+    let extra_config_mirrors: Vec<PathBuf> = match (&args.config_mirror_on_data, &matched_host) {
+        (Some(target), Some(env)) => vec![resolve_mirror_on_data_path(target, env.meta.array_guid)],
+        (Some(target), None) => vec![target.clone()],
+        (None, _) => Vec::new(),
+    };
+
+    let (devices, scan_dirs) = if !args.devices.is_empty() {
+        (args.devices, None)
+    } else if matched_host
+        .as_ref()
+        .is_some_and(|env| env.meta.metadata_mode != MetadataMode::TailAll)
+    {
+        // v2 pool (`ParityMeta` or `OffArray`): let `assemble_with_options`
+        // scan all candidate devices (both anchored parity P2s and zero-touch
+        // data/parity disks) using `scan_dirs` or default udev dirs.
+        let sdirs = args.scan_dir.map(|d| ScanDirs {
+            by_id: Some(d),
+            by_partuuid: None,
+            by_parttypeuuid: None,
+        });
+        (Vec::new(), sdirs)
+    } else {
+        // Legacy `TailAll` or foreign anchored pool discovered via scan_dir.
+        let located = locate_pool_devices(pool, &[], args.scan_dir.clone())?;
+        let sdirs = args.scan_dir.map(|d| ScanDirs {
+            by_id: Some(d),
+            by_partuuid: None,
+            by_parttypeuuid: None,
+        });
+        (located, sdirs)
+    };
+
+    let start_opts = StartOptions {
+        allow_degraded: args.allow_degraded,
+        read_only: args.read_only,
+        allow_foreign: false,
+        trust_host_config: false,
+        pool_hint: Some(args.pool.clone()),
+        host_config_dir: args.host_config_dir,
+        extra_config_mirrors,
+        offarray_meta_dir: args.meta_dir,
+        bind_policy: BindPolicy {
+            allow_grown: args.allow_grown,
+            accept_fs_change: args.accept_fs_change,
+            allow_cloned_disk: args.allow_cloned_disk,
+        },
+        scan_dirs,
+        offarray_policy: args.offarray_policy,
+        clean_flag_only: args.clean_flag_only,
+    };
+
+    let boot = coordinator::spawn_with_options(devices, start_opts)?;
+    if boot.meta.array_name != pool && !boot.meta.array_guid.to_hex().eq_ignore_ascii_case(pool) {
         let found = boot.meta.array_name.clone();
         abort_boot(boot);
         anyhow::bail!("the given devices belong to pool '{found}', not '{pool}'");
     }
     let array_name = boot.meta.array_name.clone();
     let array_guid = boot.meta.array_guid;
-    let socket = socket.unwrap_or_else(|| default_socket(&array_name));
+    let socket = args.socket.unwrap_or_else(|| default_socket(&array_name));
 
     install_signal_handlers();
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
-    // Published vdev list: empty until recovery completes and the ublk
-    // devices exist; the RPC server serves status meanwhile.
     let vdev_infos: Arc<Mutex<Vec<VdevInfo>>> = Arc::new(Mutex::new(Vec::new()));
 
     let daemon_started = std::time::Instant::now();
@@ -199,8 +270,6 @@ pub fn cmd_start(
                     message: format!("{e:#}"),
                 },
             },
-            // Replies as soon as the scrub is accepted; the CLI polls
-            // `Status` (scrub/last_scrub) for progress and the outcome.
             RpcRequest::Scrub => match coord.scrub() {
                 Ok(()) => RpcResponse::Ok,
                 Err(e) => RpcResponse::Error {
@@ -211,14 +280,9 @@ pub fn cmd_start(
     };
     println!("control socket: {}", socket.display());
 
-    // Wait out recovery (possibly a long initial/post-grow parity sync),
-    // reporting progress; Ctrl-C or a `stop` request aborts cleanly (the
-    // recovery driver bails between steps and resumes on the next start).
     if let Ok(snap) = boot.handle.status()
         && let Some(op) = snap.op(OpKind::Recovery)
     {
-        // total == 0 is the pre-first-step placeholder (the driver hasn't
-        // sized the dirty-region work list yet).
         let extent = if op.progress.total > 0 {
             format!(
                 "{}/{} regions to sync",
@@ -234,9 +298,6 @@ pub fn cmd_start(
     }
     let mut reporter: Option<crate::render::ProgressReporter> = None;
     let outcome = loop {
-        // On a TTY the reporter rewrites one line in place (1s polls); on a
-        // pipe it prints the historical periodic "recovering: N/M regions"
-        // lines (5s polls).
         let poll = if crate::render::stdout_is_tty() {
             Duration::from_secs(1)
         } else {
@@ -289,8 +350,9 @@ pub fn cmd_start(
             return Err(e);
         }
     };
+    let ro_tag = if handle.read_only { " [READ-ONLY]" } else { "" };
     println!(
-        "array '{}' online (guid {}, config seqno {}, recovery: clean={} regions={})",
+        "array '{}' online{ro_tag} (guid {}, config seqno {}, recovery: clean={} regions={})",
         array_name, array_guid, handle.seqno, handle.was_clean, handle.recovered_regions
     );
     for v in handle.vdevs() {
@@ -301,8 +363,6 @@ pub fn cmd_start(
             v.size_bytes
         );
     }
-    // The parity members have no device node but operators should still see
-    // the full roster the daemon is serving.
     if let Ok(snap) = handle.status() {
         for m in &snap.members {
             if m.role == ferraid_common::meta::MemberRole::Parity {
@@ -313,6 +373,9 @@ pub fn cmd_start(
                 };
                 println!("  {} -> (parity, daemon-internal){at}", m.name);
             }
+        }
+        if let Some(ref warn) = snap.config_redundancy_warning {
+            println!("WARNING: {warn}");
         }
     }
     *vdev_infos.lock().unwrap() = handle
@@ -329,16 +392,7 @@ pub fn cmd_start(
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // `ArrayHandle::stop` does two unbounded thread joins that wait for
-    // in-flight IO to drain, which a dead/failed member can make slow — so say
-    // so up front. The stop stays force-quittable: another Ctrl-C hard-exits
-    // (see `on_signal`), and unsettled regions recover on the next start. Each
-    // teardown phase logs at info (`RUST_LOG=info`) to pinpoint a slow stop.
     println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
-    // Keep the IPC server alive (answering Ping while refusing mutating RPCs)
-    // until `handle.stop()` has ACTUALLY drained ublk queues, settled parity,
-    // and joined the coordinator — so `ferraidd stop` only sees Ping fail and
-    // returns once the daemon has truly released the pool and member locks.
     stopping.store(true, Ordering::Release);
     let stop_res = handle.stop();
     let srv_res = server.shutdown();

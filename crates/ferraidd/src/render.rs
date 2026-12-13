@@ -1,20 +1,49 @@
 //! Operator-facing rendering: humanized units, the column-aligned table,
-//! the in-place progress reporter for watch loops, and the full `status`
-//! view. Everything here CONSUMES the shared `ferraid_common::status`
-//! document — no field re-derivation, no state of its own beyond display.
+//! the in-place progress reporter for watch loops, the online `status` view,
+//! and the offline pool-listing view. Everything here CONSUMES the shared
+//! `ferraid_common::status` / `ferraid_common::meta` documents — no field
+//! re-derivation, no state of its own beyond display.
 //!
 //! Output discipline: operator text goes to stdout via `println!`; TTY-only
 //! affordances (the `\r`-rewritten progress line) degrade to plain periodic
 //! lines when stdout is a pipe, so tests and logs see newline-delimited
 //! output. No colors, no external deps.
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use ferraid_common::array::{OpKind, OpUnit, Progress};
+use ferraid_common::meta::{ArrayMeta, Guid, MemberRole, MetadataMode, ParityScheme};
 use ferraid_common::rpc::StatusInfo;
 use ferraid_common::status::{
     ArrayState, ArrayStatus, OpProgress, RebuildSummary, RecoverySummary, ScrubSummary,
 };
+
+use crate::discovery::PoolLocality;
+
+// ---- enum display helpers --------------------------------------------------
+
+pub(crate) fn metadata_mode_str(mode: MetadataMode) -> &'static str {
+    match mode {
+        MetadataMode::TailAll => "tail-all",
+        MetadataMode::ParityMeta => "parity-meta",
+        MetadataMode::OffArray => "off-array",
+    }
+}
+
+pub(crate) fn parity_scheme_str(scheme: ParityScheme) -> &'static str {
+    match scheme {
+        ParityScheme::Native => "native",
+        ParityScheme::NonraidPq => "nonraid-pq",
+    }
+}
+
+pub(crate) fn pool_locality_str(locality: PoolLocality) -> &'static str {
+    match locality {
+        PoolLocality::Local => "local",
+        PoolLocality::Foreign => "FOREIGN (not imported)",
+    }
+}
 
 // ---- humanized units -------------------------------------------------------
 
@@ -80,7 +109,7 @@ pub(crate) enum Align {
 }
 
 /// A minimal column-aligning table: collect rows, compute per-column widths,
-/// print with a two-space gutter under a two-space left indent.
+/// render with a two-space gutter under a two-space left indent.
 pub(crate) struct Table {
     aligns: Vec<Align>,
     rows: Vec<Vec<String>>,
@@ -104,7 +133,7 @@ impl Table {
         self.rows.push(cells);
     }
 
-    pub(crate) fn print(&self) {
+    pub(crate) fn write_to(&self, out: &mut String) {
         let cols = self.aligns.len();
         let mut widths = vec![0usize; cols];
         for row in &self.rows {
@@ -125,7 +154,7 @@ impl Table {
                     line.push_str("  ");
                 }
             }
-            println!("{}", line.trim_end());
+            let _ = writeln!(out, "{}", line.trim_end());
         }
     }
 }
@@ -284,10 +313,15 @@ impl StatusOutcome {
 }
 
 /// Whether the document warrants exit code 2: any non-healthy state, failed
-/// or config-failed member, recorded op error (including idle-clear errors),
-/// unrecoverable recovery granules, or accumulated IO errors.
+/// or config-failed member, degraded off-array intent log, recorded op error
+/// (including idle-clear errors), unrecoverable recovery granules, or
+/// accumulated IO errors.
+///
+/// Note: `config_redundancy_warning` (`SingleOffArrayCopy`) is an advisory
+/// non-fatal warning per Design 01 §2.3 and does not by itself force exit 2.
 fn needs_attention(st: &ArrayStatus) -> bool {
     st.state != ArrayState::Healthy
+        || !st.intent_degraded_members.is_empty()
         || st
             .members
             .iter()
@@ -315,8 +349,8 @@ pub(crate) fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
     }
 }
 
-/// Render one in-flight op line pair for the `operations` section.
-fn print_op(op: &OpProgress, granule_size: u64, region_size: u64) {
+/// Render one in-flight op line for the `operations` section.
+fn write_op(out: &mut String, op: &OpProgress, granule_size: u64, region_size: u64) {
     let p = op.progress;
     let unit_bytes = match p.unit {
         OpUnit::Granules => granule_size,
@@ -324,8 +358,6 @@ fn print_op(op: &OpProgress, granule_size: u64, region_size: u64) {
     };
     let done_b = p.cursor.saturating_mul(unit_bytes);
     let total_b = p.total.saturating_mul(unit_bytes);
-    // Average rate/ETA from the daemon-stamped elapsed time (a one-shot
-    // snapshot has no second sample to differentiate against).
     let mut tail = String::new();
     if op.elapsed_ms > 500 && p.cursor > 0 {
         tail.push_str(&format!("   {}", human_rate(done_b, op.elapsed_ms)));
@@ -343,7 +375,8 @@ fn print_op(op: &OpProgress, granule_size: u64, region_size: u64) {
     {
         tail.push_str(&format!("   ({errs} read errors)"));
     }
-    println!(
+    let _ = writeln!(
+        out,
         "  {:<8} {:>3}%  {}  {} / {}   elapsed {}{}",
         p.kind.name(),
         p.pct(),
@@ -355,16 +388,18 @@ fn print_op(op: &OpProgress, granule_size: u64, region_size: u64) {
     );
 }
 
-pub(crate) fn print_recovery_summary(prefix: &str, r: &RecoverySummary) {
+fn write_recovery_summary(out: &mut String, prefix: &str, r: &RecoverySummary) {
     if let Some(e) = &r.error {
-        println!(
+        let _ = writeln!(
+            out,
             "{prefix}recovery  FAILED after {} ({} of {} regions): {e}",
             human_duration_ms(r.duration_ms),
             r.report.progress.cursor,
             r.report.progress.total
         );
     } else if r.report.was_clean {
-        println!(
+        let _ = writeln!(
+            out,
             "{prefix}recovery  clean shutdown, nothing to sync (checked in {})",
             human_duration_ms(r.duration_ms)
         );
@@ -377,7 +412,8 @@ pub(crate) fn print_recovery_summary(prefix: &str, r: &RecoverySummary) {
         } else {
             String::new()
         };
-        println!(
+        let _ = writeln!(
+            out,
             "{prefix}recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {}",
             r.report.progress.cursor,
             r.report.granules_rewritten,
@@ -386,28 +422,29 @@ pub(crate) fn print_recovery_summary(prefix: &str, r: &RecoverySummary) {
     }
 }
 
-pub(crate) fn print_scrub_recent(prefix: &str, s: &ScrubSummary) {
+fn write_scrub_recent(out: &mut String, prefix: &str, s: &ScrubSummary) {
     let p = s.report.progress;
     if let Some(e) = &s.error {
-        println!(
+        let _ = writeln!(
+            out,
             "{prefix}scrub     FAILED after {} ({} of {} granules checked): {e}",
             human_duration_ms(s.duration_ms),
             p.cursor,
             p.total
         );
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "{prefix}scrub     {} granules checked, {} parity repaired, in {}",
             human_count(p.total),
             s.report.repaired_parity,
             human_duration_ms(s.duration_ms)
         );
     }
-    print_scrub_repairs(&format!("{prefix}          "), s);
+    write_scrub_repairs(out, &format!("{prefix}          "), s);
 }
 
-/// The bounded WHERE sample: repaired granule indices, `… and N more`.
-pub(crate) fn print_scrub_repairs(indent: &str, s: &ScrubSummary) {
+fn write_scrub_repairs(out: &mut String, indent: &str, s: &ScrubSummary) {
     if s.report.repairs.items.is_empty() {
         return;
     }
@@ -423,18 +460,27 @@ pub(crate) fn print_scrub_repairs(indent: &str, s: &ScrubSummary) {
     } else {
         String::new()
     };
-    println!(
+    let _ = writeln!(
+        out,
         "{indent}repaired parity at granule(s) {}{more}",
         idx.join(", ")
     );
 }
 
-pub(crate) fn print_rebuild_recent(prefix: &str, r: &RebuildSummary, granule_size: u64) {
+/// The bounded WHERE sample: repaired granule indices, `… and N more`.
+pub(crate) fn print_scrub_repairs(indent: &str, s: &ScrubSummary) {
+    let mut out = String::new();
+    write_scrub_repairs(&mut out, indent, s);
+    print!("{out}");
+}
+
+fn write_rebuild_recent(out: &mut String, prefix: &str, r: &RebuildSummary, granule_size: u64) {
     let p = r.report.progress;
     let bytes = r.bytes_rebuilt(granule_size);
     match &r.error {
         Some(e) => {
-            println!(
+            let _ = writeln!(
+                out,
                 "{prefix}rebuild   {} onto {} — FAILED after {} ({} of {} granules): {e}",
                 r.disk,
                 r.dev_path,
@@ -442,7 +488,7 @@ pub(crate) fn print_rebuild_recent(prefix: &str, r: &RebuildSummary, granule_siz
                 p.cursor,
                 p.total
             );
-            println!("{prefix}          re-run replace with a fresh device");
+            let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
         }
         None => {
             let errs = if r.report.read_errors > 0 {
@@ -453,7 +499,8 @@ pub(crate) fn print_rebuild_recent(prefix: &str, r: &RebuildSummary, granule_siz
             } else {
                 String::new()
             };
-            println!(
+            let _ = writeln!(
+                out,
                 "{prefix}rebuild   {} onto {} — ok: {} in {} ({}){errs}",
                 r.disk,
                 r.dev_path,
@@ -465,38 +512,72 @@ pub(crate) fn print_rebuild_recent(prefix: &str, r: &RebuildSummary, granule_siz
     }
 }
 
-/// The whole online `status <pool>` view. Returns the exit-code outcome.
-pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> StatusOutcome {
+/// Render the online `status <pool>` view into a [`String`] alongside its
+/// exit-code [`StatusOutcome`].
+pub(crate) fn format_status(
+    info: &StatusInfo,
+    socket: &std::path::Path,
+) -> (String, StatusOutcome) {
+    let mut out = String::new();
     let st = &info.status;
     let guid_short = crate::cli::guid_short(&st.array_guid.to_hex());
+    let ro_tag = if st.read_only { " [READ-ONLY]" } else { "" };
 
-    println!("POOL    {:<24} STATE   {}", st.array_name, st.state.name());
-    println!(
+    let _ = writeln!(
+        out,
+        "POOL    {:<24} STATE   {}{ro_tag}",
+        st.array_name,
+        st.state.name()
+    );
+    let _ = writeln!(
+        out,
         "guid    {guid_short}   daemon v{} up {}   config seqno {}",
         info.version,
         human_duration_ms(info.uptime_secs * 1000),
         st.config_seqno
     );
-    println!("socket  {}", socket.display());
+    let _ = writeln!(
+        out,
+        "mode    {}   scheme {}",
+        metadata_mode_str(st.metadata_mode),
+        parity_scheme_str(st.parity_scheme)
+    );
+    let _ = writeln!(out, "socket  {}", socket.display());
     let data = st
         .members
         .iter()
-        .filter(|m| m.role == ferraid_common::meta::MemberRole::Data)
+        .filter(|m| m.role == MemberRole::Data)
         .count();
     let parity = st.members.len() - data;
-    println!(
+    let _ = writeln!(
+        out,
         "layout  {data} data + {parity} parity   granule {}   intent region {}   parity cover {}",
         human_bytes(st.granule_size),
         human_bytes(st.region_size),
         human_bytes(st.parity_cover)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "dirty   {} intent regions (auto-cleared once write-idle)",
         st.dirty_regions
     );
 
-    println!();
-    println!("disks");
+    if !st.intent_degraded_members.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "WARNING: off-array intent log degraded on parity member(s): {} \
+             (unclean crash will require a full parity resync)",
+            st.intent_degraded_members.join(", ")
+        );
+    }
+    if let Some(ref warn) = st.config_redundancy_warning {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "WARNING: {warn}");
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "disks");
     let mut t = Table::new(
         &[
             "NAME", "ROLE", "HEALTH", "SIZE", "READS", "WRITES", "ERRORS", "GUID", "DEVICE",
@@ -550,12 +631,12 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
             device,
         ]);
     }
-    t.print();
+    t.write_to(&mut out);
 
-    println!();
-    println!("volumes");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "volumes");
     if info.vdevs.is_empty() {
-        println!("  (none published — the array is still recovering)");
+        let _ = writeln!(out, "  (none published — the array is still recovering)");
     } else {
         let mut t = Table::new(
             &["NAME", "SIZE", "DEVICE", "MOUNT"],
@@ -575,38 +656,43 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
                 mount,
             ]);
         }
-        t.print();
+        t.write_to(&mut out);
     }
 
-    println!();
-    println!("operations");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "operations");
     if st.ops.is_empty() {
-        println!("  idle");
+        let _ = writeln!(out, "  idle");
     } else {
         for op in &st.ops {
-            print_op(op, st.granule_size, st.region_size);
+            write_op(&mut out, op, st.granule_size, st.region_size);
         }
     }
 
-    println!();
-    println!(
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
         "lifetime (since daemon start, {} ago)",
         human_duration_ms(info.uptime_secs * 1000)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  io               {} reads, {} writes",
         human_count(st.stats.reads),
         human_count(st.stats.writes)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  io errors        {} read, {} write",
         st.stats.read_errors, st.stats.write_errors
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  degraded reads   {} (served via parity reconstruction)",
         human_count(st.stats.degraded_reads)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  reconstructed    {} granules (degraded reads + rebuild + scrub repair)",
         human_count(st.stats.reconstructed_granules)
     );
@@ -621,7 +707,8 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
             )
         })
         .count();
-    println!(
+    let _ = writeln!(
+        out,
         "  disk failures    {} event(s) ({failed_now} member(s) currently failed)",
         st.stats.disks_failed
     );
@@ -632,33 +719,114 @@ pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> Stat
         || st.last_rebuild.is_some()
         || idle_clear_err.is_some()
     {
-        println!();
-        println!("recent");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "recent");
         if let Some(r) = &st.last_recovery {
-            print_recovery_summary("  ", r);
+            write_recovery_summary(&mut out, "  ", r);
         }
         if let Some(s) = &st.last_scrub {
-            print_scrub_recent("  ", s);
+            write_scrub_recent(&mut out, "  ", s);
         }
         if let Some(r) = &st.last_rebuild {
-            print_rebuild_recent("  ", r, st.granule_size);
+            write_rebuild_recent(&mut out, "  ", r, st.granule_size);
         }
         if let Some(c) = idle_clear_err
             && let Some(e) = &c.error
         {
-            println!(
+            let _ = writeln!(
+                out,
                 "  idle-clr  FAILED after {}: {e}",
                 human_duration_ms(c.duration_ms)
             );
         }
     }
 
-    status_outcome(st)
+    (out, status_outcome(st))
+}
+
+/// The whole online `status <pool>` view. Returns the exit-code outcome.
+pub(crate) fn render_status(info: &StatusInfo, socket: &std::path::Path) -> StatusOutcome {
+    let (rendered, outcome) = format_status(info, socket);
+    print!("{rendered}");
+    outcome
+}
+
+// ---- offline pool listing view ---------------------------------------------
+
+/// Inputs for formatting one discovered pool in offline `ferraidd status`.
+pub(crate) struct OfflinePoolView<'a> {
+    pub(crate) array_guid: Guid,
+    pub(crate) meta: &'a ArrayMeta,
+    pub(crate) seqno: u64,
+    pub(crate) locality: PoolLocality,
+    pub(crate) daemon: &'a str,
+    pub(crate) config_redundancy_warning: Option<&'a str>,
+    /// Resolved device display string per member GUID (`None` if not located).
+    pub(crate) member_paths: &'a std::collections::BTreeMap<Guid, String>,
+}
+
+/// Format one offline pool entry (showing `metadata_mode`, `parity_scheme`,
+/// `locality`, `ferraidd import` hint when `Foreign`, parity epochs, and any
+/// `SingleOffArrayCopy` warning).
+pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
+    let mut out = String::new();
+    let meta = view.meta;
+    let _ = writeln!(
+        out,
+        "pool {} (guid {}, config seqno {})",
+        meta.array_name,
+        crate::cli::guid_short(&view.array_guid.to_hex()),
+        view.seqno
+    );
+    let _ = writeln!(
+        out,
+        "  mode: {}   scheme: {}   locality: {}",
+        metadata_mode_str(meta.metadata_mode),
+        parity_scheme_str(meta.parity_scheme),
+        pool_locality_str(view.locality)
+    );
+    if view.locality == PoolLocality::Foreign && meta.metadata_mode != MetadataMode::TailAll {
+        let _ = writeln!(
+            out,
+            "  hint: foreign pool not registered locally — run `ferraidd import {}` to import it",
+            meta.array_name
+        );
+    }
+    let _ = writeln!(out, "  daemon: {}", view.daemon);
+    if let Some(warn) = view.config_redundancy_warning {
+        let _ = writeln!(out, "  WARNING: {warn}");
+    }
+    for m in &meta.members {
+        let found = view.member_paths.get(&m.guid).cloned().unwrap_or_else(|| {
+            if meta.metadata_mode == MetadataMode::TailAll || m.role == MemberRole::Parity {
+                "(device not found)".to_string()
+            } else {
+                "(zero-touch identity)".to_string()
+            }
+        });
+        let epoch_tag = if m.role == MemberRole::Parity {
+            format!(" epoch={}", m.parity_epoch)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  {} [{}] {}{epoch_tag} guid {}  {found}",
+            m.name,
+            crate::cli::role_str(m.role),
+            crate::cli::state_str(m.state),
+            crate::cli::guid_short(&m.guid.to_hex()),
+        );
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_common::meta::{ARRAY_META_FORMAT_V2, MemberMeta, MemberState};
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
     #[test]
     fn units_render() {
@@ -703,6 +871,16 @@ mod tests {
         }
     }
 
+    fn wrap_info(status: ArrayStatus) -> StatusInfo {
+        StatusInfo {
+            version: "0.1.0".into(),
+            uptime_secs: 42,
+            status,
+            vdevs: Vec::new(),
+            vdev_mounts: Vec::new(),
+        }
+    }
+
     #[test]
     fn status_outcome_flags_idle_clear_error_and_unrecoverable_granules() {
         let ok = base_status();
@@ -740,5 +918,98 @@ mod tests {
         });
         assert_eq!(status_outcome(&with_unrec), StatusOutcome::NeedsAttention);
         assert_eq!(status_outcome(&with_unrec).code(), 2);
+    }
+
+    #[test]
+    fn render_status_surfaces_mode_scheme_read_only_and_banners() {
+        let mut st = base_status();
+        st.metadata_mode = MetadataMode::OffArray;
+        st.parity_scheme = ParityScheme::NonraidPq;
+        st.read_only = true;
+        st.config_redundancy_warning = Some("SingleOffArrayCopy: add --config-mirror".into());
+
+        // SingleOffArrayCopy alone is non-fatal (exit 0) when array is otherwise healthy.
+        let (text, outcome) =
+            format_status(&wrap_info(st.clone()), Path::new("/run/ferraid/tank.sock"));
+        assert_eq!(outcome, StatusOutcome::Healthy);
+        assert!(text.contains("STATE   healthy [READ-ONLY]"), "got:\n{text}");
+        assert!(
+            text.contains("mode    off-array   scheme nonraid-pq"),
+            "got:\n{text}"
+        );
+        assert!(
+            text.contains("WARNING: SingleOffArrayCopy: add --config-mirror"),
+            "got:\n{text}"
+        );
+
+        // intent_degraded_members renders a prominent banner AND exits 2 (NeedsAttention).
+        st.intent_degraded_members = vec!["p0".into(), "p1".into()];
+        let (text2, outcome2) = format_status(&wrap_info(st), Path::new("/run/ferraid/tank.sock"));
+        assert_eq!(outcome2, StatusOutcome::NeedsAttention);
+        assert_eq!(outcome2.code(), 2);
+        assert!(
+            text2.contains("WARNING: off-array intent log degraded on parity member(s): p0, p1"),
+            "got:\n{text2}"
+        );
+    }
+
+    #[test]
+    fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::ParityMeta,
+            parity_scheme: ParityScheme::Native,
+            array_guid: Guid([0xAA; 32]),
+            array_name: "nomad".into(),
+            granule_size: 4096,
+            region_size: 65536,
+            members: vec![
+                MemberMeta {
+                    guid: Guid([1; 32]),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: None,
+                },
+                MemberMeta {
+                    guid: Guid([2; 32]),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 3,
+                    tail_geom: None,
+                    identity: None,
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        let mut paths = BTreeMap::new();
+        paths.insert(Guid([2; 32]), "/dev/sdb2".to_string());
+
+        let text = format_offline_pool(&OfflinePoolView {
+            array_guid: meta.array_guid,
+            meta: &meta,
+            seqno: 7,
+            locality: PoolLocality::Foreign,
+            daemon: "not running",
+            config_redundancy_warning: Some("SingleOffArrayCopy: no backup mirror"),
+            member_paths: &paths,
+        });
+        assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));
+        assert!(
+            text.contains("mode: parity-meta   scheme: native   locality: FOREIGN (not imported)")
+        );
+        assert!(text.contains("ferraidd import nomad"));
+        assert!(text.contains("p0 [parity] ok epoch=3"));
+        assert!(text.contains("WARNING: SingleOffArrayCopy"));
     }
 }
