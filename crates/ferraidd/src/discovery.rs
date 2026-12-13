@@ -56,7 +56,8 @@ use ferraid_common::meta_region::{
 };
 
 use crate::discovery::identity_bind::{
-    BindPolicy, CandidateDevice, MemberBinding, bind_array_members, pair_parity_meta_partition,
+    BindPolicy, CandidateDevice, MemberBinding, bind_array_members, bind_members,
+    pair_parity_meta_partition,
 };
 use crate::gpt::{GptTable, read_gpt};
 use crate::host_config::{
@@ -1895,14 +1896,28 @@ fn assemble_parity_meta_with_anchors(
         meta.metadata_mode
     );
 
-    // Exclude dedicated Partition 2 metadata containers from identity binding
-    // candidates (data disks and Partition 1 slices stay in `bind_cands`).
+    // Exclude dedicated Partition 2 metadata containers and Ferraid parity
+    // payload partitions from data-member identity binding candidates. Parity
+    // members in `ParityMeta` mode are bound strictly by Partition 2 anchor +
+    // `pair_parity_meta_partition`, never via `DataDiskIdentity::fs_sig`.
     let bind_sources: Vec<&CandidateSource> = sources
         .iter()
-        .filter(|s| !s.cand.anchor.is_some_and(|a| a.is_dedicated_partition()))
+        .filter(|s| {
+            !s.cand.anchor.is_some_and(|a| a.is_dedicated_partition())
+                && !s.cand.gpt_type_guid.as_deref().is_some_and(|g| {
+                    g.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID)
+                        || g.eq_ignore_ascii_case(FERRAID_META_TYPE_GUID)
+                })
+        })
         .collect();
     let bind_cands: Vec<CandidateDevice> = bind_sources.iter().map(|s| s.cand.clone()).collect();
-    let bind_res = bind_array_members(&meta, &bind_cands, opts.bind_policy);
+    let data_members: Vec<MemberMeta> = meta.members_of(MemberRole::Data).cloned().collect();
+    let bind_res = bind_members(
+        &meta.array_name,
+        &data_members,
+        &bind_cands,
+        opts.bind_policy,
+    );
     if !bind_res.is_ok() {
         bail!(
             "member identity binding failed for pool '{}': {}",
@@ -2214,8 +2229,27 @@ fn assemble_parity_meta_host_only(
         array_guid
     );
 
-    let all_cands: Vec<CandidateDevice> = sources.iter().map(|s| s.cand.clone()).collect();
-    let bind_res = bind_array_members(&meta, &all_cands, opts.bind_policy);
+    // Bind ONLY `MemberRole::Data` members (`ParityMeta` parity disks are bound
+    // strictly by Partition 2 anchor + `pair_parity_meta_partition`, never
+    // `DataDiskIdentity::fs_sig`).
+    let bind_cands: Vec<CandidateDevice> = sources
+        .iter()
+        .filter(|s| {
+            !s.cand.anchor.is_some_and(|a| a.is_dedicated_partition())
+                && !s.cand.gpt_type_guid.as_deref().is_some_and(|g| {
+                    g.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID)
+                        || g.eq_ignore_ascii_case(FERRAID_META_TYPE_GUID)
+                })
+        })
+        .map(|s| s.cand.clone())
+        .collect();
+    let data_members: Vec<MemberMeta> = meta.members_of(MemberRole::Data).cloned().collect();
+    let bind_res = bind_members(
+        &meta.array_name,
+        &data_members,
+        &bind_cands,
+        opts.bind_policy,
+    );
     if !bind_res.is_ok() {
         bail!(
             "member identity binding failed for pool '{}': {}",

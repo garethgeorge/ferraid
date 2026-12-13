@@ -717,6 +717,7 @@ fn format_parity_meta(
     // ---- Phase B: Execute GPT writes + parity P2 formatting (ZERO ferraid bytes on data) ----
     let mut members: Vec<MemberMeta> = Vec::with_capacity(data.len() + parity.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(data.len() + parity.len());
+    let mut wrote_block_gpt = false;
 
     for (i, (path, plan)) in data.iter().zip(data_plans).enumerate() {
         let guid = generate_guid()?;
@@ -734,6 +735,9 @@ fn format_parity_meta(
                         .with_context(|| {
                             format!("write GPT on data disk {mname} ({})", path.display())
                         })?;
+                if data_reports[i].is_block_device {
+                    wrote_block_gpt = true;
+                }
                 if let Err(e) = reread_partition_table(&data_locks[i]) {
                     log::debug!("BLKRRPART on data disk {} skipped: {e:#}", path.display());
                 }
@@ -795,6 +799,9 @@ fn format_parity_meta(
             &plan.specs,
         )
         .with_context(|| format!("write GPT on parity disk {mname} ({})", path.display()))?;
+        if parity_reports[j].is_block_device {
+            wrote_block_gpt = true;
+        }
         if let Err(e) = reread_partition_table(&parity_locks[j]) {
             log::debug!("BLKRRPART on parity disk {} skipped: {e:#}", path.display());
         }
@@ -895,6 +902,15 @@ fn format_parity_meta(
         ),
     )
     .map_err(|e| anyhow::anyhow!("write ParityMeta mirrored config: {e}"))?;
+
+    // Release member `flock`s before settling udev so `systemd-udevd` can
+    // process `BLKRRPART` uevents and populate `/dev/disk/by-partuuid/*` &
+    // `/dev/disk/by-parttypeuuid/*` before a subsequent `up`/`serve` scans.
+    drop(data_locks);
+    drop(parity_locks);
+    if wrote_block_gpt {
+        best_effort_udevadm_settle();
+    }
 
     Ok(FormatReport {
         array_guid,
@@ -1065,11 +1081,13 @@ fn format_offarray(
     // ---- Phase B: Write optional Fresh GPTs (0 ferraid bytes on any disk) ----
     let mut members: Vec<MemberMeta> = Vec::with_capacity(data.len() + parity.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(data.len() + parity.len());
+    let mut wrote_block_gpt = false;
 
     let mut materialize = |idx: usize,
                            mname: String,
                            role: MemberRole,
                            path: &Path,
+                           is_block_device: bool,
                            plan: OffArrayPlan|
      -> Result<()> {
         let guid = generate_guid()?;
@@ -1084,6 +1102,9 @@ fn format_offarray(
                 let table =
                     write_gpt_layout(&locks[idx], dev_len, logical_bs, disk_guid, &specs)
                         .with_context(|| format!("write GPT on {mname} ({})", path.display()))?;
+                if is_block_device {
+                    wrote_block_gpt = true;
+                }
                 if let Err(e) = reread_partition_table(&locks[idx]) {
                     log::debug!("BLKRRPART on {} skipped: {e:#}", path.display());
                 }
@@ -1131,7 +1152,14 @@ fn format_offarray(
     };
 
     for (i, (path, plan)) in data.iter().zip(data_plans).enumerate() {
-        materialize(i, format!("d{i}"), MemberRole::Data, path, plan)?;
+        materialize(
+            i,
+            format!("d{i}"),
+            MemberRole::Data,
+            path,
+            data_reports[i].is_block_device,
+            plan,
+        )?;
     }
     for (j, (path, plan)) in parity.iter().zip(parity_plans).enumerate() {
         materialize(
@@ -1139,6 +1167,7 @@ fn format_offarray(
             format!("p{j}"),
             MemberRole::Parity,
             path,
+            parity_reports[j].is_block_device,
             plan,
         )?;
     }
@@ -1191,6 +1220,11 @@ fn format_offarray(
     )
     .map_err(|e| anyhow::anyhow!("write OffArray host config: {e}"))?;
     let config_redundancy_warning = mirror.host().check_offarray_redundancy();
+
+    drop(locks);
+    if wrote_block_gpt {
+        best_effort_udevadm_settle();
+    }
 
     Ok(FormatReport {
         array_guid,
@@ -1281,11 +1315,31 @@ fn write_meta_dir_link(pool_dir: &Path, meta_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Best-effort `udevadm settle --timeout=5` after releasing member `flock`s
+/// following GPT partitioning / `BLKRRPART`, so kernel partition nodes and
+/// `/dev/disk/by-partuuid/*` / `by-parttypeuuid/*` symlinks settle cleanly.
+fn best_effort_udevadm_settle() {
+    match std::process::Command::new("udevadm")
+        .args(["settle", "--timeout=5"])
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => {
+            log::debug!("udevadm settle exited with {st}; continuing");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::debug!("udevadm not found; skipping udev settle");
+        }
+        Err(e) => {
+            log::debug!("udevadm settle failed ({e}); continuing");
+        }
+    }
+}
+
 fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
-    // Safety: standard Linux flock(2) on our valid open fd.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
+    if let Err(err) =
+        ferraid_common::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
+    {
         if err.kind() == std::io::ErrorKind::WouldBlock {
             bail!(
                 "device {} is locked by another running ferraid process",

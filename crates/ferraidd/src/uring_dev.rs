@@ -371,10 +371,9 @@ impl UringDev {
 }
 
 fn flock_exclusive(file: &File, path: &std::path::Path) -> Result<()> {
-    // Safety: standard flock(2) on our own valid fd.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
+    if let Err(err) =
+        ferraid_common::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
+    {
         if err.kind() == std::io::ErrorKind::WouldBlock {
             anyhow::bail!(
                 "device {} is locked by another running ferraid process",

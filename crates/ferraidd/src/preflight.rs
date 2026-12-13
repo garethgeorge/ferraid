@@ -883,10 +883,9 @@ pub struct PreflightReport {
 }
 
 fn try_flock_exclusive(file: &File, path: &Path) -> Result<()> {
-    // Safety: standard Linux flock(2) on our valid open fd.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
+    if let Err(err) =
+        ferraid_common::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
+    {
         if err.kind() == io::ErrorKind::WouldBlock {
             bail!(
                 "{} is locked by another running ferraid process (flock contention) \

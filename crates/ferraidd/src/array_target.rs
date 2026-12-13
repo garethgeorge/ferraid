@@ -396,20 +396,88 @@ fn probe_quiesced_vdev(dev_id: i32, expected_size_bytes: u64) -> Result<(), Stri
     Ok(())
 }
 
-/// Force-delete every orphaned or quiesced ublk device recorded in `table`
-/// (`kill_dev` + `del_dev`). Returns the number of devices successfully deleted.
+/// True when `UblkCtrl::del_dev_async()` failed solely because the running
+/// kernel does not support `UBLK_U_CMD_DEL_DEV_ASYNC`.
+fn is_del_dev_async_unsupported(err: &UblkError) -> bool {
+    // Older Linux kernels return `-ENOTSUPP` (524), `-EOPNOTSUPP`, or `-EINVAL`
+    // for unknown ublk io_uring_cmd ops.
+    const ENOTSUPP: i32 = 524;
+    match err {
+        UblkError::UringIOError(res) | UblkError::OtherError(res) => {
+            *res == -libc::EOPNOTSUPP || *res == -libc::EINVAL || *res == -ENOTSUPP
+        }
+        UblkError::IOError(io_err) => matches!(
+            io_err.raw_os_error(),
+            Some(e) if e == libc::EOPNOTSUPP || e == libc::EINVAL || e == ENOTSUPP
+        ),
+        _ => false,
+    }
+}
+
+/// Delete a ublk device asynchronously (`UBLK_U_CMD_DEL_DEV_ASYNC`) so teardown
+/// never deadlocks in kernel D-state waiting for open `/dev/ublkb*` fds or
+/// mounts to close. Falls back to synchronous `del_dev()` ONLY when the kernel
+/// reports `UBLK_U_CMD_DEL_DEV_ASYNC` is unsupported (`EOPNOTSUPP`/`EINVAL`).
+fn del_dev_async_with_fallback(ctrl: &UblkCtrl, dev_id: i32) -> Result<i32, UblkError> {
+    match ctrl.del_dev_async() {
+        Ok(res) => Ok(res),
+        Err(ref err) if is_del_dev_async_unsupported(err) => {
+            log::debug!(
+                "ublk {dev_id}: del_dev_async unsupported ({err}); falling back to sync del_dev"
+            );
+            ctrl.del_dev()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Force-delete every orphaned or quiesced ublk device recorded in `table` in
+/// two passes:
+/// 1. Pass 1: `kill_dev()` across ALL devices first so every quiesced queue
+///    unblocks immediately (preventing AB-BA deadlocks when a multi-vdev client
+///    holds an open fd on one `/dev/ublkb*` while blocked in D-state on another).
+/// 2. Pass 2: `del_dev_async()` across ALL devices (falling back to `del_dev()`
+///    only on `EOPNOTSUPP`/`EINVAL`).
+///
+/// Returns the number of devices successfully deleted.
 pub fn force_delete_quiesced_vdevs(table: &UblkRecoveryTable) -> usize {
-    let mut deleted = 0usize;
+    let mut ctrls: Vec<(i32, UblkCtrl)> = Vec::with_capacity(table.devices.len());
+    let mut killed = 0usize;
+
+    // Pass 1: kill ALL quiesced devices before issuing any delete.
     for entry in &table.devices {
         if entry.dev_id < 0 {
             continue;
         }
-        if let Ok(ctrl) = UblkCtrl::new_simple(entry.dev_id) {
-            let _ = ctrl.kill_dev();
-            if ctrl.del_dev().is_ok() {
-                deleted += 1;
+        match UblkCtrl::new_simple(entry.dev_id) {
+            Ok(ctrl) => {
+                match ctrl.kill_dev() {
+                    Ok(_) => killed += 1,
+                    Err(e) => log::debug!("force-delete ublk {}: kill_dev: {e}", entry.dev_id),
+                }
+                ctrls.push((entry.dev_id, ctrl));
+            }
+            Err(e) => {
+                log::debug!("force-delete ublk {}: open ctrl: {e}", entry.dev_id);
             }
         }
+    }
+
+    // Pass 2: asynchronously delete ALL devices (fallback to sync only if unsupported).
+    let mut deleted = 0usize;
+    for (dev_id, ctrl) in &ctrls {
+        match del_dev_async_with_fallback(ctrl, *dev_id) {
+            Ok(_) => deleted += 1,
+            Err(e) => log::debug!("force-delete ublk {dev_id}: del_dev_async: {e}"),
+        }
+    }
+
+    if !table.devices.is_empty() {
+        log::info!(
+            "force-deleted quiesced ublk vdevs for pool {}: killed={killed}, deleted={deleted} (of {})",
+            table.pool_guid,
+            table.devices.len()
+        );
     }
     deleted
 }
@@ -597,10 +665,11 @@ impl ArrayHandle {
             }
             // Ensure EVERY ublk device (including `UBLK_DEV_F_RECOVER_DEV`
             // devices whose `UblkCtrlInner::drop` skips `del()`) is cleanly
-            // removed from the kernel on graceful stop.
+            // removed from the kernel on graceful stop without deadlocking on
+            // open fds / mounted filesystems (e.g. `ferraid down --force`).
             for v in &self.vdevs {
                 if let Ok(ctrl) = UblkCtrl::new_simple(v.dev_id) {
-                    let _ = ctrl.del_dev();
+                    let _ = del_dev_async_with_fallback(&ctrl, v.dev_id);
                 }
             }
         }
@@ -994,7 +1063,7 @@ fn cleanup_vdev_threads(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<()>
     }
     for v in vdevs {
         if let Ok(ctrl) = UblkCtrl::new_simple(v.dev_id) {
-            let _ = ctrl.del_dev();
+            let _ = del_dev_async_with_fallback(&ctrl, v.dev_id);
         }
     }
 }
@@ -1108,8 +1177,16 @@ fn run_vdev_device(
         );
     };
 
-    ctrl.run_target(tgt_init, q_handler, device_fn)
-        .context("run_target")?;
+    let run_res = ctrl.run_target(tgt_init, q_handler, device_fn);
+    // Delete freshly added (`UBLK_DEV_F_ADD_DEV`) devices asynchronously BEFORE
+    // `UblkCtrlInner::drop` runs synchronous `UBLK_U_CMD_DEL_DEV`, so
+    // `ferraid down --force` on a mounted/open vdev never deadlocks waiting for
+    // `dev_threads` to join.
+    if recover_dev_id.is_none() {
+        let dev_id = ctrl.dev_info().dev_id as i32;
+        let _ = del_dev_async_with_fallback(&ctrl, dev_id);
+    }
+    run_res.context("run_target")?;
     Ok(())
 }
 
@@ -1215,5 +1292,34 @@ mod tests {
             validate_recovery_table(&t, &pool_guid, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn del_dev_async_fallback_triggers_only_on_unsupported_errnos() {
+        assert!(is_del_dev_async_unsupported(&UblkError::UringIOError(
+            -libc::EOPNOTSUPP
+        )));
+        assert!(is_del_dev_async_unsupported(&UblkError::UringIOError(
+            -libc::EINVAL
+        )));
+        assert!(is_del_dev_async_unsupported(&UblkError::UringIOError(-524)));
+        assert!(is_del_dev_async_unsupported(&UblkError::OtherError(
+            -libc::EOPNOTSUPP
+        )));
+        assert!(is_del_dev_async_unsupported(&UblkError::IOError(
+            std::io::Error::from_raw_os_error(libc::EINVAL)
+        )));
+
+        assert!(!is_del_dev_async_unsupported(&UblkError::UringIOError(
+            -libc::ENOENT
+        )));
+        assert!(!is_del_dev_async_unsupported(&UblkError::UringIOError(
+            -libc::EBUSY
+        )));
+        assert!(!is_del_dev_async_unsupported(&UblkError::UringIOError(
+            -libc::EPERM
+        )));
+        assert!(!is_del_dev_async_unsupported(&UblkError::UringTimeout));
+        assert!(!is_del_dev_async_unsupported(&UblkError::QueueIsDown));
     }
 }

@@ -42,7 +42,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ferraid_common::meta::{ArrayMeta, DataDiskIdentity, FsSignature, Guid, MemberMeta};
+use ferraid_common::meta::{
+    ArrayMeta, DataDiskIdentity, FsSignature, Guid, MemberMeta, MemberRole,
+};
 use ferraid_common::meta_region::{Anchor, FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID};
 
 /// Canonical Linux block `(major, minor)` (or deterministic regular-file)
@@ -644,7 +646,7 @@ fn classify_fs(expected: Option<&FsSignature>, actual: Option<&FsSignature>) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchKind {
     Anchor,
-    Tier1Strong { grown: bool },
+    Tier1Strong { grown: bool, fs_sig_only: bool },
     Tier2PostCreateMkfs { grown: bool },
     Tier2bFsChange { hw_changed: bool, grown: bool },
     Tier3HbaSwap { newly_formatted: bool, grown: bool },
@@ -652,10 +654,24 @@ enum MatchKind {
     PartitionIdentityChanged,
 }
 
+impl MatchKind {
+    fn is_fs_sig_only(self) -> bool {
+        matches!(
+            self,
+            MatchKind::Tier4ClonedDisk { .. }
+                | MatchKind::Tier1Strong {
+                    fs_sig_only: true,
+                    ..
+                }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SizeReject {
     expected_dev_len: u64,
     required_end: u64,
+    fs_sig_only: bool,
 }
 
 enum PairEval {
@@ -665,6 +681,17 @@ enum PairEval {
 }
 
 fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy) -> PairEval {
+    // A `MemberRole::Data` member can never bind to a Ferraid-typed parity
+    // payload or dedicated metadata partition (in `N=1, P=1`, parity Partition 1
+    // holds `XOR(d0)` — a literal copy of `d0`'s filesystem superblock).
+    if member.role == MemberRole::Data
+        && cand.gpt_type_guid.as_deref().is_some_and(|g| {
+            guid_eq(g, FERRAID_PARITY_TYPE_GUID) || guid_eq(g, FERRAID_META_TYPE_GUID)
+        })
+    {
+        return PairEval::NoMatch;
+    }
+
     let Some(id) = member.identity.as_ref() else {
         // Legacy v1 `TailAll` member without `DataDiskIdentity`: match by
         // on-disk anchor disk_guid.
@@ -691,7 +718,15 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
     let hw_match = hw_ids_intersect(&id.hw_ids, &cand.hw_ids);
     let hw_disjoint = !id.hw_ids.is_empty() && !hw_match;
 
-    let fs_state = classify_fs(id.fs_sig.as_ref(), cand.fs_sig.as_ref());
+    // Parity disks store XOR/RS over data disks (in `N=1, P=1`, a literal copy
+    // of `d0`'s filesystem superblock). Ignore `fs_sig` completely for parity
+    // members so they never record `refresh_fs_sig` or match Branch 4
+    // (`Tier4ClonedDisk`) on `fs_sig`.
+    let fs_state = if member.role == MemberRole::Parity {
+        FsState::BothBlank
+    } else {
+        classify_fs(id.fs_sig.as_ref(), cand.fs_sig.as_ref())
+    };
 
     let file_hint_match = id.hw_ids.is_empty()
         && id.part_uuid.is_none()
@@ -707,15 +742,13 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
         end_overflow || cand.dev_len_bytes < required_end || cand.dev_len_bytes < id.dev_len_bytes;
     let grown = cand.dev_len_bytes > id.dev_len_bytes;
     if too_small || (grown && !policy.allow_grown) {
-        let shares_identity = part_uuid_match
-            || whole_disk_gpt_match
-            || hw_match
-            || fs_state == FsState::Matched
-            || file_hint_match;
-        if shares_identity {
+        let non_fs_identity =
+            part_uuid_match || whole_disk_gpt_match || hw_match || file_hint_match;
+        if non_fs_identity || fs_state == FsState::Matched {
             return PairEval::SizeRejected(SizeReject {
                 expected_dev_len: id.dev_len_bytes,
                 required_end: if end_overflow { u64::MAX } else { required_end },
+                fs_sig_only: !non_fs_identity,
             });
         }
         return PairEval::NoMatch;
@@ -737,7 +770,10 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
                 newly_formatted: false,
                 grown,
             },
-            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong { grown },
+            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong {
+                grown,
+                fs_sig_only: false,
+            },
         };
         return PairEval::Matched(kind);
     }
@@ -758,7 +794,10 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
                 newly_formatted: false,
                 grown,
             },
-            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong { grown },
+            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong {
+                grown,
+                fs_sig_only: false,
+            },
         };
         return PairEval::Matched(kind);
     }
@@ -780,7 +819,10 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
         }
         let kind = match fs_state {
             FsState::NewlyFormatted => MatchKind::Tier2PostCreateMkfs { grown },
-            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong { grown },
+            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong {
+                grown,
+                fs_sig_only: false,
+            },
             FsState::Changed => unreachable!(),
         };
         return PairEval::Matched(kind);
@@ -795,7 +837,10 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
         }
         // No `hw_ids`, `part_uuid`, or `gpt_disk_guid` was recorded (e.g.
         // synthetic or file-backed test member identified purely by `fs_sig`).
-        return PairEval::Matched(MatchKind::Tier1Strong { grown });
+        return PairEval::Matched(MatchKind::Tier1Strong {
+            grown,
+            fs_sig_only: true,
+        });
     }
 
     // Branch 5: dev/test `file_hint` fallback (only when no hardware/GPT IDs
@@ -807,7 +852,10 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
                 grown,
             },
             FsState::NewlyFormatted => MatchKind::Tier2PostCreateMkfs { grown },
-            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong { grown },
+            FsState::Matched | FsState::BothBlank => MatchKind::Tier1Strong {
+                grown,
+                fs_sig_only: false,
+            },
         };
         return PairEval::Matched(kind);
     }
@@ -840,6 +888,35 @@ pub fn bind_members(
                 }
             }
         }
+    }
+
+    // In `N=1, P=1` `OffArray` pools (where parity disks do not carry a Ferraid
+    // GPT type GUID), parity holds `XOR(d0)` — a literal copy of `d0`'s
+    // filesystem superblock. Drop any `fs_sig`-only Data-member match or size
+    // reject against a candidate already claimed by a `MemberRole::Parity`
+    // member (which only ever matches via non-`fs_sig` identity).
+    let parity_claimed_cands: BTreeSet<usize> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == MemberRole::Parity)
+        .flat_map(|(mi, _)| member_matches[mi].iter().map(|&(ci, _)| ci))
+        .collect();
+    if !parity_claimed_cands.is_empty() {
+        for (mi, member) in members.iter().enumerate() {
+            if member.role != MemberRole::Data {
+                continue;
+            }
+            member_matches[mi].retain(|&(ci, kind)| {
+                let drop_hit = parity_claimed_cands.contains(&ci) && kind.is_fs_sig_only();
+                if drop_hit && let Some(mis) = cand_to_members.get_mut(&ci) {
+                    mis.retain(|&m| m != mi);
+                }
+                !drop_hit
+            });
+            size_rejects[mi]
+                .retain(|&(ci, rej)| !(parity_claimed_cands.contains(&ci) && rej.fs_sig_only));
+        }
+        cand_to_members.retain(|_, mis| !mis.is_empty());
     }
 
     let mut bindings = Vec::new();
@@ -936,7 +1013,7 @@ pub fn bind_members(
                         refresh_dev_len_bytes: None,
                     });
                 }
-                MatchKind::Tier1Strong { grown } => {
+                MatchKind::Tier1Strong { grown, .. } => {
                     bindings.push(MemberBinding {
                         member_guid: member.guid,
                         member_name: member.name.clone(),
@@ -2251,5 +2328,183 @@ mod tests {
         let res_v1 = bind_members("tank", &[m_v1], &[c_v1], BindPolicy::default());
         assert!(res_v1.is_ok());
         assert_eq!(res_v1.bindings[0].tier, BindTier::Anchor);
+    }
+
+    #[test]
+    fn n1_p1_parity_ignores_fs_sig_and_never_steals_data_identity() {
+        let shared_xfs = xfs("6c9990e1-1234-4567-89ab-cdef01234567");
+        let d0_part_uuid = "11111111-1111-4111-8111-111111111111";
+        let p0_part_uuid = "22222222-2222-4222-8222-222222222222";
+
+        let d0_blank = data_member(
+            1,
+            "d0",
+            DataDiskIdentity {
+                dev_len_bytes: DISK_LEN,
+                part_uuid: Some(d0_part_uuid.into()),
+                gpt_disk_guid: None,
+                hw_ids: vec!["ata-D0-part1".into()],
+                fs_sig: None,
+                file_hint: None,
+            },
+        );
+        let p0_blank = MemberMeta {
+            guid: guid(2),
+            name: "p0".into(),
+            role: MemberRole::Parity,
+            state: MemberState::Ok,
+            usable_bytes: DISK_LEN,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: None,
+            identity: Some(DataDiskIdentity {
+                dev_len_bytes: DISK_LEN,
+                part_uuid: Some(p0_part_uuid.into()),
+                gpt_disk_guid: None,
+                hw_ids: vec!["ata-P0-part1".into()],
+                fs_sig: None,
+                file_hint: None,
+            }),
+        };
+
+        let mut c_d0 = cand("/dev/loop0p1", (7, 1));
+        c_d0.parent_dev_num = Some((7, 0));
+        c_d0.part_uuid = Some(d0_part_uuid.into());
+        c_d0.hw_ids = vec!["ata-D0-part1".into()];
+        c_d0.fs_sig = Some(shared_xfs.clone());
+
+        // In N=1, P=1, p0 holds XOR(d0) -> literal copy of d0's XFS superblock.
+        let mut c_p0_offarray = cand("/dev/loop1p1", (7, 9));
+        c_p0_offarray.parent_dev_num = Some((7, 8));
+        c_p0_offarray.part_uuid = Some(p0_part_uuid.into());
+        c_p0_offarray.hw_ids = vec!["ata-P0-part1".into()];
+        c_p0_offarray.fs_sig = Some(shared_xfs.clone());
+
+        // 1. Post-mkfs Boot #2: d0 refreshes fs_sig, p0 MUST NOT refresh fs_sig.
+        let res_boot2 = bind_members(
+            "fencepool",
+            &[d0_blank.clone(), p0_blank.clone()],
+            &[c_d0.clone(), c_p0_offarray.clone()],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_boot2.is_ok(),
+            "unexpected errors: {:?}",
+            res_boot2.errors
+        );
+        let b_d0 = res_boot2.binding_for(d0_blank.guid).expect("d0 bound");
+        let b_p0 = res_boot2.binding_for(p0_blank.guid).expect("p0 bound");
+        assert_eq!(b_d0.tier, BindTier::Tier2PostCreateMkfs);
+        assert_eq!(b_d0.refresh_fs_sig, Some(shared_xfs.clone()));
+        assert_eq!(b_p0.tier, BindTier::Tier1Strong);
+        assert_eq!(
+            b_p0.refresh_fs_sig, None,
+            "parity member must never record or refresh fs_sig"
+        );
+
+        // 2. Degraded boot with p0 ABSENT (even if a legacy config had polluted
+        //    p0.identity.fs_sig with d0's XFS signature!): p0 must stay missing
+        //    and NEVER steal d0's candidate or trigger DuplicateCandidate.
+        let mut d0_with_fs = d0_blank;
+        d0_with_fs.identity.as_mut().unwrap().fs_sig = Some(shared_xfs.clone());
+        let mut p0_polluted = p0_blank.clone();
+        p0_polluted.identity.as_mut().unwrap().fs_sig = Some(shared_xfs.clone());
+
+        let res_p0_absent = bind_members(
+            "fencepool",
+            &[d0_with_fs.clone(), p0_polluted.clone()],
+            &[c_d0.clone()],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_p0_absent.is_ok(),
+            "absent p0 must not collide with d0 on fs_sig: {:?}",
+            res_p0_absent.errors
+        );
+        assert_eq!(res_p0_absent.bindings.len(), 1);
+        assert_eq!(res_p0_absent.bindings[0].member_guid, d0_with_fs.guid);
+        assert_eq!(res_p0_absent.missing, vec![(p0_polluted.guid, "p0".into())]);
+
+        // 3. Healthy Boot #3 (replug p0 after d0.identity.fs_sig is persisted):
+        //    both OffArray (no Ferraid GPT type GUID) and ParityMeta (Data-only
+        //    bind with FERRAID_PARITY_TYPE_GUID on p0_p1) must bind cleanly.
+        let res_offarray_replug = bind_members(
+            "fencepool",
+            &[d0_with_fs.clone(), p0_blank.clone()],
+            &[c_d0.clone(), c_p0_offarray.clone()],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_offarray_replug.is_ok(),
+            "OffArray N=1 P=1 replug must not fail with AmbiguousMember/DuplicateCandidate: {:?}",
+            res_offarray_replug.errors
+        );
+        assert_eq!(
+            res_offarray_replug
+                .binding_for(d0_with_fs.guid)
+                .unwrap()
+                .candidate
+                .path,
+            c_d0.path
+        );
+        assert_eq!(
+            res_offarray_replug
+                .binding_for(p0_blank.guid)
+                .unwrap()
+                .candidate
+                .path,
+            c_p0_offarray.path
+        );
+
+        let mut c_p0_parity_meta = c_p0_offarray.clone();
+        c_p0_parity_meta.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase());
+        let res_pm_replug = bind_members(
+            "fencepool",
+            std::slice::from_ref(&d0_with_fs),
+            &[c_d0, c_p0_parity_meta.clone()],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_pm_replug.is_ok(),
+            "ParityMeta Data-only bind must ignore FERRAID_PARITY_TYPE_GUID candidate: {:?}",
+            res_pm_replug.errors
+        );
+        assert_eq!(res_pm_replug.bindings.len(), 1);
+        assert_eq!(res_pm_replug.bindings[0].member_guid, d0_with_fs.guid);
+
+        // 4. Degraded boot with d0 ABSENT and p0 PRESENT: d0 must stay missing
+        //    and never bind p0 as a Tier4ClonedDisk (both OffArray and ParityMeta).
+        let res_d0_absent_offarray = bind_members(
+            "fencepool",
+            &[d0_with_fs.clone(), p0_blank],
+            &[c_p0_offarray],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_d0_absent_offarray.is_ok(),
+            "OffArray degraded boot with d0 absent failed: {:?}",
+            res_d0_absent_offarray.errors
+        );
+        assert_eq!(
+            res_d0_absent_offarray.missing,
+            vec![(d0_with_fs.guid, "d0".into())]
+        );
+
+        let res_d0_absent_pm = bind_members(
+            "fencepool",
+            std::slice::from_ref(&d0_with_fs),
+            &[c_p0_parity_meta],
+            BindPolicy::default(),
+        );
+        assert!(
+            res_d0_absent_pm.is_ok(),
+            "ParityMeta degraded boot with d0 absent failed: {:?}",
+            res_d0_absent_pm.errors
+        );
+        assert_eq!(
+            res_d0_absent_pm.missing,
+            vec![(d0_with_fs.guid, "d0".into())]
+        );
     }
 }

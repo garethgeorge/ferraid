@@ -572,18 +572,7 @@ impl PoolLockGuard {
 }
 
 fn try_flock_ex_nb(file: &File) -> io::Result<()> {
-    loop {
-        // Safety: `file.as_raw_fd()` is a valid open file descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    }
+    ferraid_common::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
 }
 
 fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
