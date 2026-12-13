@@ -2,8 +2,8 @@
 //! `/var/tmp` (backing files carrying their own on-disk identity), format it
 //! with [`pool_create::format_pool`], and start/stop it through
 //! [`array_target::start_array`] with an explicit device list — exactly what
-//! `ferraidd create <pool>` / `ferraidd start <pool> --device ...` do. Rig
-//! pools are always named "rig".
+//! `ferraid pool create <pool>` / `ferraid up <pool> --foreground --device ...`
+//! do. Rig pools are always named "rig".
 //!
 //! The rig owns its scratch directory: backing files survive an intentional
 //! stop/restart within a single test (only the `ArrayHandle` is torn down by
@@ -57,13 +57,18 @@ pub struct ArrayRig {
     /// Held (not `_`-discarded at construction) so cleanup runs on rig
     /// drop, after any `ArrayHandle` has been stopped.
     _dir: tempfile::TempDir,
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/pool.sock`
+    /// stays strictly below Linux's 108-byte `SUN_LEN` Unix socket limit.
+    _run_dir: tempfile::TempDir,
     /// The pool's array GUID (from the format report).
     pub array_guid: Guid,
     /// Backing file for each data disk, in member order (d0, d1, ...).
     pub data_paths: Vec<PathBuf>,
     /// Backing file for each parity disk, in member order (p0, p1, ...).
     pub parity_paths: Vec<PathBuf>,
-    /// Control socket path for child-daemon runs (`ferraidd start --socket`).
+    /// Standardized runtime directory (`--run-dir`) for child-daemon runs.
+    pub run_dir: PathBuf,
+    /// Control socket path (`<run_dir>/pools/<guid>/pool.sock`) for child-daemon runs.
     pub socket: PathBuf,
 }
 
@@ -126,12 +131,19 @@ impl ArrayRig {
         )
         .context("format_pool (stamp identity + format metadata)")?;
 
-        let socket = dir.path().join("ctl.sock");
+        let run_dir_guard = tempfile::Builder::new()
+            .prefix("fr-")
+            .tempdir_in("/tmp")
+            .context("create short rig run_dir under /tmp")?;
+        let run_dir = run_dir_guard.path().to_path_buf();
+        let socket = ferraidd::pool_lock::pool_sock_path(&run_dir, report.array_guid);
         Ok(Self {
             _dir: dir,
+            _run_dir: run_dir_guard,
             array_guid: report.array_guid,
             data_paths,
             parity_paths,
+            run_dir,
             socket,
         })
     }
@@ -143,7 +155,7 @@ impl ArrayRig {
     }
 
     /// Every member device path, data disks then parity disks — what
-    /// `ferraidd start rig --device ...` (and [`start`](Self::start))
+    /// `ferraid up rig --foreground --device ...` (and [`start`](Self::start))
     /// consume.
     pub fn device_paths(&self) -> Vec<PathBuf> {
         self.data_paths
@@ -160,8 +172,14 @@ impl ArrayRig {
         array_target::start_array(&self.device_paths())
     }
 
-    /// The control socket path for child-daemon runs (for IPC checks; the
-    /// in-process [`start`](Self::start) does not serve RPC).
+    /// Standardized runtime directory (`--run-dir`) for child-daemon runs.
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// The control socket path (`<run_dir>/pools/<guid>/pool.sock`) for
+    /// child-daemon runs (for IPC checks; the in-process [`start`](Self::start)
+    /// does not serve RPC).
     pub fn control_socket(&self) -> &Path {
         &self.socket
     }

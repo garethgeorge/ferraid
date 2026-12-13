@@ -18,7 +18,10 @@ pub mod planner;
 pub mod pool_admin;
 pub mod pool_create;
 pub mod pool_lock;
+pub mod pool_service;
 pub mod preflight;
 pub mod ramdisk;
-pub(crate) mod render;
+pub mod render;
+#[cfg(feature = "tui")]
+pub mod tui;
 pub mod uring_dev;

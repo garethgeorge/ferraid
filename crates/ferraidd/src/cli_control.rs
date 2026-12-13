@@ -1,97 +1,59 @@
-//! Control-socket RPC clients: `stop`, `status` (both the per-pool RPC form
-//! and the offline scan + host-store listing), `fail`, `replace`, `reattach`,
-//! `scrub`. Rendering lives in [`crate::render`]; this module owns the RPC
-//! round trips, offline discovery merge, and watch loops.
+//! Control-plane RPC clients: `status` (single-pool, `--all`, `--watch`),
+//! `top`, `events` (snapshot + `--follow`), `scrub` / `--verify-only`,
+//! cooperative job control (`cancel`/`pause`/`resume`), and Ring-2 online
+//! `Plan -> Execute` mutations (`pool rename`, `disk fail`/`replace`/`reattach`/
+//! `rename`).
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use ferraid_common::array::OpKind;
-use ferraid_common::blockdev::BlockDev;
-use ferraid_common::config_store::read_best;
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::file_dev::FileDev;
-use ferraid_common::meta::{ArrayMeta, Guid, MetadataMode};
-use ferraid_common::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
+use anyhow::{Result, bail};
+use ferraid_common::array::{DiskHealth, OpKind};
+use ferraid_common::meta::{MemberRole, MetadataMode, ParityScheme};
 use ferraid_common::rpc::{
-    ConfirmFlags, ConflictReason, PlanAction, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
+    ConfirmFlags, JobAction, PlanAction, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
 };
-use ferraid_common::status::OpProgress;
+use ferraid_common::status::{ArrayState, OpProgress};
+use serde::Serialize;
 
-use crate::cli::{guid_short, resolve_socket, scan_dir_or_default};
-use crate::discovery::{self, PoolLocality, classify_pool_locality};
-use crate::host_config::{host_pools_dir, scan_host_configs, store_for_pool};
-use crate::ipc;
-use crate::member_format::geometry_from_anchor;
-use crate::passthrough::backing_geometry;
-use crate::pool_create::try_read_gpt_any_lbs;
+use crate::cli::{PlanConfirmArgs, confirm_action_plan};
+use crate::discovery::PoolLocality;
+use crate::ipc::{self, IpcClient};
+use crate::pool_lock::resolve_run_dir;
+use crate::pool_service::{
+    CliExitError, EXIT_ATTENTION, EXIT_OK, KnownPool, discover_all_pools, discover_local_pools,
+    resolve_live_pool, resolve_local_pool,
+};
 use crate::render::{
-    self, OfflinePoolView, ProgressReporter, human_bytes, human_duration_ms, human_rate,
-    stdout_is_tty,
+    self, ColorMode, PoolHealthBadge, PoolTableRow, ProgressReporter, RenderStyle, human_bytes,
+    human_duration_ms, human_rate, metadata_mode_str, scheme_with_parity, stdout_is_tty,
 };
 
-/// How long a watch loop keeps retrying `Status` after the daemon stops
-/// answering before it gives up with "outcome unknown".
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
-pub fn cmd_stop(socket: &Path) -> Result<()> {
-    match ipc::stop_stream(socket, false, 300_000, |frame| {
-        if let StreamFrame::StopPhase { detail, .. } = frame {
-            println!("{detail}");
-        }
-    })? {
-        ipc::StopClientOutcome::Done { exit_code: 0, .. } => {
-            println!("stopped");
-            Ok(())
-        }
-        ipc::StopClientOutcome::Done { exit_code, message } => {
-            let msg = message.unwrap_or_else(|| format!("stop failed with exit code {exit_code}"));
-            anyhow::bail!("{msg}");
-        }
-        ipc::StopClientOutcome::Conflict(ConflictReason::MountedVdevs { vdevs }) => {
-            let mut details = Vec::new();
-            for (name, mounts) in vdevs {
-                let mpts: Vec<String> = mounts.into_iter().map(|m| m.mountpoint).collect();
-                details.push(format!("{name} ({})", mpts.join(", ")));
-            }
-            anyhow::bail!(
-                "refusing to stop pool while vdev(s) are mounted: {} (unmount first)",
-                details.join("; ")
-            );
-        }
-        ipc::StopClientOutcome::Conflict(other) => anyhow::bail!("stop conflict: {other:?}"),
-        ipc::StopClientOutcome::Error { message, .. } => anyhow::bail!("{message}"),
-    }
-}
-
-/// One `Status` round trip.
 fn fetch_status(socket: &Path) -> Result<StatusInfo> {
     match ipc::request(socket, &RpcRequest::Status)? {
         RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response: {other:?}"),
+        RpcResponse::Conflict(reason) => {
+            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
     }
 }
 
-/// `Status` for a watch loop: retries connection errors for [`VANISH_GRACE`]
-/// (daemon restarting / socket briefly gone) before failing with an
-/// "outcome unknown" error instead of a raw connect error.
 fn fetch_status_watch(socket: &Path) -> Result<StatusInfo> {
     let deadline = Instant::now() + VANISH_GRACE;
     loop {
         match ipc::request(socket, &RpcRequest::Status) {
             Ok(RpcResponse::Status(info)) => return Ok(info),
-            Ok(RpcResponse::Error { message, .. }) => anyhow::bail!("{message}"),
-            Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
+            Ok(RpcResponse::Error { message, .. }) => bail!("{message}"),
+            Ok(other) => bail!("unexpected response: {other:?}"),
             Err(e) => {
                 if Instant::now() >= deadline {
-                    anyhow::bail!(
+                    bail!(
                         "operation outcome unknown: the daemon stopped answering ({e:#}); \
-                         the operation may still be running — re-check with `status`"
+                         the operation may still be running -- re-check with `ferraid status`"
                     );
                 }
                 eprintln!("daemon not responding, retrying...");
@@ -101,8 +63,6 @@ fn fetch_status_watch(socket: &Path) -> Result<StatusInfo> {
     }
 }
 
-/// Watch-loop poll cadence: snappier on an interactive terminal, the
-/// historical 2 s when output is piped/captured.
 fn poll_interval() -> Duration {
     if stdout_is_tty() {
         Duration::from_secs(1)
@@ -111,296 +71,592 @@ fn poll_interval() -> Duration {
     }
 }
 
-/// `status <pool>`: render the shared status document (or dump it as JSON).
-/// Returns the process exit code: 0 healthy, 2 needs attention (honored for
-/// `--json` as well as human output).
-pub fn cmd_status_pool(socket: &Path, json: bool) -> Result<u8> {
-    let info = fetch_status(socket)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&info)?);
-        return Ok(render::status_outcome(&info.status).code());
-    }
-    Ok(render::render_status(&info, socket).code())
+// ---- `ferraid status` / `ferraid pool list` --------------------------------
+
+/// Structured JSON item emitted by `ferraid status --all --json` and
+/// `ferraid pool list --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolListJsonItem {
+    pub name: String,
+    pub guid: String,
+    pub status: String,
+    pub locality: String,
+    pub health: String,
+    pub scheme: String,
+    pub metadata_mode: String,
+    pub disks: String,
+    pub note: String,
+    pub exit_code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<StatusInfo>,
 }
 
-struct OfflinePoolEntry {
-    meta: Option<ArrayMeta>,
-    seqno: u64,
-    member_paths: BTreeMap<Guid, String>,
-    raw_anchor_count: usize,
-}
-
-/// Supplement `discovery::scan_groups` with strictly read-only scanning of
-/// GPT `FERRAID_META_TYPE_GUID` Partition 2 anchors inside whole-disk /
-/// regular `.img` files under `dir`.
-fn scan_gpt_meta_partitions_in_dir(dir: &Path, pools: &mut BTreeMap<Guid, OfflinePoolEntry>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(canon) = std::fs::canonicalize(entry.path()) else {
-            continue;
-        };
-        let Ok(file) = File::open(&canon) else {
-            continue;
-        };
-        let Ok(md) = file.metadata() else {
-            continue;
-        };
-        let is_block = md.file_type().is_block_device();
-        if !is_block && !md.file_type().is_file() {
-            continue;
-        }
-        let Ok(geo) = backing_geometry(&file) else {
-            continue;
-        };
-        let lbs = 1u64 << geo.logical_bs_shift;
-        let Some(gpt) = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block) else {
-            continue;
-        };
-        let Ok(fdev) = FileDev::open(&canon, false) else {
-            continue;
-        };
-        for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-            let p2_start = p2.start_bytes(gpt.logical_bs);
-            let p2_len = p2.len_bytes(gpt.logical_bs);
-            if p2_start.saturating_add(p2_len) > fdev.len_bytes() {
-                continue;
+fn build_pool_list_entry(kp: &KnownPool) -> (PoolTableRow, PoolListJsonItem, u8) {
+    if kp.is_live
+        && let Ok(info) = fetch_status(&kp.pool_sock)
+    {
+        let st = &info.status;
+        let outcome = render::status_outcome(st);
+        let code = outcome.code();
+        let data_cnt = st
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Data)
+            .count();
+        let parity_cnt = st.members.len().saturating_sub(data_cnt);
+        let ok_cnt = st
+            .members
+            .iter()
+            .filter(|m| m.health == DiskHealth::Healthy)
+            .count();
+        let (badge, health_text) = match st.state {
+            ArrayState::Healthy if st.warnings.is_empty() => {
+                (PoolHealthBadge::Ok, "healthy".to_string())
             }
-            let Ok(p2_win) = WindowedDev::new(&fdev, p2_start, p2_len) else {
-                continue;
-            };
-            let Ok(Some(anchor)) = smol::block_on(probe_anchor(&p2_win)) else {
-                continue;
-            };
-            if !anchor.is_dedicated_partition() {
-                continue;
-            }
-            let Ok(geom) = geometry_from_anchor(p2_len, &anchor) else {
-                continue;
-            };
-            let entry = pools
-                .entry(anchor.array_guid)
-                .or_insert_with(|| OfflinePoolEntry {
-                    meta: None,
-                    seqno: 0,
-                    member_paths: BTreeMap::new(),
-                    raw_anchor_count: 0,
-                });
-            entry.raw_anchor_count += 1;
-            entry
-                .member_paths
-                .entry(anchor.disk_guid)
-                .or_insert_with(|| canon.display().to_string());
-            if let Ok(Some(doc)) =
-                smol::block_on(read_best(&p2_win, &geom, Some(&anchor.array_guid)))
-                && (entry.meta.is_none() || doc.seqno > entry.seqno)
-            {
-                entry.seqno = doc.seqno;
-                entry.meta = Some(doc.meta);
-            }
-        }
-    }
-}
-
-/// Offline listing: render all discovered pools (on-disk anchors + GPT P2 +
-/// local host configs) into a printable string. Strictly read-only.
-pub(crate) fn render_status_offline(
-    scan_dir: Option<PathBuf>,
-    socket: Option<PathBuf>,
-    host_config_dir: Option<PathBuf>,
-) -> Result<String> {
-    use std::fmt::Write as _;
-
-    let explicit_scan_dir = scan_dir.is_some();
-    let dir = scan_dir_or_default(scan_dir);
-    let host_base = host_pools_dir(host_config_dir.as_deref());
-
-    let mut pools: BTreeMap<Guid, OfflinePoolEntry> = BTreeMap::new();
-
-    // 1. On-disk anchors (direct v1 TailAll + v2 kernel Partition 2).
-    if dir.is_dir() || explicit_scan_dir {
-        let groups = discovery::scan_groups(&dir)?;
-        for (guid, group) in groups {
-            let entry = pools.entry(guid).or_insert_with(|| OfflinePoolEntry {
-                meta: None,
-                seqno: 0,
-                member_paths: BTreeMap::new(),
-                raw_anchor_count: 0,
-            });
-            entry.raw_anchor_count += group.members.len();
-            for (p, a) in group.members {
-                entry
-                    .member_paths
-                    .insert(a.disk_guid, p.display().to_string());
-            }
-            if let Some(meta) = group.meta
-                && (entry.meta.is_none() || group.seqno > entry.seqno)
-            {
-                entry.seqno = group.seqno;
-                entry.meta = Some(meta);
-            }
-        }
-        // Also scan GPT Partition 2 inside whole-disk / regular `.img` files.
-        scan_gpt_meta_partitions_in_dir(&dir, &mut pools);
-    }
-
-    // 2. Local PosixHostConfigStore entries (`OffArray`, `ParityMeta` with or
-    //    without parity attached).
-    for (_path, env) in scan_host_configs(&host_base) {
-        let guid = env.meta.array_guid;
-        let entry = pools.entry(guid).or_insert_with(|| OfflinePoolEntry {
-            meta: None,
-            seqno: 0,
-            member_paths: BTreeMap::new(),
-            raw_anchor_count: 0,
-        });
-        if entry.meta.is_none() || env.seqno > entry.seqno {
-            entry.seqno = env.seqno;
-            entry.meta = Some(env.meta);
-        }
-    }
-
-    let mut out = String::new();
-    if pools.is_empty() {
-        let _ = writeln!(
-            out,
-            "no ferraid pools found under {} or {}",
-            dir.display(),
-            host_base.display()
+            ArrayState::Healthy => (PoolHealthBadge::Warn, "healthy (warn)".to_string()),
+            ArrayState::Degraded => (PoolHealthBadge::Warn, "degraded".to_string()),
+            ArrayState::Rebuilding => (PoolHealthBadge::Run, "rebuilding".to_string()),
+            ArrayState::Recovering => (PoolHealthBadge::Run, "recovering".to_string()),
+        };
+        let note = if let Some(op) = st.ops.first() {
+            format!(
+                "{} {}% (pid {})",
+                op.kind().name(),
+                op.progress().pct(),
+                info.pid
+            )
+        } else {
+            format!("pid {}", info.pid)
+        };
+        let scheme = format!(
+            "{} ({data_cnt}D+{parity_cnt}P)",
+            scheme_with_parity(st.parity_scheme, parity_cnt)
         );
-        return Ok(out);
+        let meta_mode = metadata_mode_str(st.metadata_mode).to_string();
+        let disks = format!("{ok_cnt}/{} ok", st.members.len());
+        let row = PoolTableRow {
+            name: st.array_name.clone(),
+            guid: st.array_guid,
+            status: "online".into(),
+            health_kind: badge,
+            health_text: health_text.clone(),
+            scheme: scheme.clone(),
+            meta_mode: meta_mode.clone(),
+            disks: disks.clone(),
+            note: note.clone(),
+        };
+        let json_item = PoolListJsonItem {
+            name: st.array_name.clone(),
+            guid: st.array_guid.to_hex(),
+            status: "online".into(),
+            locality: "local".into(),
+            health: health_text,
+            scheme,
+            metadata_mode: meta_mode,
+            disks,
+            note,
+            exit_code: code,
+            live: Some(info),
+        };
+        return (row, json_item, code);
     }
 
-    let mut first = true;
-    for (guid, entry) in pools {
-        if !std::mem::take(&mut first) {
-            let _ = writeln!(out);
-        }
-        let Some(meta) = &entry.meta else {
-            let _ = writeln!(
-                out,
-                "pool <unreadable config> (guid {}): {} member device(s) found but no \
-                 valid config slot",
-                guid_short(&guid.to_hex()),
-                entry.raw_anchor_count
-            );
-            continue;
-        };
-
-        let locality = if meta.metadata_mode == MetadataMode::TailAll {
-            PoolLocality::Local
+    let (scheme, meta_mode, total_disks) = if let Some(ref meta) = kp.meta {
+        let d = meta
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Data)
+            .count();
+        let p = meta.members.len().saturating_sub(d);
+        (
+            format!("{} ({d}D+{p}P)", scheme_with_parity(meta.parity_scheme, p)),
+            metadata_mode_str(meta.metadata_mode).to_string(),
+            meta.members.len(),
+        )
+    } else {
+        ("unknown".into(), "unknown".into(), kp.raw_anchor_count)
+    };
+    let found = kp.member_paths.len().max(kp.raw_anchor_count);
+    let disks = if found > 0 {
+        format!("{found}/{total_disks} found")
+    } else {
+        format!("{total_disks} configured")
+    };
+    let (status_s, locality_s, badge, health_s, note, code) =
+        if kp.locality == PoolLocality::Foreign {
+            (
+                "foreign".to_string(),
+                "foreign".to_string(),
+                PoolHealthBadge::Warn,
+                "unimported".to_string(),
+                format!("ferraid pool import {}", kp.pool_name),
+                EXIT_OK,
+            )
         } else {
-            classify_pool_locality(guid, &host_base)
+            let warn_code = if kp.config_redundancy_warning.is_some()
+                && kp
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.metadata_mode == MetadataMode::OffArray)
+            {
+                EXIT_ATTENTION
+            } else {
+                EXIT_OK
+            };
+            let is_nonraid = kp
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.parity_scheme == ParityScheme::NonraidPq);
+            (
+                "stopped".to_string(),
+                "local".to_string(),
+                if warn_code == EXIT_ATTENTION || is_nonraid {
+                    PoolHealthBadge::Warn
+                } else {
+                    PoolHealthBadge::Ok
+                },
+                if warn_code == EXIT_ATTENTION {
+                    "stopped (warn)".to_string()
+                } else {
+                    "clean".to_string()
+                },
+                format!("ferraid up {}", kp.pool_name),
+                warn_code,
+            )
         };
+    let display_name = if kp.pool_name.is_empty() {
+        "<unreadable>".into()
+    } else {
+        kp.pool_name.clone()
+    };
 
-        let sock = resolve_socket(&meta.array_name, socket.clone());
-        let daemon = match ipc::request(&sock, &RpcRequest::Ping) {
-            Ok(RpcResponse::Pong) => format!("running ({})", sock.display()),
-            _ if sock.exists() => format!("socket present but not answering ({})", sock.display()),
-            _ => "not running".to_string(),
-        };
+    let row = PoolTableRow {
+        name: display_name.clone(),
+        guid: kp.pool_guid,
+        status: status_s.clone(),
+        health_kind: badge,
+        health_text: health_s.clone(),
+        scheme: scheme.clone(),
+        meta_mode: meta_mode.clone(),
+        disks: disks.clone(),
+        note: note.clone(),
+    };
+    let json_item = PoolListJsonItem {
+        name: display_name,
+        guid: kp.pool_guid.to_hex(),
+        status: status_s,
+        locality: locality_s,
+        health: health_s,
+        scheme,
+        metadata_mode: meta_mode,
+        disks,
+        note,
+        exit_code: code,
+        live: None,
+    };
+    (row, json_item, code)
+}
 
-        let redundancy_warning = if meta.metadata_mode == MetadataMode::OffArray {
-            store_for_pool(host_config_dir.as_deref(), guid, &[])
-                .ok()
-                .and_then(|s| s.check_offarray_redundancy())
-        } else {
-            None
-        };
+/// Multi-pool table listing (`ferraid status --all` / `ferraid pool list`).
+/// Returns the highest attention exit code observed (`2` if any pool needs
+/// attention, `0` otherwise).
+pub fn cmd_pool_list(
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+    include_foreign: bool,
+    json: bool,
+    style: RenderStyle,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let pools = discover_all_pools(
+        &run_dir,
+        host_config_dir,
+        scan_dir,
+        include_foreign && (is_root || scan_dir.is_some()),
+    )?;
 
-        out.push_str(&render::format_offline_pool(&OfflinePoolView {
-            array_guid: guid,
-            meta,
-            seqno: entry.seqno,
-            locality,
-            daemon: &daemon,
-            config_redundancy_warning: redundancy_warning.as_deref(),
-            member_paths: &entry.member_paths,
-        }));
+    let mut rows = Vec::with_capacity(pools.len());
+    let mut json_items = Vec::with_capacity(pools.len());
+    let mut worst_code = EXIT_OK;
+
+    for kp in &pools {
+        let (row, jitem, code) = build_pool_list_entry(kp);
+        worst_code = worst_code.max(code);
+        rows.push(row);
+        json_items.push(jitem);
     }
-    Ok(out)
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json_items)?);
+    } else {
+        print!("{}", render::format_pools_table(&rows, style));
+    }
+    Ok(worst_code)
 }
 
-/// Offline listing: print [`render_status_offline`] to stdout.
-pub fn cmd_status_offline(
-    scan_dir: Option<PathBuf>,
-    socket: Option<PathBuf>,
-    host_config_dir: Option<PathBuf>,
-) -> Result<()> {
-    let text = render_status_offline(scan_dir, socket, host_config_dir)?;
-    print!("{text}");
-    Ok(())
-}
-
-pub fn cmd_fail(socket: &Path, disk: &str) -> Result<()> {
-    match ipc::plan_and_execute(
-        socket,
-        PlanAction::DiskFail {
-            disk: disk.to_string(),
-        },
-        ConfirmFlags::default(),
-    )? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {
-            println!("disk {disk} marked failed");
-            println!(
-                "  the array is now degraded — reads reconstruct via parity; \
-                 `replace` or `reattach` {disk} to restore redundancy"
-            );
-            Ok(())
+/// Plain-TTY / piped fallback for `ferraid status --watch --plain` and
+/// `ferraid top --plain` (Design 02 §7.4).
+fn run_watch_plain(sock: &Path, interval_ms: u64, json: bool) -> Result<u8> {
+    let client = IpcClient::new(sock);
+    let interval_ms = interval_ms.clamp(250, 5000);
+    let mut current_state = ArrayState::Healthy;
+    client.subscribe(None, Some(interval_ms), Some(10_000), None, |frame| {
+        match frame {
+            StreamFrame::Snapshot(info) => {
+                current_state = info.status.state;
+                if json {
+                    println!("{}", serde_json::to_string(&StreamFrame::Snapshot(info))?);
+                }
+            }
+            StreamFrame::MetricsTick(tick) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&StreamFrame::MetricsTick(tick))?
+                    );
+                } else {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    println!(
+                        "{}",
+                        render::format_watch_plain_line(ts, current_state, &tick)
+                    );
+                }
+            }
+            StreamFrame::Event(ev) => {
+                if json {
+                    println!("{}", serde_json::to_string(&StreamFrame::Event(ev))?);
+                }
+            }
+            StreamFrame::Lagged { skipped_events } => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&StreamFrame::Lagged { skipped_events })?
+                    );
+                } else {
+                    eprintln!("warning: stream lagged ({skipped_events} frames skipped)");
+                }
+            }
+            StreamFrame::Done { .. } => return Ok(false),
+            StreamFrame::StopPhase { .. } => {}
         }
-        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
-        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
+        Ok(true)
+    })?;
+    Ok(EXIT_OK)
 }
 
-pub fn cmd_replace(socket: &Path, old: &str, new: &Path, no_wait: bool) -> Result<()> {
-    match ipc::plan_and_execute(
-        socket,
-        PlanAction::DiskReplace {
-            disk: old.to_string(),
-            new_dev: new.display().to_string(),
+/// Launch interactive TUI (when `tui` feature enabled and TTY + `!plain`) or
+/// fall back cleanly to `run_watch_plain`.
+pub fn cmd_top(
+    pool: Option<&str>,
+    interval_ms: u64,
+    plain: bool,
+    json: bool,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
+    let all_live: Vec<KnownPool> = discover_local_pools(&run_dir, host_config_dir)
+        .into_iter()
+        .filter(|p| p.is_live)
+        .collect();
+    let initial_idx = all_live
+        .iter()
+        .position(|p| p.pool_guid == target.pool_guid)
+        .unwrap_or(0);
+
+    #[cfg(feature = "tui")]
+    if !plain && !json && stdout_is_tty() {
+        crate::tui::run_tui(&all_live, initial_idx, interval_ms)?;
+        return Ok(EXIT_OK);
+    }
+
+    let _ = (all_live, initial_idx, plain);
+    run_watch_plain(&target.pool_sock, interval_ms, json)
+}
+
+/// `ferraid status [pool] [-w|--watch] [--all] [--plain] [--color ...] [--json]`
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_status(
+    pool: Option<&str>,
+    watch: bool,
+    all: bool,
+    plain: bool,
+    color: ColorMode,
+    json: bool,
+    interval_ms: u64,
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let style = RenderStyle::resolve(color, plain);
+    if watch {
+        return cmd_top(pool, interval_ms, plain, json, run_dir, host_config_dir);
+    }
+
+    let resolved_run_dir = resolve_run_dir(run_dir);
+    if all || (pool.is_none() && scan_dir.is_some()) {
+        return cmd_pool_list(
+            scan_dir,
+            Some(&resolved_run_dir),
+            host_config_dir,
+            true,
+            json,
+            style,
+        );
+    }
+
+    if pool.is_none() {
+        let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
+        if locals.len() != 1 {
+            return cmd_pool_list(
+                scan_dir,
+                Some(&resolved_run_dir),
+                host_config_dir,
+                true,
+                json,
+                style,
+            );
+        }
+    }
+
+    let target = resolve_local_pool(pool, true, &resolved_run_dir, host_config_dir)?;
+    if target.is_live {
+        let info = fetch_status(&target.pool_sock)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            return Ok(render::status_outcome(&info.status).code());
+        }
+        return Ok(render::render_status(&info, &target.pool_sock, style).code());
+    }
+
+    // Stopped local pool view.
+    let (row, jitem, code) = build_pool_list_entry(&target);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&jitem)?);
+    } else if let Some(ref meta) = target.meta {
+        print!(
+            "{}",
+            render::format_offline_pool(&render::OfflinePoolView {
+                array_guid: target.pool_guid,
+                meta,
+                seqno: target.config_seqno,
+                locality: target.locality,
+                daemon: "stopped",
+                config_redundancy_warning: target.config_redundancy_warning.as_deref(),
+                member_paths: &target.member_paths,
+            })
+        );
+    } else {
+        print!("{}", render::format_pools_table(&[row], style));
+    }
+    Ok(code)
+}
+
+// ---- `ferraid events` ------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_events(
+    pool: Option<&str>,
+    follow: bool,
+    since: Option<u64>,
+    limit: Option<usize>,
+    json: bool,
+    style: RenderStyle,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
+
+    if follow {
+        let client = IpcClient::new(&target.pool_sock);
+        client.subscribe(since, None, None, None, |frame| {
+            match frame {
+                StreamFrame::Event(ev) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&ev)?);
+                    } else {
+                        println!("{}", render::format_event_line(&ev, None, style));
+                    }
+                }
+                StreamFrame::Lagged { skipped_events } => {
+                    if !json {
+                        eprintln!("warning: lagged ({skipped_events} events skipped)");
+                    }
+                }
+                StreamFrame::Done { .. } => return Ok(false),
+                _ => {}
+            }
+            Ok(true)
+        })?;
+        return Ok(EXIT_OK);
+    }
+
+    match ipc::request(
+        &target.pool_sock,
+        &RpcRequest::Events {
+            since_seq: since,
+            limit,
         },
-        ConfirmFlags::default(),
     )? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
-        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
-        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response: {other:?}"),
+        RpcResponse::Events { events, latest_seq } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "latest_seq": latest_seq,
+                        "events": events,
+                    }))?
+                );
+            } else if events.is_empty() {
+                println!("(no events; latest seq #{latest_seq})");
+            } else {
+                for ev in &events {
+                    println!("{}", render::format_event_line(ev, None, style));
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
     }
-    println!("rebuild of {old} onto {} started", new.display());
-    watch_or_detach_rebuild(socket, no_wait)
 }
 
-pub fn cmd_reattach(socket: &Path, disk: &str, no_wait: bool) -> Result<()> {
-    match ipc::plan_and_execute(
-        socket,
-        PlanAction::DiskReattach {
-            disk: disk.to_string(),
-        },
-        ConfirmFlags::default(),
-    )? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
-        RpcResponse::Conflict(reason) => anyhow::bail!("conflict: {reason:?}"),
-        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
-    println!("full rebuild of {disk} onto its recorded device started");
-    watch_or_detach_rebuild(socket, no_wait)
-}
+// ---- `ferraid scrub` & `cancel|pause|resume` -------------------------------
 
-/// The shared back half of `replace`/`reattach`: either detach immediately
-/// (`--no-wait`) or poll the rebuild to completion, printing progress and the
-/// final summary.
-fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
+pub fn cmd_scrub(
+    pool: Option<&str>,
+    verify_only: bool,
+    no_wait: bool,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
+    let socket = &target.pool_sock;
+
+    match ipc::request(socket, &RpcRequest::Scrub { verify_only })? {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        RpcResponse::Conflict(reason) => {
+            return Err(
+                CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into(),
+            );
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
+    }
+
+    let op_word = if verify_only { "verify" } else { "scrub" };
+    println!("{op_word} started on pool '{}'", target.pool_name);
     if no_wait {
-        println!("poll `status` for progress and the outcome");
+        println!(
+            "poll `ferraid status {}` for progress and the outcome",
+            target.pool_name
+        );
+        return Ok(EXIT_OK);
+    }
+    println!(
+        "watching progress (Ctrl-C detaches; the {op_word} keeps running in the worker -- \
+         re-check with `ferraid status {}`)",
+        target.pool_name
+    );
+
+    let granule_size = fetch_status_watch(socket)?.status.granule_size;
+    let mut reporter = ProgressReporter::new(op_word, granule_size);
+
+    if verify_only {
+        loop {
+            std::thread::sleep(poll_interval());
+            let info = fetch_status_watch(socket)?;
+            if let Some(op) = info.status.op(OpKind::Verify) {
+                reporter.update(op.progress());
+            } else {
+                reporter.finish();
+                let summary = info.status.last_verify.ok_or_else(|| {
+                    anyhow::anyhow!("verify ended without a summary (see worker log)")
+                })?;
+                if let Some(ref e) = summary.error {
+                    bail!("verify failed: {e}");
+                }
+                println!("verify complete:");
+                println!("  checked:    {} granules", summary.report.progress.total);
+                println!("  clean:      {}", summary.report.clean_granules);
+                println!("  mismatches: {}", summary.report.mismatched_granules);
+                println!("  took:       {}", human_duration_ms(summary.duration_ms));
+                return Ok(if summary.report.mismatched_granules > 0 {
+                    EXIT_ATTENTION
+                } else {
+                    EXIT_OK
+                });
+            }
+        }
+    }
+
+    let res = crate::array_target::poll_scrub_to_completion(
+        poll_interval(),
+        || {
+            let info = fetch_status_watch(socket)?;
+            Ok((
+                info.status.op(OpKind::Scrub).cloned(),
+                info.status.last_scrub.clone(),
+            ))
+        },
+        |s: OpProgress| reporter.update(s.progress()),
+    );
+    reporter.finish();
+    let summary = res?;
+    println!("scrub complete:");
+    println!("  checked:   {} granules", summary.report.progress.total);
+    println!("  clean:     {}", summary.report.clean);
+    println!("  repaired:  {} parity", summary.report.repaired_parity);
+    render::print_scrub_repairs("  ", &summary);
+    println!("  took:      {}", human_duration_ms(summary.duration_ms));
+    Ok(EXIT_OK)
+}
+
+pub fn cmd_job_control(
+    pool: &str,
+    op: OpKind,
+    action: JobAction,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    match ipc::request(&target.pool_sock, &RpcRequest::JobControl { op, action })? {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {
+            println!(
+                "{action:?} {} on pool '{}': ok",
+                op.name(),
+                target.pool_name
+            );
+            Ok(EXIT_OK)
+        }
+        RpcResponse::Conflict(reason) => {
+            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+// ---- Ring-2 online Plan -> Execute mutations -------------------------------
+
+fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Result<()> {
+    if no_wait {
+        println!("poll `ferraid status {pool_name}` for progress and the outcome");
         return Ok(());
     }
     println!(
-        "watching progress (Ctrl-C detaches; the rebuild keeps running in the daemon — \
-         re-check with `status`)"
+        "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
+         re-check with `ferraid status {pool_name}`)"
     );
     let granule_size = fetch_status_watch(socket)?.status.granule_size;
     let mut reporter = ProgressReporter::new("rebuild", granule_size);
@@ -428,7 +684,7 @@ fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
     if s.report.read_errors > 0 {
         println!(
             "  errors:    {} read error(s) on survivors during the rebuild \
-             (reconstructed around; check `status` for per-disk counts)",
+             (reconstructed around; check `ferraid status` for per-disk counts)",
             s.report.read_errors
         );
     }
@@ -440,51 +696,172 @@ fn watch_or_detach_rebuild(socket: &Path, no_wait: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_scrub(socket: &Path, no_wait: bool) -> Result<()> {
-    match ipc::request(socket, &RpcRequest::Scrub { verify_only: false })? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
-        RpcResponse::Error { message, .. } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response: {other:?}"),
+/// Shared two-step `Plan -> Execute` helper for all online Ring-2 verbs on
+/// `pool.sock`. Returns `Ok(true)` if executed, `Ok(false)` if `--dry-run` or
+/// user declined interactive confirmation.
+pub fn execute_online_plan(
+    socket: &Path,
+    action: PlanAction,
+    confirm: ConfirmFlags,
+    args: PlanConfirmArgs,
+) -> Result<bool> {
+    let client = IpcClient::new(socket);
+    let plan = match client.call(&RpcRequest::Plan { action })? {
+        RpcResponse::Plan(p) => p,
+        RpcResponse::Conflict(reason) => {
+            return Err(
+                CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into(),
+            );
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected plan response: {other:?}"),
+    };
+
+    if !confirm_action_plan(&plan, None, &confirm, args)? {
+        return Ok(false);
     }
-    println!("scrub started");
-    if no_wait {
-        println!("poll `status` for progress and the outcome");
-        return Ok(());
-    }
-    println!(
-        "watching progress (Ctrl-C detaches; the scrub keeps running in the daemon — \
-         re-check with `status`)"
-    );
-    let granule_size = fetch_status_watch(socket)?.status.granule_size;
-    let mut reporter = ProgressReporter::new("scrub", granule_size);
-    let res = crate::array_target::poll_scrub_to_completion(
-        poll_interval(),
-        || {
-            let info = fetch_status_watch(socket)?;
-            Ok((
-                info.status.op(OpKind::Scrub).cloned(),
-                info.status.last_scrub.clone(),
-            ))
+
+    match client.call_timeout(
+        &RpcRequest::Execute {
+            plan_token: plan.plan_token,
+            confirm,
         },
-        |s: OpProgress| reporter.update(s.progress()),
-    );
-    reporter.finish();
-    let summary = res?;
-    println!("scrub complete:");
-    println!("  checked:   {} granules", summary.report.progress.total);
-    println!("  clean:     {}", summary.report.clean);
-    println!("  repaired:  {} parity", summary.report.repaired_parity);
-    render::print_scrub_repairs("  ", &summary);
-    println!("  took:      {}", human_duration_ms(summary.duration_ms));
-    Ok(())
+        Some(Duration::from_secs(60)),
+    )? {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(true),
+        RpcResponse::Conflict(reason) => {
+            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
+        }
+        RpcResponse::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected execute response: {other:?}"),
+    }
+}
+
+pub fn cmd_disk_fail(
+    pool: &str,
+    disk: &str,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let ran = execute_online_plan(
+        &target.pool_sock,
+        PlanAction::DiskFail {
+            disk: disk.to_string(),
+        },
+        ConfirmFlags::default(),
+        plan_args,
+    )?;
+    if ran {
+        println!("disk {disk} marked failed in pool '{}'", target.pool_name);
+        println!(
+            "  the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy"
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_disk_replace(
+    pool: &str,
+    old: &str,
+    new_dev: &Path,
+    no_wait: bool,
+    force: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let confirm = ConfirmFlags {
+        force,
+        ..Default::default()
+    };
+    let ran = execute_online_plan(
+        &target.pool_sock,
+        PlanAction::DiskReplace {
+            disk: old.to_string(),
+            new_dev: new_dev.display().to_string(),
+        },
+        confirm,
+        plan_args,
+    )?;
+    if ran {
+        println!(
+            "rebuild of {old} onto {} started in pool '{}'",
+            new_dev.display(),
+            target.pool_name
+        );
+        watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+    }
+    Ok(EXIT_OK)
+}
+
+pub fn cmd_disk_reattach(
+    pool: &str,
+    disk: &str,
+    no_wait: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<u8> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let ran = execute_online_plan(
+        &target.pool_sock,
+        PlanAction::DiskReattach {
+            disk: disk.to_string(),
+        },
+        ConfirmFlags::default(),
+        plan_args,
+    )?;
+    if ran {
+        println!(
+            "full rebuild of {disk} onto its recorded device started in pool '{}'",
+            target.pool_name
+        );
+        watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+    }
+    Ok(EXIT_OK)
+}
+
+/// Helper kept for tests: render all discovered offline pools into a string.
+#[cfg(test)]
+pub(crate) fn render_status_offline_for_test(
+    scan_dir: Option<std::path::PathBuf>,
+    run_dir: Option<std::path::PathBuf>,
+    host_config_dir: Option<std::path::PathBuf>,
+) -> Result<String> {
+    let rdir = resolve_run_dir(run_dir.as_deref());
+    let pools = discover_all_pools(&rdir, host_config_dir.as_deref(), scan_dir.as_deref(), true)?;
+    let mut out = String::new();
+    for kp in pools {
+        if let Some(ref meta) = kp.meta {
+            out.push_str(&render::format_offline_pool(&render::OfflinePoolView {
+                array_guid: kp.pool_guid,
+                meta,
+                seqno: kp.config_seqno,
+                locality: kp.locality,
+                daemon: if kp.is_live { "running" } else { "not running" },
+                config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
+                member_paths: &kp.member_paths,
+            }));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
+    use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use std::path::PathBuf;
     struct TmpDir {
         path: PathBuf,
     }
@@ -495,6 +872,17 @@ mod tests {
             let id = N.fetch_add(1, Ordering::Relaxed);
             let mut path = std::env::temp_dir();
             path.push(format!("ferraid_ctl_{}_{}_{tag}", std::process::id(), id));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn short() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/pool.sock`
+            // to stay strictly under Linux's 108-byte `SUN_LEN` limit.
+            let mut path = PathBuf::from("/tmp");
+            path.push(format!("fc{}_{id}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -521,10 +909,11 @@ mod tests {
         let scan_dir = dir.join("devs");
         let orig_host = dir.join("orig_host");
         let local_host = dir.join("local_host");
+        let run_dir = dir.join("run");
         std::fs::create_dir_all(&scan_dir).unwrap();
         std::fs::create_dir_all(&local_host).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
 
-        // Create a ParityMeta pool registered in `orig_host` (so FOREIGN relative to `local_host`).
         let pm_d0 = scan_dir.join("pm_d0.img");
         let pm_p0 = scan_dir.join("pm_p0.img");
         make_disk(&pm_d0, 20 << 20);
@@ -544,7 +933,6 @@ mod tests {
         )
         .unwrap();
 
-        // Create an OffArray pool registered in `local_host` with 0 secondary mirrors.
         let off_d0 = dir.join("off_d0.img");
         let off_p0 = dir.join("off_p0.img");
         make_disk(&off_d0, 2 << 20);
@@ -564,13 +952,17 @@ mod tests {
         )
         .unwrap();
 
-        let text = render_status_offline(Some(scan_dir), None, Some(local_host)).unwrap();
+        let text = render_status_offline_for_test(Some(scan_dir), Some(run_dir), Some(local_host))
+            .unwrap();
         assert!(text.contains("pool foreign_pm"), "got:\n{text}");
         assert!(
             text.contains("mode: parity-meta   scheme: native   locality: FOREIGN (not imported)"),
             "got:\n{text}"
         );
-        assert!(text.contains("ferraidd import foreign_pm"), "got:\n{text}");
+        assert!(
+            text.contains("ferraid pool import foreign_pm"),
+            "got:\n{text}"
+        );
         assert!(text.contains("pool local_off"), "got:\n{text}");
         assert!(
             text.contains("mode: off-array   scheme: native   locality: local"),
@@ -578,5 +970,153 @@ mod tests {
         );
         assert!(text.contains("SingleOffArrayCopy"), "got:\n{text}");
         assert!(text.contains("epoch=0"), "got:\n{text}");
+    }
+
+    #[test]
+    fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
+        use ferraid_common::array::ArrayStats;
+        use ferraid_common::meta::Guid;
+        use ferraid_common::rpc::{ArrayLiveTotals, ConflictReason, PROTOCOL_VERSION, VdevMount};
+        use ferraid_common::status::{ArrayStatus, MetadataStatus};
+        use std::sync::{Arc, Mutex};
+
+        let run_dir_guard = TmpDir::short();
+        let run_dir = run_dir_guard.path.clone();
+        let dir = TmpDir::new("exit_codes");
+        let var_dir = dir.join("var");
+        std::fs::create_dir_all(&var_dir).unwrap();
+
+        let guid = Guid([0x77; 32]);
+        let sock = crate::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = crate::pool_lock::meta_json_path(&run_dir, guid);
+        crate::pool_lock::write_runtime_meta(
+            &meta_path,
+            &crate::pool_lock::RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "mockpool".into(),
+                pid: std::process::id(),
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
+        let state_bg = Arc::clone(&state_slot);
+        let cur_gid = unsafe { libc::getegid() };
+        let policy = crate::peer_auth::GroupPolicy {
+            admin_gid: Some(cur_gid),
+            mon_gid: None,
+        };
+        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Status => {
+                let st = *state_bg.lock().unwrap();
+                RpcResponse::Status(StatusInfo {
+                    version: "0.1.0".into(),
+                    pid: 1234,
+                    boot_id: 1,
+                    uptime_secs: 10,
+                    status: ArrayStatus {
+                        array_name: "mockpool".into(),
+                        array_guid: guid,
+                        config_seqno: 1,
+                        state: st,
+                        stats: ArrayStats::default(),
+                        dirty_regions: 0,
+                        members: Vec::new(),
+                        ops: Vec::new(),
+                        last_rebuild: None,
+                        last_scrub: None,
+                        last_verify: None,
+                        last_recovery: None,
+                        last_idle_clear: None,
+                        granule_size: 4096,
+                        region_size: 65536,
+                        parity_cover: 1 << 20,
+                        metadata_mode: MetadataMode::ParityMeta,
+                        metadata: MetadataStatus::ParityMeta {
+                            placement: "tail_16m".into(),
+                            copies: 1,
+                        },
+                        parity_scheme: ParityScheme::Native,
+                        read_only: false,
+                        intent_degraded: false,
+                        intent_degraded_members: Vec::new(),
+                        warnings: Vec::new(),
+                        config_redundancy_warning: None,
+                    },
+                    array_totals: ArrayLiveTotals::default(),
+                    disk_os: Vec::new(),
+                    vdevs: Vec::new(),
+                    recent_events: Vec::new(),
+                })
+            }
+            RpcRequest::Stop { force: false, .. } => {
+                RpcResponse::Conflict(ConflictReason::MountedVdevs {
+                    vdevs: vec![(
+                        "d0".into(),
+                        vec![VdevMount {
+                            mountpoint: "/mnt/my pool".into(),
+                            fstype: "xfs".into(),
+                            read_only: false,
+                            source: "/dev/ublkb0".into(),
+                        }],
+                    )],
+                })
+            }
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        // 1. Healthy -> exit 0 (using single-pool auto-selection + --json).
+        let code0 = cmd_status(
+            None,
+            false,
+            false,
+            true,
+            ColorMode::Never,
+            true,
+            500,
+            None,
+            Some(&run_dir),
+            Some(&var_dir),
+        )
+        .unwrap();
+        assert_eq!(code0, 0);
+
+        // 2. Degraded -> exit 2 (using >=4-char GUID prefix + --json).
+        *state_slot.lock().unwrap() = ArrayState::Degraded;
+        let code2 = cmd_status(
+            Some("7777"),
+            false,
+            false,
+            true,
+            ColorMode::Never,
+            true,
+            500,
+            None,
+            Some(&run_dir),
+            Some(&var_dir),
+        )
+        .unwrap();
+        assert_eq!(code2, 2);
+
+        // 3. Mounted vdev on `down` without `--force` -> exit 3 (`CliExitError::conflict`).
+        let down_err = crate::pool_service::cmd_down(
+            "mockpool",
+            false,
+            30,
+            Some(&run_dir),
+            Some(&var_dir),
+            None,
+            true,
+            RenderStyle::PLAIN,
+        )
+        .unwrap_err();
+        assert_eq!(crate::pool_service::classify_error_exit(&down_err).0, 3);
+
+        server.shutdown().unwrap();
     }
 }

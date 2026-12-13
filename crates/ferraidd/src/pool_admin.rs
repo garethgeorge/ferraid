@@ -1657,6 +1657,25 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
     remove_disk_with_options(pool, member_devices, spec, &RemoveOptions::default())
 }
 
+/// OFFLINE `remove` with optional post-commit metadata wipe (`--wipe`).
+pub fn remove_disk_with_wipe(
+    pool: &str,
+    member_devices: &[PathBuf],
+    spec: &str,
+    wipe: bool,
+    opts: &RemoveOptions,
+) -> Result<RemoveReport> {
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
+    let report = remove_disk_inner(pool, member_devices, spec, opts, &mut removed_paths)?;
+    if wipe && report.metadata_mode != MetadataMode::OffArray {
+        for p in &removed_paths {
+            let _ = wipe_member_metadata_at(p)
+                .with_context(|| format!("wipe metadata on removed disk {}", p.display()))?;
+        }
+    }
+    Ok(report)
+}
+
 /// OFFLINE `remove`: drop a parity member or a failed member from `pool`'s
 /// config across `TailAll`, `ParityMeta`, and `OffArray`.
 pub fn remove_disk_with_options(
@@ -1665,11 +1684,30 @@ pub fn remove_disk_with_options(
     spec: &str,
     opts: &RemoveOptions,
 ) -> Result<RemoveReport> {
+    let mut ignored = Vec::new();
+    remove_disk_inner(pool, member_devices, spec, opts, &mut ignored)
+}
+
+fn remove_disk_inner(
+    pool: &str,
+    member_devices: &[PathBuf],
+    spec: &str,
+    opts: &RemoveOptions,
+    removed_paths_out: &mut Vec<PathBuf>,
+) -> Result<RemoveReport> {
     let mut lp = open_pool_in(pool, member_devices, opts.host_config_dir.as_deref())?;
     let target = lp
         .meta
         .resolve_member_spec(spec)
         .map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(d) = lp.disks.get(&target.guid) {
+        removed_paths_out.push(d.path.clone());
+        if let Some(ref mp) = d.meta_path
+            && mp != &d.path
+        {
+            removed_paths_out.push(mp.clone());
+        }
+    }
 
     if target.role == MemberRole::Data && target.state == MemberState::Ok {
         bail!(
@@ -2290,11 +2328,374 @@ pub fn refresh_identity(
     })
 }
 
-/// True when a daemon is already serving `pool` on either conventional
-/// socket path (offline verbs refuse to run then). `extra` sockets (e.g. an
-/// explicit `--socket`) are checked too.
-pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
+/// Summary of [`rename_pool_offline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamePoolReport {
+    pub old_name: String,
+    pub new_name: String,
+    pub array_guid: Guid,
+    pub seqno: u64,
+}
+
+/// OFFLINE `pool rename`: rename a stopped pool across all config replicas.
+pub fn rename_pool_offline(
+    pool: &str,
+    new_name: &str,
+    member_devices: &[PathBuf],
+    host_config_dir: Option<&Path>,
+) -> Result<RenamePoolReport> {
+    crate::pool_lock::validate_safe_name(new_name).context("invalid new pool name")?;
+    if let Some(sock) = pool_daemon_running(pool, &[]) {
+        bail!(
+            "pool '{pool}' is currently running (control socket {}); use online rename instead",
+            sock.display()
+        );
+    }
+    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
+    require_ok_members_present(&lp, None)?;
+    let old_name = lp.meta.array_name.clone();
+    if old_name == new_name {
+        return Ok(RenamePoolReport {
+            old_name,
+            new_name: new_name.to_string(),
+            array_guid: lp.meta.array_guid,
+            seqno: lp.seqno,
+        });
+    }
+    let fanout = fanout_disks(&lp, None, Vec::new())?;
+    lp.mirror.set_disks(fanout);
+    let target = new_name.to_string();
+    let seqno = smol::block_on(lp.mirror.update(|m| {
+        m.array_name = target.clone();
+    }))
+    .map_err(|e| anyhow::anyhow!("commit pool rename: {e}"))?;
+    Ok(RenamePoolReport {
+        old_name,
+        new_name: new_name.to_string(),
+        array_guid: lp.meta.array_guid,
+        seqno,
+    })
+}
+
+/// Summary of [`rename_disk_offline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameDiskReport {
+    pub array_name: String,
+    pub array_guid: Guid,
+    pub old_name: String,
+    pub new_name: String,
+    pub member_guid: Guid,
+    pub seqno: u64,
+}
+
+/// OFFLINE `disk rename`: rename a member disk in a stopped pool.
+pub fn rename_disk_offline(
+    pool: &str,
+    disk: &str,
+    new_name: &str,
+    member_devices: &[PathBuf],
+    host_config_dir: Option<&Path>,
+) -> Result<RenameDiskReport> {
+    crate::pool_lock::validate_safe_name(new_name).context("invalid new disk name")?;
+    if let Some(sock) = pool_daemon_running(pool, &[]) {
+        bail!(
+            "pool '{pool}' is currently running (control socket {}); use online rename instead",
+            sock.display()
+        );
+    }
+    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
+    require_ok_members_present(&lp, None)?;
+    let target = lp
+        .meta
+        .resolve_member_spec(disk)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if lp
+        .meta
+        .members
+        .iter()
+        .any(|m| m.guid != target.guid && m.name == new_name)
+    {
+        bail!(
+            "member name '{new_name}' is already in use in pool '{}'",
+            lp.meta.array_name
+        );
+    }
+    let fanout = fanout_disks(&lp, None, Vec::new())?;
+    lp.mirror.set_disks(fanout);
+    let mguid = target.guid;
+    let new_label = new_name.to_string();
+    let seqno = smol::block_on(lp.mirror.update(|m| {
+        if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == mguid) {
+            mm.name = new_label.clone();
+        }
+    }))
+    .map_err(|e| anyhow::anyhow!("commit disk rename: {e}"))?;
+    Ok(RenameDiskReport {
+        array_name: lp.meta.array_name,
+        array_guid: lp.meta.array_guid,
+        old_name: target.name,
+        new_name: new_name.to_string(),
+        member_guid: mguid,
+        seqno,
+    })
+}
+
+/// Summary of [`recover_pool_offline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverPoolReport {
+    pub array_name: String,
+    pub array_guid: Guid,
+    pub prev_seqno: u64,
+    pub new_seqno: u64,
+    pub replicas_synced: usize,
+}
+
+/// OFFLINE `pool recover`: 2PC `ConfigMirror` roll-forward / replica resync
+/// repair helper (Doc 1 / Doc 2 §7.1). Re-commits the highest valid config
+/// across all reachable member replicas and the local host store at `seqno + 1`
+/// so torn prepares and lagging mirrors converge cleanly.
+pub fn recover_pool_offline(
+    pool: &str,
+    member_devices: &[PathBuf],
+    host_config_dir: Option<&Path>,
+) -> Result<RecoverPoolReport> {
+    if let Some(sock) = pool_daemon_running(pool, &[]) {
+        bail!(
+            "pool '{pool}' is currently running (control socket {}); stop it before recovering config",
+            sock.display()
+        );
+    }
+    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
+    let prev_seqno = lp.seqno;
+    let fanout = fanout_disks(&lp, None, Vec::new())?;
+    let replica_count = fanout.len() + usize::from(lp.meta.metadata_mode != MetadataMode::TailAll);
+    lp.mirror.set_disks(fanout);
+    let new_seqno = smol::block_on(lp.mirror.update(|_m| {}))
+        .map_err(|e| anyhow::anyhow!("commit recovered config mirror: {e}"))?;
+    Ok(RecoverPoolReport {
+        array_name: lp.meta.array_name,
+        array_guid: lp.meta.array_guid,
+        prev_seqno,
+        new_seqno,
+        replicas_synced: replica_count,
+    })
+}
+
+/// Summary of [`wipe_devices_for_pool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WipeReport {
+    pub pool_name: String,
+    pub pool_guid: Guid,
+    pub wiped_devices: Vec<PathBuf>,
+}
+
+/// Erase ferraid metadata (anchor + config headers) on a single device `path`
+/// once the caller holds an exclusive lock and has already verified ownership.
+pub fn wipe_member_metadata_at(path: &Path) -> Result<bool> {
+    use ferraid_common::blockdev::AlignedBuf;
+    let file = open_locked_rw(path)?;
+    let geo = backing_geometry(&file)?;
+    let len = geo.size_bytes;
+    let lbs = 1u64 << geo.logical_bs_shift;
+    let is_block = file.metadata()?.file_type().is_block_device();
+    let mut wiped = false;
+
+    // 1. Check direct v1 TailAll or v2 dedicated Partition 2 anchor on `path`.
+    let fdev = FileDev::open(path, true)?;
+    let zero_page = AlignedBuf::new(ferraid_common::format::svp::PAGE_SIZE);
+    if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev))
+        && let Ok(geom) = geometry_from_anchor(len, &anchor)
+    {
+        smol::block_on(async {
+            fdev.write_at(geom.anchor_off(), &zero_page).await?;
+            for slot in 0u8..2 {
+                let s = geom.config_slot(&fdev, slot)?;
+                s.write_at(0, &zero_page).await?;
+            }
+            fdev.flush().await
+        })
+        .map_err(|e| anyhow::anyhow!("zero metadata on {}: {e}", path.display()))?;
+        wiped = true;
+    }
+
+    // 2. Check whole-disk GPT containing a `FERRAID_META_TYPE_GUID` Partition 2.
+    if let Some(gpt) = try_read_gpt_any_lbs(&file, len, lbs, is_block) {
+        let p2s = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
+        if !p2s.is_empty() {
+            for p2 in p2s {
+                let p2_start = p2.start_bytes(gpt.logical_bs);
+                let p2_len = p2.len_bytes(gpt.logical_bs);
+                if p2_start.saturating_add(p2_len) <= len
+                    && let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
+                    && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
+                    && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
+                {
+                    smol::block_on(async {
+                        win.write_at(geom.anchor_off(), &zero_page).await?;
+                        for slot in 0u8..2 {
+                            let s = geom.config_slot(&win, slot)?;
+                            s.write_at(0, &zero_page).await?;
+                        }
+                        win.flush().await
+                    })
+                    .map_err(|e| {
+                        anyhow::anyhow!("zero GPT P2 metadata on {}: {e}", path.display())
+                    })?;
+                    wiped = true;
+                }
+            }
+        }
+    }
+
+    Ok(wiped)
+}
+
+/// OFFLINE `disk wipe`: safely erase ferraid metadata anchors/config headers
+/// from `devices` after proving exclusive `flock`, no active mounts/holders,
+/// stopped pool state, and exact ownership match against `confirm_pool` (pool
+/// name or GUID / >=4-char GUID prefix).
+pub fn wipe_devices_for_pool(
+    devices: &[PathBuf],
+    confirm_pool: &str,
+    host_config_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+) -> Result<WipeReport> {
+    ensure!(!devices.is_empty(), "at least one device path is required");
+    ensure!(
+        !confirm_pool.trim().is_empty(),
+        "--confirm-pool <pool-or-guid> is required"
+    );
+    dedup_canonical_devices(devices)?;
+
+    let effective_run_dir = crate::pool_lock::resolve_run_dir(run_dir);
+    if let Some(sock) = pool_daemon_running_in(confirm_pool, &effective_run_dir, &[]) {
+        bail!(
+            "pool '{confirm_pool}' is currently running (control socket {}); stop it before wiping disks",
+            sock.display()
+        );
+    }
+
+    // Acquire member flocks in deadlock-free st_rdev order FIRST to prove no
+    // worker or offline verb holds any target device.
+    let probe_lock = crate::pool_lock::PoolLockGuard::acquire(None, devices)?;
+    for d in devices {
+        check_mounts_and_holders(d)
+            .with_context(|| format!("mount/holder check on {}", d.display()))?;
+    }
+
+    let (_sources, anchored) = inspect_offline_devices(devices, false)?;
+    ensure!(
+        !anchored.is_empty(),
+        "no ferraid metadata anchors found on the specified device(s)"
+    );
+
+    let host_base = host_pools_dir(host_config_dir);
+    let host_configs = scan_host_configs(&host_base);
+    let q_lower = confirm_pool.to_ascii_lowercase();
+    let is_hex_prefix =
+        confirm_pool.len() >= 4 && confirm_pool.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let mut matched_guid: Option<Guid> = None;
+    let mut matched_name: Option<String> = None;
+
+    for rep in &anchored {
+        let g = rep.anchor.array_guid;
+        let g_hex = g.to_hex();
+        // Look up pool name from config slot or host config store.
+        let mut pool_name = host_configs
+            .iter()
+            .find(|(_, env)| env.meta.array_guid == g)
+            .map(|(_, env)| env.meta.array_name.clone());
+        if pool_name.is_none()
+            && let Ok(fdev) = FileDev::open(&rep.path, false)
+            && let Ok(win) = WindowedDev::new(&fdev, rep.meta_slice_off, rep.meta_slice_len)
+            && let Ok(Some(doc)) = smol::block_on(read_best(&win, &rep.geom, Some(&g)))
+        {
+            pool_name = Some(doc.meta.array_name);
+        }
+
+        let name_matches = pool_name.as_deref() == Some(confirm_pool);
+        let guid_matches = g_hex == q_lower || (is_hex_prefix && g_hex.starts_with(&q_lower));
+        ensure!(
+            name_matches || guid_matches,
+            "device {} belongs to pool '{}' (guid {}), which does not match --confirm-pool '{}'",
+            rep.path.display(),
+            pool_name.as_deref().unwrap_or("<unknown>"),
+            g_hex,
+            confirm_pool
+        );
+
+        if let Some(prev) = matched_guid {
+            ensure!(
+                prev == g,
+                "devices belong to different pools ({} vs {}); wipe one pool at a time",
+                prev,
+                g
+            );
+        } else {
+            matched_guid = Some(g);
+            matched_name = pool_name;
+        }
+    }
+
+    let pool_guid = matched_guid.expect("anchored is non-empty");
+    let pool_name = matched_name.unwrap_or_else(|| confirm_pool.to_string());
+
+    // Ensure the owning pool isn't running under its canonical GUID either.
+    if let Some(sock) = pool_daemon_running_in(&pool_guid.to_hex(), &effective_run_dir, &[]) {
+        bail!(
+            "pool '{}' ({}) is currently running (control socket {}); stop it before wiping",
+            pool_name,
+            pool_guid,
+            sock.display()
+        );
+    }
+
+    // Hold pool.lock during the wipe; drop member probe lock so open_locked_rw can lock each fd.
+    let _pool_lock = crate::pool_lock::PoolLockGuard::acquire(
+        Some(&crate::pool_lock::pool_lock_path(
+            &effective_run_dir,
+            pool_guid,
+        )),
+        &[],
+    )?;
+    drop(probe_lock);
+
+    let mut wiped_devices = Vec::new();
+    for d in devices {
+        if wipe_member_metadata_at(d)? {
+            wiped_devices.push(d.clone());
+        }
+    }
+    ensure!(
+        !wiped_devices.is_empty(),
+        "no ferraid metadata was erased on any target device"
+    );
+
+    Ok(WipeReport {
+        pool_name,
+        pool_guid,
+        wiped_devices,
+    })
+}
+
+/// True when a daemon is already serving `pool` on any socket in `run_dir`
+/// (`<run_dir>/pools/*/meta.json` + `pool.sock`), either legacy conventional
+/// socket path, or `extra`.
+pub fn pool_daemon_running_in(pool: &str, run_dir: &Path, extra: &[&Path]) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = extra.iter().map(|p| p.to_path_buf()).collect();
+    if let Ok(live_entries) = crate::pool_lock::scan_runtime_pools(run_dir) {
+        let q_lower = pool.to_ascii_lowercase();
+        let is_hex_prefix = pool.len() >= 4 && pool.bytes().all(|b| b.is_ascii_hexdigit());
+        for (dir, meta) in live_entries {
+            if meta.pool_name == pool
+                || meta.pool_guid.eq_ignore_ascii_case(pool)
+                || (is_hex_prefix && meta.pool_guid.to_ascii_lowercase().starts_with(&q_lower))
+            {
+                candidates.push(dir.join(crate::pool_lock::POOL_SOCK_FILENAME));
+            }
+        }
+    }
     candidates.extend(crate::cli::candidate_sockets(pool));
     for sock in candidates {
         if matches!(
@@ -2305,6 +2706,14 @@ pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// True when a daemon is already serving `pool` on the default runtime dir or
+/// either conventional socket path (offline verbs refuse to run then). `extra`
+/// sockets are checked too.
+pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
+    let run_dir = crate::pool_lock::resolve_run_dir(None);
+    pool_daemon_running_in(pool, &run_dir, extra)
 }
 
 #[cfg(test)]

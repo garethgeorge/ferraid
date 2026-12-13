@@ -59,35 +59,38 @@ const POOL: &str = "rig";
 // bits are duplicated here deliberately).
 // ===========================================================================
 
-/// Locate the built `ferraidd` binary, or build it into an isolated target dir
+/// Locate the built `ferraid` binary, or build it into an isolated target dir
 /// (`cargo test -p ferraid-test` builds ferraidd's lib, not its bin).
-fn ferraidd_binary() -> Result<PathBuf> {
+fn ferraid_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
     if let Some(target_bin) = exe
         .parent()
         .and_then(|p| p.parent())
-        .map(|d| d.join("ferraidd"))
+        .map(|d| d.join("ferraid"))
         && target_bin.exists()
     {
         return Ok(target_bin);
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraidd_target");
+    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
     log::info!(
-        "ferraidd binary not prebuilt; building into {}",
+        "ferraid binary not prebuilt; building into {}",
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "--bin", "ferraidd"])
+        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .context("run cargo build --bin ferraidd")?;
-    anyhow::ensure!(status.success(), "cargo build --bin ferraidd failed");
-    let bin = out.join("debug").join("ferraidd");
+        .context("run cargo build -p ferraidd --bin ferraid")?;
+    anyhow::ensure!(
+        status.success(),
+        "cargo build -p ferraidd --bin ferraid failed"
+    );
+    let bin = out.join("debug").join("ferraid");
     anyhow::ensure!(
         bin.exists(),
-        "ferraidd missing after build: {}",
+        "ferraid missing after build: {}",
         bin.display()
     );
     Ok(bin)
@@ -115,43 +118,61 @@ fn pipe_child_output(child: &mut Child) -> mpsc::Receiver<String> {
     rx
 }
 
-fn spawn_start(binary: &Path, devices: &[PathBuf], socket: &Path) -> Result<Child> {
+fn spawn_start(binary: &Path, devices: &[PathBuf], run_dir: &Path) -> Result<Child> {
     let mut cmd = Command::new(binary);
-    cmd.arg("start").arg(POOL);
+    cmd.arg("up")
+        .arg(POOL)
+        .arg("--foreground")
+        .arg("--run-dir")
+        .arg(run_dir);
     for d in devices {
         cmd.arg("--device").arg(d);
     }
-    cmd.arg("--socket").arg(socket);
     cmd.env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawn {} start", binary.display()))
+        .with_context(|| format!("spawn {} up --foreground", binary.display()))
 }
 
-/// A `ferraidd start` child driven to the point where its ublk vdevs exist
-/// (recovery/initial-sync completed): captures the "online" banner and every
-/// `/dev/ublkbN` node it published. `Drop` kills the child and removes the
-/// socket so a `kill -9`'d or panicking test never poisons the next run.
+fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
+    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+        for (dir, _) in entries {
+            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            }
+        }
+    }
+}
+
+/// A `ferraid up --foreground` child driven to the point where its ublk vdevs
+/// exist (recovery/initial-sync completed): captures the "online" banner and
+/// every `/dev/ublkbN` node it published.
 struct DaemonChild {
     child: Child,
     online_line: String,
     vdev_paths: Vec<String>,
+    run_dir: PathBuf,
     socket_path: PathBuf,
 }
 
 impl DaemonChild {
-    /// Spawn and block (bounded) until the daemon reports `num_vdevs` vdev
-    /// nodes plus its online banner — i.e. recovery has fully completed. The
-    /// deadline is generous because that recovery may be a multi-GiB parity
-    /// resync.
-    fn spawn(binary: &Path, devices: &[PathBuf], socket: &Path, num_vdevs: usize) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, socket)?;
+    fn spawn(
+        binary: &Path,
+        devices: &[PathBuf],
+        run_dir: &Path,
+        socket: &Path,
+        num_vdevs: usize,
+    ) -> Result<Self> {
+        let mut child = spawn_start(binary, devices, run_dir)?;
         let rx = pipe_child_output(&mut child);
         let mut me = Self {
             child,
             online_line: String::new(),
             vdev_paths: Vec::with_capacity(num_vdevs),
+            run_dir: run_dir.to_path_buf(),
             socket_path: socket.to_path_buf(),
         };
         let deadline = Instant::now() + Duration::from_secs(600);
@@ -195,6 +216,7 @@ impl DaemonChild {
     fn kill9(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 
     /// Clean stop via RPC, then reap the process (bounded).
@@ -224,25 +246,25 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
-/// A `ferraidd start` child parked while recovery is still running (its ublk
-/// vdevs do NOT exist yet — the RPC socket server precedes recovery, so status
-/// is answerable while parity resync grinds). This is the lever the recovery
-/// test needs: `DaemonChild::spawn` would block until recovery *completes*.
+/// A `ferraid up --foreground` child parked while recovery is still running.
 struct RecoveringDaemon {
     child: Child,
+    run_dir: PathBuf,
     socket_path: PathBuf,
 }
 
 impl RecoveringDaemon {
-    fn spawn(binary: &Path, devices: &[PathBuf], socket: &Path) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, socket)?;
+    fn spawn(binary: &Path, devices: &[PathBuf], run_dir: &Path, socket: &Path) -> Result<Self> {
+        let mut child = spawn_start(binary, devices, run_dir)?;
         let _ = pipe_child_output(&mut child); // drain pipes; we watch via RPC
         Ok(Self {
             child,
+            run_dir: run_dir.to_path_buf(),
             socket_path: socket.to_path_buf(),
         })
     }
@@ -250,6 +272,7 @@ impl RecoveringDaemon {
     fn kill9(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> Result<()> {
@@ -277,6 +300,7 @@ impl Drop for RecoveringDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -553,7 +577,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
 
     // One data vdev sized for XFS (mkfs.xfs refuses < 300 MB; docs §7).
     let rig = ArrayRig::create_mb(&[512], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd");
+    let binary = ferraid_binary().expect("locate/build ferraid");
+    let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
@@ -566,7 +591,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
     };
 
     // ---- Phase 1: pool up, mkfs + mount + workload (which fsyncs) ----------
-    let mut daemon = DaemonChild::spawn(&binary, &devices, &socket, 1).expect("spawn daemon #1");
+    let mut daemon =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("spawn daemon #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let vdev1 = PathBuf::from(daemon.vdev(0).to_string());
     let dev_ids1 = daemon.dev_ids();
@@ -617,7 +643,8 @@ fn dm_mounted_xfs_daemon_crash_story() {
     drop(mount_live);
 
     // ---- Phase 3: restart (new device ids) + remount SAME filesystem -------
-    let daemon2 = DaemonChild::spawn(&binary, &devices, &socket, 1).expect("spawn daemon #2");
+    let daemon2 =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("spawn daemon #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let vdev2 = PathBuf::from(daemon2.vdev(0).to_string());
     log::info!("restarted daemon exposes {}", vdev2.display());
@@ -668,10 +695,23 @@ fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
 /// Offline `add` a fresh, zeroed data member (changes N → marks all parity
 /// dirty → the next `start` runs a full parity resync). Returns the new member
 /// backing path (appended to the device list for subsequent starts).
-fn offline_add_data(binary: &Path, existing: &[PathBuf], new_file: &Path) -> Result<()> {
+fn offline_add_data(
+    binary: &Path,
+    run_dir: &Path,
+    existing: &[PathBuf],
+    new_file: &Path,
+) -> Result<()> {
     create_sized_file(new_file, data_backing_len(REC_USABLE)).context("create added member")?;
-    let mut args: Vec<&std::ffi::OsStr> =
-        vec![os("add"), os(POOL), os("--data"), new_file.as_os_str()];
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        os("disk"),
+        os("add"),
+        os(POOL),
+        os("--data"),
+        new_file.as_os_str(),
+        os("--run-dir"),
+        run_dir.as_os_str(),
+        os("--yes"),
+    ];
     for dev in existing {
         args.push(os("--device"));
         args.push(dev.as_os_str());
@@ -700,7 +740,8 @@ fn dm_kill9_during_initial_recovery() {
     env_logger::try_init().ok();
 
     let rig = ArrayRig::create(&[REC_USABLE, REC_USABLE], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd");
+    let binary = ferraid_binary().expect("locate/build ferraid");
+    let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
     let marker: Vec<u8> = (0..REC_MARK_LEN).map(|i| (i as u8) ^ 0x6B).collect();
@@ -711,7 +752,8 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 1: start #1 completes the initial sync; write marker; stop --
     {
-        let daemon = DaemonChild::spawn(&binary, &devices, &socket, num_vdevs).expect("start #1");
+        let daemon =
+            DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("start #1");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
         assert!(
             daemon.online_line.contains("clean=false"),
@@ -725,7 +767,7 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Re-dirty every region so start #2 runs a multi-second resync ------
     let added = scratch.join("added_kill.img");
-    offline_add_data(&binary, &devices, &added).expect("offline add for resync");
+    offline_add_data(&binary, &run_dir, &devices, &added).expect("offline add for resync");
     devices.push(added);
     // add appends the new member AFTER the data disks but the daemon's device
     // list is data-then-parity; rebuild it so parity stays last.
@@ -734,7 +776,8 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 2: kill -9 MID-recovery, then restart to completion ---------
     {
-        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &socket).expect("start #2");
+        let mut rec =
+            RecoveringDaemon::spawn(&binary, &devices, &run_dir, &socket).expect("start #2");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync in flight");
         log::info!("kill -9 mid parity resync");
@@ -742,7 +785,8 @@ fn dm_kill9_during_initial_recovery() {
         drop(rec); // frees the control socket for the restart
     }
 
-    let daemon3 = DaemonChild::spawn(&binary, &devices, &socket, num_vdevs).expect("restart #3");
+    let daemon3 =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("restart #3");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #3");
     assert!(
         daemon3.online_line.contains("clean=false"),
@@ -773,13 +817,15 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 3: the stop-mid-recovery leg (fresh full resync) ------------
     let added2 = scratch.join("added_stop.img");
-    offline_add_data(&binary, &devices, &added2).expect("offline add for stop-leg resync");
+    offline_add_data(&binary, &run_dir, &devices, &added2)
+        .expect("offline add for stop-leg resync");
     devices.push(added2);
     devices = reorder_data_then_parity(&rig, &devices);
     num_vdevs += 1;
 
     {
-        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &socket).expect("start #4");
+        let mut rec =
+            RecoveringDaemon::spawn(&binary, &devices, &run_dir, &socket).expect("start #4");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
         log::info!("stop mid parity resync");
@@ -793,7 +839,8 @@ fn dm_kill9_during_initial_recovery() {
     }
 
     // The next start redoes the aborted resync to completion.
-    let daemon5 = DaemonChild::spawn(&binary, &devices, &socket, num_vdevs).expect("restart #5");
+    let daemon5 =
+        DaemonChild::spawn(&binary, &devices, &run_dir, &socket, num_vdevs).expect("restart #5");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #5");
     assert!(
         daemon5.online_line.contains("clean=false"),
@@ -847,13 +894,14 @@ fn dm_clear_idle_ticker() {
     // 64 MiB data member: the marker lands in region 0; raw markers only, so no
     // XFS-minimum-size constraint applies.
     let rig = ArrayRig::create_mb(&[64], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd");
+    let binary = ferraid_binary().expect("locate/build ferraid");
+    let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
-    // Start #1 completes the initial sync and installs the 2 s ticker.
-    let daemon = DaemonChild::spawn(&binary, &devices, &socket, 1).expect("start #1");
+    // Start #1 completes the initial sync and installs the ticker.
+    let daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("start #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let dev_ids = daemon.dev_ids();
 
@@ -893,7 +941,7 @@ fn dm_clear_idle_ticker() {
     drop(daemon);
     wait_devices_gone(&dev_ids, Duration::from_secs(15));
 
-    let daemon2 = DaemonChild::spawn(&binary, &devices, &socket, 1).expect("restart #2");
+    let daemon2 = DaemonChild::spawn(&binary, &devices, &run_dir, &socket, 1).expect("restart #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let info = rpc_status(&socket).expect("status #2");
     let rec = info

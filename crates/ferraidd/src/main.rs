@@ -1,15 +1,17 @@
-//! `ferraidd` entry point: parse arguments and route them to the CLI
-//! modules (`ferraidd::cli` and its `cli_*` siblings).
+//! `ferraid` unified binary entry point (Design 02 §2.1, §7.1–§7.2).
 //!
-//! Exit codes: 0 = success; 1 = any error; 2 = `status` ran fine but the
-//! array needs operator attention (degraded/rebuilding/failed member or a
-//! recorded operation error) — so `ferraidd status <pool> || alert` works
-//! in cron without parsing text.
+//! Uniform exit codes honored identically in human and `--json` output modes:
+//! - `0`: OK / Healthy
+//! - `1`: Error / Usage / PermissionDenied / NotFound / Missing confirmation
+//! - `2`: Needs Attention (`status`: degraded, rebuilding, warnings, errors)
+//! - `3`: Busy / Conflict (mounted vdevs, flock held, stale/expired plan,
+//!   unimported foreign pool, unverified nonraid R/W)
 
 use std::process::ExitCode;
 
 use clap::Parser;
 use ferraidd::cli::{Cli, dispatch};
+use ferraidd::pool_service::classify_error_exit;
 
 fn main() -> ExitCode {
     env_logger::builder()
@@ -20,8 +22,11 @@ fn main() -> ExitCode {
     match dispatch(Cli::parse()) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("Error: {e:#}");
-            ExitCode::from(1)
+            let (code, already_printed) = classify_error_exit(&e);
+            if !already_printed {
+                eprintln!("Error: {e:#}");
+            }
+            ExitCode::from(code)
         }
     }
 }

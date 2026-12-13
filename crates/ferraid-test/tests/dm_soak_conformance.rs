@@ -887,28 +887,44 @@ struct DaemonChild {
     child: Child,
     online_line: String,
     vdev_paths: Vec<String>,
+    run_dir: PathBuf,
     socket_path: PathBuf,
+}
+
+fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
+    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+        for (dir, _) in entries {
+            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            }
+        }
+    }
 }
 
 impl DaemonChild {
     fn spawn(
         binary: &Path,
         devices: &[PathBuf],
-        socket: &Path,
+        run_dir: &Path,
         num_vdevs: usize,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(binary);
-        cmd.arg("start").arg(POOL);
+        cmd.arg("up")
+            .arg(POOL)
+            .arg("--foreground")
+            .arg("--run-dir")
+            .arg(run_dir);
         for d in devices {
             cmd.arg("--device").arg(d);
         }
-        cmd.arg("--socket").arg(socket);
         let mut child = cmd
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("spawn ferraidd start: {e}"))?;
+            .map_err(|e| format!("spawn ferraid up --foreground: {e}"))?;
 
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
@@ -933,22 +949,23 @@ impl DaemonChild {
             }
         });
 
-        // The socket line prints first (the RPC server precedes recovery);
-        // the vdev lines print once recovery/resync completed. A post-add
-        // full resync happens in here, so the deadline is generous.
         let mut me = Self {
             child,
             online_line: String::new(),
             vdev_paths: Vec::with_capacity(num_vdevs),
-            socket_path: socket.to_path_buf(),
+            run_dir: run_dir.to_path_buf(),
+            socket_path: PathBuf::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(300);
-        while me.vdev_paths.len() < num_vdevs || me.online_line.is_empty() {
+        while me.vdev_paths.len() < num_vdevs
+            || me.online_line.is_empty()
+            || me.socket_path.as_os_str().is_empty()
+        {
             let remaining = match deadline.checked_duration_since(Instant::now()) {
                 Some(r) => r,
                 None => {
                     return Err(format!(
-                        "daemon did not report {num_vdevs} vdevs + online line in time (got {})",
+                        "daemon did not report {num_vdevs} vdevs + online line + socket in time (got {})",
                         me.vdev_paths.len()
                     ));
                 }
@@ -957,6 +974,8 @@ impl DaemonChild {
                 Ok(line) => {
                     if line.contains("' online (") {
                         me.online_line = line;
+                    } else if let Some(p) = line.strip_prefix("control socket: ") {
+                        me.socket_path = PathBuf::from(p.trim());
                     } else if let Some(idx) = line.find("/dev/ublkb") {
                         let rest = &line[idx..];
                         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -978,6 +997,7 @@ impl DaemonChild {
     fn kill9(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 
     fn wait_exit(mut self, timeout: Duration) -> Result<(), String> {
@@ -1000,8 +1020,7 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // A SIGKILL'd daemon cannot unlink its control socket; do it here so
-        // a panicking soak cannot poison later offline scans.
+        cleanup_quiesced_in_run_dir(&self.run_dir);
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -1230,37 +1249,37 @@ fn os(s: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(s)
 }
 
-/// Locate the built `ferraidd` binary (same strategy as array_conformance):
+/// Locate the built `ferraid` binary (same strategy as array_conformance):
 /// prefer the sibling of the test executable, else build into an isolated
 /// target dir.
-fn ferraidd_binary() -> Result<PathBuf, String> {
+fn ferraid_binary() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     if let Some(target_bin) = exe
         .parent()
         .and_then(|p| p.parent())
-        .map(|d| d.join("ferraidd"))
+        .map(|d| d.join("ferraid"))
         && target_bin.exists()
     {
         return Ok(target_bin);
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraidd_target");
+    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
     log::info!(
-        "ferraidd binary not prebuilt; building into {}",
+        "ferraid binary not prebuilt; building into {}",
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "--bin", "ferraidd"])
+        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .map_err(|e| format!("run cargo build --bin ferraidd: {e}"))?;
+        .map_err(|e| format!("run cargo build -p ferraidd --bin ferraid: {e}"))?;
     if !status.success() {
-        return Err("cargo build --bin ferraidd failed".into());
+        return Err("cargo build -p ferraidd --bin ferraid failed".into());
     }
-    let bin = out.join("debug").join("ferraidd");
+    let bin = out.join("debug").join("ferraid");
     if !bin.exists() {
-        return Err(format!("ferraidd missing after build: {}", bin.display()));
+        return Err(format!("ferraid missing after build: {}", bin.display()));
     }
     Ok(bin)
 }
@@ -1273,6 +1292,7 @@ struct Driver<'a> {
     sh: &'a Shared,
     rng: SmallRng,
     binary: PathBuf,
+    run_dir: PathBuf,
     socket: PathBuf,
     scratch: PathBuf,
     parity_dev: PathBuf,
@@ -1307,8 +1327,9 @@ impl Driver<'_> {
     fn start_daemon(&mut self) -> Result<String, String> {
         let devices = self.device_list();
         let n = self.data_member_count();
-        let d = DaemonChild::spawn(&self.binary, &devices, &self.socket, n)?;
+        let d = DaemonChild::spawn(&self.binary, &devices, &self.run_dir, n)?;
         let online = d.online_line.clone();
+        self.socket = d.socket_path.clone();
         wait_for_ping(&self.socket, Duration::from_secs(60))?;
         {
             let mut m = self.sh.model.lock().unwrap();
@@ -1844,8 +1865,16 @@ impl Driver<'_> {
             create_sized_file(&d3, data_backing_len(DATA_USABLE))
                 .map_err(|e| format!("create d3 backing: {e:#}"))?;
             let devices = self.device_list();
-            let mut args: Vec<&std::ffi::OsStr> =
-                vec![os("add"), os(POOL), os("--data"), d3.as_os_str()];
+            let mut args: Vec<&std::ffi::OsStr> = vec![
+                os("disk"),
+                os("add"),
+                os(POOL),
+                os("--data"),
+                d3.as_os_str(),
+                os("--run-dir"),
+                self.run_dir.as_os_str(),
+                os("--yes"),
+            ];
             for dev in &devices {
                 args.push(os("--device"));
                 args.push(dev.as_os_str());
@@ -1889,8 +1918,15 @@ impl Driver<'_> {
                 m.daemon_up = false;
             }
             let devices = self.device_list();
-            let mut args: Vec<&std::ffi::OsStr> =
-                vec![os("remove"), os(POOL), os("--disk"), os("d3")];
+            let mut args: Vec<&std::ffi::OsStr> = vec![
+                os("disk"),
+                os("remove"),
+                os(POOL),
+                os("d3"),
+                os("--run-dir"),
+                self.run_dir.as_os_str(),
+                os("--yes"),
+            ];
             for dev in &devices {
                 args.push(os("--device"));
                 args.push(dev.as_os_str());
@@ -2086,12 +2122,25 @@ fn dm_soak_random_walk() {
     let error_table = format!("0 {sectors} error");
     let dmdev = DmDevice::create(&dm_name, &linear_table).expect("dmsetup create linear");
     let parity_dev = dmdev.path();
-    let socket = dir.join("ctl.sock");
+    let _run_dir_guard = tempfile::Builder::new()
+        .prefix("fr-")
+        .tempdir_in("/tmp")
+        .expect("short run_dir under /tmp (fits SUN_LEN)");
+    let run_dir = _run_dir_guard.path().to_path_buf();
 
-    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
     {
-        let mut args: Vec<&std::ffi::OsStr> = vec![os("create"), os(POOL)];
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            os("pool"),
+            os("create"),
+            os(POOL),
+            os("--meta-mode"),
+            os("tail-all"),
+            os("--run-dir"),
+            run_dir.as_os_str(),
+            os("--yes"),
+        ];
         for d in &d_backings {
             args.push(os("--data"));
             args.push(d.as_os_str());
@@ -2142,7 +2191,8 @@ fn dm_soak_random_walk() {
             sh: &shared,
             rng: SmallRng::seed_from_u64(seed),
             binary: binary.clone(),
-            socket: socket.clone(),
+            run_dir: run_dir.clone(),
+            socket: PathBuf::new(),
             scratch: dir.clone(),
             parity_dev: parity_dev.clone(),
             dm: &dmdev,

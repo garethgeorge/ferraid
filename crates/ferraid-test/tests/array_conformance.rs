@@ -227,15 +227,21 @@ fn array_unclean_restart_recovers() {
     // FIRST start below additionally performs the initial parity sync of all
     // regions before it reports its vdevs; that is invisible to this test.)
     let rig = ArrayRig::create_mb(&[128, 128], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let binary = ferraid_binary().expect("locate/build ferraid binary");
 
     const MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned)
     const MARK_LEN: usize = 1024 * 1024; // 1 MiB
     let marker: Vec<u8> = (0..MARK_LEN).map(|i| (i as u8) ^ 0x5A).collect();
 
     // Phase 1: run the real daemon and crash it.
-    let mut daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
-        .expect("spawn daemon");
+    let mut daemon = DaemonChild::spawn(
+        &binary,
+        &rig.device_paths(),
+        rig.run_dir(),
+        rig.control_socket(),
+        2,
+    )
+    .expect("spawn daemon");
     let dev_ids: Vec<i32> = daemon
         .vdev_paths
         .iter()
@@ -764,14 +770,20 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     env_logger::try_init().ok();
 
     let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
     // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
     let dev_ids: Vec<i32> = {
-        let daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
-            .expect("spawn daemon");
+        let daemon = DaemonChild::spawn(
+            &binary,
+            &rig.device_paths(),
+            rig.run_dir(),
+            rig.control_socket(),
+            2,
+        )
+        .expect("spawn daemon");
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
 
@@ -932,13 +944,19 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     env_logger::try_init().ok();
 
     let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
-    let binary = ferraidd_binary().expect("locate/build ferraidd binary");
+    let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare = rig.make_spare(1).expect("data spare for d1");
 
     // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
     let dev_ids: Vec<i32> = {
-        let daemon = DaemonChild::spawn(&binary, &rig.device_paths(), rig.control_socket(), 2)
-            .expect("spawn daemon");
+        let daemon = DaemonChild::spawn(
+            &binary,
+            &rig.device_paths(),
+            rig.run_dir(),
+            rig.control_socket(),
+            2,
+        )
+        .expect("spawn daemon");
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
 
@@ -1251,40 +1269,42 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
 // Child-daemon helpers (used only by array_unclean_restart_recovers)
 // ---------------------------------------------------------------------------
 
-/// A running `ferraidd start` child, plus the vdev block-device paths parsed
-/// from its stdout. `Drop` kills and reaps the child so a panicking test never
-/// leaks the daemon.
+/// A running `ferraid up --foreground` child, plus the vdev block-device paths
+/// parsed from its stdout. `Drop` kills and reaps the child and tears down any
+/// quiesced ublk devices so a panicking test never leaks the daemon.
 struct DaemonChild {
     child: Child,
     vdev_paths: Vec<String>,
-    /// The control socket the daemon was started on. A `kill -9`'d daemon
-    /// cannot unlink its socket, so `Drop` removes it (matching
-    /// `pool_cli_conformance`'s `DaemonChild`) — otherwise a stale socket
-    /// file poisons the next run's offline scan.
+    run_dir: PathBuf,
     socket_path: PathBuf,
 }
 
 impl DaemonChild {
-    /// Spawn `binary start <pool> --device <p>... --socket <sock>` and wait
-    /// (bounded) until it prints `num_vdevs` vdev lines on stdout. The rig
-    /// formats its pools with the name "rig".
-    fn spawn(binary: &Path, devices: &[PathBuf], socket: &Path, num_vdevs: usize) -> Result<Self> {
+    /// Spawn `binary up rig --foreground --run-dir <run_dir> --device <p>...`
+    /// and wait (bounded) until it prints `num_vdevs` vdev lines on stdout.
+    fn spawn(
+        binary: &Path,
+        devices: &[PathBuf],
+        run_dir: &Path,
+        socket: &Path,
+        num_vdevs: usize,
+    ) -> Result<Self> {
         let mut cmd = Command::new(binary);
-        cmd.arg("start").arg("rig");
+        cmd.arg("up")
+            .arg("rig")
+            .arg("--foreground")
+            .arg("--run-dir")
+            .arg(run_dir);
         for d in devices {
             cmd.arg("--device").arg(d);
         }
         let mut child = cmd
-            .arg("--socket")
-            .arg(socket)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawn daemon {}", binary.display()))?;
 
-        // Forward the daemon's stderr (its logs) to the test log in the
-        // background so failures are diagnosable.
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -1293,8 +1313,6 @@ impl DaemonChild {
             });
         }
 
-        // Parse vdev paths from stdout on a reader thread; the main thread waits
-        // on a channel so we can bound the wait.
         let stdout = child.stdout.take().context("child stdout missing")?;
         let (tx, rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
@@ -1323,14 +1341,17 @@ impl DaemonChild {
         Ok(Self {
             child,
             vdev_paths,
+            run_dir: run_dir.to_path_buf(),
             socket_path: socket.to_path_buf(),
         })
     }
 
-    /// SIGKILL the child and reap it (`Child::kill` sends SIGKILL on Unix).
+    /// SIGKILL the child, reap it, and tear down any quiesced ublk devices left
+    /// by `UBLK_F_USER_RECOVERY` so in-process restart tests start cleanly.
     fn kill9(&mut self) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
         Ok(())
     }
 }
@@ -1339,9 +1360,20 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // SIGKILL leaves the control socket behind; remove it so a panicking
-        // (or deliberately `kill -9`ed) test cannot poison the next run.
+        cleanup_quiesced_in_run_dir(&self.run_dir);
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
+    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+        for (dir, _) in entries {
+            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            }
+        }
     }
 }
 
@@ -1358,39 +1390,41 @@ fn dev_id_from_path(path: &str) -> Option<i32> {
     path.strip_prefix("/dev/ublkb")?.parse().ok()
 }
 
-/// Locate the built `ferraidd` binary. `cargo test -p ferraid-test` does not
+/// Locate the built `ferraid` binary. `cargo test -p ferraid-test` does not
 /// build ferraidd's *bin* target (only its lib), so fall back to building it
-/// into an isolated target dir (a separate `CARGO_TARGET_DIR` avoids any lock
-/// contention with the outer `cargo test`).
-fn ferraidd_binary() -> Result<PathBuf> {
+/// into an isolated target dir.
+fn ferraid_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
-    // target/<profile>/deps/<test-exe>  ->  target/<profile>/ferraidd
+    // target/<profile>/deps/<test-exe>  ->  target/<profile>/ferraid
     if let Some(target_bin) = exe
         .parent()
         .and_then(|p| p.parent())
-        .map(|d| d.join("ferraidd"))
+        .map(|d| d.join("ferraid"))
         && target_bin.exists()
     {
         return Ok(target_bin);
     }
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraidd_target");
+    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
     log::info!(
-        "ferraidd binary not prebuilt; building into {}",
+        "ferraid binary not prebuilt; building into {}",
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "--bin", "ferraidd"])
+        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .context("run cargo build --bin ferraidd")?;
-    anyhow::ensure!(status.success(), "cargo build --bin ferraidd failed");
-    let bin = out.join("debug").join("ferraidd");
+        .context("run cargo build -p ferraidd --bin ferraid")?;
+    anyhow::ensure!(
+        status.success(),
+        "cargo build -p ferraidd --bin ferraid failed"
+    );
+    let bin = out.join("debug").join("ferraid");
     anyhow::ensure!(
         bin.exists(),
-        "ferraidd missing after build: {}",
+        "ferraid missing after build: {}",
         bin.display()
     );
     Ok(bin)
