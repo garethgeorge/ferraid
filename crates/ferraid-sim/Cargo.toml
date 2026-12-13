@@ -13,3 +13,6 @@ rand_chacha = { workspace = true }
 [features]
 canary-skip-intent = ["ferraid-common/canary-skip-intent"]
 canary-ignore-write-error = ["ferraid-common/canary-ignore-write-error"]
+# Wire to ["ferraid-common/canary-clear-idle-no-flush"] once merged with fixer's
+# branch (which adds `canary-clear-idle-no-flush` to ferraid-common/Cargo.toml).
+canary-clear-idle-no-flush = []

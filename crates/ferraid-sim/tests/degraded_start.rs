@@ -18,7 +18,7 @@ use ferraid_common::array::ArrayCore;
 use ferraid_common::blockdev::AlignedBuf;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_sim::testkit::{RigParams, SimRig, Wdev, drive};
-use ferraid_sim::{SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -169,6 +169,74 @@ fn absent_beyond_parity_is_unrecoverable_but_starts() {
             let mut back = AlignedBuf::new(GRANULE as usize);
             core.read(2, 0, &mut back).await.expect("survivor read");
             assert_eq!(back.as_slice(), &p2[..]);
+        });
+    }
+}
+
+/// Regression (#8.6): a degraded start where a data disk is present-but-`Failed`
+/// (not `Absent`) AND returns fatal `ErrIo` on a bad sector MUST fall back to
+/// reconstructing that granule from survivors + parity during `recover()`,
+/// instead of aborting boot.
+#[test]
+fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
+    let master = 0xab5e03;
+    let lens = vec![128 * 1024, 128 * 1024];
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 1, params()).await.expect("rig")
+        })
+    };
+
+    let p0 = payload(master, 0, GRANULE as usize);
+    let p1 = payload(master, 1, GRANULE as usize);
+
+    {
+        let core = rig.core.clone();
+        let (p0, p1) = (p0.clone(), p1.clone());
+        drive(&mut exe, async move {
+            core.settle().await.unwrap();
+            write_granule(&core, 0, &p0).await;
+            write_granule(&core, 1, &p1).await;
+            core.flush(0).await.unwrap();
+            core.flush(1).await.unwrap();
+        });
+    }
+
+    // Data(0) is present-but-Failed (e.g. failed earlier, still attached at
+    // degraded start) and its sector at offset 0 returns a fatal read EIO.
+    rig.core.fail_disk(DiskRef::Data(0));
+    rig.data[0].set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            let report = core
+                .recover()
+                .await
+                .expect("recover must reconstruct present-Failed data disk on fatal read EIO");
+            assert_eq!(
+                report.unrecoverable_granules, 0,
+                "single failed data disk with P=1 must reconstruct cleanly: {report:?}"
+            );
+        });
+    }
+
+    {
+        let core = rig.core.clone();
+        let (p0, p1) = (p0.clone(), p1.clone());
+        drive(&mut exe, async move {
+            let mut back = AlignedBuf::new(GRANULE as usize);
+            core.read(0, 0, &mut back).await.expect("degraded read");
+            assert_eq!(
+                back.as_slice(),
+                &p0[..],
+                "reconstructed read of present-Failed data[0] must match original payload"
+            );
+            let mut b1 = AlignedBuf::new(GRANULE as usize);
+            core.read(1, 0, &mut b1).await.expect("survivor read");
+            assert_eq!(b1.as_slice(), &p1[..]);
         });
     }
 }

@@ -255,6 +255,13 @@ impl SimDev {
         self.state.borrow_mut().faults.clear_all(kind);
     }
 
+    /// Clear every queued and sticky fault across all operation classes.
+    pub fn clear_faults(&self) {
+        let mut st = self.state.borrow_mut();
+        st.faults.queues.clear();
+        st.faults.all.clear();
+    }
+
     // --- crash / cache dynamics --------------------------------------------
 
     /// Power loss: `drop_on_flush` sectors are always lost; every other

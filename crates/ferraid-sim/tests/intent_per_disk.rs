@@ -17,13 +17,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::ArrayCore;
+use ferraid_common::array::{ArrayCore, DiskHealth};
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::intent::IntentLog;
 use ferraid_common::meta_region::MetaGeometry;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive, power_cut_all, small_meta};
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -643,5 +643,405 @@ fn recover_step_equals_one_shot() {
             core.recover().await.unwrap().was_clean
         });
         assert!(clean, "recovered array must reopen clean");
+    }
+}
+
+/// Regression (#8.1A): if a data write succeeds and a parity write fails with
+/// a *transient* IO error on an already-dirty region, `clear_idle` MUST NOT
+/// flush the mismatched data+parity durable and clear that region's dirty bit
+/// (which would open a permanent write hole across a power cut).
+#[test]
+fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
+    let master = 0x001d_3a10;
+    let lens = lens_2();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+
+    // Baseline: settle clean, then dirty region 0 at tick 0 with a normal write
+    // (at offset LANE so offset 0 stays baseline zeros). Because region 0 is
+    // already dirty, the subsequent write below will skip `mark_regions_dirty`
+    // and its very first write on parity[1] will be the parity-data write.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.settle().await.unwrap();
+            let mut buf = AlignedBuf::new(LANE as usize);
+            buf.as_mut_slice().fill(0x11);
+            core.write(0, LANE, &buf)
+                .await
+                .expect("initial dirty write");
+        });
+    }
+    assert_eq!(
+        rig.core.dirty_region_union().ones().collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // Arm a single transient write error on parity[1], then write non-zero data
+    // to (vdev 0, off 0) in region 0: data[0] write succeeds, parity[0] write
+    // succeeds, parity[1] write errors transiently (parity[1] stays Healthy).
+    rig.parity[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+    let new_pay = vec![0xA5u8; LANE as usize];
+    {
+        let core = rig.core.clone();
+        let pay = new_pay.clone();
+        drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(pay.len());
+            buf.as_mut_slice().copy_from_slice(&pay);
+            let err = core
+                .write(0, 0, &buf)
+                .await
+                .expect_err("transient parity write error must propagate");
+            assert!(
+                matches!(
+                    err,
+                    ferraid_common::array::ArrayError::Dev(
+                        ferraid_common::blockdev::DevError::Io {
+                            transient: true,
+                            ..
+                        }
+                    )
+                ),
+                "expected transient IO error, got {err:?}"
+            );
+        });
+    }
+    assert!(
+        rig.core
+            .health()
+            .iter()
+            .all(|(_, h)| *h == DiskHealth::Healthy),
+        "transient error must not fail parity[1]"
+    );
+
+    // Advance well past dwell and run clear_idle: region 0 has an unsettled
+    // parity divergence on parity[1], so it MUST stay dirty on disk.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            let _ = core.clear_idle(DWELL * 2, DWELL).await.unwrap();
+        });
+    }
+
+    // Power cut keeping all volatile writes (so data[0]'s new payload survives
+    // alongside parity[1]'s stale parity), reopen, and recover.
+    exe.clear_tasks();
+    for d in rig.data.iter().chain(&rig.parity) {
+        d.power_cut_deterministic(|_| true);
+    }
+    let core = {
+        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        drive(&mut exe, async move {
+            let core = reopen_core(d, p, &l, 2).await;
+            core.recover().await.expect("recover after transient error");
+            core
+        })
+    };
+
+    // Parity must match data on BOTH parity disks (no write hole on parity[1]).
+    audit_parity(&rig, &lens, &[0, 1]);
+
+    // Data at (0, 0) must be per-sector legal ({0x00 baseline, 0xA5 new}).
+    let read_back = {
+        let core = core.clone();
+        drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(LANE as usize);
+            core.read(0, 0, &mut buf).await.unwrap();
+            buf.as_slice().to_vec()
+        })
+    };
+    for (s, sector) in read_back.chunks(512).enumerate() {
+        assert!(
+            sector.iter().all(|&b| b == 0x00) || sector == &new_pay[s * 512..(s + 1) * 512],
+            "sector {s} holds illegal third value"
+        );
+    }
+}
+
+/// Regression (#17.4): `clear_idle(now_ticks, 0)` (zero dwell) racing a
+/// concurrent write that completes AFTER `flush_all_writable()` MUST NOT clear
+/// the region's dirty bit over unflushed volatile data/parity.
+#[test]
+fn clear_idle_zero_dwell_concurrent_write_preserves_dirty() {
+    let master = 0x001d_3a11;
+    let lens = lens_2();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 1, params())
+                .await
+                .expect("rig built")
+        })
+    };
+
+    // Settle clean, then dirty region 0 so the racing write below takes the
+    // fast path (no intent IO) and `clear_idle` sees region 0 as a candidate.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.settle().await.unwrap();
+            write_lane(&core, master, "seed-r0", 0, 0, None).await;
+        });
+    }
+
+    // Hold the racing write inside `data[0].write_at` while it holds region 0's
+    // stripe lock, long enough for `clear_idle`'s `flush_all_writable()` to
+    // finish BEFORE the write enters volatile cache.
+    rig.data[0].push_fault(OpKind::Write, FaultAction::DelaySteps(12));
+
+    let w_done: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    {
+        let core = rig.core.clone();
+        let w_done = w_done.clone();
+        exe.spawn(async move {
+            let mut buf = AlignedBuf::new(LANE as usize);
+            buf.as_mut_slice().fill(0xCC);
+            let res = core.write(0, LANE, &buf).await.map_err(|e| e.to_string());
+            *w_done.borrow_mut() = Some(res);
+        });
+    }
+    // Advance until writer holds the stripe lock and is stalled in data[0].write_at.
+    for _ in 0..4 {
+        exe.step();
+    }
+    assert!(
+        w_done.borrow().is_none(),
+        "racing write should still be delayed inside write_at"
+    );
+
+    // Spawn clear_idle with dwell == 0: its flush pass completes while the
+    // write is still delayed, then it blocks on region 0's stripe lock until
+    // the write lands in volatile cache and releases the lock.
+    let c_done: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
+    {
+        let core = rig.core.clone();
+        let c_done = c_done.clone();
+        exe.spawn(async move {
+            let res = core.clear_idle(DWELL, 0).await.map_err(|e| e.to_string());
+            *c_done.borrow_mut() = Some(res);
+        });
+    }
+
+    exe.run_until_stalled();
+    w_done
+        .borrow_mut()
+        .take()
+        .expect("racing write finished")
+        .expect("racing write ok");
+    c_done
+        .borrow_mut()
+        .take()
+        .expect("clear_idle finished")
+        .expect("clear_idle ok");
+
+    // Torn power cut: `clear_dirty` flushed parity[0] (making the racing
+    // write's new parity AND the cleared intent bit durable on parity[0]),
+    // while data[0]'s post-flush volatile write was NEVER flushed. Drop
+    // volatile sectors on all devices so data[0] reverts to baseline while
+    // parity[0] retains the post-flush parity alongside a clean intent bit.
+    exe.clear_tasks();
+    rig.data[0].power_cut_deterministic(|_| false);
+    rig.data[1].power_cut_deterministic(|_| false);
+    rig.parity[0].power_cut_deterministic(|_| false);
+
+    // Reopen + recover: region 0 MUST still have been dirty so recovery closes
+    // the torn write and leaves parity consistent.
+    {
+        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        drive(&mut exe, async move {
+            let core = reopen_core(d, p, &l, 1).await;
+            core.recover().await.expect("recover");
+        });
+    }
+    audit_parity(&rig, &lens, &[0]);
+}
+
+/// Regression (#8.1B & #17.3): neither `clear_idle` nor `settle` may clear
+/// dirty intent bits or mark clean shutdown on a `Rebuilding` parity disk.
+#[test]
+fn clear_idle_and_settle_skip_rebuilding_parity() {
+    for (tag, use_settle) in [("clear_idle", false), ("settle", true)] {
+        let master = if use_settle { 0x001d_3a13 } else { 0x001d_3a12 };
+        let lens = lens_2();
+        let mut exe = SimExecutor::from_seed(master);
+        let rig = {
+            let l = lens.clone();
+            drive(&mut exe, async move {
+                SimRig::build(master, &l, 2, params())
+                    .await
+                    .expect("rig built")
+            })
+        };
+
+        // Non-zero durable baseline across all 4 regions, then settle clean.
+        {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                for r in 0..4u64 {
+                    write_lane(&core, master, &format!("{tag}-0-{r}"), 0, r, None).await;
+                    write_lane(&core, master, &format!("{tag}-1-{r}"), 1, r, None).await;
+                }
+                core.settle().await.unwrap();
+            });
+        }
+
+        // Fail + kill parity[0], replace with fresh zeroed spare + ALL-DIRTY log.
+        rig.parity[0].kill();
+        rig.core.fail_disk(DiskRef::Parity(0));
+        let pc = pcover(&lens);
+        let spare = SimDev::new(parity_dev_len(pc), substream(master, &format!("sp-{tag}")));
+        let log = {
+            let sp = spare.clone();
+            drive(&mut exe, async move { create_intent(&sp, pc, true).await })
+        };
+        rig.core
+            .replace_disk(DiskRef::Parity(0), parity_member(&spare), Some(log))
+            .expect("replace parity 0");
+        let rig = SimRig {
+            core: rig.core.clone(),
+            data: rig.data.clone(),
+            parity: vec![spare.clone(), rig.parity[1].clone()],
+        };
+
+        // Rebuild only region 0 (4 granules); regions 1..3 remain zeros on spare.
+        {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                let p = core.rebuild_step(4).await.expect("partial rebuild step");
+                assert!(!p.progress.done, "{tag}: must stop mid-rebuild");
+                if use_settle {
+                    core.settle().await.expect("settle mid-rebuild");
+                } else {
+                    let _ = core
+                        .clear_idle(DWELL * 2, DWELL)
+                        .await
+                        .expect("clear_idle mid-rebuild");
+                }
+            });
+        }
+
+        // Inspect spare's on-disk intent log BEFORE reopen: un-rebuilt regions
+        // 1..3 MUST still be dirty, and clean_shutdown MUST be false.
+        {
+            let sp = spare.clone();
+            drive(&mut exe, async move {
+                let geom = MetaGeometry::parity(sp.len_bytes(), REGION, small_meta()).unwrap();
+                let log = IntentLog::open(geom.intent_window(sp).unwrap())
+                    .await
+                    .expect("open spare intent log");
+                assert!(
+                    !log.was_clean_shutdown(),
+                    "{tag}: rebuilding parity spare must NOT be marked clean_shutdown"
+                );
+                for r in 1..4u64 {
+                    assert!(
+                        log.is_dirty(r),
+                        "{tag}: un-rebuilt region {r} on rebuilding parity spare must stay dirty"
+                    );
+                }
+            });
+        }
+
+        // Power cut + reopen + recover: all un-rebuilt regions must be
+        // reconstructed so the full parity audit on [0, 1] is green.
+        exe.clear_tasks();
+        power_cut_all(&rig);
+        {
+            let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+            drive(&mut exe, async move {
+                let core = reopen_core(d, p, &l, 2).await;
+                core.recover().await.expect("recover mid-rebuild spare");
+                core.settle().await.unwrap();
+            });
+        }
+        audit_parity(&rig, &lens, &[0, 1]);
+    }
+}
+
+/// Regression (#17.2): on P=2, a fatal IO error on parity[0]'s intent log
+/// during `recover()`'s final settle must degrade parity[0] to `Failed` and
+/// finish cleanly on parity[1], rather than aborting array recovery.
+#[test]
+fn recover_settle_degrades_on_fatal_parity_intent_error() {
+    let master = 0x001d_3a14;
+    let lens = lens_2();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+
+    // Settle baseline, then write & flush ONE dirty region (region 0 = 4 granules)
+    // without settling so recovery must recompute region 0 and then settle logs.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.settle().await.unwrap();
+            write_lane(&core, master, "dirty-r0", 0, 0, None).await;
+            core.flush(0).await.unwrap();
+        });
+    }
+    exe.clear_tasks();
+    for d in rig.data.iter().chain(&rig.parity) {
+        d.power_cut_deterministic(|_| true);
+    }
+
+    let core = {
+        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        drive(&mut exe, async move { reopen_core(d, p, &l, 2).await })
+    };
+
+    // Let parity[0]'s 4 parity-data granule writes succeed, then fail every
+    // subsequent write (targeting `clear_dirty` / `set_clean_shutdown` inside
+    // `settle_parity_logs`) with a fatal EIO.
+    for _ in 0..4 {
+        rig.parity[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+    }
+    rig.parity[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+    let report = {
+        let core = core.clone();
+        drive(&mut exe, async move {
+            core.recover()
+                .await
+                .expect("recover must degrade parity[0] on fatal intent-settle EIO and complete on parity[1]")
+        })
+    };
+    assert!(report.progress.done);
+
+    let health = core.health();
+    assert!(
+        health.contains(&(DiskRef::Parity(0), DiskHealth::Failed)),
+        "parity[0] must be marked Failed after fatal intent-settle EIO: {health:?}"
+    );
+    assert!(
+        health.contains(&(DiskRef::Parity(1), DiskHealth::Healthy)),
+        "parity[1] must remain Healthy: {health:?}"
+    );
+
+    // Surviving parity[1] must be consistent and cleanly settled on disk.
+    audit_parity(&rig, &lens, &[1]);
+    {
+        let p1 = rig.parity[1].clone();
+        drive(&mut exe, async move {
+            let geom = MetaGeometry::parity(p1.len_bytes(), REGION, small_meta()).unwrap();
+            let log = IntentLog::open(geom.intent_window(p1).unwrap())
+                .await
+                .expect("open parity[1] intent log");
+            assert!(log.dirty_regions().is_empty());
+            assert!(log.was_clean_shutdown());
+        });
     }
 }

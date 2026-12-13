@@ -21,7 +21,7 @@ use ferraid_common::format::svp::{PAGE_SIZE, PageRole, seal_page};
 use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
 use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 use ferraid_sim::testkit::drive as run_to;
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// A 1-page slot has zero blob capacity (the header takes the whole page),
@@ -585,6 +585,216 @@ fn update_survives_crash_then_retry() {
             let doc = best_of(&mut ex, dev).expect("doc");
             assert_eq!(doc.seqno, new_seq, "k={k}: disk {i} at the new seqno");
             assert_eq!(doc.meta.array_name, "post-crash", "k={k}: disk {i} content");
+        }
+    }
+}
+
+/// Regression (#8.2): a partial `update(edit_A)` that writes seqno N to some
+/// disks before failing on another disk MUST NOT reuse seqno N on a subsequent
+/// `update(edit_B)` — reusing seqno N with different content creates a
+/// permanent `ConfigStoreError::Diverged` split-brain when all disks are later
+/// assembled together.
+#[test]
+fn partial_update_failure_then_different_edit_no_diverged() {
+    let master = 0x2E71_2409;
+    let devs = make_disks(master, 3);
+    let mut ex = SimExecutor::from_seed(master);
+
+    let mirror = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::format(set, base_meta()).await }
+    })
+    .expect("format");
+    assert_eq!(mirror.seqno(), 1);
+
+    // Scenario A: edit_A writes seqno 2 to disk 0 and disk 1, then fails on
+    // disk 2. Drop disk 2, then run edit_B on [disk 0, disk 1], failing on
+    // disk 1 mid-update (simulating crash/IO failure before disk 1 is updated).
+    devs[2].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let (mut mirror, res) = run_to(&mut ex, async move {
+        let r = mirror.update(|d| d.array_name = "edit-A".into()).await;
+        (mirror, r)
+    });
+    assert!(res.is_err(), "edit_A must fail on disk 2");
+    devs[2].clear_fault_all(OpKind::Write);
+
+    // Drop the failed disk 2 and attempt edit_B on [disk 0, disk 1] with a
+    // failure on disk 1 so disk 0 gets edit_B while disk 1 still holds edit_A.
+    mirror.set_disks(mirror_set(&devs[0..2]));
+    devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let (_mirror, res) = run_to(&mut ex, async move {
+        let r = mirror.update(|d| d.array_name = "edit-B".into()).await;
+        (mirror, r)
+    });
+    assert!(res.is_err(), "edit_B must fail on disk 1");
+    devs[1].clear_fault_all(OpKind::Write);
+
+    // Reopen all three disks together: must NEVER return Diverged. edit_B must
+    // have used a strictly higher seqno (>= 3) than edit_A (2), so assembly
+    // cleanly adopts edit_B and rolls disk 1 & disk 2 forward.
+    let (assembled, report) = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::assemble(set, None).await }
+    })
+    .expect("reopen after partial edit_A + partial edit_B must not return Diverged");
+    assert!(
+        report.adopted_seqno >= 3,
+        "edit_B must allocate a fresh seqno >= 3, got {}",
+        report.adopted_seqno
+    );
+    assert_eq!(assembled.current().array_name, "edit-B");
+    for (i, dev) in devs.iter().enumerate() {
+        let doc = best_of(&mut ex, dev).expect("doc");
+        assert_eq!(doc.seqno, report.adopted_seqno, "disk {i} rolled forward");
+        assert_eq!(doc.meta.array_name, "edit-B", "disk {i} content");
+    }
+
+    // Scenario B: partial edit_C writes disk 0 then fails on disk 1; disk 0 is
+    // then dropped and edit_D commits cleanly to [disk 1, disk 2]. Reopening
+    // all three disks must adopt edit_D without Diverged.
+    let mirror = assembled;
+    let base_seq = mirror.seqno();
+    devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let (mut mirror, res) = run_to(&mut ex, async move {
+        let r = mirror.update(|d| d.array_name = "edit-C".into()).await;
+        (mirror, r)
+    });
+    assert!(res.is_err(), "edit_C must fail on disk 1");
+    devs[1].clear_fault_all(OpKind::Write);
+
+    mirror.set_disks(mirror_set(&devs[1..3]));
+    let seq_d = run_to(&mut ex, async move {
+        mirror.update(|d| d.array_name = "edit-D".into()).await
+    })
+    .expect("edit_D succeeds on [disk 1, disk 2]");
+    assert!(
+        seq_d >= base_seq + 2,
+        "edit_D must skip edit_C's seqno ({base_seq}+1), got {seq_d}"
+    );
+
+    let (final_m, final_rep) = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::assemble(set, None).await }
+    })
+    .expect("reopen after dropped disk 0 must not return Diverged");
+    assert_eq!(final_rep.adopted_seqno, seq_d);
+    assert_eq!(final_m.current().array_name, "edit-D");
+}
+
+/// Regression (#8.2 / #24 A/B slot discipline): after a partial failure burns
+/// seqno 2 (leaving disk 1 holding ONLY seqno 1 in slot 1), the next commit at
+/// seqno 3 MUST write to disk 1's inactive slot (slot 0), NOT `3 % 2 == 1` —
+/// otherwise a torn write on disk 1 destroys its sole valid config copy.
+#[test]
+fn skipped_seqno_preserves_ab_fallback() {
+    let master = 0x2E71_240A;
+
+    // Part 1: clean commit after skipped seqno preserves slot 1 (seqno 1) on disk 1.
+    {
+        let devs = make_disks(master, 2);
+        let mut ex = SimExecutor::from_seed(master);
+        let mirror = Rc::new(
+            run_to(&mut ex, {
+                let set = mirror_set(&devs);
+                async move { ConfigMirror::format(set, base_meta()).await }
+            })
+            .expect("format"),
+        );
+
+        // Fail disk 1 on the first update (burns seqno 2; disk 0 gets seqno 2 in
+        // slot 0, disk 1 still only has seqno 1 in slot 1).
+        devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        {
+            let m = mirror.clone();
+            let res = run_to(&mut ex, async move {
+                m.update(|d| d.array_name = "burned-seq2".into()).await
+            });
+            assert!(res.is_err());
+        }
+        devs[1].clear_fault_all(OpKind::Write);
+
+        // Next update MUST skip seqno 2 (>= 3) AND preserve disk 1's slot 1 fallback.
+        let seq = {
+            let m = mirror.clone();
+            run_to(&mut ex, async move {
+                m.update(|d| d.array_name = "seq3-safe".into()).await
+            })
+            .expect("retry update succeeds")
+        };
+        assert!(seq >= 3, "failed seqno 2 must not be reused, got {seq}");
+
+        let d1_slot1 = {
+            let d = devs[1].clone();
+            let g = geom();
+            run_to(&mut ex, async move {
+                let win = g.config_slot(&d, 1).unwrap();
+                read_slot(&win, None).await
+            })
+            .expect("read slot 1")
+            .expect("disk 1 slot 1 (seqno 1 fallback) must remain intact")
+        };
+        assert_eq!(d1_slot1.seqno, 1);
+        assert_eq!(d1_slot1.meta.array_name, "tank");
+        let d1_slot0 = {
+            let d = devs[1].clone();
+            let g = geom();
+            run_to(&mut ex, async move {
+                let win = g.config_slot(&d, 0).unwrap();
+                read_slot(&win, None).await
+            })
+            .expect("read slot 0")
+            .expect("disk 1 slot 0 must hold the new skipped-seqno doc")
+        };
+        assert_eq!(d1_slot0.seqno, seq);
+        assert_eq!(d1_slot0.meta.array_name, "seq3-safe");
+    }
+
+    // Part 2: crash-point sweep tearing the skipped-seqno commit on disk 1.
+    // Disk 1 alone MUST always retain at least one valid config slot (seqno 1
+    // or seqno 3), never `NoValidConfig`.
+    for k in 1..=18usize {
+        let seed = master ^ ((k as u64) << 16);
+        let devs = make_disks(seed, 2);
+        let mut ex = SimExecutor::from_seed(seed);
+        let mirror = Rc::new(
+            run_to(&mut ex, {
+                let set = mirror_set(&devs);
+                async move { ConfigMirror::format(set, base_meta()).await }
+            })
+            .expect("format"),
+        );
+
+        devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        {
+            let m = mirror.clone();
+            let _ = run_to(&mut ex, async move {
+                m.update(|d| d.array_name = "burned-seq2".into()).await
+            });
+        }
+        devs[1].clear_fault_all(OpKind::Write);
+
+        let m = mirror.clone();
+        ex.spawn(async move {
+            let _ = m.update(|d| d.array_name = "seq3-torn".into()).await;
+        });
+        for _ in 0..k {
+            if ex.is_idle() {
+                break;
+            }
+            ex.step();
+        }
+        ex.clear_tasks();
+        for dev in &devs {
+            dev.power_cut();
+        }
+
+        let mut ex2 = SimExecutor::from_seed(seed ^ 0x55);
+        for (i, dev) in devs.iter().enumerate() {
+            let best = best_of(&mut ex2, dev);
+            assert!(
+                best.is_some(),
+                "k={k}: disk {i} lost its sole valid config slot on skipped-seqno tear!"
+            );
         }
     }
 }

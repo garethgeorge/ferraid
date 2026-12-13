@@ -20,7 +20,7 @@ use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
 use ferraid_common::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -379,4 +379,244 @@ fn rebuild_restores_data_disk() {
 #[test]
 fn rebuild_restores_parity_disk() {
     rebuild_case(0x4eb2, DiskRef::Parity(0));
+}
+
+/// Regression (#8.3): calling `replace_disk` while a healthy read is suspended
+/// in flight on that disk MUST NOT panic with `RefCell::borrow_mut`
+/// `BorrowMutError`; the in-flight read and subsequent rebuild must both
+/// complete cleanly.
+#[test]
+fn replace_disk_with_inflight_read_no_panic() {
+    let master = 0x4eb3;
+    let lens = lens_3();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+    let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = Rc::new(RefCell::new(std::mem::take(&mut shadow)));
+        let sh2 = sh.clone();
+        drive(&mut exe, async move {
+            let mut s = sh2.take();
+            seed_writes(&core, master, &l, &mut s, 20).await;
+            core.settle().await.unwrap();
+            *sh2.borrow_mut() = s;
+        });
+        shadow = Rc::try_unwrap(sh).unwrap().into_inner();
+    }
+
+    // Hold a healthy read on data[0] suspended inside `ManagedDisk::read_at`.
+    rig.data[0].push_fault(OpKind::Read, FaultAction::DelaySteps(12));
+    type ReadSlot = Rc<RefCell<Option<Result<Vec<u8>, String>>>>;
+    let read_res: ReadSlot = Rc::new(RefCell::new(None));
+    {
+        let core = rig.core.clone();
+        let out = read_res.clone();
+        exe.spawn(async move {
+            let mut buf = AlignedBuf::new(LANE as usize);
+            let res = core
+                .read(0, 0, &mut buf)
+                .await
+                .map(|()| buf.as_slice().to_vec())
+                .map_err(|e| e.to_string());
+            *out.borrow_mut() = Some(res);
+        });
+    }
+    // One poll enters `ManagedDisk::read_at` and yields inside `SimDev::read_at`.
+    exe.step();
+    assert!(
+        read_res.borrow().is_none(),
+        "read must be suspended in flight"
+    );
+
+    // Administratively fail data[0] and immediately call `replace_disk` while
+    // the in-flight read task is still suspended on the old device.
+    rig.core.fail_disk(DiskRef::Data(0));
+    let spare = SimDev::new(lens[0], substream(master, "spare-inflight"));
+    let member = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+    rig.core
+        .replace_disk(DiskRef::Data(0), member, None)
+        .expect("replace_disk must not panic or fail while a read is in flight");
+
+    // Let the suspended read finish cleanly with the original shadow bytes.
+    exe.run_until_stalled();
+    let got = read_res
+        .borrow_mut()
+        .take()
+        .expect("in-flight read completed")
+        .expect("in-flight read ok");
+    assert_eq!(got, &shadow[0][..LANE as usize]);
+
+    // Drive the rebuild on the replacement spare to completion and verify all.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            loop {
+                let p = core.rebuild_step(8).await.expect("rebuild step");
+                if p.progress.done {
+                    break;
+                }
+            }
+            core.settle().await.unwrap();
+        });
+    }
+    let mut new_data = rig.data.clone();
+    new_data[0] = spare;
+    let rig = SimRig {
+        core: rig.core.clone(),
+        data: new_data,
+        parity: rig.parity.clone(),
+    };
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = shadow.clone();
+        drive(&mut exe, async move {
+            verify_all(&core, &l, &sh).await;
+        });
+    }
+    audit(&rig, &lens, 2);
+}
+
+/// Regression (#8.9): calling `fail_disk` on the rebuild target mid-rebuild
+/// MUST abort subsequent `rebuild_step` calls and NEVER promote the failed
+/// member back to `DiskHealth::Healthy`.
+#[test]
+fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
+    let master = 0x4eb4;
+    let lens = lens_3();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+    let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = Rc::new(RefCell::new(std::mem::take(&mut shadow)));
+        let sh2 = sh.clone();
+        drive(&mut exe, async move {
+            let mut s = sh2.take();
+            seed_writes(&core, master, &l, &mut s, 20).await;
+            core.settle().await.unwrap();
+            *sh2.borrow_mut() = s;
+        });
+        shadow = Rc::try_unwrap(sh).unwrap().into_inner();
+    }
+
+    // Replace data[1] with spare1 and advance one partial rebuild step.
+    rig.data[1].kill();
+    rig.core.fail_disk(DiskRef::Data(1));
+    let spare1 = SimDev::new(lens[1], substream(master, "spare-1"));
+    let member1 = WindowedDev::new(spare1.clone(), 0, spare1.len_bytes()).unwrap();
+    rig.core
+        .replace_disk(DiskRef::Data(1), member1, None)
+        .expect("replace 1");
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            let p = core.rebuild_step(4).await.expect("initial rebuild step");
+            assert!(!p.progress.done, "must pause mid-rebuild");
+        });
+    }
+
+    // Administratively fail data[1] mid-rebuild, then snapshot spare1.
+    rig.core.fail_disk(DiskRef::Data(1));
+    let snap_at_fail = spare1.durable_snapshot();
+    let vol_at_fail = spare1.volatile_sector_count();
+
+    // Driving rebuild_step must error out instead of writing more granules or
+    // promoting the failed target back to Healthy.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            let mut res = Ok(());
+            for _ in 0..16 {
+                match core.rebuild_step(16).await {
+                    Ok(p) if p.progress.done => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                res.is_err(),
+                "rebuild_step must abort with Err after target is failed mid-rebuild"
+            );
+        });
+    }
+
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Data(1), DiskHealth::Failed)),
+        "failed rebuild target must stay Failed, never promoted to Healthy: {:?}",
+        rig.core.health()
+    );
+    assert!(
+        rig.core.rebuild_report().is_none(),
+        "aborted rebuild state must be cleared"
+    );
+    assert_eq!(
+        spare1.durable_snapshot(),
+        snap_at_fail,
+        "failed spare must take no further writes"
+    );
+    assert_eq!(
+        spare1.volatile_sector_count(),
+        vol_at_fail,
+        "failed spare must take no further volatile writes"
+    );
+
+    // Replacing with a second spare must still succeed and restore the array.
+    let spare2 = SimDev::new(lens[1], substream(master, "spare-2"));
+    let member2 = WindowedDev::new(spare2.clone(), 0, spare2.len_bytes()).unwrap();
+    rig.core
+        .replace_disk(DiskRef::Data(1), member2, None)
+        .expect("second replace after mid-rebuild abort");
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            loop {
+                let p = core.rebuild_step(8).await.expect("rebuild 2");
+                if p.progress.done {
+                    break;
+                }
+            }
+            core.settle().await.unwrap();
+        });
+    }
+    let mut new_data = rig.data.clone();
+    new_data[1] = spare2;
+    let rig = SimRig {
+        core: rig.core.clone(),
+        data: new_data,
+        parity: rig.parity.clone(),
+    };
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = shadow.clone();
+        drive(&mut exe, async move {
+            verify_all(&core, &l, &sh).await;
+        });
+    }
+    audit(&rig, &lens, 2);
 }
