@@ -10,6 +10,10 @@ log = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+xxhash-rust = { workspace = true }
+
 [features]
 canary-skip-intent = ["ferraid-common/canary-skip-intent"]
 canary-ignore-write-error = ["ferraid-common/canary-ignore-write-error"]

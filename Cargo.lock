@@ -650,6 +650,8 @@ dependencies = [
  "log",
  "rand",
  "rand_chacha",
+ "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]
