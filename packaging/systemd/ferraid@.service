@@ -1,0 +1,24 @@
+[Unit]
+Description=Ferraid storage pool %i
+Documentation=man:ferraid(8)
+After=local-fs-pre.target systemd-udev-settle.service
+Before=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/ferraid serve %i
+RuntimeDirectory=ferraid
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=1s
+WatchdogSec=30s
+TimeoutStartSec=infinity
+TimeoutStopSec=330s
+KillMode=process
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[Unit]
+Description=Ferraid unprivileged WebUI and Prometheus metrics bridge
+Documentation=man:ferraid(8)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Default read-only appliance profile (Ring 1 only). To enable Ring-2/Ring-3
+# mutations from the WebUI, override via a systemd drop-in with:
+#   Group=ferraid
+#   SupplementaryGroups=ferraid-mon
+User=ferraid-web
+Group=ferraid-mon
+ExecStart=/usr/bin/ferraid-web
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

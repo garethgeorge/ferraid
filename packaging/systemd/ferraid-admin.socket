@@ -1,0 +1,12 @@
+[Unit]
+Description=Ferraid on-demand Ring-3 administration socket
+
+[Socket]
+ListenStream=/run/ferraid/admin.sock
+SocketUser=root
+SocketGroup=ferraid
+SocketMode=0660
+Accept=no
+
+[Install]
+WantedBy=sockets.target

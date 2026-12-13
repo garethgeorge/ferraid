@@ -1,0 +1,1360 @@
+//! Pool exclusivity (`flock` lock ordering), standardized runtime directory
+//! schemas (`meta.json`, `ublk.json`), stable `/dev/disk/by-ferraid` symlink
+//! management, and pure-Rust `sd_notify` client (Design 02 §2.2–§2.5).
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use ferraid_common::meta::Guid;
+use serde::{Deserialize, Serialize};
+
+/// Default runtime base directory for pool sockets, locks, and metadata.
+pub const DEFAULT_RUN_DIR: &str = "/run/ferraid";
+
+/// Default base directory for stable `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
+pub const DEFAULT_BY_FERRAID_DIR: &str = "/dev/disk/by-ferraid";
+
+/// Environment variable overriding [`DEFAULT_RUN_DIR`].
+pub const FERRAID_RUN_DIR_ENV: &str = "FERRAID_RUN_DIR";
+
+/// Environment variable set by `systemd` for `Type=notify` services.
+pub const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
+
+/// Subdirectory under `<run_dir>` containing per-pool runtime directories.
+pub const POOLS_SUBDIR: &str = "pools";
+/// Per-pool control socket filename.
+pub const POOL_SOCK_FILENAME: &str = "pool.sock";
+/// Per-pool exclusive `flock` filename.
+pub const POOL_LOCK_FILENAME: &str = "pool.lock";
+/// Per-pool atomic runtime metadata filename.
+pub const META_JSON_FILENAME: &str = "meta.json";
+/// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
+pub const UBLK_JSON_FILENAME: &str = "ublk.json";
+/// Optional Ring-3 systemd socket-activated admin helper socket filename.
+pub const ADMIN_SOCK_FILENAME: &str = "admin.sock";
+
+/// Current schema version for [`UblkRecoveryTable`].
+pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 1;
+
+const RUN_DIR_MODE: u32 = 0o755;
+const POOL_LOCK_MODE: u32 = 0o600;
+const META_JSON_MODE: u32 = 0o644;
+const UBLK_JSON_MODE: u32 = 0o600;
+
+// ---- Safe pool / member name validation ----------------------------------
+
+/// Validate a pool or member name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`
+/// (Design 02 §2.5).
+///
+/// Rejects empty names, names longer than 63 characters, leading `.`, `-`, or
+/// `_`, path separators (`/`), `..`, NUL bytes, whitespace, and non-ASCII
+/// characters.
+pub fn validate_safe_name(name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "name must not be empty");
+    ensure!(
+        name.len() <= 63,
+        "name {:?} exceeds maximum length of 63 characters",
+        name
+    );
+
+    let bytes = name.as_bytes();
+    ensure!(
+        bytes[0].is_ascii_alphanumeric(),
+        "name {:?} must start with an ASCII alphanumeric character [A-Za-z0-9]",
+        name
+    );
+    for &b in &bytes[1..] {
+        ensure!(
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'),
+            "name {:?} contains disallowed byte {:#04x} (allowed: [A-Za-z0-9._-])",
+            name,
+            b
+        );
+    }
+    ensure!(
+        !name.contains(".."),
+        "name {:?} must not contain '..'",
+        name
+    );
+    Ok(())
+}
+
+// ---- Standardized runtime directory paths --------------------------------
+
+fn resolve_run_dir_inner(override_dir: Option<&Path>, env_val: Option<OsString>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(val) = env_val
+        && !val.is_empty()
+    {
+        return PathBuf::from(val);
+    }
+    PathBuf::from(DEFAULT_RUN_DIR)
+}
+
+/// Resolve the runtime base directory with precedence:
+/// `override_dir` -> `$FERRAID_RUN_DIR` -> [`DEFAULT_RUN_DIR`].
+pub fn resolve_run_dir(override_dir: Option<&Path>) -> PathBuf {
+    resolve_run_dir_inner(override_dir, std::env::var_os(FERRAID_RUN_DIR_ENV))
+}
+
+/// `<run_dir>/pools`
+pub fn pools_run_dir(run_dir: &Path) -> PathBuf {
+    run_dir.join(POOLS_SUBDIR)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>`
+pub fn pool_run_dir(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pools_run_dir(run_dir).join(pool_guid.to_hex())
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/pool.sock`
+pub fn pool_sock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(POOL_SOCK_FILENAME)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/pool.lock`
+pub fn pool_lock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(POOL_LOCK_FILENAME)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/meta.json`
+pub fn meta_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(META_JSON_FILENAME)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/ublk.json`
+pub fn ublk_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(UBLK_JSON_FILENAME)
+}
+
+/// `<run_dir>/admin.sock`
+pub fn admin_sock_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(ADMIN_SOCK_FILENAME)
+}
+
+// ---- Atomic runtime metadata & ublk recovery schemas ---------------------
+
+/// Atomic runtime identity & liveness metadata stored in
+/// `/run/ferraid/pools/<pool_guid>/meta.json` (`0644`, Design 02 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeMeta {
+    pub pool_guid: String,
+    pub pool_name: String,
+    pub pid: u32,
+    pub boot_id: u64,
+    pub protocol_version: u32,
+    pub started_at_unix: u64,
+}
+
+/// One vdev entry recorded in [`UblkRecoveryTable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UblkDeviceEntry {
+    pub member_guid: String,
+    pub name: String,
+    pub dev_id: i32,
+    pub size_bytes: u64,
+}
+
+/// Atomic `ublk` device table stored in
+/// `/run/ferraid/pools/<pool_guid>/ublk.json` (`0600`, Design 02 §2.2 & §2.4)
+/// to support `UBLK_F_USER_RECOVERY` across worker restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UblkRecoveryTable {
+    pub schema_version: u32,
+    pub pool_guid: String,
+    pub recovery_reissue: bool,
+    pub devices: Vec<UblkDeviceEntry>,
+}
+
+/// Atomically write `meta.json` (`0644`) via
+/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+pub fn write_runtime_meta(path: &Path, meta: &RuntimeMeta) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(meta).context("serialize RuntimeMeta")?;
+    bytes.push(b'\n');
+    atomic_write_file(path, &bytes, META_JSON_MODE)
+        .with_context(|| format!("write runtime meta {}", path.display()))
+}
+
+/// Read `meta.json`. Returns `Ok(None)` if the file does not exist.
+pub fn read_runtime_meta(path: &Path) -> Result<Option<RuntimeMeta>> {
+    let data = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let meta = serde_json::from_slice(&data)
+        .with_context(|| format!("parse RuntimeMeta JSON {}", path.display()))?;
+    Ok(Some(meta))
+}
+
+/// Remove `meta.json` if present and fsync its parent directory.
+pub fn remove_runtime_meta(path: &Path) -> Result<()> {
+    remove_file_and_fsync_parent(path)
+}
+
+/// Atomically write `ublk.json` (`0600`) via
+/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+pub fn write_ublk_table(path: &Path, table: &UblkRecoveryTable) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(table).context("serialize UblkRecoveryTable")?;
+    bytes.push(b'\n');
+    atomic_write_file(path, &bytes, UBLK_JSON_MODE)
+        .with_context(|| format!("write ublk table {}", path.display()))
+}
+
+/// Read `ublk.json`. Returns `Ok(None)` if the file does not exist.
+pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
+    let data = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let table = serde_json::from_slice(&data)
+        .with_context(|| format!("parse UblkRecoveryTable JSON {}", path.display()))?;
+    Ok(Some(table))
+}
+
+/// Remove `ublk.json` if present and fsync its parent directory.
+pub fn remove_ublk_table(path: &Path) -> Result<()> {
+    remove_file_and_fsync_parent(path)
+}
+
+/// Scan `<run_dir>/pools/*/meta.json` and return every valid
+/// `(pool_run_dir, RuntimeMeta)` sorted deterministically by directory path.
+///
+/// Missing `<run_dir>/pools` returns `Ok(Vec::new())`. Corrupt or unreadable
+/// entries are logged and skipped so one bad directory never blocks listing
+/// other live pools.
+pub fn scan_runtime_pools(run_dir: &Path) -> Result<Vec<(PathBuf, RuntimeMeta)>> {
+    let base = pools_run_dir(run_dir);
+    let entries = match fs::read_dir(&base) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read_dir {}", base.display())),
+    };
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(de) = entry else { continue };
+        let path = de.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+
+    let mut out = Vec::new();
+    for dir in dirs {
+        let meta_path = dir.join(META_JSON_FILENAME);
+        match read_runtime_meta(&meta_path) {
+            Ok(Some(meta)) => out.push((dir, meta)),
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "skipping unreadable runtime metadata {}: {e:#}",
+                    meta_path.display()
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---- Deadlock-free PoolLockGuard -----------------------------------------
+
+/// Structured error returned when `flock(LOCK_EX | LOCK_NB)` encounters
+/// contention on `pool.lock` or a member device fd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolLockedError {
+    pub path: PathBuf,
+    pub holder_pid: Option<u32>,
+}
+
+impl fmt::Display for PoolLockedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.holder_pid {
+            Some(pid) => write!(
+                f,
+                "pool or device is already locked: {} (held by pid {pid})",
+                self.path.display()
+            ),
+            None => write!(
+                f,
+                "pool or device is already locked: {}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PoolLockedError {}
+
+struct PendingMemberLock {
+    path: PathBuf,
+    file: File,
+    is_block: bool,
+    st_rdev: u64,
+    st_dev: u64,
+    st_ino: u64,
+}
+
+impl PendingMemberLock {
+    fn sort_key(&self) -> (bool, u64, u64, u64) {
+        (self.is_block, self.st_rdev, self.st_dev, self.st_ino)
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        (self.is_block && other.is_block && self.st_rdev == other.st_rdev)
+            || (self.st_dev == other.st_dev && self.st_ino == other.st_ino)
+    }
+}
+
+/// RAII guard holding exclusive non-blocking kernel `flock(2)` locks on
+/// `pool.lock` (optional) and every target member device in deadlock-free
+/// ascending `(is_block, st_rdev, st_dev, st_ino)` order (Design 02 §2.5).
+///
+/// Dropping the guard closes all file descriptors and atomically releases all
+/// kernel locks.
+#[derive(Debug)]
+pub struct PoolLockGuard {
+    pool_lock_path: Option<PathBuf>,
+    _pool_lock: Option<File>,
+    member_paths: Vec<PathBuf>,
+    _member_locks: Vec<File>,
+}
+
+impl PoolLockGuard {
+    /// Acquire `pool.lock` (when `Some`) followed by exclusive `flock` on every
+    /// unique underlying target in `member_paths` in strictly ascending
+    /// `(is_block, st_rdev, st_dev, st_ino)` order.
+    ///
+    /// If any lock fails with `EWOULDBLOCK`, all previously acquired fds are
+    /// dropped immediately before returning [`PoolLockedError`].
+    pub fn acquire(pool_lock_path: Option<&Path>, member_paths: &[PathBuf]) -> Result<Self> {
+        let mut acquired_pool_lock: Option<File> = None;
+        let acquired_pool_lock_path = pool_lock_path.map(Path::to_path_buf);
+
+        // 1. Acquire `pool.lock` first (when requested).
+        if let Some(lock_path) = pool_lock_path {
+            if let Some(parent) = lock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_dir_mode(parent, RUN_DIR_MODE)
+                    .with_context(|| format!("create pool lock parent {}", parent.display()))?;
+            }
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(POOL_LOCK_MODE)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(lock_path)
+                .with_context(|| format!("open pool lock {}", lock_path.display()))?;
+
+            match try_flock_ex_nb(&lock_file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let holder_pid = lock_path
+                        .parent()
+                        .map(|dir| dir.join(META_JSON_FILENAME))
+                        .and_then(|meta_path| read_runtime_meta(&meta_path).ok().flatten())
+                        .map(|meta| meta.pid);
+                    return Err(PoolLockedError {
+                        path: lock_path.to_path_buf(),
+                        holder_pid,
+                    }
+                    .into());
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("flock(LOCK_EX) {}", lock_path.display()));
+                }
+            }
+
+            // Enforce 0600 only after we own the exclusive lock.
+            fchmod_fd(lock_file.as_raw_fd(), POOL_LOCK_MODE)
+                .with_context(|| format!("fchmod {}", lock_path.display()))?;
+            acquired_pool_lock = Some(lock_file);
+        }
+
+        // 2. Open each member target read-only, inspect fstat, deduplicate, and sort.
+        let mut pending: Vec<PendingMemberLock> = Vec::with_capacity(member_paths.len());
+        for path in member_paths {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(path)
+                .with_context(|| format!("open member device for lock {}", path.display()))?;
+            let st =
+                fstat_fd(file.as_raw_fd()).with_context(|| format!("fstat {}", path.display()))?;
+            let is_block = (st.st_mode & libc::S_IFMT) == libc::S_IFBLK;
+            pending.push(PendingMemberLock {
+                path: path.clone(),
+                file,
+                is_block,
+                st_rdev: st.st_rdev as u64,
+                st_dev: st.st_dev as u64,
+                st_ino: st.st_ino as u64,
+            });
+        }
+
+        pending.sort_by_key(PendingMemberLock::sort_key);
+        pending.dedup_by(|b, a| a.same_target(b));
+
+        // 3. Acquire member locks in strictly ascending order; drop all on any contention.
+        let mut locked_paths = Vec::with_capacity(pending.len());
+        let mut locked_files = Vec::with_capacity(pending.len());
+        for entry in pending {
+            match try_flock_ex_nb(&entry.file) {
+                Ok(()) => {
+                    locked_paths.push(entry.path);
+                    locked_files.push(entry.file);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Explicit drop releases all already-held locks immediately.
+                    drop(locked_files);
+                    drop(acquired_pool_lock);
+                    return Err(PoolLockedError {
+                        path: entry.path,
+                        holder_pid: None,
+                    }
+                    .into());
+                }
+                Err(e) => {
+                    drop(locked_files);
+                    drop(acquired_pool_lock);
+                    return Err(e)
+                        .with_context(|| format!("flock(LOCK_EX) {}", entry.path.display()));
+                }
+            }
+        }
+
+        Ok(Self {
+            pool_lock_path: acquired_pool_lock_path,
+            _pool_lock: acquired_pool_lock,
+            member_paths: locked_paths,
+            _member_locks: locked_files,
+        })
+    }
+
+    /// Explicitly release all held locks.
+    pub fn release(self) {
+        drop(self);
+    }
+
+    /// Path to `pool.lock` if one was acquired by this guard.
+    pub fn pool_lock_path(&self) -> Option<&Path> {
+        self.pool_lock_path.as_deref()
+    }
+
+    /// Deduplicated member paths currently locked, in acquisition order.
+    pub fn locked_member_paths(&self) -> &[PathBuf] {
+        &self.member_paths
+    }
+
+    /// Number of unique member targets locked by this guard.
+    pub fn locked_member_count(&self) -> usize {
+        self._member_locks.len()
+    }
+}
+
+fn try_flock_ex_nb(file: &File) -> io::Result<()> {
+    loop {
+        // Safety: `file.as_raw_fd()` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // Safety: `fd` is open and `st` is valid for writes.
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+// ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------
+
+/// Compute `<base_dir>/<pool_name>/<member_name>` after validating both names.
+pub fn member_symlink_path(base_dir: &Path, pool_name: &str, member_name: &str) -> Result<PathBuf> {
+    validate_safe_name(pool_name).context("invalid pool name for symlink")?;
+    validate_safe_name(member_name).context("invalid member name for symlink")?;
+    Ok(base_dir.join(pool_name).join(member_name))
+}
+
+/// Atomically create or replace `<base_dir>/<pool_name>/<member_name>` pointing
+/// to `target_bdev` via `symlink(.tmp.<pid>) -> rename`.
+pub fn ensure_member_symlink(
+    base_dir: &Path,
+    pool_name: &str,
+    member_name: &str,
+    target_bdev: &Path,
+) -> Result<PathBuf> {
+    validate_safe_name(pool_name).context("invalid pool name for symlink")?;
+    validate_safe_name(member_name).context("invalid member name for symlink")?;
+
+    let pool_dir = base_dir.join(pool_name);
+    ensure_dir_mode(&pool_dir, RUN_DIR_MODE)
+        .with_context(|| format!("create symlink dir {}", pool_dir.display()))?;
+
+    let final_path = pool_dir.join(member_name);
+    let tmp_path = pool_dir.join(format!(".{member_name}.tmp.{}", std::process::id()));
+
+    match fs::remove_file(&tmp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("clean stale temp symlink {}", tmp_path.display()));
+        }
+    }
+
+    symlink(target_bdev, &tmp_path).with_context(|| {
+        format!(
+            "create temp symlink {} -> {}",
+            tmp_path.display(),
+            target_bdev.display()
+        )
+    })?;
+
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "rename symlink {} -> {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        });
+    }
+
+    best_effort_fsync_dir(&pool_dir);
+    Ok(final_path)
+}
+
+/// Atomically rotate `<base_dir>/<old_pool_name>` to `<base_dir>/<new_pool_name>`.
+///
+/// If `<base_dir>/<old_pool_name>` does not exist, succeeds as a no-op.
+pub fn rotate_pool_symlinks(
+    base_dir: &Path,
+    old_pool_name: &str,
+    new_pool_name: &str,
+) -> Result<PathBuf> {
+    validate_safe_name(old_pool_name).context("invalid old pool name for symlink rotation")?;
+    validate_safe_name(new_pool_name).context("invalid new pool name for symlink rotation")?;
+
+    let old_dir = base_dir.join(old_pool_name);
+    let new_dir = base_dir.join(new_pool_name);
+    if old_pool_name == new_pool_name {
+        return Ok(new_dir);
+    }
+
+    match fs::symlink_metadata(&old_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(new_dir),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", old_dir.display())),
+    }
+
+    fs::rename(&old_dir, &new_dir).with_context(|| {
+        format!(
+            "rotate pool symlinks {} -> {}",
+            old_dir.display(),
+            new_dir.display()
+        )
+    })?;
+    best_effort_fsync_dir(base_dir);
+    Ok(new_dir)
+}
+
+/// Remove a single member symlink `<base_dir>/<pool_name>/<member_name>` if present.
+pub fn remove_member_symlink(base_dir: &Path, pool_name: &str, member_name: &str) -> Result<()> {
+    let link_path = member_symlink_path(base_dir, pool_name, member_name)?;
+    match fs::remove_file(&link_path) {
+        Ok(()) => {
+            if let Some(parent) = link_path.parent() {
+                best_effort_fsync_dir(parent);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove symlink {}", link_path.display())),
+    }
+}
+
+/// Remove all member symlinks under `<base_dir>/<pool_name>` and remove the
+/// `<pool_name>` directory itself. No-op if already absent.
+pub fn remove_pool_symlinks(base_dir: &Path, pool_name: &str) -> Result<()> {
+    validate_safe_name(pool_name).context("invalid pool name for symlink removal")?;
+    let pool_dir = base_dir.join(pool_name);
+    let entries = match fs::read_dir(&pool_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read_dir {}", pool_dir.display())),
+    };
+
+    for entry in entries {
+        let entry = entry.with_context(|| format!("iterate {}", pool_dir.display()))?;
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+
+    match fs::remove_dir(&pool_dir) {
+        Ok(()) => {
+            best_effort_fsync_dir(base_dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove_dir {}", pool_dir.display())),
+    }
+}
+
+/// Default-directory wrapper around [`ensure_member_symlink`] using
+/// [`DEFAULT_BY_FERRAID_DIR`].
+pub fn ensure_default_member_symlink(
+    pool_name: &str,
+    member_name: &str,
+    target_bdev: &Path,
+) -> Result<PathBuf> {
+    ensure_member_symlink(
+        Path::new(DEFAULT_BY_FERRAID_DIR),
+        pool_name,
+        member_name,
+        target_bdev,
+    )
+}
+
+/// Default-directory wrapper around [`rotate_pool_symlinks`] using
+/// [`DEFAULT_BY_FERRAID_DIR`].
+pub fn rotate_default_pool_symlinks(old_pool_name: &str, new_pool_name: &str) -> Result<PathBuf> {
+    rotate_pool_symlinks(
+        Path::new(DEFAULT_BY_FERRAID_DIR),
+        old_pool_name,
+        new_pool_name,
+    )
+}
+
+/// Default-directory wrapper around [`remove_member_symlink`] using
+/// [`DEFAULT_BY_FERRAID_DIR`].
+pub fn remove_default_member_symlink(pool_name: &str, member_name: &str) -> Result<()> {
+    remove_member_symlink(Path::new(DEFAULT_BY_FERRAID_DIR), pool_name, member_name)
+}
+
+/// Default-directory wrapper around [`remove_pool_symlinks`] using
+/// [`DEFAULT_BY_FERRAID_DIR`].
+pub fn remove_default_pool_symlinks(pool_name: &str) -> Result<()> {
+    remove_pool_symlinks(Path::new(DEFAULT_BY_FERRAID_DIR), pool_name)
+}
+
+// ---- Pure-Rust sd_notify client ------------------------------------------
+
+fn sanitize_status_line(status: &str) -> String {
+    status
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect()
+}
+
+/// Send an arbitrary `sd_notify(3)` state payload to `socket_addr` (filesystem
+/// `/...` path or Linux abstract `@...` socket).
+///
+/// Returns `Ok(false)` silently when `socket_addr` is `None` or empty.
+pub fn sd_notify_to(socket_addr: Option<&OsStr>, state: &str) -> Result<bool> {
+    let Some(raw_addr) = socket_addr else {
+        return Ok(false);
+    };
+    let addr_bytes = raw_addr.as_bytes();
+    if addr_bytes.is_empty() {
+        return Ok(false);
+    }
+
+    let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let max_path = sun.sun_path.len();
+
+    let addrlen: usize = match addr_bytes[0] {
+        b'@' => {
+            let name = &addr_bytes[1..];
+            ensure!(
+                !name.is_empty(),
+                "NOTIFY_SOCKET abstract socket name is empty"
+            );
+            ensure!(
+                name.len() < max_path,
+                "NOTIFY_SOCKET abstract socket name exceeds sun_path capacity ({} >= {})",
+                name.len(),
+                max_path
+            );
+            sun.sun_path[0] = 0;
+            for (dst, &src) in sun.sun_path[1..1 + name.len()].iter_mut().zip(name) {
+                *dst = src as libc::c_char;
+            }
+            sun_path_offset + 1 + name.len()
+        }
+        b'/' => {
+            ensure!(
+                !addr_bytes.contains(&0),
+                "NOTIFY_SOCKET filesystem path contains interior NUL"
+            );
+            ensure!(
+                addr_bytes.len() < max_path,
+                "NOTIFY_SOCKET filesystem path exceeds sun_path capacity ({} >= {})",
+                addr_bytes.len(),
+                max_path
+            );
+            for (dst, &src) in sun.sun_path[..addr_bytes.len()].iter_mut().zip(addr_bytes) {
+                *dst = src as libc::c_char;
+            }
+            sun.sun_path[addr_bytes.len()] = 0;
+            sun_path_offset + addr_bytes.len() + 1
+        }
+        _ => {
+            bail!(
+                "invalid NOTIFY_SOCKET {:?}: must start with '/' or '@'",
+                raw_addr
+            );
+        }
+    };
+
+    // Safety: standard Linux AF_UNIX SOCK_DGRAM socket creation.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error()).context("socket(AF_UNIX, SOCK_DGRAM)");
+    }
+    // Safety: `raw_fd` is a newly created, valid file descriptor owned by us.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let payload = state.as_bytes();
+    // Safety: `sock` is valid, `payload` and `sun` are valid for the duration of sendto.
+    let sent = unsafe {
+        libc::sendto(
+            sock.as_raw_fd(),
+            payload.as_ptr().cast(),
+            payload.len(),
+            libc::MSG_NOSIGNAL,
+            (&sun as *const libc::sockaddr_un).cast(),
+            addrlen as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("sendto NOTIFY_SOCKET {:?}", raw_addr));
+    }
+    ensure!(
+        sent as usize == payload.len(),
+        "short sendto on NOTIFY_SOCKET: sent {sent} of {} bytes",
+        payload.len()
+    );
+    Ok(true)
+}
+
+/// Send an arbitrary `sd_notify(3)` state payload using `$NOTIFY_SOCKET`.
+/// Returns `Ok(false)` silently when `$NOTIFY_SOCKET` is unset.
+pub fn sd_notify(state: &str) -> Result<bool> {
+    let sock = std::env::var_os(NOTIFY_SOCKET_ENV);
+    sd_notify_to(sock.as_deref(), state)
+}
+
+/// Notify systemd with `STATUS=<status>`.
+pub fn sd_notify_status(status: &str) -> Result<bool> {
+    let clean = sanitize_status_line(status);
+    sd_notify(&format!("STATUS={clean}"))
+}
+
+/// Notify systemd with `READY=1` (and `STATUS=<status>` if non-empty).
+pub fn sd_notify_ready(status: &str) -> Result<bool> {
+    if status.is_empty() {
+        sd_notify("READY=1")
+    } else {
+        let clean = sanitize_status_line(status);
+        sd_notify(&format!("READY=1\nSTATUS={clean}"))
+    }
+}
+
+/// Notify systemd with `WATCHDOG=1`.
+pub fn sd_notify_watchdog() -> Result<bool> {
+    sd_notify("WATCHDOG=1")
+}
+
+/// Notify systemd with `STOPPING=1` (and `STATUS=<status>` if non-empty).
+pub fn sd_notify_stopping(status: &str) -> Result<bool> {
+    if status.is_empty() {
+        sd_notify("STOPPING=1")
+    } else {
+        let clean = sanitize_status_line(status);
+        sd_notify(&format!("STOPPING=1\nSTATUS={clean}"))
+    }
+}
+
+// ---- Low-level POSIX atomic file & directory helpers ---------------------
+
+fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
+    let existed = dir.exists();
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    if !existed {
+        best_effort_fsync_dir(dir);
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            best_effort_fsync_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+fn fchmod_fd(fd: libc::c_int, mode: u32) -> io::Result<()> {
+    // Safety: `fd` is a valid open file descriptor.
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    let f = File::open(dir)?;
+    f.sync_all()
+}
+
+fn best_effort_fsync_dir(dir: &Path) {
+    let _ = fsync_dir(dir);
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("path has no parent directory: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid filename: {}", path.display()))?;
+
+    ensure_dir_mode(parent, RUN_DIR_MODE)
+        .with_context(|| format!("create parent dir {}", parent.display()))?;
+
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_res: io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&tmp_path)?;
+        // Explicit fchmod overrides any restrictive process umask.
+        fchmod_fd(file.as_raw_fd(), mode)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("write temp file {}", tmp_path.display()));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+    }
+
+    fsync_dir(parent).with_context(|| format!("fsync dir {}", parent.display()))?;
+    Ok(())
+}
+
+fn remove_file_and_fsync_parent(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                best_effort_fsync_dir(parent);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TmpDir {
+        path: PathBuf,
+    }
+
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ferraid_pl_{}_{}_{tag}",
+                std::process::id(),
+                id
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_guid(seed: u8) -> Guid {
+        let mut b = [0u8; 32];
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = seed.wrapping_mul(17).wrapping_add(i as u8);
+        }
+        Guid(b)
+    }
+
+    #[test]
+    fn validate_safe_name_accepts_and_rejects_boundary_cases() {
+        // Valid names: 1 char, 63 chars, mixed alnum + ._-
+        assert!(validate_safe_name("a").is_ok());
+        assert!(validate_safe_name("0").is_ok());
+        assert!(validate_safe_name("tank").is_ok());
+        assert!(validate_safe_name("Pool_01-prod.v2").is_ok());
+        let max_len = "a".repeat(63);
+        assert!(validate_safe_name(&max_len).is_ok());
+
+        // Invalid names
+        let too_long = "a".repeat(64);
+        for bad in [
+            "",
+            &too_long,
+            ".hidden",
+            "-leading-dash",
+            "_leading_under",
+            ".",
+            "..",
+            "a..b",
+            "foo/bar",
+            "../escape",
+            "has space",
+            "has\ttab",
+            "has\nnewline",
+            "has\0nul",
+            "café",
+            "tank:1",
+        ] {
+            assert!(
+                validate_safe_name(bad).is_err(),
+                "expected {:?} to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn standardized_paths_and_run_dir_precedence() {
+        assert_eq!(
+            resolve_run_dir_inner(Some(Path::new("/custom/run")), Some("/env/run".into())),
+            PathBuf::from("/custom/run")
+        );
+        assert_eq!(
+            resolve_run_dir_inner(None, Some("/env/run".into())),
+            PathBuf::from("/env/run")
+        );
+        assert_eq!(
+            resolve_run_dir_inner(None, Some("".into())),
+            PathBuf::from(DEFAULT_RUN_DIR)
+        );
+        assert_eq!(
+            resolve_run_dir_inner(None, None),
+            PathBuf::from(DEFAULT_RUN_DIR)
+        );
+
+        {
+            let _env_guard = ENV_LOCK.lock().unwrap();
+            // Safety: serialized by ENV_LOCK across all tests in this module.
+            unsafe { std::env::set_var(FERRAID_RUN_DIR_ENV, "/tmp/ferraid-env-test") };
+            assert_eq!(
+                resolve_run_dir(None),
+                PathBuf::from("/tmp/ferraid-env-test")
+            );
+            assert_eq!(
+                resolve_run_dir(Some(Path::new("/tmp/override"))),
+                PathBuf::from("/tmp/override")
+            );
+            unsafe { std::env::remove_var(FERRAID_RUN_DIR_ENV) };
+            assert_eq!(resolve_run_dir(None), PathBuf::from(DEFAULT_RUN_DIR));
+        }
+
+        let run = Path::new("/run/ferraid");
+        let g = test_guid(3);
+        let hex = g.to_hex();
+        assert_eq!(pools_run_dir(run), PathBuf::from("/run/ferraid/pools"));
+        assert_eq!(
+            pool_run_dir(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}"))
+        );
+        assert_eq!(
+            pool_sock_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/pool.sock"))
+        );
+        assert_eq!(
+            pool_lock_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/pool.lock"))
+        );
+        assert_eq!(
+            meta_json_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/meta.json"))
+        );
+        assert_eq!(
+            ublk_json_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/ublk.json"))
+        );
+        assert_eq!(
+            admin_sock_path(run),
+            PathBuf::from("/run/ferraid/admin.sock")
+        );
+    }
+
+    #[test]
+    fn atomic_runtime_meta_and_ublk_table_roundtrip_permissions_and_scan() {
+        let tmp = TmpDir::new("schemas");
+        let g1 = test_guid(1);
+        let g2 = test_guid(2);
+
+        // Missing files return Ok(None) and empty scan.
+        assert_eq!(
+            read_runtime_meta(&meta_json_path(&tmp.path, g1)).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_ublk_table(&ublk_json_path(&tmp.path, g1)).unwrap(),
+            None
+        );
+        assert!(scan_runtime_pools(&tmp.path).unwrap().is_empty());
+
+        let m1 = RuntimeMeta {
+            pool_guid: g1.to_hex(),
+            pool_name: "tank".into(),
+            pid: 4120,
+            boot_id: 1734087325001,
+            protocol_version: 2,
+            started_at_unix: 1734087325,
+        };
+        let m2 = RuntimeMeta {
+            pool_guid: g2.to_hex(),
+            pool_name: "media".into(),
+            pid: 5204,
+            boot_id: 1734087329002,
+            protocol_version: 2,
+            started_at_unix: 1734087329,
+        };
+
+        let m1_path = meta_json_path(&tmp.path, g1);
+        write_runtime_meta(&m1_path, &m1).unwrap();
+        write_runtime_meta(&meta_json_path(&tmp.path, g2), &m2).unwrap();
+
+        assert_eq!(read_runtime_meta(&m1_path).unwrap(), Some(m1.clone()));
+        let mode_meta = fs::metadata(&m1_path).unwrap().mode() & 0o777;
+        assert_eq!(mode_meta, 0o644);
+
+        // Write a corrupt sibling pool dir and verify scan skips it without failing.
+        let bad_dir = pools_run_dir(&tmp.path).join("zzzz_corrupt");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(META_JSON_FILENAME), b"{ not json").unwrap();
+
+        let scanned = scan_runtime_pools(&tmp.path).unwrap();
+        assert_eq!(scanned.len(), 2);
+        let names: Vec<&str> = scanned.iter().map(|(_, m)| m.pool_name.as_str()).collect();
+        assert!(names.contains(&"tank"));
+        assert!(names.contains(&"media"));
+
+        // UblkRecoveryTable atomic write, mode 0600, overwrite, and remove.
+        let ublk_path = ublk_json_path(&tmp.path, g1);
+        let table = UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: g1.to_hex(),
+            recovery_reissue: true,
+            devices: vec![
+                UblkDeviceEntry {
+                    member_guid: test_guid(10).to_hex(),
+                    name: "d0".into(),
+                    dev_id: 0,
+                    size_bytes: 4_000_787_030_016,
+                },
+                UblkDeviceEntry {
+                    member_guid: test_guid(11).to_hex(),
+                    name: "d1".into(),
+                    dev_id: 1,
+                    size_bytes: 4_000_787_030_016,
+                },
+            ],
+        };
+        write_ublk_table(&ublk_path, &table).unwrap();
+        assert_eq!(read_ublk_table(&ublk_path).unwrap(), Some(table));
+        let mode_ublk = fs::metadata(&ublk_path).unwrap().mode() & 0o777;
+        assert_eq!(mode_ublk, 0o600);
+
+        remove_runtime_meta(&m1_path).unwrap();
+        assert_eq!(read_runtime_meta(&m1_path).unwrap(), None);
+        remove_runtime_meta(&m1_path).unwrap(); // idempotent
+
+        remove_ublk_table(&ublk_path).unwrap();
+        assert_eq!(read_ublk_table(&ublk_path).unwrap(), None);
+        remove_ublk_table(&ublk_path).unwrap(); // idempotent
+    }
+
+    #[test]
+    fn pool_lock_guard_contention_holder_pid_dedup_and_rollback_on_failure() {
+        let tmp = TmpDir::new("locks");
+        let g = test_guid(7);
+        let lock_path = pool_lock_path(&tmp.path, g);
+        let meta_path = meta_json_path(&tmp.path, g);
+
+        let d0 = tmp.path.join("d0.img");
+        let d1 = tmp.path.join("d1.img");
+        let d2 = tmp.path.join("d2.img");
+        fs::write(&d0, b"disk0").unwrap();
+        fs::write(&d1, b"disk1").unwrap();
+        fs::write(&d2, b"disk2").unwrap();
+
+        // Symlink alias to d0 must deduplicate cleanly without self-deadlocking.
+        let d0_alias = tmp.path.join("d0_alias.img");
+        symlink(&d0, &d0_alias).unwrap();
+
+        // Write sibling meta.json to test best-effort holder_pid lookup on pool.lock contention.
+        write_runtime_meta(
+            &meta_path,
+            &RuntimeMeta {
+                pool_guid: g.to_hex(),
+                pool_name: "tank".into(),
+                pid: 4242,
+                boot_id: 99,
+                protocol_version: 2,
+                started_at_unix: 1000,
+            },
+        )
+        .unwrap();
+
+        // 1. Acquire lock on pool.lock + d2, d0, d0_alias (duplicate alias + unsorted order).
+        let guard = PoolLockGuard::acquire(
+            Some(&lock_path),
+            &[d2.clone(), d0.clone(), d0_alias.clone()],
+        )
+        .expect("initial lock acquisition");
+        assert_eq!(guard.locked_member_count(), 2);
+        assert_eq!(guard.pool_lock_path(), Some(lock_path.as_path()));
+        let mode_lock = fs::metadata(&lock_path).unwrap().mode() & 0o777;
+        assert_eq!(mode_lock, 0o600);
+
+        // 2. Second contender on pool.lock fails with PoolLockedError and holder_pid = Some(4242).
+        let err = PoolLockGuard::acquire(Some(&lock_path), std::slice::from_ref(&d1)).unwrap_err();
+        let locked = err
+            .downcast_ref::<PoolLockedError>()
+            .expect("expected PoolLockedError");
+        assert_eq!(locked.path, lock_path);
+        assert_eq!(locked.holder_pid, Some(4242));
+
+        // 3. Alternate run-dir contender (None pool_lock_path) touching d0 fails on member flock!
+        let err_alt = PoolLockGuard::acquire(None, &[d1.clone(), d0_alias.clone()]).unwrap_err();
+        let locked_alt = err_alt
+            .downcast_ref::<PoolLockedError>()
+            .expect("expected PoolLockedError on member");
+        assert_eq!(locked_alt.holder_pid, None);
+
+        // Release first guard and test partial-acquisition rollback on sorted member failure.
+        guard.release();
+
+        // Sort d0, d1, d2 by (st_dev, st_ino) to pick the strictly highest-sorted disk.
+        let mut by_ino: Vec<(u64, u64, PathBuf)> = [&d0, &d1, &d2]
+            .into_iter()
+            .map(|p| {
+                let m = fs::metadata(p).unwrap();
+                (m.dev(), m.ino(), p.clone())
+            })
+            .collect();
+        by_ino.sort();
+        let lowest = by_ino[0].2.clone();
+        let highest = by_ino[2].2.clone();
+
+        // Hold an external lock ONLY on `highest`.
+        let holder = PoolLockGuard::acquire(None, std::slice::from_ref(&highest)).unwrap();
+
+        // Attempt to acquire `pool.lock` + `[highest, lowest]`:
+        // `pool.lock` succeeds, `lowest` sorts first and succeeds, then `highest` fails with EWOULDBLOCK.
+        let err_rollback =
+            PoolLockGuard::acquire(Some(&lock_path), &[highest.clone(), lowest.clone()])
+                .unwrap_err();
+        let locked_rb = err_rollback
+            .downcast_ref::<PoolLockedError>()
+            .expect("expected PoolLockedError on highest");
+        assert_eq!(locked_rb.path, highest);
+
+        // Verify rollback: BOTH `pool.lock` AND `lowest` must be unlocked immediately!
+        let verify_released =
+            PoolLockGuard::acquire(Some(&lock_path), std::slice::from_ref(&lowest))
+                .expect("pool.lock and lowest must have been released on partial lock failure");
+        verify_released.release();
+        holder.release();
+
+        // Empty acquisition (no pool.lock, no members) succeeds cleanly.
+        let empty = PoolLockGuard::acquire(None, &[]).unwrap();
+        assert_eq!(empty.locked_member_count(), 0);
+        assert_eq!(empty.pool_lock_path(), None);
+        assert!(empty.locked_member_paths().is_empty());
+        empty.release();
+    }
+
+    #[test]
+    fn by_ferraid_symlink_create_replace_rotate_and_remove() {
+        let tmp = TmpDir::new("symlinks");
+        let base = tmp.path.join("by-ferraid");
+
+        // Reject unsafe names.
+        assert!(ensure_member_symlink(&base, "../bad", "d0", Path::new("/dev/ublkb0")).is_err());
+        assert!(
+            ensure_member_symlink(&base, "tank", "bad/name", Path::new("/dev/ublkb0")).is_err()
+        );
+
+        let link_d0 = ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb0")).unwrap();
+        let link_d1 = ensure_member_symlink(&base, "tank", "d1", Path::new("/dev/ublkb1")).unwrap();
+        assert_eq!(
+            fs::read_link(&link_d0).unwrap(),
+            PathBuf::from("/dev/ublkb0")
+        );
+        assert_eq!(
+            fs::read_link(&link_d1).unwrap(),
+            PathBuf::from("/dev/ublkb1")
+        );
+
+        // Atomic overwrite of an existing symlink.
+        ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb9")).unwrap();
+        assert_eq!(
+            fs::read_link(&link_d0).unwrap(),
+            PathBuf::from("/dev/ublkb9")
+        );
+
+        // Rotate pool directory tank -> vault.
+        let rotated_dir = rotate_pool_symlinks(&base, "tank", "vault").unwrap();
+        assert_eq!(rotated_dir, base.join("vault"));
+        assert!(!base.join("tank").exists());
+        assert_eq!(
+            fs::read_link(rotated_dir.join("d0")).unwrap(),
+            PathBuf::from("/dev/ublkb9")
+        );
+        assert_eq!(
+            fs::read_link(rotated_dir.join("d1")).unwrap(),
+            PathBuf::from("/dev/ublkb1")
+        );
+
+        // Remove single member symlink, then remove entire pool symlink dir.
+        remove_member_symlink(&base, "vault", "d1").unwrap();
+        assert!(fs::symlink_metadata(rotated_dir.join("d1")).is_err());
+        assert!(fs::symlink_metadata(rotated_dir.join("d0")).is_ok());
+
+        remove_pool_symlinks(&base, "vault").unwrap();
+        assert!(!rotated_dir.exists());
+        // Idempotent removal on absent pool.
+        remove_pool_symlinks(&base, "vault").unwrap();
+        rotate_pool_symlinks(&base, "nonexistent", "other").unwrap();
+    }
+
+    #[test]
+    fn sd_notify_unset_filesystem_socket_and_abstract_socket() {
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        // 1. Unset NOTIFY_SOCKET returns Ok(false) silently.
+        // Safety: serialized by ENV_LOCK across all tests in this module.
+        unsafe { std::env::remove_var(NOTIFY_SOCKET_ENV) };
+        assert!(!sd_notify_status("recovering").unwrap());
+        assert!(!sd_notify_ready("online").unwrap());
+        assert!(!sd_notify_watchdog().unwrap());
+        assert!(!sd_notify_stopping("draining").unwrap());
+
+        // 2. Filesystem UnixDatagram socket via $NOTIFY_SOCKET.
+        let tmp = TmpDir::new("sdnotify");
+        let sock_path = tmp.path.join("notify.sock");
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        unsafe { std::env::set_var(NOTIFY_SOCKET_ENV, &sock_path) };
+        let recv_msg = |srv: &UnixDatagram| -> String {
+            let mut buf = [0u8; 256];
+            let n = srv.recv(&mut buf).unwrap();
+            String::from_utf8(buf[..n].to_vec()).unwrap()
+        };
+
+        assert!(sd_notify_status("recovering\n1/4").unwrap());
+        assert_eq!(recv_msg(&server), "STATUS=recovering 1/4");
+
+        assert!(sd_notify_ready("pool tank online").unwrap());
+        assert_eq!(recv_msg(&server), "READY=1\nSTATUS=pool tank online");
+
+        assert!(sd_notify_ready("").unwrap());
+        assert_eq!(recv_msg(&server), "READY=1");
+
+        assert!(sd_notify_watchdog().unwrap());
+        assert_eq!(recv_msg(&server), "WATCHDOG=1");
+
+        assert!(sd_notify_stopping("draining ublk").unwrap());
+        assert_eq!(recv_msg(&server), "STOPPING=1\nSTATUS=draining ublk");
+
+        assert!(sd_notify_stopping("").unwrap());
+        assert_eq!(recv_msg(&server), "STOPPING=1");
+
+        // 3. Linux abstract namespace socket (@...).
+        use std::os::linux::net::SocketAddrExt;
+        let abstract_name = format!("ferraid-test-notify-{}", std::process::id());
+        let abs_addr =
+            std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+        let abs_server = UnixDatagram::bind_addr(&abs_addr).unwrap();
+        abs_server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let env_abstract = format!("@{abstract_name}");
+        unsafe { std::env::set_var(NOTIFY_SOCKET_ENV, &env_abstract) };
+        assert!(sd_notify_ready("abstract ok").unwrap());
+        assert_eq!(recv_msg(&abs_server), "READY=1\nSTATUS=abstract ok");
+
+        // 4. Malformed NOTIFY_SOCKET fails cleanly.
+        unsafe { std::env::set_var(NOTIFY_SOCKET_ENV, "relative/bad.sock") };
+        assert!(sd_notify_watchdog().is_err());
+
+        unsafe { std::env::remove_var(NOTIFY_SOCKET_ENV) };
+    }
+}

@@ -1,0 +1,4 @@
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="ublkb*", \
+  IMPORT{program}="/usr/bin/ferraid internal udev-link %k"
+ENV{ID_FERRAID_POOL}=="?*", ENV{ID_FERRAID_MEMBER}=="?*", \
+  SYMLINK+="disk/by-ferraid/$env{ID_FERRAID_POOL}/$env{ID_FERRAID_MEMBER}"
