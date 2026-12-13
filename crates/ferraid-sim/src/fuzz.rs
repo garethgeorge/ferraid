@@ -62,10 +62,16 @@ use ferraid_common::array::{ArrayCore, DiskHealth};
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
 use ferraid_common::dev_adapters::WindowedDev;
 use ferraid_common::disk_ref::DiskRef;
+use ferraid_common::intent::{
+    IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
+};
+use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_chacha::ChaCha8Rng;
 
+use crate::dev::MarkovFaultModel;
 use crate::exec::yield_now;
 use crate::testkit::{self, RigParams, SimRig, Wdev};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
@@ -77,9 +83,14 @@ pub struct FuzzConfig {
     /// Crash phases sample larger step cuts and more of them.
     pub adversarial: bool,
     /// Chaos mode: enables combined adversarial `chaos_phase` (transient fault
-    /// storms, concurrent `clear_idle` + scrub/rebuild, and cascaded failures)
-    /// and increases `clear_idle` / multi-victim sampling frequency.
+    /// storms, reordered power cuts, phantom/misdirected writes, straggler +
+    /// Markov storms, and chained cascades), `topology_phase`, extreme array
+    /// shapes, and increases `clear_idle` / multi-victim sampling frequency.
     pub chaos: bool,
+    /// Extreme array shapes (`N=1`, wide `N=10..=12` with multi-page intent
+    /// bitmaps, `P=4`, extreme ragged skew `>=8..16x`, sub-region tiny disks),
+    /// mixed `atomic_unit ∈ {512, 4096}`, and offline `topology_phase`.
+    pub shapes: bool,
 }
 
 impl FuzzConfig {
@@ -89,6 +100,7 @@ impl FuzzConfig {
             lanes_per_epoch: 10,
             adversarial: false,
             chaos: false,
+            shapes: false,
         }
     }
     pub fn default_cfg() -> Self {
@@ -97,6 +109,7 @@ impl FuzzConfig {
             lanes_per_epoch: 16,
             adversarial: false,
             chaos: false,
+            shapes: false,
         }
     }
     pub fn adversarial() -> Self {
@@ -105,6 +118,16 @@ impl FuzzConfig {
             lanes_per_epoch: 24,
             adversarial: true,
             chaos: false,
+            shapes: false,
+        }
+    }
+    pub fn shapes() -> Self {
+        Self {
+            phases: 8,
+            lanes_per_epoch: 16,
+            adversarial: true,
+            chaos: false,
+            shapes: true,
         }
     }
     pub fn chaos() -> Self {
@@ -113,6 +136,7 @@ impl FuzzConfig {
             lanes_per_epoch: 20,
             adversarial: true,
             chaos: true,
+            shapes: true,
         }
     }
 }
@@ -189,60 +213,588 @@ pub struct FuzzSummary {
     pub beyond_tolerance_recoveries: u32,
     /// Combined chaos phases run (`FuzzConfig::chaos()`).
     pub chaos_phases: u32,
+    // --- SimDev v2 physics & extreme shape liveness counters ---
+    /// Times `FaultAction::PhantomWrite` actually fired.
+    pub phantom_write_fires: u64,
+    /// Times `FaultAction::MisdirectedWrite` actually fired.
+    pub misdirected_write_fires: u64,
+    /// Adversarial `power_cut_reordered` chaos scenarios completed.
+    pub reordered_cache_cuts: u32,
+    /// Phantom/misdirected blast-radius scrub verification scenarios completed.
+    pub phantom_misdirected_scrubs: u32,
+    /// `MarkovFaultModel` transient error storm runs completed.
+    pub markov_storms: u32,
+    /// Asymmetric extreme straggler (`DelaySteps(40..=100)`) runs completed.
+    pub extreme_straggler_runs: u32,
+    /// Concurrent overlapping wide-lane runs completed.
+    pub overlapping_lane_runs: u32,
+    /// Multi-step chained failure cascades completed.
+    pub chained_cascades: u32,
+    /// Offline dynamic topology mutation phases run.
+    pub topology_phases: u32,
+    /// Topology `add_data_disk` mutations completed.
+    pub topo_add_data: u32,
+    /// Topology `add_data_disk` mutations that raised `pcover`.
+    pub topo_pcover_grew: u32,
+    /// Topology `remove_data_disk` mutations completed.
+    pub topo_remove_data: u32,
+    /// Topology `remove_parity_disk` mutations (with resync + degraded read) completed.
+    pub topo_remove_parity: u32,
+    /// Topology `add_parity_disk` mutations completed.
+    pub topo_add_parity: u32,
+    /// Topology `replace_with_larger_spare` (clamped window) mutations completed.
+    pub topo_larger_spare: u32,
+    /// Runs configured with mixed `{512, 4096}` `atomic_unit` members.
+    pub shape_mixed_au: u32,
+    /// Runs configured with `N = 1` (`P = 1..=2`).
+    pub shape_single_data: u32,
+    /// Runs configured with wide `N = 10..=12` and multi-page intent bitmaps.
+    pub shape_wide_multipage: u32,
+    /// Runs configured with `P = 4` (Leopard-RS FFT boundary).
+    pub shape_quad_parity: u32,
+    /// Runs configured with extreme ragged aspect skew (`max_len / min_len >= 8x`).
+    pub shape_extreme_ragged: u32,
+    /// Runs configured with sub-region (1–2 granule) tiny disks.
+    pub shape_tiny_subregion: u32,
 }
 
+impl std::ops::AddAssign for FuzzSummary {
+    fn add_assign(&mut self, rhs: Self) {
+        self.phases += rhs.phases;
+        self.crashes += rhs.crashes;
+        self.corruptions += rhs.corruptions;
+        self.fail_rebuilds += rhs.fail_rebuilds;
+        self.workloads += rhs.workloads;
+        self.faults += rhs.faults;
+        self.transient_eio_fires += rhs.transient_eio_fires;
+        self.fatal_eio_fires += rhs.fatal_eio_fires;
+        self.drop_write_fires += rhs.drop_write_fires;
+        self.delay_fires += rhs.delay_fires;
+        self.demote_committed += rhs.demote_committed;
+        self.committed_nonempty += rhs.committed_nonempty;
+        self.cut_in_flight += rhs.cut_in_flight;
+        self.workload_scrubs += rhs.workload_scrubs;
+        self.degraded_crashes += rhs.degraded_crashes;
+        self.degraded_reads_raced += rhs.degraded_reads_raced;
+        self.clear_idle_runs += rhs.clear_idle_runs;
+        self.clear_idle_cleared += rhs.clear_idle_cleared;
+        self.clear_idle_zero_dwell += rhs.clear_idle_zero_dwell;
+        self.absent_degraded_crashes += rhs.absent_degraded_crashes;
+        self.multi_victim_degraded_crashes += rhs.multi_victim_degraded_crashes;
+        self.failed_data_eio_recoveries += rhs.failed_data_eio_recoveries;
+        self.beyond_tolerance_recoveries += rhs.beyond_tolerance_recoveries;
+        self.chaos_phases += rhs.chaos_phases;
+        self.phantom_write_fires += rhs.phantom_write_fires;
+        self.misdirected_write_fires += rhs.misdirected_write_fires;
+        self.reordered_cache_cuts += rhs.reordered_cache_cuts;
+        self.phantom_misdirected_scrubs += rhs.phantom_misdirected_scrubs;
+        self.markov_storms += rhs.markov_storms;
+        self.extreme_straggler_runs += rhs.extreme_straggler_runs;
+        self.overlapping_lane_runs += rhs.overlapping_lane_runs;
+        self.chained_cascades += rhs.chained_cascades;
+        self.topology_phases += rhs.topology_phases;
+        self.topo_add_data += rhs.topo_add_data;
+        self.topo_pcover_grew += rhs.topo_pcover_grew;
+        self.topo_remove_data += rhs.topo_remove_data;
+        self.topo_remove_parity += rhs.topo_remove_parity;
+        self.topo_add_parity += rhs.topo_add_parity;
+        self.topo_larger_spare += rhs.topo_larger_spare;
+        self.shape_mixed_au += rhs.shape_mixed_au;
+        self.shape_single_data += rhs.shape_single_data;
+        self.shape_wide_multipage += rhs.shape_wide_multipage;
+        self.shape_quad_parity += rhs.shape_quad_parity;
+        self.shape_extreme_ragged += rhs.shape_extreme_ragged;
+        self.shape_tiny_subregion += rhs.shape_tiny_subregion;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapeKind {
+    Baseline,
+    SingleData,
+    WideMultiPage,
+    QuadParity,
+    ExtremeRagged,
+    TinySubRegion,
+}
+
+#[derive(Clone)]
 struct Geometry {
     data_lens: Vec<u64>,
     n_parity: u32,
     granule: u64,
     region: u64,
+    data_au: Vec<u32>,
+    parity_au: Vec<u32>,
+    intent_regions_override: Option<u64>,
+    shape_kind: ShapeKind,
 }
 
-fn pick_geometry(seed: u64) -> Geometry {
-    let mut rng = substream(seed, "geometry");
-    let granule = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
-    let n_data = rng.random_range(2..=4usize);
-    // P up to 3: the RS codec is proptested to 3 but P=3 never reached
-    // `ArrayCore` before this — now it composes through every phase.
-    let n_parity = rng.random_range(1..=3u32);
-    // Region size = granule * {4,8,16} (all powers of two, so `region` stays a
-    // power-of-two multiple of `granule`, as `ArrayLayout` requires). Varying
-    // it slides the intent region boundaries so wide lanes (see `plan_lanes`)
-    // sometimes straddle a region edge.
-    let region_mult = *[4u64, 8, 16].choose(&mut rng).unwrap();
-    // Occasionally make ONE data disk much deeper than its peers: its granule
-    // count drives `pcover`, so the array gains several intent regions (>= 4-8
-    // when paired with a smaller region multiplier) and the shallow peers are
-    // deeply zero-extended for parity — exercising the region state machine and
-    // the zero-extension read path far past their own lengths.
-    let deep = rng.random_bool(0.25);
-    let deep_idx = if deep {
-        rng.random_range(0..n_data)
+impl Geometry {
+    fn is_baseline_512(&self) -> bool {
+        self.intent_regions_override.is_none()
+            && self.data_au.iter().all(|&a| a == 512)
+            && self.parity_au.iter().all(|&a| a == 512)
+    }
+
+    fn meta_params(&self) -> MetaParams {
+        if self.intent_regions_override.is_some() {
+            // 36 KiB = 1 anchor + 2 config slots + 6 intent pages (2 header +
+            // 2 bitmap pairs covering > 32,128 regions).
+            MetaParams {
+                reserve_bytes: 36 * 1024,
+                config_slot_bytes: 4096,
+            }
+        } else {
+            testkit::small_meta()
+        }
+    }
+
+    fn intent_region_count(&self, pcover: u64) -> u64 {
+        let min_rc = pcover.div_ceil(self.region);
+        self.intent_regions_override
+            .map_or(min_rc, |ov| ov.max(min_rc))
+    }
+
+    fn parity_dev_len(&self, pcover: u64) -> u64 {
+        if self.intent_regions_override.is_none() {
+            return testkit::parity_dev_len(pcover, self.region);
+        }
+        let meta = self.meta_params();
+        let req_intent = device_len_required(self.intent_region_count(pcover));
+        let mut len = pcover + meta.reserve_bytes + 4096;
+        loop {
+            if let Ok(g) = MetaGeometry::parity(len, self.region, meta)
+                && g.usable() >= pcover
+                && g.intent_window_len() >= req_intent
+            {
+                return len;
+            }
+            len += 4096;
+        }
+    }
+
+    fn parity_member(&self, dev: &SimDev) -> Result<Wdev, String> {
+        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
+            .map_err(|e| format!("meta geometry: {e}"))?;
+        geom.parity_data(dev.clone())
+            .map_err(|e| format!("parity window: {e}"))
+    }
+
+    async fn create_intent(
+        &self,
+        dev: &SimDev,
+        pcover: u64,
+        all_dirty: bool,
+    ) -> Result<IntentLog<Wdev>, String> {
+        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
+            .map_err(|e| format!("meta geometry: {e}"))?;
+        let window = geom
+            .intent_window(dev.clone())
+            .map_err(|e| format!("intent window: {e}"))?;
+        let rc = self.intent_region_count(pcover);
+        let log = IntentLog::create(window, IntentParams::new(FUZZ_UUID, self.region, rc))
+            .await
+            .map_err(|e| format!("intent create: {e}"))?;
+        if all_dirty {
+            log.mark_dirty(0..rc)
+                .await
+                .map_err(|e| format!("mark all dirty: {e}"))?;
+        }
+        Ok(log)
+    }
+
+    async fn open_or_recreate_intent(
+        &self,
+        dev: &SimDev,
+        pcover: u64,
+    ) -> Result<IntentLog<Wdev>, String> {
+        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
+            .map_err(|e| format!("meta geometry: {e}"))?;
+        let window = geom
+            .intent_window(dev.clone())
+            .map_err(|e| format!("intent window: {e}"))?;
+        match IntentLog::open(window).await {
+            Ok(log) => Ok(log),
+            Err(IntentError::NoValidHeader) => self.create_intent(dev, pcover, true).await,
+            Err(e) => Err(format!("intent open: {e}")),
+        }
+    }
+}
+
+fn aligned_ragged_tail(granule: u64, align: u64, rng: &mut ChaCha8Rng) -> u64 {
+    let steps = granule / align;
+    if steps > 1 && rng.random_bool(0.4) {
+        rng.random_range(1..steps) * align
     } else {
-        usize::MAX
+        granule
+    }
+}
+
+fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
+    if !cfg.shapes {
+        let mut rng = substream(seed, "geometry");
+        let granule = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
+        let n_data = rng.random_range(2..=4usize);
+        // P up to 3: the RS codec is proptested to 3 but P=3 never reached
+        // `ArrayCore` before this — now it composes through every phase.
+        let n_parity = rng.random_range(1..=3u32);
+        // Region size = granule * {4,8,16} (all powers of two, so `region` stays a
+        // power-of-two multiple of `granule`, as `ArrayLayout` requires). Varying
+        // it slides the intent region boundaries so wide lanes (see `plan_lanes`)
+        // sometimes straddle a region edge.
+        let region_mult = *[4u64, 8, 16].choose(&mut rng).unwrap();
+        // Occasionally make ONE data disk much deeper than its peers: its granule
+        // count drives `pcover`, so the array gains several intent regions (>= 4-8
+        // when paired with a smaller region multiplier) and the shallow peers are
+        // deeply zero-extended for parity — exercising the region state machine and
+        // the zero-extension read path far past their own lengths.
+        let deep = rng.random_bool(0.25);
+        let deep_idx = if deep {
+            rng.random_range(0..n_data)
+        } else {
+            usize::MAX
+        };
+        let data_lens = (0..n_data)
+            .map(|i| {
+                let gc = if i == deep_idx {
+                    rng.random_range(16..=40u64)
+                } else {
+                    rng.random_range(3..=6u64)
+                };
+                // Sometimes a ragged tail (512-aligned) for zero-extension.
+                let tail: u64 = if rng.random_bool(0.4) {
+                    rng.random_range(1..=(granule / 512 - 1)) * 512
+                } else {
+                    granule
+                };
+                (gc - 1) * granule + tail
+            })
+            .collect();
+        return Geometry {
+            data_lens,
+            n_parity,
+            granule,
+            region: granule * region_mult,
+            data_au: vec![512; n_data],
+            parity_au: vec![512; n_parity as usize],
+            intent_regions_override: None,
+            shape_kind: ShapeKind::Baseline,
+        };
+    }
+
+    // Extreme shapes + mixed `atomic_unit` mode (strictly new substream label).
+    let mut rng = substream(seed, "shape-geometry");
+    let shape_kind = if cfg.chaos {
+        match rng.random_range(0..7u32) {
+            0 => ShapeKind::SingleData,
+            1 => ShapeKind::WideMultiPage,
+            2 => ShapeKind::QuadParity,
+            3 => ShapeKind::ExtremeRagged,
+            4 => ShapeKind::TinySubRegion,
+            _ => ShapeKind::Baseline,
+        }
+    } else {
+        match rng.random_range(0..5u32) {
+            0 => ShapeKind::SingleData,
+            1 => ShapeKind::WideMultiPage,
+            2 => ShapeKind::QuadParity,
+            3 => ShapeKind::ExtremeRagged,
+            _ => ShapeKind::TinySubRegion,
+        }
     };
-    let data_lens = (0..n_data)
-        .map(|i| {
-            let gc = if i == deep_idx {
-                rng.random_range(16..=40u64)
+
+    let (n_data, n_parity, granule, region_mult, intent_regions_override) = match shape_kind {
+        ShapeKind::SingleData => {
+            let g = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
+            let rm = *[2u64, 4, 8].choose(&mut rng).unwrap();
+            (1usize, rng.random_range(1..=2u32), g, rm, None)
+        }
+        ShapeKind::WideMultiPage => {
+            let nd = rng.random_range(10..=12usize);
+            let np = rng.random_range(1..=3u32);
+            let rm = *[2u64, 4].choose(&mut rng).unwrap();
+            (nd, np, 8 * 1024u64, rm, Some(REGIONS_PER_PAGE + 64))
+        }
+        ShapeKind::QuadParity => {
+            // N >= 5 guarantees 1..=4 victims AND 5 beyond-tolerance victims
+            // leave >= 1 healthy data disk + >= 1 writable parity disk.
+            let nd = rng.random_range(5..=6usize);
+            let rm = *[2u64, 4].choose(&mut rng).unwrap();
+            (nd, 4u32, 8 * 1024u64, rm, None)
+        }
+        ShapeKind::ExtremeRagged => {
+            let nd = rng.random_range(2..=4usize);
+            let np = rng.random_range(1..=3u32);
+            let rm = *[4u64, 8].choose(&mut rng).unwrap();
+            (nd, np, 8 * 1024u64, rm, None)
+        }
+        ShapeKind::TinySubRegion => {
+            let nd = rng.random_range(2..=4usize);
+            let np = rng.random_range(1..=3u32);
+            let g = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
+            let rm = *[4u64, 8, 16].choose(&mut rng).unwrap();
+            (nd, np, g, rm, None)
+        }
+        ShapeKind::Baseline => {
+            let nd = rng.random_range(2..=4usize);
+            let np = rng.random_range(1..=3u32);
+            let g = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
+            let rm = *[4u64, 8, 16].choose(&mut rng).unwrap();
+            (nd, np, g, rm, None)
+        }
+    };
+
+    // Mixed `atomic_unit ∈ {512, 4096}`: 512e data + 4Kn parity, 4Kn data +
+    // 512e parity, per-disk heterogeneous, or homogeneous.
+    let (data_au, parity_au) = match rng.random_range(0..10u32) {
+        0..=3 => (vec![512u32; n_data], vec![4096u32; n_parity as usize]),
+        4..=7 => (vec![4096u32; n_data], vec![512u32; n_parity as usize]),
+        8 => {
+            let mut dau: Vec<u32> = (0..n_data)
+                .map(|_| if rng.random_bool(0.5) { 4096 } else { 512 })
+                .collect();
+            let mut pau: Vec<u32> = (0..n_parity)
+                .map(|_| if rng.random_bool(0.5) { 4096 } else { 512 })
+                .collect();
+            // Ensure at least one 512 and one 4096 exist across the array.
+            if dau.iter().chain(&pau).all(|&a| a == 512) {
+                pau[0] = 4096;
+            } else if dau.iter().chain(&pau).all(|&a| a == 4096) {
+                dau[0] = 512;
+            }
+            (dau, pau)
+        }
+        _ => {
+            let au = if rng.random_bool(0.5) {
+                4096u32
             } else {
-                rng.random_range(3..=6u64)
+                512u32
             };
-            // Sometimes a ragged tail (512-aligned) for zero-extension.
-            let tail: u64 = if rng.random_bool(0.4) {
-                rng.random_range(1..=(granule / 512 - 1)) * 512
+            (vec![au; n_data], vec![au; n_parity as usize])
+        }
+    };
+
+    let max_par_au = parity_au.iter().copied().max().unwrap_or(512);
+    let data_lens: Vec<u64> = match shape_kind {
+        ShapeKind::SingleData => {
+            let align = data_au[0].max(max_par_au) as u64;
+            let gc = rng.random_range(3..=8u64);
+            vec![(gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)]
+        }
+        ShapeKind::WideMultiPage => (0..n_data)
+            .map(|i| {
+                let align = data_au[i].max(max_par_au) as u64;
+                let gc = rng.random_range(2..=4u64);
+                (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+            })
+            .collect(),
+        ShapeKind::QuadParity => (0..n_data)
+            .map(|i| {
+                let align = data_au[i].max(max_par_au) as u64;
+                let gc = rng.random_range(3..=5u64);
+                (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+            })
+            .collect(),
+        ShapeKind::ExtremeRagged => {
+            let shallow_idx = rng.random_range(0..n_data);
+            let deep_idx = (shallow_idx + rng.random_range(1..n_data)) % n_data;
+            (0..n_data)
+                .map(|i| {
+                    let align = data_au[i].max(max_par_au) as u64;
+                    if i == shallow_idx {
+                        granule
+                    } else if i == deep_idx {
+                        // Guarantees max_len / min_len ∈ [9, 16] (>= 8..16x).
+                        rng.random_range(9..=16u64) * granule
+                    } else {
+                        let gc = rng.random_range(2..=4u64);
+                        (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                    }
+                })
+                .collect()
+        }
+        ShapeKind::TinySubRegion => (0..n_data)
+            .map(|i| {
+                let align = data_au[i].max(max_par_au) as u64;
+                let gc = rng.random_range(1..=2u64);
+                if gc == 1 {
+                    granule
+                } else {
+                    granule + aligned_ragged_tail(granule, align, &mut rng)
+                }
+            })
+            .collect(),
+        ShapeKind::Baseline => {
+            let deep = rng.random_bool(0.25);
+            let deep_idx = if deep {
+                rng.random_range(0..n_data)
             } else {
-                granule
+                usize::MAX
             };
-            (gc - 1) * granule + tail
-        })
-        .collect();
+            (0..n_data)
+                .map(|i| {
+                    let align = data_au[i].max(max_par_au) as u64;
+                    let gc = if i == deep_idx {
+                        rng.random_range(12..=24u64)
+                    } else {
+                        rng.random_range(3..=6u64)
+                    };
+                    (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                })
+                .collect()
+        }
+    };
+
     Geometry {
         data_lens,
         n_parity,
         granule,
         region: granule * region_mult,
+        data_au,
+        parity_au,
+        intent_regions_override,
+        shape_kind,
     }
+}
+
+async fn build_rig(seed: u64, geo: &Geometry) -> Result<SimRig, String> {
+    if geo.is_baseline_512() {
+        return SimRig::build(seed, &geo.data_lens, geo.n_parity, rig_params(geo)).await;
+    }
+    let n_data = geo.data_lens.len() as u32;
+    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
+        .map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let data: Vec<SimDev> = geo
+        .data_lens
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            SimDev::with_atomic_unit(l, geo.data_au[i], substream(seed, &format!("data{i}")))
+        })
+        .collect();
+    let plen = geo.parity_dev_len(pc);
+    let parity: Vec<SimDev> = (0..geo.n_parity as usize)
+        .map(|j| {
+            SimDev::with_atomic_unit(
+                plen,
+                geo.parity_au[j],
+                substream(seed, &format!("parity{j}")),
+            )
+        })
+        .collect();
+
+    let mut intents = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        intents.push(geo.create_intent(dev, pc, false).await?);
+    }
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .zip(&geo.data_lens)
+        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .collect::<Result<_, _>>()?;
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| geo.parity_member(p))
+        .collect::<Result<_, _>>()?;
+    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+        .map_err(|e| format!("assemble: {e}"))?;
+    Ok(SimRig { core, data, parity })
+}
+
+async fn reopen_rig(
+    geo: &Geometry,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+) -> Result<SimRig, String> {
+    if geo.is_baseline_512()
+        && data
+            .iter()
+            .zip(&geo.data_lens)
+            .all(|(d, &len)| d.len_bytes() == len)
+    {
+        return SimRig::reopen(data, parity, &geo.data_lens, geo.n_parity, rig_params(geo)).await;
+    }
+    let n_data = geo.data_lens.len() as u32;
+    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
+        .map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let mut intents = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        intents.push(geo.open_or_recreate_intent(dev, pc).await?);
+    }
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .zip(&geo.data_lens)
+        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .collect::<Result<_, _>>()?;
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| geo.parity_member(p))
+        .collect::<Result<_, _>>()?;
+    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+        .map_err(|e| format!("assemble: {e}"))?;
+    Ok(SimRig { core, data, parity })
+}
+
+async fn reopen_rig_degraded(
+    geo: &Geometry,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+    failed_parity: &[usize],
+) -> Result<SimRig, String> {
+    let n_data = geo.data_lens.len() as u32;
+    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
+        .map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let mut intents: Vec<Option<IntentLog<Wdev>>> = Vec::with_capacity(parity.len());
+    for (j, dev) in parity.iter().enumerate() {
+        if failed_parity.contains(&j) {
+            intents.push(None);
+        } else {
+            intents.push(Some(geo.open_or_recreate_intent(dev, pc).await?));
+        }
+    }
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .zip(&geo.data_lens)
+        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .collect::<Result<_, _>>()?;
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| geo.parity_member(p))
+        .collect::<Result<_, _>>()?;
+    let core = ArrayCore::new_with_optional_intents(layout, data_members, parity_members, intents)
+        .map_err(|e| format!("assemble degraded: {e}"))?;
+    Ok(SimRig { core, data, parity })
+}
+
+async fn reopen_rig_all_dirty(
+    geo: &Geometry,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+) -> Result<SimRig, String> {
+    let n_data = geo.data_lens.len() as u32;
+    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
+        .map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let mut intents = Vec::with_capacity(parity.len());
+    for dev in &parity {
+        intents.push(geo.create_intent(dev, pc, true).await?);
+    }
+    let data_members: Vec<Wdev> = data
+        .iter()
+        .zip(&geo.data_lens)
+        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .collect::<Result<_, _>>()?;
+    let parity_members: Vec<Wdev> = parity
+        .iter()
+        .map(|p| geo.parity_member(p))
+        .collect::<Result<_, _>>()?;
+    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+        .map_err(|e| format!("assemble all-dirty: {e}"))?;
+    Ok(SimRig { core, data, parity })
 }
 
 const FUZZ_UUID: [u8; 16] = [0xFA; 16];
@@ -336,7 +888,13 @@ struct Lane {
     payload: Vec<u8>,
 }
 
-fn plan_lanes(seed: u64, epoch: u64, geo: &Geometry, count: u32) -> Vec<Lane> {
+fn plan_lanes(
+    seed: u64,
+    epoch: u64,
+    geo: &Geometry,
+    core: &ArrayCore<Wdev>,
+    count: u32,
+) -> Vec<Lane> {
     let mut rng = substream(seed, &format!("lanes-{epoch}"));
     // Baseline sub-granule lane (the historical size), and a "wide" lane that
     // deliberately spans 1.5-2.5 granules so a seeded fraction (~1/3) of writes
@@ -346,24 +904,26 @@ fn plan_lanes(seed: u64, epoch: u64, geo: &Geometry, count: u32) -> Vec<Lane> {
     let small = 4096u64.min(geo.granule / 2);
     // Walk each disk left-to-right, choosing a size per slot and advancing the
     // cursor by exactly that size, so lanes stay DISJOINT (the oracle's
-    // per-lane read-back / adopt logic requires non-overlap). Sizes are
-    // 512-aligned, so every offset stays 512-aligned (`io_align`).
+    // per-lane read-back / adopt logic requires non-overlap). Sizes and offsets
+    // are aligned to each vdev's `core.vdev_io_align(v)`.
     let mut slots: Vec<(usize, u64, u64)> = Vec::new();
     for (v, &vlen) in geo.data_lens.iter().enumerate() {
+        let align = core.vdev_io_align(v).unwrap_or(512) as u64;
+        let small_v = small.max(align).min(geo.granule);
         let mut off = 0;
-        while off + small <= vlen {
+        while off + small_v <= vlen {
             let mut size = if rng.random_bool(1.0 / 3.0) {
-                // 1.5-2.5 granules, 512-aligned; always >= 2 granules of span.
+                // 1.5-2.5 granules, aligned to `vdev_io_align(v)`; always >= 2 granules of span.
                 let lo = geo.granule * 3 / 2;
                 let hi = geo.granule * 5 / 2;
-                (rng.random_range(lo..=hi) / 512) * 512
+                ((rng.random_range(lo..=hi) / align) * align).max(small_v)
             } else {
-                small
+                small_v
             };
-            // A wide lane that overruns the disk tail falls back to `small`
+            // A wide lane that overruns the disk tail falls back to `small_v`
             // (which always fits — the loop guard guarantees it).
             if off + size > vlen {
-                size = small;
+                size = small_v;
             }
             slots.push((v, off, size));
             off += size;
@@ -409,16 +969,15 @@ fn committed(events: &[Ev], lanes: &[Lane]) -> Vec<usize> {
 }
 
 pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
-    let geo = pick_geometry(seed);
+    let geo = pick_geometry(seed, cfg);
     let mut exe = SimExecutor::from_seed(seed);
 
     let rig = {
-        let (dl, params) = (geo.data_lens.clone(), rig_params(&geo));
-        let np = geo.n_parity;
+        let g = geo.clone();
         let slot: Rc<RefCell<Option<Result<SimRig, String>>>> = Rc::new(RefCell::new(None));
         let s2 = slot.clone();
         exe.spawn(async move {
-            *s2.borrow_mut() = Some(SimRig::build(seed, &dl, np, params).await);
+            *s2.borrow_mut() = Some(build_rig(seed, &g).await);
         });
         exe.run_until_stalled();
         let taken = slot.borrow_mut().take();
@@ -432,6 +991,21 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         .iter()
         .map(|&l| vec![0u8; l as usize])
         .collect();
+    let mut summary = FuzzSummary::default();
+    let has_512 = geo.data_au.contains(&512) || geo.parity_au.contains(&512);
+    let has_4k = geo.data_au.contains(&4096) || geo.parity_au.contains(&4096);
+    if has_512 && has_4k {
+        summary.shape_mixed_au += 1;
+    }
+    match geo.shape_kind {
+        ShapeKind::SingleData => summary.shape_single_data += 1,
+        ShapeKind::WideMultiPage => summary.shape_wide_multipage += 1,
+        ShapeKind::QuadParity => summary.shape_quad_parity += 1,
+        ShapeKind::ExtremeRagged => summary.shape_extreme_ragged += 1,
+        ShapeKind::TinySubRegion => summary.shape_tiny_subregion += 1,
+        ShapeKind::Baseline => {}
+    }
+
     let mut h = Harness {
         seed,
         geo,
@@ -439,11 +1013,17 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         rig,
         shadow,
         epoch: 0,
-        summary: FuzzSummary::default(),
+        summary,
     };
 
     let mut phase_rng = substream(seed, "phases");
-    let phase_arms = if cfg.chaos { 7u32 } else { 6u32 };
+    let phase_arms = if cfg.chaos {
+        11u32
+    } else if cfg.shapes {
+        8u32
+    } else {
+        6u32
+    };
     for phase in 0..cfg.phases {
         h.summary.phases = phase + 1;
         match phase_rng.random_range(0..phase_arms) {
@@ -453,7 +1033,8 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
             3 => fail_rebuild_phase(&mut h, cfg, &mut phase_rng)?,
             4 => fault_phase(&mut h, cfg, &mut phase_rng)?,
             5 => degraded_crash_phase(&mut h, cfg)?,
-            _ => chaos_phase(&mut h, cfg)?,
+            arm if cfg.chaos && (6..=8).contains(&arm) => chaos_phase(&mut h, cfg)?,
+            _ => topology_phase(&mut h, cfg)?,
         }
         h.verify_shadow(&format!("phase {phase} read-back"))?;
     }
@@ -497,7 +1078,7 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
 fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
     h.summary.workloads += 1;
     h.epoch += 1;
-    let lanes = plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch);
+    let lanes = plan_lanes(h.seed, h.epoch, &h.geo, &h.rig.core, cfg.lanes_per_epoch);
     let concurrent_scrub = {
         let mut rng = substream(h.seed, &format!("wl-scrub-{}", h.epoch));
         rng.random_bool(0.25)
@@ -729,7 +1310,13 @@ fn crash_workload(
     fault: Option<FaultSpec>,
 ) -> Result<(), Failure> {
     h.epoch += 1;
-    let lanes = Rc::new(plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch));
+    let lanes = Rc::new(plan_lanes(
+        h.seed,
+        h.epoch,
+        &h.geo,
+        &h.rig.core,
+        cfg.lanes_per_epoch,
+    ));
     let events: Rc<RefCell<Vec<Ev>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Arm the fault before any writer runs (sticky: it persists across the
@@ -834,6 +1421,13 @@ fn crash_workload(
             FaultAction::DelaySteps(_) => {
                 h.summary.delay_fires += after.delay - before.delay;
             }
+            FaultAction::PhantomWrite => {
+                h.summary.phantom_write_fires += after.phantom_write - before.phantom_write;
+            }
+            FaultAction::MisdirectedWrite { .. } => {
+                h.summary.misdirected_write_fires +=
+                    after.misdirected_write - before.misdirected_write;
+            }
             FaultAction::SilentCorruptRead => {}
         }
     }
@@ -853,11 +1447,11 @@ fn crash_workload(
 
     // Reassemble + recover.
     let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+    let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { SimRig::reopen(data, parity, &dl, np, params).await },
+            async move { reopen_rig(&g, data, parity).await },
             "crash reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -914,9 +1508,10 @@ fn crash_workload(
                 l.off
             );
         } else {
-            for (s, sector) in got.chunks(512).enumerate() {
-                let want_new = &l.payload[s * 512..s * 512 + sector.len()];
-                let want_old = &baseline[s * 512..s * 512 + sector.len()];
+            let au = h.rig.data[l.vdev].atomic_unit() as usize;
+            for (s, sector) in got.chunks(au).enumerate() {
+                let want_new = &l.payload[s * au..s * au + sector.len()];
+                let want_old = &baseline[s * au..s * au + sector.len()];
                 ensure!(
                     h,
                     sector == want_new || sector == want_old,
@@ -1119,14 +1714,20 @@ fn fail_rebuild_phase(
 
     let n = h.rig.data.len();
     let victim = rng.random_range(0..n + h.rig.parity.len());
-    let (target, spare_len) = if victim < n {
-        (DiskRef::Data(victim as u32), h.geo.data_lens[victim])
+    let (target, spare_len, spare_au) = if victim < n {
+        (
+            DiskRef::Data(victim as u32),
+            h.geo.data_lens[victim],
+            h.geo.data_au[victim],
+        )
     } else {
         // A parity spare is a parity-shaped disk: usable prefix >= pcover
         // plus its own tail metadata window.
+        let pj = victim - n;
         (
-            DiskRef::Parity((victim - n) as u32),
-            testkit::parity_dev_len(h.pcover(), h.geo.region),
+            DiskRef::Parity(pj as u32),
+            h.geo.parity_dev_len(h.pcover()),
+            h.geo.parity_au[pj],
         )
     };
     match target {
@@ -1138,8 +1739,9 @@ fn fail_rebuild_phase(
     // Degraded correctness before the rebuild.
     h.verify_shadow("degraded read-back")?;
 
-    let spare = SimDev::new(
+    let spare = SimDev::with_atomic_unit(
         spare_len,
+        spare_au,
         substream(h.seed, &format!("spare-{}", h.summary.fail_rebuilds)),
     );
     match target {
@@ -1161,18 +1763,18 @@ fn fail_rebuild_phase(
         DiskRef::Parity(j) => {
             // Parity spare: fresh ALL-DIRTY log on its own tail window (the
             // old log died with the old disk).
-            let (region, pcover) = (h.geo.region, h.pcover());
+            let (g, pcover) = (h.geo.clone(), h.pcover());
             let sp = spare.clone();
             let log = h
                 .drive(
-                    async move { testkit::create_intent(&sp, region, pcover, FUZZ_UUID, true).await },
+                    async move { g.create_intent(&sp, pcover, true).await },
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
                     seed: h.seed,
                     context,
                 })?;
-            let member = testkit::parity_member(&spare, region).map_err(|context| Failure {
+            let member = h.geo.parity_member(&spare).map_err(|context| Failure {
                 seed: h.seed,
                 context,
             })?;
@@ -1235,12 +1837,11 @@ fn fail_rebuild_phase(
                 testkit::power_cut_all(&h.rig);
                 h.exe.clear_tasks();
                 let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-                let (dl, np, params) =
-                    (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+                let g = h.geo.clone();
                 let seed = h.seed;
                 let rig = h
                     .drive(
-                        async move { SimRig::reopen(data, parity, &dl, np, params).await },
+                        async move { reopen_rig(&g, data, parity).await },
                         "mid-rebuild reopen",
                     )?
                     .map_err(|context| Failure { seed, context })?;
@@ -1385,11 +1986,14 @@ fn replace_and_rebuild_victim(
     spare_label: &str,
     mid_rebuild_clear_idle: Option<u64>,
 ) -> Result<(), Failure> {
-    let spare_len = match target {
-        DiskRef::Data(i) => h.geo.data_lens[i as usize],
-        DiskRef::Parity(_) => testkit::parity_dev_len(h.pcover(), h.geo.region),
+    let (spare_len, spare_au) = match target {
+        DiskRef::Data(i) => (h.geo.data_lens[i as usize], h.geo.data_au[i as usize]),
+        DiskRef::Parity(j) => (
+            h.geo.parity_dev_len(h.pcover()),
+            h.geo.parity_au[j as usize],
+        ),
     };
-    let spare = SimDev::new(spare_len, substream(h.seed, spare_label));
+    let spare = SimDev::with_atomic_unit(spare_len, spare_au, substream(h.seed, spare_label));
     match target {
         DiskRef::Data(i) => {
             let member =
@@ -1407,22 +2011,21 @@ fn replace_and_rebuild_victim(
             h.rig.data[i as usize] = spare;
         }
         DiskRef::Parity(j) => {
-            let (region, pcover) = (h.geo.region, h.pcover());
+            let (g, pcover) = (h.geo.clone(), h.pcover());
             let sp = spare.clone();
             let log = h
                 .drive(
-                    async move { testkit::create_intent(&sp, region, pcover, FUZZ_UUID, true).await },
+                    async move { g.create_intent(&sp, pcover, true).await },
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
                     seed: h.seed,
                     context,
                 })?;
-            let member =
-                testkit::parity_member(&spare, h.geo.region).map_err(|context| Failure {
-                    seed: h.seed,
-                    context,
-                })?;
+            let member = h.geo.parity_member(&spare).map_err(|context| Failure {
+                seed: h.seed,
+                context,
+            })?;
             h.rig
                 .core
                 .replace_disk(target, member, Some(log))
@@ -1501,26 +2104,24 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
     let idx = h.summary.beyond_tolerance_recoveries + 1;
     let scratch_seed = h.seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut exe = SimExecutor::from_seed(scratch_seed);
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
-    let rig = testkit::try_drive(&mut exe, async move {
-        SimRig::build(scratch_seed, &dl, np, params).await
-    })
-    .map_err(|out| Failure {
-        seed: h.seed,
-        context: format!("beyond-tolerance build stalled ({out:?})"),
-    })?
-    .map_err(|context| Failure {
-        seed: h.seed,
-        context,
-    })?;
+    let g = h.geo.clone();
+    let rig = testkit::try_drive(&mut exe, async move { build_rig(scratch_seed, &g).await })
+        .map_err(|out| Failure {
+            seed: h.seed,
+            context: format!("beyond-tolerance build stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            seed: h.seed,
+            context,
+        })?;
 
-    // Write & flush one granule per vdev into region 0 without settling so
-    // region 0 is dirty on every parity disk.
-    let gsize = h.geo.granule as usize;
+    // Write & flush one granule (or full disk if smaller) per vdev into region
+    // 0 without settling so region 0 is dirty on every parity disk.
     let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(n_data);
-    for v in 0..n_data {
+    for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+        let len = vlen.min(h.geo.granule) as usize;
         let mut rng = substream(h.seed, &format!("bt-pay-{idx}-{v}"));
-        payloads.push((0..gsize).map(|_| rng.random()).collect());
+        payloads.push((0..len).map(|_| rng.random()).collect());
     }
     {
         let core = rig.core.clone();
@@ -1690,7 +2291,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
     let mut victims: Vec<Victim> = vec![make_victim(primary_disk, &mut erng)];
     // On P >= 2, optionally add 1..(P-1) extra victims (always keeping >= 1
     // healthy data disk so surviving writers have work).
-    let multi_prob = if cfg.chaos { 0.65 } else { 0.45 };
+    let multi_prob = if cfg.chaos || cfg.shapes { 0.65 } else { 0.45 };
     if n_par >= 2 && erng.random_bool(multi_prob) {
         let extra_target = erng.random_range(1..n_par);
         let mut pool: Vec<DiskRef> = (0..n_data)
@@ -1743,7 +2344,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
 
     // Degraded workload: writers on the surviving vdevs only.
     h.epoch += 1;
-    let mut lanes = plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch);
+    let mut lanes = plan_lanes(h.seed, h.epoch, &h.geo, &h.rig.core, cfg.lanes_per_epoch);
     lanes.retain(|l| {
         !victims
             .iter()
@@ -1805,9 +2406,18 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         for &vd in &data_victim_indices {
             let vlen = h.geo.data_lens[vd];
             let vgran = h.granules(vlen);
-            for l in lanes.iter() {
-                let off = ((l.off / granule) % vgran) * granule;
-                plan.push((vd, off, granule.min(vlen - off) as usize));
+            if lanes.is_empty() {
+                // Single-data-disk (N=1) degraded read when Data(0) is the
+                // victim: still exercise degraded reconstruction directly.
+                for g_idx in 0..vgran.min(4) {
+                    let off = g_idx * granule;
+                    plan.push((vd, off, granule.min(vlen - off) as usize));
+                }
+            } else {
+                for l in lanes.iter() {
+                    let off = ((l.off / granule) % vgran) * granule;
+                    plan.push((vd, off, granule.min(vlen - off) as usize));
+                }
             }
         }
         let core = h.rig.core.clone();
@@ -1894,7 +2504,11 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         if h.rig.core.dirty_region_union().is_empty()
             && let Some(&v) = healthy_vdevs.first()
         {
-            let pay_len = 4096usize.min(h.geo.granule as usize);
+            let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+            let pay_len = 4096u64
+                .max(align)
+                .min(h.geo.granule)
+                .min(h.geo.data_lens[v]) as usize;
             let pay: Vec<u8> = (0..pay_len).map(|_| erng.random()).collect();
             let core = h.rig.core.clone();
             let p2 = pay.clone();
@@ -1964,11 +2578,11 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
 
     // Reassemble; re-apply every victim's degraded state BEFORE recover().
     let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+    let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { SimRig::reopen(data, parity, &dl, np, params).await },
+            async move { reopen_rig(&g, data, parity).await },
             "degraded-crash reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -2058,9 +2672,10 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
                     l.off
                 );
             } else {
-                for (s, sector) in got.chunks(512).enumerate() {
-                    let want_new = &l.payload[s * 512..s * 512 + sector.len()];
-                    let want_old = &baseline[s * 512..s * 512 + sector.len()];
+                let au = h.rig.data[l.vdev].atomic_unit() as usize;
+                for (s, sector) in got.chunks(au).enumerate() {
+                    let want_new = &l.payload[s * au..s * au + sector.len()];
+                    let want_old = &baseline[s * au..s * au + sector.len()];
                     ensure!(
                         h,
                         sector == want_new || sector == want_old,
@@ -2151,7 +2766,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
 
     // Periodically verify `> P` missing unrecoverable-granule accounting on a
     // lightweight scratch rig matching this seed's geometry.
-    if erng.random_bool(if cfg.chaos { 0.5 } else { 0.35 }) {
+    if erng.random_bool(if cfg.chaos || cfg.shapes { 0.65 } else { 0.35 }) {
         beyond_tolerance_scratch_check(h)?;
     }
     Ok(())
@@ -2190,11 +2805,15 @@ fn chaos_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         context,
     })?;
 
-    let scenario = crng.random_range(0..3u32);
+    let scenario = crng.random_range(0..7u32);
     match scenario {
         0 => chaos_fault_storm_scenario(h, cfg, phase_no, &mut crng),
         1 => chaos_mid_rebuild_parity_scenario(h, cfg, phase_no, &mut crng),
-        _ => chaos_cascaded_rebuild_scenario(h, cfg, phase_no, &mut crng),
+        2 => chaos_cascaded_rebuild_scenario(h, cfg, phase_no, &mut crng),
+        3 => chaos_reordered_cache_scenario(h, cfg, phase_no, &mut crng),
+        4 => chaos_phantom_misdirected_scenario(h, phase_no, &mut crng),
+        5 => chaos_straggler_markov_scenario(h, cfg, phase_no, &mut crng),
+        _ => chaos_chained_cascade_scenario(h, phase_no, &mut crng),
     }
 }
 
@@ -2205,7 +2824,13 @@ fn chaos_fault_storm_scenario(
     crng: &mut ChaCha8Rng,
 ) -> Result<(), Failure> {
     h.epoch += 1;
-    let lanes = Rc::new(plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch));
+    let lanes = Rc::new(plan_lanes(
+        h.seed,
+        h.epoch,
+        &h.geo,
+        &h.rig.core,
+        cfg.lanes_per_epoch,
+    ));
     let events: Rc<RefCell<Vec<Ev>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Snapshot fault counters across all disks so we accurately tally fires.
@@ -2307,11 +2932,11 @@ fn chaos_fault_storm_scenario(
     h.exe.clear_tasks();
 
     let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+    let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { SimRig::reopen(data, parity, &dl, np, params).await },
+            async move { reopen_rig(&g, data, parity).await },
             "chaos storm reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -2359,9 +2984,10 @@ fn chaos_fault_storm_scenario(
                 l.off
             );
         } else {
-            for (s, sector) in got.chunks(512).enumerate() {
-                let want_new = &l.payload[s * 512..s * 512 + sector.len()];
-                let want_old = &baseline[s * 512..s * 512 + sector.len()];
+            let au = h.rig.data[l.vdev].atomic_unit() as usize;
+            for (s, sector) in got.chunks(au).enumerate() {
+                let want_new = &l.payload[s * au..s * au + sector.len()];
+                let want_old = &baseline[s * au..s * au + sector.len()];
                 ensure!(
                     h,
                     sector == want_new || sector == want_old,
@@ -2392,23 +3018,24 @@ fn chaos_mid_rebuild_parity_scenario(
     h.rig.parity[j].kill();
     h.rig.core.fail_disk(target);
 
-    let spare_len = testkit::parity_dev_len(h.pcover(), h.geo.region);
-    let spare = SimDev::new(
+    let spare_len = h.geo.parity_dev_len(h.pcover());
+    let spare = SimDev::with_atomic_unit(
         spare_len,
+        h.geo.parity_au[j],
         substream(h.seed, &format!("chaos-spare-{phase_no}-0")),
     );
-    let (region, pcover) = (h.geo.region, h.pcover());
+    let (g, pcover) = (h.geo.clone(), h.pcover());
     let sp = spare.clone();
     let log = h
         .drive(
-            async move { testkit::create_intent(&sp, region, pcover, FUZZ_UUID, true).await },
+            async move { g.create_intent(&sp, pcover, true).await },
             "chaos parity spare intent",
         )?
         .map_err(|context| Failure {
             seed: h.seed,
             context,
         })?;
-    let member = testkit::parity_member(&spare, region).map_err(|context| Failure {
+    let member = h.geo.parity_member(&spare).map_err(|context| Failure {
         seed: h.seed,
         context,
     })?;
@@ -2423,7 +3050,13 @@ fn chaos_mid_rebuild_parity_scenario(
 
     // Race partial parity rebuild against live writers + `clear_idle`, then cut.
     h.epoch += 1;
-    let lanes = Rc::new(plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch));
+    let lanes = Rc::new(plan_lanes(
+        h.seed,
+        h.epoch,
+        &h.geo,
+        &h.rig.core,
+        cfg.lanes_per_epoch,
+    ));
     let events: Rc<RefCell<Vec<Ev>>> = Rc::new(RefCell::new(Vec::new()));
     let fid = Rc::new(RefCell::new(0usize));
     for t in 0..2usize {
@@ -2490,11 +3123,11 @@ fn chaos_mid_rebuild_parity_scenario(
     h.exe.clear_tasks();
 
     let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+    let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { SimRig::reopen(data, parity, &dl, np, params).await },
+            async move { reopen_rig(&g, data, parity).await },
             "chaos mid-rebuild reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -2540,9 +3173,10 @@ fn chaos_mid_rebuild_parity_scenario(
                 "chaos mid-rebuild committed lane {k} lost"
             );
         } else {
-            for (s, sector) in got.chunks(512).enumerate() {
-                let want_new = &l.payload[s * 512..s * 512 + sector.len()];
-                let want_old = &baseline[s * 512..s * 512 + sector.len()];
+            let au = h.rig.data[l.vdev].atomic_unit() as usize;
+            for (s, sector) in got.chunks(au).enumerate() {
+                let want_new = &l.payload[s * au..s * au + sector.len()];
+                let want_old = &baseline[s * au..s * au + sector.len()];
                 ensure!(
                     h,
                     sector == want_new || sector == want_old,
@@ -2585,12 +3219,16 @@ fn chaos_cascaded_rebuild_scenario(
         victim_simdev(&h.rig, target).kill();
         h.rig.core.fail_disk(target);
 
-        let spare_len = match target {
-            DiskRef::Data(i) => h.geo.data_lens[i as usize],
-            DiskRef::Parity(_) => testkit::parity_dev_len(h.pcover(), h.geo.region),
+        let (spare_len, spare_au) = match target {
+            DiskRef::Data(i) => (h.geo.data_lens[i as usize], h.geo.data_au[i as usize]),
+            DiskRef::Parity(j) => (
+                h.geo.parity_dev_len(h.pcover()),
+                h.geo.parity_au[j as usize],
+            ),
         };
-        let spare1 = SimDev::new(
+        let spare1 = SimDev::with_atomic_unit(
             spare_len,
+            spare_au,
             substream(h.seed, &format!("chaos-spare-{phase_no}-a1")),
         );
         match target {
@@ -2611,20 +3249,18 @@ fn chaos_cascaded_rebuild_scenario(
                 h.rig.data[i as usize] = spare1;
             }
             DiskRef::Parity(j) => {
-                let (region, pcover) = (h.geo.region, h.pcover());
+                let (g, pcover) = (h.geo.clone(), h.pcover());
                 let sp = spare1.clone();
                 let log = h
                     .drive(
-                        async move {
-                            testkit::create_intent(&sp, region, pcover, FUZZ_UUID, true).await
-                        },
+                        async move { g.create_intent(&sp, pcover, true).await },
                         "chaos spare1 intent",
                     )?
                     .map_err(|context| Failure {
                         seed: h.seed,
                         context,
                     })?;
-                let m = testkit::parity_member(&spare1, region).map_err(|context| Failure {
+                let m = h.geo.parity_member(&spare1).map_err(|context| Failure {
                     seed: h.seed,
                     context,
                 })?;
@@ -2708,23 +3344,24 @@ fn chaos_cascaded_rebuild_scenario(
 
     h.rig.parity[v1_idx].kill();
     h.rig.core.fail_disk(v1);
-    let spare_len = testkit::parity_dev_len(h.pcover(), h.geo.region);
-    let spare1 = SimDev::new(
+    let spare_len = h.geo.parity_dev_len(h.pcover());
+    let spare1 = SimDev::with_atomic_unit(
         spare_len,
+        h.geo.parity_au[v1_idx],
         substream(h.seed, &format!("chaos-spare-{phase_no}-b1")),
     );
-    let (region, pcover) = (h.geo.region, h.pcover());
+    let (g, pcover) = (h.geo.clone(), h.pcover());
     let sp = spare1.clone();
     let log = h
         .drive(
-            async move { testkit::create_intent(&sp, region, pcover, FUZZ_UUID, true).await },
+            async move { g.create_intent(&sp, pcover, true).await },
             "chaos b1 intent",
         )?
         .map_err(|context| Failure {
             seed: h.seed,
             context,
         })?;
-    let member1 = testkit::parity_member(&spare1, region).map_err(|context| Failure {
+    let member1 = h.geo.parity_member(&spare1).map_err(|context| Failure {
         seed: h.seed,
         context,
     })?;
@@ -2752,7 +3389,7 @@ fn chaos_cascaded_rebuild_scenario(
 
     // Run surviving writers + `clear_idle`, then power-cut mid-flight.
     h.epoch += 1;
-    let mut lanes = plan_lanes(h.seed, h.epoch, &h.geo, cfg.lanes_per_epoch);
+    let mut lanes = plan_lanes(h.seed, h.epoch, &h.geo, &h.rig.core, cfg.lanes_per_epoch);
     if let DiskRef::Data(i) = v2 {
         lanes.retain(|l| l.vdev != i as usize);
     }
@@ -2813,11 +3450,11 @@ fn chaos_cascaded_rebuild_scenario(
     // Reopen: v1's all-dirty parity spare is recovered in full while v2 is
     // re-failed before recovery.
     let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
-    let (dl, np, params) = (h.geo.data_lens.clone(), h.geo.n_parity, rig_params(&h.geo));
+    let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { SimRig::reopen(data, parity, &dl, np, params).await },
+            async move { reopen_rig(&g, data, parity).await },
             "chaos cascade reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -2863,9 +3500,10 @@ fn chaos_cascaded_rebuild_scenario(
                 "chaos cascade committed lane {k} lost"
             );
         } else {
-            for (s, sector) in got.chunks(512).enumerate() {
-                let want_new = &l.payload[s * 512..s * 512 + sector.len()];
-                let want_old = &baseline[s * 512..s * 512 + sector.len()];
+            let au = h.rig.data[l.vdev].atomic_unit() as usize;
+            for (s, sector) in got.chunks(au).enumerate() {
+                let want_new = &l.payload[s * au..s * au + sector.len()];
+                let want_old = &baseline[s * au..s * au + sector.len()];
                 ensure!(
                     h,
                     sector == want_new || sector == want_old,
@@ -2886,4 +3524,1453 @@ fn chaos_cascaded_rebuild_scenario(
     )?
     .map_err(|context| Failure { seed, context })?;
     h.audit_durable("chaos cascade final audit")
+}
+
+/// Chaos scenario 3: adversarial `power_cut_reordered` during active
+/// concurrent writes + `clear_idle`. Selectively persists newer un-flushed
+/// `ack_seq` sectors while dropping older ones, directly hunting flush-watermark
+/// and intent-before-data ordering bugs under the full block-contract oracle.
+fn chaos_reordered_cache_scenario(
+    h: &mut Harness,
+    cfg: &FuzzConfig,
+    phase_no: u32,
+    crng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    h.summary.reordered_cache_cuts += 1;
+    h.epoch += 1;
+    let lanes = Rc::new(plan_lanes(
+        h.seed,
+        h.epoch,
+        &h.geo,
+        &h.rig.core,
+        cfg.lanes_per_epoch,
+    ));
+    let events: Rc<RefCell<Vec<Ev>>> = Rc::new(RefCell::new(Vec::new()));
+    let fid = Rc::new(RefCell::new(0usize));
+    for t in 0..2usize {
+        let core = h.rig.core.clone();
+        let lanes = lanes.clone();
+        let events = events.clone();
+        let fid = fid.clone();
+        h.exe.spawn(async move {
+            let mut k = t;
+            while k < lanes.len() {
+                let l = &lanes[k];
+                let mut buf = AlignedBuf::new(l.payload.len());
+                buf.as_mut_slice().copy_from_slice(&l.payload);
+                if core.write(l.vdev, l.off, &buf).await.is_ok() {
+                    events.borrow_mut().push(Ev::Acked { lane: k });
+                    if k % 3 == 2 {
+                        let id = {
+                            let mut f = fid.borrow_mut();
+                            *f += 1;
+                            *f
+                        };
+                        events.borrow_mut().push(Ev::FlushIssued {
+                            vdev: l.vdev,
+                            fid: id,
+                        });
+                        if core.flush(l.vdev).await.is_ok() {
+                            events.borrow_mut().push(Ev::FlushDone { fid: id });
+                        }
+                    }
+                }
+                k += 2;
+            }
+        });
+    }
+    let ci_counters = ClearIdleCounters::default();
+    spawn_clear_idle_task(
+        &mut h.exe,
+        h.rig.core.clone(),
+        substream(h.seed, &format!("chaos-reord-ci-{phase_no}")),
+        ci_counters.clone(),
+    );
+
+    let cut = crng.random_range(15..1200u64);
+    let cut_outcome = h.exe.run_until(|| false, cut);
+    if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
+        h.summary.cut_in_flight += 1;
+    }
+    ci_counters.fold_into(&mut h.summary);
+    let events: Vec<Ev> = events.borrow().clone();
+
+    let mut cut_rng = substream(h.seed, &format!("chaos-reord-cut-{phase_no}"));
+    for d in h.rig.data.iter().chain(&h.rig.parity) {
+        d.power_cut_reordered(&mut cut_rng);
+    }
+    h.exe.clear_tasks();
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let seed = h.seed;
+    let rig = h
+        .drive(
+            async move { reopen_rig(&g, data, parity).await },
+            "reordered-cache reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.recover().await.map_err(|e| e.to_string()) },
+        "reordered-cache recover",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    let committed_set = committed(&events, &lanes);
+    if !committed_set.is_empty() {
+        h.summary.committed_nonempty += 1;
+    }
+    let core = h.rig.core.clone();
+    let lanes2 = lanes.clone();
+    let shadow_baseline = h.shadow.clone();
+    let read_back: Vec<Vec<u8>> = h
+        .drive(
+            async move {
+                let mut out = Vec::new();
+                for l in lanes2.iter() {
+                    let mut buf = AlignedBuf::new(l.payload.len());
+                    core.read(l.vdev, l.off, &mut buf)
+                        .await
+                        .map_err(|e| format!("reordered-cache read: {e}"))?;
+                    out.push(buf.as_slice().to_vec());
+                }
+                Ok::<_, String>(out)
+            },
+            "reordered-cache post-recovery reads",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+
+    for (k, l) in lanes.iter().enumerate() {
+        let got = &read_back[k];
+        let baseline = &shadow_baseline[l.vdev][l.off as usize..l.off as usize + l.payload.len()];
+        if committed_set.contains(&k) {
+            ensure!(
+                h,
+                got == &l.payload,
+                "reordered-cache committed lane {k} lost (vdev {}, off {})",
+                l.vdev,
+                l.off
+            );
+        } else {
+            let au = h.rig.data[l.vdev].atomic_unit() as usize;
+            for (s, sector) in got.chunks(au).enumerate() {
+                let want_new = &l.payload[s * au..s * au + sector.len()];
+                let want_old = &baseline[s * au..s * au + sector.len()];
+                ensure!(
+                    h,
+                    sector == want_new || sector == want_old,
+                    "reordered-cache lane {k} sector {s} holds a third value"
+                );
+            }
+        }
+        h.shadow[l.vdev][l.off as usize..l.off as usize + got.len()].copy_from_slice(got);
+    }
+
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "reordered-cache settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.audit_durable("reordered-cache post-recovery audit")
+}
+
+/// Chaos scenario 4: `PhantomWrite` and `MisdirectedWrite` blast-radius
+/// verification.
+///
+/// 1. Parity-side `PhantomWrite` or `MisdirectedWrite` (armed after priming
+///    the target region's intent bit so the fault hits parity data, not the
+///    intent log) MUST be detected and healed by `scrub` with zero data-disk
+///    modification.
+/// 2. Data-side `PhantomWrite` MUST be adopted cleanly into parity by `scrub`
+///    without panicking, leaking stripe locks, or corrupting unrelated stripes.
+fn chaos_phantom_misdirected_scenario(
+    h: &mut Harness,
+    phase_no: u32,
+    crng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let mut prng = substream(seed, &format!("chaos-pm-{phase_no}"));
+
+    // --- Part 1: parity-side PhantomWrite or MisdirectedWrite ---
+    let j = prng.random_range(0..h.rig.parity.len());
+    let v = prng.random_range(0..h.geo.data_lens.len());
+    let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+    let len = align;
+    let vlen = h.geo.data_lens[v];
+    let n_slots = vlen / align;
+    let off = prng.random_range(0..n_slots) * align;
+
+    // Prime the region's intent bit dirty so the next write hits parity data
+    // directly without an intervening intent-log write.
+    let prime_pay: Vec<u8> = h.shadow[v][off as usize..off as usize + len as usize]
+        .iter()
+        .map(|&b| b ^ 0x33)
+        .collect();
+    {
+        let core = h.rig.core.clone();
+        let p = prime_pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(v, off, &buf).await.map_err(|e| e.to_string())
+            },
+            "phantom/misdirected prime write",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    h.shadow[v][off as usize..off as usize + len as usize].copy_from_slice(&prime_pay);
+
+    let use_misdirected = prng.random_bool(0.5);
+    let action = if use_misdirected {
+        let pc = h.pcover();
+        let g = h.geo.granule;
+        let par_align = align.max(h.rig.parity[j].atomic_unit() as u64);
+        let target_off = if pc > g {
+            let cur_g = off / g;
+            let ng = pc / g;
+            let other_g = (cur_g + prng.random_range(1..ng)) % ng;
+            other_g * g
+        } else {
+            let slots = pc / par_align;
+            let cur_s = off / par_align;
+            let other_s = (cur_s + 1) % slots;
+            other_s * par_align
+        };
+        FaultAction::MisdirectedWrite { target_off }
+    } else {
+        FaultAction::PhantomWrite
+    };
+
+    let before = h.rig.parity[j].fault_fires();
+    h.rig.parity[j].push_fault(OpKind::Write, action);
+
+    let pay2: Vec<u8> = prime_pay.iter().map(|&b| b ^ 0xA5).collect();
+    {
+        let core = h.rig.core.clone();
+        let p = pay2.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(v, off, &buf).await.map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "parity phantom/misdirected write+settle",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    h.shadow[v][off as usize..off as usize + len as usize].copy_from_slice(&pay2);
+
+    let after = h.rig.parity[j].fault_fires();
+    let fired = if use_misdirected {
+        let d = after.misdirected_write - before.misdirected_write;
+        h.summary.misdirected_write_fires += d;
+        d
+    } else {
+        let d = after.phantom_write - before.phantom_write;
+        h.summary.phantom_write_fires += d;
+        d
+    };
+    h.rig.parity[j].clear_faults();
+    ensure!(
+        h,
+        fired >= 1,
+        "parity phantom/misdirected fault ({action:?}) never fired"
+    );
+
+    let data_before: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
+    let core = h.rig.core.clone();
+    let report = h
+        .drive(
+            async move {
+                loop {
+                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    if r.progress.done {
+                        return Ok::<_, String>(r);
+                    }
+                }
+            },
+            "parity phantom/misdirected scrub",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    ensure!(
+        h,
+        report.repaired_parity >= 1,
+        "scrub failed to detect/heal parity {action:?}: {report:?}"
+    );
+    h.audit_durable("parity phantom/misdirected post-scrub audit")?;
+    let data_after: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
+    ensure!(
+        h,
+        data_before == data_after,
+        "scrub modified data disks while healing parity {action:?}"
+    );
+    h.verify_shadow("parity phantom/misdirected post-scrub shadow")?;
+
+    // --- Part 2: data-side PhantomWrite ---
+    let dv = crng.random_range(0..h.geo.data_lens.len());
+    let d_align = h.rig.core.vdev_io_align(dv).unwrap_or(512) as u64;
+    let d_len = d_align;
+    let d_slots = h.geo.data_lens[dv] / d_align;
+    let d_off = prng.random_range(0..d_slots) * d_align;
+    let d_pay: Vec<u8> = h.shadow[dv][d_off as usize..d_off as usize + d_len as usize]
+        .iter()
+        .map(|&b| b ^ 0x5A)
+        .collect();
+
+    let d_before = h.rig.data[dv].fault_fires();
+    h.rig.data[dv].push_fault(OpKind::Write, FaultAction::PhantomWrite);
+    {
+        let core = h.rig.core.clone();
+        let p = d_pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(dv, d_off, &buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "data phantom write+settle",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    let d_fired = h.rig.data[dv].fault_fires().phantom_write - d_before.phantom_write;
+    h.rig.data[dv].clear_faults();
+    ensure!(h, d_fired >= 1, "data-side PhantomWrite never fired");
+    h.summary.phantom_write_fires += d_fired;
+
+    // Scrub must adopt the retained old data bytes cleanly into parity without
+    // panicking, leaking stripe locks, or corrupting unrelated stripes.
+    let core = h.rig.core.clone();
+    let report = h
+        .drive(
+            async move {
+                loop {
+                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    if r.progress.done {
+                        return Ok::<_, String>(r);
+                    }
+                }
+            },
+            "data phantom scrub",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    ensure!(
+        h,
+        report.repaired_parity >= 1,
+        "scrub failed to adopt data-side PhantomWrite into parity: {report:?}"
+    );
+    h.audit_durable("data phantom post-scrub audit")?;
+    h.verify_shadow("data phantom post-scrub shadow")?;
+
+    // Follow-up normal write on the same stripe proves no stripe lock leaked.
+    {
+        let core = h.rig.core.clone();
+        let p = d_pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(dv, d_off, &buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "data phantom post-scrub lock-leak probe",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    h.shadow[dv][d_off as usize..d_off as usize + d_len as usize].copy_from_slice(&d_pay);
+    h.audit_durable("data phantom post-probe audit")?;
+    h.summary.phantom_misdirected_scrubs += 1;
+    Ok(())
+}
+
+/// Queue a deterministic `MarkovFaultModel` transient error storm on `dev`,
+/// guaranteeing at least 1 and at most 6 transient faults are armed so both
+/// liveness and progress are ensured.
+fn arm_markov_transient_storm(dev: &SimDev, op: OpKind, rng: &mut ChaCha8Rng) -> usize {
+    let mut model = MarkovFaultModel::new();
+    let mut pushed = 0usize;
+    for _ in 0..16 {
+        if let Some(act) = model.next_fault(rng, false) {
+            dev.push_fault(op, act);
+            pushed += 1;
+            if pushed >= 6 {
+                break;
+            }
+        }
+    }
+    if pushed == 0 {
+        for _ in 0..64 {
+            if let Some(act) = model.next_fault(rng, false) {
+                dev.push_fault(op, act);
+                pushed += 1;
+                break;
+            }
+        }
+    }
+    if pushed == 0 {
+        dev.push_fault(op, FaultAction::ErrIo { transient: true });
+        pushed = 1;
+    }
+    pushed
+}
+
+/// Plan deliberately overlapping wide lanes spanning `1..=2.5` granules (when
+/// disk size permits), aligned to each vdev's `vdev_io_align`.
+fn plan_overlapping_wide_lanes(
+    seed: u64,
+    label: &str,
+    geo: &Geometry,
+    core: &ArrayCore<Wdev>,
+    exclude_vdev: Option<usize>,
+    count: usize,
+) -> Vec<Lane> {
+    let mut rng = substream(seed, label);
+    let eligible: Vec<usize> = (0..geo.data_lens.len())
+        .filter(|&v| exclude_vdev != Some(v))
+        .collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Lane> = Vec::with_capacity(count);
+    for k in 0..count {
+        // Cluster pairs of writes onto the same vdev/stripe to force overlap.
+        let vdev = if k > 0 && k % 2 == 1 {
+            out[k - 1].vdev
+        } else {
+            *eligible.choose(&mut rng).unwrap()
+        };
+        let vlen = geo.data_lens[vdev];
+        let align = core.vdev_io_align(vdev).unwrap_or(512) as u64;
+        let lo = geo.granule.min(vlen);
+        let hi = (geo.granule * 5 / 2).min(vlen);
+        let size = if hi > lo {
+            ((rng.random_range(lo..=hi) / align) * align).max(align)
+        } else {
+            ((lo / align) * align).max(align)
+        }
+        .min(vlen);
+        let max_off = vlen - size;
+        let off = if k > 0 && k % 2 == 1 && out[k - 1].vdev == vdev && max_off > 0 {
+            // Overlap the previous lane by shifting by +/- align..granule.
+            let prev = out[k - 1].off;
+            let shift = rng.random_range(0..=(geo.granule / align)) * align;
+            let cand = if prev + shift <= max_off {
+                prev + shift
+            } else {
+                prev.saturating_sub(shift).min(max_off)
+            };
+            (cand / align) * align
+        } else if max_off == 0 {
+            0
+        } else {
+            rng.random_range(0..=(max_off / align)) * align
+        };
+        let mut prng = substream(seed, &format!("{label}-pay-{k}"));
+        let payload: Vec<u8> = (0..size as usize).map(|_| prng.random()).collect();
+        out.push(Lane { vdev, off, payload });
+    }
+    out
+}
+
+/// Build per-vdev, per-atomic-unit legal sector candidate sets for overlapping
+/// concurrent writes (baseline plus every lane touching that sector).
+fn build_legal_sector_sets(h: &Harness, lanes: &[Lane]) -> Vec<Vec<Vec<Vec<u8>>>> {
+    let mut legal: Vec<Vec<Vec<Vec<u8>>>> = h
+        .geo
+        .data_lens
+        .iter()
+        .enumerate()
+        .map(|(v, &vlen)| {
+            let au = h.rig.data[v].atomic_unit() as usize;
+            let n_sec = vlen as usize / au;
+            (0..n_sec)
+                .map(|s| vec![h.shadow[v][s * au..(s + 1) * au].to_vec()])
+                .collect()
+        })
+        .collect();
+    for l in lanes {
+        let au = h.rig.data[l.vdev].atomic_unit() as usize;
+        let start = l.off as usize / au;
+        let count = l.payload.len() / au;
+        for i in 0..count {
+            let slice = l.payload[i * au..(i + 1) * au].to_vec();
+            let cands = &mut legal[l.vdev][start + i];
+            if !cands.contains(&slice) {
+                cands.push(slice);
+            }
+        }
+    }
+    legal
+}
+
+/// Verify every vdev in `check_vdevs` against `legal` sector-by-sector and
+/// adopt the recovered bytes into `h.shadow`.
+fn verify_and_adopt_legal(
+    h: &mut Harness,
+    check_vdevs: &[usize],
+    legal: &[Vec<Vec<Vec<u8>>>],
+    what: &str,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let core = h.rig.core.clone();
+    let lens = h.geo.data_lens.clone();
+    let granule = h.geo.granule;
+    let vdevs = check_vdevs.to_vec();
+    let what_owned = what.to_string();
+    let images: Vec<(usize, Vec<u8>)> = h
+        .drive(
+            async move {
+                let mut out = Vec::with_capacity(vdevs.len());
+                for v in vdevs {
+                    let vlen = lens[v];
+                    let mut img = Vec::with_capacity(vlen as usize);
+                    let mut off = 0u64;
+                    while off < vlen {
+                        let chunk = granule.min(vlen - off) as usize;
+                        let mut buf = AlignedBuf::new(chunk);
+                        core.read(v, off, &mut buf)
+                            .await
+                            .map_err(|e| format!("{what_owned} read vdev {v} off {off}: {e}"))?;
+                        img.extend_from_slice(buf.as_slice());
+                        off += chunk as u64;
+                    }
+                    out.push((v, img));
+                }
+                Ok::<_, String>(out)
+            },
+            what,
+        )?
+        .map_err(|context| Failure { seed, context })?;
+
+    for (v, img) in images {
+        let au = h.rig.data[v].atomic_unit() as usize;
+        for (s, sector) in img.chunks(au).enumerate() {
+            ensure!(
+                h,
+                legal[v][s].iter().any(|c| c.as_slice() == sector),
+                "{what}: vdev {v} sector {s} holds a third value outside legal candidate set"
+            );
+        }
+        h.shadow[v] = img;
+    }
+    Ok(())
+}
+
+/// Chaos scenario 5: asymmetric extreme stragglers (`DelaySteps(40..=100)`) +
+/// overlapping wide lanes + `clear_idle` + concurrent `scrub` (Stage 1) +
+/// degraded `degraded_read` (Stage 2) + `MarkovFaultModel` bursty transient
+/// `EAGAIN` storms.
+fn chaos_straggler_markov_scenario(
+    h: &mut Harness,
+    cfg: &FuzzConfig,
+    phase_no: u32,
+    crng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let mut sm_rng = substream(seed, &format!("chaos-sm-{phase_no}"));
+
+    // --- Stage 1: all-healthy straggler + Markov storm + overlapping wide
+    // lanes + clear_idle + concurrent scrub -> power cut -> recover ---
+    h.epoch += 1;
+    let n_lanes = (cfg.lanes_per_epoch as usize).clamp(6, 12);
+    let lanes = Rc::new(plan_overlapping_wide_lanes(
+        seed,
+        &format!("chaos-sm1-lanes-{phase_no}"),
+        &h.geo,
+        &h.rig.core,
+        None,
+        n_lanes,
+    ));
+    let legal = build_legal_sector_sets(h, &lanes);
+
+    let before_fires: Vec<_> = h
+        .rig
+        .data
+        .iter()
+        .chain(&h.rig.parity)
+        .map(|d| d.fault_fires())
+        .collect();
+
+    let slow_par = sm_rng.random_range(0..h.rig.parity.len());
+    let extreme_delay = sm_rng.random_range(40..=100u32);
+    h.rig.parity[slow_par].set_fault_all(OpKind::Write, FaultAction::DelaySteps(extreme_delay));
+
+    let storm_is_par = h.rig.parity.len() > 1 && sm_rng.random_bool(0.5);
+    let storm_op = if sm_rng.random_bool(0.7) {
+        OpKind::Write
+    } else {
+        OpKind::Read
+    };
+    if storm_is_par {
+        let pj = (slow_par + 1) % h.rig.parity.len();
+        arm_markov_transient_storm(&h.rig.parity[pj], storm_op, &mut sm_rng);
+    } else {
+        let di = sm_rng.random_range(0..h.rig.data.len());
+        arm_markov_transient_storm(&h.rig.data[di], storm_op, &mut sm_rng);
+    }
+
+    for t in 0..3usize {
+        let core = h.rig.core.clone();
+        let lanes = lanes.clone();
+        h.exe.spawn(async move {
+            let mut k = t;
+            while k < lanes.len() {
+                let l = &lanes[k];
+                let mut buf = AlignedBuf::new(l.payload.len());
+                buf.as_mut_slice().copy_from_slice(&l.payload);
+                // Retry once on transient error so writers exercise recovery
+                // across the Markov burst.
+                let mut ok = core.write(l.vdev, l.off, &buf).await.is_ok();
+                if !ok {
+                    ok = core.write(l.vdev, l.off, &buf).await.is_ok();
+                }
+                if ok && k % 2 == 1 {
+                    let _ = core.flush(l.vdev).await;
+                }
+                k += 3;
+            }
+        });
+    }
+    let ci_counters = ClearIdleCounters::default();
+    spawn_clear_idle_task(
+        &mut h.exe,
+        h.rig.core.clone(),
+        substream(seed, &format!("chaos-sm1-ci-{phase_no}")),
+        ci_counters.clone(),
+    );
+    {
+        let core = h.rig.core.clone();
+        h.exe.spawn(async move {
+            for _ in 0..6 {
+                match core.scrub_step(2).await {
+                    Ok(r) if r.progress.done => break,
+                    Ok(_) | Err(_) => yield_now().await,
+                }
+            }
+        });
+    }
+
+    let cut = crng.random_range(120..1200u64);
+    let cut_outcome = h.exe.run_until(|| false, cut);
+    if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
+        h.summary.cut_in_flight += 1;
+    }
+    ci_counters.fold_into(&mut h.summary);
+    for (d, before) in h.rig.data.iter().chain(&h.rig.parity).zip(before_fires) {
+        let after = d.fault_fires();
+        h.summary.transient_eio_fires += after.transient_eio - before.transient_eio;
+        h.summary.delay_fires += after.delay - before.delay;
+        d.clear_faults();
+    }
+
+    if sm_rng.random_bool(0.5) {
+        for d in h.rig.data.iter().chain(&h.rig.parity) {
+            d.power_cut_reordered(&mut sm_rng);
+        }
+        h.summary.reordered_cache_cuts += 1;
+    } else {
+        testkit::power_cut_all(&h.rig);
+    }
+    h.exe.clear_tasks();
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig(&g, data, parity).await },
+            "straggler-markov stage1 reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.recover().await.map_err(|e| e.to_string()) },
+        "straggler-markov stage1 recover",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    let all_vdevs: Vec<usize> = (0..h.geo.data_lens.len()).collect();
+    verify_and_adopt_legal(h, &all_vdevs, &legal, "straggler-markov stage1 oracle")?;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "straggler-markov stage1 settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.audit_durable("straggler-markov stage1 audit")?;
+
+    // --- Stage 2: degraded straggler + Markov storm + overlapping wide lanes
+    // + racing degraded_read + clear_idle ---
+    let d_victim = sm_rng.random_range(0..h.geo.data_lens.len());
+    let victim_ref = DiskRef::Data(d_victim as u32);
+    h.rig.core.fail_disk(victim_ref);
+
+    let before_fires2: Vec<_> = h
+        .rig
+        .data
+        .iter()
+        .chain(&h.rig.parity)
+        .map(|d| d.fault_fires())
+        .collect();
+
+    let slow_delay2 = sm_rng.random_range(40..=100u32);
+    h.rig.parity[0].set_fault_all(OpKind::Read, FaultAction::DelaySteps(slow_delay2));
+    arm_markov_transient_storm(&h.rig.parity[0], OpKind::Write, &mut sm_rng);
+    if h.rig.data.len() > 1 {
+        let surv = (d_victim + 1) % h.rig.data.len();
+        arm_markov_transient_storm(&h.rig.data[surv], OpKind::Read, &mut sm_rng);
+    }
+
+    let lanes2 = Rc::new(plan_overlapping_wide_lanes(
+        seed,
+        &format!("chaos-sm2-lanes-{phase_no}"),
+        &h.geo,
+        &h.rig.core,
+        Some(d_victim),
+        6,
+    ));
+    let legal2 = build_legal_sector_sets(h, &lanes2);
+
+    for t in 0..2usize {
+        let core = h.rig.core.clone();
+        let lanes2 = lanes2.clone();
+        h.exe.spawn(async move {
+            let mut k = t;
+            while k < lanes2.len() {
+                let l = &lanes2[k];
+                let mut buf = AlignedBuf::new(l.payload.len());
+                buf.as_mut_slice().copy_from_slice(&l.payload);
+                for _ in 0..8 {
+                    if core.write(l.vdev, l.off, &buf).await.is_ok() {
+                        break;
+                    }
+                }
+                k += 2;
+            }
+        });
+    }
+
+    let degraded_reads = Rc::new(RefCell::new(0u64));
+    let read_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    {
+        let core = h.rig.core.clone();
+        let vlen = h.geo.data_lens[d_victim];
+        let granule = h.geo.granule;
+        let vgran = h.granules(vlen);
+        let victim_shadow = h.shadow[d_victim].clone();
+        let (dr, rerr) = (degraded_reads.clone(), read_err.clone());
+        h.exe.spawn(async move {
+            for gi in 0..vgran.min(4) {
+                let off = gi * granule;
+                let len = granule.min(vlen - off) as usize;
+                let mut buf = AlignedBuf::new(len);
+                let mut succeeded = false;
+                for _ in 0..24 {
+                    match core.read(d_victim, off, &mut buf).await {
+                        Ok(()) => {
+                            if buf.as_slice() != &victim_shadow[off as usize..off as usize + len] {
+                                *rerr.borrow_mut() = Some(format!(
+                                    "straggler-markov degraded read vdev {d_victim} off {off} \
+                                     diverged from frozen shadow"
+                                ));
+                                return;
+                            }
+                            *dr.borrow_mut() += 1;
+                            succeeded = true;
+                            break;
+                        }
+                        Err(_) => yield_now().await,
+                    }
+                }
+                if !succeeded {
+                    *rerr.borrow_mut() = Some(format!(
+                        "straggler-markov degraded read vdev {d_victim} off {off} exhausted retries"
+                    ));
+                    return;
+                }
+            }
+        });
+    }
+
+    let ci_counters2 = ClearIdleCounters::default();
+    spawn_clear_idle_task(
+        &mut h.exe,
+        h.rig.core.clone(),
+        substream(seed, &format!("chaos-sm2-ci-{phase_no}")),
+        ci_counters2.clone(),
+    );
+
+    let out = h.exe.run_until(|| false, 10_000_000);
+    ensure!(
+        h,
+        matches!(out, RunOutcome::Stalled),
+        "straggler-markov stage2 stalled/budget ({out:?})"
+    );
+    ci_counters2.fold_into(&mut h.summary);
+    h.summary.degraded_reads_raced += *degraded_reads.borrow();
+    if let Some(context) = read_err.borrow_mut().take() {
+        return Err(Failure { seed, context });
+    }
+    for (d, before) in h.rig.data.iter().chain(&h.rig.parity).zip(before_fires2) {
+        let after = d.fault_fires();
+        h.summary.transient_eio_fires += after.transient_eio - before.transient_eio;
+        h.summary.delay_fires += after.delay - before.delay;
+        d.clear_faults();
+    }
+
+    testkit::power_cut_all(&h.rig);
+    h.exe.clear_tasks();
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig(&g, data, parity).await },
+            "straggler-markov stage2 reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    h.rig.core.fail_disk(victim_ref);
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.recover().await.map_err(|e| e.to_string()) },
+        "straggler-markov stage2 recover",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    let survivors: Vec<usize> = (0..h.geo.data_lens.len())
+        .filter(|&v| v != d_victim)
+        .collect();
+    verify_and_adopt_legal(h, &survivors, &legal2, "straggler-markov stage2 oracle")?;
+    h.verify_shadow("straggler-markov stage2 degraded shadow")?;
+
+    replace_and_rebuild_victim(h, victim_ref, &format!("chaos-sm-spare-{phase_no}"), None)?;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "straggler-markov stage2 settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.audit_durable("straggler-markov stage2 audit")?;
+
+    h.summary.extreme_straggler_runs += 1;
+    h.summary.overlapping_lane_runs += 1;
+    h.summary.markov_storms += 1;
+    Ok(())
+}
+
+/// Chaos scenario 6: multi-step chained failure cascade:
+/// `fail(d0) -> replace(d0, s1) -> fail(p0) mid-rebuild (when P >= 2) ->
+/// power_cut -> degraded start (d0 Absent + dead p0 Failed) -> replace(d0, s2)
+/// -> fail spare s2 mid-rebuild -> replace(d0, s3) -> rebuild -> replace p0 ->
+/// scrub -> full shadow & parity oracle`.
+fn chaos_chained_cascade_scenario(
+    h: &mut Harness,
+    phase_no: u32,
+    crng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let n_data = h.geo.data_lens.len();
+    let n_par = h.rig.parity.len();
+    let d0_idx = crng.random_range(0..n_data);
+    let d0 = DiskRef::Data(d0_idx as u32);
+    let fail_p0 = n_par >= 2;
+    let p0 = DiskRef::Parity(0);
+
+    // 1. fail(d0)
+    h.rig.data[d0_idx].kill();
+    h.rig.core.fail_disk(d0);
+
+    // 2. replace(d0, s1) and partially rebuild
+    let s1 = SimDev::with_atomic_unit(
+        h.geo.data_lens[d0_idx],
+        h.geo.data_au[d0_idx],
+        substream(seed, &format!("cascade-{phase_no}-s1")),
+    );
+    let m1 = WindowedDev::new(s1.clone(), 0, h.geo.data_lens[d0_idx]).map_err(|e| Failure {
+        seed,
+        context: format!("cascade s1 window: {e}"),
+    })?;
+    h.rig.core.replace_disk(d0, m1, None).map_err(|e| Failure {
+        seed,
+        context: format!("cascade replace s1: {e}"),
+    })?;
+    h.rig.data[d0_idx] = s1;
+
+    let core = h.rig.core.clone();
+    let _ = h
+        .drive(
+            async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+            "cascade s1 partial rebuild",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+
+    // 3. fail(p0) mid-rebuild (when P >= 2), plus a flushed surviving write so
+    //    degraded-start recovery has genuine dirty work.
+    if fail_p0 {
+        h.rig.parity[0].kill();
+        h.rig.core.fail_disk(p0);
+    }
+    if n_data >= 2 {
+        let d_live = (d0_idx + 1) % n_data;
+        let align = h.rig.core.vdev_io_align(d_live).unwrap_or(512) as u64;
+        let len = align.min(h.geo.data_lens[d_live]) as usize;
+        let pay: Vec<u8> = h.shadow[d_live][..len].iter().map(|&b| b ^ 0x6C).collect();
+        let core = h.rig.core.clone();
+        let p = pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(d_live, 0, &buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                core.flush(d_live).await.map_err(|e| e.to_string())
+            },
+            "cascade surviving write+flush",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+        h.shadow[d_live][..len].copy_from_slice(&pay);
+    }
+
+    // 4. power_cut -> degraded start (d0 Absent because s1 was only partially
+    //    rebuilt; p0 Failed with `None` intent because p0 is physically dead).
+    testkit::power_cut_all(&h.rig);
+    h.exe.clear_tasks();
+
+    let failed_par: Vec<usize> = if fail_p0 { vec![0] } else { Vec::new() };
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let fp = failed_par.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig_degraded(&g, data, parity, &fp).await },
+            "cascade degraded reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    h.rig.core.mark_absent(d0);
+
+    let core = h.rig.core.clone();
+    let rec = h
+        .drive(
+            async move { core.recover().await.map_err(|e| e.to_string()) },
+            "cascade degraded recover",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    ensure!(
+        h,
+        rec.unrecoverable_granules == 0,
+        "cascade degraded recovery reported unrecoverable granules: {rec:?}"
+    );
+    h.verify_shadow("cascade degraded-start read-back")?;
+
+    // 5. replace(d0, s2) -> partial rebuild -> fail spare s2 mid-rebuild!
+    let s2 = SimDev::with_atomic_unit(
+        h.geo.data_lens[d0_idx],
+        h.geo.data_au[d0_idx],
+        substream(seed, &format!("cascade-{phase_no}-s2")),
+    );
+    let m2 = WindowedDev::new(s2.clone(), 0, h.geo.data_lens[d0_idx]).map_err(|e| Failure {
+        seed,
+        context: format!("cascade s2 window: {e}"),
+    })?;
+    h.rig.core.replace_disk(d0, m2, None).map_err(|e| Failure {
+        seed,
+        context: format!("cascade replace s2: {e}"),
+    })?;
+    h.rig.data[d0_idx] = s2;
+
+    let core = h.rig.core.clone();
+    let step2 = h
+        .drive(
+            async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+            "cascade s2 partial rebuild",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig.data[d0_idx].kill();
+    h.rig.core.fail_disk(d0);
+    if !step2.progress.done {
+        let core = h.rig.core.clone();
+        let aborted = h.drive(
+            async move {
+                for _ in 0..8 {
+                    match core.rebuild_step(4).await {
+                        Ok(p) if p.progress.done => return false,
+                        Ok(_) => {}
+                        Err(_) => return true,
+                    }
+                }
+                false
+            },
+            "cascade s2 fail-spare abort check",
+        )?;
+        ensure!(
+            h,
+            aborted,
+            "cascade failing spare s2 mid-rebuild did not abort rebuild_step"
+        );
+        ensure!(
+            h,
+            h.rig.core.health().contains(&(d0, DiskHealth::Failed)),
+            "cascade failed spare s2 was promoted away from Failed"
+        );
+    }
+
+    // 6. replace(d0, s3) -> rebuild to completion (still with p0 failed if P>=2)
+    replace_and_rebuild_victim(h, d0, &format!("cascade-{phase_no}-s3"), None)?;
+
+    // 7. replace(p0, sp) -> rebuild p0 to completion
+    if fail_p0 {
+        replace_and_rebuild_victim(h, p0, &format!("cascade-{phase_no}-p0"), Some(0))?;
+    }
+
+    // 8. settle -> scrub (must report 0 repairs) -> full oracle
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "cascade final settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    let core = h.rig.core.clone();
+    let scrub = h
+        .drive(
+            async move {
+                loop {
+                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    if r.progress.done {
+                        return Ok::<_, String>(r);
+                    }
+                }
+            },
+            "cascade final scrub",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    ensure!(
+        h,
+        scrub.repaired_parity == 0,
+        "cascade final scrub found unexpected parity inconsistency: {scrub:?}"
+    );
+    h.verify_shadow("cascade final read-back")?;
+    h.audit_durable("cascade final audit")?;
+    h.summary.chained_cascades += 1;
+    Ok(())
+}
+
+/// Dynamic offline topology mutation phase: simulates real pool topology edits
+/// without losing `shadow` (`add_data_disk` including raising `pcover`,
+/// `remove_data_disk`, `remove_parity_disk` `P=3->2->1` with all-dirty resync
+/// and post-removal degraded-read shadow check, `add_parity_disk`, and
+/// `replace_with_larger_spare` clamped to original usable length).
+fn topology_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
+    h.summary.topology_phases += 1;
+    let topo_no = h.summary.topology_phases;
+    let seed = h.seed;
+    let mut trng = substream(seed, &format!("topo-{topo_no}"));
+
+    // Clean offline stop before topology mutation.
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "pre-topology settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.audit_durable("pre-topology audit")?;
+
+    let n_data = h.geo.data_lens.len();
+    let n_par = h.geo.n_parity;
+    let mut op = trng.random_range(0..5u32);
+    if op == 0 && n_data >= 14 {
+        op = 1;
+    } else if op == 1 && n_data <= 1 {
+        op = 0;
+    } else if op == 2 && n_par <= 1 {
+        op = 3;
+    } else if op == 3 && n_par >= 4 {
+        op = 2;
+    }
+
+    match op {
+        0 => topo_add_data_disk(h, cfg, topo_no, &mut trng),
+        1 => topo_remove_data_disk(h, &mut trng),
+        2 => topo_remove_parity_disk(h, &mut trng),
+        3 => topo_add_parity_disk(h, cfg, topo_no, &mut trng),
+        _ => topo_replace_with_larger_spare(h, topo_no, &mut trng),
+    }
+}
+
+fn topo_add_data_disk(
+    h: &mut Harness,
+    cfg: &FuzzConfig,
+    topo_no: u32,
+    trng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let old_pcover = h.pcover();
+    let max_par_au = h.geo.parity_au.iter().copied().max().unwrap_or(512);
+    let new_au = if cfg.shapes && trng.random_bool(0.5) {
+        4096u32
+    } else {
+        512u32
+    };
+    let align = new_au.max(max_par_au) as u64;
+    let raise_pcover = trng.random_bool(0.65);
+    let new_len = if raise_pcover {
+        let extra_g = if old_pcover >= 12 * h.geo.granule {
+            1u64
+        } else {
+            trng.random_range(1..=2u64)
+        };
+        old_pcover + extra_g * h.geo.granule
+    } else {
+        let gc = trng.random_range(1..=3u64);
+        ((gc * h.geo.granule) / align) * align
+    };
+
+    let new_dev = SimDev::with_atomic_unit(
+        new_len,
+        new_au,
+        substream(seed, &format!("topo-add-d-{topo_no}")),
+    );
+    let new_idx = h.rig.data.len();
+    h.rig.data.push(new_dev);
+    h.geo.data_lens.push(new_len);
+    h.geo.data_au.push(new_au);
+    h.shadow.push(vec![0u8; new_len as usize]);
+
+    let new_pcover = h.pcover();
+    if new_pcover > old_pcover {
+        h.summary.topo_pcover_grew += 1;
+        let needed = h.geo.parity_dev_len(new_pcover);
+        for (j, pdev) in h.rig.parity.iter_mut().enumerate() {
+            let fits = MetaGeometry::parity(pdev.len_bytes(), h.geo.region, h.geo.meta_params())
+                .is_ok_and(|g| g.usable() >= new_pcover);
+            if !fits {
+                *pdev = SimDev::with_atomic_unit(
+                    needed,
+                    h.geo.parity_au[j],
+                    substream(seed, &format!("topo-grow-p-{topo_no}-{j}")),
+                );
+            }
+        }
+    }
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            "topo add_data reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move {
+            core.recover().await.map_err(|e| e.to_string())?;
+            core.settle().await.map_err(|e| e.to_string())
+        },
+        "topo add_data resync",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    // Write into the newly added data disk (past old_pcover if pcover grew!).
+    let w_align = h.rig.core.vdev_io_align(new_idx).unwrap_or(512) as u64;
+    let w_off = if new_pcover > old_pcover {
+        old_pcover
+    } else {
+        0
+    };
+    let w_len = w_align.min(new_len - w_off) as usize;
+    let pay: Vec<u8> = (0..w_len).map(|_| trng.random()).collect();
+    {
+        let core = h.rig.core.clone();
+        let p = pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(new_idx, w_off, &buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "topo add_data probe write",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    h.shadow[new_idx][w_off as usize..w_off as usize + w_len].copy_from_slice(&pay);
+    h.verify_shadow("topo add_data shadow")?;
+    h.audit_durable("topo add_data audit")?;
+    h.summary.topo_add_data += 1;
+    Ok(())
+}
+
+fn topo_remove_data_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(), Failure> {
+    let seed = h.seed;
+    let rm = trng.random_range(0..h.geo.data_lens.len());
+    h.rig.data.remove(rm);
+    h.geo.data_lens.remove(rm);
+    h.geo.data_au.remove(rm);
+    h.shadow.remove(rm);
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            "topo remove_data reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move {
+            core.recover().await.map_err(|e| e.to_string())?;
+            core.settle().await.map_err(|e| e.to_string())
+        },
+        "topo remove_data resync",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+
+    h.verify_shadow("topo remove_data shadow")?;
+    h.audit_durable("topo remove_data audit")?;
+    h.summary.topo_remove_data += 1;
+    Ok(())
+}
+
+fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(), Failure> {
+    let seed = h.seed;
+    // When P >= 3, step down all the way P -> ... -> 1 (~60% of the time) to
+    // exercise `P=3->2->1` (and RS->XOR) transitions with resync + degraded
+    // read verification at every step.
+    let steps = if h.geo.n_parity >= 3 && trng.random_bool(0.6) {
+        h.geo.n_parity - 1
+    } else {
+        1
+    };
+
+    for _ in 0..steps {
+        let rm_p = trng.random_range(0..h.rig.parity.len());
+        h.rig.parity.remove(rm_p);
+        h.geo.parity_au.remove(rm_p);
+        h.geo.n_parity -= 1;
+
+        let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+        let g = h.geo.clone();
+        let rig = h
+            .drive(
+                async move { reopen_rig_all_dirty(&g, data, parity).await },
+                "topo remove_parity reopen",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        h.rig = rig;
+        let core = h.rig.core.clone();
+        h.drive(
+            async move {
+                core.recover().await.map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "topo remove_parity resync",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+        h.audit_durable("topo remove_parity audit")?;
+
+        // Post-removal degraded-read shadow check: fail one data disk so
+        // reconstruction MUST succeed using only the remaining parity disks.
+        let d_chk = trng.random_range(0..h.geo.data_lens.len());
+        h.rig.core.fail_disk(DiskRef::Data(d_chk as u32));
+        h.verify_shadow("topo remove_parity degraded read-back")?;
+
+        // Clean reopen resets the simulated administrative Failed flag.
+        let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+        let g = h.geo.clone();
+        let rig = h
+            .drive(
+                async move { reopen_rig(&g, data, parity).await },
+                "topo remove_parity clean reopen",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        h.rig = rig;
+    }
+
+    h.summary.topo_remove_parity += 1;
+    Ok(())
+}
+
+fn topo_add_parity_disk(
+    h: &mut Harness,
+    cfg: &FuzzConfig,
+    topo_no: u32,
+    trng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let can_4k = cfg.shapes && h.geo.data_lens.iter().all(|l| l.is_multiple_of(4096));
+    let new_pau = if can_4k && trng.random_bool(0.5) {
+        4096u32
+    } else {
+        512u32
+    };
+    let plen = h.geo.parity_dev_len(h.pcover());
+    let new_p = SimDev::with_atomic_unit(
+        plen,
+        new_pau,
+        substream(seed, &format!("topo-add-p-{topo_no}")),
+    );
+    h.rig.parity.push(new_p);
+    h.geo.parity_au.push(new_pau);
+    h.geo.n_parity += 1;
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            "topo add_parity reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move {
+            core.recover().await.map_err(|e| e.to_string())?;
+            core.settle().await.map_err(|e| e.to_string())
+        },
+        "topo add_parity resync",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.audit_durable("topo add_parity audit")?;
+
+    // Fail Data(0) plus all OLD parity disks so reconstruction MUST rely on
+    // the newly added parity disk!
+    h.rig.core.fail_disk(DiskRef::Data(0));
+    for old_j in 0..(h.geo.n_parity - 1) {
+        h.rig.core.fail_disk(DiskRef::Parity(old_j));
+    }
+    h.verify_shadow("topo add_parity degraded check")?;
+
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig(&g, data, parity).await },
+            "topo add_parity clean reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+
+    h.summary.topo_add_parity += 1;
+    Ok(())
+}
+
+fn topo_replace_with_larger_spare(
+    h: &mut Harness,
+    topo_no: u32,
+    trng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let i = trng.random_range(0..h.geo.data_lens.len());
+    let orig_len = h.geo.data_lens[i];
+    let extra = h.geo.granule * trng.random_range(1..=4u64);
+    let target = DiskRef::Data(i as u32);
+
+    h.rig.data[i].kill();
+    h.rig.core.fail_disk(target);
+
+    let spare = SimDev::with_atomic_unit(
+        orig_len + extra,
+        h.geo.data_au[i],
+        substream(seed, &format!("topo-large-spare-{topo_no}")),
+    );
+    // Clamp the spare's member window strictly to the original usable length.
+    let member = WindowedDev::new(spare.clone(), 0, orig_len).map_err(|e| Failure {
+        seed,
+        context: format!("topo larger spare window: {e}"),
+    })?;
+    h.rig
+        .core
+        .replace_disk(target, member, None)
+        .map_err(|e| Failure {
+            seed,
+            context: format!("topo larger spare replace: {e}"),
+        })?;
+    h.rig.data[i] = spare;
+
+    let core = h.rig.core.clone();
+    if core.rebuild_report().is_some() {
+        h.drive(
+            async move {
+                loop {
+                    let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
+                    if p.progress.done {
+                        return Ok::<_, String>(());
+                    }
+                }
+            },
+            "topo larger spare rebuild",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+
+    // Write right up to the clamped tail boundary (`orig_len - align`) and
+    // verify zero bytes ever leak past `orig_len`.
+    let align = h.rig.core.vdev_io_align(i).unwrap_or(512) as u64;
+    let tail_off = orig_len - align;
+    let pay: Vec<u8> = (0..align as usize).map(|_| trng.random()).collect();
+    {
+        let core = h.rig.core.clone();
+        let p = pay.clone();
+        h.drive(
+            async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                core.write(i, tail_off, &buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                core.settle().await.map_err(|e| e.to_string())
+            },
+            "topo larger spare tail write",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    h.shadow[i][tail_off as usize..orig_len as usize].copy_from_slice(&pay);
+
+    ensure!(
+        h,
+        h.rig.data[i].len_bytes() == orig_len + extra,
+        "larger spare lost its physical extra capacity"
+    );
+    let snap = h.rig.data[i].durable_snapshot();
+    ensure!(
+        h,
+        snap[orig_len as usize..].iter().all(|&b| b == 0),
+        "writes leaked past the clamped window onto the larger spare's extra tail"
+    );
+    h.verify_shadow("topo larger spare shadow")?;
+    h.audit_durable("topo larger spare audit")?;
+
+    // Verify reopen preserves clamping to `orig_len`.
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    let rig = h
+        .drive(
+            async move { reopen_rig(&g, data, parity).await },
+            "topo larger spare reopen",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    h.rig = rig;
+    h.verify_shadow("topo larger spare post-reopen shadow")?;
+    h.audit_durable("topo larger spare post-reopen audit")?;
+    h.summary.topo_larger_spare += 1;
+    Ok(())
 }

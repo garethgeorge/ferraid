@@ -2,7 +2,7 @@
 //! with a reproducible seed. Wall-clock and OS entropy live HERE (the bin),
 //! never inside the deterministic harness.
 //!
-//! Usage: ferraid-fuzz [--seed 0xHEX] [--iters N] [--config small|default|adversarial|chaos]
+//! Usage: ferraid-fuzz [--seed 0xHEX] [--iters N] [--config small|default|adversarial|shapes|chaos]
 
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
 
@@ -25,6 +25,7 @@ fn main() {
                     "small" => FuzzConfig::small(),
                     "default" => FuzzConfig::default_cfg(),
                     "adversarial" => FuzzConfig::adversarial(),
+                    "shapes" => FuzzConfig::shapes(),
                     "chaos" => FuzzConfig::chaos(),
                     other => panic!("unknown config {other}"),
                 }
@@ -46,29 +47,7 @@ fn main() {
         let s = base.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         match fuzz_one(s, &cfg) {
             Ok(sum) => {
-                agg.crashes += sum.crashes;
-                agg.corruptions += sum.corruptions;
-                agg.fail_rebuilds += sum.fail_rebuilds;
-                agg.workloads += sum.workloads;
-                agg.faults += sum.faults;
-                agg.degraded_crashes += sum.degraded_crashes;
-                agg.chaos_phases += sum.chaos_phases;
-                agg.transient_eio_fires += sum.transient_eio_fires;
-                agg.fatal_eio_fires += sum.fatal_eio_fires;
-                agg.drop_write_fires += sum.drop_write_fires;
-                agg.delay_fires += sum.delay_fires;
-                agg.demote_committed += sum.demote_committed;
-                agg.committed_nonempty += sum.committed_nonempty;
-                agg.cut_in_flight += sum.cut_in_flight;
-                agg.workload_scrubs += sum.workload_scrubs;
-                agg.degraded_reads_raced += sum.degraded_reads_raced;
-                agg.clear_idle_runs += sum.clear_idle_runs;
-                agg.clear_idle_cleared += sum.clear_idle_cleared;
-                agg.clear_idle_zero_dwell += sum.clear_idle_zero_dwell;
-                agg.absent_degraded_crashes += sum.absent_degraded_crashes;
-                agg.multi_victim_degraded_crashes += sum.multi_victim_degraded_crashes;
-                agg.failed_data_eio_recoveries += sum.failed_data_eio_recoveries;
-                agg.beyond_tolerance_recoveries += sum.beyond_tolerance_recoveries;
+                agg += sum;
                 if (i + 1) % 25 == 0 {
                     eprintln!("[{}/{iters}] ok (last seed {s:#x})", i + 1);
                 }
@@ -81,7 +60,7 @@ fn main() {
         }
     }
     println!(
-        "fuzz PASS: {iters} seeds in {:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases, {} degraded crashes, {} chaos phases",
+        "fuzz PASS: {iters} seeds in {:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases, {} degraded crashes, {} chaos phases, {} topology phases",
         started.elapsed().as_secs_f64(),
         agg.crashes,
         agg.corruptions,
@@ -89,14 +68,17 @@ fn main() {
         agg.workloads,
         agg.faults,
         agg.degraded_crashes,
-        agg.chaos_phases
+        agg.chaos_phases,
+        agg.topology_phases
     );
     println!(
-        "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}, workload-scrubs {}, degraded-reads-raced {}; clear-idle runs {} (cleared {}, dwell=0 {}), absent {}, multi-victim {}, failed-data-eio {}, beyond-tolerance {}",
+        "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}, phantom-write {}, misdirected-write {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}, workload-scrubs {}, degraded-reads-raced {}; clear-idle runs {} (cleared {}, dwell=0 {}), absent {}, multi-victim {}, failed-data-eio {}, beyond-tolerance {}",
         agg.transient_eio_fires,
         agg.fatal_eio_fires,
         agg.drop_write_fires,
         agg.delay_fires,
+        agg.phantom_write_fires,
+        agg.misdirected_write_fires,
         agg.demote_committed,
         agg.committed_nonempty,
         agg.cut_in_flight,
@@ -109,5 +91,26 @@ fn main() {
         agg.multi_victim_degraded_crashes,
         agg.failed_data_eio_recoveries,
         agg.beyond_tolerance_recoveries
+    );
+    println!(
+        "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=4 {}, ragged {}, tiny-subregion {}",
+        agg.reordered_cache_cuts,
+        agg.phantom_misdirected_scrubs,
+        agg.markov_storms,
+        agg.extreme_straggler_runs,
+        agg.overlapping_lane_runs,
+        agg.chained_cascades,
+        agg.topo_add_data,
+        agg.topo_pcover_grew,
+        agg.topo_remove_data,
+        agg.topo_remove_parity,
+        agg.topo_add_parity,
+        agg.topo_larger_spare,
+        agg.shape_mixed_au,
+        agg.shape_single_data,
+        agg.shape_wide_multipage,
+        agg.shape_quad_parity,
+        agg.shape_extreme_ragged,
+        agg.shape_tiny_subregion
     );
 }

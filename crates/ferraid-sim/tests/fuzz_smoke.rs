@@ -6,29 +6,7 @@
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
 
 fn accumulate(agg: &mut FuzzSummary, sum: FuzzSummary) {
-    agg.crashes += sum.crashes;
-    agg.corruptions += sum.corruptions;
-    agg.fail_rebuilds += sum.fail_rebuilds;
-    agg.workloads += sum.workloads;
-    agg.faults += sum.faults;
-    agg.transient_eio_fires += sum.transient_eio_fires;
-    agg.fatal_eio_fires += sum.fatal_eio_fires;
-    agg.drop_write_fires += sum.drop_write_fires;
-    agg.delay_fires += sum.delay_fires;
-    agg.demote_committed += sum.demote_committed;
-    agg.committed_nonempty += sum.committed_nonempty;
-    agg.cut_in_flight += sum.cut_in_flight;
-    agg.workload_scrubs += sum.workload_scrubs;
-    agg.degraded_crashes += sum.degraded_crashes;
-    agg.degraded_reads_raced += sum.degraded_reads_raced;
-    agg.clear_idle_runs += sum.clear_idle_runs;
-    agg.clear_idle_cleared += sum.clear_idle_cleared;
-    agg.clear_idle_zero_dwell += sum.clear_idle_zero_dwell;
-    agg.absent_degraded_crashes += sum.absent_degraded_crashes;
-    agg.multi_victim_degraded_crashes += sum.multi_victim_degraded_crashes;
-    agg.failed_data_eio_recoveries += sum.failed_data_eio_recoveries;
-    agg.beyond_tolerance_recoveries += sum.beyond_tolerance_recoveries;
-    agg.chaos_phases += sum.chaos_phases;
+    *agg += sum;
 }
 
 #[test]
@@ -118,13 +96,79 @@ fn fuzz_smoke_seeds_pass() {
 }
 
 #[test]
-fn fuzz_chaos_smoke_seeds_pass() {
-    let mut cfg = FuzzConfig::chaos();
-    // Keep default host test latency fast while still covering all chaos arms.
+fn fuzz_shapes_smoke_seeds_pass() {
+    let mut cfg = FuzzConfig::shapes();
+    // Keep default host test latency fast while covering all extreme array
+    // shapes, mixed atomic units, and every offline topology mutation.
     cfg.phases = 6;
     cfg.lanes_per_epoch = 12;
     let mut agg = FuzzSummary::default();
-    for k in 0..16u64 {
+    for k in 0..32u64 {
+        let seed = 0x54A9_0000 + k;
+        accumulate(
+            &mut agg,
+            fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("{f}")),
+        );
+    }
+    eprintln!("fuzz_shapes_smoke aggregate: {agg:?}");
+
+    assert!(
+        agg.shape_mixed_au > 0,
+        "shapes: mixed atomic_unit never ran"
+    );
+    assert!(agg.shape_single_data > 0, "shapes: N=1 shape never ran");
+    assert!(
+        agg.shape_wide_multipage > 0,
+        "shapes: wide N=10..=12 multi-page intent shape never ran"
+    );
+    assert!(agg.shape_quad_parity > 0, "shapes: P=4 shape never ran");
+    assert!(
+        agg.shape_extreme_ragged > 0,
+        "shapes: extreme ragged skew shape never ran"
+    );
+    assert!(
+        agg.shape_tiny_subregion > 0,
+        "shapes: tiny sub-region shape never ran"
+    );
+    assert!(
+        agg.multi_victim_degraded_crashes > 0,
+        "shapes: multi-victim degraded crash never ran"
+    );
+    assert!(
+        agg.beyond_tolerance_recoveries > 0,
+        "shapes: beyond-tolerance recovery never ran"
+    );
+
+    assert!(agg.topology_phases > 0, "shapes: topology_phase never ran");
+    assert!(agg.topo_add_data > 0, "shapes: topo_add_data never ran");
+    assert!(
+        agg.topo_pcover_grew > 0,
+        "shapes: topo add_data never raised pcover"
+    );
+    assert!(
+        agg.topo_remove_data > 0,
+        "shapes: topo_remove_data never ran"
+    );
+    assert!(
+        agg.topo_remove_parity > 0,
+        "shapes: topo_remove_parity never ran"
+    );
+    assert!(agg.topo_add_parity > 0, "shapes: topo_add_parity never ran");
+    assert!(
+        agg.topo_larger_spare > 0,
+        "shapes: topo_larger_spare never ran"
+    );
+}
+
+#[test]
+fn fuzz_chaos_smoke_seeds_pass() {
+    let mut cfg = FuzzConfig::chaos();
+    // Keep default host test latency fast while still covering all chaos arms,
+    // new SimDev v2 physics faults, topology mutations, and mixed atomic units.
+    cfg.phases = 8;
+    cfg.lanes_per_epoch = 12;
+    let mut agg = FuzzSummary::default();
+    for k in 0..24u64 {
         let seed = 0xC4A0_0000 + k;
         accumulate(
             &mut agg,
@@ -144,4 +188,56 @@ fn fuzz_chaos_smoke_seeds_pass() {
         "chaos: transient-EIO never fired"
     );
     assert!(agg.delay_fires > 0, "chaos: delay never fired");
+    assert!(
+        agg.phantom_write_fires > 0,
+        "chaos: PhantomWrite never fired"
+    );
+    assert!(
+        agg.misdirected_write_fires > 0,
+        "chaos: MisdirectedWrite never fired"
+    );
+    assert!(
+        agg.reordered_cache_cuts > 0,
+        "chaos: ReorderedCache power cut never ran"
+    );
+    assert!(
+        agg.phantom_misdirected_scrubs > 0,
+        "chaos: phantom/misdirected blast-radius scrub never ran"
+    );
+    assert!(
+        agg.markov_storms > 0,
+        "chaos: MarkovFaultModel storm never ran"
+    );
+    assert!(
+        agg.extreme_straggler_runs > 0,
+        "chaos: extreme straggler run never ran"
+    );
+    assert!(
+        agg.overlapping_lane_runs > 0,
+        "chaos: overlapping wide-lane run never ran"
+    );
+    assert!(
+        agg.chained_cascades > 0,
+        "chaos: chained failure cascade never ran"
+    );
+    assert!(agg.topology_phases > 0, "chaos: topology_phase never ran");
+    assert!(agg.topo_add_data > 0, "chaos: topo_add_data never ran");
+    assert!(
+        agg.topo_pcover_grew > 0,
+        "chaos: topo add_data never raised pcover"
+    );
+    assert!(
+        agg.topo_remove_data > 0,
+        "chaos: topo_remove_data never ran"
+    );
+    assert!(
+        agg.topo_remove_parity > 0,
+        "chaos: topo_remove_parity never ran"
+    );
+    assert!(agg.topo_add_parity > 0, "chaos: topo_add_parity never ran");
+    assert!(
+        agg.topo_larger_spare > 0,
+        "chaos: topo_larger_spare never ran"
+    );
+    assert!(agg.shape_mixed_au > 0, "chaos: mixed atomic_unit never ran");
 }

@@ -59,6 +59,16 @@ pub enum FaultAction {
     /// Keep the operation's future pending for `n` extra polls before it
     /// completes normally (models latency / reordering pressure).
     DelaySteps(u32),
+    /// `write_at` and subsequent `flush` return `Ok`, but the disk silently
+    /// retains its old bytes (both durable and volatile cache left unchanged).
+    /// Stronger than `DropWrite`: the lost write persists even without a power
+    /// cut.
+    PhantomWrite,
+    /// `write_at` returns `Ok`, but the write lands at `target_off` (aligned
+    /// down to `atomic_unit` and wrapped into `[0, len_bytes - len]`) instead
+    /// of `off`, recording corruption on the landing range in the ledger and
+    /// leaving `off` stale.
+    MisdirectedWrite { target_off: u64 },
 }
 
 /// Per-op-kind fault schedule: a FIFO queue plus an optional sticky "all" fault
@@ -112,6 +122,8 @@ pub struct FaultFires {
     pub fatal_eio: u64,
     pub drop_write: u64,
     pub delay: u64,
+    pub phantom_write: u64,
+    pub misdirected_write: u64,
 }
 
 /// One acked-but-not-durable sector in the write cache.
@@ -146,6 +158,8 @@ impl State {
             FaultAction::ErrIo { transient: false } => self.fault_fires.fatal_eio += 1,
             FaultAction::DropWrite => self.fault_fires.drop_write += 1,
             FaultAction::DelaySteps(_) => self.fault_fires.delay += 1,
+            FaultAction::PhantomWrite => self.fault_fires.phantom_write += 1,
+            FaultAction::MisdirectedWrite { .. } => self.fault_fires.misdirected_write += 1,
             FaultAction::SilentCorruptRead => {}
         }
     }
@@ -294,6 +308,42 @@ impl SimDev {
             if keep(sector) {
                 let data = st.volatile[&sector].data.clone();
                 st.durable.insert(sector, data);
+            }
+        }
+        st.volatile.clear();
+    }
+
+    /// Adversarial volatile-cache power cut that selectively persists newer
+    /// `ack_seq` sectors while dropping older un-flushed ones, inverting FIFO
+    /// write-cache survival to expose flush-watermark and intent-before-data
+    /// ordering bugs. `drop_on_flush` sectors are always lost; already-durable
+    /// sectors are untouched. The volatile cache is then cleared.
+    pub fn power_cut_reordered(&self, rng: &mut ChaCha8Rng) {
+        let mut st = self.state.borrow_mut();
+        let mut eligible: Vec<(u64, u64)> = st
+            .volatile
+            .iter()
+            .filter(|(_, vs)| !vs.drop_on_flush)
+            .map(|(&sector, vs)| (sector, vs.ack_seq))
+            .collect();
+        eligible.sort_by_key(|&(sector, ack_seq)| (ack_seq, sector));
+        match eligible.len() {
+            0 => {}
+            1 => {
+                if rng.random_bool(0.5) {
+                    let sector = eligible[0].0;
+                    let data = st.volatile[&sector].data.clone();
+                    st.durable.insert(sector, data);
+                }
+            }
+            m => {
+                // Strictly drop the oldest `cut` sectors (`1..m`) and persist
+                // the newer suffix `cut..m`, guaranteeing inverted FIFO order.
+                let cut = rng.random_range(1..m);
+                for &(sector, _) in &eligible[cut..] {
+                    let data = st.volatile[&sector].data.clone();
+                    st.durable.insert(sector, data);
+                }
             }
         }
         st.volatile.clear();
@@ -509,8 +559,22 @@ impl BlockDev for SimDev {
         if st.dead {
             return Err(DevError::Dead);
         }
+        if matches!(fault, Some(FaultAction::PhantomWrite)) {
+            // Silently retain old bytes: both durable and volatile unchanged.
+            return Ok(());
+        }
         let au = st.atomic_unit as u64;
-        let start_sector = off / au;
+        let dest_off = if let Some(FaultAction::MisdirectedWrite { target_off }) = fault {
+            let len = buf.len() as u64;
+            let max_off = st.len_bytes - len;
+            let num_slots = (max_off / au) + 1;
+            let landed = ((target_off / au) % num_slots) * au;
+            st.ledger.push(CorruptionRecord { off: landed, len });
+            landed
+        } else {
+            off
+        };
+        let start_sector = dest_off / au;
         for (i, chunk) in buf.as_slice().chunks(au as usize).enumerate() {
             let sector = start_sector + i as u64;
             let ack_seq = st.next_ack_seq;
@@ -567,6 +631,121 @@ impl BlockDev for SimDev {
             st.durable.insert(sector, vs.data);
         }
         Ok(())
+    }
+}
+
+/// States of [`MarkovFaultModel`], modeling a drive or transport path that
+/// degrades from healthy into bursty transient errors, temporarily goes dead,
+/// and later recovers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkovState {
+    Healthy,
+    FlakyBurst,
+    Dead,
+    Recovered,
+}
+
+/// Deterministic Markov-chain fault generator (`Healthy -> FlakyBurst -> Dead
+/// -> Recovered`) driven exclusively by [`ChaCha8Rng`]. Used to arm realistic
+/// bursty transient `EAGAIN`/retryable error storms on [`SimDev`].
+#[derive(Clone, Debug)]
+pub struct MarkovFaultModel {
+    state: MarkovState,
+}
+
+impl Default for MarkovFaultModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarkovFaultModel {
+    /// Start a new model in [`MarkovState::Healthy`].
+    pub fn new() -> Self {
+        Self {
+            state: MarkovState::Healthy,
+        }
+    }
+
+    /// Start a new model in an explicit initial state.
+    pub fn with_state(state: MarkovState) -> Self {
+        Self { state }
+    }
+
+    /// Current Markov state.
+    pub fn state(&self) -> MarkovState {
+        self.state
+    }
+
+    /// Advance the Markov chain by one deterministic step using `rng` and
+    /// return the new state.
+    pub fn step(&mut self, rng: &mut ChaCha8Rng) -> MarkovState {
+        self.state = match self.state {
+            MarkovState::Healthy => {
+                if rng.random_bool(0.30) {
+                    MarkovState::FlakyBurst
+                } else {
+                    MarkovState::Healthy
+                }
+            }
+            MarkovState::FlakyBurst => match rng.random_range(0..100u32) {
+                0..20 => MarkovState::Dead,
+                20..35 => MarkovState::Recovered,
+                _ => MarkovState::FlakyBurst,
+            },
+            MarkovState::Dead => {
+                if rng.random_bool(0.35) {
+                    MarkovState::Recovered
+                } else {
+                    MarkovState::Dead
+                }
+            }
+            MarkovState::Recovered => match rng.random_range(0..100u32) {
+                0..50 => MarkovState::Healthy,
+                50..65 => MarkovState::FlakyBurst,
+                _ => MarkovState::Recovered,
+            },
+        };
+        self.state
+    }
+
+    /// Map a Markov state to the fault it emits. When `allow_fatal` is `false`,
+    /// `Dead` emits a transient `ErrIo` so transient-only storms preserve the
+    /// burst/outage cadence without permanently failing a sole parity member.
+    pub fn fault_for_state(state: MarkovState, allow_fatal: bool) -> Option<FaultAction> {
+        match state {
+            MarkovState::Healthy | MarkovState::Recovered => None,
+            MarkovState::FlakyBurst => Some(FaultAction::ErrIo { transient: true }),
+            MarkovState::Dead => Some(FaultAction::ErrIo {
+                transient: !allow_fatal,
+            }),
+        }
+    }
+
+    /// Advance one step and return the emitted fault, if any.
+    pub fn next_fault(&mut self, rng: &mut ChaCha8Rng, allow_fatal: bool) -> Option<FaultAction> {
+        let st = self.step(rng);
+        Self::fault_for_state(st, allow_fatal)
+    }
+
+    /// Run `steps` transitions and queue every emitted fault onto `dev` for
+    /// `op`, returning how many faults were queued.
+    pub fn arm_storm(
+        &mut self,
+        dev: &SimDev,
+        op: OpKind,
+        steps: usize,
+        rng: &mut ChaCha8Rng,
+        allow_fatal: bool,
+    ) -> usize {
+        let mut pushed = 0;
+        for _ in 0..steps {
+            if let Some(action) = self.next_fault(rng, allow_fatal) {
+                dev.push_fault(op, action);
+                pushed += 1;
+            }
+        }
+        pushed
     }
 }
 
@@ -905,5 +1084,217 @@ mod tests {
         assert_eq!(fires.fatal_eio, 1);
         assert_eq!(fires.drop_write, 2);
         assert_eq!(fires.delay, 0);
+        assert_eq!(fires.phantom_write, 0);
+        assert_eq!(fires.misdirected_write, 0);
+    }
+
+    // PhantomWrite: write + flush succeed, but both volatile and durable
+    // retain old bytes even without a power cut.
+    #[test]
+    fn phantom_write_retains_old_bytes_without_power_cut() {
+        let dev = SimDev::new(4096, substream(15, "dev"));
+        block_on(dev.write_at(0, &buf_of(0xAA, 512))).unwrap();
+        block_on(dev.flush()).unwrap();
+        // Also populate a volatile sector at offset 512 to verify volatile is
+        // left unchanged when PhantomWrite hits it.
+        block_on(dev.write_at(512, &buf_of(0xCC, 512))).unwrap();
+
+        dev.push_fault(OpKind::Write, FaultAction::PhantomWrite);
+        dev.push_fault(OpKind::Write, FaultAction::PhantomWrite);
+        assert!(block_on(dev.write_at(0, &buf_of(0xBB, 512))).is_ok());
+        assert!(block_on(dev.write_at(512, &buf_of(0xDD, 512))).is_ok());
+
+        // Immediate reads (no power cut!) still see the old bytes.
+        let mut buf = AlignedBuf::new(512);
+        block_on(dev.read_at(0, &mut buf)).unwrap();
+        assert!(buf.as_slice().iter().all(|&b| b == 0xAA));
+        block_on(dev.read_at(512, &mut buf)).unwrap();
+        assert!(buf.as_slice().iter().all(|&b| b == 0xCC));
+
+        // Flush succeeds; durable image still has 0xAA at 0 and 0xCC at 512.
+        assert!(block_on(dev.flush()).is_ok());
+        let snap = dev.durable_snapshot();
+        assert!(sector_is(&snap, 0, 0xAA));
+        assert!(sector_is(&snap, 1, 0xCC));
+        assert_eq!(dev.fault_fires().phantom_write, 2);
+    }
+
+    // MisdirectedWrite: write lands at target_off (or wrapped aligned) and
+    // leaves off stale while returning Ok and recording corruption on target.
+    #[test]
+    fn misdirected_write_lands_at_target_and_leaves_off_stale() {
+        let dev = SimDev::new(4096, substream(16, "dev"));
+        block_on(dev.write_at(0, &buf_of(0x11, 512))).unwrap();
+        block_on(dev.write_at(1024, &buf_of(0x22, 512))).unwrap();
+        block_on(dev.flush()).unwrap();
+
+        dev.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 1024 },
+        );
+        assert!(block_on(dev.write_at(0, &buf_of(0x99, 512))).is_ok());
+        assert!(block_on(dev.flush()).is_ok());
+
+        let snap = dev.durable_snapshot();
+        assert!(sector_is(&snap, 0, 0x11), "original off must remain stale");
+        assert!(
+            sector_is(&snap, 2, 0x99),
+            "target_off must receive the write"
+        );
+        assert_eq!(
+            dev.ledger(),
+            vec![CorruptionRecord {
+                off: 1024,
+                len: 512
+            }]
+        );
+        assert_eq!(dev.fault_fires().misdirected_write, 1);
+
+        // Unaligned / out-of-bounds target_off wraps cleanly into aligned range.
+        // For dev_len=4096, len=1024, au=512: max_off=3072, num_slots=7 (0..=3072).
+        // target_off=5000 -> sector 9 -> 9 % 7 = 2 -> dest_off = 1024.
+        dev.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 5000 },
+        );
+        assert!(block_on(dev.write_at(0, &buf_of(0x77, 1024))).is_ok());
+        assert!(block_on(dev.flush()).is_ok());
+        let snap = dev.durable_snapshot();
+        assert!(sector_is(&snap, 0, 0x11), "off=0 still untouched");
+        assert!(sector_is(&snap, 2, 0x77));
+        assert!(sector_is(&snap, 3, 0x77));
+        assert_eq!(dev.ledger().len(), 2);
+        assert_eq!(
+            dev.ledger()[1],
+            CorruptionRecord {
+                off: 1024,
+                len: 1024
+            }
+        );
+        assert_eq!(dev.fault_fires().misdirected_write, 2);
+    }
+
+    // power_cut_reordered drops older un-flushed ack_seqs while persisting newer
+    // ones, respects already-flushed durable sectors and drop_on_flush, and is
+    // deterministic under ChaCha8Rng.
+    #[test]
+    fn power_cut_reordered_inverts_fifo_survival() {
+        let run = |cut_seed: u64| -> Vec<u8> {
+            let dev = SimDev::new(8192, substream(17, "dev"));
+            // Sector 0: flushed durable baseline — must always survive.
+            block_on(dev.write_at(0, &buf_of(0xF0, 512))).unwrap();
+            block_on(dev.flush()).unwrap();
+
+            // Sectors 1..9: un-flushed sequential writes with increasing ack_seq.
+            for s in 1..9u64 {
+                block_on(dev.write_at(s * 512, &buf_of(s as u8, 512))).unwrap();
+            }
+            // Sector 9: DropWrite (newest ack_seq, but drop_on_flush=true -> always lost).
+            dev.push_fault(OpKind::Write, FaultAction::DropWrite);
+            block_on(dev.write_at(9 * 512, &buf_of(0xEE, 512))).unwrap();
+
+            let mut cut_rng = substream(cut_seed, "reordered-cut");
+            dev.power_cut_reordered(&mut cut_rng);
+            assert_eq!(dev.volatile_sector_count(), 0);
+            dev.durable_snapshot()
+        };
+
+        let snap_a = run(101);
+        assert_eq!(
+            snap_a,
+            run(101),
+            "reordered power cut must be deterministic"
+        );
+        assert!(sector_is(&snap_a, 0, 0xF0), "flushed sector must survive");
+        assert!(
+            sector_is(&snap_a, 9, 0),
+            "drop_on_flush sector must always be lost even when newest"
+        );
+        // Oldest un-flushed sector (1) must be dropped; newest eligible (8) must survive.
+        assert!(sector_is(&snap_a, 1, 0), "oldest un-flushed must drop");
+        assert!(sector_is(&snap_a, 8, 8), "newest un-flushed must survive");
+
+        // Survival pattern across sectors 1..9 must be a strict suffix:
+        // once a sector survives, every newer sector also survived.
+        let mut seen_kept = false;
+        for s in 1..9usize {
+            let kept = sector_is(&snap_a, s, s as u8);
+            let dropped = sector_is(&snap_a, s, 0);
+            assert!(kept || dropped, "sector {s} corrupted");
+            if seen_kept {
+                assert!(kept, "older kept while newer {s} dropped");
+            }
+            if kept {
+                seen_kept = true;
+            }
+        }
+        assert!(seen_kept);
+    }
+
+    // MarkovFaultModel deterministically traverses Healthy -> FlakyBurst ->
+    // Dead -> Recovered and arms bursty faults onto SimDev.
+    #[test]
+    fn markov_fault_model_transitions_and_determinism() {
+        fn trace(seed: u64) -> Vec<MarkovState> {
+            let mut rng = substream(seed, "markov");
+            let mut m = MarkovFaultModel::new();
+            assert_eq!(m.state(), MarkovState::Healthy);
+            let mut out = vec![m.state()];
+            for _ in 0..200 {
+                out.push(m.step(&mut rng));
+            }
+            out
+        }
+
+        let t1 = trace(42);
+        assert_eq!(t1, trace(42), "same seed must yield identical Markov trace");
+        assert_ne!(t1, trace(99), "distinct seeds should diverge");
+
+        // All four lifecycle states are visited.
+        assert!(t1.contains(&MarkovState::Healthy));
+        assert!(t1.contains(&MarkovState::FlakyBurst));
+        assert!(t1.contains(&MarkovState::Dead));
+        assert!(t1.contains(&MarkovState::Recovered));
+
+        // Verify fault mapping for transient-only vs fatal-allowed storms.
+        assert_eq!(
+            MarkovFaultModel::fault_for_state(MarkovState::Healthy, true),
+            None
+        );
+        assert_eq!(
+            MarkovFaultModel::fault_for_state(MarkovState::Recovered, true),
+            None
+        );
+        assert_eq!(
+            MarkovFaultModel::fault_for_state(MarkovState::FlakyBurst, true),
+            Some(FaultAction::ErrIo { transient: true })
+        );
+        assert_eq!(
+            MarkovFaultModel::fault_for_state(MarkovState::Dead, true),
+            Some(FaultAction::ErrIo { transient: false })
+        );
+        assert_eq!(
+            MarkovFaultModel::fault_for_state(MarkovState::Dead, false),
+            Some(FaultAction::ErrIo { transient: true })
+        );
+
+        // arm_storm pushes bursty transient faults that actually fire on SimDev.
+        let dev = SimDev::new(4096, substream(18, "dev"));
+        let mut rng = substream(42, "markov-arm");
+        let mut m = MarkovFaultModel::new();
+        let pushed = m.arm_storm(&dev, OpKind::Write, 40, &mut rng, false);
+        assert!(pushed > 0, "Markov storm should queue transient faults");
+        for _ in 0..pushed {
+            let err = block_on(dev.write_at(0, &buf_of(1, 512))).unwrap_err();
+            assert_eq!(
+                err,
+                DevError::Io {
+                    errno: EIO,
+                    transient: true
+                }
+            );
+        }
+        assert_eq!(dev.fault_fires().transient_eio, pushed as u64);
+        assert_eq!(dev.fault_fires().fatal_eio, 0);
     }
 }
