@@ -1591,7 +1591,10 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         assert_eq!(p0_st.state, MemberState::Ok);
         assert_eq!(p0_st.health, DiskHealth::Absent);
 
-        // Verify write rejection with -EROFS on the read-only ublk block device.
+        // Verify write rejection on the read-only ublk block device.
+        // Because `UBLK_ATTR_READ_ONLY` causes Linux 6.x `bdev_open()` to
+        // reject write opens with `EPERM` before userspace `vd_io_task` (which
+        // returns `-EROFS`) runs, accept EROFS, EPERM, or EACCES.
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         let write_attempt = OpenOptions::new()
             .write(true)
@@ -1600,11 +1603,14 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
                 f.write_all(&[0xEE; 4096])?;
                 f.sync_all()
             });
-        let err = write_attempt.expect_err("write to --read-only ublk vdev MUST fail with EROFS");
-        assert_eq!(
-            err.raw_os_error(),
-            Some(libc::EROFS),
-            "expected EROFS on read-only vdev write, got {err}"
+        let err = write_attempt
+            .expect_err("write to --read-only ublk vdev MUST fail with EROFS/EPERM/EACCES");
+        assert!(
+            matches!(
+                err.raw_os_error(),
+                Some(libc::EROFS | libc::EPERM | libc::EACCES)
+            ),
+            "expected EROFS/EPERM/EACCES on read-only vdev write, got {err}"
         );
 
         // Mount read-only and verify wl_v1.

@@ -899,12 +899,15 @@ fn try_flock_exclusive(file: &File, path: &Path) -> Result<()> {
 }
 
 fn probe_block_o_excl(path: &Path) -> Result<()> {
-    // Opening a Linux block device with O_RDWR | O_EXCL claims FMODE_EXCL in
-    // the kernel and returns EBUSY if any mount, swap, mdraid, dm, or other
-    // exclusive consumer holds it; issues zero writes.
+    // Opening a Linux block device with O_RDONLY | O_EXCL still claims
+    // BLK_OPEN_EXCL in the kernel and returns EBUSY if any mount, swap,
+    // mdraid, dm, or other exclusive consumer holds it, while granting zero
+    // write access (respecting zero-touch `--adopt`) and crucially NOT
+    // triggering IN_CLOSE_WRITE inotify events that cause systemd-udevd 260+
+    // to grab a LOCK_EX flock on the block device (e.g. /dev/loop0) right
+    // before `format_parity_meta::open_locked_rw` runs.
     match OpenOptions::new()
         .read(true)
-        .write(true)
         .custom_flags(libc::O_EXCL)
         .open(path)
     {
@@ -916,7 +919,7 @@ fn probe_block_o_excl(path: &Path) -> Result<()> {
                 path.display()
             );
         }
-        Err(e) => Err(e).with_context(|| format!("open(O_RDWR | O_EXCL) {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("open(O_RDONLY | O_EXCL) {}", path.display())),
     }
 }
 
@@ -1041,7 +1044,7 @@ fn evaluate_policy(
 
 /// Run the full Design 01 §5.4 pre-flight pipeline on a single target path:
 /// 1. Unconditional mount & sysfs holder guard (`check_mounts_and_holders`)
-/// 2. Non-blocking `flock(LOCK_EX | LOCK_NB)` + block-device `O_RDWR | O_EXCL` probe
+/// 2. Non-blocking `flock(LOCK_EX | LOCK_NB)` + block-device `O_RDONLY | O_EXCL` probe
 /// 3. Strictly read-only signature & filesystem probe
 /// 4. Role × signature enforcement matrix
 pub fn preflight_check_target(
