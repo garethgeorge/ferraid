@@ -109,15 +109,38 @@ impl From<IntentError> for ArrayError {
 /// Serde value type: this exact struct is what status carries over the wire.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArrayStats {
-    pub reads: u64,
-    pub writes: u64,
+    // Guest-level totals across all data vdevs
+    pub guest_reads: u64,
+    pub guest_writes: u64,
+    pub guest_read_bytes: u64,
+    pub guest_write_bytes: u64,
     pub degraded_reads: u64,
     pub reconstructed_granules: u64,
+
+    // Physical device-level totals across all members (data + parity)
+    pub dev_reads: u64,
+    pub dev_writes: u64,
+    pub dev_read_bytes: u64,
+    pub dev_write_bytes: u64,
+    pub dev_flushes: u64,
+
+    // Write-intent log totals across all parity members
+    pub intent_reads: u64,
+    pub intent_writes: u64,
+    pub intent_bytes: u64,
+    pub intent_flushes: u64,
+
+    // Live depth, failures, and error totals across all members
+    pub inflight: u32,
     pub disks_failed: u64,
     /// Read IO errors across all disks (fatal and transient).
     pub read_errors: u64,
     /// Write/flush IO errors across all disks (fatal and transient).
     pub write_errors: u64,
+    /// Transient (retryable) IO errors across all disks and intent logs.
+    pub transient_errors: u64,
+    /// Write-intent log IO errors across all parity disks.
+    pub intent_errors: u64,
 }
 
 /// Per-member health.
@@ -166,18 +189,20 @@ pub use crate::disk::parity::{IntentLocation, OffArrayIntentErrorPolicy};
 use crate::disk::{DataDiskManager, DiskMetrics, ManagedDisk, ParityDiskManager};
 use std::cell::Cell;
 
-// The three background sweeps live in their own submodules; each owns its
-// state + progress/report types and its `impl ArrayCore` step method (child
-// modules can reach ArrayCore's private fields/methods, so no accessors).
+// The background sweeps live in their own submodules; each owns its state +
+// progress/report types and its `impl ArrayCore` step method (child modules
+// can reach ArrayCore's private fields/methods, so no accessors).
 mod rebuild;
 mod recover;
 mod scrub;
 pub mod status;
+mod verify;
 
 pub use rebuild::RebuildReport;
 pub use recover::RecoveryReport;
 pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
 pub use status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
+pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
 use rebuild::RebuildState;
 use recover::RecoverState;
@@ -194,6 +219,8 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     rebuild: RefCell<Option<RebuildState>>,
     /// In-flight scrub state: the report itself (see `scrub_step`).
     scrub: RefCell<Option<ScrubReport>>,
+    /// In-flight read-only verify state: the report itself (see `verify_step`).
+    verify: RefCell<Option<VerifyReport>>,
     recover_state: RefCell<Option<RecoverState>>,
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
@@ -321,6 +348,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             locks: RangeLockTable::new(),
             rebuild: RefCell::new(None),
             scrub: RefCell::new(None),
+            verify: RefCell::new(None),
             recover_state: RefCell::new(None),
             now_ticks: Cell::new(0),
             write_gen: Cell::new(0),
@@ -392,17 +420,32 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// [`DiskMetrics`] — metrics are owned by the disk that produced them,
     /// never accumulated in a global bag.
     pub fn stats(&self) -> ArrayStats {
-        let sum =
-            |f: fn(&DiskMetrics) -> u64| -> u64 { self.all_disks().map(|d| f(&d.metrics())).sum() };
-        ArrayStats {
-            reads: sum(|m| m.reads),
-            writes: sum(|m| m.writes),
-            degraded_reads: sum(|m| m.degraded_reads),
-            reconstructed_granules: sum(|m| m.reconstructed_granules),
-            disks_failed: sum(|m| m.failed),
-            read_errors: sum(|m| m.read_errors),
-            write_errors: sum(|m| m.write_errors),
+        let mut out = ArrayStats::default();
+        for d in self.all_disks() {
+            let m = d.metrics();
+            out.guest_reads += m.guest_reads;
+            out.guest_writes += m.guest_writes;
+            out.guest_read_bytes += m.guest_read_bytes;
+            out.guest_write_bytes += m.guest_write_bytes;
+            out.degraded_reads += m.degraded_reads;
+            out.reconstructed_granules += m.reconstructed_granules;
+            out.dev_reads += m.dev_reads;
+            out.dev_writes += m.dev_writes;
+            out.dev_read_bytes += m.dev_read_bytes;
+            out.dev_write_bytes += m.dev_write_bytes;
+            out.dev_flushes += m.dev_flushes;
+            out.intent_reads += m.intent_reads;
+            out.intent_writes += m.intent_writes;
+            out.intent_bytes += m.intent_bytes;
+            out.intent_flushes += m.intent_flushes;
+            out.inflight = out.inflight.saturating_add(m.inflight);
+            out.disks_failed += m.failed;
+            out.read_errors += m.read_errors;
+            out.write_errors += m.write_errors;
+            out.transient_errors += m.transient_errors;
+            out.intent_errors += m.intent_errors;
         }
+        out
     }
 
     /// Per-disk activity counters, data disks then parity disks (each owned
@@ -592,6 +635,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         buf: &mut AlignedBuf,
     ) -> Result<(), ArrayError> {
         self.check_request(vdev, off, buf.len())?;
+        self.data[vdev].note_guest_read(buf.len() as u64);
 
         if !self.data[vdev].healthy() {
             return self.degraded_read(vdev, off, buf).await;
@@ -617,6 +661,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             return Err(ArrayError::Dev(DevError::Dead));
         }
         let len = data.len();
+        disk.note_guest_write(len as u64);
         let end = off + len as u64;
 
         let granules = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;

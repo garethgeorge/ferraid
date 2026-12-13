@@ -15,8 +15,29 @@ use std::rc::Rc;
 
 use crate::array::DiskHealth;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::metrics::DiskMetrics;
+use crate::disk::metrics::{CoreDiskError, DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
+
+/// RAII guard that increments `DiskMetrics::inflight` on entry and decrements
+/// it on drop so future cancellation or early error return can never leak depth.
+pub(crate) struct InflightGuard<'a>(&'a Cell<DiskMetrics>);
+
+impl<'a> InflightGuard<'a> {
+    pub(crate) fn enter(metrics: &'a Cell<DiskMetrics>) -> Self {
+        let mut m = metrics.get();
+        m.inflight = m.inflight.saturating_add(1);
+        metrics.set(m);
+        Self(metrics)
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut m = self.0.get();
+        m.inflight = m.inflight.saturating_sub(1);
+        self.0.set(m);
+    }
+}
 
 pub struct ManagedDisk<D: BlockDev> {
     /// This disk's identity (role + role-local index), used for failure
@@ -28,7 +49,10 @@ pub struct ManagedDisk<D: BlockDev> {
     dev: RefCell<Rc<D>>,
     len: Cell<u64>,
     health: Cell<DiskHealth>,
-    metrics: Cell<DiskMetrics>,
+    /// Shared `Rc<Cell<DiskMetrics>>` so `ParityDiskManager`'s
+    /// `IntentMeteredDev<M>` updates the exact same metrics cell without any
+    /// `RefCell` borrow across `.await`.
+    metrics: Rc<Cell<DiskMetrics>>,
 }
 
 impl<D: BlockDev> ManagedDisk<D> {
@@ -39,7 +63,7 @@ impl<D: BlockDev> ManagedDisk<D> {
             dev: RefCell::new(Rc::new(dev)),
             len: Cell::new(len),
             health: Cell::new(DiskHealth::Healthy),
-            metrics: Cell::new(DiskMetrics::default()),
+            metrics: Rc::new(Cell::new(DiskMetrics::default())),
         }
     }
 
@@ -91,22 +115,61 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.metrics.get()
     }
 
+    /// Direct reference to the underlying `Cell<DiskMetrics>`.
+    pub fn metrics_cell(&self) -> &Cell<DiskMetrics> {
+        &self.metrics
+    }
+
+    /// Clone of the shared `Rc<Cell<DiskMetrics>>` handle (used by
+    /// `ParityDiskManager`'s `IntentMeteredDev`).
+    pub fn shared_metrics(&self) -> Rc<Cell<DiskMetrics>> {
+        Rc::clone(&self.metrics)
+    }
+
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
         let mut m = self.metrics.get();
         f(&mut m);
         self.metrics.set(m);
     }
-    pub fn note_read(&self) {
-        self.bump(|m| m.reads += 1);
+
+    pub fn note_guest_read(&self, bytes: u64) {
+        self.bump(|m| {
+            m.guest_reads += 1;
+            m.guest_read_bytes = m.guest_read_bytes.saturating_add(bytes);
+        });
     }
-    pub fn note_write(&self) {
-        self.bump(|m| m.writes += 1);
+
+    pub fn note_guest_write(&self, bytes: u64) {
+        self.bump(|m| {
+            m.guest_writes += 1;
+            m.guest_write_bytes = m.guest_write_bytes.saturating_add(bytes);
+        });
     }
+
     pub fn note_degraded_read(&self) {
         self.bump(|m| m.degraded_reads += 1);
     }
+
     pub fn note_reconstructed(&self) {
         self.bump(|m| m.reconstructed_granules += 1);
+    }
+
+    fn note_dev_read(&self, bytes: u64) {
+        self.bump(|m| {
+            m.dev_reads += 1;
+            m.dev_read_bytes = m.dev_read_bytes.saturating_add(bytes);
+        });
+    }
+
+    fn note_dev_write(&self, bytes: u64) {
+        self.bump(|m| {
+            m.dev_writes += 1;
+            m.dev_write_bytes = m.dev_write_bytes.saturating_add(bytes);
+        });
+    }
+
+    fn note_dev_flush(&self) {
+        self.bump(|m| m.dev_flushes += 1);
     }
 
     /// Mark this disk Failed after a fatal device error. Idempotent: only
@@ -144,52 +207,61 @@ impl<D: BlockDev> ManagedDisk<D> {
         }
     }
 
-    /// Record a device IO error (bumping this disk's read/write error counter
-    /// and, if fatal, marking the disk `Failed`). Shared by `ManagedDisk`'s
-    /// own IO methods and by `ParityDiskManager`'s tail intent-log IO so all
-    /// IO to a physical disk shares one failure/metric boundary.
-    pub fn record_io_error(&self, err: &DevError, is_write: bool) {
+    /// Record a device IO error (bumping this disk's read/write/intent error
+    /// counter, transient counter, `last_error`, and — if fatal — marking the
+    /// disk `Failed`).
+    pub fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
+        let core_err = CoreDiskError::from_dev_error(op, offset, err);
         self.bump(|m| {
-            if is_write {
-                m.write_errors += 1;
-            } else {
-                m.read_errors += 1;
+            match op {
+                IoOpKind::Read => m.read_errors += 1,
+                IoOpKind::Write | IoOpKind::Flush => m.write_errors += 1,
+                IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
+                    m.intent_errors += 1;
+                }
             }
+            if core_err.transient {
+                m.transient_errors += 1;
+            }
+            m.last_error = Some(core_err);
         });
         if err.is_fatal() {
             self.mark_failed(err);
         }
     }
 
-    /// Apply the failure policy to an IO result: any error bumps this disk's
-    /// error counter (`is_write` picks which — flush counts as a write); a
-    /// fatal error ([`DevError::is_fatal`]) additionally marks this disk
-    /// Failed before it propagates.
-    fn fail_on_fatal(&self, res: DevResult<()>, is_write: bool) -> DevResult<()> {
+    /// Apply the failure policy to a physical IO result: any error bumps this
+    /// disk's error counter + `last_error`; a fatal error ([`DevError::is_fatal`])
+    /// additionally marks this disk Failed before it propagates.
+    fn fail_on_fatal(&self, res: DevResult<()>, op: IoOpKind, offset: u64) -> DevResult<()> {
         if let Err(e) = &res {
-            self.record_io_error(e, is_write);
+            self.record_io_error(e, op, offset);
         }
         res
     }
 
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let dev = self.dev.borrow().clone();
-        self.note_read();
+        let _inflight = InflightGuard::enter(&self.metrics);
+        self.note_dev_read(buf.len() as u64);
         let res = dev.read_at(off, buf).await;
-        self.fail_on_fatal(res, false)
+        self.fail_on_fatal(res, IoOpKind::Read, off)
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let dev = self.dev.borrow().clone();
-        self.note_write();
+        let _inflight = InflightGuard::enter(&self.metrics);
+        self.note_dev_write(buf.len() as u64);
         let res = dev.write_at(off, buf).await;
-        self.fail_on_fatal(res, true)
+        self.fail_on_fatal(res, IoOpKind::Write, off)
     }
 
     pub async fn flush(&self) -> DevResult<()> {
         let dev = self.dev.borrow().clone();
+        let _inflight = InflightGuard::enter(&self.metrics);
+        self.note_dev_flush();
         let res = dev.flush().await;
-        self.fail_on_fatal(res, true)
+        self.fail_on_fatal(res, IoOpKind::Flush, 0)
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.

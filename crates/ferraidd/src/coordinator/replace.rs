@@ -461,6 +461,7 @@ impl ReplaceJob {
                     old: self.old_guid,
                     new: self.spare_guid,
                     role: self.role,
+                    cursor_granule: 0,
                 });
             })
             .await?;

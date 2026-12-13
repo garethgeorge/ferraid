@@ -624,8 +624,8 @@ pub(crate) fn format_status(
             } else {
                 human_bytes(m.size_bytes)
             },
-            human_count(m.metrics.reads),
-            human_count(m.metrics.writes),
+            human_count(m.metrics.dev_reads),
+            human_count(m.metrics.dev_writes),
             (m.metrics.read_errors + m.metrics.write_errors).to_string(),
             crate::cli::guid_short(&m.guid.to_hex()),
             device,
@@ -678,8 +678,8 @@ pub(crate) fn format_status(
     let _ = writeln!(
         out,
         "  io               {} reads, {} writes",
-        human_count(st.stats.reads),
-        human_count(st.stats.writes)
+        human_count(st.stats.dev_reads),
+        human_count(st.stats.dev_writes)
     );
     let _ = writeln!(
         out,

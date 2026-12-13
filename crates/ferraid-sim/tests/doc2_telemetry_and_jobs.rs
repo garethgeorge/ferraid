@@ -1,0 +1,1223 @@
+//! Deterministic simulator tests for Doc 2 Wave 1-1:
+//! 1. Exact `guest_*`, `dev_*`, and `intent_*` counter & byte ratios under RMW
+//!    writes (clean vs steady-state dirty), guest flushes, healthy reads,
+//!    degraded reads, rebuild, scrub, and read-only verify.
+//! 2. RAII `inflight` drop-cancellation safety and `CoreDiskError` /
+//!    `transient_errors` / `last_error` recording on `ManagedDisk` and
+//!    `IntentMeteredDev`.
+//! 3. `OffArray` `IntentError::Dev` (write and flush faults, `DegradeIntent`
+//!    and `FailClosed`) bumping `intent_errors` + `last_error` and latching
+//!    `intent_degraded` without failing healthy parity disks, contrasted with
+//!    `OnParityDisk`.
+//! 4. Read-only `verify_step`, `verify_report`, partial-final-granule handling,
+//!    mismatch sample capping, and `cancel_verify`.
+//! 5. `cancel_scrub` and `cancel_rebuild` (data and parity) cleanly resetting
+//!    active ops and returning rebuilding members to `Failed`.
+//! 6. Mid-rebuild simulated crash at persisted `ReplacementMeta::cursor_granule`
+//!    resumed via `replace_disk_at_cursor` reconstructing the full disk matching
+//!    the oracle 100% (both data and parity rebuilds, plus `start == total`
+//!    and `start > total` boundary checks).
+
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+use ferraid_common::array::{
+    ArrayCore, ArrayError, ArrayStats, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy,
+    OpKind, VERIFY_MISMATCH_SAMPLE_CAP,
+};
+use ferraid_common::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_common::dev_adapters::WindowedDev;
+use ferraid_common::disk::{DiskMetrics, IntentMeteredDev, IoOpKind};
+use ferraid_common::disk_ref::DiskRef;
+use ferraid_common::format::svp::PAGE_SIZE;
+use ferraid_common::intent::{IntentLog, IntentParams, device_len_required};
+use ferraid_common::layout::ArrayLayout;
+use ferraid_common::meta::{Guid, MemberRole, ReplacementMeta};
+use ferraid_common::telemetry::compute_array_totals;
+use ferraid_sim::testkit::{
+    RigParams, SimRig, check_parity, create_intent, drive, parity_dev_len, parity_member, pcover,
+    verify_all,
+};
+use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, substream};
+use rand::Rng;
+
+const GRANULE: u64 = 4096;
+const REGION: u64 = 16 * 1024;
+const UUID: [u8; 16] = [0xD2; 16];
+
+fn make_buf(len: usize, rng: &mut rand_chacha::ChaCha8Rng) -> AlignedBuf {
+    let mut b = AlignedBuf::new(len);
+    rng.fill(b.as_mut_slice());
+    b
+}
+
+fn metrics_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) -> DiskMetrics {
+    core.disk_metrics()
+        .into_iter()
+        .find(|&(d, _)| d == disk)
+        .expect("disk exists")
+        .1
+}
+
+fn health_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) -> DiskHealth {
+    core.health()
+        .into_iter()
+        .find(|&(d, _)| d == disk)
+        .expect("disk exists")
+        .1
+}
+
+fn noop_waker() -> Waker {
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    // Safety: no-op vtable never dereferences its null data pointer.
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+fn assert_stats_sum_matches_disks<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>) {
+    let stats = core.stats();
+    let mut expected = ArrayStats::default();
+    for (_, m) in core.disk_metrics() {
+        expected.guest_reads += m.guest_reads;
+        expected.guest_writes += m.guest_writes;
+        expected.guest_read_bytes += m.guest_read_bytes;
+        expected.guest_write_bytes += m.guest_write_bytes;
+        expected.degraded_reads += m.degraded_reads;
+        expected.reconstructed_granules += m.reconstructed_granules;
+        expected.dev_reads += m.dev_reads;
+        expected.dev_writes += m.dev_writes;
+        expected.dev_read_bytes += m.dev_read_bytes;
+        expected.dev_write_bytes += m.dev_write_bytes;
+        expected.dev_flushes += m.dev_flushes;
+        expected.intent_reads += m.intent_reads;
+        expected.intent_writes += m.intent_writes;
+        expected.intent_bytes += m.intent_bytes;
+        expected.intent_flushes += m.intent_flushes;
+        expected.inflight = expected.inflight.saturating_add(m.inflight);
+        expected.disks_failed += m.failed;
+        expected.read_errors += m.read_errors;
+        expected.write_errors += m.write_errors;
+        expected.transient_errors += m.transient_errors;
+        expected.intent_errors += m.intent_errors;
+    }
+    assert_eq!(stats, expected, "ArrayStats must equal sum of DiskMetrics");
+}
+
+// ============================================================================
+// 1. Exact guest_* / dev_* / intent_* counter & byte ratios across workloads
+// ============================================================================
+
+#[test]
+fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
+    for &(n_data, n_parity) in &[(2usize, 1u32), (3usize, 2u32)] {
+        let seed = 0xD201_0000 + (n_parity as u64);
+        let data_lens = vec![32 * 1024; n_data]; // 8 granules, 2 regions
+        let params = RigParams::new(GRANULE, REGION, UUID);
+        let mut ex = SimExecutor::from_seed(seed);
+        let mut rng = substream(seed, "counters");
+
+        let mut rig = {
+            let dl = data_lens.clone();
+            drive(&mut ex, async move {
+                SimRig::build(seed, &dl, n_parity, params).await
+            })
+            .expect("build rig")
+        };
+        let p = n_parity as u64;
+
+        // Fresh array starts with all-zero counters.
+        assert_eq!(rig.core.stats(), ArrayStats::default());
+
+        // --- A. First RMW write to clean region 0 (4 KiB) ---
+        let s0 = rig.core.stats();
+        let wlen = 4096u64;
+        let wbuf = make_buf(wlen as usize, &mut rng);
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.write(0, 0, &wbuf).await }).unwrap();
+        }
+        let s1 = rig.core.stats();
+        assert_stats_sum_matches_disks(&rig.core);
+
+        // Target data disk d0: 1 guest write + 1 dev read (old data) + 1 dev write (new data).
+        let d0 = metrics_for(&rig.core, DiskRef::Data(0));
+        assert_eq!(d0.guest_writes, 1);
+        assert_eq!(d0.guest_write_bytes, wlen);
+        assert_eq!(d0.guest_reads, 0);
+        assert_eq!(d0.dev_reads, 1);
+        assert_eq!(d0.dev_read_bytes, wlen);
+        assert_eq!(d0.dev_writes, 1);
+        assert_eq!(d0.dev_write_bytes, wlen);
+        assert_eq!(d0.intent_writes, 0);
+        assert_eq!(d0.inflight, 0);
+
+        // Untouched data disk d1: zero IO.
+        let d1 = metrics_for(&rig.core, DiskRef::Data(1));
+        assert_eq!(d1, DiskMetrics::default());
+
+        // Each parity disk: 0 guest IO, 1 dev read + 1 dev write, PLUS 2 intent page writes
+        // (bitmap page + clean-shutdown header clear) and 1 intent flush!
+        for j in 0..n_parity {
+            let pm = metrics_for(&rig.core, DiskRef::Parity(j));
+            assert_eq!(pm.guest_writes, 0);
+            assert_eq!(pm.guest_reads, 0);
+            assert_eq!(pm.dev_reads, 1);
+            assert_eq!(pm.dev_read_bytes, wlen);
+            assert_eq!(pm.dev_writes, 1);
+            assert_eq!(pm.dev_write_bytes, wlen);
+            assert_eq!(pm.intent_writes, 2);
+            assert_eq!(pm.intent_bytes, 2 * PAGE_SIZE as u64);
+            assert_eq!(pm.intent_flushes, 1);
+            assert_eq!(pm.intent_errors, 0);
+            assert_eq!(pm.inflight, 0);
+        }
+
+        // Array-wide write amplification on clean-region first write:
+        // ((1 + P) * 4096 + P * 2 * 4096) * 100 / 4096 = (1 + 3P) * 100.
+        let t_first = compute_array_totals(&s0, &s1, 1000, None, None);
+        assert_eq!(t_first.guest_write_iops, 1);
+        assert_eq!(t_first.guest_write_bps, wlen);
+        assert_eq!(t_first.dev_read_iops, 1 + p);
+        assert_eq!(t_first.dev_write_iops, 1 + p);
+        assert_eq!(t_first.intent_writes_per_sec, 2 * p);
+        assert_eq!(t_first.intent_bps, 2 * p * PAGE_SIZE as u64);
+        assert_eq!(t_first.write_amp_x100, Some(((1 + 3 * p) * 100) as u32));
+
+        // --- B. Steady-state RMW write to ALREADY-DIRTY region 0 (8 KiB) ---
+        let wlen2 = 8192u64;
+        let wbuf2 = make_buf(wlen2 as usize, &mut rng);
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.write(0, 4096, &wbuf2).await }).unwrap();
+        }
+        let s2 = rig.core.stats();
+        assert_stats_sum_matches_disks(&rig.core);
+
+        // Zero intent IO on already-dirty region; exact (1 + P)x write amp!
+        assert_eq!(s2.intent_writes - s1.intent_writes, 0);
+        assert_eq!(s2.intent_bytes - s1.intent_bytes, 0);
+        assert_eq!(s2.intent_flushes - s1.intent_flushes, 0);
+        let t_steady = compute_array_totals(&s1, &s2, 1000, None, None);
+        assert_eq!(t_steady.guest_write_iops, 1);
+        assert_eq!(t_steady.guest_write_bps, wlen2);
+        assert_eq!(t_steady.dev_read_iops, 1 + p);
+        assert_eq!(t_steady.dev_write_iops, 1 + p);
+        assert_eq!(t_steady.dev_write_bps, (1 + p) * wlen2);
+        assert_eq!(t_steady.intent_writes_per_sec, 0);
+        assert_eq!(t_steady.write_amp_x100, Some(((1 + p) * 100) as u32));
+
+        // --- C. Guest flush ---
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.flush(0).await }).unwrap();
+        }
+        let s3 = rig.core.stats();
+        assert_eq!(s3.dev_flushes - s2.dev_flushes, 1 + p);
+        assert_eq!(s3.intent_flushes - s2.intent_flushes, 0);
+
+        // --- D. Healthy read (8 KiB) ---
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move {
+                let mut rbuf = AlignedBuf::new(8192);
+                c.read(0, 4096, &mut rbuf).await
+            })
+            .unwrap();
+        }
+        let s4 = rig.core.stats();
+        assert_eq!(s4.guest_reads - s3.guest_reads, 1);
+        assert_eq!(s4.guest_read_bytes - s3.guest_read_bytes, 8192);
+        assert_eq!(s4.dev_reads - s3.dev_reads, 1);
+        assert_eq!(s4.dev_read_bytes - s3.dev_read_bytes, 8192);
+        assert_eq!(s4.degraded_reads, 0);
+
+        // --- E. Degraded read of 2 granules (8 KiB) on failed Data(0) ---
+        let d0_before = metrics_for(&rig.core, DiskRef::Data(0));
+        rig.core.fail_disk(DiskRef::Data(0));
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move {
+                let mut rbuf = AlignedBuf::new(8192);
+                c.read(0, 0, &mut rbuf).await
+            })
+            .unwrap();
+        }
+        let s5 = rig.core.stats();
+        let d0_after = metrics_for(&rig.core, DiskRef::Data(0));
+        assert_eq!(d0_after.guest_reads - d0_before.guest_reads, 1);
+        assert_eq!(d0_after.guest_read_bytes - d0_before.guest_read_bytes, 8192);
+        assert_eq!(d0_after.degraded_reads - d0_before.degraded_reads, 1);
+        assert_eq!(
+            d0_after.reconstructed_granules - d0_before.reconstructed_granules,
+            2
+        );
+        // Failed disk itself received ZERO physical reads!
+        assert_eq!(d0_after.dev_reads - d0_before.dev_reads, 0);
+        // Every surviving disk (n_data - 1 healthy data + n_parity healthy parity) was read
+        // once per granule (2 granules).
+        let survivors = (n_data - 1) as u64 + p;
+        assert_eq!(s5.dev_reads - s4.dev_reads, 2 * survivors);
+        assert_eq!(
+            s5.dev_read_bytes - s4.dev_read_bytes,
+            2 * survivors * GRANULE
+        );
+
+        // --- F. Rebuild Data(0) ---
+        let total_granules = data_lens[0] / GRANULE;
+        let spare = SimDev::new(data_lens[0], substream(seed, "spare-d0"));
+        let win = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+        rig.core.replace_disk(DiskRef::Data(0), win, None).unwrap();
+        rig.data[0] = spare;
+
+        let d0_pre_rb = metrics_for(&rig.core, DiskRef::Data(0));
+        let s_pre_rb = rig.core.stats();
+        {
+            let c = rig.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            assert!(rep.progress.done);
+        }
+        let d0_post_rb = metrics_for(&rig.core, DiskRef::Data(0));
+        let s_post_rb = rig.core.stats();
+        assert_eq!(d0_post_rb.guest_writes - d0_pre_rb.guest_writes, 0);
+        assert_eq!(d0_post_rb.dev_writes - d0_pre_rb.dev_writes, total_granules);
+        assert_eq!(
+            d0_post_rb.dev_write_bytes - d0_pre_rb.dev_write_bytes,
+            data_lens[0]
+        );
+        assert_eq!(d0_post_rb.dev_flushes - d0_pre_rb.dev_flushes, 1);
+        assert_eq!(
+            d0_post_rb.reconstructed_granules - d0_pre_rb.reconstructed_granules,
+            total_granules
+        );
+        assert_eq!(
+            s_post_rb.dev_reads - s_pre_rb.dev_reads,
+            total_granules * survivors
+        );
+
+        // Settle before verify/scrub so parity is completely clean.
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.settle().await }).unwrap();
+        }
+
+        // Corrupt 2 parity granules directly on Parity(0).
+        rig.parity[0].corrupt_durable(0, 16, &mut rng);
+        rig.parity[0].corrupt_durable(3 * GRANULE, 16, &mut rng);
+        let p0_before_verify = rig.parity[0].durable_snapshot();
+
+        // --- G. Verify (strictly read-only!) ---
+        let s_pre_ver = rig.core.stats();
+        {
+            let c = rig.core.clone();
+            let vrep = drive(&mut ex, async move { c.verify_step(100).await }).unwrap();
+            assert!(vrep.progress.done);
+            assert!(!vrep.aborted);
+            assert_eq!(vrep.clean_granules, total_granules - 2);
+            assert_eq!(vrep.mismatched_granules, 2);
+            assert_eq!(vrep.mismatches.items, vec![0, 3]);
+        }
+        let s_post_ver = rig.core.stats();
+        assert_eq!(s_post_ver.guest_reads - s_pre_ver.guest_reads, 0);
+        assert_eq!(s_post_ver.guest_writes - s_pre_ver.guest_writes, 0);
+        assert_eq!(s_post_ver.dev_writes - s_pre_ver.dev_writes, 0);
+        assert_eq!(s_post_ver.dev_flushes - s_pre_ver.dev_flushes, 0);
+        let all_members = n_data as u64 + p;
+        assert_eq!(
+            s_post_ver.dev_reads - s_pre_ver.dev_reads,
+            total_granules * all_members
+        );
+        assert_eq!(
+            rig.parity[0].durable_snapshot(),
+            p0_before_verify,
+            "verify must NEVER mutate parity bytes"
+        );
+
+        // --- H. Scrub repairs the 2 mismatched granules ---
+        let s_pre_scrub = rig.core.stats();
+        {
+            let c = rig.core.clone();
+            let srep = drive(&mut ex, async move { c.scrub_step(100).await }).unwrap();
+            assert!(srep.progress.done);
+            assert!(!srep.aborted);
+            assert_eq!(srep.clean, total_granules - 2);
+            assert_eq!(srep.repaired_parity, 2);
+            assert_eq!(srep.repairs.items, vec![0, 3]);
+        }
+        let s_post_scrub = rig.core.stats();
+        assert_eq!(s_post_scrub.guest_reads - s_pre_scrub.guest_reads, 0);
+        assert_eq!(s_post_scrub.guest_writes - s_pre_scrub.guest_writes, 0);
+        assert_eq!(
+            s_post_scrub.dev_reads - s_pre_scrub.dev_reads,
+            total_granules * all_members
+        );
+        // Only the 2 mismatched granules rewrite parity (all P parity disks), then flush P parity disks.
+        assert_eq!(s_post_scrub.dev_writes - s_pre_scrub.dev_writes, 2 * p);
+        assert_eq!(
+            s_post_scrub.dev_write_bytes - s_pre_scrub.dev_write_bytes,
+            2 * p * GRANULE
+        );
+        assert_eq!(s_post_scrub.dev_flushes - s_pre_scrub.dev_flushes, p);
+        assert_stats_sum_matches_disks(&rig.core);
+    }
+}
+
+// ============================================================================
+// 2. RAII inflight cancellation safety + CoreDiskError / IntentMeteredDev
+// ============================================================================
+
+#[test]
+fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata() {
+    let seed = 0xD202_0001u64;
+    let data_lens = [32 * 1024, 32 * 1024];
+    let params = RigParams::new(GRANULE, REGION, UUID);
+    let mut ex = SimExecutor::from_seed(seed);
+    let rig = drive(&mut ex, async move {
+        SimRig::build(seed, &data_lens, 1, params).await
+    })
+    .unwrap();
+
+    // Delay a read on Data(0), poll once so it suspends mid-flight, observe
+    // inflight == 1, then DROP the future -> inflight must return to 0!
+    rig.data[0].push_fault(DevOp::Read, FaultAction::DelaySteps(5));
+    {
+        let mut rbuf = AlignedBuf::new(4096);
+        let fut = rig.core.read(0, 0, &mut rbuf);
+        let mut fut = std::pin::pin!(fut);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(metrics_for(&rig.core, DiskRef::Data(0)).inflight, 1);
+        assert_eq!(rig.core.stats().inflight, 1);
+    }
+    assert_eq!(
+        metrics_for(&rig.core, DiskRef::Data(0)).inflight,
+        0,
+        "dropping in-flight future must decrement inflight via RAII guard"
+    );
+    assert_eq!(rig.core.stats().inflight, 0);
+
+    // Transient read error: bumps read_errors + transient_errors, records
+    // CoreDiskError { op: Read, offset: 8192, errno: Some(_), transient: true },
+    // disk stays Healthy (failed == 0).
+    rig.data[0].push_fault(DevOp::Read, FaultAction::ErrIo { transient: true });
+    {
+        let c = rig.core.clone();
+        let err = drive(&mut ex, async move {
+            let mut buf = AlignedBuf::new(4096);
+            c.read(0, 8192, &mut buf).await
+        })
+        .expect_err("transient read error propagates");
+        assert!(matches!(
+            err,
+            ArrayError::Dev(DevError::Io {
+                transient: true,
+                ..
+            })
+        ));
+    }
+    let m0 = metrics_for(&rig.core, DiskRef::Data(0));
+    assert_eq!(health_for(&rig.core, DiskRef::Data(0)), DiskHealth::Healthy);
+    assert_eq!(m0.read_errors, 1);
+    assert_eq!(m0.write_errors, 0);
+    assert_eq!(m0.transient_errors, 1);
+    assert_eq!(m0.failed, 0);
+    assert_eq!(m0.inflight, 0);
+    let last = m0.last_error.expect("last_error recorded");
+    assert_eq!(last.op, IoOpKind::Read);
+    assert_eq!(last.offset, 8192);
+    assert!(last.errno.is_some());
+    assert!(last.transient);
+
+    // Fatal write error on Data(1): bumps write_errors, does NOT bump
+    // transient_errors, transitions disk to Failed (failed == 1), stamps
+    // last_error with IoOpKind::Write and exact offset 12288.
+    rig.data[1].push_fault(DevOp::Write, FaultAction::ErrIo { transient: false });
+    {
+        let c = rig.core.clone();
+        let err = drive(&mut ex, async move {
+            let buf = AlignedBuf::new(4096);
+            c.write(1, 12288, &buf).await
+        })
+        .expect_err("fatal data write fails request");
+        assert!(matches!(
+            err,
+            ArrayError::Dev(DevError::Io {
+                transient: false,
+                ..
+            })
+        ));
+    }
+    let m1 = metrics_for(&rig.core, DiskRef::Data(1));
+    assert_eq!(health_for(&rig.core, DiskRef::Data(1)), DiskHealth::Failed);
+    assert_eq!(m1.write_errors, 1);
+    assert_eq!(m1.transient_errors, 0);
+    assert_eq!(m1.failed, 1);
+    assert_eq!(m1.inflight, 0);
+    let last1 = m1.last_error.expect("last_error recorded");
+    assert_eq!(last1.op, IoOpKind::Write);
+    assert_eq!(last1.offset, 12288);
+    assert!(last1.errno.is_some());
+    assert!(!last1.transient);
+
+    // Direct IntentMeteredDev verification (read/write/flush + cancellation + errors).
+    let shared = Rc::new(Cell::new(DiskMetrics::default()));
+    let raw = SimDev::new(16 * 1024, substream(seed, "intent-metered-unit"));
+    let metered = IntentMeteredDev::new(raw.clone(), Rc::clone(&shared));
+
+    // Mid-flight drop cancellation on IntentMeteredDev::write_at.
+    raw.push_fault(DevOp::Write, FaultAction::DelaySteps(5));
+    {
+        let buf = AlignedBuf::new(4096);
+        let fut = metered.write_at(4096, &buf);
+        let mut fut = std::pin::pin!(fut);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(shared.get().inflight, 1);
+    }
+    assert_eq!(shared.get().inflight, 0);
+
+    // Transient IntentRead error + fatal IntentFlush error.
+    raw.push_fault(DevOp::Read, FaultAction::ErrIo { transient: true });
+    raw.push_fault(DevOp::Flush, FaultAction::ErrIo { transient: false });
+    let m_shared = Rc::clone(&shared);
+    drive(&mut ex, async move {
+        let mut rbuf = AlignedBuf::new(4096);
+        assert!(metered.read_at(4096, &mut rbuf).await.is_err());
+        let snap1 = m_shared.get();
+        assert_eq!(snap1.intent_reads, 1);
+        assert_eq!(snap1.intent_bytes, 4096 + 4096); // prior cancelled write + this read
+        assert_eq!(snap1.intent_errors, 1);
+        assert_eq!(snap1.transient_errors, 1);
+        let e1 = snap1.last_error.unwrap();
+        assert_eq!(e1.op, IoOpKind::IntentRead);
+        assert_eq!(e1.offset, 4096);
+        assert!(e1.transient);
+
+        assert!(metered.flush().await.is_err());
+        let snap2 = m_shared.get();
+        assert_eq!(snap2.intent_flushes, 1);
+        assert_eq!(snap2.intent_errors, 2);
+        assert_eq!(snap2.transient_errors, 1);
+        let e2 = snap2.last_error.unwrap();
+        assert_eq!(e2.op, IoOpKind::IntentFlush);
+        assert_eq!(e2.offset, 0);
+        assert!(!e2.transient);
+    });
+}
+
+// ============================================================================
+// 3. OffArray IntentError::Dev bumps intent_errors without failing parity disk
+// ============================================================================
+
+#[test]
+fn offarray_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_parity() {
+    let seed = 0xD203_0001u64;
+    let disk_len = 4 * REGION;
+    let rc = disk_len / REGION;
+    let mut ex = SimExecutor::from_seed(seed);
+    let mut rng = substream(seed, "offarray-telemetry");
+
+    for &(policy, fault_op, expected_op) in &[
+        (
+            OffArrayIntentErrorPolicy::DegradeIntent,
+            DevOp::Write,
+            IoOpKind::IntentWrite,
+        ),
+        (
+            OffArrayIntentErrorPolicy::DegradeIntent,
+            DevOp::Flush,
+            IoOpKind::IntentFlush,
+        ),
+        (
+            OffArrayIntentErrorPolicy::FailClosed,
+            DevOp::Write,
+            IoOpKind::IntentWrite,
+        ),
+        (
+            OffArrayIntentErrorPolicy::FailClosed,
+            DevOp::Flush,
+            IoOpKind::IntentFlush,
+        ),
+    ] {
+        let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
+        let d0 = SimDev::new(disk_len, substream(seed, "oa-d0"));
+        let d1 = SimDev::new(disk_len, substream(seed, "oa-d1"));
+        let p0 = SimDev::new(disk_len, substream(seed, "oa-p0"));
+        let intent_dev = SimDev::new(device_len_required(rc), substream(seed, "oa-intent"));
+        let log = {
+            let id = intent_dev.clone();
+            drive(&mut ex, async move {
+                IntentLog::create(id, IntentParams::new(UUID, REGION, rc)).await
+            })
+            .unwrap()
+        };
+        let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
+        core.set_parity_intent_location(0, IntentLocation::OffArray, policy);
+
+        intent_dev.set_fault_all(fault_op, FaultAction::ErrIo { transient: false });
+
+        let wbuf = make_buf(4096, &mut rng);
+        let c = core.clone();
+        let res = drive(&mut ex, async move { c.write(0, 0, &wbuf).await });
+        match policy {
+            OffArrayIntentErrorPolicy::DegradeIntent => {
+                res.expect("DegradeIntent must keep serving guest writes");
+            }
+            OffArrayIntentErrorPolicy::FailClosed => {
+                assert!(res.is_err(), "FailClosed must reject clean-region write");
+            }
+        }
+
+        // Parity disk MUST stay Healthy with write_errors == 0 and failed == 0,
+        // while intent_errors >= 1, last_error.op == expected_op, and intent_degraded == true!
+        assert!(core.parity_intent_degraded(0));
+        assert_eq!(health_for(&core, DiskRef::Parity(0)), DiskHealth::Healthy);
+        let pm = metrics_for(&core, DiskRef::Parity(0));
+        assert_eq!(pm.write_errors, 0);
+        assert_eq!(pm.failed, 0);
+        assert_eq!(pm.intent_errors, 1);
+        let last = pm.last_error.expect("last_error set on intent EIO");
+        assert_eq!(last.op, expected_op);
+        assert!(!last.transient);
+        assert_eq!(core.stats().intent_errors, 1);
+        assert_stats_sum_matches_disks(&core);
+    }
+
+    // Contrast: OnParityDisk fatal intent EIO records intent_errors AND marks parity Failed.
+    let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
+    let d0 = SimDev::new(disk_len, substream(seed, "op-d0"));
+    let d1 = SimDev::new(disk_len, substream(seed, "op-d1"));
+    let p0 = SimDev::new(disk_len, substream(seed, "op-p0"));
+    let intent_dev = SimDev::new(device_len_required(rc), substream(seed, "op-intent"));
+    let log = {
+        let id = intent_dev.clone();
+        drive(&mut ex, async move {
+            IntentLog::create(id, IntentParams::new(UUID, REGION, rc)).await
+        })
+        .unwrap()
+    };
+    let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
+    intent_dev.set_fault_all(DevOp::Write, FaultAction::ErrIo { transient: false });
+
+    let wbuf = make_buf(4096, &mut rng);
+    let c = core.clone();
+    drive(&mut ex, async move { c.write(0, 0, &wbuf).await }).unwrap();
+    assert!(!core.parity_intent_degraded(0));
+    assert_eq!(health_for(&core, DiskRef::Parity(0)), DiskHealth::Failed);
+    let pm = metrics_for(&core, DiskRef::Parity(0));
+    assert_eq!(pm.intent_errors, 1);
+    assert_eq!(pm.failed, 1);
+    assert_eq!(pm.last_error.unwrap().op, IoOpKind::IntentWrite);
+}
+
+// ============================================================================
+// 4. Verify (read-only), partial final granule, mismatch cap, and cancel_verify
+// ============================================================================
+
+#[test]
+fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
+    // Part A: Partial final granule (granule = 64 KiB, data_lens = [68 KiB, 32 KiB], parity_cover = 68 KiB).
+    {
+        let seed = 0xD204_0001u64;
+        const G64: u64 = 64 * 1024;
+        const R64: u64 = 64 * 1024;
+        let data_lens = [68 * 1024u64, 32 * 1024u64];
+        let parity_len = 68 * 1024u64;
+        let rc = parity_len.div_ceil(R64);
+        let mut ex = SimExecutor::from_seed(seed);
+        let mut rng = substream(seed, "verify-partial");
+
+        let layout = ArrayLayout::new(G64, R64, 2, 2).unwrap();
+        let d_devs: Vec<SimDev> = data_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| SimDev::new(l, substream(seed, &format!("vp-d{i}"))))
+            .collect();
+        let p_devs: Vec<SimDev> = (0..2)
+            .map(|j| SimDev::new(parity_len, substream(seed, &format!("vp-p{j}"))))
+            .collect();
+        let intents: Vec<IntentLog<SimDev>> = (0..2)
+            .map(|j| {
+                let id = SimDev::new(
+                    device_len_required(rc),
+                    substream(seed, &format!("vp-i{j}")),
+                );
+                drive(&mut ex, async move {
+                    IntentLog::create(id, IntentParams::new(UUID, R64, rc)).await
+                })
+                .unwrap()
+            })
+            .collect();
+        let core = ArrayCore::new(layout, d_devs.clone(), p_devs.clone(), intents).unwrap();
+
+        // Populate data including the 4 KiB partial final granule [64 KiB..68 KiB).
+        let wbuf = make_buf(4096, &mut rng);
+        {
+            let c = core.clone();
+            drive(&mut ex, async move {
+                c.write(0, 64 * 1024, &wbuf).await.unwrap();
+                c.settle().await.unwrap();
+            });
+        }
+
+        // Clean verify over 2 granules (64 KiB + 4 KiB partial).
+        {
+            let c = core.clone();
+            let rep = drive(&mut ex, async move { c.verify_step(10).await }).unwrap();
+            assert_eq!(rep.progress.kind, OpKind::Verify);
+            assert_eq!(rep.progress.total, 2);
+            assert_eq!(rep.progress.cursor, 2);
+            assert!(rep.progress.done);
+            assert!(!rep.aborted);
+            assert_eq!(rep.clean_granules, 2);
+            assert_eq!(rep.mismatched_granules, 0);
+            assert!(core.verify_report().is_none());
+        }
+
+        // Corrupt bytes inside the partial final granule on Parity(1) and verify read-only!
+        p_devs[1].corrupt_durable(64 * 1024 + 17, 16, &mut rng);
+        let p1_snap = p_devs[1].durable_snapshot();
+        let pre_writes = core.stats().dev_writes;
+        {
+            let c = core.clone();
+            let rep = drive(&mut ex, async move { c.verify_step(10).await }).unwrap();
+            assert!(rep.progress.done);
+            assert_eq!(rep.clean_granules, 1);
+            assert_eq!(rep.mismatched_granules, 1);
+            assert_eq!(rep.mismatches.items, vec![1]);
+        }
+        assert_eq!(core.stats().dev_writes, pre_writes);
+        assert_eq!(
+            p_devs[1].durable_snapshot(),
+            p1_snap,
+            "verify must not rewrite partial final granule on parity"
+        );
+    }
+
+    // Part B: Sample cap (> 16 mismatches), incremental stepping, cancel_verify, and degraded gate.
+    {
+        let seed = 0xD204_0002u64;
+        let total_granules = 24u64;
+        let data_lens = [total_granules * GRANULE, total_granules * GRANULE];
+        let params = RigParams::new(GRANULE, REGION, UUID);
+        let mut ex = SimExecutor::from_seed(seed);
+        let mut rng = substream(seed, "verify-cap");
+        let rig = drive(&mut ex, async move {
+            SimRig::build(seed, &data_lens, 1, params).await
+        })
+        .unwrap();
+
+        // Corrupt 20 out of 24 granules on Parity(0).
+        for g in 0..20u64 {
+            rig.parity[0].corrupt_durable(g * GRANULE + 3, 16, &mut rng);
+        }
+        let parity_before = rig.parity[0].durable_snapshot();
+
+        // Step 1: check first 5 granules, inspect live verify_report(), then cancel!
+        {
+            let c = rig.core.clone();
+            let r1 = drive(&mut ex, async move { c.verify_step(5).await }).unwrap();
+            assert!(!r1.progress.done);
+            assert!(!r1.aborted);
+            assert_eq!(r1.progress.cursor, 5);
+            assert_eq!(r1.mismatched_granules, 5);
+            assert_eq!(rig.core.verify_report(), Some(r1));
+        }
+
+        let cancelled = rig.core.cancel_verify().expect("active verify cancelled");
+        assert!(cancelled.aborted);
+        assert!(!cancelled.progress.done);
+        assert_eq!(cancelled.progress.cursor, 5);
+        assert_eq!(cancelled.mismatched_granules, 5);
+        assert!(rig.core.verify_report().is_none());
+        assert!(rig.core.cancel_verify().is_none());
+
+        // Starting verify again after cancel restarts cleanly from cursor 0 and caps sample at 16.
+        let mut steps = 0u64;
+        let final_rep = loop {
+            let c = rig.core.clone();
+            let r = drive(&mut ex, async move { c.verify_step(7).await }).unwrap();
+            steps += 1;
+            if r.progress.done {
+                break r;
+            }
+            assert!(rig.core.verify_report().is_some());
+        };
+        assert_eq!(steps, 4); // 7 + 7 + 7 + 3 = 24
+        assert!(!final_rep.aborted);
+        assert_eq!(final_rep.clean_granules, 4);
+        assert_eq!(final_rep.mismatched_granules, 20);
+        assert_eq!(final_rep.mismatches.items.len(), VERIFY_MISMATCH_SAMPLE_CAP);
+        assert_eq!(
+            final_rep.mismatches.dropped,
+            20 - VERIFY_MISMATCH_SAMPLE_CAP as u64
+        );
+        assert_eq!(final_rep.mismatches.total(), 20);
+        assert_eq!(rig.parity[0].durable_snapshot(), parity_before);
+        assert!(rig.core.verify_report().is_none());
+
+        // Degraded array refuses verify_step.
+        rig.core.fail_disk(DiskRef::Data(0));
+        let c = rig.core.clone();
+        let err = drive(&mut ex, async move { c.verify_step(1).await })
+            .expect_err("degraded array must refuse verify");
+        assert!(matches!(err, ArrayError::Geometry(_)));
+    }
+}
+
+// ============================================================================
+// 5. cancel_scrub and cancel_rebuild cleanly reset active ops
+// ============================================================================
+
+#[test]
+fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
+    let seed = 0xD205_0001u64;
+    let data_lens = [32 * 1024, 32 * 1024]; // 8 granules
+    let params = RigParams::new(GRANULE, REGION, UUID);
+    let mut ex = SimExecutor::from_seed(seed);
+    let mut rng = substream(seed, "cancel-ops");
+    let mut rig = drive(&mut ex, async move {
+        SimRig::build(seed, &data_lens, 2, params).await
+    })
+    .unwrap();
+    let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+
+    // Populate both data disks + settle.
+    for (v, &vlen) in data_lens.iter().enumerate() {
+        let mut off = 0;
+        while off < vlen {
+            let b = make_buf(GRANULE as usize, &mut rng);
+            shadow[v][off as usize..off as usize + GRANULE as usize].copy_from_slice(b.as_slice());
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.write(v, off, &b).await }).unwrap();
+            off += GRANULE;
+        }
+    }
+    {
+        let c = rig.core.clone();
+        drive(&mut ex, async move { c.settle().await }).unwrap();
+    }
+
+    // --- cancel_scrub ---
+    assert!(rig.core.cancel_scrub().is_none());
+    {
+        let c = rig.core.clone();
+        let r = drive(&mut ex, async move { c.scrub_step(3).await }).unwrap();
+        assert!(!r.progress.done);
+        assert!(!r.aborted);
+        assert_eq!(r.progress.cursor, 3);
+        assert!(rig.core.scrub_report().is_some());
+    }
+    let cancelled_scrub = rig.core.cancel_scrub().expect("active scrub cancelled");
+    assert!(cancelled_scrub.aborted);
+    assert!(!cancelled_scrub.progress.done);
+    assert_eq!(cancelled_scrub.progress.cursor, 3);
+    assert!(rig.core.scrub_report().is_none());
+    assert!(rig.core.cancel_scrub().is_none());
+    // Subsequent scrub restarts cleanly from cursor 0.
+    {
+        let c = rig.core.clone();
+        let r = drive(&mut ex, async move { c.scrub_step(2).await }).unwrap();
+        assert_eq!(r.progress.cursor, 2);
+        assert!(!r.aborted);
+    }
+    let _ = rig.core.cancel_scrub();
+
+    // --- cancel_rebuild (both Data(1) and Parity(0)) ---
+    assert!(rig.core.cancel_rebuild().is_none());
+    let pc = pcover(&data_lens, GRANULE);
+
+    for target in [DiskRef::Data(1), DiskRef::Parity(0)] {
+        rig.core.fail_disk(target);
+        let failed_before = rig.core.stats().disks_failed;
+
+        // Start rebuild #1 onto a spare, advance 3 granules, then cancel.
+        match target {
+            DiskRef::Data(i) => {
+                let sp = SimDev::new(data_lens[i as usize], substream(seed, "cancel-d-sp1"));
+                let win = WindowedDev::new(sp, 0, data_lens[i as usize]).unwrap();
+                rig.core.replace_disk(target, win, None).unwrap();
+            }
+            DiskRef::Parity(_) => {
+                let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "cancel-p-sp1"));
+                let sp_cl = sp.clone();
+                let ilog = drive(&mut ex, async move {
+                    create_intent(&sp_cl, REGION, pc, UUID, true).await
+                })
+                .unwrap();
+                let pmem = parity_member(&sp, REGION).unwrap();
+                rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+            }
+        }
+        assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
+
+        {
+            let c = rig.core.clone();
+            let r = drive(&mut ex, async move { c.rebuild_step(3).await }).unwrap();
+            assert!(!r.progress.done);
+            assert_eq!(r.progress.cursor, 3);
+            assert!(rig.core.rebuild_report().is_some());
+        }
+
+        let cancelled_rb = rig.core.cancel_rebuild().expect("active rebuild cancelled");
+        assert_eq!(cancelled_rb.target, target);
+        assert_eq!(cancelled_rb.progress.cursor, 3);
+        assert!(!cancelled_rb.progress.done);
+        assert!(rig.core.rebuild_report().is_none());
+        assert!(rig.core.cancel_rebuild().is_none());
+        assert_eq!(
+            health_for(&rig.core, target),
+            DiskHealth::Failed,
+            "cancelled rebuild must return target to Failed"
+        );
+        assert_eq!(
+            rig.core.stats().disks_failed,
+            failed_before,
+            "cancelling rebuild must not double-count disks_failed"
+        );
+        {
+            let c = rig.core.clone();
+            let err = drive(&mut ex, async move { c.rebuild_step(1).await })
+                .expect_err("no rebuild in progress after cancel");
+            assert!(matches!(err, ArrayError::Geometry(_)));
+        }
+
+        // Now a fresh replace_disk + rebuild to completion succeeds cleanly!
+        match target {
+            DiskRef::Data(i) => {
+                let sp = SimDev::new(data_lens[i as usize], substream(seed, "cancel-d-sp2"));
+                let win = WindowedDev::new(sp.clone(), 0, data_lens[i as usize]).unwrap();
+                rig.core.replace_disk(target, win, None).unwrap();
+                rig.data[i as usize] = sp;
+            }
+            DiskRef::Parity(j) => {
+                let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "cancel-p-sp2"));
+                let sp_cl = sp.clone();
+                let ilog = drive(&mut ex, async move {
+                    create_intent(&sp_cl, REGION, pc, UUID, true).await
+                })
+                .unwrap();
+                let pmem = parity_member(&sp, REGION).unwrap();
+                rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+                rig.parity[j as usize] = sp;
+            }
+        }
+        {
+            let c = rig.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            assert!(rep.progress.done);
+        }
+        {
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.settle().await }).unwrap();
+        }
+        assert_eq!(health_for(&rig.core, target), DiskHealth::Healthy);
+    }
+
+    check_parity(&rig.data, &rig.parity, &data_lens, 2, GRANULE, None).unwrap();
+    let c = rig.core.clone();
+    drive(&mut ex, async move {
+        verify_all(&c, &data_lens, &shadow, GRANULE).await
+    })
+    .unwrap();
+}
+
+// ============================================================================
+// 6. Mid-rebuild simulated crash at cursor_granule resumed via replace_disk_at_cursor
+// ============================================================================
+
+#[test]
+fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
+    let seed = 0xD206_0001u64;
+    // Ragged 3D + 2P RS array (data disks: 12, 10, 8 granules; parity_cover = 12 granules).
+    let data_lens = [12 * GRANULE, 10 * GRANULE, 8 * GRANULE];
+    let n_parity = 2u32;
+    let pc = pcover(&data_lens, GRANULE);
+    let params = RigParams::new(GRANULE, REGION, UUID);
+    let mut ex = SimExecutor::from_seed(seed);
+    let mut rng = substream(seed, "resume-cursor");
+
+    let mut rig = drive(&mut ex, async move {
+        SimRig::build(seed, &data_lens, n_parity, params).await
+    })
+    .unwrap();
+    let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+
+    // Populate every granule on all 3 data disks with deterministic random bytes.
+    for (v, &vlen) in data_lens.iter().enumerate() {
+        let mut off = 0u64;
+        while off < vlen {
+            let b = make_buf(GRANULE as usize, &mut rng);
+            shadow[v][off as usize..off as usize + GRANULE as usize].copy_from_slice(b.as_slice());
+            let c = rig.core.clone();
+            drive(&mut ex, async move { c.write(v, off, &b).await }).unwrap();
+            off += GRANULE;
+        }
+    }
+    {
+        let c = rig.core.clone();
+        drive(&mut ex, async move { c.settle().await }).unwrap();
+    }
+    check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+
+    // --- Case A: Data(1) mid-rebuild crash + checkpoint resume ---
+    {
+        let target = DiskRef::Data(1);
+        let total = data_lens[1] / GRANULE; // 10 granules
+        let checkpoint = 5u64;
+
+        rig.core.fail_disk(target);
+        rig.data[1].kill();
+
+        let spare = SimDev::new(data_lens[1], substream(seed, "resume-d1-spare"));
+        let win = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+        rig.core.replace_disk(target, win, None).unwrap();
+
+        // Rebuild granules 0..5, then FLUSH spare and persist ReplacementMeta checkpoint.
+        {
+            let c = rig.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
+            assert_eq!(rep.progress.cursor, checkpoint);
+            assert!(!rep.progress.done);
+        }
+        {
+            let sp = spare.clone();
+            drive(&mut ex, async move { sp.flush().await }).unwrap();
+        }
+        let persisted_repl = ReplacementMeta {
+            old: Guid([0x11; 32]),
+            new: Guid([0x22; 32]),
+            role: MemberRole::Data,
+            cursor_granule: checkpoint,
+        };
+        let repl_json = serde_json::to_string(&persisted_repl).unwrap();
+        let reloaded_repl: ReplacementMeta = serde_json::from_str(&repl_json).unwrap();
+        assert_eq!(reloaded_repl.cursor_granule, checkpoint);
+
+        // Advance 2 MORE granules WITHOUT flushing (5..7) + issue an interleaved live write
+        // to surviving Data(0), then simulate an unclean power cut!
+        {
+            let c = rig.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
+            assert_eq!(rep.progress.cursor, checkpoint + 2);
+        }
+        {
+            let wbuf = make_buf(GRANULE as usize, &mut rng);
+            let off = 2 * GRANULE;
+            shadow[0][off as usize..off as usize + GRANULE as usize]
+                .copy_from_slice(wbuf.as_slice());
+            let c = rig.core.clone();
+            drive(&mut ex, async move {
+                c.write(0, off, &wbuf).await.unwrap();
+                c.flush(0).await.unwrap();
+            });
+        }
+
+        // Power-cut everything: spare's flushed 0..checkpoint is durable; unflushed 5..7 is lost!
+        for d in rig.data.iter().chain(rig.parity.iter()) {
+            d.power_cut();
+        }
+        spare.power_cut_deterministic(|_| false); // drop all unflushed writes past checkpoint!
+
+        // Reassemble from durable images (putting old killed data[1] placeholder in slot 1,
+        // marking Data(1) Absent as boot assembly does, and running recovery first).
+        let reopened = {
+            let d = rig.data.clone();
+            let p = rig.parity.clone();
+            drive(&mut ex, async move {
+                SimRig::reopen(d, p, &data_lens, n_parity, params).await
+            })
+            .unwrap()
+        };
+        reopened.core.mark_absent(target);
+        {
+            let c = reopened.core.clone();
+            drive(&mut ex, async move { c.recover().await }).unwrap();
+        }
+
+        // Out-of-bounds start_granule > total must be rejected WITHOUT mutating health!
+        {
+            let bad_win = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+            let err = reopened
+                .core
+                .replace_disk_at_cursor(target, bad_win, None, total + 1)
+                .expect_err("start_granule > total must be rejected");
+            assert!(matches!(err, ArrayError::Geometry(_)));
+            assert_eq!(health_for(&reopened.core, target), DiskHealth::Absent);
+        }
+
+        // Resume rebuild from persisted `reloaded_repl.cursor_granule` (5)!
+        let resume_win = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
+        reopened
+            .core
+            .replace_disk_at_cursor(target, resume_win, None, reloaded_repl.cursor_granule)
+            .unwrap();
+        let rb_snap = reopened.core.rebuild_report().unwrap();
+        assert_eq!(rb_snap.progress.cursor, checkpoint);
+        assert_eq!(rb_snap.progress.total, total);
+        assert!(!rb_snap.progress.done);
+
+        // Resume to completion in 2-granule chunks with interleaved live writes on Data(2)!
+        let writes_before = metrics_for(&reopened.core, target).dev_writes;
+        let mut live_g = 0u64;
+        loop {
+            let c = reopened.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
+            if live_g < data_lens[2] / GRANULE {
+                let off = live_g * GRANULE;
+                let wbuf = make_buf(GRANULE as usize, &mut rng);
+                shadow[2][off as usize..off as usize + GRANULE as usize]
+                    .copy_from_slice(wbuf.as_slice());
+                let c2 = reopened.core.clone();
+                drive(&mut ex, async move { c2.write(2, off, &wbuf).await }).unwrap();
+                live_g += 1;
+            }
+            if rep.progress.done {
+                break;
+            }
+        }
+        // Only the remaining `total - checkpoint` granules were rewritten to the spare!
+        let writes_after = metrics_for(&reopened.core, target).dev_writes;
+        assert_eq!(writes_after - writes_before, total - checkpoint);
+        assert_eq!(health_for(&reopened.core, target), DiskHealth::Healthy);
+
+        {
+            let c = reopened.core.clone();
+            drive(&mut ex, async move { c.settle().await }).unwrap();
+        }
+        rig = SimRig {
+            core: reopened.core,
+            data: vec![reopened.data[0].clone(), spare, reopened.data[2].clone()],
+            parity: reopened.parity,
+        };
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        let c = rig.core.clone();
+        let sh = shadow.clone();
+        drive(&mut ex, async move {
+            verify_all(&c, &data_lens, &sh, GRANULE).await
+        })
+        .unwrap();
+    }
+
+    // --- Case B: Parity(0) mid-rebuild crash + checkpoint resume + start == total edge ---
+    {
+        let target = DiskRef::Parity(0);
+        let total = pc / GRANULE; // 12 granules
+        let checkpoint = 6u64;
+
+        rig.core.fail_disk(target);
+        rig.parity[0].kill();
+
+        let spare_p = SimDev::new(
+            parity_dev_len(pc, REGION),
+            substream(seed, "resume-p0-spare"),
+        );
+        let sp_cl = spare_p.clone();
+        let ilog = drive(&mut ex, async move {
+            create_intent(&sp_cl, REGION, pc, UUID, true).await
+        })
+        .unwrap();
+        let pmem = parity_member(&spare_p, REGION).unwrap();
+        rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+
+        // Rebuild 0..6, flush spare, advance 2 unflushed granules, then power-cut!
+        {
+            let c = rig.core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
+            assert_eq!(rep.progress.cursor, checkpoint);
+        }
+        {
+            let sp = spare_p.clone();
+            drive(&mut ex, async move { sp.flush().await }).unwrap();
+        }
+        {
+            let c = rig.core.clone();
+            let _ = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
+        }
+        for d in rig.data.iter().chain(rig.parity.iter()) {
+            d.power_cut();
+        }
+        spare_p.power_cut_deterministic(|_| false);
+
+        // Reopen via new_with_optional_intents (mirroring daemon boot for a Failed parity
+        // slot: slot 0 gets `None` intent so zero IO hits the dead old parity disk; slot 1
+        // reopens its live intent log), then resume rebuild on spare_p at cursor 6!
+        let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
+        let p1_clone = rig.parity[1].clone();
+        let p1_log = drive(&mut ex, async move {
+            ferraid_sim::testkit::open_or_recreate_intent(&p1_clone, REGION, pc, UUID).await
+        })
+        .unwrap();
+        let data_wins: Vec<_> = rig
+            .data
+            .iter()
+            .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
+            .collect();
+        let parity_wins: Vec<_> = rig
+            .parity
+            .iter()
+            .map(|p| parity_member(p, REGION).unwrap())
+            .collect();
+        let reopened_core = ArrayCore::new_with_optional_intents(
+            layout,
+            data_wins,
+            parity_wins,
+            vec![None, Some(p1_log)],
+        )
+        .unwrap();
+        assert_eq!(health_for(&reopened_core, target), DiskHealth::Failed);
+
+        let sp_cl2 = spare_p.clone();
+        let ilog2 = drive(&mut ex, async move {
+            create_intent(&sp_cl2, REGION, pc, UUID, true).await
+        })
+        .unwrap();
+        let pmem2 = parity_member(&spare_p, REGION).unwrap();
+        reopened_core
+            .replace_disk_at_cursor(target, pmem2, Some(ilog2), checkpoint)
+            .unwrap();
+        {
+            let c = reopened_core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            assert!(rep.progress.done);
+            assert_eq!(rep.progress.cursor, total);
+        }
+        {
+            let c = reopened_core.clone();
+            drive(&mut ex, async move { c.settle().await }).unwrap();
+        }
+        let parity_now = vec![spare_p.clone(), rig.parity[1].clone()];
+        check_parity(&rig.data, &parity_now, &data_lens, n_parity, GRANULE, None).unwrap();
+
+        // Edge case: resuming at `start_granule == total` completes immediately on first step.
+        reopened_core.fail_disk(target);
+        let sp_cl3 = spare_p.clone();
+        let ilog3 = drive(&mut ex, async move {
+            create_intent(&sp_cl3, REGION, pc, UUID, true).await
+        })
+        .unwrap();
+        let pmem3 = parity_member(&spare_p, REGION).unwrap();
+        reopened_core
+            .replace_disk_at_cursor(target, pmem3, Some(ilog3), total)
+            .unwrap();
+        let writes_before = metrics_for(&reopened_core, target).dev_writes;
+        {
+            let c = reopened_core.clone();
+            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
+            assert!(rep.progress.done);
+            assert_eq!(rep.progress.cursor, total);
+        }
+        assert_eq!(
+            metrics_for(&reopened_core, target).dev_writes,
+            writes_before
+        );
+        assert_eq!(health_for(&reopened_core, target), DiskHealth::Healthy);
+    }
+}

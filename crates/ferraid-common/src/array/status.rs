@@ -14,8 +14,10 @@ pub enum OpKind {
     Recovery,
     /// Refilling a replaced member from the survivors.
     Rebuild,
-    /// Codeword-consistency sweep.
+    /// Codeword-consistency sweep (rewrites parity from data on mismatch).
     Scrub,
+    /// Read-only codeword-consistency sweep (reports mismatches without writing).
+    Verify,
     /// Dwell-based clearing of write-idle intent regions.
     IdleClear,
 }
@@ -27,6 +29,7 @@ impl OpKind {
             OpKind::Recovery => "recovery",
             OpKind::Rebuild => "rebuild",
             OpKind::Scrub => "scrub",
+            OpKind::Verify => "verify",
             OpKind::IdleClear => "idle-clear",
         }
     }

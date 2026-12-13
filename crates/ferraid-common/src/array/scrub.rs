@@ -28,6 +28,9 @@ pub struct ScrubReport {
     /// The granule indices repaired, capped at [`SCRUB_REPAIR_SAMPLE_CAP`]
     /// (so an operator can see WHERE, without unbounded growth).
     pub repairs: BoundedSample<u64>,
+    /// True when the scrub was cancelled before completion.
+    #[serde(default)]
+    pub aborted: bool,
 }
 
 impl OpReport for ScrubReport {
@@ -75,6 +78,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             clean: 0,
             repaired_parity: 0,
             repairs: BoundedSample::default(),
+            aborted: false,
         });
 
         let n = self.data.len();
@@ -149,5 +153,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// what the last `scrub_step` returned, with `done == false`).
     pub fn scrub_report(&self) -> Option<ScrubReport> {
         self.scrub.borrow().clone()
+    }
+
+    /// Cancel an in-flight scrub, clearing the core's scrub cursor and
+    /// returning the partial report with `aborted = true`. Returns `None` if
+    /// no scrub is currently in flight.
+    pub fn cancel_scrub(&self) -> Option<ScrubReport> {
+        let mut report = self.scrub.borrow_mut().take()?;
+        report.aborted = true;
+        Some(report)
     }
 }

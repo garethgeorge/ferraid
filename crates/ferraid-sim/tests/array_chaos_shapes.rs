@@ -1369,6 +1369,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             old: old_guid,
                             new: spare1_guid,
                             role: target_role,
+                            cursor_granule: 0,
                         });
                     })
                     .await

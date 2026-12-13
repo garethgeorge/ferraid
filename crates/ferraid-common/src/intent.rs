@@ -749,6 +749,19 @@ impl<D: BlockDev> IntentLog<D> {
         })
     }
 
+    /// Wrap or transform the underlying block device while preserving all
+    /// in-memory bitmap/epoch state. Used by [`crate::disk::ParityDiskManager`]
+    /// to attach [`crate::disk::IntentMeteredDev`] without re-opening the log.
+    pub fn map_dev<M2: BlockDev>(self, f: impl FnOnce(D) -> M2) -> IntentLog<M2> {
+        IntentLog {
+            dev: f(self.dev),
+            params: self.params,
+            state: self.state,
+            persist_lock: self.persist_lock,
+            bufs: self.bufs,
+        }
+    }
+
     /// The persisted geometry.
     pub fn params(&self) -> &IntentParams {
         &self.params

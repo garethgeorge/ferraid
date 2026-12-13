@@ -18,4 +18,5 @@ pub mod parity;
 pub mod range_lock;
 pub mod rpc;
 pub mod status;
+pub mod telemetry;
 pub mod waiters;

@@ -291,8 +291,8 @@ mod tests {
                     config_seqno: 1,
                     state: ArrayState::Healthy,
                     stats: ArrayStats {
-                        reads: 10,
-                        writes: 5,
+                        dev_reads: 10,
+                        dev_writes: 5,
                         ..Default::default()
                     },
                     dirty_regions: 3,
@@ -334,7 +334,7 @@ mod tests {
             RpcResponse::Status(info) => {
                 assert_eq!(info.status.array_name, "arr");
                 assert_eq!(info.status.dirty_regions, 3);
-                assert_eq!(info.status.stats.reads, 10);
+                assert_eq!(info.status.stats.dev_reads, 10);
             }
             other => panic!("expected Status, got {other:?}"),
         }

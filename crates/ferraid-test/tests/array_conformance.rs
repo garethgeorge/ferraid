@@ -276,9 +276,9 @@ fn array_unclean_restart_recovers() {
             );
             assert_eq!(info.vdevs.len(), 2, "status should report 2 vdevs");
             assert!(
-                info.status.stats.writes >= 1,
+                info.status.stats.dev_writes >= 1,
                 "status should reflect the marker write, got {} writes",
-                info.status.stats.writes
+                info.status.stats.dev_writes
             );
         }
         other => panic!("expected Status, got {other:?}"),

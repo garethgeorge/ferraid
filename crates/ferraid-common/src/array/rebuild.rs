@@ -1,7 +1,7 @@
 //! Rebuild: swap a fresh device in for a Failed member and refill it from the
-//! survivors, one bounded `rebuild_step` at a time. `replace_disk` (which
-//! starts the rebuild) lives here too. State is RAM-only (`ArrayCore::rebuild`):
-//! a crash mid-rebuild restarts from zero.
+//! survivors, one bounded `rebuild_step` at a time. `replace_disk` /
+//! `replace_disk_at_cursor` (which starts or resumes the rebuild from a
+//! flushed checkpoint) live here too.
 
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +44,11 @@ pub(super) struct RebuildState {
 }
 
 impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
-    /// Swap a fresh device in for a Failed member and begin rebuilding.
-    /// Rebuild state is in-memory only: a crash mid-rebuild requires the
-    /// operator to run replace again (rebuild restarts from zero).
+    /// Swap a fresh device in for a Failed/Absent member and begin rebuilding
+    /// from granule `0`. Delegates to [`Self::replace_disk_at_cursor`].
     ///
     /// For a PARITY member the caller must supply `new_intent`: a freshly
-    /// formatted, ALL-DIRTY intent log on the spare's own tail window (the
+    /// formatted, ALL-DIRTY intent log on the spare's own metadata window (the
     /// old log died with the old disk and described nothing else). All-dirty
     /// is what makes a crash mid-/post-rebuild safe: every region of the new
     /// disk is recovery-suspect until the standard settle/dwell clearing
@@ -59,6 +58,23 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         disk: DiskRef,
         new_dev: D,
         new_intent: Option<IntentLog<M>>,
+    ) -> Result<(), ArrayError> {
+        self.replace_disk_at_cursor(disk, new_dev, new_intent, 0)
+    }
+
+    /// Swap a device in for a Failed/Absent member and start or resume
+    /// rebuilding at `start_granule` (for resuming from a flushed
+    /// `ReplacementMeta::cursor_granule` checkpoint after crash/restart).
+    ///
+    /// Rejects `start_granule > total` without mutating any disk state.
+    /// `rebuild_step` reconstructs all granules in `start_granule..total`,
+    /// flushes the target, and promotes it to `Healthy` upon completion.
+    pub fn replace_disk_at_cursor(
+        &self,
+        disk: DiskRef,
+        new_dev: D,
+        new_intent: Option<IntentLog<M>>,
+        start_granule: u64,
     ) -> Result<(), ArrayError> {
         let m = self.member(disk);
         // The target must be out of service: Failed (present but bad) or Absent
@@ -84,6 +100,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         };
         if new_dev.len_bytes() < required {
             return Err(ArrayError::Geometry("replacement device too small"));
+        }
+        let total = match disk {
+            DiskRef::Data(_) => m.len().div_ceil(self.layout.granule_size()),
+            DiskRef::Parity(_) => self.parity_cover.div_ceil(self.layout.granule_size()),
+        };
+        if start_granule > total {
+            return Err(ArrayError::Geometry(
+                "rebuild start_granule exceeds total granules",
+            ));
         }
         // Validate intent geometry BEFORE mutating any disk state so the
         // intent + device swap below is atomic.
@@ -115,17 +140,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
         m.replace_dev(new_dev);
         m.set_health(DiskHealth::Rebuilding);
-        let total = match disk {
-            DiskRef::Data(_) => m.len().div_ceil(self.layout.granule_size()),
-            DiskRef::Parity(_) => self.parity_cover.div_ceil(self.layout.granule_size()),
-        };
         *self.rebuild.borrow_mut() = Some(RebuildState {
             report: RebuildReport {
                 target: disk,
                 progress: Progress {
                     kind: OpKind::Rebuild,
                     unit: OpUnit::Granules,
-                    cursor: 0,
+                    cursor: start_granule,
                     total,
                     done: false,
                 },
@@ -140,6 +161,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// what the last `rebuild_step` returned, with `done == false`).
     pub fn rebuild_report(&self) -> Option<RebuildReport> {
         self.rebuild.borrow().map(|st| self.refresh(st).report)
+    }
+
+    /// Cancel an in-flight rebuild, clearing the core's rebuild state,
+    /// returning the target member from `Rebuilding` back to `Failed` (without
+    /// inflating `disks_failed`), and returning the partial [`RebuildReport`].
+    /// Returns `None` if no rebuild is currently in progress.
+    pub fn cancel_rebuild(&self) -> Option<RebuildReport> {
+        let st = self.rebuild.borrow_mut().take()?;
+        let st = self.refresh(st);
+        let target = self.member(st.report.target);
+        if target.health() == DiskHealth::Rebuilding {
+            target.set_health(DiskHealth::Failed);
+        }
+        Some(st.report)
     }
 
     /// Fold the volatile error delta into the state's embedded report.

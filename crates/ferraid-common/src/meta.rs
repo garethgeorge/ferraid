@@ -359,12 +359,15 @@ impl MemberMeta {
 /// An in-flight replacement: `new` is being rebuilt to take over `old`'s
 /// member slot. On rebuild completion a config update swaps `new` into the
 /// member list and drops this record (that update IS the atomic
-/// "rebuild done" commit).
+/// "rebuild done" commit). `cursor_granule` records the last flushed rebuild
+/// checkpoint so a restart resumes from `cursor_granule` instead of granule 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplacementMeta {
     pub old: Guid,
     pub new: Guid,
     pub role: MemberRole,
+    #[serde(default)]
+    pub cursor_granule: u64,
 }
 
 /// The mirrored array-configuration document. See the module docs for the
@@ -934,8 +937,21 @@ mod tests {
             old: guid(3),
             new: guid(7),
             role: MemberRole::Parity,
+            cursor_granule: 42,
         });
         assert_eq!(m.validate(), Ok(()));
+        // JSON roundtrip preserves cursor_granule, and legacy JSON omitting
+        // cursor_granule defaults cleanly to 0.
+        let json = serde_json::to_string(&m.replacements[0]).unwrap();
+        let back: ReplacementMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.cursor_granule, 42);
+        let legacy_json = format!(
+            r#"{{"old":"{}","new":"{}","role":"parity"}}"#,
+            guid(3).to_hex(),
+            guid(7).to_hex()
+        );
+        let legacy_back: ReplacementMeta = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy_back.cursor_granule, 0);
 
         // old not a member.
         let mut m = base();
@@ -943,6 +959,7 @@ mod tests {
             old: guid(99),
             new: guid(7),
             role: MemberRole::Parity,
+            cursor_granule: 0,
         });
         assert_eq!(m.validate(), Err(MetaError::BadReplacement));
 
@@ -952,6 +969,7 @@ mod tests {
             old: guid(3),
             new: guid(1),
             role: MemberRole::Parity,
+            cursor_granule: 0,
         });
         assert_eq!(m.validate(), Err(MetaError::BadReplacement));
 
@@ -962,11 +980,13 @@ mod tests {
             old: guid(1),
             new: guid(7),
             role: MemberRole::Data,
+            cursor_granule: 0,
         });
         m.replacements.push(ReplacementMeta {
             old: guid(3),
             new: guid(7),
             role: MemberRole::Parity,
+            cursor_granule: 0,
         });
         assert_eq!(m.validate(), Err(MetaError::BadReplacement));
     }

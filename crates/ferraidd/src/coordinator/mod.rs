@@ -1077,6 +1077,7 @@ fn empty_scrub_report(total: u64) -> ferraid_common::array::ScrubReport {
         clean: 0,
         repaired_parity: 0,
         repairs: Default::default(),
+        aborted: false,
     }
 }
 

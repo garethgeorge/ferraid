@@ -9,18 +9,109 @@
 //! unify them.
 //!
 //! The intent-log operations are exposed as a thin façade over the embedded
-//! `RefCell<IntentLog>`; shared device/health/metric/IO methods are reached
-//! through `Deref` to the embedded [`ManagedDisk`].
+//! `RefCell<Option<Rc<IntentLog<IntentMeteredDev<M>>>>>`; shared
+//! device/health/metric/IO methods are reached through `Deref` to the embedded
+//! [`ManagedDisk`]. Every intent-log IO flows through [`IntentMeteredDev`],
+//! sharing `Rc<Cell<DiskMetrics>>` with `disk` so `intent_*` counters,
+//! `inflight`, `intent_errors`, `transient_errors`, and `last_error` update
+//! automatically without any `RefCell` borrow across `.await`.
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 use crate::bitset::Bitset;
-use crate::blockdev::{BlockDev, DevError};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use crate::disk::ManagedDisk;
+use crate::disk::managed::InflightGuard;
+use crate::disk::metrics::{CoreDiskError, DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
+
+/// Zero-cost monomorphized [`BlockDev`] adapter wrapping a parity member's
+/// intent-log device `M` and sharing `Rc<Cell<DiskMetrics>>` with its
+/// [`ManagedDisk`]. Every `read_at`/`write_at`/`flush` updates `intent_*`
+/// counters, RAII-guarded `inflight`, `intent_errors`, `transient_errors`,
+/// and `last_error` (`IoOpKind::Intent*`).
+pub struct IntentMeteredDev<M: BlockDev> {
+    inner: M,
+    metrics: Rc<Cell<DiskMetrics>>,
+}
+
+impl<M: BlockDev> IntentMeteredDev<M> {
+    pub fn new(inner: M, metrics: Rc<Cell<DiskMetrics>>) -> Self {
+        Self { inner, metrics }
+    }
+
+    pub fn inner(&self) -> &M {
+        &self.inner
+    }
+
+    fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
+        let mut m = self.metrics.get();
+        f(&mut m);
+        self.metrics.set(m);
+    }
+
+    fn record_error(&self, op: IoOpKind, offset: u64, err: &DevError) {
+        let core_err = CoreDiskError::from_dev_error(op, offset, err);
+        self.bump(|m| {
+            m.intent_errors += 1;
+            if core_err.transient {
+                m.transient_errors += 1;
+            }
+            m.last_error = Some(core_err);
+        });
+    }
+}
+
+impl<M: BlockDev> BlockDev for IntentMeteredDev<M> {
+    fn len_bytes(&self) -> u64 {
+        self.inner.len_bytes()
+    }
+
+    fn io_align(&self) -> u32 {
+        self.inner.io_align()
+    }
+
+    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        let _inflight = InflightGuard::enter(&self.metrics);
+        let len = buf.len() as u64;
+        self.bump(|m| {
+            m.intent_reads += 1;
+            m.intent_bytes = m.intent_bytes.saturating_add(len);
+        });
+        let res = self.inner.read_at(off, buf).await;
+        if let Err(ref e) = res {
+            self.record_error(IoOpKind::IntentRead, off, e);
+        }
+        res
+    }
+
+    async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        let _inflight = InflightGuard::enter(&self.metrics);
+        let len = buf.len() as u64;
+        self.bump(|m| {
+            m.intent_writes += 1;
+            m.intent_bytes = m.intent_bytes.saturating_add(len);
+        });
+        let res = self.inner.write_at(off, buf).await;
+        if let Err(ref e) = res {
+            self.record_error(IoOpKind::IntentWrite, off, e);
+        }
+        res
+    }
+
+    async fn flush(&self) -> DevResult<()> {
+        let _inflight = InflightGuard::enter(&self.metrics);
+        self.bump(|m| m.intent_flushes += 1);
+        let res = self.inner.flush().await;
+        if let Err(ref e) = res {
+            self.record_error(IoOpKind::IntentFlush, 0, e);
+        }
+        res
+    }
+}
 
 /// Where this parity disk's write-intent log physically resides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,7 +149,7 @@ pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
     /// borrow BEFORE `.await` — `replace_log` is therefore infallible and no
     /// borrow ever crosses a suspension point. `None` is only used for parity
     /// slots booted already `Failed` (avoiding IO to dead disks or stand-ins).
-    intent: RefCell<Option<Rc<IntentLog<M>>>>,
+    intent: RefCell<Option<Rc<IntentLog<IntentMeteredDev<M>>>>>,
     intent_location: Cell<IntentLocation>,
     offarray_policy: Cell<OffArrayIntentErrorPolicy>,
     intent_degraded: Cell<bool>,
@@ -66,9 +157,12 @@ pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
 
 impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     pub fn new(id: DiskRef, dev: D, intent: IntentLog<M>) -> Self {
+        let disk = ManagedDisk::new(id, dev);
+        let metrics = disk.shared_metrics();
+        let metered = intent.map_dev(|m| IntentMeteredDev::new(m, metrics));
         Self {
-            disk: ManagedDisk::new(id, dev),
-            intent: RefCell::new(Some(Rc::new(intent))),
+            disk,
+            intent: RefCell::new(Some(Rc::new(metered))),
             intent_location: Cell::new(IntentLocation::OnParityDisk),
             offarray_policy: Cell::new(OffArrayIntentErrorPolicy::DegradeIntent),
             intent_degraded: Cell::new(false),
@@ -174,6 +268,14 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         }
     }
 
+    /// Apply intent-location failure policy after an `IntentLog` operation.
+    ///
+    /// `IntentMeteredDev` has already recorded `intent_errors`,
+    /// `transient_errors` (if transient), and `last_error` (`IoOpKind::Intent*`
+    /// with the exact byte offset) on the shared `DiskMetrics`.
+    /// - `OnParityDisk`: a fatal device error marks this parity disk `Failed`.
+    /// - `OffArray`: latches `intent_degraded = true` WITHOUT failing the
+    ///   healthy parity disk (leaving `write_errors == 0` and `failed == 0`).
     fn classify_intent_result(
         &self,
         res: Result<(), IntentError>,
@@ -182,14 +284,18 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         if let Err(IntentError::Dev(e)) = &res {
             match self.intent_location.get() {
                 IntentLocation::OnParityDisk => {
-                    self.disk.record_io_error(e, true);
+                    if e.is_fatal() {
+                        self.disk.mark_failed(e);
+                    }
                 }
                 IntentLocation::OffArray => {
                     // CANARY: erroneously propagate off-array intent EIO to the
                     // parity disk itself, falsely failing a healthy parity HDD.
                     // Never ships enabled.
                     #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
-                    self.disk.record_io_error(e, true);
+                    if e.is_fatal() {
+                        self.disk.mark_failed(e);
+                    }
 
                     if !self.intent_degraded.replace(true) {
                         log::warn!(
@@ -252,12 +358,15 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         self.classify_intent_result(res, false)
     }
 
-    /// Swap in a fresh intent log during parity replace. Always succeeds
-    /// because no async intent method holds a `RefCell` borrow across `.await`.
-    /// Clears any latched `intent_degraded` flag.
+    /// Swap in a fresh intent log during parity replace, wrapping it in
+    /// [`IntentMeteredDev`] bound to this disk's shared metrics cell. Always
+    /// succeeds because no async intent method holds a `RefCell` borrow across
+    /// `.await`. Clears any latched `intent_degraded` flag.
     #[must_use]
     pub fn replace_log(&self, new: IntentLog<M>) -> bool {
-        *self.intent.borrow_mut() = Some(Rc::new(new));
+        let metrics = self.disk.shared_metrics();
+        let metered = new.map_dev(|m| IntentMeteredDev::new(m, metrics));
+        *self.intent.borrow_mut() = Some(Rc::new(metered));
         self.intent_degraded.set(false);
         true
     }

@@ -156,6 +156,7 @@ fn apply_random_edit(
                 old,
                 new: spare_guid,
                 role,
+                cursor_granule: 0,
             });
             meta.array_name = format!("repl-e{edit_id}-m{idx}");
         }
@@ -975,11 +976,13 @@ fn split_brain_partitions_detected_as_diverged() {
                         old: meta_a.members[0].guid,
                         new: make_guid(0xF1, k as u8, seed),
                         role: meta_a.members[0].role,
+                        cursor_granule: 0,
                     }];
                     meta_b.replacements = vec![ReplacementMeta {
                         old: meta_b.members[0].guid,
                         new: make_guid(0xF2, k as u8, seed),
                         role: meta_b.members[0].role,
+                        cursor_granule: 0,
                     }];
                 }
             }
