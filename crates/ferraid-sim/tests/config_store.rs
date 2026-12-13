@@ -798,3 +798,87 @@ fn skipped_seqno_preserves_ab_fallback() {
         }
     }
 }
+
+/// Regression (#17.6): two-phase assembly (`read_agree` -> `retain_disks` ->
+/// `roll_forward`) must inspect all disks strictly read-only so callers can
+/// exclude `Failed`/ejected disks before rolling forward; a stale `Failed`
+/// disk returning fatal `ErrIo` on write must never wedge assembly or be
+/// mutated.
+#[test]
+fn read_agree_skips_roll_forward_on_failed_disk() {
+    let master = 0x2E71_240B;
+    let devs = make_disks(master, 3);
+    let mut ex = SimExecutor::from_seed(master);
+
+    let mut mirror = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::format(set, base_meta()).await }
+    })
+    .expect("format");
+
+    // Advance only disk 0 to seqno 2 (marking member 1 Failed), leaving disk 1
+    // (Failed) and disk 2 (stale Ok) at seqno 1.
+    mirror.set_disks(mirror_set(&devs[0..1]));
+    let seq2 = run_to(&mut ex, async move {
+        mirror
+            .update(|d| {
+                d.array_name = "degraded-v2".into();
+                d.members[1].state = MemberState::Failed;
+            })
+            .await
+    })
+    .expect("update disk 0 to seqno 2");
+    assert_eq!(seq2, 2);
+
+    // Arm disk 1 (the Failed member) with a sticky fatal write error and
+    // snapshot its durable image: assembly must never attempt a write to it.
+    let d1_before = devs[1].durable_snapshot();
+    devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+    // Phase 1: strictly read-only agreement over all 3 disks.
+    let mut agreed = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::read_agree(set, None).await }
+    })
+    .expect("read_agree must succeed read-only even with a write-faulted disk");
+    assert_eq!(agreed.seqno(), 2);
+    assert_eq!(agreed.current().array_name, "degraded-v2");
+    assert_eq!(
+        devs[1].fault_fires().fatal_eio,
+        0,
+        "read_agree must issue zero writes"
+    );
+
+    // Exclude Failed disk 1 before phase 2 roll-forward; active stale disk 2
+    // rolls forward cleanly to seqno 2 while disk 1 stays completely untouched.
+    agreed.retain_disks(|idx| idx != 1);
+    let (_agreed, report) = run_to(&mut ex, async move {
+        let r = agreed.roll_forward().await;
+        (agreed, r)
+    });
+    let report = report.expect("roll_forward must succeed on retained active disks");
+    assert_eq!(report.adopted_seqno, 2);
+    assert!(report.torn_adopted);
+    assert_eq!(
+        report.repropagated,
+        vec![1],
+        "retained index 1 (original disk 2) must roll forward"
+    );
+
+    assert_eq!(
+        devs[1].fault_fires().fatal_eio,
+        0,
+        "excluded Failed disk 1 must receive zero writes during roll_forward"
+    );
+    assert_eq!(devs[1].volatile_sector_count(), 0);
+    assert_eq!(
+        devs[1].durable_snapshot(),
+        d1_before,
+        "excluded Failed disk 1 must remain byte-identical"
+    );
+    assert_eq!(best_of(&mut ex, &devs[1]).expect("d1 doc").seqno, 1);
+
+    let d2_doc = best_of(&mut ex, &devs[2]).expect("d2 doc");
+    assert_eq!(d2_doc.seqno, 2);
+    assert_eq!(d2_doc.meta.array_name, "degraded-v2");
+}
