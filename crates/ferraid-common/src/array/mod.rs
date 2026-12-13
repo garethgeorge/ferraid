@@ -395,6 +395,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Regions dirty on ANY strictly-healthy parity member's log (used by
     /// `clear_idle` so a `Rebuilding` parity disk's all-dirty bitmap neither
     /// gets cleared nor triggers useless flush passes).
+    #[cfg_attr(feature = "canary-rebuilding-parity-clear", allow(dead_code))]
     fn healthy_dirty_region_union(&self) -> Bitset {
         let max_rc = self
             .healthy_parity()
@@ -819,7 +820,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         let candidates: Vec<u64> = {
             let lw = self.last_write.borrow();
             let unsettled = self.parity_unsettled.borrow();
-            self.healthy_dirty_region_union()
+            #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
+            let dirty = self.healthy_dirty_region_union();
+            // CANARY: includes Rebuilding parity disks in the candidate pass so
+            // `clear_idle` strips un-rebuilt dirty bits before rebuild finishes.
+            // Never ships enabled.
+            #[cfg(feature = "canary-rebuilding-parity-clear")]
+            let dirty = self.dirty_region_union();
+            dirty
                 .ones()
                 .filter(|&r| !unsettled.contains(&r) && is_idle(&lw, r))
                 .collect()
@@ -855,7 +863,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 continue;
             }
             let mut cleared_any = false;
-            for p in self.healthy_parity() {
+            #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
+            let parity_iter = self.healthy_parity();
+            // CANARY: clears dirty bits on Rebuilding parity disks as well as
+            // strictly healthy ones. Never ships enabled.
+            #[cfg(feature = "canary-rebuilding-parity-clear")]
+            let parity_iter = self.writable_parity();
+            for p in parity_iter {
                 if p.is_dirty(r) {
                     match p.clear_dirty(&[r]).await {
                         Ok(()) => cleared_any = true,

@@ -67,3 +67,18 @@ fuzz-canary:
 # Proves the fault-injection phase catches a swallowed write error.
 fuzz-canary-write:
     cargo test -p ferraid-sim --release --features canary-ignore-write-error --test fuzz_canary_write
+
+# Proves concurrent `clear_idle` fuzz coverage catches a skipped pre-clear flush.
+fuzz-canary-clear-idle:
+    cargo test -p ferraid-sim --release --features canary-clear-idle-no-flush --test fuzz_canary_clear_idle
+
+# Proves chaos rebuild + `clear_idle` fuzz coverage catches clearing dirty bits on a Rebuilding parity disk.
+fuzz-canary-rebuild-clear:
+    cargo test -p ferraid-sim --release --features canary-rebuilding-parity-clear --test fuzz_canary_rebuild_clear
+
+# Proves ConfigMirror fuzz coverage catches reusing a failed seqno (`ConfigStoreError::Diverged`).
+fuzz-canary-config:
+    cargo test -p ferraid-sim --release --features canary-config-reuse-seqno --test fuzz_canary_config
+
+# Run all 5 falsifiability canaries in release mode.
+fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config

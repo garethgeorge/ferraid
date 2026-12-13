@@ -37,3 +37,13 @@ canary-ignore-write-error = []
 # Skips the pre-clear whole-device flush in `ArrayCore::clear_idle`. Deliberate
 # write-hole bug for proving `clear_idle` fuzz coverage is falsifiable.
 canary-clear-idle-no-flush = []
+# Includes `Rebuilding` parity disks in `ArrayCore::clear_idle` (iterating
+# `writable_parity()` / `dirty_region_union()` instead of `healthy_parity()` /
+# `healthy_dirty_region_union()`). Deliberate write-hole bug for proving chaos
+# rebuild + `clear_idle` fuzz coverage is falsifiable.
+canary-rebuilding-parity-clear = []
+# Reuses committed `seqno + 1` instead of monotonic `next_seqno` in
+# `ConfigMirror::update_reporting_failed`. Deliberate split-brain bug
+# (`ConfigStoreError::Diverged`) for proving `ConfigMirror` fuzz coverage is
+# falsifiable.
+canary-config-reuse-seqno = []

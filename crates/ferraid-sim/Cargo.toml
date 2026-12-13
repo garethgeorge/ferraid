@@ -14,3 +14,5 @@ rand_chacha = { workspace = true }
 canary-skip-intent = ["ferraid-common/canary-skip-intent"]
 canary-ignore-write-error = ["ferraid-common/canary-ignore-write-error"]
 canary-clear-idle-no-flush = ["ferraid-common/canary-clear-idle-no-flush"]
+canary-rebuilding-parity-clear = ["ferraid-common/canary-rebuilding-parity-clear"]
+canary-config-reuse-seqno = ["ferraid-common/canary-config-reuse-seqno"]

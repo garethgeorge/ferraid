@@ -315,6 +315,7 @@ pub struct ConfigMirror<D: BlockDev> {
     /// every ATTEMPT (before writing disk 0) so a partially-failed update's
     /// seqno is NEVER reused for a different `ArrayMeta` (preventing
     /// `ConfigStoreError::Diverged` split-brain).
+    #[cfg_attr(feature = "canary-config-reuse-seqno", allow(dead_code))]
     next_seqno: RefCell<u64>,
     /// Monotonic SVP epoch for header pages (shared across disks; only a
     /// tiebreak).
@@ -509,12 +510,19 @@ impl<D: BlockDev> ConfigMirror<D> {
         // Allocate the seqno monotonically BEFORE touching any disk so a
         // partial failure followed by a different edit NEVER reuses the same
         // seqno (which would cause `ConfigStoreError::Diverged` on reboot).
+        #[cfg(not(feature = "canary-config-reuse-seqno"))]
         let seqno = {
             let mut ns = self.next_seqno.borrow_mut();
             let s = *ns;
             *ns += 1;
             s
         };
+        // CANARY: reuses committed `seqno + 1` instead of monotonic `next_seqno`,
+        // so a partial failure followed by a different edit writes divergent
+        // content at the same seqno (`ConfigStoreError::Diverged` on reopen).
+        // Never ships enabled.
+        #[cfg(feature = "canary-config-reuse-seqno")]
+        let seqno = *self.seqno.borrow() + 1;
 
         for (i, (dev, geom)) in self.disks.iter().enumerate() {
             let cached_slot = self.disk_slots.borrow()[i];
