@@ -174,7 +174,10 @@ struct LivePoolEntry {
     sock_ino: Option<u64>,
     connected: bool,
     latest_status: Option<StatusInfo>,
+    latest_status_seq: u64,
     latest_tick: Option<MetricsTick>,
+    latest_tick_seq: u64,
+    frame_seq: u64,
     events: VecDeque<ArrayEvent>,
     latest_event_seq: u64,
     reconnect_notify: Arc<Notify>,
@@ -183,6 +186,23 @@ struct LivePoolEntry {
 }
 
 impl LivePoolEntry {
+    fn next_frame_seq(&mut self) -> u64 {
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.frame_seq
+    }
+
+    fn record_status(&mut self, info: StatusInfo) {
+        let seq = self.next_frame_seq();
+        self.latest_status = Some(info);
+        self.latest_status_seq = seq;
+    }
+
+    fn record_tick(&mut self, tick: MetricsTick) {
+        let seq = self.next_frame_seq();
+        self.latest_tick = Some(tick);
+        self.latest_tick_seq = seq;
+    }
+
     fn pool_name(&self) -> Option<String> {
         if let Some(ref st) = self.latest_status {
             return Some(st.status.array_name.clone());
@@ -198,6 +218,14 @@ impl LivePoolEntry {
                 .iter()
                 .filter(|m| m.health == DiskHealth::Healthy)
                 .count();
+            // Only overlay `latest_tick` fields when the tick arrived strictly
+            // after `latest_status`; when it did, treat `tick.ops` as
+            // authoritative even when empty (`[]`) so finished jobs clear
+            // immediately instead of falling back to stale `info.status.ops`.
+            let newer_tick = self
+                .latest_tick
+                .as_ref()
+                .filter(|_| self.latest_tick_seq > self.latest_status_seq);
             LivePoolSummary {
                 online: true,
                 connected: self.connected,
@@ -212,25 +240,15 @@ impl LivePoolEntry {
                 metadata: Some(info.status.metadata.clone()),
                 config_seqno: Some(info.status.config_seqno),
                 dirty_regions: Some(
-                    self.latest_tick
-                        .as_ref()
-                        .map_or(info.status.dirty_regions, |t| t.dirty_regions),
+                    newer_tick.map_or(info.status.dirty_regions, |t| t.dirty_regions),
                 ),
                 intent_degraded: info.status.intent_degraded,
                 read_only: info.status.read_only,
                 member_count: info.status.members.len(),
                 healthy_members,
                 warnings: info.status.warnings.clone(),
-                ops: self
-                    .latest_tick
-                    .as_ref()
-                    .filter(|t| !t.ops.is_empty())
-                    .map_or_else(|| info.status.ops.clone(), |t| t.ops.clone()),
-                array_totals: Some(
-                    self.latest_tick
-                        .as_ref()
-                        .map_or(info.array_totals, |t| t.array_totals),
-                ),
+                ops: newer_tick.map_or_else(|| info.status.ops.clone(), |t| t.ops.clone()),
+                array_totals: Some(newer_tick.map_or(info.array_totals, |t| t.array_totals)),
             }
         } else {
             let (pool_name, pid, boot_id) = match &self.meta {
@@ -405,7 +423,7 @@ impl PoolRegistry {
             for ev in &info.recent_events {
                 entry.push_event(ev.clone());
             }
-            entry.latest_status = Some(info);
+            entry.record_status(info);
         }
     }
 
@@ -548,7 +566,10 @@ impl PoolRegistry {
                         sock_ino: disc.sock_ino,
                         connected: false,
                         latest_status: None,
+                        latest_status_seq: 0,
                         latest_tick: None,
+                        latest_tick_seq: 0,
+                        frame_seq: 0,
                         events: VecDeque::new(),
                         latest_event_seq: 0,
                         reconnect_notify,
@@ -921,10 +942,10 @@ fn apply_frame(
                 entry.push_event(ev.clone());
                 *since_event_seq = Some(since_event_seq.map_or(ev.seq, |cur| cur.max(ev.seq)));
             }
-            entry.latest_status = Some((**info).clone());
+            entry.record_status((**info).clone());
         }
         StreamFrame::MetricsTick(tick) => {
-            entry.latest_tick = Some(tick.clone());
+            entry.record_tick(tick.clone());
         }
         StreamFrame::Event(ev) => {
             if ev.boot_id != 0 {
@@ -1259,5 +1280,216 @@ mod tests {
             assert_eq!(back.pool_guid, env.pool_guid);
             assert_eq!(back.pool_name, env.pool_name);
         }
+    }
+
+    fn sample_scrub_op(cursor: u64, total: u64) -> OpProgress {
+        use ferraid_common::array::ScrubReport;
+        use ferraid_common::array::status::{OpKind, OpUnit, Progress};
+        use ferraid_common::rpc::{LiveJobSnapshot, WindowedRate};
+
+        OpProgress {
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor,
+                    total,
+                    done: false,
+                },
+                clean: cursor,
+                repaired_parity: 0,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 1000,
+            rate: WindowedRate {
+                bytes_per_sec: 4_194_304,
+                eta_ms: Some(1000),
+            },
+            paused: false,
+            cancellable: true,
+        }
+    }
+
+    fn sample_status_info(
+        guid: Guid,
+        dirty_regions: u64,
+        ops: Vec<OpProgress>,
+        array_totals: ArrayLiveTotals,
+    ) -> StatusInfo {
+        use ferraid_common::array::ArrayStats;
+        use ferraid_common::rpc::ArrayStatus;
+
+        StatusInfo {
+            version: "0.1.0".into(),
+            pid: 4242,
+            boot_id: 7,
+            uptime_secs: 10,
+            status: ArrayStatus {
+                array_name: "tank".into(),
+                array_guid: guid,
+                config_seqno: 1,
+                state: ArrayState::Healthy,
+                stats: ArrayStats::default(),
+                dirty_regions,
+                members: Vec::new(),
+                ops,
+                last_rebuild: None,
+                last_scrub: None,
+                last_verify: None,
+                last_recovery: None,
+                last_idle_clear: None,
+                granule_size: 4096,
+                region_size: 65_536,
+                parity_cover: 64 << 20,
+                metadata_mode: MetadataMode::ParityMeta,
+                metadata: MetadataStatus::ParityMeta {
+                    placement: "tail_16m".into(),
+                    copies: 2,
+                },
+                parity_scheme: ParityScheme::Native,
+                read_only: false,
+                intent_degraded: false,
+                intent_degraded_members: Vec::new(),
+                warnings: Vec::new(),
+                config_redundancy_warning: None,
+            },
+            array_totals,
+            disk_os: Vec::new(),
+            vdevs: Vec::new(),
+            recent_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn summary_clears_ops_immediately_when_newer_metrics_tick_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PoolRegistry::new(dir.path().join("run"), dir.path().join("var"));
+        let guid = Guid([0xdd; 32]);
+        let guid_hex = guid.to_hex();
+
+        {
+            let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+            let mut st = registry.inner.write().unwrap();
+            st.live.insert(
+                guid_hex.clone(),
+                LivePoolEntry {
+                    pool_guid: guid_hex.clone(),
+                    sock_path: dir.path().join("pool.sock"),
+                    meta: None,
+                    sock_ino: None,
+                    connected: true,
+                    latest_status: None,
+                    latest_status_seq: 0,
+                    latest_tick: None,
+                    latest_tick_seq: 0,
+                    frame_seq: 0,
+                    events: VecDeque::new(),
+                    latest_event_seq: 0,
+                    reconnect_notify: Arc::new(Notify::new()),
+                    shutdown_tx,
+                    task_handle: None,
+                },
+            );
+        }
+
+        let mut last_boot_id = None;
+        let mut since_event_seq = None;
+
+        // 1. Initial Snapshot carries an active scrub job.
+        let snap_totals = ArrayLiveTotals {
+            guest_read_iops: 10,
+            ..Default::default()
+        };
+        let snap1 = sample_status_info(guid, 4, vec![sample_scrub_op(50, 100)], snap_totals);
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::Snapshot(Box::new(snap1)),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+        let (live, _) = registry.list_pools();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].ops.len(), 1);
+        assert_eq!(live[0].dirty_regions, Some(4));
+        assert_eq!(live[0].array_totals, Some(snap_totals));
+
+        // 2. Newer MetricsTick updates active job progress.
+        let tick1_totals = ArrayLiveTotals {
+            guest_read_iops: 25,
+            ..Default::default()
+        };
+        let tick1 = MetricsTick {
+            uptime_ms: 11_000,
+            config_seqno: 1,
+            dirty_regions: 2,
+            array_totals: tick1_totals,
+            disks: Vec::new(),
+            vdevs: Vec::new(),
+            ops: vec![sample_scrub_op(80, 100)],
+        };
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::MetricsTick(tick1),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+        let (live, _) = registry.list_pools();
+        assert_eq!(live[0].ops, vec![sample_scrub_op(80, 100)]);
+        assert_eq!(live[0].dirty_regions, Some(2));
+        assert_eq!(live[0].array_totals, Some(tick1_totals));
+
+        // 3. Job finishes: newer MetricsTick arrives with `ops: []` BEFORE the
+        //    next periodic Snapshot. `summary().ops` MUST clear immediately
+        //    instead of falling back to the stale Snapshot's `info.status.ops`.
+        let tick2_totals = ArrayLiveTotals {
+            guest_read_iops: 30,
+            ..Default::default()
+        };
+        let tick2 = MetricsTick {
+            uptime_ms: 11_500,
+            config_seqno: 1,
+            dirty_regions: 0,
+            array_totals: tick2_totals,
+            disks: Vec::new(),
+            vdevs: Vec::new(),
+            ops: Vec::new(),
+        };
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::MetricsTick(tick2),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+        let (live, _) = registry.list_pools();
+        assert!(
+            live[0].ops.is_empty(),
+            "expected summary().ops to clear immediately on empty MetricsTick, got {:?}",
+            live[0].ops
+        );
+        assert_eq!(live[0].dirty_regions, Some(0));
+        assert_eq!(live[0].array_totals, Some(tick2_totals));
+
+        // 4. A subsequent Snapshot with a new job supersedes the older empty
+        //    MetricsTick (tick is now older than snapshot).
+        let snap2_totals = ArrayLiveTotals {
+            guest_read_iops: 40,
+            ..Default::default()
+        };
+        let snap2 = sample_status_info(guid, 3, vec![sample_scrub_op(10, 100)], snap2_totals);
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::Snapshot(Box::new(snap2)),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+        let (live, _) = registry.list_pools();
+        assert_eq!(live[0].ops, vec![sample_scrub_op(10, 100)]);
+        assert_eq!(live[0].dirty_regions, Some(3));
+        assert_eq!(live[0].array_totals, Some(snap2_totals));
     }
 }

@@ -13,8 +13,8 @@
 //! 5. [`conformance_systemd_unit`]
 //! 6. [`conformance_web_readonly`]
 //!
-//! Two non-root unit tests exercise the HTTP/SSE and OpenMetrics verification
-//! helpers directly during ordinary `cargo test --workspace`.
+//! Three non-root unit tests exercise the HTTP/SSE, OpenMetrics, and short
+//! `run_dir` `SUN_LEN` helpers directly during ordinary `cargo test --workspace`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -260,13 +260,46 @@ impl Drop for BindMountGuard {
 
 // ---- Throwaway Conformance Pool Harness ------------------------------------
 
+/// Maximum Unix domain socket path length enforced for conformance fixtures,
+/// strictly below Linux's 108-byte `sockaddr_un.sun_path` limit (107 + NUL).
+const MAX_SAFE_SOCK_PATH_LEN: usize = 99;
+
+/// Create a short `/tmp/fr-XXXXXX` runtime directory so
+/// `<run_dir>/pools/<64-hex>/pool.sock` (~95 bytes) stays strictly below
+/// Linux's 108-byte `SUN_LEN` limit and is removed automatically on `Drop`.
+fn create_short_run_dir() -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("fr-")
+        .tempdir_in("/tmp")
+        .context("create short run_dir under /tmp")?;
+    // Ensure traversal permissions so unprivileged peer-cred / ferraid-web
+    // child processes can reach `<run_dir>/pools/*/pool.sock`.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+    let worst_case_sock = dir
+        .path()
+        .join("pools")
+        .join("0".repeat(64))
+        .join("pool.sock");
+    ensure!(
+        worst_case_sock.as_os_str().len() <= MAX_SAFE_SOCK_PATH_LEN,
+        "short run_dir socket path {} ({} bytes) exceeds safe SUN_LEN bound ({MAX_SAFE_SOCK_PATH_LEN})",
+        worst_case_sock.display(),
+        worst_case_sock.as_os_str().len(),
+    );
+    Ok(dir)
+}
+
 struct Doc2PoolFixture {
+    data_loops: Vec<LoopDev>,
+    parity_loops: Vec<LoopDev>,
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/pool.sock`
+    /// stays strictly below Linux's 108-byte `SUN_LEN` limit; cleaned up on `Drop`.
+    _run_dir: tempfile::TempDir,
+    /// Real-disk scratch dir for backing images, `var_dir`, and test mountpoints.
     _dir: tempfile::TempDir,
     pool_name: String,
     run_dir: PathBuf,
     var_dir: PathBuf,
-    data_loops: Vec<LoopDev>,
-    parity_loops: Vec<LoopDev>,
     ferraid_bin: PathBuf,
 }
 
@@ -284,13 +317,12 @@ impl Doc2PoolFixture {
             .context("create doc2 scratch dir")?;
 
         // Ensure traversal permissions so unprivileged peer-cred / ferraid-web
-        // child processes can reach run_dir/pools/*/pool.sock and var_dir.
+        // child processes can reach var_dir/pools/*/config.json.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
-        let run_dir = dir.path().join("run");
+        let run_dir_guard = create_short_run_dir()?;
+        let run_dir = run_dir_guard.path().to_path_buf();
         let var_dir = dir.path().join("var");
-        fs::create_dir_all(&run_dir)?;
         fs::create_dir_all(&var_dir)?;
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755))?;
         fs::set_permissions(&var_dir, fs::Permissions::from_mode(0o755))?;
 
         let mut data_loops = Vec::with_capacity(data_count);
@@ -322,12 +354,13 @@ impl Doc2PoolFixture {
         run_cmd_ok(&mut create_cmd).context("ferraid pool create")?;
 
         Ok(Self {
+            data_loops,
+            parity_loops,
+            _run_dir: run_dir_guard,
             _dir: dir,
             pool_name: pool_name.to_string(),
             run_dir,
             var_dir,
-            data_loops,
-            parity_loops,
             ferraid_bin,
         })
     }
@@ -840,6 +873,32 @@ fn doc2_openmetrics_text_parser_validates_families_and_histogram_monotonicity() 
     );
 }
 
+#[test]
+fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
+    let path = {
+        let guard = create_short_run_dir().unwrap();
+        let p = guard.path().to_path_buf();
+        assert!(p.is_dir());
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let sock = p.join("pools").join("a".repeat(64)).join("pool.sock");
+        assert!(
+            sock.as_os_str().len() < 100,
+            "socket path {} ({} bytes) must stay strictly < 100 bytes",
+            sock.display(),
+            sock.as_os_str().len()
+        );
+        p
+    };
+    assert!(
+        !path.exists(),
+        "short run_dir {} must be removed on Drop",
+        path.display()
+    );
+}
+
 // ============================================================================
 // Root VM Conformance Tests (Design 02 §8.3 — 6 `#[ignore]` tests)
 // ============================================================================
@@ -886,13 +945,15 @@ fn conformance_flock_exclusivity() -> Result<()> {
 
     // 3. Alternate `--run-dir` opener passing raw member devices -> blocked by
     //    ascending-`st_rdev` member `flock` -> exit 3!
-    let alt_run_dir = fx.dir().join("alt_run");
-    fs::create_dir_all(&alt_run_dir)?;
+    //    Keep `alt_run_dir` in a short `/tmp/fr-XXXXXX` tempdir (removed on Drop)
+    //    so `<alt_run_dir>/pools/<64-hex>/pool.sock` stays strictly < 100 bytes.
+    let alt_run_guard = create_short_run_dir()?;
+    let alt_run_dir = alt_run_guard.path();
     let mut alt_cmd = fx.cmd();
     alt_cmd
-        .env("FERRAID_RUN_DIR", &alt_run_dir)
+        .env("FERRAID_RUN_DIR", alt_run_dir)
         .args(["up", &fx.pool_name, "--foreground", "--run-dir"])
-        .arg(&alt_run_dir);
+        .arg(alt_run_dir);
     for d in &fx.data_loops {
         alt_cmd.arg("--device").arg(d.path());
     }
