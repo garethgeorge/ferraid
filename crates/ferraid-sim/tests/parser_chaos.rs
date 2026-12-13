@@ -26,8 +26,13 @@ use ferraid_common::format::svp::{
     TRAILER_LEN, open_page, read_page, seal_page,
 };
 use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_common::meta_region::{Anchor, META_FORMAT_VERSION, MetaGeometry, probe_anchor};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ParityScheme,
+};
+use ferraid_common::meta_region::{
+    Anchor, META_FORMAT_VERSION, META_FORMAT_VERSION_V2, MetaGeometry, probe_anchor,
+};
 use ferraid_common::rpc::{
     ArrayState, MemberStatus, RpcRequest, RpcResponse, StatusInfo, VdevInfo,
 };
@@ -54,34 +59,38 @@ fn sample_geom() -> MetaGeometry {
 
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
+        format_version: ARRAY_META_FORMAT_V1,
+        metadata_mode: MetadataMode::TailAll,
+        parity_scheme: ParityScheme::Native,
         array_guid: sample_guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
         members: vec![
-            MemberMeta {
-                guid: sample_guid(0x10),
-                name: "d0".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                geom: sample_geom(),
-            },
-            MemberMeta {
-                guid: sample_guid(0x20),
-                name: "d1".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                geom: sample_geom(),
-            },
-            MemberMeta {
-                guid: sample_guid(0x30),
-                name: "p0".into(),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                geom: sample_geom(),
-            },
+            MemberMeta::legacy_tail(
+                sample_guid(0x10),
+                "d0",
+                MemberRole::Data,
+                MemberState::Ok,
+                sample_geom(),
+            ),
+            MemberMeta::legacy_tail(
+                sample_guid(0x20),
+                "d1",
+                MemberRole::Data,
+                MemberState::Ok,
+                sample_geom(),
+            ),
+            MemberMeta::legacy_tail(
+                sample_guid(0x30),
+                "p0",
+                MemberRole::Parity,
+                MemberState::Ok,
+                sample_geom(),
+            ),
         ],
         replacements: vec![],
+        lineage: vec![],
     }
 }
 
@@ -374,12 +383,7 @@ fn fuzz_anchor_probe_and_decode() {
     // Valid anchor baseline page.
     let dev = SimDev::new(4 * PAGE, substream(1, "anchor-fuzz-dev"));
     let g = MetaGeometry::data(4 * PAGE, 3 * PAGE, PAGE).unwrap();
-    let valid_anchor = Anchor {
-        array_guid,
-        disk_guid,
-        meta_len: 3 * PAGE,
-        role: MemberRole::Data,
-    };
+    let valid_anchor = Anchor::v1(array_guid, disk_guid, 3 * PAGE, MemberRole::Data);
     {
         let d = dev.clone();
         drive(
@@ -452,9 +456,9 @@ fn fuzz_anchor_probe_and_decode() {
         let mut expect_none = false;
 
         match i % 9 {
-            // Truncated payload (< 96 bytes)
+            // Truncated payload (< 80 bytes for v1)
             0 => {
-                let len = rng.random_range(0..96usize);
+                let len = rng.random_range(0..80usize);
                 payload.truncate(len);
                 expect_none = true;
             }
@@ -472,7 +476,7 @@ fn fuzz_anchor_probe_and_decode() {
             3 => {
                 let bad_ver: u32 = match i % 3 {
                     0 => 0,
-                    1 => META_FORMAT_VERSION + 1,
+                    1 => META_FORMAT_VERSION_V2 + 1,
                     _ => u32::MAX,
                 };
                 payload[76..80].copy_from_slice(&bad_ver.to_le_bytes());
@@ -803,8 +807,10 @@ fn fuzz_array_meta_json_and_validate() {
         {
             assert!(meta.to_layout().is_ok());
             for m in &meta.members {
-                assert!(m.geom.check().is_ok());
-                let _ = m.geom.usable();
+                if let Some(g) = m.tail_geom {
+                    assert!(g.check_for_mode(meta.metadata_mode).is_ok());
+                }
+                let _ = m.effective_usable();
             }
         }
     }
@@ -840,8 +846,10 @@ fn fuzz_array_meta_json_and_validate() {
         {
             assert!(meta.to_layout().is_ok());
             for m in &meta.members {
-                assert!(m.geom.check().is_ok());
-                let _ = m.geom.usable();
+                if let Some(g) = m.tail_geom {
+                    assert!(g.check_for_mode(meta.metadata_mode).is_ok());
+                }
+                let _ = m.effective_usable();
             }
         }
     }

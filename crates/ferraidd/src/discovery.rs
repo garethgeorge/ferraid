@@ -409,7 +409,10 @@ pub fn assemble(
                     m.name,
                     m.guid
                 );
-                let (dev, geom) = make_data_standin(&m.name, m.geom, reactor)?;
+                let tail_geom = m
+                    .require_tail_geom()
+                    .map_err(|e| anyhow::anyhow!("data member {} ({}): {e}", m.name, m.guid))?;
+                let (dev, geom) = make_data_standin(&m.name, tail_geom, reactor)?;
                 data.push(MemberDisk {
                     member: m.clone(),
                     dev,
@@ -439,7 +442,7 @@ pub fn assemble(
     let layout = meta
         .to_layout()
         .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
-    let parity_cover = layout.required_parity_len(data.iter().map(|d| d.member.geom.usable()));
+    let parity_cover = layout.required_parity_len(data.iter().map(|d| d.member.effective_usable()));
 
     let mut parity: Vec<MemberDisk> = Vec::new();
     for m in meta.members_of(MemberRole::Parity) {

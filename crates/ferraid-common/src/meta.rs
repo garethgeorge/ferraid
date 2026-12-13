@@ -19,9 +19,93 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::blockdev::BLOCK_ALIGN;
 use crate::disk_ref::DiskRef;
 use crate::layout::{ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, LayoutError};
 use crate::meta_region::MetaGeometry;
+
+/// Current v1 [`ArrayMeta::format_version`] (legacy `TailAll`).
+pub const ARRAY_META_FORMAT_V1: u32 = 1;
+/// Current v2 [`ArrayMeta::format_version`] (`ParityMeta`, `OffArray`, 2PC lineage).
+pub const ARRAY_META_FORMAT_V2: u32 = 2;
+/// Maximum ancestor entries retained in [`ArrayMeta::lineage`].
+pub const MAX_LINEAGE_ENTRIES: usize = 8;
+
+/// A 128-bit hash (XXH3-128, little-endian raw bytes), serialized as 32
+/// lowercase hex characters in JSON and 16 raw LE bytes in binary headers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Hash128(pub [u8; 16]);
+
+impl Hash128 {
+    /// All-zero sentinel hash (used for `parent_hash` at `seqno == 1` or legacy v1).
+    pub const ZERO: Self = Self([0u8; 16]);
+
+    /// True if all 16 bytes are zero.
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 16]
+    }
+
+    /// Construct from a `u128` digest (encoded little-endian).
+    pub fn from_u128(v: u128) -> Self {
+        Self(v.to_le_bytes())
+    }
+
+    /// Convert to a `u128` digest (decoded little-endian).
+    pub fn to_u128(self) -> u128 {
+        u128::from_le_bytes(self.0)
+    }
+
+    /// Parse 32 hex characters (either case) into a `Hash128`.
+    pub fn parse(s: &str) -> Result<Self, MetaError> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 32 {
+            return Err(MetaError::BadHash);
+        }
+        let mut out = [0u8; 16];
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (o, pair) in out.iter_mut().zip(pairs) {
+            let hi = hex_val(pair[0]).ok_or(MetaError::BadHash)?;
+            let lo = hex_val(pair[1]).ok_or(MetaError::BadHash)?;
+            *o = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+
+    /// Format as 32 lowercase hex characters.
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(32);
+        for b in self.0 {
+            s.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
+            s.push(char::from_digit((b & 0x0f) as u32, 16).expect("nibble"));
+        }
+        s
+    }
+}
+
+impl std::fmt::Debug for Hash128 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hash128({}…)", &self.to_hex()[..12])
+    }
+}
+
+impl std::fmt::Display for Hash128 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for Hash128 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Hash128 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Hash128::parse(&s).map_err(|_| serde::de::Error::custom("expected 32 hex characters"))
+    }
+}
 
 /// A 256-bit identifier, serialized as 64 lowercase hex characters in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,18 +201,159 @@ pub enum MemberState {
     Failed,
 }
 
+/// How a pool stores ferraid metadata (anchors, mirrored config, intent logs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataMode {
+    /// Legacy v1: raw 512 MiB tail reserve on all members. Read/open compat only.
+    #[default]
+    TailAll,
+    /// Native v2: 0 bytes on data disks; explicit GPT Partition 2 on parity disks
+    /// + local HostConfigStore replica.
+    ParityMeta,
+    /// Zero-touch on BOTH data and parity disks; config.json + intent_p*.img
+    /// off-array under `/var/lib/ferraid/pools/<guid>/` (required for nonraid-compat).
+    OffArray,
+}
+
+/// Positional parity coding scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParityScheme {
+    /// Native: XOR for P=1, reed-solomon-simd GF(2^16) for P>=2.
+    #[default]
+    Native,
+    /// `qvr/nonraid` / Unraid compatible: XOR for P=1, GF(2^8) 0x11d Q for P=2
+    /// keyed by fixed sparse [`MemberMeta::slot`].
+    NonraidPq,
+}
+
+/// Filesystem or container signature kind probed read-only on a member disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsKind {
+    Xfs,
+    Ext4,
+    Btrfs,
+    Zfs,
+    Luks,
+    Other(String),
+}
+
+/// Read-only filesystem superblock signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSignature {
+    pub kind: FsKind,
+    /// Filesystem UUID (e.g. XFS `sb_uuid`, ext4 `s_uuid`, btrfs `fsid`).
+    pub uuid: String,
+}
+
+/// Zero-touch hardware + partition + filesystem fingerprint used to bind
+/// data disks (and `OffArray` parity disks) without writing ferraid bytes to them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataDiskIdentity {
+    /// Exact raw block device or partition byte length (fast-reject gate).
+    pub dev_len_bytes: u64,
+    /// GPT partition entry UniquePartitionGUID (stable across HBA swaps & mkfs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_uuid: Option<String>,
+    /// GPT header DiskGUID at LBA 1 (for whole-disk adoption or parent check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpt_disk_guid: Option<String>,
+    /// Stable `/dev/disk/by-id` basenames (`ata-`/`nvme-`/`scsi-`/`wwn-`), sorted & deduped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hw_ids: Vec<String>,
+    /// Read-only superblock signature (present once formatted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_sig: Option<FsSignature>,
+    /// Loopback / regular-file path hint (dev & `ferraid-test` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hint: Option<String>,
+}
+
+/// One committed ancestor entry recorded in [`ArrayMeta::lineage`] for
+/// multi-step fork detection during assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageEntry {
+    pub seqno: u64,
+    pub blob_hash: Hash128,
+}
+
 /// One member disk of the array.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberMeta {
-    /// The disk's own GUID (matches its anchor page).
+    /// The disk's own GUID (matches its anchor page when anchored).
     pub guid: Guid,
     /// Human label for reporting; changeable.
     pub name: String,
     pub role: MemberRole,
     pub state: MemberState,
-    /// Tail-region geometry: sizes an absent member's stand-in/vdev at start,
-    /// when the disk itself can't be read.
-    pub geom: MetaGeometry,
+    /// Authoritative exposed payload length in bytes (`0` in legacy v1 JSON ->
+    /// falls back to `tail_geom.unwrap().usable()`).
+    #[serde(default)]
+    pub usable_bytes: u64,
+    /// Byte offset where payload starts on the opened backing device:
+    /// `0` for native partitions/raw disks; `32 KiB` / `1 MiB` for whole-disk NonRAID import.
+    #[serde(default)]
+    pub io_offset: u64,
+    /// Fixed sparse slot index (`NonraidPq`: `0`=P, `1..=28`=Data, `29`=Q; `None` for `Native`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    /// Monotonic epoch incremented whenever this parity member is fenced after
+    /// degraded R/W writes or foreign import; must match `IntentLog` header.
+    #[serde(default)]
+    pub parity_epoch: u64,
+    /// Metadata container geometry: `Some` for `ParityMeta` parity Partition 2
+    /// (`aligned_end == meta_len`) and legacy `TailAll` members; `None` for
+    /// zero-touch data disks and `OffArray` parity disks.
+    /// `alias = "geom"` preserves direct deserialization of v1 JSON.
+    #[serde(default, alias = "geom", skip_serializing_if = "Option::is_none")]
+    pub tail_geom: Option<MetaGeometry>,
+    /// Zero-touch binding identity: `Some` for all v2 data disks, `OffArray` parity
+    /// disks, and `ParityMeta` Partition 1 cross-checking; `None` for legacy v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<DataDiskIdentity>,
+}
+
+impl MemberMeta {
+    /// Construct a legacy v1 `TailAll` member with its tail-region geometry.
+    pub fn legacy_tail(
+        guid: Guid,
+        name: impl Into<String>,
+        role: MemberRole,
+        state: MemberState,
+        geom: MetaGeometry,
+    ) -> Self {
+        Self {
+            guid,
+            name: name.into(),
+            role,
+            state,
+            usable_bytes: 0,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(geom),
+            identity: None,
+        }
+    }
+
+    /// Authoritative exposed payload length: `usable_bytes` when non-zero,
+    /// otherwise `tail_geom.map_or(0, |g| g.usable())` (legacy v1 compat).
+    pub fn effective_usable(&self) -> u64 {
+        if self.usable_bytes > 0 {
+            self.usable_bytes
+        } else {
+            self.tail_geom.map_or(0, |g| g.usable())
+        }
+    }
+
+    /// Require that this member carries a [`MetaGeometry`] (legacy `TailAll`
+    /// or `ParityMeta` parity Partition 2).
+    pub fn require_tail_geom(&self) -> Result<MetaGeometry, MetaError> {
+        self.tail_geom
+            .ok_or(MetaError::BadMemberGeometry(self.guid))
+    }
 }
 
 /// An in-flight replacement: `new` is being rebuilt to take over `old`'s
@@ -146,6 +371,13 @@ pub struct ReplacementMeta {
 /// rules (canonical member order, seqno lives outside this document).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArrayMeta {
+    /// `1` for legacy `TailAll` JSON (default when absent); `2` for v2 schemas.
+    #[serde(default = "default_format_v1")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub metadata_mode: MetadataMode,
+    #[serde(default)]
+    pub parity_scheme: ParityScheme,
     pub array_guid: Guid,
     /// Human-readable pool name; changeable.
     pub array_name: String,
@@ -161,6 +393,13 @@ pub struct ArrayMeta {
     pub members: Vec<MemberMeta>,
     #[serde(default)]
     pub replacements: Vec<ReplacementMeta>,
+    /// Last <= 8 committed `(seqno, blob_hash)` ancestors for fork detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<LineageEntry>,
+}
+
+fn default_format_v1() -> u32 {
+    ARRAY_META_FORMAT_V1
 }
 
 fn default_granule() -> u64 {
@@ -171,11 +410,25 @@ fn default_region() -> u64 {
     DEFAULT_REGION_SIZE
 }
 
-/// Why an [`ArrayMeta`] failed validation (or a GUID failed to parse).
+/// Why an [`ArrayMeta`] failed validation (or a GUID/hash failed to parse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaError {
     /// A GUID string is not 64 hex characters.
     BadGuid,
+    /// A `Hash128` string is not 32 hex characters.
+    BadHash,
+    /// `format_version` is not recognized (must be 1 or 2).
+    UnsupportedFormatVersion(u32),
+    /// `metadata_mode` is incompatible with `format_version`.
+    InvalidModeForVersion {
+        format_version: u32,
+        metadata_mode: MetadataMode,
+    },
+    /// `parity_scheme` is incompatible with `metadata_mode` or parity count.
+    InvalidSchemeForMode {
+        parity_scheme: ParityScheme,
+        metadata_mode: MetadataMode,
+    },
     /// No `role: data` members.
     NoDataMembers,
     /// No `role: parity` members.
@@ -187,9 +440,18 @@ pub enum MetaError {
     /// A replacement references a GUID that is not a member (`old`) or that
     /// is already a member (`new`).
     BadReplacement,
-    /// A member's recorded tail geometry is malformed (fails
-    /// [`MetaGeometry::check`]).
+    /// A member's recorded tail/dedicated metadata geometry is missing,
+    /// forbidden in this mode, or malformed.
     BadMemberGeometry(Guid),
+    /// A member's `usable_bytes` or `io_offset` is zero, misaligned, or overflows.
+    BadMemberUsable(Guid),
+    /// A member's `slot` is missing, out of range, duplicated, or forbidden.
+    BadMemberSlot(Guid),
+    /// A member requires a `DataDiskIdentity` in this mode, or its recorded
+    /// `dev_len_bytes` is smaller than `io_offset + effective_usable()`.
+    BadMemberIdentity(Guid),
+    /// `lineage` exceeds [`MAX_LINEAGE_ENTRIES`] or has non-increasing seqnos.
+    InvalidLineage,
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
     Layout(LayoutError),
 }
@@ -198,12 +460,38 @@ impl std::fmt::Display for MetaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MetaError::BadGuid => f.write_str("guid must be 64 hex characters"),
+            MetaError::BadHash => f.write_str("hash must be 32 hex characters"),
+            MetaError::UnsupportedFormatVersion(v) => {
+                write!(f, "unsupported array meta format_version: {v}")
+            }
+            MetaError::InvalidModeForVersion {
+                format_version,
+                metadata_mode,
+            } => write!(
+                f,
+                "metadata_mode {metadata_mode:?} is not allowed in format_version {format_version}"
+            ),
+            MetaError::InvalidSchemeForMode {
+                parity_scheme,
+                metadata_mode,
+            } => write!(
+                f,
+                "parity_scheme {parity_scheme:?} is incompatible with metadata_mode {metadata_mode:?}"
+            ),
             MetaError::NoDataMembers => f.write_str("config declares no data members"),
             MetaError::NoParityMembers => f.write_str("config declares no parity members"),
             MetaError::DuplicateGuid(g) => write!(f, "duplicate guid: {g}"),
             MetaError::DuplicateName(n) => write!(f, "duplicate member name: {n}"),
             MetaError::BadReplacement => f.write_str("replacement references an invalid guid"),
-            MetaError::BadMemberGeometry(g) => write!(f, "member {g} has malformed tail geometry"),
+            MetaError::BadMemberGeometry(g) => write!(f, "member {g} has invalid tail geometry"),
+            MetaError::BadMemberUsable(g) => {
+                write!(f, "member {g} has invalid usable_bytes/io_offset")
+            }
+            MetaError::BadMemberSlot(g) => write!(f, "member {g} has invalid parity/data slot"),
+            MetaError::BadMemberIdentity(g) => {
+                write!(f, "member {g} has missing or invalid disk identity")
+            }
+            MetaError::InvalidLineage => f.write_str("config lineage ring is invalid"),
             MetaError::Layout(e) => write!(f, "geometry error: {e}"),
         }
     }
@@ -218,27 +506,164 @@ impl From<LayoutError> for MetaError {
 }
 
 impl ArrayMeta {
-    /// Validate: at least one data + one parity member, unique GUIDs and
-    /// names, well-formed replacements, and valid geometry.
+    /// Validate: format version, metadata mode / parity scheme invariants,
+    /// at least one data + one parity member, unique GUIDs and names,
+    /// well-formed replacements, valid lineage ring, and valid geometry.
     pub fn validate(&self) -> Result<(), MetaError> {
-        if !self.members.iter().any(|m| m.role == MemberRole::Data) {
+        match self.format_version {
+            ARRAY_META_FORMAT_V1 => {
+                if self.metadata_mode != MetadataMode::TailAll {
+                    return Err(MetaError::InvalidModeForVersion {
+                        format_version: self.format_version,
+                        metadata_mode: self.metadata_mode,
+                    });
+                }
+                if self.parity_scheme != ParityScheme::Native {
+                    return Err(MetaError::InvalidSchemeForMode {
+                        parity_scheme: self.parity_scheme,
+                        metadata_mode: self.metadata_mode,
+                    });
+                }
+            }
+            ARRAY_META_FORMAT_V2 => {}
+            v => return Err(MetaError::UnsupportedFormatVersion(v)),
+        }
+
+        if self.lineage.len() > MAX_LINEAGE_ENTRIES
+            || self.lineage.iter().any(|e| e.seqno == 0)
+            || self.lineage.windows(2).any(|w| w[0].seqno >= w[1].seqno)
+        {
+            return Err(MetaError::InvalidLineage);
+        }
+
+        let n_data = self.members_of(MemberRole::Data).count();
+        let n_parity = self.members_of(MemberRole::Parity).count();
+        if n_data == 0 {
             return Err(MetaError::NoDataMembers);
         }
-        if !self.members.iter().any(|m| m.role == MemberRole::Parity) {
+        if n_parity == 0 {
             return Err(MetaError::NoParityMembers);
         }
+
+        if self.parity_scheme == ParityScheme::NonraidPq
+            && (self.metadata_mode != MetadataMode::OffArray || n_parity > 2)
+        {
+            return Err(MetaError::InvalidSchemeForMode {
+                parity_scheme: self.parity_scheme,
+                metadata_mode: self.metadata_mode,
+            });
+        }
+
+        let usable_align: u64 = match self.parity_scheme {
+            ParityScheme::Native => BLOCK_ALIGN as u64,
+            ParityScheme::NonraidPq => 512,
+        };
+
         let mut guids = std::collections::BTreeSet::new();
         let mut names = std::collections::BTreeSet::new();
-        for m in &self.members {
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for (m, dref) in self.members_with_refs() {
             if !guids.insert(m.guid) {
                 return Err(MetaError::DuplicateGuid(m.guid));
             }
             if !names.insert(m.name.as_str()) {
                 return Err(MetaError::DuplicateName(m.name.clone()));
             }
-            m.geom
-                .check()
-                .map_err(|_| MetaError::BadMemberGeometry(m.guid))?;
+
+            // MetadataMode-specific geometry & identity invariants.
+            match self.metadata_mode {
+                MetadataMode::TailAll => {
+                    let g = m.require_tail_geom()?;
+                    g.check_for_mode(MetadataMode::TailAll)
+                        .map_err(|_| MetaError::BadMemberGeometry(m.guid))?;
+                }
+                MetadataMode::ParityMeta => match m.role {
+                    MemberRole::Data => {
+                        if m.tail_geom.is_some() {
+                            return Err(MetaError::BadMemberGeometry(m.guid));
+                        }
+                        if m.identity.is_none() {
+                            return Err(MetaError::BadMemberIdentity(m.guid));
+                        }
+                        if m.usable_bytes == 0 {
+                            return Err(MetaError::BadMemberUsable(m.guid));
+                        }
+                    }
+                    MemberRole::Parity => {
+                        let g = m.require_tail_geom()?;
+                        g.check_for_mode(MetadataMode::ParityMeta)
+                            .map_err(|_| MetaError::BadMemberGeometry(m.guid))?;
+                        if m.usable_bytes == 0 {
+                            return Err(MetaError::BadMemberUsable(m.guid));
+                        }
+                    }
+                },
+                MetadataMode::OffArray => {
+                    if m.tail_geom.is_some() {
+                        return Err(MetaError::BadMemberGeometry(m.guid));
+                    }
+                    if m.identity.is_none() {
+                        return Err(MetaError::BadMemberIdentity(m.guid));
+                    }
+                    if m.usable_bytes == 0 {
+                        return Err(MetaError::BadMemberUsable(m.guid));
+                    }
+                }
+            }
+
+            // Authoritative usable length, alignment, and overflow checks.
+            let eff_usable = m.effective_usable();
+            let Some(end) = m.io_offset.checked_add(eff_usable) else {
+                return Err(MetaError::BadMemberUsable(m.guid));
+            };
+            if eff_usable == 0
+                || !eff_usable.is_multiple_of(usable_align)
+                || !m.io_offset.is_multiple_of(512)
+            {
+                return Err(MetaError::BadMemberUsable(m.guid));
+            }
+
+            // If an identity is present, its recorded length must cover [io_offset, end).
+            if let Some(id) = &m.identity
+                && (id.dev_len_bytes == 0 || end > id.dev_len_bytes)
+            {
+                return Err(MetaError::BadMemberIdentity(m.guid));
+            }
+
+            // ParityScheme-specific sparse slot checks.
+            match self.parity_scheme {
+                ParityScheme::Native => {
+                    if m.slot.is_some() {
+                        return Err(MetaError::BadMemberSlot(m.guid));
+                    }
+                }
+                ParityScheme::NonraidPq => {
+                    let Some(slot) = m.slot else {
+                        return Err(MetaError::BadMemberSlot(m.guid));
+                    };
+                    if !seen_slots.insert(slot) {
+                        return Err(MetaError::BadMemberSlot(m.guid));
+                    }
+                    match m.role {
+                        MemberRole::Data => {
+                            if !(1..=28).contains(&slot) {
+                                return Err(MetaError::BadMemberSlot(m.guid));
+                            }
+                        }
+                        MemberRole::Parity => {
+                            let valid = if n_parity == 2 {
+                                (dref == DiskRef::Parity(0) && slot == 0)
+                                    || (dref == DiskRef::Parity(1) && slot == 29)
+                            } else {
+                                slot == 0 || slot == 29
+                            };
+                            if !valid {
+                                return Err(MetaError::BadMemberSlot(m.guid));
+                            }
+                        }
+                    }
+                }
+            }
         }
         for r in &self.replacements {
             // `old` must be a member; `new` must NOT already be one (it takes
@@ -339,17 +764,14 @@ mod tests {
     }
 
     fn member(seed: u8, name: &str, role: MemberRole) -> MemberMeta {
-        MemberMeta {
-            guid: guid(seed),
-            name: name.into(),
-            role,
-            state: MemberState::Ok,
-            geom: geom(),
-        }
+        MemberMeta::legacy_tail(guid(seed), name, role, MemberState::Ok, geom())
     }
 
     fn base() -> ArrayMeta {
         ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V1,
+            metadata_mode: MetadataMode::TailAll,
+            parity_scheme: ParityScheme::Native,
             array_guid: guid(0xAA),
             array_name: "tank".into(),
             granule_size: 4096,
@@ -360,6 +782,7 @@ mod tests {
                 member(3, "p0", MemberRole::Parity),
             ],
             replacements: vec![],
+            lineage: vec![],
         }
     }
 
@@ -492,6 +915,9 @@ mod tests {
     /// prefix (0x11.., 0x12.., 0x21..).
     fn spec_meta() -> ArrayMeta {
         ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V1,
+            metadata_mode: MetadataMode::TailAll,
+            parity_scheme: ParityScheme::Native,
             array_guid: guid(0xAA),
             array_name: "tank".into(),
             granule_size: 4096,
@@ -502,6 +928,7 @@ mod tests {
                 member(0x21, "p0", MemberRole::Parity),
             ],
             replacements: vec![],
+            lineage: vec![],
         }
     }
 
@@ -555,5 +982,209 @@ mod tests {
                 ("p1", DiskRef::Parity(1)),
             ]
         );
+    }
+
+    #[test]
+    fn hash128_hex_and_json_roundtrip() {
+        let h = Hash128(std::array::from_fn(|i| (i * 17) as u8));
+        let hex = h.to_hex();
+        assert_eq!(hex.len(), 32);
+        assert_eq!(Hash128::parse(&hex).unwrap(), h);
+        assert_eq!(Hash128::parse(&hex.to_uppercase()).unwrap(), h);
+        assert_eq!(Hash128::parse(&hex[..31]), Err(MetaError::BadHash));
+        assert_eq!(Hash128::parse(&format!("{hex}0")), Err(MetaError::BadHash));
+        assert_eq!(Hash128::from_u128(h.to_u128()), h);
+        let j = serde_json::to_string(&h).unwrap();
+        assert_eq!(j, format!("\"{hex}\""));
+        assert_eq!(serde_json::from_str::<Hash128>(&j).unwrap(), h);
+    }
+
+    #[test]
+    fn v2_parity_meta_and_off_array_validation() {
+        use crate::meta_region::{MetaParams, PARITY_META_TAIL_BYTES};
+
+        let id = |len: u64| DataDiskIdentity {
+            dev_len_bytes: len,
+            part_uuid: Some("11111111-2222-4333-8444-555555555555".into()),
+            gpt_disk_guid: None,
+            hw_ids: vec!["ata-TEST_01".into()],
+            fs_sig: Some(FsSignature {
+                kind: FsKind::Xfs,
+                uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            }),
+            file_hint: None,
+        };
+        let p2_geom = MetaGeometry::dedicated_partition(
+            PARITY_META_TAIL_BYTES,
+            1 << 30,
+            1 << 20,
+            MetaParams::default(),
+        )
+        .unwrap();
+
+        // Valid v2 ParityMeta.
+        let pm = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::ParityMeta,
+            parity_scheme: ParityScheme::Native,
+            array_guid: guid(0xAA),
+            array_name: "v2-pm".into(),
+            granule_size: 4096,
+            region_size: 1 << 20,
+            members: vec![
+                MemberMeta {
+                    guid: guid(1),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 30,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(id(1 << 30)),
+                },
+                MemberMeta {
+                    guid: guid(2),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 30,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 1,
+                    tail_geom: Some(p2_geom),
+                    identity: Some(id(1 << 30)),
+                },
+            ],
+            replacements: vec![],
+            lineage: vec![LineageEntry {
+                seqno: 1,
+                blob_hash: Hash128([0x42; 16]),
+            }],
+        };
+        assert_eq!(pm.validate(), Ok(()));
+        assert_eq!(pm.members[0].effective_usable(), 1 << 30);
+        let j = serde_json::to_string(&pm).unwrap();
+        assert_eq!(serde_json::from_str::<ArrayMeta>(&j).unwrap(), pm);
+
+        // ParityMeta data disk with tail_geom is rejected.
+        let mut bad = pm.clone();
+        bad.members[0].tail_geom = Some(geom());
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::BadMemberGeometry(_))
+        ));
+
+        // ParityMeta data disk missing identity is rejected.
+        let mut bad = pm.clone();
+        bad.members[0].identity = None;
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::BadMemberIdentity(_))
+        ));
+
+        // ParityMeta parity disk with legacy TailAll geom (usable > 0) is rejected.
+        let mut bad = pm.clone();
+        bad.members[1].tail_geom = Some(geom());
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::BadMemberGeometry(_))
+        ));
+
+        // v1 rejecting ParityMeta.
+        let mut bad = pm.clone();
+        bad.format_version = ARRAY_META_FORMAT_V1;
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::InvalidModeForVersion { .. })
+        ));
+
+        // Valid v2 OffArray + NonraidPq (512-byte aligned, sector-64 io_offset, P+Q slots 0 & 29).
+        let nr = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::OffArray,
+            parity_scheme: ParityScheme::NonraidPq,
+            array_guid: guid(0xBB),
+            array_name: "nonraid".into(),
+            granule_size: 4096,
+            region_size: 1 << 20,
+            members: vec![
+                MemberMeta {
+                    guid: guid(10),
+                    name: "disk1".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: (1 << 20) + 512,
+                    io_offset: 32 << 10,
+                    slot: Some(1),
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                },
+                MemberMeta {
+                    guid: guid(11),
+                    name: "disk3".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: (1 << 20) + 512,
+                    io_offset: 32 << 10,
+                    slot: Some(3),
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                },
+                MemberMeta {
+                    guid: guid(12),
+                    name: "parity".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: (1 << 20) + 512,
+                    io_offset: 32 << 10,
+                    slot: Some(0),
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                },
+                MemberMeta {
+                    guid: guid(13),
+                    name: "parity2".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: (1 << 20) + 512,
+                    io_offset: 32 << 10,
+                    slot: Some(29),
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                },
+            ],
+            replacements: vec![],
+            lineage: vec![],
+        };
+        assert_eq!(nr.validate(), Ok(()));
+
+        // NonraidPq requires OffArray.
+        let mut bad = nr.clone();
+        bad.metadata_mode = MetadataMode::ParityMeta;
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::InvalidSchemeForMode { .. })
+        ));
+
+        // Duplicate NonraidPq slot rejected.
+        let mut bad = nr.clone();
+        bad.members[1].slot = Some(1);
+        assert!(matches!(bad.validate(), Err(MetaError::BadMemberSlot(_))));
+
+        // Lineage exceeding 8 entries rejected.
+        let mut bad = pm.clone();
+        bad.lineage = (1..=9)
+            .map(|s| LineageEntry {
+                seqno: s,
+                blob_hash: Hash128([s as u8; 16]),
+            })
+            .collect();
+        assert_eq!(bad.validate(), Err(MetaError::InvalidLineage));
     }
 }

@@ -52,16 +52,97 @@ use crate::blockdev::{AlignedBuf, BlockDev, DevError};
 use crate::dev_adapters::WindowedDev;
 use crate::format::svp::{self, PAGE_SIZE, PageRole, seal_page};
 use crate::layout::align_down;
-use crate::meta::{Guid, MemberRole};
+use crate::meta::{Guid, MemberRole, MetadataMode};
 
-/// Fixed metadata reserve at the tail of EVERY member disk, data and parity
-/// alike. Large enough that a parity disk's intent window can cover any
-/// realistic HDD at the array's region size; a data disk leaves the space
-/// below its config slots reserved. The ublk vdev exposes `len − reserve`.
+/// Fixed metadata reserve at the tail of EVERY member disk in legacy v1
+/// (`MetadataMode::TailAll`), data and parity alike. Large enough that a
+/// parity disk's intent window can cover any realistic HDD at the array's
+/// region size; a data disk leaves the space below its config slots reserved.
+/// The ublk vdev exposes `len − reserve`.
 pub const META_RESERVE_BYTES: u64 = 512 << 20;
 
-/// Current version of the tail metadata region format.
-pub const META_FORMAT_VERSION: u32 = 1;
+/// Default size of a `MetadataMode::ParityMeta` tail Partition 2 (`16 MiB`).
+/// Holds 1 anchor page + 2×256 KiB config slots + 3,967-page intent window
+/// (covering > 60 PiB at 1 GiB regions while reclaiming 496 MiB over v1).
+pub const PARITY_META_TAIL_BYTES: u64 = 16 << 20;
+
+/// GPT Partition Type GUID (RFC 4122 v4 / variant 1) for `ParityMeta`
+/// Partition 1 (positional parity payload).
+pub const FERRAID_PARITY_TYPE_GUID: &str = "66657272-6169-4470-8000-706172697479";
+
+/// GPT Partition Type GUID (RFC 4122 v4 / variant 1) for `ParityMeta`
+/// Partition 2 (dedicated metadata container: IntentLog + Config A/B + Anchor).
+pub const FERRAID_META_TYPE_GUID: &str = "66657272-6169-446D-8000-6D6574610001";
+
+/// Mixed-endian on-disk UEFI GPT bytes for [`FERRAID_PARITY_TYPE_GUID`].
+pub const FERRAID_PARITY_TYPE_GUID_BYTES: [u8; 16] = [
+    0x72, 0x72, 0x65, 0x66, 0x69, 0x61, 0x70, 0x44, 0x80, 0x00, 0x70, 0x61, 0x72, 0x69, 0x74, 0x79,
+];
+
+/// Mixed-endian on-disk UEFI GPT bytes for [`FERRAID_META_TYPE_GUID`].
+pub const FERRAID_META_TYPE_GUID_BYTES: [u8; 16] = [
+    0x72, 0x72, 0x65, 0x66, 0x69, 0x61, 0x6D, 0x44, 0x80, 0x00, 0x6D, 0x65, 0x74, 0x61, 0x00, 0x01,
+];
+
+/// Parse a canonical hyphenated GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+/// into its 16-byte UEFI GPT mixed-endian representation (first three groups
+/// little-endian, last two big-endian).
+pub fn parse_gpt_guid(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        Some((nibble(hi)? << 4) | nibble(lo)?)
+    };
+    let mut raw = [0u8; 16];
+    let offsets = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+    for (dst, &off) in raw.iter_mut().zip(offsets.iter()) {
+        *dst = hex_byte(b[off], b[off + 1])?;
+    }
+    // GPT mixed-endian: reverse groups 0..4, 4..6, 6..8; keep 8..16 big-endian.
+    raw[0..4].reverse();
+    raw[4..6].reverse();
+    raw[6..8].reverse();
+    Some(raw)
+}
+
+/// Format a 16-byte UEFI GPT mixed-endian GUID into canonical lowercase
+/// hyphenated form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn format_gpt_guid(bytes: &[u8; 16]) -> String {
+    let mut g = *bytes;
+    g[0..4].reverse();
+    g[4..6].reverse();
+    g[6..8].reverse();
+    let mut out = String::with_capacity(36);
+    for (i, byte) in g.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
+        out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble"));
+    }
+    out
+}
+
+/// Legacy v1 tail metadata region format version (`TailAll`).
+pub const META_FORMAT_VERSION_V1: u32 = 1;
+
+/// v2 dedicated-partition metadata container format version (`ParityMeta`).
+pub const META_FORMAT_VERSION_V2: u32 = 2;
+
+/// Legacy alias for v1 metadata format version.
+pub const META_FORMAT_VERSION: u32 = META_FORMAT_VERSION_V1;
+
+/// `Anchor.layout_flags` bit 0: metadata lives in a dedicated GPT Partition 2
+/// (`aligned_end == meta_len`, `usable() == 0` inside the metadata device).
+pub const ANCHOR_FLAG_DEDICATED_PARTITION: u8 = 0x01;
 
 /// Sizing knobs for a member's fixed tail region. `Default` is production
 /// scale; sim tests shrink both fields.
@@ -287,12 +368,77 @@ impl MetaGeometry {
         Ok(geom)
     }
 
+    /// Lay out a dedicated metadata partition (`MetadataMode::ParityMeta`
+    /// Partition 2) of `part_len` bytes, where the entire page-aligned span
+    /// `[0, aligned_end)` is the metadata container (`aligned_end == meta_len`,
+    /// `usable() == 0`). Verifies the intent window can cover
+    /// `ceil(parity_usable_len / region_size)` regions.
+    pub fn dedicated_partition(
+        part_len: u64,
+        parity_usable_len: u64,
+        region_size: u64,
+        params: MetaParams,
+    ) -> Result<Self, MetaRegionError> {
+        let page = PAGE_SIZE as u64;
+        if region_size == 0
+            || params.config_slot_bytes < page
+            || !params.config_slot_bytes.is_multiple_of(page)
+        {
+            return Err(MetaRegionError::InvalidParams);
+        }
+        let Some(min_meta) = params
+            .config_slot_bytes
+            .checked_mul(2)
+            .and_then(|slots| slots.checked_add(page))
+        else {
+            return Err(MetaRegionError::InvalidParams);
+        };
+        let aligned_end = align_down(part_len, page);
+        if aligned_end < min_meta {
+            return Err(MetaRegionError::DiskTooSmall);
+        }
+        let geom = Self::assemble(part_len, aligned_end, params.config_slot_bytes, 0)?;
+        let rc_cap = parity_usable_len.div_ceil(region_size).max(1);
+        let Some(required_intent) = crate::intent::checked_device_len_required(rc_cap) else {
+            return Err(MetaRegionError::DiskTooSmall);
+        };
+        if geom.intent_window_len() < required_intent {
+            return Err(MetaRegionError::DiskTooSmall);
+        }
+        Ok(geom)
+    }
+
+    /// Rebuild a dedicated-partition geometry at open time from a v2 anchor's
+    /// recorded `(meta_len, config_slot_bytes)`.
+    pub fn from_dedicated_partition(
+        part_len: u64,
+        meta_len: u64,
+        config_slot_bytes: u64,
+    ) -> Result<Self, MetaRegionError> {
+        let aligned_end = align_down(part_len, PAGE_SIZE as u64);
+        if aligned_end != meta_len {
+            return Err(MetaRegionError::InvalidParams);
+        }
+        Self::assemble(part_len, meta_len, config_slot_bytes, 0)
+    }
+
+    /// Page-aligned end offset of the device or dedicated metadata partition.
+    pub fn aligned_end(&self) -> u64 {
+        self.aligned_end
+    }
+
+    /// Bytes reserved per mirrored config slot (A and B each occupy this size).
+    pub fn config_slot_bytes(&self) -> u64 {
+        self.config_slot_bytes
+    }
+
     /// Total bytes reserved at the tail (from `usable()` to `aligned_end`).
     pub fn meta_len(&self) -> u64 {
         self.meta_len
     }
 
-    /// Usable (parity-data) length: everything below the metadata region.
+    /// Usable (parity-data) length: everything below the metadata region
+    /// (`0` for a dedicated `ParityMeta` Partition 2 container).
     pub fn usable(&self) -> u64 {
         self.aligned_end
             .checked_sub(self.meta_len)
@@ -302,14 +448,31 @@ impl MetaGeometry {
     /// Re-impose the [`Self::assemble`] invariants on a geometry that came from
     /// an untrusted source (a deserialized config entry): page alignment, a
     /// sane config-slot size, room for the anchor + both slots, and at least one
-    /// usable page below the reserve. A constructed geometry always satisfies
-    /// these; a decoded one must be checked before it is trusted.
+    /// usable page below the reserve (v1 `TailAll` invariant).
     pub fn check(&self) -> Result<(), MetaRegionError> {
+        self.check_for_mode(MetadataMode::TailAll)
+    }
+
+    /// Re-impose mode-appropriate invariants on a deserialized [`MetaGeometry`]:
+    /// - [`MetadataMode::TailAll`]: `aligned_end >= meta_len + PAGE_SIZE`.
+    /// - [`MetadataMode::ParityMeta`]: `aligned_end == meta_len` (`usable() == 0`).
+    /// - [`MetadataMode::OffArray`]: never valid (no on-disk metadata region).
+    pub fn check_for_mode(&self, mode: MetadataMode) -> Result<(), MetaRegionError> {
+        let min_usable = match mode {
+            MetadataMode::TailAll => PAGE_SIZE as u64,
+            MetadataMode::ParityMeta => {
+                if self.aligned_end != self.meta_len {
+                    return Err(MetaRegionError::InvalidParams);
+                }
+                0
+            }
+            MetadataMode::OffArray => return Err(MetaRegionError::InvalidParams),
+        };
         let rebuilt = Self::assemble(
             self.aligned_end,
             self.meta_len,
             self.config_slot_bytes,
-            PAGE_SIZE as u64,
+            min_usable,
         )?;
         if rebuilt == *self {
             Ok(())
@@ -369,6 +532,22 @@ impl MetaGeometry {
         dev.flush().await?;
         Ok(())
     }
+    /// Durably write a v2 dedicated-partition anchor page (`ParityMeta`
+    /// Partition 2, write-once) recording `self.meta_len()` and
+    /// `self.config_slot_bytes()`.
+    pub async fn write_anchor_v2<D: BlockDev>(
+        &self,
+        dev: &D,
+        array_guid: Guid,
+        disk_guid: Guid,
+    ) -> Result<(), AnchorError> {
+        if self.aligned_end != self.meta_len {
+            return Err(AnchorError::Corrupt);
+        }
+        let anchor =
+            Anchor::v2_dedicated(array_guid, disk_guid, self.meta_len, self.config_slot_bytes);
+        self.write_anchor(dev, &anchor).await
+    }
 }
 
 // ---- anchor page -------------------------------------------------------
@@ -381,25 +560,17 @@ impl MetaGeometry {
 // Fixed little-endian payload (NOT JSON — must be decodable before any
 // config exists):
 //
-// [0..32)   array_guid  (full 256-bit; bytes 0..16 must equal the SVP uuid)
+// [0..32)   array_guid        (full 256-bit; bytes 0..16 must equal SVP uuid)
 // [32..64)  disk_guid
-// [64..72)  meta_len    u64  (tail-region bytes, incl. this page — lets
-//                            discovery find a parity disk's windows without
-//                            knowing the sizing formula's inputs)
-//
-// NOTE: `config_slot_bytes` is deliberately NOT recorded here. Unlike
-// `meta_len`, it is supplied at every open site from a compile-time default
-// (`MetaParams::default().config_slot_bytes`). It is therefore FROZEN for the
-// current `META_FORMAT_VERSION`: changing that default would silently relocate
-// the config slots (and thus the intent window) of every already-formatted
-// disk. It must not be tuned without recording it in the anchor under a format
-// version bump.
-// [72]      role hint   u8   (0 data / 1 parity; the CONFIG is the
-//                            authority — this is a discovery cross-check)
-// [73..76)  reserved    (zero)
-// [76..80)  format ver  u32  (== META_FORMAT_VERSION)
-// [80..96)  reserved    (zero)
+// [64..72)  meta_len          u64 LE (tail reserve in v1; total meta part in v2)
+// [72]      role hint         u8  (0 data / 1 parity; 1 parity in v2)
+// [73]      layout_flags      u8  (v1: 0; v2: bit 0 = ANCHOR_FLAG_DEDICATED_PARTITION)
+// [74..76)  reserved          (zero)
+// [76..80)  format_version    u32 LE (1 = v1 TailAll, 2 = v2 ParityMeta)
+// [80..88)  config_slot_bytes u64 LE (v1: 0 => frozen 256 KiB; v2: explicit)
+// [88..96)  reserved          (zero)
 
+const ANCHOR_V1_MIN_LEN: usize = 80;
 const ANCHOR_LEN: usize = 96;
 
 /// The identity a member disk carries at a fixed offset from its end.
@@ -407,10 +578,87 @@ const ANCHOR_LEN: usize = 96;
 pub struct Anchor {
     pub array_guid: Guid,
     pub disk_guid: Guid,
-    /// Total tail-region bytes on this disk.
+    /// Total tail-region bytes (v1) or dedicated Partition 2 bytes (v2).
     pub meta_len: u64,
     /// Discovery hint; the mirrored config is the authority.
     pub role: MemberRole,
+    /// Layout flags (`0` for v1 whole-disk tail;
+    /// [`ANCHOR_FLAG_DEDICATED_PARTITION`] for v2 Partition 2).
+    pub layout_flags: u8,
+    /// Anchor format version ([`META_FORMAT_VERSION_V1`] or
+    /// [`META_FORMAT_VERSION_V2`]).
+    pub format_version: u32,
+    /// Explicit config-slot size in bytes (`0` in v1 means the frozen `256 KiB`
+    /// default; explicit in v2).
+    pub config_slot_bytes: u64,
+}
+
+impl Anchor {
+    /// Construct a legacy v1 whole-disk tail anchor (`TailAll`).
+    pub fn v1(array_guid: Guid, disk_guid: Guid, meta_len: u64, role: MemberRole) -> Self {
+        Self {
+            array_guid,
+            disk_guid,
+            meta_len,
+            role,
+            layout_flags: 0,
+            format_version: META_FORMAT_VERSION_V1,
+            config_slot_bytes: 0,
+        }
+    }
+
+    /// Construct a v2 anchor with explicit layout flags and config-slot size.
+    pub fn v2(
+        array_guid: Guid,
+        disk_guid: Guid,
+        meta_len: u64,
+        role: MemberRole,
+        layout_flags: u8,
+        config_slot_bytes: u64,
+    ) -> Self {
+        Self {
+            array_guid,
+            disk_guid,
+            meta_len,
+            role,
+            layout_flags,
+            format_version: META_FORMAT_VERSION_V2,
+            config_slot_bytes,
+        }
+    }
+
+    /// Construct a v2 dedicated-partition parity anchor (`ParityMeta` Partition 2).
+    pub fn v2_dedicated(
+        array_guid: Guid,
+        disk_guid: Guid,
+        meta_len: u64,
+        config_slot_bytes: u64,
+    ) -> Self {
+        Self::v2(
+            array_guid,
+            disk_guid,
+            meta_len,
+            MemberRole::Parity,
+            ANCHOR_FLAG_DEDICATED_PARTITION,
+            config_slot_bytes,
+        )
+    }
+
+    /// True when this anchor describes a dedicated metadata partition
+    /// (`aligned_end == meta_len`, `usable() == 0`).
+    pub fn is_dedicated_partition(&self) -> bool {
+        (self.layout_flags & ANCHOR_FLAG_DEDICATED_PARTITION) != 0
+    }
+
+    /// Resolved config-slot size: explicit value when non-zero, else the
+    /// frozen v1 default (`256 KiB`).
+    pub fn effective_config_slot_bytes(&self) -> u64 {
+        if self.config_slot_bytes != 0 {
+            self.config_slot_bytes
+        } else {
+            MetaParams::default().config_slot_bytes
+        }
+    }
 }
 
 /// Why an anchor failed to decode (a page that simply isn't a valid anchor
@@ -450,12 +698,21 @@ fn encode_anchor(a: &Anchor) -> Vec<u8> {
         MemberRole::Data => 0,
         MemberRole::Parity => 1,
     };
-    b[76..80].copy_from_slice(&META_FORMAT_VERSION.to_le_bytes());
+    let version = if a.format_version == 0 {
+        META_FORMAT_VERSION_V1
+    } else {
+        a.format_version
+    };
+    if version >= META_FORMAT_VERSION_V2 {
+        b[73] = a.layout_flags;
+        b[80..88].copy_from_slice(&a.config_slot_bytes.to_le_bytes());
+    }
+    b[76..80].copy_from_slice(&version.to_le_bytes());
     b
 }
 
 fn decode_anchor(svp_uuid: &[u8; 16], payload: &[u8]) -> Result<Anchor, AnchorError> {
-    if payload.len() < ANCHOR_LEN {
+    if payload.len() < ANCHOR_V1_MIN_LEN {
         return Err(AnchorError::Corrupt);
     }
     let mut array_guid = [0u8; 32];
@@ -473,14 +730,29 @@ fn decode_anchor(svp_uuid: &[u8; 16], payload: &[u8]) -> Result<Anchor, AnchorEr
         _ => return Err(AnchorError::Corrupt),
     };
     let version = u32::from_le_bytes(payload[76..80].try_into().unwrap());
-    if version != META_FORMAT_VERSION {
-        return Err(AnchorError::Corrupt);
-    }
+    let (layout_flags, config_slot_bytes) = match version {
+        META_FORMAT_VERSION_V1 => (0, 0),
+        META_FORMAT_VERSION_V2 => {
+            if payload.len() < ANCHOR_LEN {
+                return Err(AnchorError::Corrupt);
+            }
+            let flags = payload[73];
+            if flags & !ANCHOR_FLAG_DEDICATED_PARTITION != 0 {
+                return Err(AnchorError::Corrupt);
+            }
+            let slot_bytes = u64::from_le_bytes(payload[80..88].try_into().unwrap());
+            (flags, slot_bytes)
+        }
+        _ => return Err(AnchorError::Corrupt),
+    };
     Ok(Anchor {
         array_guid,
         disk_guid: Guid(disk_guid),
         meta_len,
         role,
+        layout_flags,
+        format_version: version,
+        config_slot_bytes,
     })
 }
 
@@ -658,6 +930,135 @@ mod tests {
                 }
             ),
             Err(MetaRegionError::DiskTooSmall)
+        );
+    }
+
+    #[test]
+    fn gpt_type_guids_roundtrip_mixed_endian() {
+        assert_eq!(
+            parse_gpt_guid(FERRAID_PARITY_TYPE_GUID),
+            Some(FERRAID_PARITY_TYPE_GUID_BYTES)
+        );
+        assert_eq!(
+            parse_gpt_guid(FERRAID_META_TYPE_GUID),
+            Some(FERRAID_META_TYPE_GUID_BYTES)
+        );
+        assert_eq!(
+            format_gpt_guid(&FERRAID_PARITY_TYPE_GUID_BYTES),
+            FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase()
+        );
+        assert_eq!(
+            format_gpt_guid(&FERRAID_META_TYPE_GUID_BYTES),
+            FERRAID_META_TYPE_GUID.to_ascii_lowercase()
+        );
+        // RFC 4122 v4 (nibble 4 in group 3) and variant 1 (0x80 in clock_seq_hi).
+        assert_eq!(FERRAID_PARITY_TYPE_GUID_BYTES[7] >> 4, 4);
+        assert_eq!(FERRAID_PARITY_TYPE_GUID_BYTES[8] >> 6, 2);
+        assert_eq!(FERRAID_META_TYPE_GUID_BYTES[7] >> 4, 4);
+        assert_eq!(FERRAID_META_TYPE_GUID_BYTES[8] >> 6, 2);
+    }
+
+    #[test]
+    fn dedicated_partition_variant_a_and_b_layouts() {
+        let p = MetaParams::default(); // 256 KiB config slots
+        // Variant A: 16 MiB tail Partition 2 covering a 20 TB drive at 1 GiB regions.
+        let va = MetaGeometry::dedicated_partition(
+            PARITY_META_TAIL_BYTES,
+            20_000_000_000_000,
+            1 << 30,
+            p,
+        )
+        .unwrap();
+        assert_eq!(va.usable(), 0);
+        assert_eq!(va.aligned_end(), PARITY_META_TAIL_BYTES);
+        assert_eq!(va.meta_len(), PARITY_META_TAIL_BYTES);
+        assert_eq!(va.intent_window_len(), 3967 * PAGE_SIZE as u64);
+        assert_eq!(va.check_for_mode(MetadataMode::ParityMeta), Ok(()));
+        assert_eq!(
+            va.check_for_mode(MetadataMode::TailAll),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+        assert_eq!(
+            va.check_for_mode(MetadataMode::OffArray),
+            Err(MetaRegionError::InvalidParams)
+        );
+
+        // Variant B (512B): LBA 40..=2047 = 1004 KiB = 251 pages -> 122 intent pages.
+        let vb512 =
+            MetaGeometry::dedicated_partition(1004 << 10, 100u64 << 40, 64 << 20, p).unwrap();
+        assert_eq!(vb512.usable(), 0);
+        assert_eq!(vb512.intent_window_len(), 122 * PAGE_SIZE as u64);
+
+        // Variant B (4Kn): LBA 6..=255 = 1000 KiB = 250 pages -> 121 intent pages.
+        let vb4k =
+            MetaGeometry::dedicated_partition(1000 << 10, 100u64 << 40, 64 << 20, p).unwrap();
+        assert_eq!(vb4k.intent_window_len(), 121 * PAGE_SIZE as u64);
+
+        // Variant B (64 KiB alt): 960 KiB = 240 pages -> 111 intent pages.
+        let vb64 = MetaGeometry::dedicated_partition(960 << 10, 100u64 << 40, 64 << 20, p).unwrap();
+        assert_eq!(vb64.intent_window_len(), 111 * PAGE_SIZE as u64);
+
+        // Too small for even anchor + 2 config slots -> DiskTooSmall.
+        assert_eq!(
+            MetaGeometry::dedicated_partition(512 << 10, 1 << 30, 1 << 20, p),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+        // Too small for required intent bitmap -> DiskTooSmall.
+        assert_eq!(
+            MetaGeometry::dedicated_partition(28 << 10, 64u64 << 30, 4096, small()),
+            Err(MetaRegionError::DiskTooSmall)
+        );
+        // Zero region_size -> InvalidParams.
+        assert_eq!(
+            MetaGeometry::dedicated_partition(PARITY_META_TAIL_BYTES, 1 << 30, 0, p),
+            Err(MetaRegionError::InvalidParams)
+        );
+    }
+
+    #[test]
+    fn anchor_v1_and_v2_codec_compat() {
+        let ag = Guid([0xAA; 32]);
+        let dg = Guid([0x11; 32]);
+
+        // v1 80-byte payload backward-compat decode.
+        let mut raw_v1_80 = vec![0u8; 80];
+        raw_v1_80[0..32].copy_from_slice(&ag.0);
+        raw_v1_80[32..64].copy_from_slice(&dg.0);
+        raw_v1_80[64..72].copy_from_slice(&META_RESERVE_BYTES.to_le_bytes());
+        raw_v1_80[72] = 0; // Data
+        raw_v1_80[76..80].copy_from_slice(&META_FORMAT_VERSION_V1.to_le_bytes());
+        let decoded_v1 = decode_anchor(&ag.uuid16(), &raw_v1_80).unwrap();
+        assert_eq!(
+            decoded_v1,
+            Anchor::v1(ag, dg, META_RESERVE_BYTES, MemberRole::Data)
+        );
+        assert!(!decoded_v1.is_dedicated_partition());
+        assert_eq!(
+            decoded_v1.effective_config_slot_bytes(),
+            MetaParams::default().config_slot_bytes
+        );
+
+        // v2 dedicated partition roundtrip.
+        let a2 = Anchor::v2_dedicated(ag, dg, PARITY_META_TAIL_BYTES, 256 << 10);
+        let enc = encode_anchor(&a2);
+        assert_eq!(enc.len(), ANCHOR_LEN);
+        assert_eq!(enc[73], ANCHOR_FLAG_DEDICATED_PARTITION);
+        let dec = decode_anchor(&ag.uuid16(), &enc).unwrap();
+        assert_eq!(dec, a2);
+        assert!(dec.is_dedicated_partition());
+        assert_eq!(dec.effective_config_slot_bytes(), 256 << 10);
+
+        // Truncated v2 payload (< 96 bytes) rejected.
+        assert_eq!(
+            decode_anchor(&ag.uuid16(), &enc[..80]),
+            Err(AnchorError::Corrupt)
+        );
+        // Unknown v2 flag bit rejected.
+        let mut bad_flags = enc.clone();
+        bad_flags[73] = 0x02;
+        assert_eq!(
+            decode_anchor(&ag.uuid16(), &bad_flags),
+            Err(AnchorError::Corrupt)
         );
     }
 }

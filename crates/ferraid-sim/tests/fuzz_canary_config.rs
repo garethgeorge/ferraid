@@ -13,7 +13,10 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ParityScheme,
+};
 use ferraid_common::meta_region::MetaGeometry;
 use ferraid_sim::{FaultAction, OpKind, SimDev, substream};
 use rand::RngCore;
@@ -44,29 +47,33 @@ fn initial_meta(n_disks: usize, geom: MetaGeometry) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks {
         let is_parity = i + 1 == n_disks;
-        members.push(MemberMeta {
-            guid: guid((i as u8) + 1),
-            name: if is_parity {
+        members.push(MemberMeta::legacy_tail(
+            guid((i as u8) + 1),
+            if is_parity {
                 format!("p{i}")
             } else {
                 format!("d{i}")
             },
-            role: if is_parity {
+            if is_parity {
                 MemberRole::Parity
             } else {
                 MemberRole::Data
             },
-            state: MemberState::Ok,
+            MemberState::Ok,
             geom,
-        });
+        ));
     }
     ArrayMeta {
+        format_version: ARRAY_META_FORMAT_V1,
+        metadata_mode: MetadataMode::TailAll,
+        parity_scheme: ParityScheme::Native,
         array_guid: guid(0xC0),
         array_name: "pool-0".into(),
         granule_size: GRANULE,
         region_size: REGION,
         members,
         replacements: vec![],
+        lineage: vec![],
     }
 }
 

@@ -25,7 +25,10 @@ use ferraid_common::config_store::{
     ConfigMirror, ConfigStoreError, read_best, read_best_with_slot,
 };
 use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, ReplacementMeta};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
+    MemberState, MetadataMode, ParityScheme, ReplacementMeta,
+};
 use ferraid_common::meta_region::MetaGeometry;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
@@ -59,31 +62,41 @@ fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let g = geom();
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
-        members.push(MemberMeta {
-            guid: make_guid(0xD0, i as u8, seed),
-            name: format!("d{i}"),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            geom: g,
-        });
+        members.push(MemberMeta::legacy_tail(
+            make_guid(0xD0, i as u8, seed),
+            format!("d{i}"),
+            MemberRole::Data,
+            MemberState::Ok,
+            g,
+        ));
     }
     for j in 0..n_parity {
-        members.push(MemberMeta {
-            guid: make_guid(0xE0, j as u8, seed),
-            name: format!("p{j}"),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            geom: g,
-        });
+        members.push(MemberMeta::legacy_tail(
+            make_guid(0xE0, j as u8, seed),
+            format!("p{j}"),
+            MemberRole::Parity,
+            MemberState::Ok,
+            g,
+        ));
     }
     ArrayMeta {
+        format_version: ARRAY_META_FORMAT_V1,
+        metadata_mode: MetadataMode::TailAll,
+        parity_scheme: ParityScheme::Native,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("pool-s{seed}-init"),
         granule_size: 4096,
         region_size: 16384,
         members,
         replacements: Vec::new(),
+        lineage: Vec::new(),
     }
+}
+
+/// Compare two `ArrayMeta` documents ignoring the mirror-managed `lineage` ring.
+fn strip_lineage(mut m: ArrayMeta) -> ArrayMeta {
+    m.lineage.clear();
+    m
 }
 
 fn make_devs(seed: u64, n: usize) -> Vec<SimDev> {
@@ -431,9 +444,10 @@ fn multi_seed_config_mirror_chaos() {
                     let expected_doc = seqno_model.get(&adopted).unwrap_or_else(|| {
                         panic!("seed {seed} round {round}: unknown adopted seqno {adopted}")
                     });
+                    assert!(reassembled.current().lineage.len() <= MAX_LINEAGE_ENTRIES);
                     assert_eq!(
-                        &reassembled.current(),
-                        expected_doc,
+                        strip_lineage(reassembled.current()),
+                        strip_lineage(expected_doc.clone()),
                         "seed {seed} round {round}: adopted doc mismatches model for seqno {adopted}"
                     );
 
@@ -485,11 +499,12 @@ fn multi_seed_config_mirror_chaos() {
                         .expect("read_best ok")
                         .expect("active disk must have valid slot");
                         assert_eq!(doc.seqno, adopted);
-                        assert_eq!(&doc.meta, expected_doc);
+                        assert_eq!(strip_lineage(doc.meta), strip_lineage(expected_doc.clone()));
                     }
 
                     committed_seqno = adopted;
-                    expected_next_seqno = adopted + 1;
+                    assert!(mirror.next_seqno() > adopted);
+                    expected_next_seqno = mirror.next_seqno();
                 }
             }
         }
@@ -502,8 +517,8 @@ fn multi_seed_config_mirror_chaos() {
         .unwrap_or_else(|e| panic!("seed {seed}: final read_agree failed: {e}"));
         assert_eq!(final_agree.seqno(), committed_seqno);
         assert_eq!(
-            &final_agree.current(),
-            seqno_model.get(&committed_seqno).unwrap()
+            strip_lineage(final_agree.current()),
+            strip_lineage(seqno_model.get(&committed_seqno).unwrap().clone())
         );
     }
 }
@@ -564,18 +579,22 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     start
                 }
                 _ => {
-                    // Disk 0 gets seqno 3 via skipped seqno 2; disks 1 & 2 stay untouched
+                    // Disk 0 commits seqno 3 via skipped seqno 2; disks 1 & 2 stay untouched
                     // at seqno 1 (slot 1 only, slot 0 blank).
-                    devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+                    devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
                     let _ = drive(&mut ex, async move {
                         m_ref.update(|m| m.array_name = "partial-seq2".into()).await
                     });
+                    mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                    mirror.retain_disks(|i| i == 0);
+                    let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
-                    devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                     let nm = new_meta.clone();
-                    let _ = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await });
+                    let s3 = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await })
+                        .expect("disk 0 commits seqno 3");
+                    assert_eq!(s3, 3);
                     drop(m_rc);
 
                     let p = pairs(&devs);
@@ -642,16 +661,20 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         m_rc
                     }
                     _ => {
-                        devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+                        devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
                         let _ = drive(&mut ex, async move {
                             m_ref.update(|m| m.array_name = "partial-seq2".into()).await
                         });
+                        mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                        mirror.retain_disks(|i| i == 0);
+                        let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
-                        devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                         let nm = new_meta.clone();
-                        let _ = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await });
+                        let s3 = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await })
+                            .expect("disk 0 commits seqno 3");
+                        assert_eq!(s3, 3);
                         drop(m_rc);
 
                         let p = pairs(&devs);
@@ -704,7 +727,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                                 live_slot, 0,
                                 "mode {mode} cut {cut} mask {mask_idx} disk {di}: seqno 3 MUST land in slot 0 (1 - 1)"
                             );
-                            assert_eq!(doc.meta, new_meta);
+                            assert_eq!(strip_lineage(doc.meta), strip_lineage(new_meta.clone()));
                         }
                         other => panic!("unexpected seqno {other}"),
                     }
@@ -790,27 +813,20 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         }
 
         // Advance the minority surviving set a couple more times; leave one live
-        // disk (if >= 2 live) behind by 1 seqno to force real roll-forward work.
+        // disk (if >= 2 live) behind by 1 committed seqno to force real roll-forward work.
         if live.len() >= 2 {
-            devs[live[live.len() - 1]]
-                .push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+            mirror.retain_disks(|i| i + 1 < live.len());
             let m_rc = Rc::new(mirror);
             let m_ref = m_rc.clone();
-            let res = drive(&mut ex, async move {
+            drive(&mut ex, async move {
                 m_ref
                     .update(|m| m.array_name = "torn-live-final".into())
                     .await
-            });
-            assert!(res.is_err());
+            })
+            .expect("commit on live[0..len-1]");
             mirror = Rc::try_unwrap(m_rc).ok().unwrap();
-            devs[live[live.len() - 1]].clear_faults();
         }
-        let expected_seqno = if live.len() >= 2 {
-            // Torn live update wrote seqno+1 to live[0..len-1].
-            mirror.seqno() + 1
-        } else {
-            mirror.seqno()
-        };
+        let expected_seqno = mirror.seqno();
         drop(mirror);
 
         // Snapshot every zombie and arm permanent WRITE+FLUSH TRAPS on ALL zombies.
@@ -1046,7 +1062,7 @@ fn split_brain_partitions_detected_as_diverged() {
     })
     .expect("identical content at equal seqno must agree");
     assert_eq!(agreed.seqno(), 2);
-    assert_eq!(agreed.current(), same_next);
+    assert_eq!(strip_lineage(agreed.current()), strip_lineage(same_next));
 }
 
 // ============================================================================
@@ -1125,7 +1141,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
                 saw_old += 1;
             }
             2 => {
-                assert_eq!(assembled.current(), multi_page_meta);
+                assert_eq!(
+                    strip_lineage(assembled.current()),
+                    strip_lineage(multi_page_meta.clone())
+                );
                 saw_new += 1;
                 if report.torn_adopted {
                     saw_torn_adopted += 1;
@@ -1157,15 +1176,14 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     let setup_torn_state = |run_seed: u64| -> (Vec<SimDev>, SimExecutor) {
         let devs = make_devs(run_seed, 4);
         let mut ex = SimExecutor::from_seed(run_seed);
-        let m = Rc::new(
-            drive(
-                &mut ex,
-                ConfigMirror::format(pairs(&devs), init_meta.clone()),
-            )
-            .unwrap(),
-        );
+        let mut mirror = drive(
+            &mut ex,
+            ConfigMirror::format(pairs(&devs), init_meta.clone()),
+        )
+        .unwrap();
         // Skip seqno 2 by failing disk 0 on write.
         devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+        let m = Rc::new(mirror);
         let m2 = m.clone();
         assert!(
             drive(&mut ex, async move {
@@ -1173,11 +1191,16 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             })
             .is_err()
         );
-        // Write seqno 3 to disk 0, then fail disk 1 so disks 1..4 remain at seqno 1.
-        devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+        mirror = Rc::try_unwrap(m).ok().unwrap();
+        // Commit seqno 3 on disk 0 only so disks 1..4 remain at seqno 1 (sole valid slot 1).
+        mirror.retain_disks(|i| i == 0);
+        let m = Rc::new(mirror);
         let m2 = m.clone();
         let nm = multi_page_meta.clone();
-        assert!(drive(&mut ex, async move { m2.update(|x| *x = nm).await }).is_err());
+        assert_eq!(
+            drive(&mut ex, async move { m2.update(|x| *x = nm).await }).unwrap(),
+            3
+        );
         drop(m);
         for d in &devs {
             d.clear_faults();
@@ -1257,7 +1280,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             3,
             "rf cut {cut}: seqno must never roll back"
         );
-        assert_eq!(final_m.current(), multi_page_meta);
+        assert_eq!(
+            strip_lineage(final_m.current()),
+            strip_lineage(multi_page_meta.clone())
+        );
 
         for (i, d) in devs.iter().enumerate() {
             let dev = d.clone();
@@ -1268,7 +1294,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             .unwrap()
             .unwrap_or_else(|| panic!("rf cut {cut} disk {i}: missing post-assemble"));
             assert_eq!(post.seqno, 3);
-            assert_eq!(post.meta, multi_page_meta);
+            assert_eq!(
+                strip_lineage(post.meta),
+                strip_lineage(multi_page_meta.clone())
+            );
         }
     }
 }

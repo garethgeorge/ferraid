@@ -483,7 +483,7 @@ impl ReplaceJob {
                             mm.guid = spare_guid;
                             mm.state = MemberState::Ok;
                             if role == MemberRole::Parity {
-                                mm.geom = geom;
+                                mm.tail_geom = Some(geom);
                             }
                         }
                         m.replacements.retain(|r| r.new != spare_guid);

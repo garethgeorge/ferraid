@@ -15,10 +15,13 @@ use std::rc::Rc;
 
 use ferraid_common::blockdev::{AlignedBuf, BlockDev};
 use ferraid_common::config_store::{
-    ConfigMirror, ConfigStoreError, SlotDoc, read_best, read_slot, write_next,
+    CommitPhase, ConfigMirror, ConfigStoreError, SlotDoc, read_best, read_slot, write_next,
 };
 use ferraid_common::format::svp::{PAGE_SIZE, PageRole, seal_page};
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ParityScheme,
+};
 use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
@@ -38,28 +41,21 @@ fn guid(seed: u8) -> Guid {
 }
 
 fn base_meta() -> ArrayMeta {
+    let g = MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap();
     ArrayMeta {
+        format_version: ARRAY_META_FORMAT_V1,
+        metadata_mode: MetadataMode::TailAll,
+        parity_scheme: ParityScheme::Native,
         array_guid: guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
         members: vec![
-            MemberMeta {
-                guid: guid(1),
-                name: "d0".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                geom: MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap(),
-            },
-            MemberMeta {
-                guid: guid(2),
-                name: "p0".into(),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                geom: MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap(),
-            },
+            MemberMeta::legacy_tail(guid(1), "d0", MemberRole::Data, MemberState::Ok, g),
+            MemberMeta::legacy_tail(guid(2), "p0", MemberRole::Parity, MemberState::Ok, g),
         ],
         replacements: vec![],
+        lineage: vec![],
     }
 }
 
@@ -422,12 +418,12 @@ fn anchor_probe_roundtrip() {
     // Data-geometry disk.
     let data_dev = SimDev::new(DEV_LEN, substream(master, "anchor-data"));
     let data_geom = geom();
-    let data_anchor = Anchor {
-        array_guid: guid(0xAA),
-        disk_guid: guid(0x11),
-        meta_len: data_geom.meta_len(),
-        role: MemberRole::Data,
-    };
+    let data_anchor = Anchor::v1(
+        guid(0xAA),
+        guid(0x11),
+        data_geom.meta_len(),
+        MemberRole::Data,
+    );
     {
         let d = data_dev.clone();
         run_to(&mut ex, async move {
@@ -454,12 +450,12 @@ fn anchor_probe_roundtrip() {
         },
     )
     .unwrap();
-    let parity_anchor = Anchor {
-        array_guid: guid(0xAA),
-        disk_guid: guid(0x22),
-        meta_len: parity_geom.meta_len(),
-        role: MemberRole::Parity,
-    };
+    let parity_anchor = Anchor::v1(
+        guid(0xAA),
+        guid(0x22),
+        parity_geom.meta_len(),
+        MemberRole::Parity,
+    );
     {
         let d = parity_dev.clone();
         run_to(&mut ex, async move {
@@ -578,7 +574,10 @@ fn update_survives_crash_then_retry() {
             })
             .unwrap_or_else(|e| panic!("k={k}: retry update failed: {e}"))
         };
-        assert_eq!(new_seq, adopted + 1, "k={k}: retry lands at adopted+1");
+        assert!(
+            new_seq > adopted && new_seq <= adopted + 2,
+            "k={k}: retry lands strictly past adopted ({adopted}) without reusing a discarded tentative seqno, got {new_seq}"
+        );
         assert_eq!(mirror.seqno(), new_seq);
 
         for (i, dev) in devs.iter().enumerate() {
@@ -629,24 +628,45 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     assert!(res.is_err(), "edit_B must fail on disk 1");
     devs[1].clear_fault_all(OpKind::Write);
 
-    // Reopen all three disks together: must NEVER return Diverged. edit_B must
-    // have used a strictly higher seqno (>= 3) than edit_A (2), so assembly
-    // cleanly adopts edit_B and rolls disk 1 & disk 2 forward.
+    // Verify edit_B allocated a strictly higher seqno (>= 3) in disk 0's
+    // tentative slot (never reusing edit_A's seqno 2).
+    {
+        let d0 = devs[0].clone();
+        let g = geom();
+        let s0 = run_to(&mut ex, async move {
+            let win = g.config_slot(&d0, 0).unwrap();
+            read_slot(&win, None).await
+        })
+        .expect("read slot 0")
+        .expect("disk 0 slot 0 holds edit-B tentative");
+        assert!(
+            s0.seqno >= 3,
+            "edit_B must allocate seqno >= 3, got {}",
+            s0.seqno
+        );
+        assert_eq!(s0.phase, CommitPhase::Tentative);
+        assert_eq!(s0.meta.array_name, "edit-B");
+    }
+
+    // Reopen all three disks together: must NEVER return Diverged. Under 2PC
+    // Row 2, both edit_A and edit_B aborted in Phase 1 while all members of
+    // seqno 1 are present -> cleanly discards uncommitted tentatives back to
+    // Committed(1) and advances next_seqno past 3.
     let (assembled, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
         async move { ConfigMirror::assemble(set, None).await }
     })
     .expect("reopen after partial edit_A + partial edit_B must not return Diverged");
-    assert!(
-        report.adopted_seqno >= 3,
-        "edit_B must allocate a fresh seqno >= 3, got {}",
-        report.adopted_seqno
-    );
-    assert_eq!(assembled.current().array_name, "edit-B");
+    assert_eq!(report.adopted_seqno, 1);
+    assert!(report.tentative_discarded);
+    assert_eq!(assembled.current().array_name, "tank");
     for (i, dev) in devs.iter().enumerate() {
         let doc = best_of(&mut ex, dev).expect("doc");
-        assert_eq!(doc.seqno, report.adopted_seqno, "disk {i} rolled forward");
-        assert_eq!(doc.meta.array_name, "edit-B", "disk {i} content");
+        assert_eq!(
+            doc.seqno, report.adopted_seqno,
+            "disk {i} at adopted committed seqno"
+        );
+        assert_eq!(doc.meta.array_name, "tank", "disk {i} content");
     }
 
     // Scenario B: partial edit_C writes disk 0 then fails on disk 1; disk 0 is
@@ -752,7 +772,7 @@ fn skipped_seqno_preserves_ab_fallback() {
     // Part 2: crash-point sweep tearing the skipped-seqno commit on disk 1.
     // Disk 1 alone MUST always retain at least one valid config slot (seqno 1
     // or seqno 3), never `NoValidConfig`.
-    for k in 1..=18usize {
+    for k in 1..=26usize {
         let seed = master ^ ((k as u64) << 16);
         let devs = make_disks(seed, 2);
         let mut ex = SimExecutor::from_seed(seed);

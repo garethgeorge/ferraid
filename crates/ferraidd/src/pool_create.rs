@@ -22,7 +22,10 @@ use anyhow::{Context, Result, bail};
 use ferraid_common::blockdev::BlockDev;
 use ferraid_common::file_dev::FileDev;
 use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ParityScheme,
+};
 use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry, probe_anchor};
 
 use crate::member_format::{
@@ -195,21 +198,21 @@ pub fn format_pool(
 
     // The initial mirrored config document.
     let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_V1,
+        metadata_mode: MetadataMode::TailAll,
+        parity_scheme: ParityScheme::Native,
         array_guid,
         array_name: name.to_string(),
         granule_size,
         region_size,
         members: preps
             .iter()
-            .map(|p| MemberMeta {
-                guid: p.guid,
-                name: p.name.clone(),
-                role: p.role,
-                state: MemberState::Ok,
-                geom: p.geom,
+            .map(|p| {
+                MemberMeta::legacy_tail(p.guid, p.name.clone(), p.role, MemberState::Ok, p.geom)
             })
             .collect(),
         replacements: vec![],
+        lineage: vec![],
     };
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated config invalid (bug): {e}"))?;

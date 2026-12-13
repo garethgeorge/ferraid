@@ -358,12 +358,14 @@ pub fn add_data_disks(
     lp.mirror.set_disks(fanout);
     let members: Vec<MemberMeta> = new_disks
         .iter()
-        .map(|d| MemberMeta {
-            guid: d.guid,
-            name: d.name.clone(),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            geom: d.geom,
+        .map(|d| {
+            MemberMeta::legacy_tail(
+                d.guid,
+                d.name.clone(),
+                MemberRole::Data,
+                MemberState::Ok,
+                d.geom,
+            )
         })
         .collect();
     let seqno = smol::block_on(lp.mirror.update(|m| m.members.extend(members.clone())))
@@ -437,7 +439,7 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
             .meta
             .members_of(MemberRole::Data)
             .filter(|m| m.guid != target.guid)
-            .map(|m| m.geom.usable())
+            .map(|m| m.effective_usable())
             .collect();
         let layout = ArrayLayout::new(
             lp.meta.granule_size,

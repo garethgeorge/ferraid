@@ -11,9 +11,13 @@
 pub mod dev;
 pub mod exec;
 pub mod fuzz;
+pub mod host_store;
 pub mod seed;
 pub mod testkit;
 
 pub use dev::{CorruptionRecord, DEFAULT_ATOMIC_UNIT, FaultAction, FaultFires, OpKind, SimDev};
 pub use exec::{RunOutcome, SimExecutor, StepOutcome, TaskId, YieldNow, yield_now};
+pub use host_store::{
+    HostFaultAction, HostFaultFires, HostOpCounts, HostOpKind, HostStoreSnapshot, SimHostStore,
+};
 pub use seed::substream;

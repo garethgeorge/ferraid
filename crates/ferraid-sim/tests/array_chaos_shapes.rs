@@ -32,7 +32,10 @@ use ferraid_common::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
 };
 use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, ReplacementMeta};
+use ferraid_common::meta::{
+    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ParityScheme, ReplacementMeta,
+};
 use ferraid_common::meta_region::{MetaGeometry, MetaParams};
 use ferraid_common::parity::ParityCode;
 use ferraid_sim::testkit::{
@@ -1127,35 +1130,39 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         for i in 0..n_data {
             let guid = coord_guid(seed, 0xD0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
-            members.push(MemberMeta {
+            members.push(MemberMeta::legacy_tail(
                 guid,
-                name: format!("d{i}"),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                geom: data_geoms[i],
-            });
+                format!("d{i}"),
+                MemberRole::Data,
+                MemberState::Ok,
+                data_geoms[i],
+            ));
             init_disk_entries.push((guid, raw_data[i].clone(), data_geoms[i]));
         }
         for j in 0..N_PARITY as usize {
             let guid = coord_guid(seed, 0xE0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
-            members.push(MemberMeta {
+            members.push(MemberMeta::legacy_tail(
                 guid,
-                name: format!("p{j}"),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                geom: parity_geoms[j],
-            });
+                format!("p{j}"),
+                MemberRole::Parity,
+                MemberState::Ok,
+                parity_geoms[j],
+            ));
             init_disk_entries.push((guid, raw_parity[j].clone(), parity_geoms[j]));
         }
 
         let init_meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V1,
+            metadata_mode: MetadataMode::TailAll,
+            parity_scheme: ParityScheme::Native,
             array_guid,
             array_name: format!("race-pool-{seed}"),
             granule_size: GRANULE,
             region_size: REGION,
             members,
             replacements: vec![],
+            lineage: vec![],
         };
         let fmt_pairs: Vec<(SimDev, MetaGeometry)> = init_disk_entries
             .iter()

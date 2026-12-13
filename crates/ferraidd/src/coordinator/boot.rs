@@ -151,7 +151,7 @@ pub(super) fn assemble_core(
     let mut data: Vec<Dev> = Vec::with_capacity(assembly.data.len());
     let mut vdev_names: Vec<String> = Vec::with_capacity(assembly.data.len());
     for md in &assembly.data {
-        let recorded_usable = md.member.geom.usable();
+        let recorded_usable = md.member.effective_usable();
         anyhow::ensure!(
             md.geom.usable() >= recorded_usable,
             "data member {} shrank below its recorded usable size ({} < {})",

@@ -121,12 +121,7 @@ pub async fn write_member_anchor<D: BlockDev>(
 ) -> Result<(), AnchorError> {
     geom.write_anchor(
         dev,
-        &Anchor {
-            array_guid,
-            disk_guid,
-            meta_len: geom.meta_len(),
-            role,
-        },
+        &Anchor::v1(array_guid, disk_guid, geom.meta_len(), role),
     )
     .await
 }

@@ -47,3 +47,13 @@ canary-rebuilding-parity-clear = []
 # (`ConfigStoreError::Diverged`) for proving `ConfigMirror` fuzz coverage is
 # falsifiable.
 canary-config-reuse-seqno = []
+# Skips Phase 1 (`Tentative`) in `ConfigMirror::update_reporting_failed` and
+# writes `Committed` directly. Deliberate 2PC bug for proving Phase-1 vanish +
+# survivor commit + return fuzz coverage is falsifiable.
+canary-2pc-skip-prepare = []
+# Fails a healthy parity disk on `OffArray` intent-log `EIO`. Deliberate bug
+# for proving off-array intent resilience tests are falsifiable.
+canary-offarray-fail-parity-on-intent-eio = []
+# Skips `parity_epoch` bump or validation on degraded R/W boot / intent open.
+# Deliberate bug for proving stale-parity epoch fencing tests are falsifiable.
+canary-stale-parity-epoch = []
