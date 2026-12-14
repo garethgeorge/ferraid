@@ -20,8 +20,8 @@ use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
-    MemberRole, MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
+    MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
@@ -162,10 +162,6 @@ impl CanaryRig {
                     part_uuid: Some(format!("00000000-0000-4000-8000-{seed:08x}000{i}")),
                     gpt_disk_guid: None,
                     hw_ids: vec![format!("ata-CANARY_EPOCH_D{i}")],
-                    fs_sig: Some(FsSignature {
-                        kind: FsKind::Xfs,
-                        uuid: format!("11111111-2222-4333-8444-{seed:08x}000{i}"),
-                    }),
                     file_hint: None,
                 }),
             });
@@ -185,7 +181,6 @@ impl CanaryRig {
                 part_uuid: Some(format!("00000000-0000-4000-8000-{seed:08x}00ff")),
                 gpt_disk_guid: None,
                 hw_ids: vec!["ata-CANARY_EPOCH_P0".into()],
-                fs_sig: None,
                 file_hint: None,
             }),
         });

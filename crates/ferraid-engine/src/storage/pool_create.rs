@@ -28,7 +28,7 @@
 //! `flock` locks for the full formatting duration.
 
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -39,18 +39,18 @@ use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::{ArrayLayout, align_down};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
-    MemberRole, MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
+    MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
     MetaGeometry,
 };
 
-use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::gpt::{
-    self, GptTable, generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, read_gpt,
-    reread_partition_table, write_gpt_layout,
+    self, collect_hw_ids, generate_gpt_uuid, is_block_partition,
+    lookup_kernel_partition_gpt_by_path, plan_append_meta_partition, plan_member_gpt,
+    reread_partition_table, try_read_gpt_any_lbs, write_gpt_layout,
 };
 use crate::storage::host_config::{
     PosixHostConfigStore, resolve_external_meta_dir, store_for_pool, write_meta_dir_link,
@@ -62,7 +62,7 @@ use crate::storage::member_format::{
 };
 use crate::storage::preflight::{
     PreflightOpts, PreflightReport, TargetRole, check_mounts_and_holders, dedup_canonical_devices,
-    format_uuid_be, preflight_check_target, probe_fs_signature,
+    preflight_check_target,
 };
 
 /// How member disks are initialized during `create` or `add`.
@@ -378,14 +378,12 @@ fn format_gpt(
         specs: Vec<gpt::GptPartitionSpec>,
         disk_guid: [u8; 16],
         p1_part_num: u32,
-        p1_start: u64,
         p1_len: u64,
         p2_len: u64,
         p2_geom: MetaGeometry,
         usable_bytes: u64,
         logical_bs: u64,
         dev_len: u64,
-        probe_existing_fs: bool,
     }
 
     let mut data_plans: Vec<DataPlan> = Vec::with_capacity(data.len());
@@ -403,7 +401,6 @@ fn format_gpt(
                 .with_context(|| {
                     format!("plan symmetric GPT for data disk d{i} ({})", path.display())
                 })?;
-                let p1_start = specs[0].start_bytes(rep.logical_bs);
                 let p1_len = specs[0].len_bytes(rep.logical_bs);
                 let p2_len = specs[1].len_bytes(rep.logical_bs);
                 let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
@@ -422,14 +419,12 @@ fn format_gpt(
                     specs,
                     disk_guid: generate_gpt_uuid()?,
                     p1_part_num: 1,
-                    p1_start,
                     p1_len,
                     p2_len,
                     p2_geom,
                     usable_bytes,
                     logical_bs: rep.logical_bs,
                     dev_len: rep.dev_len,
-                    probe_existing_fs: false,
                 });
             }
             DataInitMode::Adopt => {
@@ -491,14 +486,12 @@ fn format_gpt(
                     specs,
                     disk_guid: existing.disk_guid,
                     p1_part_num: p1.part_num,
-                    p1_start,
                     p1_len,
                     p2_len,
                     p2_geom,
                     usable_bytes,
                     logical_bs: tl,
                     dev_len: rep.dev_len,
-                    probe_existing_fs: true,
                 });
             }
             DataInitMode::Raw => unreachable!("validated in validate_create_options"),
@@ -611,17 +604,6 @@ fn format_gpt(
         let p2_len = p2.len_bytes(plan.logical_bs);
         debug_assert_eq!(p2_len, plan.p2_len);
 
-        let fs_sig = if plan.probe_existing_fs {
-            probe_fs_signature_at_offset(
-                &data_locks[i],
-                plan.p1_start,
-                plan.p1_len,
-                plan.logical_bs,
-            )?
-        } else {
-            None
-        };
-
         let fdev = FileDev::open(path, true)
             .with_context(|| format!("open data disk {mname} ({})", path.display()))?;
         let p2_win = WindowedDev::new(fdev, p2_start, p2_len)
@@ -658,7 +640,6 @@ fn format_gpt(
                 part_uuid: Some(p1.part_uuid_str()),
                 gpt_disk_guid: Some(table.disk_guid_str()),
                 hw_ids: Vec::new(),
-                fs_sig,
                 file_hint: None,
             }),
         });
@@ -741,7 +722,6 @@ fn format_gpt(
                 part_uuid: Some(p1.part_uuid_str()),
                 gpt_disk_guid: Some(table.disk_guid_str()),
                 hw_ids: Vec::new(),
-                fs_sig: None,
                 file_hint: None,
             }),
         });
@@ -847,7 +827,7 @@ fn format_external(
 
     let mut data_probes: Vec<ZeroTouchProbe> = Vec::with_capacity(data.len());
     for (i, (path, rep)) in data.iter().zip(data_reports.iter()).enumerate() {
-        let mut probed = probe_zero_touch_disk(
+        let probed = probe_zero_touch_disk(
             path,
             &locks[i],
             rep.dev_len,
@@ -856,9 +836,6 @@ fn format_external(
             probe_mode,
         )
         .with_context(|| format!("inspect data disk d{i} ({})", path.display()))?;
-        if opts.data_init == DataInitMode::Fresh {
-            probed.identity.fs_sig = None;
-        }
         data_probes.push(probed);
     }
 
@@ -869,7 +846,7 @@ fn format_external(
 
     let mut parity_probes: Vec<ZeroTouchProbe> = Vec::with_capacity(parity.len());
     for (j, (path, rep)) in parity.iter().zip(parity_reports.iter()).enumerate() {
-        let mut probed = probe_zero_touch_disk(
+        let probed = probe_zero_touch_disk(
             path,
             &locks[data.len() + j],
             rep.dev_len,
@@ -878,8 +855,6 @@ fn format_external(
             probe_mode,
         )
         .with_context(|| format!("inspect parity disk p{j} ({})", path.display()))?;
-        // Parity payload is overwritten by parity sync; never bind parity by a stale FS signature.
-        probed.identity.fs_sig = None;
         if probed.usable_bytes < parity_cover {
             bail!(
                 "parity disk p{j} ({}) is too small: {} usable bytes < required \
@@ -1116,221 +1091,6 @@ pub(crate) fn open_locked_ro(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// True if `path` is a Linux kernel block partition node (has
-/// `/sys/dev/block/<maj>:<min>/partition`).
-pub(crate) fn is_block_partition(path: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !md.file_type().is_block_device() {
-        return false;
-    }
-    let rdev = md.rdev();
-    let maj = libc::major(rdev);
-    let min = libc::minor(rdev);
-    PathBuf::from(format!("/sys/dev/block/{maj}:{min}/partition")).exists()
-}
-
-/// Read a UEFI GPT table using `logical_bs`, with a 4096 B fallback for
-/// regular `.img` files whose `backing_geometry` defaults to 512 B.
-pub(crate) fn try_read_gpt_any_lbs(
-    file: &File,
-    dev_len: u64,
-    logical_bs: u64,
-    is_block: bool,
-) -> Option<GptTable> {
-    if let Ok(Some(g)) = read_gpt(file, dev_len, logical_bs) {
-        return Some(g);
-    }
-    if !is_block
-        && logical_bs == 512
-        && let Ok(Some(g)) = read_gpt(file, dev_len, 4096)
-    {
-        return Some(g);
-    }
-    None
-}
-
-/// Collect sorted, deduplicated `/dev/disk/by-id/*` basenames resolving to
-/// `path`'s `(major, minor)` (empty for non-block devices).
-pub(crate) fn collect_hw_ids(path: &Path) -> Vec<String> {
-    let Ok(md) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if !md.file_type().is_block_device() {
-        return Vec::new();
-    }
-    let target_rdev = md.rdev();
-    let Ok(entries) = std::fs::read_dir(crate::storage::discovery::DEFAULT_SCAN_DIR) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(canon) = std::fs::canonicalize(entry.path())
-            && let Ok(m) = std::fs::metadata(&canon)
-            && m.file_type().is_block_device()
-            && m.rdev() == target_rdev
-        {
-            ids.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-/// Look up `(part_uuid, gpt_disk_guid)` for a kernel block partition node by
-/// reading its parent disk's GPT via sysfs.
-pub(crate) fn lookup_kernel_partition_guids(path: &Path) -> Option<(String, String)> {
-    let md = std::fs::metadata(path).ok()?;
-    if !md.file_type().is_block_device() {
-        return None;
-    }
-    let rdev = md.rdev();
-    let maj = libc::major(rdev);
-    let min = libc::minor(rdev);
-    let part_num: u32 = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let real_sys = std::fs::canonicalize(format!("/sys/dev/block/{maj}:{min}")).ok()?;
-    let parent_dev = std::fs::read_to_string(real_sys.parent()?.join("dev")).ok()?;
-    let (pmaj, pmin) = parent_dev.trim().split_once(':')?;
-    let uevent = std::fs::read_to_string(format!("/sys/dev/block/{pmaj}:{pmin}/uevent")).ok()?;
-    let devname = uevent
-        .lines()
-        .find_map(|l| l.strip_prefix("DEVNAME="))?
-        .trim();
-    let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
-    let pgeo = backing_geometry(&parent_file).ok()?;
-    let plbs = 1u64 << pgeo.logical_bs_shift;
-    let gpt = read_gpt(&parent_file, pgeo.size_bytes, plbs).ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((part.part_uuid_str(), gpt.disk_guid_str()))
-}
-
-/// Strictly read-only filesystem superblock probe at `[base, base + len)`
-/// inside `file` (handles XFS, ext2/3/4, btrfs, LUKS, ZFS inside a GPT
-/// Partition 1 slice on a whole disk or regular `.img` file).
-pub(crate) fn probe_fs_signature_at_offset(
-    file: &File,
-    base: u64,
-    len: u64,
-    logical_bs: u64,
-) -> Result<Option<FsSignature>> {
-    if base == 0 {
-        return probe_fs_signature(file, len, logical_bs);
-    }
-    let read_rel = |rel: u64, dst: &mut [u8]| -> Result<bool> {
-        let Some(end) = rel.checked_add(dst.len() as u64) else {
-            return Ok(false);
-        };
-        if end > len {
-            return Ok(false);
-        }
-        let Some(abs) = base.checked_add(rel) else {
-            return Ok(false);
-        };
-        file.read_exact_at(dst, abs)
-            .with_context(|| format!("read signature probe @ {abs}"))?;
-        Ok(true)
-    };
-
-    // XFS @ +0 ("XFSB", sb_uuid @ 32..48)
-    let mut xfs = [0u8; 48];
-    if read_rel(0, &mut xfs)? && &xfs[0..4] == b"XFSB" {
-        let uuid: [u8; 16] = xfs[32..48].try_into().unwrap();
-        return Ok(Some(FsSignature {
-            kind: FsKind::Xfs,
-            uuid: format_uuid_be(&uuid),
-        }));
-    }
-    // ext2/3/4 @ +1024 (s_magic @ +56 = 0xEF53 LE, s_uuid @ +104..+120)
-    let mut ext = [0u8; 120];
-    if read_rel(1024, &mut ext)? && u16::from_le_bytes([ext[56], ext[57]]) == 0xEF53 {
-        let uuid: [u8; 16] = ext[104..120].try_into().unwrap();
-        return Ok(Some(FsSignature {
-            kind: FsKind::Ext4,
-            uuid: format_uuid_be(&uuid),
-        }));
-    }
-    // btrfs @ +65536 (fsid @ +32..+48, magic @ +64..+72 = "_BHRfS_M")
-    let mut btrfs = [0u8; 72];
-    if read_rel(65536, &mut btrfs)? && &btrfs[64..72] == b"_BHRfS_M" {
-        let fsid: [u8; 16] = btrfs[32..48].try_into().unwrap();
-        return Ok(Some(FsSignature {
-            kind: FsKind::Btrfs,
-            uuid: format_uuid_be(&fsid),
-        }));
-    }
-    // LUKS @ +0 ("LUKS\xba\xbe", ASCII uuid @ 168..208)
-    let mut luks = [0u8; 6];
-    if read_rel(0, &mut luks)? && &luks == b"LUKS\xba\xbe" {
-        let mut uuid_buf = [0u8; 40];
-        let uuid = if read_rel(168, &mut uuid_buf)? {
-            let nul = uuid_buf.iter().position(|&b| b == 0).unwrap_or(40);
-            std::str::from_utf8(&uuid_buf[..nul])
-                .ok()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        return Ok(Some(FsSignature {
-            kind: FsKind::Luks,
-            uuid,
-        }));
-    }
-    // ZFS uberblock region @ [128 KiB .. 256 KiB)
-    const UBERBLOCK_BASE: u64 = 128 << 10;
-    const UBERBLOCK_REGION_LEN: usize = 128 << 10;
-    const ZFS_UBERBLOCK_MAGIC: u64 = 0x00BA_B10C;
-    if len >= UBERBLOCK_BASE + 32 {
-        let read_len = (len - UBERBLOCK_BASE).min(UBERBLOCK_REGION_LEN as u64) as usize;
-        let mut buf = vec![0u8; read_len];
-        if read_rel(UBERBLOCK_BASE, &mut buf)? {
-            let mut best: Option<(u64, u64)> = None;
-            let mut off = 0usize;
-            while off + 32 <= buf.len() {
-                let m_le = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
-                let m_be = u64::from_be_bytes(buf[off..off + 8].try_into().unwrap());
-                let parsed = if m_le == ZFS_UBERBLOCK_MAGIC {
-                    Some((
-                        u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap()),
-                        u64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap()),
-                    ))
-                } else if m_be == ZFS_UBERBLOCK_MAGIC {
-                    Some((
-                        u64::from_be_bytes(buf[off + 16..off + 24].try_into().unwrap()),
-                        u64::from_be_bytes(buf[off + 24..off + 32].try_into().unwrap()),
-                    ))
-                } else {
-                    None
-                };
-                if let Some((txg, guid_sum)) = parsed
-                    && best.is_none_or(|(best_txg, _)| txg >= best_txg)
-                {
-                    best = Some((txg, guid_sum));
-                }
-                off += 1024;
-            }
-            if let Some((_, guid_sum)) = best {
-                return Ok(Some(FsSignature {
-                    kind: FsKind::Zfs,
-                    uuid: if guid_sum != 0 {
-                        format!("{guid_sum:016x}")
-                    } else {
-                        String::new()
-                    },
-                }));
-            }
-        }
-    }
-
-    Ok(None)
-}
-
 /// Strictly read-only inspection of a zero-touch disk (`Adopt` or `Raw`),
 /// matching `discovery.rs`'s `External` Partition 1 and whole-disk assembly
 /// conventions.
@@ -1365,13 +1125,12 @@ pub(crate) fn probe_zero_touch_disk(
                 part_uuid: None,
                 gpt_disk_guid: None,
                 hw_ids,
-                fs_sig: None,
                 file_hint,
             },
         });
     }
 
-    // 1. Kernel partition node: read parent GPT for PARTUUID/DiskGUID + fs_sig + hw_ids.
+    // 1. Kernel partition node: read parent GPT for PARTUUID/DiskGUID + hw_ids.
     if is_block && is_block_partition(&canon) {
         let usable_bytes = align_down(dev_len, BLOCK_ALIGN as u64);
         ensure!(
@@ -1379,12 +1138,11 @@ pub(crate) fn probe_zero_touch_disk(
             "partition {} ({dev_len} B) is smaller than {BLOCK_ALIGN} B",
             path.display()
         );
-        let (part_uuid, gpt_disk_guid) = match lookup_kernel_partition_guids(&canon) {
-            Some((pu, dg)) => (Some(pu), Some(dg)),
+        let (part_uuid, gpt_disk_guid) = match lookup_kernel_partition_gpt_by_path(&canon) {
+            Some((pu, _tg, dg)) => (Some(pu), Some(dg)),
             None => (None, None),
         };
         let hw_ids = collect_hw_ids(&canon);
-        let fs_sig = probe_fs_signature(file, dev_len, logical_bs)?;
         return Ok(ZeroTouchProbe {
             usable_bytes,
             io_offset: 0,
@@ -1393,7 +1151,6 @@ pub(crate) fn probe_zero_touch_disk(
                 part_uuid,
                 gpt_disk_guid,
                 hw_ids,
-                fs_sig,
                 file_hint: None,
             },
         });
@@ -1420,7 +1177,6 @@ pub(crate) fn probe_zero_touch_disk(
             "adopted GPT disk {} Partition 1 ({p1_len} B) is smaller than {BLOCK_ALIGN} B",
             path.display()
         );
-        let fs_sig = probe_fs_signature_at_offset(file, p1_start, p1_len, tl)?;
         return Ok(ZeroTouchProbe {
             usable_bytes,
             io_offset: 0,
@@ -1429,7 +1185,6 @@ pub(crate) fn probe_zero_touch_disk(
                 part_uuid: Some(p1.part_uuid_str()),
                 gpt_disk_guid: Some(gpt.disk_guid_str()),
                 hw_ids: Vec::new(),
-                fs_sig,
                 file_hint: None,
             },
         });
@@ -1443,7 +1198,6 @@ pub(crate) fn probe_zero_touch_disk(
         path.display()
     );
     let hw_ids = collect_hw_ids(&canon);
-    let fs_sig = probe_fs_signature(file, dev_len, logical_bs)?;
     let file_hint = if !is_block && hw_ids.is_empty() {
         Some(canon.display().to_string())
     } else {
@@ -1457,7 +1211,6 @@ pub(crate) fn probe_zero_touch_disk(
             part_uuid: None,
             gpt_disk_guid: None,
             hw_ids,
-            fs_sig,
             file_hint,
         },
     })
@@ -1466,11 +1219,12 @@ pub(crate) fn probe_zero_touch_disk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::gpt::{GptPartitionSpec, LINUX_FILESYSTEM_TYPE_GUID_BYTES};
+    use crate::storage::gpt::{GptPartitionSpec, LINUX_FILESYSTEM_TYPE_GUID_BYTES, read_gpt};
     use crate::storage::host_config;
     use crate::storage::member_format::{geometry_from_anchor, open_parity_intent};
     use ferraid_core::config_store::ConfigMirror;
     use ferraid_core::meta_region::probe_anchor;
+    use std::os::unix::fs::FileExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1761,16 +1515,19 @@ mod tests {
         df.read_exact_at(&mut p1_bytes_after, p1_start).unwrap();
         assert_eq!(p1_bytes_before, p1_bytes_after);
 
-        // Verify XFS UUID recorded in host config.
+        // Verify GPT Partition 1 identity recorded in host config.
         let cfg_path = pools_dir.join(rep.array_guid.to_hex()).join("config.json");
         let env = host_config::read_verified_config_file(&cfg_path).unwrap();
+        let d0_id = env.meta.members[0].identity.as_ref().unwrap();
         assert_eq!(
-            env.meta.members[0].identity.as_ref().unwrap().fs_sig,
-            Some(FsSignature {
-                kind: FsKind::Xfs,
-                uuid: "10203040-5060-4780-90a0-b0c0d0e0f001".into(),
-            })
+            d0_id.part_uuid.as_deref(),
+            Some(p1.part_uuid_str().as_str())
         );
+        assert_eq!(
+            d0_id.gpt_disk_guid.as_deref(),
+            Some(dgpt.disk_guid_str().as_str())
+        );
+        assert_eq!(d0_id.dev_len_bytes, p1_len);
     }
 
     #[test]

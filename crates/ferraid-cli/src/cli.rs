@@ -229,12 +229,6 @@ pub enum Command {
         /// Permit binding a zero-touch member device larger than recorded.
         #[arg(long)]
         allow_grown_disk: bool,
-        /// Permit Tier 2b binding when a uniquely matched disk's FS signature changed.
-        #[arg(long)]
-        accept_fs_change: bool,
-        /// Permit Tier 4 binding of a suspected cloned disk.
-        #[arg(long)]
-        allow_cloned_disk: bool,
         /// Omit write-intent bitmaps and track clean shutdown via `clean_state.json`.
         #[arg(long)]
         no_intent_bitmap: bool,
@@ -370,12 +364,6 @@ pub enum Command {
         /// Permit binding a zero-touch member device larger than recorded.
         #[arg(long)]
         allow_grown_disk: bool,
-        /// Permit Tier 2b binding when a uniquely matched disk's FS signature changed.
-        #[arg(long)]
-        accept_fs_change: bool,
-        /// Permit Tier 4 binding of a suspected cloned disk.
-        #[arg(long)]
-        allow_cloned_disk: bool,
         /// Omit write-intent bitmaps and track clean shutdown via `clean_state.json`.
         #[arg(long)]
         no_intent_bitmap: bool,
@@ -1065,8 +1053,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             intent_log_dir,
             by_ferraid_dir,
             allow_grown_disk,
-            accept_fs_change,
-            allow_cloned_disk,
             no_intent_bitmap,
             config_backup,
             intent_error_policy,
@@ -1083,8 +1069,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     allow_degraded,
                     read_only,
                     allow_grown_disk,
-                    accept_fs_change,
-                    allow_cloned_disk,
                     no_intent_bitmap,
                     config_backups: config_backup,
                     external_intent_policy: intent_error_policy.into(),
@@ -1182,8 +1166,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             intent_log_dir,
             by_ferraid_dir,
             allow_grown_disk,
-            accept_fs_change,
-            allow_cloned_disk,
             no_intent_bitmap,
             config_backup,
             intent_error_policy,
@@ -1199,8 +1181,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 allow_degraded,
                 read_only,
                 allow_grown_disk,
-                accept_fs_change,
-                allow_cloned_disk,
                 no_intent_bitmap,
                 config_backups: config_backup,
                 external_intent_policy: intent_error_policy.into(),
@@ -1933,6 +1913,10 @@ mod tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-grown"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--accept-fs-change"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-cloned-disk"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "serve", "tank", "--accept-fs-change"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "serve", "tank", "--allow-cloned-disk"]).is_err());
         assert!(
             Cli::try_parse_from(["ferraid", "down", "tank", "--force", "--timeout", "60"]).is_ok()
         );

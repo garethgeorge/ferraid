@@ -186,21 +186,30 @@ pub fn format_uuid_be(bytes: &[u8; 16]) -> String {
     out
 }
 
-fn read_probe_slice(file: &File, dev_len: u64, off: u64, buf: &mut [u8]) -> Result<bool> {
-    let Some(end) = off.checked_add(buf.len() as u64) else {
+fn read_probe_slice(
+    file: &File,
+    base: u64,
+    slice_len: u64,
+    rel: u64,
+    buf: &mut [u8],
+) -> Result<bool> {
+    let Some(end) = rel.checked_add(buf.len() as u64) else {
         return Ok(false);
     };
-    if end > dev_len {
+    if end > slice_len {
         return Ok(false);
     }
-    file.read_exact_at(buf, off)
-        .with_context(|| format!("read signature probe @ {off} ({} B)", buf.len()))?;
+    let Some(abs) = base.checked_add(rel) else {
+        return Ok(false);
+    };
+    file.read_exact_at(buf, abs)
+        .with_context(|| format!("read signature probe @ {abs} ({} B)", buf.len()))?;
     Ok(true)
 }
 
-fn probe_xfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
+fn probe_xfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     let mut sb = [0u8; 48];
-    if !read_probe_slice(file, dev_len, 0, &mut sb)? {
+    if !read_probe_slice(file, base, len, 0, &mut sb)? {
         return Ok(None);
     }
     if &sb[0..4] != b"XFSB" {
@@ -213,12 +222,12 @@ fn probe_xfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_ext(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
+fn probe_ext(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // ext2/3/4 superblock sits at byte offset 1024:
     //   s_magic @ 1024 + 56  = 1080 (0xEF53 LE)
     //   s_uuid  @ 1024 + 104 = 1128..1144 (16 B)
     let mut sb = [0u8; 120];
-    if !read_probe_slice(file, dev_len, 1024, &mut sb)? {
+    if !read_probe_slice(file, base, len, 1024, &mut sb)? {
         return Ok(None);
     }
     if u16::from_le_bytes([sb[56], sb[57]]) != 0xEF53 {
@@ -231,12 +240,12 @@ fn probe_ext(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_btrfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
+fn probe_btrfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // Primary btrfs superblock @ 65536:
     //   fsid  @ 65536 + 32 = 65568..65584 (16 B)
     //   magic @ 65536 + 64 = 65600..65608 ("_BHRfS_M")
     let mut sb = [0u8; 72];
-    if !read_probe_slice(file, dev_len, 65536, &mut sb)? {
+    if !read_probe_slice(file, base, len, 65536, &mut sb)? {
         return Ok(None);
     }
     if &sb[64..72] != b"_BHRfS_M" {
@@ -249,17 +258,17 @@ fn probe_btrfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_luks(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
+fn probe_luks(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // LUKS1 & LUKS2 header: magic "LUKS\xba\xbe" @ 0..6, ASCII uuid[40] @ 168..208.
     let mut magic = [0u8; 6];
-    if !read_probe_slice(file, dev_len, 0, &mut magic)? {
+    if !read_probe_slice(file, base, len, 0, &mut magic)? {
         return Ok(None);
     }
     if &magic != b"LUKS\xba\xbe" {
         return Ok(None);
     }
     let mut uuid_buf = [0u8; 40];
-    let uuid = if read_probe_slice(file, dev_len, 168, &mut uuid_buf)? {
+    let uuid = if read_probe_slice(file, base, len, 168, &mut uuid_buf)? {
         let nul = uuid_buf.iter().position(|&b| b == 0).unwrap_or(40);
         std::str::from_utf8(&uuid_buf[..nul])
             .ok()
@@ -274,7 +283,7 @@ fn probe_luks(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_zfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
+fn probe_zfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // ZFS vdev label 0 places 128 uberblocks across [128 KiB .. 256 KiB) at 1 KiB
     // (or 4 KiB) strides. Magic = 0x00BAB10C (LE or BE) at offset 0 of each slot;
     // ub_txg @ +16, ub_guid_sum @ +24.
@@ -282,13 +291,14 @@ fn probe_zfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     const UBERBLOCK_REGION_LEN: usize = 128 << 10;
     const ZFS_UBERBLOCK_MAGIC: u64 = 0x00BA_B10C;
 
-    if dev_len < UBERBLOCK_BASE + 32 {
+    if len < UBERBLOCK_BASE + 32 {
         return Ok(None);
     }
-    let read_len = (dev_len - UBERBLOCK_BASE).min(UBERBLOCK_REGION_LEN as u64) as usize;
+    let read_len = (len - UBERBLOCK_BASE).min(UBERBLOCK_REGION_LEN as u64) as usize;
     let mut buf = vec![0u8; read_len];
-    file.read_exact_at(&mut buf, UBERBLOCK_BASE)
-        .context("read ZFS uberblock region")?;
+    if !read_probe_slice(file, base, len, UBERBLOCK_BASE, &mut buf)? {
+        return Ok(None);
+    }
 
     let mut best: Option<(u64, u64)> = None; // (txg, guid_sum)
     let mut off = 0usize;
@@ -324,9 +334,12 @@ fn probe_zfs(file: &File, dev_len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
+type FsProbeFn = fn(&File, u64, u64) -> Result<Option<FsSignature>>;
+const FS_PROBES: [FsProbeFn; 5] = [probe_xfs, probe_ext, probe_btrfs, probe_luks, probe_zfs];
+
 fn probe_mbr(file: &File, dev_len: u64) -> Result<Option<bool>> {
     let mut mbr = [0u8; 512];
-    if !read_probe_slice(file, dev_len, 0, &mut mbr)? {
+    if !read_probe_slice(file, 0, dev_len, 0, &mut mbr)? {
         return Ok(None);
     }
     if mbr[510] != 0x55 || mbr[511] != 0xAA {
@@ -346,10 +359,10 @@ fn probe_gpt_raw_presence(file: &File, dev_len: u64, logical_bs: u64) -> Result<
     }
 
     let mut sig = [0u8; 8];
-    let primary = read_probe_slice(file, dev_len, logical_bs, &mut sig)? && sig == GPT_SIGNATURE;
+    let primary = read_probe_slice(file, 0, dev_len, logical_bs, &mut sig)? && sig == GPT_SIGNATURE;
     let backup_off = (total_lbas - 1) * logical_bs;
     let backup = backup_off != logical_bs
-        && read_probe_slice(file, dev_len, backup_off, &mut sig)?
+        && read_probe_slice(file, 0, dev_len, backup_off, &mut sig)?
         && sig == GPT_SIGNATURE;
     Ok((primary, backup))
 }
@@ -357,12 +370,12 @@ fn probe_gpt_raw_presence(file: &File, dev_len: u64, logical_bs: u64) -> Result<
 fn probe_lvm2(file: &File, dev_len: u64) -> Result<bool> {
     // Primary LVM2 PV label sits at sector 1 (offset 512) with "LABELONE".
     let mut hdr = [0u8; 32];
-    if read_probe_slice(file, dev_len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
+    if read_probe_slice(file, 0, dev_len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
         return Ok(true);
     }
     // LVM2 also permits label placement in sectors 0, 2, or 3 with type "LVM2 001".
     for sector in [0u64, 2, 3] {
-        if read_probe_slice(file, dev_len, sector * 512, &mut hdr)?
+        if read_probe_slice(file, 0, dev_len, sector * 512, &mut hdr)?
             && &hdr[0..8] == b"LABELONE"
             && &hdr[24..32] == b"LVM2 001"
         {
@@ -377,13 +390,13 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
 
     // mdadm v1.2 superblock @ 4096.
     let mut sb = [0u8; 8];
-    if read_probe_slice(file, dev_len, 4096, &mut sb)?
+    if read_probe_slice(file, 0, dev_len, 4096, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
     {
         return Ok(Some(4096));
     }
     // mdadm v1.1 superblock @ 0 (also require major_version == 1 to avoid false hits).
-    if read_probe_slice(file, dev_len, 0, &mut sb)?
+    if read_probe_slice(file, 0, dev_len, 0, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
         && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
     {
@@ -393,7 +406,7 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
     if dev_len >= 16384 {
         let tail_off = align_down(dev_len - 8192, 4096);
         if tail_off != 4096
-            && read_probe_slice(file, dev_len, tail_off, &mut sb)?
+            && read_probe_slice(file, 0, dev_len, tail_off, &mut sb)?
             && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
             && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
         {
@@ -404,28 +417,28 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
 }
 
 /// Strictly read-only filesystem superblock probe (XFS, ext2/3/4, btrfs, LUKS,
-/// ZFS), reusable by `discovery.rs` for [`ferraid_core::meta::DataDiskIdentity::fs_sig`].
+/// ZFS) within the byte slice `[base, base + len)` of `file`.
+pub fn probe_fs_signature_at_offset(
+    file: &File,
+    base: u64,
+    len: u64,
+) -> Result<Option<FsSignature>> {
+    for probe in FS_PROBES {
+        if let Some(sig) = probe(file, base, len)? {
+            return Ok(Some(sig));
+        }
+    }
+    Ok(None)
+}
+
+/// Strictly read-only filesystem superblock probe (XFS, ext2/3/4, btrfs, LUKS,
+/// ZFS) starting at byte 0 of `file`.
 pub fn probe_fs_signature(
     file: &File,
     dev_len: u64,
     _logical_bs: u64,
 ) -> Result<Option<FsSignature>> {
-    if let Some(sig) = probe_xfs(file, dev_len)? {
-        return Ok(Some(sig));
-    }
-    if let Some(sig) = probe_ext(file, dev_len)? {
-        return Ok(Some(sig));
-    }
-    if let Some(sig) = probe_btrfs(file, dev_len)? {
-        return Ok(Some(sig));
-    }
-    if let Some(sig) = probe_luks(file, dev_len)? {
-        return Ok(Some(sig));
-    }
-    if let Some(sig) = probe_zfs(file, dev_len)? {
-        return Ok(Some(sig));
-    }
-    Ok(None)
+    probe_fs_signature_at_offset(file, 0, dev_len)
 }
 
 /// Strictly read-only signature probe across fixed small offsets.
@@ -501,20 +514,10 @@ pub fn probe_foreign_signatures(
     }
 
     // 4. Filesystems & crypto containers (XFS, ext2/3/4, btrfs, LUKS, ZFS).
-    if let Some(fs) = probe_xfs(file, dev_len)? {
-        sigs.push(ForeignSignature::Filesystem(fs));
-    }
-    if let Some(fs) = probe_ext(file, dev_len)? {
-        sigs.push(ForeignSignature::Filesystem(fs));
-    }
-    if let Some(fs) = probe_btrfs(file, dev_len)? {
-        sigs.push(ForeignSignature::Filesystem(fs));
-    }
-    if let Some(fs) = probe_luks(file, dev_len)? {
-        sigs.push(ForeignSignature::Filesystem(fs));
-    }
-    if let Some(fs) = probe_zfs(file, dev_len)? {
-        sigs.push(ForeignSignature::Filesystem(fs));
+    for probe in FS_PROBES {
+        if let Some(fs) = probe(file, 0, dev_len)? {
+            sigs.push(ForeignSignature::Filesystem(fs));
+        }
     }
 
     // 5. LVM2 PV & mdadm superblocks.
@@ -1081,7 +1084,10 @@ pub fn preflight_check_target(
 
     // 3. Strictly read-only signature & filesystem probe.
     let signatures = probe_foreign_signatures(&file, dev_len, logical_bs)?;
-    let fs_sig = probe_fs_signature(&file, dev_len, logical_bs)?;
+    let fs_sig = signatures.iter().find_map(|s| match s {
+        ForeignSignature::Filesystem(fs) => Some(fs.clone()),
+        _ => None,
+    });
 
     // 4. Enforce role x signature safety matrix.
     let action = evaluate_policy(path, role, opts, &signatures)?;
@@ -1248,6 +1254,24 @@ mod tests {
             assert_eq!(fs.uuid, "deadbeefcafe0123");
             let sigs = probe_foreign_signatures(&tmp.file, 512 << 10, 512).unwrap();
             assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
+        }
+
+        // Offset probe (`probe_fs_signature_at_offset`) @ 1 MiB slice base.
+        {
+            let base = 1u64 << 20;
+            let slice_len = 512u64 << 10;
+            let tmp = TmpFile::new("xfs_off", base + slice_len);
+            tmp.file.write_all_at(b"XFSB", base).unwrap();
+            tmp.file.write_all_at(&uuid_raw, base + 32).unwrap();
+            assert_eq!(
+                probe_fs_signature(&tmp.file, base + slice_len, 512).unwrap(),
+                None
+            );
+            let fs = probe_fs_signature_at_offset(&tmp.file, base, slice_len)
+                .unwrap()
+                .expect("offset xfs detected");
+            assert_eq!(fs.kind, FsKind::Xfs);
+            assert_eq!(fs.uuid, uuid_str);
         }
     }
 

@@ -43,8 +43,8 @@ use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
-    MemberRole, MemberState, MetaError, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
+    MemberState, MetaError, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_core::parity::ParityCode;
@@ -102,10 +102,6 @@ fn make_identity(tag: &str, len: u64) -> DataDiskIdentity {
         part_uuid: Some(format!("00000000-0000-4000-8000-{tag:0>12}")),
         gpt_disk_guid: None,
         hw_ids: vec![format!("ata-SIM_EPOCH_{tag}")],
-        fs_sig: Some(FsSignature {
-            kind: FsKind::Xfs,
-            uuid: format!("11111111-2222-4333-8444-{tag:0>12}"),
-        }),
         file_hint: None,
     }
 }

@@ -16,8 +16,8 @@
 //!   `PosixHostConfigStore` + `mirrors.conf` from surviving Partition 2
 //!   replicas (even if all parity disks and `/var/lib/ferraid` were lost!) and
 //!   bumps all parity epochs by default unless `--trust-existing-parity` is given.
-//! - `rebind_disks` / `refresh_identity` — rebind or refresh changed
-//!   `DataDiskIdentity` fields for stopped `External` pools.
+//! - `rebind_disks` — explicitly rebind `DataDiskIdentity` fields for stopped
+//!   `External` pools.
 //!
 //! All offline verbs run only while no daemon serves the pool (synchronous
 //! [`FileDev`] IO driven with `smol::block_on`) and strictly preserve the
@@ -45,28 +45,29 @@ use ferraid_core::meta_region::{
 
 use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::discovery::identity_bind::{
-    BindPolicy, BindTier, CandidateDevice, bind_array_members, pair_member_meta_partition,
+    BindPolicy, CandidateDevice, bind_array_members, pair_member_meta_partition,
 };
 use crate::storage::discovery::{
     DEFAULT_PARTTYPEUUID_DIR, PoolLocality, ScanDirs, classify_pool_locality, scan_candidates_in,
     scan_gpt_meta_fast_path,
 };
 use crate::storage::gpt::{
-    GptPartitionSpec, generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, read_gpt,
-    reread_partition_table, write_gpt_layout,
+    GptPartitionSpec, collect_hw_ids, generate_gpt_uuid, is_block_partition,
+    lookup_kernel_partition_gpt, lookup_kernel_partition_gpt_by_path, plan_append_meta_partition,
+    plan_member_gpt, reread_partition_table, resolve_parent_dev_num, try_read_gpt_any_lbs,
+    write_gpt_layout,
 };
 use crate::storage::host_config::{
-    CLEAN_STATE_FILENAME, PosixHostConfigStore, host_pools_dir, resolve_intent_log_dir,
-    scan_host_configs, store_for_pool, write_mirrors_conf,
+    CLEAN_STATE_FILENAME, PosixHostConfigStore, find_host_pool, host_pools_dir,
+    matches_pool_selector, matches_pool_selector_hex, resolve_intent_log_dir, scan_host_configs,
+    store_for_pool, write_mirrors_conf,
 };
 use crate::storage::member_format::{
     data_meta_geometry, ensure_external_intent_file, external_intent_path, format_parity_intent,
     generate_guid, geometry_from_anchor, intent_params_with_epoch, write_member_anchor_v2,
 };
 use crate::storage::pool_create::{
-    DataInitMode, best_effort_udevadm_settle, collect_hw_ids, is_block_partition,
-    lookup_kernel_partition_guids, open_locked_ro, open_locked_rw, probe_fs_signature_at_offset,
-    probe_zero_touch_disk, try_read_gpt_any_lbs,
+    DataInitMode, best_effort_udevadm_settle, open_locked_ro, open_locked_rw, probe_zero_touch_disk,
 };
 use crate::storage::preflight::{
     PreflightOpts, TargetRole, check_mounts_and_holders, dedup_canonical_devices,
@@ -168,45 +169,6 @@ fn dev_key_for(md: &std::fs::Metadata) -> Option<(DevKey, (u32, u32), bool)> {
     } else {
         None
     }
-}
-
-fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
-    let sys_node = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
-    if !sys_node.join("partition").exists() {
-        return None;
-    }
-    let real_sys = std::fs::canonicalize(&sys_node).unwrap_or(sys_node);
-    let raw = std::fs::read_to_string(real_sys.parent()?.join("dev")).ok()?;
-    let (pmaj, pmin) = raw.trim().split_once(':')?;
-    Some((pmaj.parse().ok()?, pmin.parse().ok()?))
-}
-
-fn lookup_kernel_part_type_and_guids(
-    maj: u32,
-    min: u32,
-    parent: (u32, u32),
-) -> Option<(String, String, String)> {
-    let part_num: u32 = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let uevent =
-        std::fs::read_to_string(format!("/sys/dev/block/{}:{}/uevent", parent.0, parent.1)).ok()?;
-    let devname = uevent
-        .lines()
-        .find_map(|l| l.strip_prefix("DEVNAME="))?
-        .trim();
-    let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
-    let pgeo = backing_geometry(&parent_file).ok()?;
-    let plbs = 1u64 << pgeo.logical_bs_shift;
-    let gpt = read_gpt(&parent_file, pgeo.size_bytes, plbs).ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((
-        part.part_uuid_str(),
-        part.type_guid_str(),
-        gpt.disk_guid_str(),
-    ))
 }
 
 struct OfflineCandidateSource {
@@ -322,8 +284,7 @@ fn inspect_offline_devices(
         };
         let (part_uuid, gpt_type_guid, gpt_disk_guid) = if is_block
             && let Some(parent) = parent_dev_num
-            && let Some((pu, tg, dg)) =
-                lookup_kernel_part_type_and_guids(dev_num.0, dev_num.1, parent)
+            && let Some((pu, tg, dg)) = lookup_kernel_partition_gpt(dev_num.0, dev_num.1, parent)
         {
             (Some(pu), Some(tg), Some(dg))
         } else {
@@ -340,9 +301,6 @@ fn inspect_offline_devices(
             Err(_) if ignore_unreadable => continue,
             Err(e) => bail!("probe {}: {e}", canon.display()),
         };
-        let fs_sig = probe_fs_signature_at_offset(&file, 0, dev_len, logical_bs)
-            .ok()
-            .flatten();
 
         if let Some(anchor) = direct_anchor
             && anchor.is_dedicated_partition()
@@ -367,7 +325,6 @@ fn inspect_offline_devices(
                 gpt_disk_guid,
                 gpt_type_guid,
                 hw_ids,
-                fs_sig,
                 anchor: Some(anchor),
             };
             anchored.push(OfflineAnchorReplica {
@@ -446,7 +403,6 @@ fn inspect_offline_devices(
                             gpt_disk_guid: Some(disk_guid_str.clone()),
                             gpt_type_guid: Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase()),
                             hw_ids: Vec::new(),
-                            fs_sig: None,
                             anchor: Some(anchor),
                         };
                         anchored.push(OfflineAnchorReplica {
@@ -482,7 +438,6 @@ fn inspect_offline_devices(
                     gpt_disk_guid: Some(disk_guid_str.clone()),
                     gpt_type_guid: None,
                     hw_ids,
-                    fs_sig,
                     anchor: None,
                 },
                 slice_offset: 0,
@@ -498,9 +453,6 @@ fn inspect_offline_devices(
                     if p_end > dev_len {
                         continue;
                     }
-                    let p_fs = probe_fs_signature_at_offset(&file, p_start, p_len, lbs)
-                        .ok()
-                        .flatten();
                     sources.push(OfflineCandidateSource {
                         key,
                         cand: CandidateDevice {
@@ -512,7 +464,6 @@ fn inspect_offline_devices(
                             gpt_disk_guid: Some(disk_guid_str.clone()),
                             gpt_type_guid: Some(part.type_guid_str()),
                             hw_ids: Vec::new(),
-                            fs_sig: p_fs,
                             anchor: None,
                         },
                         slice_offset: p_start,
@@ -535,7 +486,6 @@ fn inspect_offline_devices(
                 gpt_disk_guid,
                 gpt_type_guid,
                 hw_ids,
-                fs_sig,
                 anchor: None,
             },
             slice_offset: 0,
@@ -590,17 +540,6 @@ fn select_offline_gpt_payload<'a>(
         .or_else(|| (parts.len() == 1).then(|| &parts[0]))
 }
 
-fn matches_pool_spec(meta: &ArrayMeta, spec: &str) -> bool {
-    if meta.array_name == spec || meta.array_guid.to_hex().eq_ignore_ascii_case(spec) {
-        return true;
-    }
-    let lower = spec.to_ascii_lowercase();
-    lower.len() >= 8
-        && lower.len() <= 64
-        && lower.bytes().all(|b| b.is_ascii_hexdigit())
-        && meta.array_guid.to_hex().starts_with(&lower)
-}
-
 fn scan_default_system_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let dirs = ScanDirs::default();
@@ -646,12 +585,10 @@ fn open_pool_internal(
     // Gpt pool and try fast-path scanning for its Partition 2 replicas.
     if devices.is_empty() {
         let host_configs = scan_host_configs(&host_base);
-        let matching: Vec<_> = host_configs
-            .iter()
-            .filter(|(_, env)| matches_pool_spec(&env.meta, pool))
-            .collect();
-        if matching.len() == 1 && matching[0].1.meta.metadata_mode == MetadataMode::Gpt {
-            let target_guid = matching[0].1.meta.array_guid;
+        if let Ok(Some(env)) = find_host_pool(&host_configs, pool)
+            && env.meta.metadata_mode == MetadataMode::Gpt
+        {
+            let target_guid = env.meta.array_guid;
             let ptype_dir = Path::new(DEFAULT_PARTTYPEUUID_DIR);
             if ptype_dir.is_dir()
                 && let Ok(cands) = scan_gpt_meta_fast_path(ptype_dir)
@@ -698,13 +635,9 @@ fn open_pool_internal(
         );
     }
 
-    let matches: Vec<_> = host_configs
-        .iter()
-        .filter(|(_, env)| matches_pool_spec(&env.meta, pool))
-        .collect();
-    let chosen = match matches.len() {
-        1 => &matches[0].1,
-        0 => {
+    let chosen = match find_host_pool(&host_configs, pool)? {
+        Some(env) => env,
+        None => {
             let avail: Vec<String> = host_configs
                 .iter()
                 .map(|(_, e)| {
@@ -721,10 +654,6 @@ fn open_pool_internal(
                 avail.join(", ")
             );
         }
-        n => bail!(
-            "pool spec '{pool}' is ambiguous ({n} local host configs match); \
-             pass the full 64-hex pool GUID"
-        ),
     };
 
     let array_guid = chosen.meta.array_guid;
@@ -834,7 +763,7 @@ fn open_gpt_pool(
     let meta = mirror.current();
     let seqno = mirror.seqno();
 
-    if !matches_pool_spec(&meta, pool) {
+    if !matches_pool_selector(pool, &meta.array_name, &meta.array_guid) {
         bail!(
             "the given devices belong to pool '{}', not '{pool}'",
             meta.array_name
@@ -987,7 +916,10 @@ fn bind_offline_zero_touch_disks(
             member.io_offset
         } else if let Some((p1_start, p1_len)) = src.gpt_p1
             && p1_len >= member.effective_usable()
-            && src.cand.fs_sig.is_none()
+            && member
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.gpt_disk_guid.is_some())
         {
             p1_start
         } else {
@@ -1291,13 +1223,11 @@ pub fn add_data_disks_with_options(
                 specs: Vec<GptPartitionSpec>,
                 disk_guid: [u8; 16],
                 p1_part_num: u32,
-                p1_start: u64,
                 p1_len: u64,
                 p2_geom: MetaGeometry,
                 usable_bytes: u64,
                 logical_bs: u64,
                 dev_len: u64,
-                probe_existing_fs: bool,
             }
 
             let mut plans = Vec::with_capacity(new_data.len());
@@ -1313,7 +1243,6 @@ pub fn add_data_disks_with_options(
                             MEMBER_META_TAIL_BYTES,
                         )
                         .with_context(|| format!("plan symmetric GPT for {}", path.display()))?;
-                        let p1_start = specs[0].start_bytes(rep.logical_bs);
                         let p1_len = specs[0].len_bytes(rep.logical_bs);
                         let p2_len = specs[1].len_bytes(rep.logical_bs);
                         let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
@@ -1332,13 +1261,11 @@ pub fn add_data_disks_with_options(
                             specs,
                             disk_guid: generate_gpt_uuid()?,
                             p1_part_num: 1,
-                            p1_start,
                             p1_len,
                             p2_geom,
                             usable_bytes,
                             logical_bs: rep.logical_bs,
                             dev_len: rep.dev_len,
-                            probe_existing_fs: false,
                         });
                     }
                     DataInitMode::Adopt => {
@@ -1361,7 +1288,6 @@ pub fn add_data_disks_with_options(
                                 path.display()
                             )
                         })?;
-                        let p1_start = p1.start_bytes(tl);
                         let p1_len = p1.len_bytes(tl);
                         let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
                         ensure!(
@@ -1392,13 +1318,11 @@ pub fn add_data_disks_with_options(
                             specs,
                             disk_guid: existing.disk_guid,
                             p1_part_num: p1.part_num,
-                            p1_start,
                             p1_len,
                             p2_geom,
                             usable_bytes,
                             logical_bs: tl,
                             dev_len: rep.dev_len,
-                            probe_existing_fs: true,
                         });
                     }
                     DataInitMode::Raw => unreachable!("rejected above"),
@@ -1466,17 +1390,6 @@ pub fn add_data_disks_with_options(
                 let p2_start = p2.start_bytes(plan.logical_bs);
                 let p2_len = p2.len_bytes(plan.logical_bs);
 
-                let fs_sig = if plan.probe_existing_fs {
-                    probe_fs_signature_at_offset(
-                        &new_locks[idx],
-                        plan.p1_start,
-                        plan.p1_len,
-                        plan.logical_bs,
-                    )?
-                } else {
-                    None
-                };
-
                 let fdev = FileDev::open(path, true)
                     .with_context(|| format!("open {}", path.display()))?;
                 let p2_win = WindowedDev::new(fdev, p2_start, p2_len)
@@ -1507,7 +1420,6 @@ pub fn add_data_disks_with_options(
                         part_uuid: Some(p1.part_uuid_str()),
                         gpt_disk_guid: Some(tbl.disk_guid_str()),
                         hw_ids: Vec::new(),
-                        fs_sig,
                         file_hint: None,
                     }),
                 });
@@ -1548,7 +1460,7 @@ pub fn add_data_disks_with_options(
 
             let mut probes = Vec::with_capacity(new_data.len());
             for (idx, (path, rep)) in new_data.iter().zip(pf_reports.iter()).enumerate() {
-                let mut probed = probe_zero_touch_disk(
+                let probed = probe_zero_touch_disk(
                     path,
                     &new_locks[idx],
                     rep.dev_len,
@@ -1556,9 +1468,6 @@ pub fn add_data_disks_with_options(
                     rep.is_block_device,
                     probe_mode,
                 )?;
-                if opts.data_init == DataInitMode::Fresh {
-                    probed.identity.fs_sig = None;
-                }
                 probes.push(probed);
             }
 
@@ -1869,7 +1778,7 @@ pub fn import_pool(
         match best_meta {
             Some((_, meta)) => {
                 available.push(format!("{} ({}…)", meta.array_name, &guid.to_hex()[..12]));
-                if matches_pool_spec(&meta, pool) {
+                if matches_pool_selector(pool, &meta.array_name, &meta.array_guid) {
                     matched.push((guid, meta, reps));
                 }
             }
@@ -2027,11 +1936,7 @@ pub fn rebind_disks_with_devices(
         pool,
         member_devices,
         host_config_dir,
-        BindPolicy {
-            allow_grown: true,
-            accept_fs_change: true,
-            allow_cloned_disk: true,
-        },
+        BindPolicy { allow_grown: true },
         true,
     )?;
 
@@ -2155,8 +2060,8 @@ fn probe_rebind_identity(
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let hw_ids = collect_hw_ids(&canon);
     let (part_uuid, gpt_disk_guid) = if is_block && is_block_partition(&canon) {
-        match lookup_kernel_partition_guids(&canon) {
-            Some((pu, dg)) => (Some(pu), Some(dg)),
+        match lookup_kernel_partition_gpt_by_path(&canon) {
+            Some((pu, _tg, dg)) => (Some(pu), Some(dg)),
             None => (None, None),
         }
     } else if let Some(gpt) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block) {
@@ -2164,14 +2069,6 @@ fn probe_rebind_identity(
     } else {
         (None, None)
     };
-    let fs_sig = probe_fs_signature_at_offset(
-        file,
-        member.io_offset,
-        member
-            .effective_usable()
-            .min(dev_len.saturating_sub(member.io_offset)),
-        logical_bs,
-    )?;
     let file_hint =
         if !is_block && part_uuid.is_none() && gpt_disk_guid.is_none() && hw_ids.is_empty() {
             Some(canon.display().to_string())
@@ -2183,126 +2080,7 @@ fn probe_rebind_identity(
         part_uuid,
         gpt_disk_guid,
         hw_ids,
-        fs_sig,
         file_hint,
-    })
-}
-
-// ---- Offline `refresh-id` (External mode) ----------------------------------
-
-/// Summary of [`refresh_identity`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefreshReport {
-    pub array_name: String,
-    pub array_guid: Guid,
-    pub seqno: u64,
-    pub committed: bool,
-    pub refreshed: Vec<(String, Guid, BindTier, PathBuf)>,
-}
-
-/// Bind `devices` (or scanned system candidates when `devices` is empty) with
-/// permissive refresh policy (`accept_fs_change`, `allow_cloned_disk`,
-/// `allow_grown`), apply [`MemberBinding::apply_refresh`] to every member whose
-/// `DataDiskIdentity` changed, and commit `S+1` via `ConfigMirror`.
-pub fn refresh_identity(
-    pool: &str,
-    devices: &[PathBuf],
-    host_config_dir: Option<&Path>,
-) -> Result<RefreshReport> {
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it before refresh-id",
-            sock.display()
-        );
-    }
-
-    let policy = BindPolicy {
-        allow_grown: true,
-        accept_fs_change: true,
-        allow_cloned_disk: true,
-    };
-
-    let lp = open_pool_internal(pool, devices, host_config_dir, policy, true)?;
-    if let Some(sock) = pool_daemon_running(&lp.meta.array_name, &[]) {
-        bail!(
-            "pool '{}' is currently running (control socket {}); stop it before refresh-id",
-            lp.meta.array_name,
-            sock.display()
-        );
-    }
-
-    ensure!(
-        lp.meta.metadata_mode == MetadataMode::External,
-        "refresh-id is only needed for --mode external pools; --mode gpt pools bind every member \
-         directly by its Partition 2 anchor"
-    );
-
-    let candidate_paths: Vec<PathBuf> = if devices.is_empty() {
-        scan_default_system_paths()
-    } else {
-        devices.to_vec()
-    };
-    let (sources, _) = inspect_offline_devices(&candidate_paths, devices.is_empty())?;
-    let bind_cands: Vec<CandidateDevice> = sources
-        .into_iter()
-        .filter(|s| !s.cand.anchor.is_some_and(|a| a.is_dedicated_partition()))
-        .map(|s| s.cand)
-        .collect();
-
-    let bind_res = bind_array_members(&lp.meta, &bind_cands, policy);
-    if !bind_res.is_ok() {
-        let msg = bind_res
-            .errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        bail!(
-            "identity refresh binding failed for pool '{}': {msg}",
-            lp.meta.array_name
-        );
-    }
-
-    let mut changed_bindings = Vec::new();
-    for b in &bind_res.bindings {
-        if let Some(mm) = lp.meta.member(b.member_guid)
-            && let Some(mut id_copy) = mm.identity.clone()
-            && b.apply_refresh(&mut id_copy)
-        {
-            changed_bindings.push(b.clone());
-        }
-    }
-
-    if changed_bindings.is_empty() {
-        return Ok(RefreshReport {
-            array_name: lp.meta.array_name,
-            array_guid: lp.meta.array_guid,
-            seqno: lp.seqno,
-            committed: false,
-            refreshed: Vec::new(),
-        });
-    }
-
-    let seqno = smol::block_on(lp.mirror.update(|m| {
-        for b in &changed_bindings {
-            if let Some(mm) = m.members.iter_mut().find(|x| x.guid == b.member_guid)
-                && let Some(ref mut id) = mm.identity
-            {
-                b.apply_refresh(id);
-            }
-        }
-    }))
-    .map_err(|e| anyhow::anyhow!("commit refreshed member identities: {e}"))?;
-
-    Ok(RefreshReport {
-        array_name: lp.meta.array_name,
-        array_guid: lp.meta.array_guid,
-        seqno,
-        committed: true,
-        refreshed: changed_bindings
-            .into_iter()
-            .map(|b| (b.member_name, b.member_guid, b.tier, b.candidate.path))
-            .collect(),
     })
 }
 
@@ -2572,9 +2350,6 @@ pub fn wipe_devices_for_pool(
 
     let host_base = host_pools_dir(host_config_dir);
     let host_configs = scan_host_configs(&host_base);
-    let q_lower = confirm_pool.to_ascii_lowercase();
-    let is_hex_prefix =
-        confirm_pool.len() >= 4 && confirm_pool.bytes().all(|b| b.is_ascii_hexdigit());
 
     let mut matched_guid: Option<Guid> = None;
     let mut matched_name: Option<String> = None;
@@ -2594,10 +2369,8 @@ pub fn wipe_devices_for_pool(
             pool_name = Some(doc.meta.array_name);
         }
 
-        let name_matches = pool_name.as_deref() == Some(confirm_pool);
-        let guid_matches = g_hex == q_lower || (is_hex_prefix && g_hex.starts_with(&q_lower));
         ensure!(
-            name_matches || guid_matches,
+            matches_pool_selector(confirm_pool, pool_name.as_deref().unwrap_or(""), &g),
             "device {} belongs to pool '{}' (guid {}), which does not match --confirm-pool '{}'",
             rep.path.display(),
             pool_name.as_deref().unwrap_or("<unknown>"),
@@ -2663,13 +2436,8 @@ pub fn wipe_devices_for_pool(
 pub fn pool_daemon_running_in(pool: &str, run_dir: &Path, extra: &[&Path]) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = extra.iter().map(|p| p.to_path_buf()).collect();
     if let Ok(live_entries) = crate::storage::pool_lock::scan_runtime_pools(run_dir) {
-        let q_lower = pool.to_ascii_lowercase();
-        let is_hex_prefix = pool.len() >= 4 && pool.bytes().all(|b| b.is_ascii_hexdigit());
         for (dir, meta) in live_entries {
-            if meta.pool_name == pool
-                || meta.pool_guid.eq_ignore_ascii_case(pool)
-                || (is_hex_prefix && meta.pool_guid.to_ascii_lowercase().starts_with(&q_lower))
-            {
+            if matches_pool_selector_hex(pool, &meta.pool_name, &meta.pool_guid) {
                 candidates.push(dir.join(crate::storage::pool_lock::POOL_SOCK_FILENAME));
             }
         }
@@ -2697,11 +2465,10 @@ pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES;
+    use crate::storage::gpt::{LINUX_FILESYSTEM_TYPE_GUID_BYTES, read_gpt};
     use crate::storage::member_format::open_parity_intent;
     use crate::storage::pool_create::{CreateOptions, format_pool_with_options};
     use ferraid_core::config_store::read_best;
-    use ferraid_core::meta::{FsKind, FsSignature};
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3173,90 +2940,12 @@ mod tests {
         assert_eq!(rep.rebound.len(), 1);
         assert_eq!(rep.rebound[0].0, "d0");
 
-        let lp = open_pool_in("extrebind", &[d0_moved, p0], Some(&pools_dir)).unwrap();
+        let lp = open_pool_in("extrebind", &[d0_moved.clone(), p0], Some(&pools_dir)).unwrap();
         let d0_id = lp.meta.members[0].identity.as_ref().unwrap();
+        assert_eq!(d0_id.dev_len_bytes, disk_len);
         assert_eq!(
-            d0_id.fs_sig,
-            Some(FsSignature {
-                kind: FsKind::Xfs,
-                uuid: "22222222-2222-2222-2222-222222222222".into(),
-            })
-        );
-    }
-
-    #[test]
-    fn refresh_identity_accepts_reformatted_fs_sig_and_commits_external() {
-        let dir = TmpDir::new("refresh_id");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        let disk_len = 4u64 << 20;
-        make_disk(&d0, disk_len);
-        make_disk(&p0, disk_len);
-
-        // Give d0 a pre-existing GPT Partition 1 (External mode never modifies it).
-        let p1_start = {
-            let f = OpenOptions::new().read(true).write(true).open(&d0).unwrap();
-            let spec = GptPartitionSpec {
-                part_num: 1,
-                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                part_uuid: generate_gpt_uuid().unwrap(),
-                first_lba: (1u64 << 20) / 512,
-                last_lba: ((3u64 << 20) / 512) - 1,
-                attributes: 0,
-                name: "ext-d0".into(),
-            };
-            let dg = generate_gpt_uuid().unwrap();
-            let tbl = write_gpt_layout(&f, disk_len, 512, dg, &[spec]).unwrap();
-            tbl.partition(1).unwrap().start_bytes(512)
-        };
-
-        format_pool_with_options(
-            "refpool",
-            std::slice::from_ref(&d0),
-            std::slice::from_ref(&p0),
-            GRANULE,
-            REGION,
-            &CreateOptions {
-                metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Adopt,
-                host_config_dir: Some(pools_dir.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        // Format XFS #1 inside d0's GPT Partition 1, then refresh-id (commits seqno 2).
-        {
-            let f = OpenOptions::new().write(true).open(&d0).unwrap();
-            f.write_all_at(b"XFSB", p1_start).unwrap();
-            f.write_all_at(&[0xAA; 16], p1_start + 32).unwrap();
-            f.sync_data().unwrap();
-        }
-        let r1 = refresh_identity("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).unwrap();
-        assert!(r1.committed);
-        assert_eq!(r1.seqno, 2);
-        assert_eq!(r1.refreshed[0].0, "d0");
-
-        // Reformat XFS #2 (different UUID -> Tier 2b): strict open refuses, refresh-id accepts!
-        {
-            let f = OpenOptions::new().write(true).open(&d0).unwrap();
-            f.write_all_at(&[0xBB; 16], p1_start + 32).unwrap();
-            f.sync_data().unwrap();
-        }
-        assert!(open_pool_in("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).is_err());
-        let r2 = refresh_identity("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).unwrap();
-        assert!(r2.committed);
-        assert_eq!(r2.seqno, 3);
-        assert_eq!(r2.refreshed[0].2, BindTier::Tier2bAcceptedFsChange);
-
-        let lp = open_pool_in("refpool", &[d0, p0], Some(&pools_dir)).unwrap();
-        assert_eq!(
-            lp.meta.members[0].identity.as_ref().unwrap().fs_sig,
-            Some(FsSignature {
-                kind: FsKind::Xfs,
-                uuid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
-            })
+            d0_id.file_hint.as_deref(),
+            Some(std::fs::canonicalize(&d0_moved).unwrap().to_str().unwrap())
         );
     }
 

@@ -25,7 +25,6 @@
 pub use crate::storage::identity_bind;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,9 +36,7 @@ use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::layout::align_up;
-use ferraid_core::meta::{
-    ArrayMeta, FsKind, FsSignature, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode};
 use ferraid_core::meta_region::{
     Anchor, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
     MetaGeometry, parse_gpt_guid, probe_anchor,
@@ -50,12 +47,14 @@ use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::discovery::identity_bind::{
     BindPolicy, CandidateDevice, MemberBinding, bind_array_members, pair_member_meta_partition,
 };
-use crate::storage::gpt::{GptTable, read_gpt};
+use crate::storage::gpt::{
+    lookup_kernel_partition_gpt, resolve_parent_dev_num, try_read_gpt_any_lbs,
+};
 use crate::storage::host_config::{
-    PosixHostConfigStore, host_pools_dir, resolve_intent_log_dir, scan_host_configs, store_for_pool,
+    PosixHostConfigStore, find_host_pool, host_pools_dir, matches_pool_selector,
+    resolve_intent_log_dir, scan_host_configs, store_for_pool,
 };
 use crate::storage::member_format::geometry_from_anchor;
-use crate::storage::preflight::{format_uuid_be, probe_fs_signature};
 
 /// Drives a member-IO future to completion on the caller's executor.
 pub trait PoolIoDriver {
@@ -190,8 +189,8 @@ pub struct PoolAssemblyV2 {
     /// ALL active members — data and parity alike — plus `PosixHostConfigStore`;
     /// `External` uses `disks = []` + `PosixHostConfigStore`).
     pub mirror: ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>,
-    /// Pending zero-touch identity refreshes (e.g. post-create `mkfs` or HBA
-    /// swap in `External` mode) to commit in `boot.rs` when `!read_only`.
+    /// Pending grown-device `dev_len_bytes` refreshes (`--allow-grown-disk` in
+    /// `External` mode) to commit in `boot.rs` when `!read_only`.
     pub pending_identity_refreshes: Vec<MemberBinding>,
     /// Resolved directory for external intent logs (`intent_p{j}.img`) and
     /// `clean_state.json`: always `Some` for `External`, and `Some` for `Gpt`
@@ -258,115 +257,6 @@ impl OpenDevCache {
         self.devs.insert(key, dev.clone());
         Ok(dev)
     }
-}
-
-/// Strictly read-only filesystem superblock probe at `[base, base + len)`
-/// inside `file` (used for virtual GPT partition slices on regular `.img` files).
-fn probe_fs_signature_at_offset(file: &std::fs::File, base: u64, len: u64) -> Option<FsSignature> {
-    let read_at = |rel: u64, dst: &mut [u8]| -> bool {
-        let Some(end) = rel.checked_add(dst.len() as u64) else {
-            return false;
-        };
-        if end > len {
-            return false;
-        }
-        let Some(abs) = base.checked_add(rel) else {
-            return false;
-        };
-        file.read_exact_at(dst, abs).is_ok()
-    };
-
-    let mut xfs = [0u8; 48];
-    if read_at(0, &mut xfs) && &xfs[0..4] == b"XFSB" {
-        let uuid: [u8; 16] = xfs[32..48].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Xfs,
-            uuid: format_uuid_be(&uuid),
-        });
-    }
-    let mut ext = [0u8; 120];
-    if read_at(1024, &mut ext) && u16::from_le_bytes([ext[56], ext[57]]) == 0xEF53 {
-        let uuid: [u8; 16] = ext[104..120].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Ext4,
-            uuid: format_uuid_be(&uuid),
-        });
-    }
-    let mut btrfs = [0u8; 72];
-    if read_at(65536, &mut btrfs) && &btrfs[64..72] == b"_BHRfS_M" {
-        let fsid: [u8; 16] = btrfs[32..48].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Btrfs,
-            uuid: format_uuid_be(&fsid),
-        });
-    }
-    let mut luks = [0u8; 6];
-    if read_at(0, &mut luks) && &luks == b"LUKS\xba\xbe" {
-        let mut uuid_buf = [0u8; 40];
-        let uuid = if read_at(168, &mut uuid_buf) {
-            let nul = uuid_buf.iter().position(|&b| b == 0).unwrap_or(40);
-            std::str::from_utf8(&uuid_buf[..nul])
-                .ok()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        return Some(FsSignature {
-            kind: FsKind::Luks,
-            uuid,
-        });
-    }
-    None
-}
-
-/// Best-effort lookup of GPT partition metadata `(part_uuid, gpt_type_guid, gpt_disk_guid)`
-/// for a real kernel block partition node by reading its parent whole disk's GPT.
-fn lookup_kernel_partition_gpt(
-    maj: u32,
-    min: u32,
-    parent: (u32, u32),
-) -> Option<(String, String, String)> {
-    let part_num: u32 = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let uevent =
-        std::fs::read_to_string(format!("/sys/dev/block/{}:{}/uevent", parent.0, parent.1)).ok()?;
-    let devname = uevent
-        .lines()
-        .find_map(|l| l.strip_prefix("DEVNAME="))?
-        .trim();
-    let parent_path = PathBuf::from("/dev").join(devname);
-    let file = std::fs::File::open(&parent_path).ok()?;
-    let geo = backing_geometry(&file).ok()?;
-    let lbs = 1u64 << geo.logical_bs_shift;
-    let gpt = read_gpt(&file, geo.size_bytes, lbs).ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((
-        part.part_uuid_str(),
-        part.type_guid_str(),
-        gpt.disk_guid_str(),
-    ))
-}
-
-fn try_read_gpt_any_lbs(
-    file: &std::fs::File,
-    dev_len: u64,
-    logical_bs: u64,
-    is_block: bool,
-) -> Option<GptTable> {
-    if let Ok(Some(g)) = read_gpt(file, dev_len, logical_bs) {
-        return Some(g);
-    }
-    if !is_block
-        && logical_bs == 512
-        && let Ok(Some(g)) = read_gpt(file, dev_len, 4096)
-    {
-        return Some(g);
-    }
-    None
 }
 
 fn collect_udev_metadata(dirs: &ScanDirs) -> BTreeMap<DeviceKey, CandidateAcc> {
@@ -594,10 +484,6 @@ fn inspect_devices_readonly(
             Err(e) => bail!("probe {}: {e}", canon.display()),
         };
 
-        let fs_sig = probe_fs_signature(&file, dev_len, logical_bs)
-            .ok()
-            .flatten();
-
         if let Some(anchor) = direct_anchor
             && anchor.is_dedicated_partition()
         {
@@ -617,7 +503,6 @@ fn inspect_devices_readonly(
                 gpt_disk_guid,
                 gpt_type_guid,
                 hw_ids,
-                fs_sig,
                 anchor: Some(anchor),
             };
             anchored.push(AnchoredReplica {
@@ -710,7 +595,6 @@ fn inspect_devices_readonly(
                             gpt_disk_guid: Some(disk_guid_str.clone()),
                             gpt_type_guid: Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase()),
                             hw_ids: Vec::new(),
-                            fs_sig: None,
                             anchor: Some(anchor),
                         };
                         anchored.push(AnchoredReplica {
@@ -748,7 +632,6 @@ fn inspect_devices_readonly(
                     gpt_disk_guid: Some(disk_guid_str.clone()),
                     gpt_type_guid: None,
                     hw_ids,
-                    fs_sig,
                     anchor: None,
                 },
                 slice_offset: 0,
@@ -764,7 +647,6 @@ fn inspect_devices_readonly(
                     if p_end > dev_len {
                         continue;
                     }
-                    let p_fs = probe_fs_signature_at_offset(&file, p_start, p_len);
                     sources.push(CandidateSource {
                         key,
                         cand: CandidateDevice {
@@ -776,7 +658,6 @@ fn inspect_devices_readonly(
                             gpt_disk_guid: Some(disk_guid_str.clone()),
                             gpt_type_guid: Some(part.type_guid_str()),
                             hw_ids: Vec::new(),
-                            fs_sig: p_fs,
                             anchor: None,
                         },
                         slice_offset: p_start,
@@ -799,7 +680,6 @@ fn inspect_devices_readonly(
                 gpt_disk_guid,
                 gpt_type_guid,
                 hw_ids,
-                fs_sig,
                 anchor: None,
             },
             slice_offset: 0,
@@ -855,37 +735,8 @@ fn select_host_config<'a>(
         "no ferraid member anchors found and no local host pool configs exist"
     );
     if let Some(hint) = pool_hint {
-        let exact: Vec<_> = host_configs
-            .iter()
-            .filter(|(_, env)| {
-                env.meta.array_name == hint
-                    || env.meta.array_guid.to_hex().eq_ignore_ascii_case(hint)
-            })
-            .collect();
-        if exact.len() == 1 {
-            return Ok(&exact[0].1);
-        }
-        if exact.len() > 1 {
-            bail!(
-                "pool hint '{hint}' matches {} local host configs; specify the full 64-hex pool GUID",
-                exact.len()
-            );
-        }
-        let lower = hint.to_ascii_lowercase();
-        if lower.len() >= 8 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let prefix: Vec<_> = host_configs
-                .iter()
-                .filter(|(_, env)| env.meta.array_guid.to_hex().starts_with(&lower))
-                .collect();
-            if prefix.len() == 1 {
-                return Ok(&prefix[0].1);
-            }
-            if prefix.len() > 1 {
-                bail!(
-                    "pool GUID prefix '{hint}' is ambiguous ({} local host configs match)",
-                    prefix.len()
-                );
-            }
+        if let Some(env) = find_host_pool(host_configs, hint)? {
+            return Ok(env);
         }
         let available: Vec<String> = host_configs
             .iter()
@@ -949,7 +800,9 @@ fn payload_window_for_source(
         m.io_offset
     } else if let Some((p1_start, p1_len)) = src.gpt_p1
         && p1_len >= usable
-        && src.cand.fs_sig.is_none()
+        && m.identity
+            .as_ref()
+            .is_some_and(|id| id.gpt_disk_guid.is_some())
     {
         p1_start
     } else {
@@ -1091,8 +944,7 @@ pub fn assemble_with_options(
                 let target_guid = host_configs
                     .iter()
                     .find(|(_, env)| {
-                        env.meta.array_name == *hint
-                            || env.meta.array_guid.to_hex().eq_ignore_ascii_case(hint)
+                        matches_pool_selector(hint, &env.meta.array_name, &env.meta.array_guid)
                     })
                     .map(|(_, env)| env.meta.array_guid);
                 if let Some(g) = target_guid {
@@ -1887,20 +1739,6 @@ fn device_key_for(md: &std::fs::Metadata) -> Option<(DeviceKey, (u32, u32), bool
     }
 }
 
-fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
-    let (maj, min) = s.split_once(':')?;
-    Some((maj.parse().ok()?, min.parse().ok()?))
-}
-
-fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
-    let sys_node = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
-    if !sys_node.join("partition").exists() {
-        return None;
-    }
-    let parent_dev = std::fs::read_to_string(sys_node.join("../dev")).ok()?;
-    parse_sysfs_dev_num(parent_dev.trim())
-}
-
 /// Directories consulted by [`scan_candidates_in`].
 #[derive(Debug, Clone)]
 pub struct ScanDirs {
@@ -2096,7 +1934,6 @@ fn finalize_candidates(accs: BTreeMap<DeviceKey, CandidateAcc>) -> Vec<Candidate
             gpt_disk_guid: None,
             gpt_type_guid: acc.gpt_type_guid,
             hw_ids: acc.hw_ids.into_iter().collect(),
-            fs_sig: None,
             anchor,
         });
     }
@@ -2303,6 +2140,7 @@ pub fn locate_pool_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::gpt::{parse_sysfs_dev_num, read_gpt};
     use crate::storage::member_format::{
         data_meta_geometry, generate_guid, parity_meta_geometry, write_member_anchor_v2,
     };
@@ -2633,7 +2471,6 @@ mod tests {
                         part_uuid: Some("11111111-1111-4111-8111-111111111111".into()),
                         gpt_disk_guid: None,
                         hw_ids: vec!["ata-D0-part1".into()],
-                        fs_sig: None,
                         file_hint: None,
                     }),
                 },
@@ -2652,7 +2489,6 @@ mod tests {
                         part_uuid: Some("22222222-2222-4222-8222-222222222222".into()),
                         gpt_disk_guid: None,
                         hw_ids: vec!["ata-P0-part1".into()],
-                        fs_sig: None,
                         file_hint: None,
                     }),
                 },

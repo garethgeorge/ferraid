@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,7 @@ use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::offload::{DEFAULT_OFFLOAD_WORKERS, OffloadPool};
 use crate::storage::discovery::identity_bind::BindPolicy;
 use crate::storage::discovery::{AssembleOptions, ScanDirs, UringSlice};
-use crate::storage::gpt::read_gpt;
+use crate::storage::gpt::try_read_gpt_any_lbs;
 use crate::storage::host_config::{PosixHostConfigStore, mark_dirty_for_boot, read_clean_state};
 use crate::storage::member_format::{
     ensure_external_intent_file, external_intent_path, format_parity_intent, intent_params,
@@ -72,7 +72,7 @@ pub struct StartOptions {
     /// `clean_state.json` (supported in both `Gpt` via `--intent-log-dir` and
     /// `External`).
     pub intent_log_dir: Option<PathBuf>,
-    /// Policy overrides for layered `DataDiskIdentity` binding.
+    /// Policy overrides for stable-ID `DataDiskIdentity` binding.
     pub bind_policy: BindPolicy,
     /// Optional `ScanDirs` override for candidate scanning.
     pub scan_dirs: Option<ScanDirs>,
@@ -320,17 +320,11 @@ fn path_carries_spare_anchor(path: &Path, array_guid: Guid, spare_guid: Guid) ->
     let Ok(geo) = backing_geometry(&file) else {
         return false;
     };
+    let is_block = file
+        .metadata()
+        .is_ok_and(|m| m.file_type().is_block_device());
     let lbs = 1u64 << geo.logical_bs_shift;
-    let gpt = read_gpt(&file, geo.size_bytes, lbs)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            if lbs == 512 {
-                read_gpt(&file, geo.size_bytes, 4096).ok().flatten()
-            } else {
-                None
-            }
-        });
+    let gpt = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block);
     if let Some(table) = gpt {
         for p2 in table.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
             let p2_start = p2.start_bytes(table.logical_bs);
@@ -439,7 +433,7 @@ pub(super) fn assemble_core(
         false
     };
 
-    // ---- Pre-write degraded parity fencing & pending identity refreshes ----
+    // ---- Pre-write degraded parity fencing & grown-disk length refreshes ----
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.

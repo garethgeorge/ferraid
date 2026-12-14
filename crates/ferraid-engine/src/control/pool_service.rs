@@ -57,9 +57,12 @@ use crate::datapath::ublk::array_target::{self, UblkRecoveryContext};
 use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::discovery::identity_bind::BindPolicy;
 use crate::storage::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
-use crate::storage::host_config::{host_pools_dir, scan_host_configs, store_for_pool};
+use crate::storage::gpt::try_read_gpt_any_lbs;
+use crate::storage::host_config::{
+    find_host_pool, host_pools_dir, matches_pool_selector, scan_host_configs, store_for_pool,
+};
 use crate::storage::member_format::geometry_from_anchor;
-use crate::storage::pool_create::{build_mirror_list, try_read_gpt_any_lbs};
+use crate::storage::pool_create::build_mirror_list;
 use crate::storage::pool_lock::{
     BootIntentErrorPolicy, BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity,
     NOTIFY_SOCKET_ENV, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RUNTIME_FILES_LOCK,
@@ -687,66 +690,12 @@ fn verify_probed_member_identities(probed: &[(PathBuf, MemberDevIdentity)]) -> R
 }
 
 fn match_pool_query_against_meta(query: &str, meta: &ArrayMeta) -> bool {
-    if meta.array_name == query {
-        return true;
-    }
-    let hex = meta.array_guid.to_hex();
-    let q_lower = query.to_ascii_lowercase();
-    if hex == q_lower {
-        return true;
-    }
-    query.len() >= 4 && query.bytes().all(|b| b.is_ascii_hexdigit()) && hex.starts_with(&q_lower)
+    matches_pool_selector(query, &meta.array_name, &meta.array_guid)
 }
 
 fn match_host_config(host_base: &Path, query: &str) -> Result<Option<ConfigEnvelope>> {
     let envs = scan_host_configs(host_base);
-    // Exact name match first.
-    let by_name: Vec<&ConfigEnvelope> = envs
-        .iter()
-        .map(|(_, e)| e)
-        .filter(|e| e.meta.array_name == query)
-        .collect();
-    if by_name.len() == 1 {
-        return Ok(Some(by_name[0].clone()));
-    }
-    if by_name.len() > 1 {
-        bail!("multiple host-registered pools named '{query}'; disambiguate by GUID prefix");
-    }
-    let q_lower = query.to_ascii_lowercase();
-    if let Some((_, env)) = envs
-        .iter()
-        .find(|(_, e)| e.meta.array_guid.to_hex() == q_lower)
-    {
-        return Ok(Some(env.clone()));
-    }
-    if query.len() >= 4 && query.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let hits: Vec<&ConfigEnvelope> = envs
-            .iter()
-            .map(|(_, e)| e)
-            .filter(|e| e.meta.array_guid.to_hex().starts_with(&q_lower))
-            .collect();
-        match hits.len() {
-            1 => return Ok(Some(hits[0].clone())),
-            n if n > 1 => {
-                let cands: Vec<String> = hits
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "{} ({})",
-                            e.meta.array_name,
-                            &e.meta.array_guid.to_hex()[..12]
-                        )
-                    })
-                    .collect();
-                bail!(
-                    "ambiguous pool GUID prefix '{query}' matches {n} pools: {}",
-                    cands.join(", ")
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok(None)
+    Ok(find_host_pool(&envs, query)?.cloned())
 }
 
 // ---- PoolService (shared by `ferraid serve` and `ferraid up --foreground`) --
@@ -764,8 +713,6 @@ pub struct PoolServiceConfig {
     pub allow_degraded: bool,
     pub read_only: bool,
     pub allow_grown_disk: bool,
-    pub accept_fs_change: bool,
-    pub allow_cloned_disk: bool,
     pub no_intent_bitmap: bool,
     pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
@@ -784,8 +731,6 @@ impl PoolServiceConfig {
             allow_degraded: false,
             read_only: false,
             allow_grown_disk: false,
-            accept_fs_change: false,
-            allow_cloned_disk: false,
             no_intent_bitmap: false,
             config_backups: Vec::new(),
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
@@ -809,8 +754,6 @@ impl PoolServiceConfig {
             config_backups: self.config_backups.clone(),
             by_ferraid_dir: self.by_ferraid_dir.clone(),
             allow_grown_disk: self.allow_grown_disk,
-            accept_fs_change: self.accept_fs_change,
-            allow_cloned_disk: self.allow_cloned_disk,
         }
     }
 }
@@ -1193,8 +1136,6 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
         cfg.by_ferraid_dir = hint.by_ferraid_dir;
     }
     cfg.allow_grown_disk |= hint.allow_grown_disk;
-    cfg.accept_fs_change |= hint.accept_fs_change;
-    cfg.allow_cloned_disk |= hint.allow_cloned_disk;
     Ok(true)
 }
 
@@ -1463,8 +1404,6 @@ impl PoolService {
             intent_log_dir: cfg.intent_log_dir.clone(),
             bind_policy: BindPolicy {
                 allow_grown: cfg.allow_grown_disk,
-                accept_fs_change: cfg.accept_fs_change,
-                allow_cloned_disk: cfg.allow_cloned_disk,
             },
             scan_dirs,
             external_intent_policy: cfg.external_intent_policy,
@@ -2467,8 +2406,6 @@ mod tests {
         ];
         src.by_ferraid_dir = Some(PathBuf::from("/tmp/by-ferraid"));
         src.allow_grown_disk = true;
-        src.accept_fs_change = true;
-        src.allow_cloned_disk = true;
 
         // Writing non-default hints creates start_opts.json; consuming merges
         // EVERY forwarded start option and unlinks the file.
@@ -2490,8 +2427,6 @@ mod tests {
         assert_eq!(dst.config_backups, src.config_backups);
         assert_eq!(dst.by_ferraid_dir, src.by_ferraid_dir);
         assert!(dst.allow_grown_disk);
-        assert!(dst.accept_fs_change);
-        assert!(dst.allow_cloned_disk);
         assert!(!path.exists());
 
         // Second call is a clean no-op.

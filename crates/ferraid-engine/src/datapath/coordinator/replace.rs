@@ -4,7 +4,7 @@
 //! Contracts & invariants:
 //! - Blocking spare syscalls (spare preflight, `write_gpt_layout`,
 //!   `reread_partition_table`, `/sys/dev/block` + `DEFAULT_SCAN_DIR` hardware-id
-//!   scans, external intent file sizing, and post-rebuild `probe_fs_sig_at`)
+//!   scans, and external intent file sizing)
 //!   all execute on [`OffloadPool`] so live disk replacement never stalls guest
 //!   IO or `CoordMsg::Heartbeat` on `ferraid-coord`.
 //! - Wraps the replacement device and (for parity) its intent log in
@@ -20,7 +20,7 @@
 //!   (configurable for tests), and supports resuming from `cursor_granule` on
 //!   boot via `ArrayCore::replace_disk_at_cursor`.
 
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,8 +32,7 @@ use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{
-    DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-    ReplacementMeta,
+    DataDiskIdentity, Guid, MemberMeta, MemberRole, MemberState, MetadataMode, ReplacementMeta,
 };
 use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
@@ -46,24 +45,22 @@ use super::boot::{PendingResumeRebuild, make_ephemeral_intent_dev};
 use super::{CoordState, Dev};
 use crate::datapath::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::UringDev;
-use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::discovery::UringSlice;
 use crate::storage::gpt::{
-    GptPartition, GptTable, generate_gpt_uuid, plan_member_gpt, read_gpt, reread_partition_table,
-    write_gpt_layout,
+    GptPartition, GptTable, collect_hw_ids, generate_gpt_uuid, is_block_partition,
+    lookup_kernel_partition_gpt_by_path, plan_member_gpt, reread_partition_table,
+    try_read_gpt_any_lbs, write_gpt_layout,
 };
 use crate::storage::member_format::{
     data_meta_geometry, ensure_external_intent_file, external_intent_path, format_parity_intent,
     intent_params_with_epoch, open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
 };
-use crate::storage::preflight::format_uuid_be;
 
 struct PreparedSpare {
     fanout_meta: Option<(UringSlice, MetaGeometry)>,
     new_tail_geom: Option<MetaGeometry>,
     new_identity: Option<DataDiskIdentity>,
     new_io_offset: u64,
-    payload_offset: u64,
     meta_path: Option<PathBuf>,
     relock_extra: Option<(UringDev, PathBuf)>,
     new_intent_inode: Option<(u16, (u64, u64))>,
@@ -548,7 +545,6 @@ impl ReplaceJob {
                 new_tail_geom: Some(p2_geom),
                 new_identity: self.old_member.identity.clone(),
                 new_io_offset: self.old_member.io_offset,
-                payload_offset: self.old_member.io_offset,
                 meta_path: Some(p2_path.clone()),
                 relock_extra: Some((p2_dev, p2_path)),
                 new_intent_inode,
@@ -576,8 +572,11 @@ impl ReplaceJob {
                     .open(&spare_path_buf)
                     .map_err(|e| format!("open spare {spare_path}: {e}"))?;
 
+                let is_block = file
+                    .metadata()
+                    .is_ok_and(|m| m.file_type().is_block_device());
                 let existing_table = if self_replace || resuming {
-                    read_gpt_any_lbs(&file, dev_len, lbs).filter(|t| {
+                    try_read_gpt_any_lbs(&file, dev_len, lbs, is_block).filter(|t| {
                         member_gpt_is_reusable(
                             t,
                             role,
@@ -743,7 +742,6 @@ impl ReplaceJob {
             part_uuid: Some(p1.part_uuid_str()),
             gpt_disk_guid: Some(table.disk_guid_str()),
             hw_ids: Vec::new(),
-            fs_sig: None,
             file_hint: None,
         };
         let prepared = PreparedSpare {
@@ -751,7 +749,6 @@ impl ReplaceJob {
             new_tail_geom: Some(p2_geom),
             new_identity: Some(identity),
             new_io_offset: 0,
-            payload_offset: p1_start,
             meta_path: None,
             relock_extra,
             new_intent_inode,
@@ -803,7 +800,6 @@ impl ReplaceJob {
             new_tail_geom: None,
             new_identity: Some(identity),
             new_io_offset,
-            payload_offset,
             meta_path: None,
             relock_extra,
             new_intent_inode,
@@ -901,7 +897,7 @@ impl ReplaceJob {
     /// `prep_and_swap` accepts or rejects (BEFORE driving the background
     /// rebuild loop).
     pub(crate) async fn run(self, on_accept: impl FnOnce(Result<(), String>)) {
-        let mut prepared = match self.prep_and_swap().await {
+        let prepared = match self.prep_and_swap().await {
             Err(e) => {
                 self.state.rebuild.abort();
                 on_accept(Err(e));
@@ -951,11 +947,9 @@ impl ReplaceJob {
         let ReplaceJob {
             state,
             disk,
-            role,
             old_guid,
             spare_guid,
             dev,
-            spare_path_buf,
             spare_path,
             required_len,
             ..
@@ -964,22 +958,6 @@ impl ReplaceJob {
         let spare_inode = dev.dev_inode();
         let (report, error, aborted) = match outcome {
             RebuildRunOutcome::Done(report) => {
-                if role == MemberRole::Data
-                    && let Some(ref mut id) = prepared.new_identity
-                {
-                    let payload_offset = prepared.payload_offset;
-                    let fs_sig = state
-                        .run_offload(move || {
-                            std::fs::File::open(&spare_path_buf)
-                                .ok()
-                                .and_then(|f| probe_fs_sig_at(&f, payload_offset, required_len))
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    id.fs_sig = fs_sig;
-                }
-
                 if let Some((slice, geom)) = prepared.fanout_meta {
                     state.config.add_to_fanout(spare_guid, slice, geom);
                 }
@@ -1131,7 +1109,12 @@ fn validate_spare_geometry_blocking(
             if (self_replace || resuming)
                 && !is_block_partition(spare_path_buf)
                 && let Ok(f) = std::fs::File::open(spare_path_buf)
-                && let Some(gpt) = read_gpt_any_lbs(&f, dev_len, lbs)
+                && let Some(gpt) = try_read_gpt_any_lbs(
+                    &f,
+                    dev_len,
+                    lbs,
+                    f.metadata().is_ok_and(|m| m.file_type().is_block_device()),
+                )
                 && member_gpt_is_reusable(
                     &gpt,
                     role,
@@ -1200,36 +1183,16 @@ fn validate_spare_geometry_blocking(
     Ok(())
 }
 
-fn is_block_partition(path: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !md.file_type().is_block_device() {
-        return false;
-    }
-    let rdev = md.rdev();
-    let maj = libc::major(rdev);
-    let min = libc::minor(rdev);
-    PathBuf::from(format!("/sys/dev/block/{maj}:{min}/partition")).exists()
-}
-
-fn read_gpt_any_lbs(file: &std::fs::File, dev_len: u64, lbs: u64) -> Option<GptTable> {
-    if let Ok(Some(g)) = read_gpt(file, dev_len, lbs) {
-        return Some(g);
-    }
-    if lbs == 512
-        && let Ok(Some(g)) = read_gpt(file, dev_len, 4096)
-    {
-        return Some(g);
-    }
-    None
-}
-
 fn existing_data_usable(path: &Path, dev_len: u64, lbs: u64, io_offset: u64) -> u64 {
     if io_offset == 0
         && !is_block_partition(path)
         && let Ok(f) = std::fs::File::open(path)
-        && let Some(gpt) = read_gpt_any_lbs(&f, dev_len, lbs)
+        && let Some(gpt) = try_read_gpt_any_lbs(
+            &f,
+            dev_len,
+            lbs,
+            f.metadata().is_ok_and(|m| m.file_type().is_block_device()),
+        )
         && let Some(p1) = gpt.partition(1)
     {
         return p1.len_bytes(gpt.logical_bs);
@@ -1306,7 +1269,7 @@ fn inspect_existing_payload_identity(
 
     if io_offset == 0
         && !is_part
-        && let Some(gpt) = read_gpt_any_lbs(&file, dev_len, lbs)
+        && let Some(gpt) = try_read_gpt_any_lbs(&file, dev_len, lbs, is_block)
         && let Some(p1) = gpt.partition(1)
     {
         let p1_start = p1.start_bytes(gpt.logical_bs);
@@ -1317,7 +1280,6 @@ fn inspect_existing_payload_identity(
                 part_uuid: Some(p1.part_uuid_str()),
                 gpt_disk_guid: Some(gpt.disk_guid_str()),
                 hw_ids: Vec::new(),
-                fs_sig: None,
                 file_hint: None,
             };
             return Ok((p1_start, 0, id));
@@ -1334,46 +1296,19 @@ fn inspect_existing_payload_identity(
         ));
     }
 
-    let mut part_uuid = None;
-    let mut gpt_disk_guid = None;
-    let mut hw_ids = Vec::new();
-    if is_block {
-        let md = file.metadata().map_err(|e| format!("stat: {e}"))?;
-        let rdev = md.rdev();
-        let maj = libc::major(rdev);
-        let min = libc::minor(rdev);
-        if is_part
-            && let Ok(part_num) =
-                std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
-                    .and_then(|s| s.trim().parse::<u32>().map_err(std::io::Error::other))
-            && let Ok(parent_dev) =
-                std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/../dev"))
-            && let Some((pmaj, pmin)) = parent_dev.trim().split_once(':')
-            && let Ok(uevent) =
-                std::fs::read_to_string(format!("/sys/dev/block/{pmaj}:{pmin}/uevent"))
-            && let Some(devname) = uevent.lines().find_map(|l| l.strip_prefix("DEVNAME="))
-            && let Ok(pf) = std::fs::File::open(PathBuf::from("/dev").join(devname.trim()))
-            && let Ok(pgeo) = backing_geometry(&pf)
-            && let Some(gpt) = read_gpt_any_lbs(&pf, pgeo.size_bytes, 1u64 << pgeo.logical_bs_shift)
-            && let Some(part) = gpt.partition(part_num)
-        {
-            part_uuid = Some(part.part_uuid_str());
-            gpt_disk_guid = Some(gpt.disk_guid_str());
+    let (part_uuid, gpt_disk_guid) = if is_part {
+        match lookup_kernel_partition_gpt_by_path(&canon) {
+            Some((pu, _tg, dg)) => (Some(pu), Some(dg)),
+            None => (None, None),
         }
-        if let Ok(entries) = std::fs::read_dir(crate::storage::discovery::DEFAULT_SCAN_DIR) {
-            for e in entries.flatten() {
-                if let Ok(c) = std::fs::canonicalize(e.path())
-                    && let Ok(m) = std::fs::metadata(&c)
-                    && m.file_type().is_block_device()
-                    && m.rdev() == rdev
-                {
-                    hw_ids.push(e.file_name().to_string_lossy().into_owned());
-                }
-            }
-            hw_ids.sort();
-            hw_ids.dedup();
-        }
-    }
+    } else {
+        (None, None)
+    };
+    let hw_ids = if is_block {
+        collect_hw_ids(&canon)
+    } else {
+        Vec::new()
+    };
 
     let file_hint =
         if !is_block && part_uuid.is_none() && gpt_disk_guid.is_none() && hw_ids.is_empty() {
@@ -1389,50 +1324,9 @@ fn inspect_existing_payload_identity(
         part_uuid,
         gpt_disk_guid,
         hw_ids,
-        fs_sig: None,
         file_hint,
     };
     Ok((io_offset, io_offset, id))
-}
-
-fn probe_fs_sig_at(file: &std::fs::File, base: u64, len: u64) -> Option<FsSignature> {
-    let read_at = |rel: u64, dst: &mut [u8]| -> bool {
-        let Some(end) = rel.checked_add(dst.len() as u64) else {
-            return false;
-        };
-        if end > len {
-            return false;
-        }
-        let Some(abs) = base.checked_add(rel) else {
-            return false;
-        };
-        file.read_exact_at(dst, abs).is_ok()
-    };
-    let mut xfs = [0u8; 48];
-    if read_at(0, &mut xfs) && &xfs[0..4] == b"XFSB" {
-        let uuid: [u8; 16] = xfs[32..48].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Xfs,
-            uuid: format_uuid_be(&uuid),
-        });
-    }
-    let mut ext = [0u8; 120];
-    if read_at(1024, &mut ext) && u16::from_le_bytes([ext[56], ext[57]]) == 0xEF53 {
-        let uuid: [u8; 16] = ext[104..120].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Ext4,
-            uuid: format_uuid_be(&uuid),
-        });
-    }
-    let mut btrfs = [0u8; 72];
-    if read_at(65536, &mut btrfs) && &btrfs[64..72] == b"_BHRfS_M" {
-        let fsid: [u8; 16] = btrfs[32..48].try_into().unwrap();
-        return Some(FsSignature {
-            kind: FsKind::Btrfs,
-            uuid: format_uuid_be(&fsid),
-        });
-    }
-    None
 }
 
 enum RebuildRunOutcome {

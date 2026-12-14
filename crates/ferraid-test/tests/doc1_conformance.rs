@@ -37,8 +37,8 @@ use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
-    MemberRole, MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, Guid, MemberMeta, MemberRole,
+    MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
@@ -406,7 +406,6 @@ struct DataLoopSpec {
     p2_len: u64,
     part_uuid: String,
     disk_guid: String,
-    fs_sig: Option<FsSignature>,
     p2_dev_path: PathBuf,
 }
 
@@ -465,7 +464,6 @@ fn format_gpt_on_p2(
                 part_uuid: Some(d.part_uuid.clone()),
                 gpt_disk_guid: Some(d.disk_guid.clone()),
                 hw_ids: Vec::new(),
-                fs_sig: d.fs_sig.clone(),
                 file_hint: None,
             }),
         });
@@ -518,7 +516,6 @@ fn format_gpt_on_p2(
                 part_uuid: Some(p.p1_uuid.clone()),
                 gpt_disk_guid: Some(p.disk_guid.clone()),
                 hw_ids: Vec::new(),
-                fs_sig: None,
                 file_hint: None,
             }),
         });
@@ -1529,7 +1526,6 @@ fn doc1_foreign_import_roundtrip() {
                 p2_len,
                 part_uuid: d0_tbl.partition(1).unwrap().part_uuid_str(),
                 disk_guid: d0_tbl.disk_guid_str(),
-                fs_sig: None,
                 p2_dev_path: d0_p2.clone(),
             },
             DataLoopSpec {
@@ -1538,7 +1534,6 @@ fn doc1_foreign_import_roundtrip() {
                 p2_len,
                 part_uuid: d1_tbl.partition(1).unwrap().part_uuid_str(),
                 disk_guid: d1_tbl.disk_guid_str(),
-                fs_sig: None,
                 p2_dev_path: d1_p2.clone(),
             },
         ],
@@ -1784,7 +1779,6 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             p2_len,
             part_uuid: d0_tbl.partition(1).unwrap().part_uuid_str(),
             disk_guid: d0_tbl.disk_guid_str(),
-            fs_sig: None,
             p2_dev_path: d0_p2.clone(),
         }],
         &[ParityLoopSpec {
@@ -1830,7 +1824,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         handle.stop().expect("clean stop #1");
     }
 
-    // One healthy reboot to persist Tier-2 post-create XFS `fs_sig` refresh cleanly.
+    // One healthy reboot to verify clean restart after mkfs.xfs.
     {
         let handle = start_array_with_options(
             &all_devs,
@@ -1840,7 +1834,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
                 ..Default::default()
             },
         )
-        .expect("tier-2 refresh boot");
+        .expect("healthy reboot after mkfs.xfs");
         assert!(handle.was_clean);
         assert_eq!(handle.recovered_regions, 0);
         handle.stop().expect("clean stop #2");

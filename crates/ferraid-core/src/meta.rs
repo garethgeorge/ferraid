@@ -253,9 +253,9 @@ pub struct FsSignature {
     pub uuid: String,
 }
 
-/// Zero-touch hardware + partition + filesystem fingerprint used to bind
-/// member disks in [`MetadataMode::External`] (and optionally cross-check
-/// Partition 1 in [`MetadataMode::Gpt`]).
+/// Zero-touch hardware + partition identity used to bind member disks in
+/// [`MetadataMode::External`] (and optionally cross-check Partition 1 in
+/// [`MetadataMode::Gpt`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataDiskIdentity {
     /// Exact raw block device or partition byte length (fast-reject gate).
@@ -269,9 +269,6 @@ pub struct DataDiskIdentity {
     /// Stable `/dev/disk/by-id` basenames (`ata-`/`nvme-`/`scsi-`/`wwn-`), sorted & deduped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hw_ids: Vec<String>,
-    /// Read-only superblock signature (present once formatted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fs_sig: Option<FsSignature>,
     /// Loopback / regular-file path hint (dev & `ferraid-test` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_hint: Option<String>,
@@ -313,8 +310,8 @@ pub struct MemberMeta {
     /// [`MetadataMode::Gpt`]; `None` for every member in [`MetadataMode::External`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_geom: Option<MetaGeometry>,
-    /// Hardware + partition + filesystem binding identity: required (`Some`) for
-    /// every member in [`MetadataMode::External`]; optional in [`MetadataMode::Gpt`]
+    /// Hardware + partition binding identity: required (`Some`) for every
+    /// member in [`MetadataMode::External`]; optional in [`MetadataMode::Gpt`]
     /// (used for Partition 1 cross-checking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DataDiskIdentity>,
@@ -1124,10 +1121,6 @@ mod tests {
             part_uuid: Some("11111111-2222-4333-8444-555555555555".into()),
             gpt_disk_guid: None,
             hw_ids: vec!["ata-TEST_01".into()],
-            fs_sig: Some(FsSignature {
-                kind: FsKind::Xfs,
-                uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
-            }),
             file_hint: None,
         };
         let d_p2_geom =

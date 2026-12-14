@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::DevError;
 use ferraid_core::config_store::{
     CommitPhase, ConfigEnvelope, HostConfigStore, canonical_meta_hash,
@@ -1006,6 +1006,84 @@ pub fn scan_host_configs(base_dir: &Path) -> Vec<(PathBuf, ConfigEnvelope)> {
     out
 }
 
+/// True if `query` matches a pool's exact name, exact full 64-hex GUID
+/// (case-insensitive), or a `>= 4`-character hex GUID prefix.
+pub fn matches_pool_selector(query: &str, pool_name: &str, pool_guid: &Guid) -> bool {
+    matches_pool_selector_hex(query, pool_name, &pool_guid.to_hex())
+}
+
+/// Like [`matches_pool_selector`], taking a pre-formatted 64-hex GUID string
+/// (useful for `RuntimeMeta` where `pool_guid` is stored as hex).
+pub fn matches_pool_selector_hex(query: &str, pool_name: &str, pool_guid_hex: &str) -> bool {
+    if pool_name == query || pool_guid_hex.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    if query.len() >= 4 && query.len() <= 64 && query.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let q_lower = query.to_ascii_lowercase();
+        return pool_guid_hex.to_ascii_lowercase().starts_with(&q_lower);
+    }
+    false
+}
+
+/// Resolve a single host pool config matching `query` with precedence:
+/// exact pool name -> exact full GUID -> unique `>= 4`-char hex GUID prefix.
+///
+/// Returns `Ok(None)` when no config matches, and `Err` on ambiguity.
+pub fn find_host_pool<'a>(
+    configs: &'a [(PathBuf, ConfigEnvelope)],
+    query: &str,
+) -> Result<Option<&'a ConfigEnvelope>> {
+    let by_name: Vec<&ConfigEnvelope> = configs
+        .iter()
+        .map(|(_, e)| e)
+        .filter(|e| e.meta.array_name == query)
+        .collect();
+    if by_name.len() == 1 {
+        return Ok(Some(by_name[0]));
+    }
+    if by_name.len() > 1 {
+        bail!("multiple host-registered pools named '{query}'; disambiguate by GUID prefix");
+    }
+
+    let q_lower = query.to_ascii_lowercase();
+    if let Some((_, env)) = configs
+        .iter()
+        .find(|(_, e)| e.meta.array_guid.to_hex() == q_lower)
+    {
+        return Ok(Some(env));
+    }
+
+    if query.len() >= 4 && query.len() <= 64 && query.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let hits: Vec<&ConfigEnvelope> = configs
+            .iter()
+            .map(|(_, e)| e)
+            .filter(|e| e.meta.array_guid.to_hex().starts_with(&q_lower))
+            .collect();
+        match hits.len() {
+            1 => return Ok(Some(hits[0])),
+            n if n > 1 => {
+                let cands: Vec<String> = hits
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} ({})",
+                            e.meta.array_name,
+                            &e.meta.array_guid.to_hex()[..12]
+                        )
+                    })
+                    .collect();
+                bail!(
+                    "ambiguous pool GUID prefix '{query}' matches {n} pools: {}",
+                    cands.join(", ")
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(None)
+}
+
 /// Read host-local secondary mirror targets from `<pool_dir>/mirrors.conf`.
 ///
 /// Returns `Ok(Vec::new())` if `mirrors.conf` does not exist. Blank lines and
@@ -1408,7 +1486,6 @@ mod tests {
                         part_uuid: Some("11111111-1111-4111-8111-111111111111".into()),
                         gpt_disk_guid: None,
                         hw_ids: vec!["ata-TEST_DATA_0".into()],
-                        fs_sig: None,
                         file_hint: None,
                     }),
                 },
@@ -2310,5 +2387,65 @@ mod tests {
 
         hook.release_all();
         wait_until_idle(&store, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn matches_pool_selector_and_find_host_pool_cover_name_guid_and_prefix() {
+        let g1 = Guid([0xab; 32]);
+        let mut g2_bytes = [0xab; 32];
+        g2_bytes[31] = 0xcd;
+        let g2 = Guid(g2_bytes);
+        let g3 = Guid([0x12; 32]);
+
+        assert!(matches_pool_selector("tank", "tank", &g1));
+        assert!(matches_pool_selector(
+            &g1.to_hex().to_uppercase(),
+            "tank",
+            &g1
+        ));
+        assert!(matches_pool_selector("abab", "tank", &g1));
+        assert!(!matches_pool_selector("aba", "tank", &g1)); // < 4 hex chars
+        assert!(!matches_pool_selector("other", "tank", &g1));
+
+        let configs = vec![
+            (
+                PathBuf::from("/a"),
+                make_committed_env(g1, 1, "tank", Hash128::ZERO),
+            ),
+            (
+                PathBuf::from("/b"),
+                make_committed_env(g2, 1, "vault", Hash128::ZERO),
+            ),
+            (
+                PathBuf::from("/c"),
+                make_committed_env(g3, 1, "media", Hash128::ZERO),
+            ),
+        ];
+        assert_eq!(
+            find_host_pool(&configs, "vault")
+                .unwrap()
+                .unwrap()
+                .meta
+                .array_guid,
+            g2
+        );
+        assert_eq!(
+            find_host_pool(&configs, &g1.to_hex())
+                .unwrap()
+                .unwrap()
+                .meta
+                .array_guid,
+            g1
+        );
+        assert_eq!(
+            find_host_pool(&configs, "1212")
+                .unwrap()
+                .unwrap()
+                .meta
+                .array_guid,
+            g3
+        );
+        assert!(find_host_pool(&configs, "abab").is_err());
+        assert!(find_host_pool(&configs, "nope").unwrap().is_none());
     }
 }

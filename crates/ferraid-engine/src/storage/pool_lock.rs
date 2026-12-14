@@ -296,10 +296,6 @@ pub struct BootStartHints {
     pub by_ferraid_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_grown_disk: bool,
-    #[serde(default)]
-    pub accept_fs_change: bool,
-    #[serde(default)]
-    pub allow_cloned_disk: bool,
 }
 
 impl BootStartHints {
@@ -315,8 +311,6 @@ impl BootStartHints {
             && self.config_backups.is_empty()
             && self.by_ferraid_dir.is_none()
             && !self.allow_grown_disk
-            && !self.accept_fs_change
-            && !self.allow_cloned_disk
     }
 }
 
@@ -1685,8 +1679,6 @@ mod tests {
             config_backups: vec![PathBuf::from("/mnt/usb/backup.json")],
             by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
             allow_grown_disk: true,
-            accept_fs_change: true,
-            allow_cloned_disk: true,
         };
         assert!(!hints.is_default());
         assert!(BootStartHints::default().is_default());

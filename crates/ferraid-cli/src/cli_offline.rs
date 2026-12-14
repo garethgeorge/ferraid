@@ -22,7 +22,9 @@ use crate::render::{RenderStyle, metadata_mode_str};
 use ferraid_engine::control::pool_service::{
     CliExitError, EXIT_OK, discover_local_pools, match_pool_in_list,
 };
-use ferraid_engine::storage::host_config::{host_pools_dir, scan_host_configs};
+use ferraid_engine::storage::host_config::{
+    host_pools_dir, matches_pool_selector, scan_host_configs,
+};
 use ferraid_engine::storage::planner::{
     PlanVerifyError, derive_offline_plan, verify_stateless_plan,
 };
@@ -144,12 +146,8 @@ fn acquire_pool_lock_if_known(
 
 fn lookup_host_pool_hint(pool: &str, host_config_dir: Option<&Path>) -> (Option<Guid>, u64, u64) {
     let host_base = host_pools_dir(host_config_dir);
-    let q_lower = pool.to_ascii_lowercase();
-    let is_prefix = pool.len() >= 4 && pool.bytes().all(|b| b.is_ascii_hexdigit());
     for (_p, env) in scan_host_configs(&host_base) {
-        let hex = env.meta.array_guid.to_hex();
-        if env.meta.array_name == pool || hex == q_lower || (is_prefix && hex.starts_with(&q_lower))
-        {
+        if matches_pool_selector(pool, &env.meta.array_name, &env.meta.array_guid) {
             let pcover = env
                 .meta
                 .members
@@ -174,12 +172,9 @@ fn locate_offline_members(
         return Ok(devices.to_vec());
     }
     let host_base = host_pools_dir(host_config_dir);
-    let q_lower = pool.to_ascii_lowercase();
-    let is_prefix = pool.len() >= 4 && pool.bytes().all(|b| b.is_ascii_hexdigit());
-    let host_match = scan_host_configs(&host_base).into_iter().find(|(_, env)| {
-        let hex = env.meta.array_guid.to_hex();
-        env.meta.array_name == pool || hex == q_lower || (is_prefix && hex.starts_with(&q_lower))
-    });
+    let host_match = scan_host_configs(&host_base)
+        .into_iter()
+        .find(|(_, env)| matches_pool_selector(pool, &env.meta.array_name, &env.meta.array_guid));
     if let Some((_, ref env)) = host_match
         && env.meta.metadata_mode == MetadataMode::External
     {

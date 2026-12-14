@@ -65,7 +65,6 @@ fn gpt_meta(seed: u64, n_parity: usize) -> ArrayMeta {
             part_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
             gpt_disk_guid: None,
             hw_ids: vec!["ata-CANARY_D0".into()],
-            fs_sig: None,
             file_hint: None,
         }),
     }];

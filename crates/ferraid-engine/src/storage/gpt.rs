@@ -14,8 +14,9 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::{FileExt, FileTypeExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::layout::align_down;
@@ -24,6 +25,9 @@ use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
     format_gpt_guid,
 };
+
+use crate::datapath::ublk::passthrough::backing_geometry;
+use crate::storage::discovery::DEFAULT_SCAN_DIR;
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -851,6 +855,133 @@ pub fn reread_partition_table(file: &File) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("BLKRRPART ioctl failed");
     }
     Ok(())
+}
+
+// ---- Shared block-device / sysfs / GPT probe helpers ---------------------
+
+/// Read a UEFI GPT table using `logical_bs`, with a 4096 B fallback for
+/// regular `.img` files whose `backing_geometry` defaults to 512 B.
+pub fn try_read_gpt_any_lbs(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    is_block: bool,
+) -> Option<GptTable> {
+    if let Ok(Some(g)) = read_gpt(file, dev_len, logical_bs) {
+        return Some(g);
+    }
+    if !is_block
+        && logical_bs == 512
+        && let Ok(Some(g)) = read_gpt(file, dev_len, 4096)
+    {
+        return Some(g);
+    }
+    None
+}
+
+/// Parse a Linux sysfs `major:minor` device number string (e.g. `"8:0"`).
+pub fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
+    let (maj, min) = s.trim().split_once(':')?;
+    Some((maj.parse().ok()?, min.parse().ok()?))
+}
+
+/// True if `path` is a Linux kernel block partition node (has
+/// `/sys/dev/block/<maj>:<min>/partition`).
+pub fn is_block_partition(path: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.file_type().is_block_device() {
+        return false;
+    }
+    let rdev = md.rdev();
+    let maj = libc::major(rdev);
+    let min = libc::minor(rdev);
+    PathBuf::from(format!("/sys/dev/block/{maj}:{min}/partition")).exists()
+}
+
+/// If `/sys/dev/block/<maj>:<min>` is a partition node, return its parent
+/// whole-disk `(major, minor)`.
+pub fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
+    let sys_node = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+    if !sys_node.join("partition").exists() {
+        return None;
+    }
+    let real_sys = std::fs::canonicalize(&sys_node).unwrap_or(sys_node);
+    let raw = std::fs::read_to_string(real_sys.parent()?.join("dev")).ok()?;
+    parse_sysfs_dev_num(&raw)
+}
+
+/// Collect sorted, deduplicated `/dev/disk/by-id/*` basenames resolving to
+/// `path`'s `(major, minor)` (empty for non-block devices).
+pub fn collect_hw_ids(path: &Path) -> Vec<String> {
+    let Ok(md) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !md.file_type().is_block_device() {
+        return Vec::new();
+    }
+    let target_rdev = md.rdev();
+    let Ok(entries) = std::fs::read_dir(DEFAULT_SCAN_DIR) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in entries.flatten() {
+        if let Ok(canon) = std::fs::canonicalize(entry.path())
+            && let Ok(m) = std::fs::metadata(&canon)
+            && m.file_type().is_block_device()
+            && m.rdev() == target_rdev
+        {
+            ids.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Best-effort lookup of `(part_uuid, gpt_type_guid, gpt_disk_guid)` for a
+/// Linux kernel block partition node by reading its parent whole disk's GPT.
+pub fn lookup_kernel_partition_gpt(
+    maj: u32,
+    min: u32,
+    parent: (u32, u32),
+) -> Option<(String, String, String)> {
+    let part_num: u32 = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let uevent =
+        std::fs::read_to_string(format!("/sys/dev/block/{}:{}/uevent", parent.0, parent.1)).ok()?;
+    let devname = uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("DEVNAME="))?
+        .trim();
+    let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
+    let pgeo = backing_geometry(&parent_file).ok()?;
+    let plbs = 1u64 << pgeo.logical_bs_shift;
+    let gpt = read_gpt(&parent_file, pgeo.size_bytes, plbs).ok()??;
+    let part = gpt.partition(part_num)?;
+    Some((
+        part.part_uuid_str(),
+        part.type_guid_str(),
+        gpt.disk_guid_str(),
+    ))
+}
+
+/// Convenience wrapper around [`lookup_kernel_partition_gpt`] starting from a
+/// device path. Returns `(part_uuid, gpt_type_guid, gpt_disk_guid)`.
+pub fn lookup_kernel_partition_gpt_by_path(path: &Path) -> Option<(String, String, String)> {
+    let md = std::fs::metadata(path).ok()?;
+    if !md.file_type().is_block_device() {
+        return None;
+    }
+    let rdev = md.rdev();
+    let maj = libc::major(rdev);
+    let min = libc::minor(rdev);
+    let parent = resolve_parent_dev_num(maj, min)?;
+    lookup_kernel_partition_gpt(maj, min, parent)
 }
 
 // ---- Tests ---------------------------------------------------------------
