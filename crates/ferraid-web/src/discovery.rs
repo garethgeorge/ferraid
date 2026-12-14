@@ -195,12 +195,60 @@ impl LivePoolEntry {
         let seq = self.next_frame_seq();
         self.latest_status = Some(info);
         self.latest_status_seq = seq;
+        self.latest_tick = None;
     }
 
     fn record_tick(&mut self, tick: MetricsTick) {
         let seq = self.next_frame_seq();
         self.latest_tick = Some(tick);
         self.latest_tick_seq = seq;
+    }
+
+    /// Return `latest_status` overlaid with `latest_tick` whenever a tick
+    /// arrived strictly after `latest_status`, matching [`Self::summary`].
+    fn effective_status(&self) -> Option<StatusInfo> {
+        let mut info = self.latest_status.clone()?;
+        let Some(tick) = self
+            .latest_tick
+            .as_ref()
+            .filter(|_| self.latest_tick_seq > self.latest_status_seq)
+        else {
+            return Some(info);
+        };
+
+        info.uptime_secs = info.uptime_secs.max(tick.uptime_ms / 1000);
+        info.status.dirty_regions = tick.dirty_regions;
+        info.status.ops = tick.ops.clone();
+        info.array_totals = tick.array_totals;
+
+        // Index-based per-disk and per-vdev overlays are valid only while
+        // `config_seqno` matches the cached snapshot's member/vdev layout.
+        if tick.config_seqno == info.status.config_seqno {
+            for sample in &tick.disks {
+                let idx = usize::from(sample.member_idx);
+                if let Some(member) = info.status.members.get_mut(idx) {
+                    member.metrics.inflight = sample.inflight;
+                    member.metrics.read_errors = member.metrics.read_errors.max(sample.read_errors);
+                    member.metrics.write_errors =
+                        member.metrics.write_errors.max(sample.write_errors);
+                    member.metrics.intent_errors =
+                        member.metrics.intent_errors.max(sample.intent_errors);
+                }
+                if let Some(os) = info.disk_os.get_mut(idx) {
+                    os.rates = sample.rates;
+                    os.intent_writes_per_sec = sample.intent_writes_per_sec;
+                    os.intent_p99_us = sample.intent_p99_us;
+                }
+            }
+            for sample in &tick.vdevs {
+                let idx = usize::from(sample.vdev_idx);
+                if let Some(vdev) = info.vdevs.get_mut(idx) {
+                    vdev.guest_rates = sample.guest_rates;
+                }
+            }
+        }
+
+        Some(info)
     }
 
     fn pool_name(&self) -> Option<String> {
@@ -386,12 +434,13 @@ impl PoolRegistry {
         (live, stopped)
     }
 
-    /// Return all cached live [`StatusInfo`] snapshots (for Prometheus `/metrics`).
+    /// Return all cached live [`StatusInfo`] snapshots overlaid with any newer
+    /// [`MetricsTick`] (for Prometheus `/metrics`).
     pub fn live_statuses(&self) -> Vec<StatusInfo> {
         let st = self.inner.read().expect("registry lock");
         st.live
             .values()
-            .filter_map(|e| e.latest_status.clone())
+            .filter_map(LivePoolEntry::effective_status)
             .collect()
     }
 
@@ -406,7 +455,7 @@ impl PoolRegistry {
                 if !pool_filter_matches(filter, &e.pool_guid, name.as_deref()) {
                     return None;
                 }
-                let status = e.latest_status.clone()?;
+                let status = e.effective_status()?;
                 Some(PoolStreamEnvelope {
                     pool_guid: e.pool_guid.clone(),
                     pool_name: name,
@@ -622,7 +671,7 @@ fn entry_to_resolved(entry: &LivePoolEntry) -> ResolvedPool {
     ResolvedPool::Live {
         pool_guid: entry.pool_guid.clone(),
         sock_path: entry.sock_path.clone(),
-        status: entry.latest_status.clone().map(Box::new),
+        status: entry.effective_status().map(Box::new),
         events: entry.events.iter().cloned().collect(),
         latest_event_seq: entry.latest_event_seq,
     }
@@ -1491,5 +1540,184 @@ mod tests {
         assert_eq!(live[0].ops, vec![sample_scrub_op(10, 100)]);
         assert_eq!(live[0].dirty_regions, Some(3));
         assert_eq!(live[0].array_totals, Some(snap2_totals));
+    }
+
+    #[test]
+    fn live_statuses_overlays_newer_metrics_tick_and_respects_config_seqno() {
+        use ferraid_common::disk::DiskMetrics;
+        use ferraid_common::disk_ref::DiskRef;
+        use ferraid_common::rpc::{
+            DiskLiveRates, DiskOsSnapshot, DiskTickSample, MemberStatus, VdevStatus, VdevTickSample,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PoolRegistry::new(dir.path().join("run"), dir.path().join("var"));
+        let guid = Guid([0xee; 32]);
+        let guid_hex = guid.to_hex();
+
+        {
+            let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+            let mut st = registry.inner.write().unwrap();
+            st.live.insert(
+                guid_hex.clone(),
+                LivePoolEntry {
+                    pool_guid: guid_hex.clone(),
+                    sock_path: dir.path().join("pool.sock"),
+                    meta: None,
+                    sock_ino: None,
+                    connected: true,
+                    latest_status: None,
+                    latest_status_seq: 0,
+                    latest_tick: None,
+                    latest_tick_seq: 0,
+                    frame_seq: 0,
+                    events: VecDeque::new(),
+                    latest_event_seq: 0,
+                    reconnect_notify: Arc::new(Notify::new()),
+                    shutdown_tx,
+                    task_handle: None,
+                },
+            );
+        }
+
+        let mut snap = sample_status_info(
+            guid,
+            5,
+            vec![sample_scrub_op(20, 100)],
+            ArrayLiveTotals::default(),
+        );
+        snap.status.config_seqno = 7;
+        snap.status.members = vec![MemberStatus {
+            name: "d0".into(),
+            guid: Guid([0x01; 32]),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            dref: DiskRef::Data(0),
+            dev_path: "/dev/sda".into(),
+            health: DiskHealth::Healthy,
+            size_bytes: 1 << 30,
+            metrics: DiskMetrics {
+                inflight: 1,
+                read_errors: 2,
+                write_errors: 1,
+                intent_errors: 0,
+                ..Default::default()
+            },
+            slot: None,
+            io_offset: 0,
+            failure_reason: None,
+        }];
+        snap.disk_os = vec![DiskOsSnapshot::default()];
+        snap.vdevs = vec![VdevStatus {
+            name: "d0".into(),
+            dev_id: 0,
+            bdev_path: "/dev/ublkb0".into(),
+            symlink_path: None,
+            size_bytes: 1 << 30,
+            mounts: Vec::new(),
+            guest_lat: Default::default(),
+            guest_rates: DiskLiveRates::default(),
+        }];
+
+        let mut last_boot_id = None;
+        let mut since_event_seq = None;
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::Snapshot(Box::new(snap)),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+
+        // Newer tick with matching config_seqno overlays all live fields onto `live_statuses()`.
+        let live_rates = DiskLiveRates {
+            read_iops: 321,
+            write_iops: 123,
+            read_bps: 4 << 20,
+            write_bps: 2 << 20,
+            ..Default::default()
+        };
+        let tick_totals = ArrayLiveTotals {
+            guest_read_iops: 321,
+            dev_write_iops: 200,
+            ..Default::default()
+        };
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::MetricsTick(MetricsTick {
+                uptime_ms: 45_000,
+                config_seqno: 7,
+                dirty_regions: 9,
+                array_totals: tick_totals,
+                disks: vec![DiskTickSample {
+                    member_idx: 0,
+                    inflight: 6,
+                    rates: live_rates,
+                    intent_writes_per_sec: 14,
+                    intent_p99_us: Some(850),
+                    read_errors: 4,
+                    write_errors: 3,
+                    intent_errors: 1,
+                }],
+                vdevs: vec![VdevTickSample {
+                    vdev_idx: 0,
+                    guest_rates: live_rates,
+                }],
+                ops: vec![sample_scrub_op(75, 100)],
+            }),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+
+        let statuses = registry.live_statuses();
+        assert_eq!(statuses.len(), 1);
+        let st = &statuses[0];
+        assert_eq!(st.uptime_secs, 45);
+        assert_eq!(st.status.dirty_regions, 9);
+        assert_eq!(st.status.ops, vec![sample_scrub_op(75, 100)]);
+        assert_eq!(st.array_totals, tick_totals);
+        assert_eq!(st.status.members[0].metrics.inflight, 6);
+        assert_eq!(st.status.members[0].metrics.read_errors, 4);
+        assert_eq!(st.status.members[0].metrics.write_errors, 3);
+        assert_eq!(st.status.members[0].metrics.intent_errors, 1);
+        assert_eq!(st.disk_os[0].rates, live_rates);
+        assert_eq!(st.disk_os[0].intent_writes_per_sec, 14);
+        assert_eq!(st.disk_os[0].intent_p99_us, Some(850));
+        assert_eq!(st.vdevs[0].guest_rates, live_rates);
+
+        // Empty ops tick clears ops immediately, and mismatched config_seqno leaves
+        // per-member/per-vdev snapshots untouched (does not misapply shifted indices).
+        apply_frame(
+            &registry,
+            &guid_hex,
+            &StreamFrame::MetricsTick(MetricsTick {
+                uptime_ms: 46_000,
+                config_seqno: 8,
+                dirty_regions: 0,
+                array_totals: ArrayLiveTotals::default(),
+                disks: vec![DiskTickSample {
+                    member_idx: 0,
+                    inflight: 99,
+                    rates: DiskLiveRates::default(),
+                    intent_writes_per_sec: 999,
+                    intent_p99_us: None,
+                    read_errors: 99,
+                    write_errors: 99,
+                    intent_errors: 99,
+                }],
+                vdevs: Vec::new(),
+                ops: Vec::new(),
+            }),
+            &mut last_boot_id,
+            &mut since_event_seq,
+        );
+
+        let statuses2 = registry.live_statuses();
+        assert_eq!(statuses2[0].status.dirty_regions, 0);
+        assert!(statuses2[0].status.ops.is_empty());
+        // Mismatched config_seqno kept the snapshot's baseline member/vdev metrics.
+        assert_eq!(statuses2[0].status.members[0].metrics.read_errors, 2);
+        assert_eq!(statuses2[0].status.members[0].metrics.inflight, 1);
     }
 }

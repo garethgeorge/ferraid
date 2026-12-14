@@ -214,11 +214,12 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
         );
     }
 
-    // 4. ferraid_disk_health{pool,disk,role,slot,health}
+    // 4. ferraid_disk_health{pool,guid,disk,role,slot,health}
     out.push_str("# HELP ferraid_disk_health Per-disk live health indicator (1 for active state, 0 otherwise).\n");
     out.push_str("# TYPE ferraid_disk_health gauge\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for m in &info.status.members {
             let disk = escape_label_value(&m.name);
             let role = member_role_str(m.role);
@@ -227,18 +228,19 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
                 let val = u8::from(m.health == h);
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_health{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",slot=\"{slot}\",health=\"{}\"}} {val}",
+                    "ferraid_disk_health{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",slot=\"{slot}\",health=\"{}\"}} {val}",
                     disk_health_str(h)
                 );
             }
         }
     }
 
-    // 5. ferraid_disk_io_ops_total{pool,disk,role,layer,op}
+    // 5. ferraid_disk_io_ops_total{pool,guid,disk,role,layer,op}
     out.push_str("# HELP ferraid_disk_io_ops_total Cumulative disk IO operations by layer (guest, dev, intent) and operation.\n");
     out.push_str("# TYPE ferraid_disk_io_ops_total counter\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for m in &info.status.members {
             let disk = escape_label_value(&m.name);
             let role = member_role_str(m.role);
@@ -247,29 +249,29 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
             if m.role == MemberRole::Data || dm.guest_reads > 0 || dm.guest_writes > 0 {
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"read\"}} {}",
+                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"read\"}} {}",
                     dm.guest_reads
                 );
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"write\"}} {}",
+                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"write\"}} {}",
                     dm.guest_writes
                 );
             }
 
             let _ = writeln!(
                 out,
-                "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"read\"}} {}",
+                "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"read\"}} {}",
                 dm.dev_reads
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"write\"}} {}",
+                "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"write\"}} {}",
                 dm.dev_writes
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"flush\"}} {}",
+                "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"flush\"}} {}",
                 dm.dev_flushes
             );
 
@@ -280,28 +282,29 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
             {
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"read\"}} {}",
+                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"read\"}} {}",
                     dm.intent_reads
                 );
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"write\"}} {}",
+                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"write\"}} {}",
                     dm.intent_writes
                 );
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"flush\"}} {}",
+                    "ferraid_disk_io_ops_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"flush\"}} {}",
                     dm.intent_flushes
                 );
             }
         }
     }
 
-    // 6. ferraid_disk_io_bytes_total{pool,disk,role,layer,op}
+    // 6. ferraid_disk_io_bytes_total{pool,guid,disk,role,layer,op}
     out.push_str("# HELP ferraid_disk_io_bytes_total Cumulative disk IO bytes transferred by layer (guest, dev, intent) and operation.\n");
     out.push_str("# TYPE ferraid_disk_io_bytes_total counter\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for m in &info.status.members {
             let disk = escape_label_value(&m.name);
             let role = member_role_str(m.role);
@@ -310,76 +313,78 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
             if m.role == MemberRole::Data || dm.guest_read_bytes > 0 || dm.guest_write_bytes > 0 {
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"read\"}} {}",
+                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"read\"}} {}",
                     dm.guest_read_bytes
                 );
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"write\"}} {}",
+                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"guest\",op=\"write\"}} {}",
                     dm.guest_write_bytes
                 );
             }
 
             let _ = writeln!(
                 out,
-                "ferraid_disk_io_bytes_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"read\"}} {}",
+                "ferraid_disk_io_bytes_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"read\"}} {}",
                 dm.dev_read_bytes
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_io_bytes_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"write\"}} {}",
+                "ferraid_disk_io_bytes_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"dev\",op=\"write\"}} {}",
                 dm.dev_write_bytes
             );
 
             if m.role == MemberRole::Parity || dm.intent_bytes > 0 {
                 let _ = writeln!(
                     out,
-                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"total\"}} {}",
+                    "ferraid_disk_io_bytes_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",layer=\"intent\",op=\"total\"}} {}",
                     dm.intent_bytes
                 );
             }
         }
     }
 
-    // 7. ferraid_disk_errors_total{pool,disk,role,kind}
+    // 7. ferraid_disk_errors_total{pool,guid,disk,role,kind}
     out.push_str(
         "# HELP ferraid_disk_errors_total Cumulative disk and intent-log IO errors by kind.\n",
     );
     out.push_str("# TYPE ferraid_disk_errors_total counter\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for m in &info.status.members {
             let disk = escape_label_value(&m.name);
             let role = member_role_str(m.role);
             let dm = &m.metrics;
             let _ = writeln!(
                 out,
-                "ferraid_disk_errors_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",kind=\"read\"}} {}",
+                "ferraid_disk_errors_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",kind=\"read\"}} {}",
                 dm.read_errors
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_errors_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",kind=\"write\"}} {}",
+                "ferraid_disk_errors_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",kind=\"write\"}} {}",
                 dm.write_errors
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_errors_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",kind=\"transient\"}} {}",
+                "ferraid_disk_errors_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",kind=\"transient\"}} {}",
                 dm.transient_errors
             );
             let _ = writeln!(
                 out,
-                "ferraid_disk_errors_total{{pool=\"{pool}\",disk=\"{disk}\",role=\"{role}\",kind=\"intent\"}} {}",
+                "ferraid_disk_errors_total{{pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",role=\"{role}\",kind=\"intent\"}} {}",
                 dm.intent_errors
             );
         }
     }
 
-    // 8. ferraid_disk_io_latency_microseconds_{bucket,sum,count}{pool,disk,class,op,le}
+    // 8. ferraid_disk_io_latency_microseconds_{bucket,sum,count}{pool,guid,disk,class,op,le}
     out.push_str("# HELP ferraid_disk_io_latency_microseconds Cumulative physical disk IO latency distribution in microseconds.\n");
     out.push_str("# TYPE ferraid_disk_io_latency_microseconds histogram\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for (idx, m) in info.status.members.iter().enumerate() {
             let Some(os) = info.disk_os.get(idx) else {
                 continue;
@@ -406,7 +411,7 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
                         continue;
                     }
                     let base = format!(
-                        "pool=\"{pool}\",disk=\"{disk}\",class=\"{}\",op=\"{op_name}\"",
+                        "pool=\"{pool}\",guid=\"{guid}\",disk=\"{disk}\",class=\"{}\",op=\"{op_name}\"",
                         class.name()
                     );
                     write_latency_histogram(
@@ -420,14 +425,15 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
         }
     }
 
-    // 9. ferraid_vdev_guest_latency_microseconds_{bucket,sum,count}{pool,vdev,op,le}
+    // 9. ferraid_vdev_guest_latency_microseconds_{bucket,sum,count}{pool,guid,vdev,op,le}
     out.push_str("# HELP ferraid_vdev_guest_latency_microseconds Cumulative end-to-end ublk guest IO latency distribution in microseconds.\n");
     out.push_str("# TYPE ferraid_vdev_guest_latency_microseconds histogram\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for vdev in &info.vdevs {
             let vdev_name = escape_label_value(&vdev.name);
-            let base = format!("pool=\"{pool}\",vdev=\"{vdev_name}\",op=\"all\"");
+            let base = format!("pool=\"{pool}\",guid=\"{guid}\",vdev=\"{vdev_name}\",op=\"all\"");
             write_latency_histogram(
                 &mut out,
                 "ferraid_vdev_guest_latency_microseconds",
@@ -437,11 +443,12 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
         }
     }
 
-    // 10a. ferraid_job_progress_ratio{pool,op}
+    // 10a. ferraid_job_progress_ratio{pool,guid,op}
     out.push_str("# HELP ferraid_job_progress_ratio Progress ratio (0.0 to 1.0) of active background jobs.\n");
     out.push_str("# TYPE ferraid_job_progress_ratio gauge\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for job in &info.status.ops {
             let op = escape_label_value(job.kind().name());
             let p = job.progress();
@@ -452,21 +459,22 @@ pub fn render_metrics(pools: &[StatusInfo]) -> String {
             };
             let _ = writeln!(
                 out,
-                "ferraid_job_progress_ratio{{pool=\"{pool}\",op=\"{op}\"}} {ratio:.6}"
+                "ferraid_job_progress_ratio{{pool=\"{pool}\",guid=\"{guid}\",op=\"{op}\"}} {ratio:.6}"
             );
         }
     }
 
-    // 10b. ferraid_job_rate_bytes_per_second{pool,op}
+    // 10b. ferraid_job_rate_bytes_per_second{pool,guid,op}
     out.push_str("# HELP ferraid_job_rate_bytes_per_second Sliding-window throughput in bytes/second of active background jobs.\n");
     out.push_str("# TYPE ferraid_job_rate_bytes_per_second gauge\n");
     for info in &sorted {
         let pool = escape_label_value(&info.status.array_name);
+        let guid = info.status.array_guid.to_hex();
         for job in &info.status.ops {
             let op = escape_label_value(job.kind().name());
             let _ = writeln!(
                 out,
-                "ferraid_job_rate_bytes_per_second{{pool=\"{pool}\",op=\"{op}\"}} {}",
+                "ferraid_job_rate_bytes_per_second{{pool=\"{pool}\",guid=\"{guid}\",op=\"{op}\"}} {}",
                 job.rate.bytes_per_sec
             );
         }
@@ -641,48 +649,313 @@ mod tests {
 
         let text = render_metrics(&[status]);
 
+        let g = "abababababababababababababababababababababababababababababababab";
+
         // Escaped label check + pool info/state/dirty/intent/copies
-        assert!(text.contains(
-            "ferraid_pool_info{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\",scheme=\"native_xor\",meta_mode=\"parity_meta\"} 1"
-        ));
-        assert!(text.contains("ferraid_pool_state{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\",state=\"degraded\"} 1"));
-        assert!(text.contains("ferraid_pool_state{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\",state=\"healthy\"} 0"));
-        assert!(text.contains("ferraid_pool_dirty_regions{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\"} 3"));
-        assert!(text.contains("ferraid_pool_intent_degraded{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\"} 1"));
-        assert!(text.contains("ferraid_pool_config_copies{pool=\"tank\\\"1\",guid=\"abababababababababababababababababababababababababababababababab\"} 2"));
+        assert!(text.contains(&format!(
+            "ferraid_pool_info{{pool=\"tank\\\"1\",guid=\"{g}\",scheme=\"native_xor\",meta_mode=\"parity_meta\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_state{{pool=\"tank\\\"1\",guid=\"{g}\",state=\"degraded\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_state{{pool=\"tank\\\"1\",guid=\"{g}\",state=\"healthy\"}} 0"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_dirty_regions{{pool=\"tank\\\"1\",guid=\"{g}\"}} 3"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_intent_degraded{{pool=\"tank\\\"1\",guid=\"{g}\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_config_copies{{pool=\"tank\\\"1\",guid=\"{g}\"}} 2"
+        )));
 
         // Disk health + ops + bytes + errors
-        assert!(text.contains("ferraid_disk_health{pool=\"tank\\\"1\",disk=\"d0\",role=\"data\",slot=\"1\",health=\"healthy\"} 1"));
-        assert!(text.contains("ferraid_disk_health{pool=\"tank\\\"1\",disk=\"p0\",role=\"parity\",slot=\"0\",health=\"failed\"} 1"));
-        assert!(text.contains("ferraid_disk_io_ops_total{pool=\"tank\\\"1\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"} 100"));
-        assert!(text.contains("ferraid_disk_io_ops_total{pool=\"tank\\\"1\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"write\"} 25"));
-        assert!(text.contains("ferraid_disk_io_bytes_total{pool=\"tank\\\"1\",disk=\"d0\",role=\"data\",layer=\"dev\",op=\"write\"} 225280"));
-        assert!(text.contains("ferraid_disk_io_bytes_total{pool=\"tank\\\"1\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"total\"} 102400"));
-        assert!(text.contains("ferraid_disk_errors_total{pool=\"tank\\\"1\",disk=\"p0\",role=\"parity\",kind=\"intent\"} 7"));
+        assert!(text.contains(&format!(
+            "ferraid_disk_health{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",role=\"data\",slot=\"1\",health=\"healthy\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_health{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"p0\",role=\"parity\",slot=\"0\",health=\"failed\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_ops_total{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"}} 100"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_ops_total{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"write\"}} 25"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_bytes_total{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",role=\"data\",layer=\"dev\",op=\"write\"}} 225280"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_bytes_total{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"total\"}} 102400"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"p0\",role=\"parity\",kind=\"intent\"}} 7"
+        )));
 
         // Exact cumulative LatencyHist buckets: 1 us (<2), 10 us (<16), 50_000 us (+Inf)
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"} 1"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\",le=\"8\"} 1"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\",le=\"16\"} 2"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\",le=\"32768\"} 2"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\",le=\"+Inf\"} 3"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_sum{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\"} 50011"));
-        assert!(text.contains("ferraid_disk_io_latency_microseconds_count{pool=\"tank\\\"1\",disk=\"d0\",class=\"data\",op=\"read\"} 3"));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"8\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"16\"}} 2"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"32768\"}} 2"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"+Inf\"}} 3"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_sum{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\"}} 50011"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_latency_microseconds_count{{pool=\"tank\\\"1\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\"}} 3"
+        )));
 
         // Vdev guest latency buckets: 5 us (<8), 1000 us (<1024)
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\",le=\"4\"} 0"));
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\",le=\"8\"} 1"));
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\",le=\"1024\"} 2"));
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\",le=\"+Inf\"} 2"));
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_sum{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\"} 1005"));
-        assert!(text.contains("ferraid_vdev_guest_latency_microseconds_count{pool=\"tank\\\"1\",vdev=\"d0\",op=\"all\"} 2"));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"4\"}} 0"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"8\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"1024\"}} 2"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"+Inf\"}} 2"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_sum{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\"}} 1005"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_count{{pool=\"tank\\\"1\",guid=\"{g}\",vdev=\"d0\",op=\"all\"}} 2"
+        )));
 
         // Job progress & rate
-        assert!(
-            text.contains("ferraid_job_progress_ratio{pool=\"tank\\\"1\",op=\"scrub\"} 0.250000")
-        );
-        assert!(text.contains(
-            "ferraid_job_rate_bytes_per_second{pool=\"tank\\\"1\",op=\"scrub\"} 12345678"
-        ));
+        assert!(text.contains(&format!(
+            "ferraid_job_progress_ratio{{pool=\"tank\\\"1\",guid=\"{g}\",op=\"scrub\"}} 0.250000"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_job_rate_bytes_per_second{{pool=\"tank\\\"1\",guid=\"{g}\",op=\"scrub\"}} 12345678"
+        )));
+    }
+
+    #[test]
+    fn multi_pool_same_name_preserves_unique_guid_on_all_series() {
+        use std::collections::{HashMap, HashSet};
+
+        fn make_pool(
+            guid: Guid,
+            dirty_regions: u64,
+            reads: u64,
+            errors: u64,
+            lat_us: u64,
+            cursor: u64,
+            rate_bps: u64,
+        ) -> StatusInfo {
+            let mut d0_hist = DevIoClassHist::default();
+            d0_hist.record_read_us(IoClass::Data, lat_us);
+            let mut guest_lat = LatencyHist::default();
+            guest_lat.record_us(lat_us);
+
+            StatusInfo {
+                version: "0.1.0".into(),
+                pid: 100,
+                boot_id: 1,
+                uptime_secs: 60,
+                status: ArrayStatus {
+                    array_name: "tank".into(),
+                    array_guid: guid,
+                    config_seqno: 1,
+                    state: ArrayState::Healthy,
+                    stats: ArrayStats::default(),
+                    dirty_regions,
+                    members: vec![
+                        MemberStatus {
+                            name: "d0".into(),
+                            guid: Guid([0x10; 32]),
+                            role: MemberRole::Data,
+                            state: MemberState::Ok,
+                            dref: DiskRef::Data(0),
+                            dev_path: "/dev/sda".into(),
+                            health: DiskHealth::Healthy,
+                            size_bytes: 1 << 30,
+                            metrics: DiskMetrics {
+                                guest_reads: reads,
+                                dev_reads: reads,
+                                read_errors: errors,
+                                ..Default::default()
+                            },
+                            slot: None,
+                            io_offset: 0,
+                            failure_reason: None,
+                        },
+                        MemberStatus {
+                            name: "p0".into(),
+                            guid: Guid([0x20; 32]),
+                            role: MemberRole::Parity,
+                            state: MemberState::Ok,
+                            dref: DiskRef::Parity(0),
+                            dev_path: "/dev/sdb".into(),
+                            health: DiskHealth::Healthy,
+                            size_bytes: 1 << 30,
+                            metrics: DiskMetrics {
+                                intent_writes: reads,
+                                intent_bytes: reads * 4096,
+                                intent_errors: errors,
+                                ..Default::default()
+                            },
+                            slot: None,
+                            io_offset: 0,
+                            failure_reason: None,
+                        },
+                    ],
+                    ops: vec![OpProgress {
+                        snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                            progress: Progress {
+                                kind: OpKind::Scrub,
+                                unit: OpUnit::Granules,
+                                cursor,
+                                total: 100,
+                                done: false,
+                            },
+                            clean: cursor,
+                            repaired_parity: 0,
+                            repairs: Default::default(),
+                            aborted: false,
+                        }),
+                        elapsed_ms: 1000,
+                        rate: WindowedRate {
+                            bytes_per_sec: rate_bps,
+                            eta_ms: Some(1000),
+                        },
+                        paused: false,
+                        cancellable: true,
+                    }],
+                    last_rebuild: None,
+                    last_scrub: None,
+                    last_verify: None,
+                    last_recovery: None,
+                    last_idle_clear: None,
+                    granule_size: 4096,
+                    region_size: 65536,
+                    parity_cover: 1 << 30,
+                    metadata_mode: MetadataMode::ParityMeta,
+                    metadata: MetadataStatus::ParityMeta {
+                        placement: "tail_16m".into(),
+                        copies: 2,
+                    },
+                    parity_scheme: ParityScheme::Native,
+                    read_only: false,
+                    intent_degraded: false,
+                    intent_degraded_members: Vec::new(),
+                    warnings: Vec::new(),
+                    config_redundancy_warning: None,
+                },
+                array_totals: ArrayLiveTotals::default(),
+                disk_os: vec![
+                    DiskOsSnapshot {
+                        lat: d0_hist,
+                        ..Default::default()
+                    },
+                    DiskOsSnapshot::default(),
+                ],
+                vdevs: vec![VdevStatus {
+                    name: "d0".into(),
+                    dev_id: 0,
+                    bdev_path: "/dev/ublkb0".into(),
+                    symlink_path: None,
+                    size_bytes: 1 << 30,
+                    mounts: Vec::new(),
+                    guest_lat,
+                    guest_rates: DiskLiveRates::default(),
+                }],
+                recent_events: Vec::new(),
+            }
+        }
+
+        let guid_a = Guid([0x11; 32]);
+        let guid_b = Guid([0x22; 32]);
+        let ga = guid_a.to_hex();
+        let gb = guid_b.to_hex();
+
+        let p_a = make_pool(guid_a, 2, 100, 1, 5, 25, 1_000_000);
+        let p_b = make_pool(guid_b, 9, 500, 4, 500, 75, 9_000_000);
+
+        let text = render_metrics(&[p_b, p_a]);
+
+        // Every single sample line MUST carry `pool="tank",guid="..."` and have a unique series key
+        // (zero collisions even though both pools share identical name, disk, vdev, and job names).
+        let mut seen_series = HashSet::new();
+        let mut prev_bucket: HashMap<String, u64> = HashMap::new();
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (series_key, val_str) = line.rsplit_once(' ').expect("metric line has value");
+            assert!(
+                series_key.contains("pool=\"tank\",guid=\""),
+                "missing pool+guid identity on series: {line}"
+            );
+            assert!(
+                seen_series.insert(series_key.to_string()),
+                "duplicate colliding Prometheus time series: {series_key}"
+            );
+            if let Some(idx) = series_key.find(",le=\"") {
+                let count: u64 = val_str.parse().unwrap();
+                let base_key = series_key[..idx].to_string();
+                if let Some(&prev) = prev_bucket.get(&base_key) {
+                    assert!(
+                        count >= prev,
+                        "non-monotonic bucket for {base_key}: {count} < {prev}"
+                    );
+                }
+                prev_bucket.insert(base_key, count);
+            }
+        }
+
+        // Spot-check distinct per-GUID values on pool, disk, vdev, and job families.
+        assert!(text.contains(&format!(
+            "ferraid_pool_dirty_regions{{pool=\"tank\",guid=\"{ga}\"}} 2"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_pool_dirty_regions{{pool=\"tank\",guid=\"{gb}\"}} 9"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_ops_total{{pool=\"tank\",guid=\"{ga}\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"}} 100"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_io_ops_total{{pool=\"tank\",guid=\"{gb}\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"}} 500"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tank\",guid=\"{ga}\",disk=\"d0\",role=\"data\",kind=\"read\"}} 1"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tank\",guid=\"{gb}\",disk=\"d0\",role=\"data\",kind=\"read\"}} 4"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_sum{{pool=\"tank\",guid=\"{ga}\",vdev=\"d0\",op=\"all\"}} 5"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_vdev_guest_latency_microseconds_sum{{pool=\"tank\",guid=\"{gb}\",vdev=\"d0\",op=\"all\"}} 500"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_job_progress_ratio{{pool=\"tank\",guid=\"{ga}\",op=\"scrub\"}} 0.250000"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_job_progress_ratio{{pool=\"tank\",guid=\"{gb}\",op=\"scrub\"}} 0.750000"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_job_rate_bytes_per_second{{pool=\"tank\",guid=\"{ga}\",op=\"scrub\"}} 1000000"
+        )));
+        assert!(text.contains(&format!(
+            "ferraid_job_rate_bytes_per_second{{pool=\"tank\",guid=\"{gb}\",op=\"scrub\"}} 9000000"
+        )));
     }
 }

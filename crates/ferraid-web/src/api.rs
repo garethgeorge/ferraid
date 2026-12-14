@@ -204,8 +204,6 @@ async fn get_pool_events(
         ResolvedPool::Live {
             pool_guid,
             sock_path,
-            events: cached_events,
-            latest_event_seq,
             ..
         } => {
             let req = RpcRequest::Events {
@@ -222,24 +220,13 @@ async fn get_pool_events(
                     }),
                 )
                     .into_response(),
-                Ok(RpcResponse::Error {
-                    code: RpcErrorCode::PermissionDenied,
-                    message,
-                }) => json_error(StatusCode::FORBIDDEN, "permission_denied", message),
                 Ok(RpcResponse::Error { code, message }) => map_rpc_error(code, message, false),
-                Ok(_) | Err(_) => {
-                    // Fall back to the cached event ring if worker is briefly restarting.
-                    let filtered = filter_cached_events(cached_events, query.since, query.limit);
-                    (
-                        StatusCode::OK,
-                        Json(PoolEventsResponse {
-                            pool_guid,
-                            events: filtered,
-                            latest_seq: latest_event_seq,
-                        }),
-                    )
-                        .into_response()
-                }
+                Ok(other) => json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "unexpected_response",
+                    format!("unexpected response from pool socket: {other:?}"),
+                ),
+                Err(e) => map_client_error(e, false),
             }
         }
         ResolvedPool::Stopped(stopped) => (
@@ -252,24 +239,6 @@ async fn get_pool_events(
         )
             .into_response(),
     }
-}
-
-fn filter_cached_events(
-    events: Vec<ArrayEvent>,
-    since: Option<u64>,
-    limit: Option<usize>,
-) -> Vec<ArrayEvent> {
-    let mut filtered: Vec<ArrayEvent> = events
-        .into_iter()
-        .filter(|e| since.is_none_or(|s| e.seq > s))
-        .collect();
-    if let Some(lim) = limit
-        && filtered.len() > lim
-    {
-        let drop_n = filtered.len() - lim;
-        filtered.drain(..drop_n);
-    }
-    filtered
 }
 
 /// `GET /api/v1/stream?pool={guid}&interval_ms=500` — Server-Sent Events stream.
@@ -496,24 +465,42 @@ async fn post_plan(State(state): State<AppState>, Json(req): Json<PlanRequest>) 
 async fn post_execute(State(state): State<AppState>, Json(req): Json<ExecuteRequest>) -> Response {
     let cached_hint = state.registry.lookup_plan_route(&req.plan_token);
 
-    let (target_sock, is_admin_sock): (PathBuf, bool) =
-        if let Some(target_pool) = req.target_pool.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some((_guid, sock)) = state.registry.resolve_live_sock(target_pool) {
-                (sock, false)
-            } else if let Some(ref hint) = cached_hint {
-                (hint.target_sock.clone(), hint.is_admin_sock)
-            } else {
+    let (target_sock, is_admin_sock): (PathBuf, bool) = match req.target_pool.as_deref() {
+        Some(raw_target) => {
+            let target_pool = raw_target.trim();
+            if target_pool.is_empty() {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_target_pool",
+                    "target_pool must not be blank when provided",
+                );
+            }
+            let Some((_guid, sock)) = state.registry.resolve_live_sock(target_pool) else {
                 return json_error(
                     StatusCode::NOT_FOUND,
                     "not_found",
                     format!("live pool '{target_pool}' not found"),
                 );
+            };
+            if let Some(ref hint) = cached_hint
+                && (hint.is_admin_sock || hint.target_sock != sock)
+            {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "target_pool_mismatch",
+                    format!("plan_token does not belong to target_pool '{target_pool}'"),
+                );
             }
-        } else if let Some(ref hint) = cached_hint {
-            (hint.target_sock.clone(), hint.is_admin_sock)
-        } else {
-            (state.registry.admin_sock_path(), true)
-        };
+            (sock, false)
+        }
+        None => {
+            if let Some(ref hint) = cached_hint {
+                (hint.target_sock.clone(), hint.is_admin_sock)
+            } else {
+                (state.registry.admin_sock_path(), true)
+            }
+        }
+    };
 
     let confirm_for_check = req.confirm.clone();
     let token_for_cleanup = req.plan_token.clone();
@@ -1811,26 +1798,47 @@ mod tests {
             metrics_resp.headers.get("content-type").map(String::as_str),
             Some(PROMETHEUS_CONTENT_TYPE)
         );
+        let g = live_guid.to_hex();
         for expected in [
-            "ferraid_pool_info{pool=\"tank\"",
-            "ferraid_pool_state{pool=\"tank\"",
-            "ferraid_pool_dirty_regions{pool=\"tank\"",
-            "ferraid_pool_intent_degraded{pool=\"tank\"",
-            "ferraid_pool_config_copies{pool=\"tank\"",
-            "ferraid_disk_health{pool=\"tank\",disk=\"d0\"",
-            "ferraid_disk_io_ops_total{pool=\"tank\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"} 10",
-            "ferraid_disk_io_bytes_total{pool=\"tank\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"total\"} 20480",
-            "ferraid_disk_errors_total{pool=\"tank\",disk=\"d0\",role=\"data\",kind=\"read\"} 0",
-            "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"} 1",
-            "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"16\"} 2",
-            "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"+Inf\"} 2",
-            "ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\",vdev=\"d0\",op=\"all\",le=\"16\"} 1",
-            "ferraid_vdev_guest_latency_microseconds_bucket{pool=\"tank\",vdev=\"d0\",op=\"all\",le=\"+Inf\"} 2",
-            "ferraid_job_progress_ratio{pool=\"tank\",op=\"scrub\"} 0.500000",
-            "ferraid_job_rate_bytes_per_second{pool=\"tank\",op=\"scrub\"} 8388608",
+            format!("ferraid_pool_info{{pool=\"tank\",guid=\"{g}\""),
+            format!("ferraid_pool_state{{pool=\"tank\",guid=\"{g}\""),
+            format!("ferraid_pool_dirty_regions{{pool=\"tank\",guid=\"{g}\""),
+            format!("ferraid_pool_intent_degraded{{pool=\"tank\",guid=\"{g}\""),
+            format!("ferraid_pool_config_copies{{pool=\"tank\",guid=\"{g}\""),
+            format!("ferraid_disk_health{{pool=\"tank\",guid=\"{g}\",disk=\"d0\""),
+            format!(
+                "ferraid_disk_io_ops_total{{pool=\"tank\",guid=\"{g}\",disk=\"d0\",role=\"data\",layer=\"guest\",op=\"read\"}} 10"
+            ),
+            format!(
+                "ferraid_disk_io_bytes_total{{pool=\"tank\",guid=\"{g}\",disk=\"p0\",role=\"parity\",layer=\"intent\",op=\"total\"}} 20480"
+            ),
+            format!(
+                "ferraid_disk_errors_total{{pool=\"tank\",guid=\"{g}\",disk=\"d0\",role=\"data\",kind=\"read\"}} 0"
+            ),
+            format!(
+                "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"}} 1"
+            ),
+            format!(
+                "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"16\"}} 2"
+            ),
+            format!(
+                "ferraid_disk_io_latency_microseconds_bucket{{pool=\"tank\",guid=\"{g}\",disk=\"d0\",class=\"data\",op=\"read\",le=\"+Inf\"}} 2"
+            ),
+            format!(
+                "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"16\"}} 1"
+            ),
+            format!(
+                "ferraid_vdev_guest_latency_microseconds_bucket{{pool=\"tank\",guid=\"{g}\",vdev=\"d0\",op=\"all\",le=\"+Inf\"}} 2"
+            ),
+            format!(
+                "ferraid_job_progress_ratio{{pool=\"tank\",guid=\"{g}\",op=\"scrub\"}} 0.500000"
+            ),
+            format!(
+                "ferraid_job_rate_bytes_per_second{{pool=\"tank\",guid=\"{g}\",op=\"scrub\"}} 8388608"
+            ),
         ] {
             assert!(
-                metrics_resp.body.contains(expected),
+                metrics_resp.body.contains(&expected),
                 "missing expected Prometheus line `{expected}` in:\n{}",
                 metrics_resp.body
             );
@@ -2214,5 +2222,530 @@ mod tests {
         srv.shutdown().await.unwrap();
         worker1.stop().await;
         worker2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn get_pool_events_surfaces_permission_denied_and_unavailable_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        let var_dir = tmp.path().join("var");
+        let guid = Guid([0x71; 32]);
+        let pool_dir = run_dir.join("pools").join(guid.to_hex());
+        std::fs::create_dir_all(&pool_dir).unwrap();
+        let sock_path = pool_dir.join("pool.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let meta = RuntimeMeta {
+            pool_guid: guid.to_hex(),
+            pool_name: "evpool".into(),
+            pid: 8001,
+            boot_id: 11,
+            protocol_version: 2,
+            started_at_unix: 1_700_000_000,
+        };
+        std::fs::write(
+            pool_dir.join("meta.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Mock worker that sends a valid Subscribe Snapshot (populating the cached
+        // event ring), but rejects single-reply `RpcRequest::Events` with PermissionDenied.
+        let status = sample_status("evpool", guid, 11, 8001);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = acc else { break };
+                let st = status.clone();
+                let mut conn_stop = stop_rx.clone();
+                tokio::spawn(async move {
+                    let (rh, mut wh) = stream.into_split();
+                    let mut br = BufReader::new(rh);
+                    let mut line = String::new();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_str::<WireRequest>(line.trim()) else {
+                        return;
+                    };
+                    match req.req {
+                        RpcRequest::Subscribe { .. } => {
+                            send_frame(&mut wh, &StreamFrame::Snapshot(Box::new(st))).await;
+                            let _ = conn_stop.changed().await;
+                        }
+                        RpcRequest::Events { .. } => {
+                            send_wire(
+                                &mut wh,
+                                req.id,
+                                RpcResponse::Error {
+                                    code: RpcErrorCode::PermissionDenied,
+                                    message: "peer denied on events".into(),
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let auth = AuthConfig::resolve(lo, Some("ev-tok"), None, None, false).unwrap();
+        let srv = WebServer::start(
+            lo,
+            run_dir.clone(),
+            var_dir.clone(),
+            auth,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let addr = srv.local_addr;
+        let auth_hdr = ("Authorization", "Bearer ev-tok");
+
+        wait_pool_connected(addr, &guid.to_hex(), Some(auth_hdr)).await;
+
+        // 1. PermissionDenied RPC error MUST return 403 Forbidden (never 200 cached fallback).
+        let r_denied = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/pools/{}/events", guid.to_hex()),
+            &[auth_hdr],
+            None,
+        )
+        .await;
+        assert_eq!(r_denied.status, 403, "body={}", r_denied.body);
+        assert!(r_denied.body.contains("permission_denied"));
+
+        // 2. Dead / unreachable pool.sock (while meta.json remains) MUST return 503 Service Unavailable.
+        let _ = stop_tx.send(true);
+        let _ = worker_handle.await;
+        let _ = std::fs::remove_file(&sock_path);
+
+        let r_unavail = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/pools/{}/events", guid.to_hex()),
+            &[auth_hdr],
+            None,
+        )
+        .await;
+        assert_eq!(r_unavail.status, 503, "body={}", r_unavail.body);
+        assert!(r_unavail.body.contains("pool_unavailable"));
+
+        // 3. Socket-level EACCES from ClientError also maps to 403 Forbidden.
+        let perm_resp = map_client_error(
+            ClientError::Connect {
+                path: sock_path.clone(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            },
+            false,
+        );
+        assert_eq!(perm_resp.status(), StatusCode::FORBIDDEN);
+
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_execute_rejects_unknown_or_mismatched_target_pool_without_hint_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        let var_dir = tmp.path().join("var");
+        let guid_a = Guid([0x81; 32]);
+        let guid_b = Guid([0x82; 32]);
+        let stopped_guid = Guid([0x83; 32]);
+        let foreign_guid = Guid([0x84; 32]);
+
+        write_stopped_pool_config(&var_dir, "stopped-pool", stopped_guid);
+        let worker_a = MockPoolWorker::spawn(&run_dir, "pool-a", guid_a, 100, 9001).await;
+        let worker_b = MockPoolWorker::spawn(&run_dir, "pool-b", guid_b, 200, 9002).await;
+        let (admin_stop, admin_handle) = spawn_mock_admin_sock(&run_dir, foreign_guid).await;
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let auth = AuthConfig::resolve(lo, Some("exec-tok"), None, None, false).unwrap();
+        let srv = WebServer::start(
+            lo,
+            run_dir.clone(),
+            var_dir.clone(),
+            auth,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let addr = srv.local_addr;
+        let auth_hdr = ("Authorization", "Bearer exec-tok");
+        let json_hdrs = [auth_hdr, ("Content-Type", "application/json")];
+
+        wait_pool_connected(addr, &guid_a.to_hex(), Some(auth_hdr)).await;
+        wait_pool_connected(addr, &guid_b.to_hex(), Some(auth_hdr)).await;
+
+        // Plan a Ring-2 action on `pool-a` (`tok-ok`) and a Ring-3 action on `admin.sock` (`tok-admin-wipe`).
+        let p_a = http_req(
+            addr,
+            "POST",
+            "/api/v1/plan",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "pool-a",
+                    "action": { "kind": "pool_rename", "new_name": "pool-a2" }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(p_a.status, 200);
+
+        let p_r3 = http_req(
+            addr,
+            "POST",
+            "/api/v1/plan",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "action": { "kind": "disk_wipe", "devices": ["/dev/loop9"] }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(p_r3.status, 200);
+
+        // 1. Unknown target_pool with cached Ring-2 token -> 404 (never falls back to cached_hint!).
+        let r_unknown = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "no-such-pool",
+                    "plan_token": "tok-ok",
+                    "confirm": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_unknown.status, 404, "body={}", r_unknown.body);
+
+        // 2. Stopped target_pool with cached Ring-2 token -> 404 (never falls back to cached_hint!).
+        let r_stopped = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "stopped-pool",
+                    "plan_token": "tok-ok",
+                    "confirm": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_stopped.status, 404, "body={}", r_stopped.body);
+
+        // 3. Unknown target_pool with cached Ring-3 token -> 404 (never falls back to admin.sock!).
+        let r_unknown_r3 = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "no-such-pool",
+                    "plan_token": "tok-admin-wipe",
+                    "confirm": { "confirm_pool": "backup" }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_unknown_r3.status, 404, "body={}", r_unknown_r3.body);
+
+        // 4. Blank target_pool string -> 400 invalid_target_pool.
+        let r_blank = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "   ",
+                    "plan_token": "tok-ok",
+                    "confirm": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_blank.status, 400, "body={}", r_blank.body);
+        assert!(r_blank.body.contains("invalid_target_pool"));
+
+        // 5. Different live pool (`pool-b`) with `pool-a`'s token -> 400 target_pool_mismatch.
+        let r_mismatch = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "pool-b",
+                    "plan_token": "tok-ok",
+                    "confirm": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_mismatch.status, 400, "body={}", r_mismatch.body);
+        assert!(r_mismatch.body.contains("target_pool_mismatch"));
+
+        // 6. Live pool (`pool-a`) with Ring-3 admin token -> 400 target_pool_mismatch.
+        let r_admin_mismatch = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "pool-a",
+                    "plan_token": "tok-admin-wipe",
+                    "confirm": { "confirm_pool": "backup" }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            r_admin_mismatch.status, 400,
+            "body={}",
+            r_admin_mismatch.body
+        );
+        assert!(r_admin_mismatch.body.contains("target_pool_mismatch"));
+
+        // 7. Exact matching executions still succeed cleanly.
+        let r_ok_a = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "target_pool": "pool-a",
+                    "plan_token": "tok-ok",
+                    "confirm": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_ok_a.status, 200);
+
+        let r_ok_r3 = http_req(
+            addr,
+            "POST",
+            "/api/v1/execute",
+            &json_hdrs,
+            Some(
+                &serde_json::json!({
+                    "plan_token": "tok-admin-wipe",
+                    "confirm": { "confirm_pool": "backup" }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(r_ok_r3.status, 200);
+
+        let _ = admin_stop.send(true);
+        let _ = admin_handle.await;
+        srv.shutdown().await.unwrap();
+        worker_a.stop().await;
+        worker_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn metrics_reflects_live_metrics_tick_overlay_and_ws_cswsh_enforcement() {
+        use ferraid_common::rpc::DiskTickSample;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        let var_dir = tmp.path().join("var");
+        let guid = Guid([0x91; 32]);
+        let g = guid.to_hex();
+        let worker = MockPoolWorker::spawn(&run_dir, "tickpool", guid, 501, 9501).await;
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let auth = AuthConfig::resolve(lo, Some("tick-tok"), None, None, false).unwrap();
+        let srv = WebServer::start(
+            lo,
+            run_dir.clone(),
+            var_dir.clone(),
+            auth,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let addr = srv.local_addr;
+        let auth_hdr = ("Authorization", "Bearer tick-tok");
+
+        wait_pool_connected(addr, &g, Some(auth_hdr)).await;
+
+        // Subscribe via SSE so we know precisely when the registry has processed each tick.
+        let mut sse =
+            TestSseClient::connect(addr, &format!("/api/v1/stream?pool={g}"), &[auth_hdr]).await;
+        let _init = sse.next_envelope().await;
+
+        // 1. Send a live MetricsTick updating dirty_regions, disk errors, and scrub progress.
+        worker.send_frame(StreamFrame::MetricsTick(MetricsTick {
+            uptime_ms: 90_000,
+            config_seqno: 7,
+            dirty_regions: 11,
+            array_totals: ArrayLiveTotals::default(),
+            disks: vec![
+                DiskTickSample {
+                    member_idx: 0,
+                    inflight: 3,
+                    rates: DiskLiveRates::default(),
+                    intent_writes_per_sec: 0,
+                    intent_p99_us: None,
+                    read_errors: 4,
+                    write_errors: 2,
+                    intent_errors: 0,
+                },
+                DiskTickSample {
+                    member_idx: 1,
+                    inflight: 1,
+                    rates: DiskLiveRates::default(),
+                    intent_writes_per_sec: 12,
+                    intent_p99_us: Some(400),
+                    read_errors: 0,
+                    write_errors: 0,
+                    intent_errors: 5,
+                },
+            ],
+            vdevs: Vec::new(),
+            ops: vec![OpProgress {
+                snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 80,
+                        total: 100,
+                        done: false,
+                    },
+                    clean: 80,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted: false,
+                }),
+                elapsed_ms: 2000,
+                rate: WindowedRate {
+                    bytes_per_sec: 16_777_216,
+                    eta_ms: Some(500),
+                },
+                paused: false,
+                cancellable: true,
+            }],
+        }));
+        let _tick1 = sse.next_envelope().await;
+
+        let m1 = http_req(addr, "GET", "/metrics", &[auth_hdr], None).await;
+        assert_eq!(m1.status, 200);
+        assert!(
+            m1.body.contains(&format!(
+                "ferraid_pool_dirty_regions{{pool=\"tickpool\",guid=\"{g}\"}} 11"
+            )),
+            "expected live dirty_regions in /metrics:\n{}",
+            m1.body
+        );
+        assert!(m1.body.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tickpool\",guid=\"{g}\",disk=\"d0\",role=\"data\",kind=\"read\"}} 4"
+        )));
+        assert!(m1.body.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tickpool\",guid=\"{g}\",disk=\"d0\",role=\"data\",kind=\"write\"}} 2"
+        )));
+        assert!(m1.body.contains(&format!(
+            "ferraid_disk_errors_total{{pool=\"tickpool\",guid=\"{g}\",disk=\"p0\",role=\"parity\",kind=\"intent\"}} 5"
+        )));
+        assert!(m1.body.contains(&format!(
+            "ferraid_job_progress_ratio{{pool=\"tickpool\",guid=\"{g}\",op=\"scrub\"}} 0.800000"
+        )));
+        assert!(m1.body.contains(&format!(
+            "ferraid_job_rate_bytes_per_second{{pool=\"tickpool\",guid=\"{g}\",op=\"scrub\"}} 16777216"
+        )));
+
+        // 2. Send a newer tick with empty ops -> job metrics MUST clear immediately in /metrics.
+        worker.send_frame(StreamFrame::MetricsTick(MetricsTick {
+            uptime_ms: 91_000,
+            config_seqno: 7,
+            dirty_regions: 0,
+            array_totals: ArrayLiveTotals::default(),
+            disks: Vec::new(),
+            vdevs: Vec::new(),
+            ops: Vec::new(),
+        }));
+        let _tick2 = sse.next_envelope().await;
+
+        let m2 = http_req(addr, "GET", "/metrics", &[auth_hdr], None).await;
+        assert_eq!(m2.status, 200);
+        assert!(m2.body.contains(&format!(
+            "ferraid_pool_dirty_regions{{pool=\"tickpool\",guid=\"{g}\"}} 0"
+        )));
+        assert!(
+            !m2.body.contains(&format!(
+                "ferraid_job_progress_ratio{{pool=\"tickpool\",guid=\"{g}\""
+            )),
+            "finished job should clear immediately from /metrics:\n{}",
+            m2.body
+        );
+
+        // 3. End-to-end WebSocket CSWSH enforcement on `/api/v1/ws`:
+        // Unauthenticated WS upgrade -> 401; cross-origin WS upgrade with Bearer -> 403.
+        let ws_unauth = http_req(
+            addr,
+            "GET",
+            "/api/v1/ws",
+            &[
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(ws_unauth.status, 401);
+
+        let ws_cswsh = http_req(
+            addr,
+            "GET",
+            "/api/v1/ws",
+            &[
+                auth_hdr,
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+                ("Origin", "https://evil.example"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(ws_cswsh.status, 403);
+        assert!(ws_cswsh.body.contains("csrf_rejected"));
+
+        drop(sse);
+        srv.shutdown().await.unwrap();
+        worker.stop().await;
     }
 }
