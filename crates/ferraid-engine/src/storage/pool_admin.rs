@@ -2103,7 +2103,7 @@ pub fn rename_pool_offline(
     crate::storage::pool_lock::validate_safe_name(new_name).context("invalid new pool name")?;
     if let Some(sock) = pool_daemon_running(pool, &[]) {
         bail!(
-            "pool '{pool}' is currently running (control socket {}); use online rename instead",
+            "pool '{pool}' is currently running (control socket {}); stop it with `ferraid down {pool}` first",
             sock.display()
         );
     }
@@ -2155,7 +2155,7 @@ pub fn rename_disk_offline(
     crate::storage::pool_lock::validate_safe_name(new_name).context("invalid new disk name")?;
     if let Some(sock) = pool_daemon_running(pool, &[]) {
         bail!(
-            "pool '{pool}' is currently running (control socket {}); use online rename instead",
+            "pool '{pool}' is currently running (control socket {}); stop it with `ferraid down {pool}` first",
             sock.display()
         );
     }

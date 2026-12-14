@@ -1,7 +1,7 @@
 //! Stateless anti-TOCTOU `PreviewPlan -> Execute` guard.
 //!
 //! Shared by online pool mutations on `pool.sock` (`DiskFail`, `DiskReplace`,
-//! `DiskReattach`, `DiskRename`) and offline direct root CLI mutations:
+//! `DiskReattach`) and offline direct root CLI mutations:
 //!
 //! 1. **Preview:** Read-only probe of target devices (`st_rdev` or
 //!    `(st_dev, st_ino)`, byte length, `/proc/self/mountinfo` mounts,
@@ -244,18 +244,6 @@ pub fn derive_online_plan(
     let mut target_paths = Vec::new();
 
     let summary = match action {
-        PlanAction::DiskRename { disk, new_name } => {
-            validate_safe_name(new_name).map_err(|e| format!("{e:#}"))?;
-            let target_name = ctx
-                .target_member
-                .as_ref()
-                .map(|(n, _, _)| n.as_str())
-                .unwrap_or(disk.as_str());
-            format!(
-                "rename disk '{target_name}' -> '{new_name}' in pool '{}'",
-                ctx.pool_name
-            )
-        }
         PlanAction::DiskFail { disk } => {
             let (name, _role, rec_path) = ctx
                 .target_member
@@ -802,7 +790,7 @@ mod tests {
             .is_ok()
         );
 
-        // 2. PoolRename is offline-only: rejected online, accepted offline.
+        // 2. PoolRename and DiskRename are offline-only: rejected online, accepted offline.
         let rename = PlanAction::PoolRename {
             pool: "tank".into(),
             new_name: "vault".into(),
@@ -812,6 +800,16 @@ mod tests {
         let off = derive_offline_plan(&rename, &[], 2, Some(pool_guid), 0).unwrap();
         assert_eq!(off.plan.config_seqno, 2);
         assert!(off.plan.summary.contains("vault"));
+
+        let disk_rename = PlanAction::DiskRename {
+            disk: "d0".into(),
+            new_name: "media0".into(),
+        };
+        assert!(!disk_rename.is_online());
+        assert!(derive_online_plan(&disk_rename, &ctx).is_err());
+        let off_disk = derive_offline_plan(&disk_rename, &[], 2, Some(pool_guid), 0).unwrap();
+        assert_eq!(off_disk.plan.config_seqno, 2);
+        assert!(off_disk.plan.summary.contains("media0"));
 
         // 3. Adopt + confirm_pool direct check_confirmations checks.
         let adopt_only = ConfirmFlags {

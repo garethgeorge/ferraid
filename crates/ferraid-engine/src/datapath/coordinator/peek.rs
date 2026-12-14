@@ -16,6 +16,7 @@
 //!    transitions, intent degradation, mirror degradation, worker recovery) so
 //!    `EventBus` fanout runs entirely on `ferraid-obs`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,12 +243,61 @@ fn format_mirror_failures(failed: &[(PathBuf, String)]) -> String {
         .join("; ")
 }
 
-impl CoordState {
+/// Edge-triggered diff state for rare coordinator transitions and monotonic
+/// [`CoreStateSnapshot`] versioning.
+pub(crate) struct TransitionTracker {
+    last_array_state: Cell<ArrayState>,
+    last_failed_count: Cell<usize>,
+    last_intent_degraded: RefCell<Vec<bool>>,
+    last_intent_degraded_count: Cell<usize>,
+    last_mirror_failures: RefCell<Vec<(PathBuf, String)>>,
+    snapshot_version: Cell<u64>,
+}
+
+impl TransitionTracker {
+    pub(crate) fn new(
+        initial_state: ArrayState,
+        initial_failed_count: usize,
+        n_parity: usize,
+        initial_intent_degraded_count: usize,
+    ) -> Self {
+        Self {
+            last_array_state: Cell::new(initial_state),
+            last_failed_count: Cell::new(initial_failed_count),
+            last_intent_degraded: RefCell::new(vec![false; n_parity]),
+            last_intent_degraded_count: Cell::new(initial_intent_degraded_count),
+            last_mirror_failures: RefCell::new(Vec::new()),
+            snapshot_version: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn next_snapshot_version(&self) -> u64 {
+        let next = self.snapshot_version.get().wrapping_add(1);
+        self.snapshot_version.set(next);
+        next
+    }
+
+    pub(crate) fn record_failed_count(&self, failed_count: usize) {
+        self.last_failed_count.set(failed_count);
+    }
+
+    pub(crate) fn failed_count_changed(&self, current_failed: usize) -> bool {
+        current_failed != self.last_failed_count.get()
+    }
+
+    pub(crate) fn intent_degraded_count_changed(&self, current_degraded: usize) -> bool {
+        current_degraded != self.last_intent_degraded_count.get()
+    }
+
     /// Observe `ArrayState` transitions and push `EventKind::StateChanged` to
-    /// `ferraid-obs`. Returns `true` if a state transition occurred.
-    pub(super) fn check_state_transition(&self) -> bool {
-        let health = self.core.health();
-        let next = ArrayState::derive(self.recovery.running(), health.iter().map(|&(_, h)| h));
+    /// `peek`. Returns `true` if a state transition occurred.
+    pub(crate) fn check_array_state(
+        &self,
+        recovery_running: bool,
+        health: impl IntoIterator<Item = DiskHealth>,
+        peek: &PeekHandle,
+    ) -> bool {
+        let next = ArrayState::derive(recovery_running, health);
         let prev = self.last_array_state.get();
         if next != prev {
             self.last_array_state.set(next);
@@ -256,7 +306,7 @@ impl CoordState {
                 ArrayState::Rebuilding | ArrayState::Recovering => Severity::Warn,
                 ArrayState::Healthy => Severity::Info,
             };
-            self.peek.record_transition(
+            peek.record_transition(
                 sev,
                 EventKind::StateChanged {
                     from: prev,
@@ -270,24 +320,24 @@ impl CoordState {
         }
     }
 
-    /// Detect newly degraded external parity intent logs and emit a rare
-    /// `EventKind::IntentDegraded` transition to `ferraid-obs`.
-    pub(super) fn check_intent_degraded_transitions(&self) -> bool {
-        let (doc, _) = self.config.current();
-        let parity_names: Vec<String> = doc
-            .members_of(MemberRole::Parity)
-            .map(|m| m.name.clone())
-            .collect();
+    /// Detect newly degraded external parity intent logs and emit
+    /// `EventKind::IntentDegraded` to `peek`.
+    pub(crate) fn check_intent_degraded(
+        &self,
+        parity_names: &[String],
+        is_degraded: impl Fn(usize) -> bool,
+        peek: &PeekHandle,
+    ) -> bool {
         let mut prev = self.last_intent_degraded.borrow_mut();
         if prev.len() != parity_names.len() {
             prev.resize(parity_names.len(), false);
         }
         let mut changed = false;
         for (j, name) in parity_names.iter().enumerate() {
-            let now_deg = self.core.parity_intent_degraded(j);
+            let now_deg = is_degraded(j);
             if now_deg && !prev[j] {
                 changed = true;
-                self.peek.record_transition(
+                peek.record_transition(
                     Severity::Error,
                     EventKind::IntentDegraded {
                         disk: name.clone(),
@@ -305,28 +355,62 @@ impl CoordState {
         changed
     }
 
-    /// Inspect `PosixHostConfigStore::last_mirror_report` and emit a rare
-    /// `ConfigMirrorDegraded` transition when secondary mirror failures change.
-    pub(super) fn check_mirror_degraded(&self) {
-        let report = self.config.last_mirror_report();
+    /// Inspect secondary config mirror failures and emit a rare
+    /// `ConfigMirrorDegraded` transition when the failure set changes.
+    pub(crate) fn check_mirror_degraded(&self, failed: Vec<(PathBuf, String)>, peek: &PeekHandle) {
         let mut prev = self.last_mirror_failures.borrow_mut();
-        if report.failed != *prev {
-            if !report.failed.is_empty() {
-                let detail = format_mirror_failures(&report.failed);
-                self.peek.record_transition(
+        if failed != *prev {
+            if !failed.is_empty() {
+                let detail = format_mirror_failures(&failed);
+                peek.record_transition(
                     Severity::Warn,
                     EventKind::ConfigMirrorDegraded { detail },
                     true,
                 );
             }
-            *prev = report.failed;
+            *prev = failed;
         }
+    }
+}
+
+impl CoordState {
+    /// Observe `ArrayState` transitions and push `EventKind::StateChanged` to
+    /// `ferraid-obs`. Returns `true` if a state transition occurred.
+    pub(super) fn check_state_transition(&self) -> bool {
+        let health = self.core.health();
+        self.transitions.check_array_state(
+            self.jobs.recovery.running(),
+            health.into_iter().map(|(_, h)| h),
+            &self.peek,
+        )
+    }
+
+    /// Detect newly degraded external parity intent logs and emit a rare
+    /// `EventKind::IntentDegraded` transition to `ferraid-obs`.
+    pub(super) fn check_intent_degraded_transitions(&self) -> bool {
+        let (doc, _) = self.config.current();
+        let parity_names: Vec<String> = doc
+            .members_of(MemberRole::Parity)
+            .map(|m| m.name.clone())
+            .collect();
+        self.transitions.check_intent_degraded(
+            &parity_names,
+            |j| self.core.parity_intent_degraded(j),
+            &self.peek,
+        )
+    }
+
+    /// Inspect `PosixHostConfigStore::last_mirror_report` and emit a rare
+    /// `ConfigMirrorDegraded` transition when secondary mirror failures change.
+    pub(super) fn check_mirror_degraded(&self) {
+        let report = self.config.last_mirror_report();
+        self.transitions
+            .check_mirror_degraded(report.failed, &self.peek);
     }
 
     /// Build an immutable [`CoreStateSnapshot`] aligned with `config_seqno`.
     pub(super) fn build_core_snapshot(&self) -> CoreStateSnapshot {
-        let version = self.snapshot_version.get().wrapping_add(1);
-        self.snapshot_version.set(version);
+        let version = self.transitions.next_snapshot_version();
 
         let (doc, seqno) = self.config.current();
         let health = self.core.health();
@@ -350,8 +434,8 @@ impl CoordState {
                 .map(|&(_, mm)| mm)
                 .unwrap_or_default();
             let size_bytes = match m.dref {
-                DiskRef::Data(i) => self.vdev_sizes.get(i as usize).copied().unwrap_or(0),
-                DiskRef::Parity(_) => self.parity_cover,
+                DiskRef::Data(i) => self.boot.vdev_sizes.get(i as usize).copied().unwrap_or(0),
+                DiskRef::Parity(_) => self.boot.parity_cover,
             };
             let failure_reason = if matches!(h, DiskHealth::Failed | DiskHealth::Absent)
                 || m.state == MemberState::Failed
@@ -370,7 +454,7 @@ impl CoordState {
             let telem = telem_map
                 .get(&m.dref)
                 .cloned()
-                .unwrap_or_else(|| Arc::new(AtomicDiskTelemetry::new(self.started_at)));
+                .unwrap_or_else(|| Arc::new(AtomicDiskTelemetry::new(self.boot.started_at)));
             disk_telemetry.push(telem);
             members.push(MemberStatus {
                 name: m.name,
@@ -388,16 +472,11 @@ impl CoordState {
             });
         }
 
-        let active_jobs = [
-            self.recovery.raw_progress(),
-            self.rebuild.raw_progress(),
-            self.scrub.raw_progress(),
-            self.verify.raw_progress(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let state = ArrayState::derive(self.recovery.running(), members.iter().map(|m| m.health));
+        let active_jobs = self.jobs.collect_active_progress();
+        let state = ArrayState::derive(
+            self.jobs.recovery.running(),
+            members.iter().map(|m| m.health),
+        );
         let intent_degraded_members: Vec<String> = doc
             .members_of(MemberRole::Parity)
             .enumerate()
@@ -437,8 +516,8 @@ impl CoordState {
 
         CoreStateSnapshot {
             snapshot_version: version,
-            boot_id: self.boot_id,
-            started_at: self.started_at,
+            boot_id: self.boot.boot_id,
+            started_at: self.boot.started_at,
             array_name: doc.array_name.clone(),
             array_guid: doc.array_guid,
             config_seqno: seqno,
@@ -448,18 +527,18 @@ impl CoordState {
             members,
             disk_telemetry,
             active_jobs,
-            last_rebuild: self.rebuild.last(),
-            last_scrub: self.scrub.last(),
-            last_verify: self.verify.last(),
-            last_recovery: self.recovery.last(),
-            last_idle_clear: self.idle_clear.last(),
+            last_rebuild: self.jobs.rebuild.last(),
+            last_scrub: self.jobs.scrub.last(),
+            last_verify: self.jobs.verify.last(),
+            last_recovery: self.jobs.recovery.last(),
+            last_idle_clear: self.jobs.idle_clear.last(),
             granule_size: self.core.layout().granule_size(),
             region_size: self.core.layout().region_size(),
-            parity_cover: self.parity_cover,
+            parity_cover: self.boot.parity_cover,
             metadata_mode: doc.metadata_mode,
             metadata,
             parity_scheme: doc.parity_scheme,
-            read_only: self.read_only,
+            read_only: self.boot.read_only,
             intent_degraded,
             intent_degraded_members,
             warnings,
@@ -471,7 +550,8 @@ impl CoordState {
 
     /// Publish a fresh [`CoreStateSnapshot`] to [`PeekHandle`].
     pub(super) fn publish_core_snapshot(&self) {
-        self.last_failed_count.set(self.core.failed_disk_count());
+        self.transitions
+            .record_failed_count(self.core.failed_disk_count());
         let snap = self.build_core_snapshot();
         self.peek.publish_core_snapshot(snap);
     }
@@ -600,8 +680,7 @@ impl PeekHandle {
     }
 
     /// Request an immediate `StreamFrame::Snapshot` broadcast to active
-    /// subscribers without emitting an `ArrayEvent` (e.g. online disk rename or
-    /// vdev attachment).
+    /// subscribers without emitting an `ArrayEvent` (e.g. vdev attachment).
     pub(crate) fn notify_snapshot_changed(&self) {
         let mut ring = self
             .inner
@@ -770,5 +849,71 @@ mod tests {
             format_mirror_failures(&failed),
             "/mnt/usb: not found; /boot/ferraid/cfg.json: timed out"
         );
+    }
+
+    #[test]
+    fn transition_tracker_detects_state_intent_and_mirror_edges() {
+        let peek = PeekHandle::new(dummy_snapshot(1));
+        let tracker = TransitionTracker::new(ArrayState::Recovering, 0, 2, 0);
+
+        assert_eq!(tracker.next_snapshot_version(), 1);
+        assert_eq!(tracker.next_snapshot_version(), 2);
+        assert!(!tracker.failed_count_changed(0));
+        assert!(tracker.failed_count_changed(1));
+        tracker.record_failed_count(1);
+        assert!(!tracker.failed_count_changed(1));
+
+        // State edge: Recovering -> Healthy -> Degraded (repeated Healthy is a no-op).
+        assert!(tracker.check_array_state(
+            false,
+            [DiskHealth::Healthy, DiskHealth::Healthy],
+            &peek
+        ));
+        assert!(!tracker.check_array_state(
+            false,
+            [DiskHealth::Healthy, DiskHealth::Healthy],
+            &peek
+        ));
+        assert!(tracker.check_array_state(false, [DiskHealth::Failed, DiskHealth::Healthy], &peek));
+
+        // Intent degraded edge: emits once on false -> true transition.
+        let names = vec!["p0".to_string(), "p1".to_string()];
+        assert!(tracker.check_intent_degraded(&names, |j| j == 1, &peek));
+        assert!(!tracker.check_intent_degraded(&names, |j| j == 1, &peek));
+        assert!(!tracker.intent_degraded_count_changed(1));
+        assert!(tracker.intent_degraded_count_changed(2));
+
+        // Mirror failures: emits on new non-empty set, ignores repeats, quiet on clear.
+        let fail1 = vec![(PathBuf::from("/mnt/usb"), "eio".into())];
+        tracker.check_mirror_degraded(fail1.clone(), &peek);
+        tracker.check_mirror_degraded(fail1, &peek);
+        tracker.check_mirror_degraded(Vec::new(), &peek);
+
+        let mut seen = 0;
+        let (evs, broadcast, _) = peek.drain_transitions(&mut seen);
+        assert!(broadcast);
+        assert_eq!(evs.len(), 4);
+        assert_eq!(
+            evs[0].kind,
+            EventKind::StateChanged {
+                from: ArrayState::Recovering,
+                to: ArrayState::Healthy,
+            }
+        );
+        assert_eq!(
+            evs[1].kind,
+            EventKind::StateChanged {
+                from: ArrayState::Healthy,
+                to: ArrayState::Degraded,
+            }
+        );
+        assert!(matches!(
+            evs[2].kind,
+            EventKind::IntentDegraded { ref disk, .. } if disk == "p1"
+        ));
+        assert!(matches!(
+            evs[3].kind,
+            EventKind::ConfigMirrorDegraded { .. }
+        ));
     }
 }

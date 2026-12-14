@@ -65,13 +65,12 @@ use crate::storage::member_format::geometry_from_anchor;
 use crate::storage::pool_create::build_mirror_list;
 use crate::storage::pool_lock::{
     BootIntentErrorPolicy, BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity,
-    NOTIFY_SOCKET_ENV, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RUNTIME_FILES_LOCK,
-    RuntimeMeta, consume_boot_start_hints, meta_json_path, pool_lock_path, pool_run_dir,
-    pool_sock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
-    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify,
-    sd_notify_ready, sd_notify_status, sd_notify_watchdog, start_opts_json_path, stat_dev_identity,
-    ublk_json_path, validate_safe_name, write_boot_start_hints, write_runtime_meta,
-    write_ublk_table,
+    NOTIFY_SOCKET_ENV, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta,
+    consume_boot_start_hints, meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path,
+    read_ublk_table, remove_boot_start_hints, remove_pool_symlinks, remove_runtime_meta,
+    remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify, sd_notify_ready,
+    sd_notify_status, sd_notify_watchdog, start_opts_json_path, stat_dev_identity, ublk_json_path,
+    validate_safe_name, write_boot_start_hints, write_runtime_meta,
 };
 
 // ---- Structured CLI exit codes ---------------------------------------------
@@ -774,7 +773,6 @@ struct PoolIpcHandler {
     stopping: Arc<AtomicBool>,
     stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
     next_sub_id: AtomicU64,
-    ublk_path: PathBuf,
 }
 
 impl PoolIpcHandler {
@@ -788,46 +786,6 @@ impl PoolIpcHandler {
 
     fn close_stop_streams(streams: &Mutex<Vec<smol::channel::Sender<StreamFrame>>>) {
         streams.lock().unwrap().clear();
-    }
-
-    /// Synchronize `ublk.json` member names after any online `Execute` mutation
-    /// so `ferraid internal udev-link` reflects online disk renames immediately.
-    ///
-    /// Serialized by [`RUNTIME_FILES_LOCK`] acquired BEFORE reading the latest
-    /// published [`CoreStateSnapshot`] from `PeekHandle` so concurrent online
-    /// mutations always write monotonically fresh `ublk.json` contents without
-    /// touching `ferraid-coord` or polling `/proc/self/mountinfo`.
-    fn refresh_runtime_files(&self) {
-        let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = self.coord.peek().snapshot();
-        if let Ok(Some(mut table)) = read_ublk_table(&self.ublk_path) {
-            let mut changed = false;
-            for entry in &mut table.devices {
-                let new_name = snap
-                    .vdevs
-                    .iter()
-                    .find(|v| v.dev_id == entry.dev_id)
-                    .map(|v| v.name.as_str())
-                    .or_else(|| {
-                        snap.members
-                            .iter()
-                            .find(|m| m.guid.to_hex() == entry.member_guid)
-                            .map(|m| m.name.as_str())
-                    });
-                if let Some(name) = new_name
-                    && entry.name != name
-                {
-                    entry.name = name.to_string();
-                    changed = true;
-                }
-            }
-            if changed && let Err(e) = write_ublk_table(&self.ublk_path, &table) {
-                log::warn!(
-                    "failed to update {} after online disk rename: {e:#}",
-                    self.ublk_path.display()
-                );
-            }
-        }
     }
 }
 
@@ -928,12 +886,8 @@ impl IpcHandler for PoolIpcHandler {
                 .coord
                 .execute_rpc(action, expected_fingerprint, expected_seqno, confirm)
             {
-                Ok(Ok(ExecuteOutcome::Ok)) => {
-                    self.refresh_runtime_files();
-                    HandlerAction::Reply(RpcResponse::Ok)
-                }
+                Ok(Ok(ExecuteOutcome::Ok)) => HandlerAction::Reply(RpcResponse::Ok),
                 Ok(Ok(ExecuteOutcome::Accepted { job })) => {
-                    self.refresh_runtime_files();
                     HandlerAction::Reply(RpcResponse::Accepted { job })
                 }
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
@@ -1408,7 +1362,6 @@ impl PoolService {
             scan_dirs,
             external_intent_policy: cfg.external_intent_policy,
             clean_flag_only: cfg.no_intent_bitmap,
-            symlink_base_dir: effective_by_ferraid.clone(),
             ..Default::default()
         };
 
@@ -1576,7 +1529,6 @@ impl PoolService {
                 stopping: stopping.clone(),
                 stop_streams: stop_streams.clone(),
                 next_sub_id: AtomicU64::new(0),
-                ublk_path: ublk_path.clone(),
             },
         ) {
             Ok(s) => s,
@@ -2454,12 +2406,9 @@ mod tests {
     }
 
     #[test]
-    fn online_disk_rename_refreshes_ublk_json_for_udev_link() {
-        let dir = TmpDir::new("rename_ublk");
-        let run_dir = dir.path().join("run");
+    fn online_rpc_rejects_disk_rename_and_executes_disk_fail() {
+        let dir = TmpDir::new("rpc_disk_rename_offline");
         let host_dir = dir.path().join("var");
-        let by_ferraid = dir.path().join("by-ferraid");
-        std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&host_dir).unwrap();
 
         let d0 = dir.path().join("d0.img");
@@ -2485,73 +2434,21 @@ mod tests {
 
         let opts = StartOptions {
             host_config_dir: Some(host_dir),
-            symlink_base_dir: Some(by_ferraid.clone()),
             ..Default::default()
         };
         let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
         boot.waiter.wait().unwrap();
-
-        let guid = boot.meta.array_guid;
-        let d0_guid = boot.vdev_guids[0];
-        let meta_path = meta_json_path(&run_dir, guid);
-        let ublk_path = ublk_json_path(&run_dir, guid);
-        let rmeta = RuntimeMeta {
-            pool_guid: guid.to_hex(),
-            pool_name: "renpool".into(),
-            pid: std::process::id(),
-            boot_id: boot.boot_id,
-            protocol_version: PROTOCOL_VERSION,
-            started_at_unix: 1_700_000_000,
-        };
-        write_runtime_meta(&meta_path, &rmeta).unwrap();
-        write_ublk_table(
-            &ublk_path,
-            &UblkRecoveryTable {
-                schema_version: UBLK_TABLE_SCHEMA_VERSION,
-                pool_guid: guid.to_hex(),
-                recovery_reissue: true,
-                devices: vec![UblkDeviceEntry {
-                    member_guid: d0_guid.to_hex(),
-                    name: "d0".into(),
-                    dev_id: 5,
-                    size_bytes: boot.vdev_sizes[0],
-                }],
-            },
-        )
-        .unwrap();
-        let initial_link = crate::storage::pool_lock::ensure_member_symlink(
-            &by_ferraid,
-            "renpool",
-            "d0",
-            Path::new("/dev/ublkb5"),
-        )
-        .unwrap();
-        assert!(std::fs::symlink_metadata(&initial_link).is_ok());
-        boot.handle.set_vdevs(
-            vec![coordinator::AttachedVdevBinding {
-                name: "d0".into(),
-                dev_id: 5,
-                bdev_path: "/dev/ublkb5".into(),
-                symlink_path: Some(initial_link.display().to_string()),
-                size_bytes: boot.vdev_sizes[0],
-                guest_telemetry: Arc::new(
-                    crate::datapath::io::metered_dev::GuestVdevTelemetry::new(),
-                ),
-            }],
-            false,
-            0,
-        );
+        assert_eq!(created.array_guid, boot.meta.array_guid);
 
         let observer = Observer::spawn(boot.peek.clone()).unwrap();
-        let handler = Arc::new(PoolIpcHandler {
+        let handler = PoolIpcHandler {
             coord: boot.handle.clone(),
             obs: observer.handle(),
             stop_requested: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             stop_streams: Arc::new(Mutex::new(Vec::new())),
             next_sub_id: AtomicU64::new(0),
-            ublk_path: ublk_path.clone(),
-        });
+        };
         let admin_peer = PeerAuth {
             pid: std::process::id() as i32,
             uid: 0,
@@ -2559,25 +2456,61 @@ mod tests {
             persona: PeerPersona::Admin,
         };
 
-        // Stateless PreviewPlan -> Execute online DiskRename through PoolIpcHandler.
+        // 1. PreviewPlan and Execute strictly reject offline-only DiskRename.
         let rename_action = PlanAction::DiskRename {
             disk: "d0".into(),
             new_name: "media0".into(),
         };
-        let plan = match handler.handle(
+        match handler.handle(
             admin_peer,
             RpcRequest::PreviewPlan {
                 action: rename_action.clone(),
             },
         ) {
+            HandlerAction::Reply(RpcResponse::Error { code, message }) => {
+                assert_eq!(code, RpcErrorCode::InvalidRequest);
+                assert!(
+                    message.contains("offline actions cannot"),
+                    "unexpected message: {message}"
+                );
+            }
+            _ => panic!("expected InvalidRequest for PreviewPlan DiskRename"),
+        }
+        match handler.handle(
+            admin_peer,
+            RpcRequest::Execute {
+                action: rename_action,
+                expected_fingerprint: "0".repeat(64),
+                expected_seqno: boot.seqno,
+                confirm: ConfirmFlags::default(),
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Error { code, message }) => {
+                assert_eq!(code, RpcErrorCode::InvalidRequest);
+                assert!(
+                    message.contains("offline actions cannot"),
+                    "unexpected message: {message}"
+                );
+            }
+            _ => panic!("expected InvalidRequest for Execute DiskRename"),
+        }
+
+        // 2. Online PreviewPlan -> Execute DiskFail continues to succeed cleanly.
+        let fail_action = PlanAction::DiskFail { disk: "d0".into() };
+        let plan = match handler.handle(
+            admin_peer,
+            RpcRequest::PreviewPlan {
+                action: fail_action.clone(),
+            },
+        ) {
             HandlerAction::Reply(RpcResponse::Plan(p)) => p,
-            _ => panic!("expected Plan reply"),
+            _ => panic!("expected Plan reply for DiskFail"),
         };
         assert!(matches!(
             handler.handle(
                 admin_peer,
                 RpcRequest::Execute {
-                    action: rename_action,
+                    action: fail_action,
                     expected_fingerprint: plan.target_fingerprint,
                     expected_seqno: plan.config_seqno,
                     confirm: ConfirmFlags::default(),
@@ -2585,37 +2518,8 @@ mod tests {
             ),
             HandlerAction::Reply(RpcResponse::Ok)
         ));
-
-        // 1. Symlink rotated from d0 -> media0.
-        assert!(std::fs::symlink_metadata(by_ferraid.join("renpool/d0")).is_err());
-        assert_eq!(
-            std::fs::read_link(by_ferraid.join("renpool/media0")).unwrap(),
-            PathBuf::from("/dev/ublkb5")
-        );
-        // 2. ublk.json updated atomically & udev-link immediately sees media0!
-        let updated = read_ublk_table(&ublk_path).unwrap().unwrap();
-        assert_eq!(updated.devices[0].name, "media0");
-        assert_eq!(
-            udev_link_lookup("ublkb5", &run_dir).unwrap(),
-            Some(("renpool".into(), "media0".into()))
-        );
-        assert_eq!(created.array_guid, guid);
-
-        // 3. Concurrent `refresh_runtime_files` calls stay serialized and consistent.
-        let mut threads = Vec::new();
-        for _ in 0..4 {
-            let h = Arc::clone(&handler);
-            threads.push(std::thread::spawn(move || {
-                for _ in 0..10 {
-                    h.refresh_runtime_files();
-                }
-            }));
-        }
-        for th in threads {
-            th.join().unwrap();
-        }
-        let after_concurrent = read_ublk_table(&ublk_path).unwrap().unwrap();
-        assert_eq!(after_concurrent.devices[0].name, "media0");
+        let st = boot.handle.status().unwrap();
+        assert_eq!(st.state, ferraid_proto::status::ArrayState::Degraded);
 
         observer.shutdown();
         boot.handle.settle().unwrap();

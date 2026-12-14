@@ -20,13 +20,14 @@
 //!   (configurable for tests), and supports resuming from `cursor_granule` on
 //!   boot via `ArrayCore::replace_disk_at_cursor`.
 
+use std::cell::Cell;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferraid_core::array::{ArrayError, DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
+use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
@@ -42,6 +43,7 @@ use ferraid_proto::status::{EventKind, LiveJobSnapshot, RebuildSummary, Severity
 use ferraid_proto::telemetry::IoClass;
 
 use super::boot::{PendingResumeRebuild, make_ephemeral_intent_dev};
+use super::jobs::{StepJobOutcome, drive_step_job_with_hook};
 use super::{CoordState, Dev};
 use crate::datapath::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::UringDev;
@@ -165,15 +167,15 @@ impl ReplaceJob {
         let region_size = state.core.layout().region_size();
         let (required_len, total_granules) = match dref {
             DiskRef::Data(i) => {
-                let len = state.vdev_sizes[i as usize];
+                let len = state.boot.vdev_sizes[i as usize];
                 (len, len.div_ceil(granule_size))
             }
             DiskRef::Parity(_) => (
-                state.parity_cover,
-                state.parity_cover.div_ceil(granule_size),
+                state.boot.parity_cover,
+                state.boot.parity_cover.div_ceil(granule_size),
             ),
         };
-        let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.started_at));
+        let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.boot.started_at));
         Ok(Self {
             state,
             disk,
@@ -200,9 +202,9 @@ impl ReplaceJob {
 
     fn member_iparams(&self) -> IntentParams {
         intent_params_with_epoch(
-            *self.state.iparams.array_uuid(),
+            *self.state.boot.iparams.array_uuid(),
             self.region_size,
-            self.state.parity_cover,
+            self.state.boot.parity_cover,
             self.old_member.parity_epoch,
         )
     }
@@ -262,8 +264,8 @@ impl ReplaceJob {
         let array_name = self.array_name.clone();
         let has_meta_path = self.state.config.meta_path(self.old_guid).is_some();
         let parity_intent_on_disk = role == MemberRole::Parity
-            && !self.state.clean_flag_only
-            && self.state.intent_log_dir.is_none();
+            && !self.state.boot.clean_flag_only
+            && self.state.boot.intent_log_dir.is_none();
 
         self.state
             .run_offload(move || {
@@ -295,10 +297,10 @@ impl ReplaceJob {
         let Some(a) = anchor else {
             return Ok(());
         };
-        if a.array_guid == self.state.array_guid && a.disk_guid == self.old_guid {
+        if a.array_guid == self.state.boot.array_guid && a.disk_guid == self.old_guid {
             return Ok(());
         }
-        if a.array_guid == self.state.array_guid {
+        if a.array_guid == self.state.boot.array_guid {
             if self.resuming && a.disk_guid == self.spare_guid {
                 return Ok(());
             }
@@ -311,7 +313,7 @@ impl ReplaceJob {
                 return Ok(());
             }
         }
-        let whose = if a.array_guid == self.state.array_guid {
+        let whose = if a.array_guid == self.state.boot.array_guid {
             "another member of this pool"
         } else {
             "another pool"
@@ -415,7 +417,7 @@ impl ReplaceJob {
     > {
         let mut relock_extra: Option<(UringDev, PathBuf)> = None;
         let mut new_intent_inode: Option<(u16, (u64, u64))> = None;
-        let log = if self.state.clean_flag_only {
+        let log = if self.state.boot.clean_flag_only {
             let edev = make_ephemeral_intent_dev(
                 member_iparams.device_len_required(),
                 &self.state.reactor,
@@ -427,7 +429,7 @@ impl ReplaceJob {
                 .await
                 .map_err(|e| format!("format ephemeral clean-flag intent: {e}"))?
         } else {
-            let meta_dir = self.state.intent_log_dir.as_ref().ok_or_else(|| {
+            let meta_dir = self.state.boot.intent_log_dir.as_ref().ok_or_else(|| {
                 "pool missing external intent_log_dir for parity replace".to_string()
             })?;
             let intent_path = external_intent_path(meta_dir, parity_idx as usize);
@@ -471,8 +473,8 @@ impl ReplaceJob {
         let dev_len = self.dev.len_bytes();
         let lbs = self.spare_logical_bs();
         let parity_intent_on_disk = self.role == MemberRole::Parity
-            && !self.state.clean_flag_only
-            && self.state.intent_log_dir.is_none();
+            && !self.state.boot.clean_flag_only
+            && self.state.boot.intent_log_dir.is_none();
         let old_part_uuid = self
             .old_member
             .identity
@@ -532,7 +534,7 @@ impl ReplaceJob {
             write_member_anchor_v2(
                 &p2_dev,
                 &p2_geom,
-                self.state.array_guid,
+                self.state.boot.array_guid,
                 self.spare_guid,
                 self.role,
             )
@@ -682,7 +684,7 @@ impl ReplaceJob {
                         )?;
                         match open_parity_intent(
                             open_win,
-                            self.state.array_guid.uuid16(),
+                            self.state.boot.array_guid.uuid16(),
                             Some(&member_iparams),
                         )
                         .await
@@ -728,7 +730,7 @@ impl ReplaceJob {
             write_member_anchor_v2(
                 &p2_win,
                 &p2_geom,
-                self.state.array_guid,
+                self.state.boot.array_guid,
                 self.spare_guid,
                 self.role,
             )
@@ -843,54 +845,54 @@ impl ReplaceJob {
         }
     }
 
-    /// Background rebuild driver: steps `ArrayCore::rebuild_step(16)`, honors
-    /// cooperative pause/cancel between steps (never holding stripe locks),
-    /// publishes full [`LiveJobSnapshot::Rebuild`] snapshots, and checkpoints
+    fn initial_report(&self) -> RebuildReport {
+        RebuildReport {
+            target: self.dref,
+            progress: Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Granules,
+                cursor: self.start_granule,
+                total: self.total_granules,
+                done: false,
+            },
+            read_errors: 0,
+        }
+    }
+
+    /// Background rebuild driver: steps `ArrayCore::rebuild_step(16)` through
+    /// the shared [`drive_step_job_with_hook`] loop and flushes + checkpoints
     /// `ReplacementMeta.cursor_granule` every `checkpoint_bytes` written or
     /// `checkpoint_interval` elapsed.
-    async fn drive_rebuild(&self) -> RebuildRunOutcome {
-        let mut last: Option<RebuildReport> = None;
-        let mut last_ckpt_cursor = self.start_granule;
-        let mut last_ckpt_at = Instant::now();
-
-        loop {
-            self.state
-                .rebuild
-                .wait_if_paused(&self.state.shutdown_flag)
-                .await;
-            if self.state.rebuild.is_cancelled() {
-                let cancelled = self.state.core.cancel_rebuild().or(last);
-                return RebuildRunOutcome::Cancelled(cancelled);
-            }
-            if self.state.shutdown_flag.get() {
-                return RebuildRunOutcome::Interrupted(last);
-            }
-            match self.state.core.rebuild_step(16).await {
-                Ok(r) => {
-                    let done = r.progress.done;
-                    let cursor = r.progress.cursor;
-                    self.state
-                        .rebuild
-                        .publish_snapshot(LiveJobSnapshot::Rebuild(r));
-                    last = Some(r);
-                    if done {
-                        return RebuildRunOutcome::Done(last.expect("just set"));
-                    }
-                    let written_since_ckpt = cursor
-                        .saturating_sub(last_ckpt_cursor)
-                        .saturating_mul(self.granule_size);
-                    if cursor > last_ckpt_cursor
-                        && (written_since_ckpt >= self.state.rebuild_checkpoint_bytes
-                            || last_ckpt_at.elapsed() >= self.state.rebuild_checkpoint_interval)
-                    {
+    async fn drive_rebuild(&self) -> StepJobOutcome<RebuildReport> {
+        let last_ckpt = Cell::new((self.start_granule, Instant::now()));
+        drive_step_job_with_hook(
+            &self.state.jobs.rebuild,
+            &self.state.shutdown_flag,
+            || self.state.core.rebuild_step(16),
+            || self.state.core.cancel_rebuild(),
+            |r| LiveJobSnapshot::Rebuild(*r),
+            |r| r.progress.done,
+            |_| &[],
+            |_| {},
+            |r| {
+                let cursor = r.progress.cursor;
+                let (prev_cursor, prev_at) = last_ckpt.get();
+                let should_ckpt = cursor > prev_cursor
+                    && (cursor
+                        .saturating_sub(prev_cursor)
+                        .saturating_mul(self.granule_size)
+                        >= self.state.boot.rebuild_checkpoint_bytes
+                        || prev_at.elapsed() >= self.state.boot.rebuild_checkpoint_interval);
+                let last_ckpt = &last_ckpt;
+                async move {
+                    if should_ckpt {
                         self.flush_and_checkpoint(cursor).await;
-                        last_ckpt_cursor = cursor;
-                        last_ckpt_at = Instant::now();
+                        last_ckpt.set((cursor, Instant::now()));
                     }
                 }
-                Err(e) => return RebuildRunOutcome::Failed(last, e),
-            }
-        }
+            },
+        )
+        .await
     }
 
     /// Run the whole replacement, invoking `on_accept` as soon as
@@ -899,25 +901,15 @@ impl ReplaceJob {
     pub(crate) async fn run(self, on_accept: impl FnOnce(Result<(), String>)) {
         let prepared = match self.prep_and_swap().await {
             Err(e) => {
-                self.state.rebuild.abort();
+                self.state.jobs.rebuild.abort();
                 on_accept(Err(e));
                 return;
             }
             Ok(prepared) => {
-                let initial = RebuildReport {
-                    target: self.dref,
-                    progress: Progress {
-                        kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
-                        cursor: self.start_granule,
-                        total: self.total_granules,
-                        done: false,
-                    },
-                    read_errors: 0,
-                };
                 self.state
+                    .jobs
                     .rebuild
-                    .publish_snapshot(LiveJobSnapshot::Rebuild(initial));
+                    .publish_snapshot(LiveJobSnapshot::Rebuild(self.initial_report()));
                 self.state.check_state_transition();
                 self.state.publish_core_snapshot();
                 self.state.peek.record_transition(
@@ -932,18 +924,8 @@ impl ReplaceJob {
             }
         };
 
+        let fallback_report = self.initial_report();
         let outcome = self.drive_rebuild().await;
-        let zero_report = || RebuildReport {
-            target: self.dref,
-            progress: Progress {
-                kind: OpKind::Rebuild,
-                unit: OpUnit::Granules,
-                cursor: self.start_granule,
-                total: self.total_granules,
-                done: false,
-            },
-            read_errors: 0,
-        };
         let ReplaceJob {
             state,
             disk,
@@ -957,7 +939,7 @@ impl ReplaceJob {
         let dev_path = spare_path.clone();
         let spare_inode = dev.dev_inode();
         let (report, error, aborted) = match outcome {
-            RebuildRunOutcome::Done(report) => {
+            StepJobOutcome::Done(report) => {
                 if let Some((slice, geom)) = prepared.fanout_meta {
                     state.config.add_to_fanout(spare_guid, slice, geom);
                 }
@@ -1013,7 +995,7 @@ impl ReplaceJob {
                 };
                 (report, err, false)
             }
-            RebuildRunOutcome::Cancelled(last) => {
+            StepJobOutcome::Cancelled(last) => {
                 // Drop spare fd and roll back ReplacementMeta via ConfigMirror.
                 drop(dev);
                 drop(prepared);
@@ -1028,52 +1010,41 @@ impl ReplaceJob {
                 }
                 log::info!("rebuild of {disk} cancelled; member remains failed");
                 (
-                    last.unwrap_or_else(zero_report),
+                    last.unwrap_or(fallback_report),
                     Some("rebuild cancelled".into()),
                     true,
                 )
             }
-            RebuildRunOutcome::Interrupted(last) => {
+            StepJobOutcome::Interrupted(last) => {
                 log::info!(
                     "rebuild of {disk} interrupted by shutdown; resumes from checkpoint on next start"
                 );
                 (
-                    last.unwrap_or_else(zero_report),
+                    last.unwrap_or(fallback_report),
                     Some("rebuild interrupted by shutdown".into()),
                     true,
                 )
             }
-            RebuildRunOutcome::Failed(last, e) => {
+            StepJobOutcome::Failed(last, e) => {
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
-                (last.unwrap_or_else(zero_report), Some(e.to_string()), false)
+                (last.unwrap_or(fallback_report), Some(e.to_string()), false)
             }
         };
-        let event_err = if aborted { None } else { error.clone() };
-        state.rebuild.finish(Some(RebuildSummary {
+        let summary = RebuildSummary {
             disk,
             dev_path,
             report,
-            duration_ms: state.rebuild.elapsed_ms(),
+            duration_ms: state.jobs.rebuild.elapsed_ms(),
+            error: error.clone(),
+        };
+        state.finish_job(
+            &state.jobs.rebuild,
+            OpKind::Rebuild,
+            summary,
             error,
-        }));
-        state.check_state_transition();
-        state.publish_core_snapshot();
-        state.peek.record_transition(
-            if event_err.is_some() {
-                Severity::Error
-            } else if aborted {
-                Severity::Warn
-            } else {
-                Severity::Info
-            },
-            EventKind::JobFinished {
-                op: OpKind::Rebuild,
-                error: event_err,
-                aborted,
-            },
-            true,
+            aborted,
         );
     }
 }
@@ -1327,11 +1298,4 @@ fn inspect_existing_payload_identity(
         file_hint,
     };
     Ok((io_offset, io_offset, id))
-}
-
-enum RebuildRunOutcome {
-    Done(RebuildReport),
-    Cancelled(Option<RebuildReport>),
-    Interrupted(Option<RebuildReport>),
-    Failed(Option<RebuildReport>, ArrayError),
 }

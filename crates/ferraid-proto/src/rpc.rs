@@ -190,10 +190,6 @@ pub enum PlanAction {
     DiskReattach {
         disk: String,
     },
-    DiskRename {
-        disk: String,
-        new_name: String,
-    },
 
     // Offline (direct root CLI on stopped pools)
     PoolCreate(PoolCreateSpec),
@@ -221,6 +217,10 @@ pub enum PlanAction {
         #[serde(default)]
         wipe: bool,
     },
+    DiskRename {
+        disk: String,
+        new_name: String,
+    },
     DiskWipe {
         devices: Vec<String>,
     },
@@ -243,7 +243,6 @@ impl PlanAction {
             PlanAction::DiskFail { .. }
                 | PlanAction::DiskReplace { .. }
                 | PlanAction::DiskReattach { .. }
-                | PlanAction::DiskRename { .. }
         )
     }
 }

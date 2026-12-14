@@ -1,6 +1,6 @@
 //! Direct root offline pool and disk verbs: `pool create`, `pool import`,
 //! `pool rename` (offline only), `pool recover`, `disk add`, `disk remove`,
-//! `disk rename` (online or offline), `disk wipe`, `disk rebind`, and
+//! `disk rename` (offline only), `disk wipe`, `disk rebind`, and
 //! `nonraid import|verify|convert`.
 //!
 //! Every mutating verb runs a stateless anti-TOCTOU sequence via
@@ -667,7 +667,7 @@ pub fn cmd_disk_remove(
     Ok(EXIT_OK)
 }
 
-// ---- `ferraid disk rename` (online or offline) -----------------------------
+// ---- `ferraid disk rename` (offline only) ----------------------------------
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_disk_rename(
@@ -681,42 +681,6 @@ pub fn cmd_disk_rename(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let locals = discover_local_pools(&run_dir, host_config_dir);
-    if let Ok(target) = match_pool_in_list(&locals, Some(pool), false)
-        && target.is_live
-    {
-        let ran = cli_control::execute_online_plan(
-            &target.pool_sock,
-            PlanAction::DiskRename {
-                disk: disk.to_string(),
-                new_name: new_name.to_string(),
-            },
-            ConfirmFlags::default(),
-            plan_args,
-        )?;
-        if ran {
-            if plan_args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "ok",
-                        "mode": "online",
-                        "pool": target.pool_name,
-                        "array_guid": target.pool_guid.to_hex(),
-                        "old_name": disk,
-                        "new_name": new_name,
-                    }))?
-                );
-            } else {
-                println!(
-                    "disk '{disk}' renamed to '{new_name}' in pool '{}' (online)",
-                    target.pool_name
-                );
-            }
-        }
-        return Ok(EXIT_OK);
-    }
-
     refuse_if_running(pool, &run_dir, host_config_dir)?;
     let Some(_lock) = plan_confirm_and_lock_offline(
         &PlanAction::DiskRename {
@@ -1178,6 +1142,28 @@ mod tests {
             ferraid_engine::control::pool_service::EXIT_CONFLICT
         );
         assert!(format!("{err:#}").contains("ferraid down livepool"));
+
+        let disk_err = cmd_disk_rename(
+            "livepool",
+            "d0",
+            "media0",
+            &[],
+            None,
+            Some(&run_dir),
+            Some(&host_dir.0),
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: true,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            ferraid_engine::control::pool_service::classify_error_exit(&disk_err).0,
+            ferraid_engine::control::pool_service::EXIT_CONFLICT
+        );
+        assert!(format!("{disk_err:#}").contains("ferraid down livepool"));
 
         server.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&run_dir);

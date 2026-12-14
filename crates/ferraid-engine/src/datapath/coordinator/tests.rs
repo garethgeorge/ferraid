@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::config_store::ConfigMirror;
 use ferraid_core::file_dev::FileDev;
@@ -21,7 +21,9 @@ use ferraid_core::meta_region::{
 use ferraid_proto::rpc::{
     ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode, StreamFrame,
 };
-use ferraid_proto::status::{MetadataStatus, PoolWarning};
+use ferraid_proto::status::{
+    MetadataStatus, PoolWarning, RebuildSummary, ScrubSummary, VerifySummary,
+};
 use ferraid_proto::telemetry::IoClass;
 
 use crate::control::observer::{Observer, SubscriberQueue, SubscriberRegistration};
@@ -34,7 +36,6 @@ use crate::storage::member_format::{
     data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
     intent_params_with_epoch, open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
 };
-use crate::storage::pool_lock::ensure_member_symlink;
 
 struct TmpDir {
     path: PathBuf,
@@ -1155,12 +1156,10 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 }
 
 #[test]
-fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
+fn offline_renames_rejected_online_and_stale_plan_detected() {
     let fx = create_gpt_fixture("w2_plan", "origpool");
-    let sym_dir = fx._dir.join("by-ferraid");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
-        symlink_base_dir: Some(sym_dir.clone()),
         ..Default::default()
     };
     let boot = spawn_with_options(
@@ -1170,62 +1169,66 @@ fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
     .unwrap();
     boot.waiter.wait().unwrap();
 
-    // Register fake vdev binding so symlink rotation is exercised cleanly.
-    let fake_bdev = fx._dir.join("ublkb99");
-    make_sparse(&fake_bdev, 4096);
-    let initial_link = ensure_member_symlink(&sym_dir, "origpool", "d0", &fake_bdev).unwrap();
-    assert!(initial_link.is_symlink());
-    boot.handle.set_vdevs(
-        vec![AttachedVdevBinding {
-            name: "d0".into(),
-            dev_id: 99,
-            bdev_path: fake_bdev.display().to_string(),
-            symlink_path: Some(initial_link.display().to_string()),
-            size_bytes: fx.p1_len,
-            guest_telemetry: Arc::new(crate::datapath::io::metered_dev::GuestVdevTelemetry::new()),
-        }],
-        false,
-        0,
-    );
-
-    // PoolRename is strictly offline-only and rejected on pool.sock.
-    let rename_pool_err = boot
-        .handle
-        .preview_plan_rpc(PlanAction::PoolRename {
+    // Both PoolRename and DiskRename are strictly offline-only on pool.sock.
+    for offline_action in [
+        PlanAction::PoolRename {
             pool: "origpool".into(),
             new_name: "newpool".into(),
-        })
-        .unwrap();
-    assert!(matches!(
-        rename_pool_err,
-        Err(CoordRpcError::Error {
-            code: RpcErrorCode::InvalidRequest,
-            ..
-        })
-    ));
+        },
+        PlanAction::DiskRename {
+            disk: "d0".into(),
+            new_name: "alpha".into(),
+        },
+    ] {
+        let prev_err = boot
+            .handle
+            .preview_plan_rpc(offline_action.clone())
+            .unwrap();
+        assert!(matches!(
+            prev_err,
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+        let exec_err = boot
+            .handle
+            .execute_rpc(
+                offline_action,
+                "0".repeat(64),
+                boot.seqno,
+                ConfirmFlags::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            exec_err,
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+    }
 
     // Preview two online actions at the same config_seqno; executing the
     // first must invalidate the second with ConflictReason::StalePlan.
-    let rename_act = PlanAction::DiskRename {
-        disk: "d0".into(),
-        new_name: "alpha".into(),
-    };
-    let fail_act = PlanAction::DiskFail { disk: "d0".into() };
+    let fail_d0 = PlanAction::DiskFail { disk: "d0".into() };
+    let fail_d1 = PlanAction::DiskFail { disk: "d1".into() };
     let p1 = boot
         .handle
-        .preview_plan_rpc(rename_act.clone())
+        .preview_plan_rpc(fail_d0.clone())
         .unwrap()
         .unwrap();
+    assert!(!p1.impacts.is_empty());
     let p2 = boot
         .handle
-        .preview_plan_rpc(fail_act.clone())
+        .preview_plan_rpc(fail_d1.clone())
         .unwrap()
         .unwrap();
 
     let ex1 = boot
         .handle
         .execute_rpc(
-            rename_act,
+            fail_d0,
             p1.target_fingerprint,
             p1.config_seqno,
             ConfirmFlags::default(),
@@ -1233,14 +1236,12 @@ fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
         .unwrap()
         .unwrap();
     assert_eq!(ex1, ExecuteOutcome::Ok);
-    assert!(sym_dir.join("origpool").join("alpha").is_symlink());
-    assert!(!sym_dir.join("origpool").join("d0").exists());
 
     // Executing p2 now must fail with StalePlan because config_seqno moved.
     let ex2 = boot
         .handle
         .execute_rpc(
-            fail_act,
+            fail_d1,
             p2.target_fingerprint,
             p2.config_seqno,
             ConfirmFlags::default(),
@@ -1254,29 +1255,41 @@ fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
         "expected StalePlan after seqno change, got {ex2:?}"
     );
 
-    // Fresh preview -> execute DiskFail succeeds cleanly.
-    let fail_alpha = PlanAction::DiskFail {
-        disk: "alpha".into(),
-    };
-    let pf = boot
+    let st = boot.handle.status().unwrap();
+    assert_eq!(st.state, ArrayState::Degraded);
+    let d0_st = st.members.iter().find(|m| m.name == "d0").unwrap();
+    assert_eq!(d0_st.failure_reason, Some(FailureReason::AdminFail));
+
+    // Fresh preview -> execute DiskReattach succeeds cleanly and starts rebuild.
+    let reattach_d0 = PlanAction::DiskReattach { disk: "d0".into() };
+    let pr = boot
         .handle
-        .preview_plan_rpc(fail_alpha.clone())
+        .preview_plan_rpc(reattach_d0.clone())
         .unwrap()
         .unwrap();
-    assert!(!pf.impacts.is_empty());
-    boot.handle
+    let ex3 = boot
+        .handle
         .execute_rpc(
-            fail_alpha,
-            pf.target_fingerprint,
-            pf.config_seqno,
+            reattach_d0,
+            pr.target_fingerprint,
+            pr.config_seqno,
             ConfirmFlags::default(),
         )
         .unwrap()
         .unwrap();
-    let st = boot.handle.status().unwrap();
-    assert_eq!(st.state, ArrayState::Degraded);
-    let alpha = st.members.iter().find(|m| m.name == "alpha").unwrap();
-    assert_eq!(alpha.failure_reason, Some(FailureReason::AdminFail));
+    assert_eq!(
+        ex3,
+        ExecuteOutcome::Accepted {
+            job: Some(OpKind::Rebuild)
+        }
+    );
+    let reb = wait_rebuild_done(&boot.handle);
+    assert!(
+        reb.error.is_none(),
+        "unexpected rebuild error: {:?}",
+        reb.error
+    );
+    assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
     stop_clean(boot);
 }
 

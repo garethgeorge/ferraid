@@ -73,7 +73,7 @@ impl CoordState {
         op: VdevOp,
         reply: Arc<QueueBridge>,
     ) {
-        if self.recovery.running() {
+        if self.jobs.recovery.running() {
             debug_assert!(false, "guest IO during recovery (no vdevs should exist)");
             let data = match op {
                 VdevOp::Read { buf, .. } => Some(buf),
@@ -87,7 +87,7 @@ impl CoordState {
             });
             return;
         }
-        if self.read_only {
+        if self.boot.read_only {
             match op {
                 VdevOp::Write { data, .. } => {
                     reply.complete(IoReply {
@@ -122,9 +122,12 @@ impl CoordState {
             // barriers (Flush), degraded-read reconstructions, errors, or any
             // newly failed disk / degraded intent transition (even when parity
             // redundancy absorbed the fault and `result > 0`).
-            let health_changed = state.core.failed_disk_count() != state.last_failed_count.get();
-            let intent_changed =
-                state.core.intent_degraded_count() != state.last_intent_degraded_count.get();
+            let health_changed = state
+                .transitions
+                .failed_count_changed(state.core.failed_disk_count());
+            let intent_changed = state
+                .transitions
+                .intent_degraded_count_changed(state.core.intent_degraded_count());
             if health_changed || result < 0 {
                 state.check_state_transition();
             }
@@ -139,11 +142,11 @@ impl CoordState {
     }
 
     pub(super) fn on_settle(self: &Rc<Self>, done: mpsc::Sender<Result<(), String>>) {
-        if self.recovery.running() {
+        if self.jobs.recovery.running() {
             let _ = done.send(Err("array is recovering".into()));
             return;
         }
-        if self.read_only {
+        if self.boot.read_only {
             let _ = done.send(Ok(()));
             return;
         }
@@ -152,8 +155,9 @@ impl CoordState {
             let res = state.core.settle().await.map_err(|e| e.to_string());
             let res = match res {
                 Ok(()) => {
-                    if state.clean_flag_only {
+                    if state.boot.clean_flag_only {
                         let meta_dir = state
+                            .boot
                             .intent_log_dir
                             .clone()
                             .unwrap_or_else(|| state.config.host_pool_dir());

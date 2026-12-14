@@ -49,8 +49,8 @@ pub const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
 pub const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 
 /// Options controlling pool assembly, degraded parity fencing, `--read-only`
-/// enforcement, external intent runtime behavior, symlink rotation, and rebuild
-/// checkpointing in [`super::spawn_with_options`].
+/// enforcement, external intent runtime behavior, and rebuild checkpointing in
+/// [`super::spawn_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
     /// Allow degraded assembly when data or parity members are missing/failed.
@@ -81,9 +81,6 @@ pub struct StartOptions {
     /// Omit intent bitmaps (`--no-intent-bitmap`) and track clean shutdown via
     /// atomic `clean_state.json` (supported in both `Gpt` and `External`).
     pub clean_flag_only: bool,
-    /// Optional base directory for `/dev/disk/by-ferraid/<pool>/<member>`
-    /// symlink updates on online `DiskRename`.
-    pub symlink_base_dir: Option<PathBuf>,
     /// Override bytes threshold between persisted rebuild checkpoints (defaults
     /// to [`DEFAULT_REBUILD_CHECKPOINT_BYTES`], 1 GiB).
     pub rebuild_checkpoint_bytes: Option<u64>,
@@ -208,7 +205,6 @@ pub(super) struct BootAssembly {
     pub(super) read_only_was_clean: bool,
     pub(super) intent_log_dir: Option<PathBuf>,
     pub(super) clean_flag_only: bool,
-    pub(super) external_intent_policy: ExternalIntentErrorPolicy,
     pub(super) config_redundancy_warning: Option<String>,
     pub(super) external_intent_inodes: BTreeMap<u16, (u64, u64)>,
     pub(super) resume_rebuild: Option<PendingResumeRebuild>,
@@ -971,7 +967,6 @@ pub(super) fn assemble_core(
         read_only_was_clean,
         intent_log_dir: assembly.intent_log_dir,
         clean_flag_only: opts.clean_flag_only,
-        external_intent_policy: opts.external_intent_policy,
         config_redundancy_warning: assembly.config_redundancy_warning,
         external_intent_inodes,
         resume_rebuild,

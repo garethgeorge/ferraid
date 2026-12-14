@@ -35,7 +35,7 @@ use ferraid_proto::status::ArrayStatus;
 use super::peek::PeekHandle;
 use crate::datapath::io::metered_dev::GuestVdevTelemetry;
 
-/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`PreviewPlan`/`Execute` replies
+/// `Fail`/`Replace`/`Reattach`/`Scrub`/`PreviewPlan`/`Execute` replies
 /// cost at most a bounded amount of metadata IO (a mirrored-config commit; for
 /// `Replace`/`Reattach` also formatting the spare's intent log and anchor).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -384,13 +384,7 @@ pub enum CoordMsg {
         action: JobAction,
         done: mpsc::Sender<Result<(), CoordRpcError>>,
     },
-    /// Online member rename (`ConfigMirror` commit + optional symlink update).
-    DiskRename {
-        disk: String,
-        new_name: String,
-        done: mpsc::Sender<Result<(), String>>,
-    },
-    /// Stateless preview (`ActionPlan`) for an online mutation.
+    /// Stateless preview (`ActionPlan`) for an online action.
     PreviewPlan {
         action: PlanAction,
         done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
@@ -543,17 +537,6 @@ impl CoordHandle {
     pub fn job_control(&self, op: OpKind, action: JobAction) -> Result<()> {
         self.job_control_rpc(op, action)?
             .map_err(|e| anyhow::anyhow!("{e}"))
-    }
-
-    /// Rename a member disk online.
-    pub fn disk_rename(&self, disk: String, new_name: String) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::DiskRename {
-            disk,
-            new_name,
-            done: tx,
-        });
-        recv_reply(&rx, ADMIN_TIMEOUT, "disk_rename")
     }
 
     /// Stateless preview (`PreviewPlan`) for an online action.

@@ -703,7 +703,7 @@ pub enum DiskCommand {
         color: CliColorMode,
     },
 
-    /// Rename a member disk (online if live, offline if stopped).
+    /// Rename a member disk in a stopped pool (offline only).
     Rename {
         pool: String,
         /// Existing member name or GUID prefix.

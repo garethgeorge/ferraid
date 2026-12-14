@@ -17,14 +17,11 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_core::array::{ArrayCore, ExternalIntentErrorPolicy};
+use ferraid_core::array::ArrayCore;
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole};
-use ferraid_proto::status::{
-    ArrayState, EventKind, FailureReason, IdleClearSummary, RebuildSummary, RecoverySummary,
-    ScrubSummary, Severity, VerifySummary,
-};
+use ferraid_proto::status::{ArrayState, EventKind, FailureReason, Severity};
 
 use crate::datapath::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::UringReactor;
@@ -48,12 +45,13 @@ use boot::{
 };
 pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions};
 use config::ConfigManager;
-use jobs::{BackgroundJob, HousekeepingTimer, run_idle_clear};
+use jobs::{HousekeepingTimer, JobRegistry, run_idle_clear};
 pub use mailbox::{
     AttachedVdevBinding, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome, IoReply,
     QueueBridge, VdevOp,
 };
 use mailbox::{DoorbellChannel, EventfdDoorbell, wake_doorbell};
+use peek::TransitionTracker;
 pub use peek::{CoreStateSnapshot, PeekHandle, RawJobProgress, TransitionEvent};
 
 type Dev = WindowedDev<MeteredUringDev>;
@@ -131,6 +129,22 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
 
 // ---- Coordinator State -----------------------------------------------------
 
+/// Immutable boot-time parameters established once during `assemble_core`.
+pub(crate) struct BootContext {
+    pub(crate) array_guid: Guid,
+    pub(crate) boot_id: u64,
+    pub(crate) started_at: Instant,
+    pub(crate) vdev_sizes: Vec<u64>,
+    pub(crate) iparams: ferraid_core::intent::IntentParams,
+    pub(crate) parity_cover: u64,
+    pub(crate) scrub_total_granules: u64,
+    pub(crate) read_only: bool,
+    pub(crate) intent_log_dir: Option<PathBuf>,
+    pub(crate) clean_flag_only: bool,
+    pub(crate) rebuild_checkpoint_bytes: u64,
+    pub(crate) rebuild_checkpoint_interval: Duration,
+}
+
 pub(crate) struct CoordState {
     pub(crate) core: Rc<Core>,
     exe: Rc<smol::LocalExecutor<'static>>,
@@ -139,38 +153,15 @@ pub(crate) struct CoordState {
     pub(crate) offload: OffloadPool,
     inflight: Rc<Cell<usize>>,
     pub(crate) config: Rc<ConfigManager>,
-    pub(crate) rebuild: Rc<BackgroundJob<RebuildSummary>>,
-    pub(crate) scrub: Rc<BackgroundJob<ScrubSummary>>,
-    pub(crate) verify: Rc<BackgroundJob<VerifySummary>>,
-    pub(crate) recovery: Rc<BackgroundJob<RecoverySummary>>,
-    pub(crate) idle_clear: Rc<BackgroundJob<IdleClearSummary>>,
+    pub(crate) jobs: JobRegistry,
+    pub(crate) transitions: TransitionTracker,
+    pub(crate) boot: BootContext,
     pub(crate) peek: PeekHandle,
     pub(crate) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
     pub(crate) failure_reasons: Rc<RefCell<BTreeMap<Guid, FailureReason>>>,
     pub(crate) shutdown_flag: Rc<Cell<bool>>,
     pub(crate) attached_vdevs: RefCell<Vec<AttachedVdevBinding>>,
     pub(crate) user_recovery_unavailable: Cell<bool>,
-    pub(crate) last_array_state: Cell<ArrayState>,
-    pub(crate) last_failed_count: Cell<usize>,
-    pub(crate) last_intent_degraded: RefCell<Vec<bool>>,
-    pub(crate) last_intent_degraded_count: Cell<usize>,
-    pub(crate) last_mirror_failures: RefCell<Vec<(PathBuf, String)>>,
-    pub(crate) snapshot_version: Cell<u64>,
-    pub(crate) vdev_sizes: Vec<u64>,
-    pub(crate) iparams: ferraid_core::intent::IntentParams,
-    pub(crate) array_guid: Guid,
-    pub(crate) boot_id: u64,
-    pub(crate) started_at: Instant,
-    pub(crate) parity_cover: u64,
-    pub(crate) scrub_total_granules: u64,
-    pub(crate) read_only: bool,
-    pub(crate) intent_log_dir: Option<PathBuf>,
-    pub(crate) clean_flag_only: bool,
-    #[allow(dead_code)]
-    external_intent_policy: ExternalIntentErrorPolicy,
-    pub(crate) symlink_base_dir: Option<PathBuf>,
-    pub(crate) rebuild_checkpoint_bytes: u64,
-    pub(crate) rebuild_checkpoint_interval: Duration,
 }
 
 impl CoordState {
@@ -229,15 +220,6 @@ impl CoordState {
             }
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
-            CoordMsg::DiskRename {
-                disk,
-                new_name,
-                done,
-            } => {
-                self.on_disk_rename(disk, new_name, move |res| {
-                    let _ = done.send(res);
-                });
-            }
             CoordMsg::PreviewPlan { action, done } => self.on_preview_plan(action, done),
             CoordMsg::Execute {
                 action,
@@ -251,11 +233,7 @@ impl CoordState {
                 if !*shutting_down {
                     *shutting_down = true;
                     self.shutdown_flag.set(true);
-                    // Wake any cooperatively paused background jobs so shutdown
-                    // drains cleanly instead of wedging on `inflight > 0`.
-                    self.scrub.wake_for_shutdown();
-                    self.verify.wake_for_shutdown();
-                    self.rebuild.wake_for_shutdown();
+                    self.jobs.wake_all_for_shutdown();
                 }
             }
         }
@@ -291,16 +269,19 @@ impl CoordState {
         self.check_intent_degraded_transitions();
         self.check_mirror_degraded();
 
-        if !self.read_only {
+        if !self.boot.read_only {
             self.reconcile_failed_members();
 
-            if !self.recovery.running() && !self.clean_flag_only && self.idle_clear.try_begin() {
+            if !self.jobs.recovery.running()
+                && !self.boot.clean_flag_only
+                && self.jobs.idle_clear.try_begin()
+            {
                 let state = Rc::clone(self);
                 self.spawn(async move {
                     let (summary, error) =
-                        run_idle_clear(&state.core, &state.idle_clear, now_ms, DWELL_MS).await;
+                        run_idle_clear(&state.core, &state.jobs.idle_clear, now_ms, DWELL_MS).await;
                     let cleared = summary.cleared_regions;
-                    state.idle_clear.finish(Some(summary));
+                    state.jobs.idle_clear.finish(Some(summary));
                     if let Some(msg) = error {
                         state.peek.record_transition(
                             Severity::Warn,
@@ -376,8 +357,6 @@ fn run(
             .max(1),
     );
 
-    let initial_recovery = BackgroundJob::new_boot_recovery(region_size);
-
     let peek = PeekHandle::new(CoreStateSnapshot::placeholder(
         boot_id,
         started_at,
@@ -391,6 +370,27 @@ fn run(
         read_only,
     ));
 
+    let transitions = TransitionTracker::new(
+        ArrayState::Recovering,
+        boot.core.failed_disk_count(),
+        n_parity,
+        boot.core.intent_degraded_count(),
+    );
+    let boot_ctx = BootContext {
+        array_guid,
+        boot_id,
+        started_at,
+        vdev_sizes,
+        iparams: boot.iparams,
+        parity_cover: boot.parity_cover,
+        scrub_total_granules: boot.scrub_total_granules,
+        read_only,
+        intent_log_dir: boot.intent_log_dir,
+        clean_flag_only: boot.clean_flag_only,
+        rebuild_checkpoint_bytes: checkpoint_bytes,
+        rebuild_checkpoint_interval: checkpoint_interval,
+    };
+
     let state = Rc::new(CoordState {
         core: boot.core.clone(),
         exe: Rc::clone(&exe),
@@ -399,37 +399,15 @@ fn run(
         offload: boot.offload,
         inflight: Rc::new(Cell::new(0usize)),
         config,
-        rebuild: Rc::new(BackgroundJob::new(granule_size, true)),
-        scrub: Rc::new(BackgroundJob::new(granule_size, true)),
-        verify: Rc::new(BackgroundJob::new(granule_size, true)),
-        recovery: Rc::new(initial_recovery),
-        idle_clear: Rc::new(BackgroundJob::new(region_size, false)),
+        jobs: JobRegistry::new(granule_size, region_size),
+        transitions,
+        boot: boot_ctx,
         peek: peek.clone(),
         dev_telemetry,
         failure_reasons: Rc::new(RefCell::new(boot.failure_reasons)),
         shutdown_flag: Rc::new(Cell::new(false)),
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
-        last_array_state: Cell::new(ArrayState::Recovering),
-        last_failed_count: Cell::new(boot.core.failed_disk_count()),
-        last_intent_degraded: RefCell::new(vec![false; n_parity]),
-        last_intent_degraded_count: Cell::new(boot.core.intent_degraded_count()),
-        last_mirror_failures: RefCell::new(Vec::new()),
-        snapshot_version: Cell::new(0),
-        vdev_sizes,
-        iparams: boot.iparams,
-        array_guid,
-        boot_id,
-        started_at,
-        parity_cover: boot.parity_cover,
-        scrub_total_granules: boot.scrub_total_granules,
-        read_only,
-        intent_log_dir: boot.intent_log_dir,
-        clean_flag_only: boot.clean_flag_only,
-        external_intent_policy: boot.external_intent_policy,
-        symlink_base_dir: opts.symlink_base_dir,
-        rebuild_checkpoint_bytes: checkpoint_bytes,
-        rebuild_checkpoint_interval: checkpoint_interval,
     });
     state.publish_core_snapshot();
 
