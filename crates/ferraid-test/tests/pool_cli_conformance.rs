@@ -390,7 +390,8 @@ fn pool_cli_end_to_end() {
                     } else {
                         break info
                             .status
-                            .last_scrub
+                            .last_job(OpKind::Scrub)
+                            .cloned()
                             .expect("scrub finished without a summary");
                     }
                 }
@@ -399,7 +400,10 @@ fn pool_cli_end_to_end() {
             assert!(Instant::now() < deadline, "scrub did not finish in time");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(last.report.progress.total, expected_granules);
+        assert_eq!(
+            last.scrub_report().unwrap().progress.total,
+            expected_granules
+        );
         assert!(last.error.is_none());
 
         let out = cli_ok(

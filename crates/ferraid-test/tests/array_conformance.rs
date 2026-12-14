@@ -364,9 +364,9 @@ fn array_replace_healthy_member_rejected() {
             snap.ops
         );
         assert!(
-            snap.last_rebuild.is_none(),
-            "a rejection is not a run: last_rebuild must stay empty, got {:?}",
-            snap.last_rebuild
+            snap.last_job(OpKind::Rebuild).is_none(),
+            "a rejection is not a run: recent Rebuild must stay empty, got {:?}",
+            snap.last_job(OpKind::Rebuild)
         );
         assert!(
             snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
@@ -450,7 +450,7 @@ fn array_replace_while_rebuilding_rejected() {
         .expect("first rebuild completes");
     let snap = handle.status().expect("status after rebuild");
     let last = snap
-        .last_rebuild
+        .last_job(OpKind::Rebuild)
         .expect("a completed rebuild must record an outcome");
     assert!(
         last.error.is_none(),
@@ -500,7 +500,7 @@ fn array_reattach_failed_member() {
         // not arrive before the rebuild op is visible in status.
         let snap = handle.status().expect("status right after acceptance");
         assert!(
-            snap.op(OpKind::Rebuild).is_some() || snap.last_rebuild.is_some(),
+            snap.op(OpKind::Rebuild).is_some() || snap.last_job(OpKind::Rebuild).is_some(),
             "an accepted reattach must be visible as rebuild progress"
         );
 
@@ -508,7 +508,7 @@ fn array_reattach_failed_member() {
             .expect("reattach rebuild completes");
         let snap = handle.status().expect("status after rebuild");
         let last = snap
-            .last_rebuild
+            .last_job(OpKind::Rebuild)
             .expect("a completed reattach must record an outcome");
         assert!(
             last.error.is_none(),
@@ -523,7 +523,7 @@ fn array_reattach_failed_member() {
         // The rebuilt member serves real reads: a scrub completes clean.
         let summary = handle.scrub().expect("scrub after reattach");
         assert!(
-            summary.report.progress.total > 0,
+            summary.scrub_report().unwrap().progress.total > 0,
             "scrub covered no granules"
         );
         handle.stop().expect("clean stop");
@@ -628,9 +628,9 @@ fn array_replace_foreign_anchor_rejected() {
             snap.ops
         );
         assert!(
-            snap.last_rebuild.is_none(),
-            "a rejection is not a run: last_rebuild must stay empty, got {:?}",
-            snap.last_rebuild
+            snap.last_job(OpKind::Rebuild).is_none(),
+            "a rejection is not a run: recent Rebuild must stay empty, got {:?}",
+            snap.last_job(OpKind::Rebuild)
         );
         handle.stop().expect("clean stop of pool A");
     }
@@ -687,8 +687,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
                     // "already done"; anything else is a real error.
                     if info
                         .status
-                        .last_rebuild
-                        .as_ref()
+                        .last_job(OpKind::Rebuild)
                         .is_some_and(|r| r.error.is_none())
                     {
                         return Ok(RebuildWindow::AlreadyDone);
@@ -904,7 +903,10 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     // All members healthy now; a scrub must complete (freshly-rebuilt parity
     // is consistent with the data).
     let scrub = handle.scrub().expect("scrub after re-replace");
-    assert!(scrub.report.progress.total > 0, "scrub covered no granules");
+    assert!(
+        scrub.scrub_report().unwrap().progress.total > 0,
+        "scrub covered no granules"
+    );
 
     // The durable marker on d0 survived the crash, recovery, and re-replace.
     assert_eq!(
@@ -1191,7 +1193,10 @@ fn array_missing_failed_parity_standin() {
         );
         // A scrub is now legal (all-healthy) and must complete clean.
         let scrub = handle.scrub().expect("scrub after replace");
-        assert!(scrub.report.progress.total > 0, "scrub covered no granules");
+        assert!(
+            scrub.scrub_report().unwrap().progress.total > 0,
+            "scrub covered no granules"
+        );
         assert_eq!(
             read_marker_flushed(&vdev0, G2_MARK_OFF, G2_MARK_LEN)
                 .expect("read marker after replace"),
@@ -1274,12 +1279,12 @@ fn assert_file_all_zero(path: &Path) {
 ///
 /// "Fully retired" = health `Healthy` AND the in-flight `rebuild` progress
 /// cleared. Keying on health alone races the outcome record: the core flips a
-/// member `Healthy` the instant the rebuild finishes, but `job.finish` records
-/// `last_rebuild` (and only THEN clears the `rebuild` progress) a moment later.
-/// Under heavy concurrent load that window is wide enough that a caller reading
-/// `last_rebuild` right after a health-only wait can find it still absent.
-/// Since `finish` records the outcome BEFORE clearing progress, waiting for
-/// `rebuild.is_none()` guarantees `last_rebuild` is populated.
+/// member `Healthy` the instant the rebuild finishes, but `finish_job` records
+/// the completed rebuild (and only THEN clears the `rebuild` progress) a moment
+/// later. Under heavy concurrent load that window is wide enough that a caller
+/// reading `last_job(OpKind::Rebuild)` right after a health-only wait can find
+/// it still absent. Since `finish_job` records the outcome BEFORE clearing
+/// progress, waiting for `rebuild.is_none()` guarantees the outcome is populated.
 fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {

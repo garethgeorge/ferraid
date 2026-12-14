@@ -21,11 +21,11 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    EventKind, FailureReason, LiveJobSnapshot, ScrubSummary, Severity, VerifySummary,
+    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, Severity,
 };
 
 use super::boot::PendingResumeRebuild;
-use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, run_scrub, run_verify};
+use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, now_unix_ms, run_scrub, run_verify};
 use super::mailbox::{CoordRpcError, ExecuteOutcome};
 use super::replace::ReplaceJob;
 use super::{CoordState, Core};
@@ -36,22 +36,21 @@ use crate::io::uring_dev::UringDev;
 
 trait SweepSpec: 'static {
     type Report: std::fmt::Debug + 'static;
-    type Summary: 'static;
 
     const OP: OpKind;
     const SELF_RUNNING_MSG: &'static str;
     const OTHER_RUNNING_MSG: &'static str;
 
-    fn job(jobs: &JobRegistry) -> &BackgroundJob<Self::Summary>;
+    fn job(jobs: &JobRegistry) -> &BackgroundJob;
     fn other_running(jobs: &JobRegistry) -> bool;
     fn empty_report(total: u64) -> Self::Report;
     fn mark_aborted(report: &mut Self::Report);
     fn to_snapshot(report: Self::Report) -> LiveJobSnapshot;
-    fn to_summary(report: Self::Report, duration_ms: u64, error: Option<String>) -> Self::Summary;
+    fn to_outcome(report: Self::Report) -> JobOutcome;
     fn item_event(granule: u64) -> EventKind;
     async fn drive(
         core: &Core,
-        job: &BackgroundJob<Self::Summary>,
+        job: &BackgroundJob,
         shutdown: &Cell<bool>,
         on_item: impl FnMut(u64),
     ) -> StepJobOutcome<Self::Report>;
@@ -61,13 +60,12 @@ struct ScrubSweep;
 
 impl SweepSpec for ScrubSweep {
     type Report = ScrubReport;
-    type Summary = ScrubSummary;
 
     const OP: OpKind = OpKind::Scrub;
     const SELF_RUNNING_MSG: &'static str = "a scrub is already running";
     const OTHER_RUNNING_MSG: &'static str = "a verify sweep is already running";
 
-    fn job(jobs: &JobRegistry) -> &BackgroundJob<Self::Summary> {
+    fn job(jobs: &JobRegistry) -> &BackgroundJob {
         &jobs.scrub
     }
 
@@ -99,12 +97,8 @@ impl SweepSpec for ScrubSweep {
         LiveJobSnapshot::Scrub(report)
     }
 
-    fn to_summary(report: Self::Report, duration_ms: u64, error: Option<String>) -> Self::Summary {
-        ScrubSummary {
-            report,
-            duration_ms,
-            error,
-        }
+    fn to_outcome(report: Self::Report) -> JobOutcome {
+        JobOutcome::Scrub { report }
     }
 
     fn item_event(granule: u64) -> EventKind {
@@ -113,7 +107,7 @@ impl SweepSpec for ScrubSweep {
 
     async fn drive(
         core: &Core,
-        job: &BackgroundJob<Self::Summary>,
+        job: &BackgroundJob,
         shutdown: &Cell<bool>,
         on_item: impl FnMut(u64),
     ) -> StepJobOutcome<Self::Report> {
@@ -125,13 +119,12 @@ struct VerifySweep;
 
 impl SweepSpec for VerifySweep {
     type Report = VerifyReport;
-    type Summary = VerifySummary;
 
     const OP: OpKind = OpKind::Verify;
     const SELF_RUNNING_MSG: &'static str = "a verify sweep is already running";
     const OTHER_RUNNING_MSG: &'static str = "a scrub is already running";
 
-    fn job(jobs: &JobRegistry) -> &BackgroundJob<Self::Summary> {
+    fn job(jobs: &JobRegistry) -> &BackgroundJob {
         &jobs.verify
     }
 
@@ -163,12 +156,8 @@ impl SweepSpec for VerifySweep {
         LiveJobSnapshot::Verify(report)
     }
 
-    fn to_summary(report: Self::Report, duration_ms: u64, error: Option<String>) -> Self::Summary {
-        VerifySummary {
-            report,
-            duration_ms,
-            error,
-        }
+    fn to_outcome(report: Self::Report) -> JobOutcome {
+        JobOutcome::Verify { report }
     }
 
     fn item_event(granule: u64) -> EventKind {
@@ -177,7 +166,7 @@ impl SweepSpec for VerifySweep {
 
     async fn drive(
         core: &Core,
-        job: &BackgroundJob<Self::Summary>,
+        job: &BackgroundJob,
         shutdown: &Cell<bool>,
         on_item: impl FnMut(u64),
     ) -> StepJobOutcome<Self::Report> {
@@ -588,8 +577,13 @@ impl CoordState {
                 }
             };
             let job = S::job(&state.jobs);
-            let summary = S::to_summary(report, job.elapsed_ms(), error.clone());
-            state.finish_job(job, S::OP, summary, error, aborted);
+            let completed = CompletedJob {
+                outcome: S::to_outcome(report),
+                duration_ms: job.elapsed_ms(),
+                finished_at_unix_ms: now_unix_ms(),
+                error,
+            };
+            state.finish_job(job, completed, aborted);
         });
     }
 

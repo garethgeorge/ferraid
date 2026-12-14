@@ -210,12 +210,10 @@ fn degraded_scrub_read_and_rebuild() {
     // A full scrub of the now-healthy array must complete and find every
     // stripe codeword-consistent (nothing for it to rewrite).
     let summary = handle.scrub().expect("scrub");
-    assert!(
-        summary.report.progress.total > 0,
-        "scrub covered no granules"
-    );
+    let report = summary.scrub_report().unwrap();
+    assert!(report.progress.total > 0, "scrub covered no granules");
     assert_eq!(
-        summary.report.repaired_parity, 0,
+        report.repaired_parity, 0,
         "scrub after rebuild must find the array consistent, got {summary:?}"
     );
 
@@ -288,12 +286,13 @@ fn degraded_scrub_adopts_backing_corruption() {
         handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
 
     let summary = handle.scrub().expect("scrub");
+    let report = summary.scrub_report().unwrap();
     assert!(
-        summary.report.repaired_parity >= 1,
+        report.repaired_parity >= 1,
         "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
     );
     assert!(
-        !summary.report.repairs.items.is_empty(),
+        !report.repairs.items.is_empty(),
         "the summary must say WHERE it repaired parity, got {summary:?}"
     );
 
@@ -310,7 +309,8 @@ fn degraded_scrub_adopts_backing_corruption() {
     // adopted data).
     let summary2 = handle.scrub().expect("second scrub");
     assert_eq!(
-        summary2.report.repaired_parity, 0,
+        summary2.scrub_report().unwrap().repaired_parity,
+        0,
         "second scrub must find the array consistent, got {summary2:?}"
     );
 

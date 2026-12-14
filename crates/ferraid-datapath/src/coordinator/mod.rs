@@ -21,7 +21,7 @@ use ferraid_core::array::ArrayCore;
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole};
-use ferraid_proto::status::{ArrayState, EventKind, FailureReason, Severity};
+use ferraid_proto::status::{ArrayState, EventKind, FailureReason, JobOutcome, Severity};
 
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringReactor;
@@ -278,10 +278,16 @@ impl CoordState {
             {
                 let state = Rc::clone(self);
                 self.spawn(async move {
-                    let (summary, error) =
+                    let completed =
                         run_idle_clear(&state.core, &state.jobs.idle_clear, now_ms, DWELL_MS).await;
-                    let cleared = summary.cleared_regions;
-                    state.jobs.idle_clear.finish(Some(summary));
+                    let cleared = match completed.outcome {
+                        JobOutcome::IdleClear { cleared_regions } => cleared_regions,
+                        _ => 0,
+                    };
+                    let error = completed.error.clone();
+                    state
+                        .jobs
+                        .finish_job(&state.jobs.idle_clear, Some(completed));
                     if let Some(msg) = error {
                         state.peek.record_transition(
                             Severity::Warn,

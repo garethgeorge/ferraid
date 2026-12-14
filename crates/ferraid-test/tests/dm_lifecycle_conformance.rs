@@ -438,20 +438,21 @@ fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
         i.status.op(OpKind::Scrub).is_none()
     })?;
     let info = wait_status(sock, "scrub summary", Duration::from_secs(15), |i| {
-        i.status.last_scrub.is_some()
+        i.status.last_job(OpKind::Scrub).is_some()
     })?;
-    let last = info.status.last_scrub.unwrap();
+    let last = info.status.last_job(OpKind::Scrub).unwrap();
+    let report = last.scrub_report().unwrap();
     log::info!(
         "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
-        last.report.progress.total,
-        last.report.clean,
-        last.report.repaired_parity,
+        report.progress.total,
+        report.clean,
+        report.repaired_parity,
         last.duration_ms
     );
     anyhow::ensure!(
-        last.report.repaired_parity == 0,
+        report.repaired_parity == 0,
         "write hole: scrub ({why}) repaired {} parity granules — {last:?}",
-        last.report.repaired_parity
+        report.repaired_parity
     );
     Ok(())
 }
@@ -842,13 +843,14 @@ fn dm_kill9_during_initial_recovery() {
     let info = rpc_status(&socket).expect("status #3");
     let rec = info
         .status
-        .last_recovery
+        .last_job(OpKind::Recovery)
+        .and_then(|j| j.recovery_report())
         .expect("a completed recovery must be recorded");
-    assert!(!rec.report.was_clean, "post-kill recovery is not clean");
+    assert!(!rec.was_clean, "post-kill recovery is not clean");
     assert!(
-        rec.report.progress.cursor > 0,
+        rec.progress.cursor > 0,
         "the re-run recovery must actually resync regions, got {}",
-        rec.report.progress.cursor
+        rec.progress.cursor
     );
 
     // No write hole survived recovery, and the pre-crash marker is intact.
@@ -995,13 +997,14 @@ fn dm_clear_idle_ticker() {
     let info = rpc_status(&socket).expect("status #2");
     let rec = info
         .status
-        .last_recovery
+        .last_job(OpKind::Recovery)
+        .and_then(|j| j.recovery_report())
         .expect("a completed recovery must be recorded");
     assert_eq!(
-        rec.report.progress.cursor, 0,
+        rec.progress.cursor, 0,
         "dwell-cleared idle regions ⇒ bounded crash recovery: expected 0 regions recovered, got {} \
          (online: {})",
-        rec.report.progress.cursor, daemon2.online_line
+        rec.progress.cursor, daemon2.online_line
     );
 
     // The flushed marker still verifies through the recovered vdev.

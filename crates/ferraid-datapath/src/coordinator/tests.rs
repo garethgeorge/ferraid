@@ -19,7 +19,7 @@ use ferraid_core::meta_region::{
     probe_anchor,
 };
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
-use ferraid_proto::status::{MetadataStatus, PoolWarning, RebuildSummary};
+use ferraid_proto::status::{CompletedJob, MetadataStatus, PoolWarning};
 
 use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, read_gpt, write_gpt_layout};
 use crate::disk::host_config::{
@@ -123,13 +123,13 @@ fn stop_unclean(boot: CoordinatorBoot) {
     boot.join.join().unwrap().unwrap();
 }
 
-fn wait_rebuild_done(handle: &CoordHandle) -> RebuildSummary {
+fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
     for _ in 0..1500 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Rebuild).is_none()
-            && let Some(last) = st.last_rebuild
+            && let Some(last) = st.last_job(OpKind::Rebuild)
         {
-            return last;
+            return last.clone();
         }
         std::thread::sleep(Duration::from_millis(10));
     }

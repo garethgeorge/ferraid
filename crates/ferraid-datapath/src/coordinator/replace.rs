@@ -39,11 +39,11 @@ use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
     MetaGeometry, probe_anchor,
 };
-use ferraid_proto::status::{EventKind, LiveJobSnapshot, RebuildSummary, Severity};
+use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, LiveJobSnapshot, Severity};
 use ferraid_proto::telemetry::IoClass;
 
 use super::boot::{PendingResumeRebuild, make_ephemeral_intent_dev};
-use super::jobs::{StepJobOutcome, drive_step_job_with_hook};
+use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
 use super::{CoordState, Dev};
 use crate::disk::discovery::UringSlice;
 use crate::disk::gpt::{
@@ -1032,20 +1032,17 @@ impl ReplaceJob {
                 (last.unwrap_or(fallback_report), Some(e.to_string()), false)
             }
         };
-        let summary = RebuildSummary {
-            disk,
-            dev_path,
-            report,
+        let completed = CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk,
+                dev_path,
+                report,
+            },
             duration_ms: state.jobs.rebuild.elapsed_ms(),
-            error: error.clone(),
-        };
-        state.finish_job(
-            &state.jobs.rebuild,
-            OpKind::Rebuild,
-            summary,
+            finished_at_unix_ms: now_unix_ms(),
             error,
-            aborted,
-        );
+        };
+        state.finish_job(&state.jobs.rebuild, completed, aborted);
     }
 }
 

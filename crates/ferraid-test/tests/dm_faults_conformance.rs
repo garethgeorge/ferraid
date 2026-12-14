@@ -199,7 +199,7 @@ fn dm_flakey_transient_eio() {
         .scrub()
         .expect("scrub must complete after the flakey storm");
     assert!(
-        summary.report.progress.total > 0,
+        summary.scrub_report().unwrap().progress.total > 0,
         "scrub covered no granules"
     );
     log::info!("post-storm scrub: {summary:?}");
@@ -347,7 +347,7 @@ fn dm_dust_silent_bad_sectors() {
         .scrub()
         .expect("scrub must complete after replacing dust member");
     assert!(
-        summary.report.progress.total > 0,
+        summary.scrub_report().unwrap().progress.total > 0,
         "scrub covered no granules"
     );
     log::info!("post-dust scrub: {summary:?}");
@@ -420,7 +420,7 @@ fn dm_fallback_random_corruption_scrub() {
 
     let summary = handle.scrub().expect("scrub");
     assert!(
-        summary.report.repaired_parity >= 1,
+        summary.scrub_report().unwrap().repaired_parity >= 1,
         "scrub must rewrite parity for >=1 inconsistent stripe, got {summary:?}"
     );
 
@@ -442,7 +442,8 @@ fn dm_fallback_random_corruption_scrub() {
     // A second scrub finds the array consistent (parity now matches the data).
     let summary2 = handle.scrub().expect("second scrub");
     assert_eq!(
-        summary2.report.repaired_parity, 0,
+        summary2.scrub_report().unwrap().repaired_parity,
+        0,
         "second scrub must find the array consistent, got {summary2:?}"
     );
 
@@ -633,12 +634,10 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         "the degraded-era write must survive the whole cycle"
     );
     let summary = handle.scrub().expect("scrub after reattach");
-    assert!(
-        summary.report.progress.total > 0,
-        "scrub covered no granules"
-    );
+    let report = summary.scrub_report().unwrap();
+    assert!(report.progress.total > 0, "scrub covered no granules");
     assert_eq!(
-        summary.report.repaired_parity, 0,
+        report.repaired_parity, 0,
         "rebuilt parity must already be consistent, got {summary:?}"
     );
     handle.stop().expect("clean stop");

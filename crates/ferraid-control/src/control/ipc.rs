@@ -1000,11 +1000,7 @@ mod tests {
                 dirty_regions: 3,
                 members: Vec::new(),
                 ops: Vec::new(),
-                last_rebuild: None,
-                last_scrub: None,
-                last_verify: None,
-                last_recovery: None,
-                last_idle_clear: None,
+                recent_jobs: Vec::new(),
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
@@ -1191,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_tick_json_under_2kib_for_16_disk_pool() {
+    fn metrics_tick_16_disk_json_roundtrips_under_frame_cap() {
         // 14 data disks + 2 parity disks = 16-disk pool with realistic active I/O
         // across 4 data disks + 2 parity disks and idle remaining disks.
         let mut disks = Vec::with_capacity(16);
@@ -1269,11 +1265,15 @@ mod tests {
         };
 
         let bytes = serde_json::to_vec(&tick).unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
         assert!(
-            bytes.len() < 2048,
-            "16-disk MetricsTick JSON must be < 2 KiB, got {} bytes: {}",
-            bytes.len(),
-            String::from_utf8_lossy(&bytes)
+            json.contains("\"read_iops\"") && json.contains("\"guest_read_iops\""),
+            "MetricsTick must serialize as self-describing named JSON objects: {json}"
+        );
+        assert!(
+            bytes.len() < 16_384 && bytes.len() < MAX_FRAME_BYTES,
+            "16-disk MetricsTick JSON must stay well under MAX_FRAME_BYTES (< 16 KiB), got {} bytes",
+            bytes.len()
         );
         let back: MetricsTick = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, tick);

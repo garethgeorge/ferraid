@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ferraid_control::control::peer_auth::{MON_GROUP_NAME, lookup_group_gid};
+use ferraid_core::array::OpKind;
 use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
 };
@@ -524,7 +525,7 @@ impl Doc2PoolFixture {
                 ..
             }) = uds_rpc_sync(&sock, RpcRequest::Status)
                 && !info.vdevs.is_empty()
-                && info.status.last_recovery.is_some()
+                && info.status.last_job(OpKind::Recovery).is_some()
             {
                 return Ok(info);
             }
@@ -955,11 +956,13 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     // Dirty-region recovery MUST have completed before vdev reattach / END_USER_RECOVERY.
     let rec = st2
         .status
-        .last_recovery
-        .as_ref()
-        .ok_or_else(|| anyhow!("expected last_recovery summary after restart"))?;
+        .last_job(OpKind::Recovery)
+        .ok_or_else(|| anyhow!("expected recovery outcome after restart"))?;
     ensure!(
-        rec.error.is_none() && rec.report.unrecoverable_granules == 0,
+        rec.error.is_none()
+            && rec
+                .recovery_report()
+                .is_some_and(|r| r.unrecoverable_granules == 0),
         "unexpected recovery failure: {rec:?}"
     );
     ensure!(
@@ -992,11 +995,13 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     };
     let verify = final_st
         .status
-        .last_verify
-        .as_ref()
-        .ok_or_else(|| anyhow!("expected last_verify summary after scrub --verify-only"))?;
+        .last_job(OpKind::Verify)
+        .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
     ensure!(
-        verify.error.is_none() && verify.report.mismatched_granules == 0,
+        verify.error.is_none()
+            && verify
+                .verify_report()
+                .is_some_and(|r| r.mismatched_granules == 0),
         "parity verify reported mismatches: {verify:?}"
     );
 
@@ -1279,7 +1284,7 @@ fn conformance_systemd_unit() -> Result<()> {
         other => bail!("unexpected Status after READY=1: {other:?}"),
     };
     ensure!(
-        st1.status.last_recovery.is_some(),
+        st1.status.last_job(OpKind::Recovery).is_some(),
         "READY=1 fired before dirty-region recovery completed"
     );
     let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/d0", fx.pool_name));

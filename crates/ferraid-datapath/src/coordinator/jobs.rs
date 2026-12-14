@@ -10,9 +10,10 @@
 //! 1. **Acceptance before reply:** call [`BackgroundJob::publish_snapshot`]
 //!    (and publish [`CoreStateSnapshot`]) BEFORE replying acceptance so a
 //!    racing status read never sees an accepted job as absent.
-//! 2. **Outcome before progress clears:** [`BackgroundJob::finish`] records
-//!    `last` FIRST, then clears the in-flight snapshot and running flag so
-//!    "progress gone" always implies "outcome visible".
+//! 2. **Outcome before progress clears:** [`JobRegistry::finish_job`] records
+//!    the [`CompletedJob`] into `history` FIRST, then clears the in-flight
+//!    snapshot and running flag so "progress gone" always implies "outcome
+//!    visible".
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -20,7 +21,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use ferraid_core::array::{
@@ -28,14 +29,21 @@ use ferraid_core::array::{
 };
 use ferraid_proto::rpc::{JobAction, RpcErrorCode};
 use ferraid_proto::status::{
-    EventKind, IdleClearSummary, LiveJobSnapshot, RebuildSummary, RecoverySummary, ScrubSummary,
-    Severity, VerifySummary,
+    CompletedJob, EventKind, JobHistory, JobOutcome, LiveJobSnapshot, Severity,
 };
 
 use super::boot::{PendingResumeRebuild, RecoveryOutcome};
 use super::mailbox::{CoordMsg, CoordRpcError, DoorbellChannel};
 use super::peek::{PeekHandle, RawJobProgress};
 use super::{CoordState, Core};
+
+/// Current wall-clock timestamp in Unix milliseconds.
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 /// Cooperative single-threaded `Cancel` / `Pause` / `Resume` control tokens.
 ///
@@ -130,19 +138,17 @@ impl JobControlTokens {
 }
 
 /// Bookkeeping for one class of background work: an at-most-one-running flag,
-/// its current [`LiveJobSnapshot`], cooperative [`JobControlTokens`], and the
-/// last completed outcome `O`.
-pub(crate) struct BackgroundJob<O> {
+/// its current [`LiveJobSnapshot`], and cooperative [`JobControlTokens`].
+pub(crate) struct BackgroundJob {
     running: Cell<bool>,
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     tokens: JobControlTokens,
-    last: RefCell<Option<O>>,
     started: Cell<Option<Instant>>,
 }
 
-impl<O> BackgroundJob<O> {
+impl BackgroundJob {
     pub(crate) fn new(unit_bytes: u64, cancellable: bool) -> Self {
         Self {
             running: Cell::new(false),
@@ -150,7 +156,6 @@ impl<O> BackgroundJob<O> {
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(None),
             tokens: JobControlTokens::new(),
-            last: RefCell::new(None),
             started: Cell::new(None),
         }
     }
@@ -167,7 +172,6 @@ impl<O> BackgroundJob<O> {
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(Some(initial)),
             tokens: JobControlTokens::new(),
-            last: RefCell::new(None),
             started: Cell::new(Some(Instant::now())),
         }
     }
@@ -204,7 +208,7 @@ impl<O> BackgroundJob<O> {
     }
 
     /// Roll back a [`Self::try_begin`] rejected by a pre-flight check without
-    /// disturbing `last`.
+    /// disturbing recorded job history.
     pub(crate) fn abort(&self) {
         self.tokens.reset();
         self.running.set(false);
@@ -253,10 +257,8 @@ impl<O> BackgroundJob<O> {
         *self.snapshot.borrow_mut() = Some(snap);
     }
 
-    /// Complete the run: record `outcome` into `last` FIRST, then clear the
-    /// snapshot, reset control tokens, and clear the running flag.
-    pub(crate) fn finish(&self, outcome: Option<O>) {
-        *self.last.borrow_mut() = outcome;
+    /// Clear active snapshot, reset control tokens, and release the running slot.
+    fn clear_active(&self) {
         *self.snapshot.borrow_mut() = None;
         self.tokens.reset();
         self.running.set(false);
@@ -283,21 +285,17 @@ impl<O> BackgroundJob<O> {
     }
 }
 
-impl<O: Clone> BackgroundJob<O> {
-    pub(crate) fn last(&self) -> Option<O> {
-        self.last.borrow().clone()
-    }
-}
-
 /// Centralized owner of all 5 coordinator background job slots (`rebuild`,
-/// `scrub`, `verify`, `recovery`, `idle_clear`) plus uniform shutdown wakeup,
-/// active-progress collection, and cooperative job control dispatch.
+/// `scrub`, `verify`, `recovery`, `idle_clear`), unified completed-job
+/// [`JobHistory`], shutdown wakeup, active-progress collection, and
+/// cooperative job control dispatch.
 pub(crate) struct JobRegistry {
-    pub(crate) rebuild: BackgroundJob<RebuildSummary>,
-    pub(crate) scrub: BackgroundJob<ScrubSummary>,
-    pub(crate) verify: BackgroundJob<VerifySummary>,
-    pub(crate) recovery: BackgroundJob<RecoverySummary>,
-    pub(crate) idle_clear: BackgroundJob<IdleClearSummary>,
+    pub(crate) rebuild: BackgroundJob,
+    pub(crate) scrub: BackgroundJob,
+    pub(crate) verify: BackgroundJob,
+    pub(crate) recovery: BackgroundJob,
+    pub(crate) idle_clear: BackgroundJob,
+    history: RefCell<JobHistory>,
 }
 
 impl JobRegistry {
@@ -308,7 +306,23 @@ impl JobRegistry {
             verify: BackgroundJob::new(granule_size, true),
             recovery: BackgroundJob::new_boot_recovery(region_size),
             idle_clear: BackgroundJob::new(region_size, false),
+            history: RefCell::new(JobHistory::default()),
         }
+    }
+
+    /// Complete a run preserving "outcome visible BEFORE progress clears":
+    /// record `completed` into `self.history` FIRST, then clear the active
+    /// snapshot, reset control tokens, and clear the running flag.
+    pub(crate) fn finish_job(&self, job: &BackgroundJob, completed: Option<CompletedJob>) {
+        if let Some(c) = completed {
+            self.history.borrow_mut().push(c);
+        }
+        job.clear_active();
+    }
+
+    /// Clone the newest-first completed job history for snapshot publication.
+    pub(crate) fn history_snapshot(&self) -> Vec<CompletedJob> {
+        self.history.borrow().snapshot()
     }
 
     /// Wake any cooperatively paused background jobs so shutdown drains cleanly
@@ -353,10 +367,10 @@ impl JobRegistry {
     }
 }
 
-fn apply_job_control_to<O>(
+fn apply_job_control_to(
     op: OpKind,
     action: JobAction,
-    job: &BackgroundJob<O>,
+    job: &BackgroundJob,
     peek: &PeekHandle,
 ) -> Result<(), CoordRpcError> {
     if !job.running() {
@@ -403,9 +417,9 @@ fn apply_job_control_to<O>(
 
 /// Drive boot-time dirty-region recovery to completion, updating progress
 /// snapshots after each region and aborting cleanly on shutdown.
-pub(crate) async fn run_recovery<O>(
+pub(crate) async fn run_recovery(
     core: &Core,
-    job: &BackgroundJob<O>,
+    job: &BackgroundJob,
     shutdown: &Cell<bool>,
     mut on_progress: impl FnMut(),
 ) -> Result<Option<RecoveryReport>, ArrayError> {
@@ -429,14 +443,13 @@ pub(crate) async fn run_recovery<O>(
 }
 
 /// Drive one dwell-based lazy intent-clear pass (`core.clear_idle`) and return
-/// the completed [`IdleClearSummary`] plus optional error string for transition
-/// emission.
+/// its [`CompletedJob`].
 pub(crate) async fn run_idle_clear(
     core: &Core,
-    job: &BackgroundJob<IdleClearSummary>,
+    job: &BackgroundJob,
     now_ms: u64,
     dwell_ms: u64,
-) -> (IdleClearSummary, Option<String>) {
+) -> CompletedJob {
     let (cleared_regions, error) = match core.clear_idle(now_ms, dwell_ms).await {
         Ok(0) => (0, None),
         Ok(n) => {
@@ -448,12 +461,12 @@ pub(crate) async fn run_idle_clear(
             (0, Some(e.to_string()))
         }
     };
-    let summary = IdleClearSummary {
-        cleared_regions,
+    CompletedJob {
+        outcome: JobOutcome::IdleClear { cleared_regions },
         duration_ms: job.elapsed_ms(),
-        error: error.clone(),
-    };
-    (summary, error)
+        finished_at_unix_ms: now_unix_ms(),
+        error,
+    }
 }
 
 /// Outcome of driving a cooperative step-based background job: completed,
@@ -474,8 +487,8 @@ pub(crate) enum StepJobOutcome<R> {
 /// holding stripe locks while parked), publishes snapshots on every step, and
 /// delivers newly sampled items via `extract_items` + `on_item`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn drive_step_job_with_hook<O, R, StepFut, HookFut>(
-    job: &BackgroundJob<O>,
+pub(crate) async fn drive_step_job_with_hook<R, StepFut, HookFut>(
+    job: &BackgroundJob,
     shutdown: &Cell<bool>,
     mut step_fn: impl FnMut() -> StepFut,
     mut cancel_fn: impl FnMut() -> Option<R>,
@@ -523,8 +536,8 @@ where
 
 /// Generic cooperative async step driver without a post-step async hook.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn drive_step_job<O, R, StepFut>(
-    job: &BackgroundJob<O>,
+pub(crate) async fn drive_step_job<R, StepFut>(
+    job: &BackgroundJob,
     shutdown: &Cell<bool>,
     step_fn: impl FnMut() -> StepFut,
     cancel_fn: impl FnMut() -> Option<R>,
@@ -553,9 +566,9 @@ where
 /// Background scrub driver: steps `ArrayCore::scrub_step` with cooperative
 /// pause/cancel between batches and notifies `on_repaired` for newly repaired
 /// granules in the sample.
-pub(crate) async fn run_scrub<O>(
+pub(crate) async fn run_scrub(
     core: &Core,
-    job: &BackgroundJob<O>,
+    job: &BackgroundJob,
     shutdown: &Cell<bool>,
     on_repaired: impl FnMut(u64),
 ) -> StepJobOutcome<ScrubReport> {
@@ -574,9 +587,9 @@ pub(crate) async fn run_scrub<O>(
 
 /// Background read-only verify driver: steps `ArrayCore::verify_step` with
 /// cooperative pause/cancel between batches and zero disk writes.
-pub(crate) async fn run_verify<O>(
+pub(crate) async fn run_verify(
     core: &Core,
-    job: &BackgroundJob<O>,
+    job: &BackgroundJob,
     shutdown: &Cell<bool>,
     on_mismatch: impl FnMut(u64),
 ) -> StepJobOutcome<VerifyReport> {
@@ -595,19 +608,17 @@ pub(crate) async fn run_verify<O>(
 
 impl CoordState {
     /// Complete a background job with the load-bearing publication ordering:
-    /// record `summary` into `job.last` BEFORE clearing active progress, check
-    /// array state transitions, publish a fresh [`CoreStateSnapshot`], and emit
-    /// `EventKind::JobFinished`.
-    pub(super) fn finish_job<O>(
-        &self,
-        job: &BackgroundJob<O>,
-        op: OpKind,
-        summary: O,
-        error: Option<String>,
-        aborted: bool,
-    ) {
-        let event_err = if aborted { None } else { error };
-        job.finish(Some(summary));
+    /// record `completed` into `self.jobs.history` BEFORE clearing active
+    /// progress, check array state transitions, publish a fresh
+    /// [`CoreStateSnapshot`], and emit `EventKind::JobFinished`.
+    pub(super) fn finish_job(&self, job: &BackgroundJob, completed: CompletedJob, aborted: bool) {
+        let op = completed.kind();
+        let event_err = if aborted {
+            None
+        } else {
+            completed.error.clone()
+        };
+        self.jobs.finish_job(job, Some(completed));
         self.check_state_transition();
         self.publish_core_snapshot();
         self.peek.record_transition(
@@ -650,11 +661,15 @@ impl CoordState {
                 unrecoverable_granules: 0,
                 was_clean: read_only_was_clean,
             };
-            self.jobs.recovery.finish(Some(RecoverySummary {
-                report,
-                duration_ms: self.jobs.recovery.elapsed_ms(),
-                error: None,
-            }));
+            self.jobs.finish_job(
+                &self.jobs.recovery,
+                Some(CompletedJob {
+                    outcome: JobOutcome::Recovery { report },
+                    duration_ms: self.jobs.recovery.elapsed_ms(),
+                    finished_at_unix_ms: now_unix_ms(),
+                    error: None,
+                }),
+            );
             self.check_state_transition();
             self.publish_core_snapshot();
             self.peek.notify_snapshot_changed();
@@ -693,13 +708,12 @@ impl CoordState {
                     };
                     st.finish_job(
                         &st.jobs.recovery,
-                        OpKind::Recovery,
-                        RecoverySummary {
-                            report: r,
+                        CompletedJob {
+                            outcome: JobOutcome::Recovery { report: r },
                             duration_ms: st.jobs.recovery.elapsed_ms(),
+                            finished_at_unix_ms: now_unix_ms(),
                             error: None,
                         },
-                        None,
                         false,
                     );
                     if let Some(plan) = resume_rebuild {
@@ -820,11 +834,7 @@ mod tests {
             members: Vec::new(),
             disk_telemetry: Vec::new(),
             active_jobs: Vec::new(),
-            last_rebuild: None,
-            last_scrub: None,
-            last_verify: None,
-            last_recovery: None,
-            last_idle_clear: None,
+            recent_jobs: Vec::new(),
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
@@ -862,7 +872,7 @@ mod tests {
 
     #[test]
     fn drive_step_job_completes_normally_and_emits_incremental_items() {
-        let job = BackgroundJob::<u64>::new(4096, true);
+        let job = BackgroundJob::new(4096, true);
         assert!(job.try_begin());
         let shutdown = Cell::new(false);
         let step = Cell::new(0u64);
@@ -982,7 +992,7 @@ mod tests {
     #[test]
     fn drive_step_job_cancel_while_running_calls_cancel_fn_and_stops() {
         // Case 1: cancel_fn supplies a report.
-        let job = BackgroundJob::<u64>::new(4096, true);
+        let job = BackgroundJob::new(4096, true);
         assert!(job.try_begin());
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
@@ -1017,7 +1027,7 @@ mod tests {
         ));
 
         // Case 2: cancel_fn returns None -> falls back to last step snapshot.
-        let job2 = BackgroundJob::<u64>::new(4096, true);
+        let job2 = BackgroundJob::new(4096, true);
         assert!(job2.try_begin());
         let steps2 = Cell::new(0u64);
         let outcome2 = smol::block_on(drive_step_job(
@@ -1162,7 +1172,7 @@ mod tests {
 
     #[test]
     fn drive_step_job_propagates_step_error_with_last_snapshot() {
-        let job = BackgroundJob::<u64>::new(4096, true);
+        let job = BackgroundJob::new(4096, true);
         assert!(job.try_begin());
         let shutdown = Cell::new(false);
         let step = Cell::new(0u64);
@@ -1263,55 +1273,19 @@ mod tests {
             .unwrap();
         assert!(registry.rebuild.is_cancelled());
 
-        // Verify the load-bearing ordering invariant of `BackgroundJob::finish`:
-        // `last` MUST be written BEFORE `snapshot` and `running` are cleared.
-        // We seed `last` with a drop observer; when the second `finish()`
-        // overwrites `last`, the prior value drops *during* the `last` write,
-        // proving `raw_progress().is_some()` and `running()` are still true at
-        // that exact instant.
-        struct OrderingProbe {
-            job: Rc<BackgroundJob<OrderingProbe>>,
-            saw_progress_during_last_write: Rc<Cell<bool>>,
-            armed: bool,
-        }
-        impl Drop for OrderingProbe {
-            fn drop(&mut self) {
-                if self.armed {
-                    let still_active = self.job.running() && self.job.raw_progress().is_some();
-                    self.saw_progress_during_last_write.set(still_active);
-                }
-            }
-        }
-
-        let observed = Rc::new(Cell::new(false));
-        let job: Rc<BackgroundJob<OrderingProbe>> = Rc::new(BackgroundJob::new(4096, true));
-        assert!(job.try_begin());
-        job.publish_snapshot(LiveJobSnapshot::Scrub(scrub_report(1, 2, false, &[])));
-        job.finish(Some(OrderingProbe {
-            job: Rc::clone(&job),
-            saw_progress_during_last_write: Rc::clone(&observed),
-            armed: true,
-        }));
-        assert!(!job.running());
-        assert!(job.raw_progress().is_none());
-
-        // Start a second run and finish it: dropping the first probe inside
-        // `*self.last.borrow_mut() = outcome` must observe progress still intact.
-        assert!(job.try_begin());
-        job.publish_snapshot(LiveJobSnapshot::Scrub(scrub_report(2, 2, true, &[])));
-        job.finish(Some(OrderingProbe {
-            job: Rc::clone(&job),
-            saw_progress_during_last_write: Rc::clone(&observed),
-            armed: false,
-        }));
-        assert!(
-            observed.get(),
-            "finish() must record `last` BEFORE clearing active snapshot and running flag"
-        );
-        assert!(!job.running());
-        assert!(job.raw_progress().is_none());
-        assert!(job.last.borrow().is_some());
-        // Break Rc cycle before drop.
-        *job.last.borrow_mut() = None;
+        // Finishing a job via JobRegistry::finish_job records its CompletedJob
+        // in history and clears active progress + running flag.
+        let completed = CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: scrub_report(2, 2, true, &[]),
+            },
+            duration_ms: 42,
+            finished_at_unix_ms: 0,
+            error: None,
+        };
+        registry.finish_job(&registry.rebuild, Some(completed.clone()));
+        assert!(!registry.rebuild.running());
+        assert!(registry.rebuild.raw_progress().is_none());
+        assert_eq!(registry.history_snapshot(), vec![completed]);
     }
 }

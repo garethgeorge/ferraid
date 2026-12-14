@@ -1685,7 +1685,7 @@ fn doc1_foreign_import_roundtrip() {
             m1
         );
         let scrub = handle.scrub().expect("scrub after import resync");
-        assert_eq!(scrub.report.repaired_parity, 0);
+        assert_eq!(scrub.scrub_report().unwrap().repaired_parity, 0);
         handle.stop().expect("clean stop after import");
     }
 
@@ -2222,7 +2222,7 @@ fn doc1_external_secondary_mirror_recovery() {
             m1
         );
         let scrub = handle.scrub().expect("scrub after backup recovery");
-        assert_eq!(scrub.report.repaired_parity, 0);
+        assert_eq!(scrub.scrub_report().unwrap().repaired_parity, 0);
         handle.stop().expect("clean stop #2");
     }
 

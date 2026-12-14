@@ -13,7 +13,7 @@ use ferraid_proto::rpc::{
     ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcRequest, RpcResponse, StatusInfo,
     StreamFrame,
 };
-use ferraid_proto::status::{ArrayState, OpProgress};
+use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome};
 use serde::Serialize;
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan};
@@ -651,106 +651,75 @@ pub fn cmd_scrub(
         );
     }
 
-    let granule_size = fetch_status_watch(socket)?.status.granule_size;
-    let mut reporter = (!json).then(|| ProgressReporter::with_style(op_word, granule_size, style));
-
-    if verify_only {
-        loop {
-            std::thread::sleep(poll_interval());
-            let info = fetch_status_watch(socket)?;
-            if let Some(op) = info.status.op(OpKind::Verify) {
-                if let Some(rep) = reporter.as_mut() {
-                    rep.update(op.progress());
-                }
-            } else {
-                if let Some(rep) = reporter.as_mut() {
-                    rep.finish();
-                }
-                let summary = info.status.last_verify.ok_or_else(|| {
-                    anyhow::anyhow!("verify ended without a summary (see worker log)")
-                })?;
-                if let Some(ref e) = summary.error {
-                    bail!("verify failed: {e}");
-                }
-                let code = if summary.report.mismatched_granules > 0 {
-                    EXIT_ATTENTION
-                } else {
-                    EXIT_OK
-                };
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": if code == EXIT_OK { "ok" } else { "attention" },
-                            "pool": target.pool_name,
-                            "array_guid": target.pool_guid.to_hex(),
-                            "job": "verify",
-                            "waited": true,
-                            "checked_granules": summary.report.progress.total,
-                            "clean_granules": summary.report.clean_granules,
-                            "mismatched_granules": summary.report.mismatched_granules,
-                            "aborted": summary.report.aborted,
-                            "duration_ms": summary.duration_ms,
-                            "exit_code": code,
-                        }))?
-                    );
-                } else {
-                    println!("verify complete:");
-                    println!("  checked:    {} granules", summary.report.progress.total);
-                    println!("  clean:      {}", summary.report.clean_granules);
-                    println!("  mismatches: {}", summary.report.mismatched_granules);
-                    println!("  took:       {}", human_duration_ms(summary.duration_ms));
-                }
-                return Ok(code);
-            }
-        }
-    }
-
-    let res = ferraid_datapath::ublk::array_target::poll_scrub_to_completion(
-        poll_interval(),
-        || {
-            let info = fetch_status_watch(socket)?;
-            Ok((
-                info.status.op(OpKind::Scrub).cloned(),
-                info.status.last_scrub.clone(),
-            ))
-        },
-        |s: OpProgress| {
-            if let Some(rep) = reporter.as_mut() {
-                rep.update(s.progress());
-            }
-        },
-    );
-    if let Some(rep) = reporter.as_mut() {
-        rep.finish();
-    }
-    let summary = res?;
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "pool": target.pool_name,
-                "array_guid": target.pool_guid.to_hex(),
-                "job": "scrub",
-                "waited": true,
-                "checked_granules": summary.report.progress.total,
-                "clean_granules": summary.report.clean,
-                "repaired_parity": summary.report.repaired_parity,
-                "aborted": summary.report.aborted,
-                "duration_ms": summary.duration_ms,
-                "exit_code": EXIT_OK,
-            }))?
-        );
+    let op_kind = if verify_only {
+        OpKind::Verify
     } else {
-        println!("scrub complete:");
-        println!("  checked:   {} granules", summary.report.progress.total);
-        println!("  clean:     {}", summary.report.clean);
-        println!("  repaired:  {} parity", summary.report.repaired_parity);
-        render::print_scrub_repairs("  ", &summary);
-        println!("  took:      {}", human_duration_ms(summary.duration_ms));
+        OpKind::Scrub
+    };
+    let (completed, _granule_size) = poll_socket_job(socket, op_kind, style, !json)?;
+    match &completed.outcome {
+        JobOutcome::Verify { report } => {
+            let code = if report.mismatched_granules > 0 {
+                EXIT_ATTENTION
+            } else {
+                EXIT_OK
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": if code == EXIT_OK { "ok" } else { "attention" },
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "job": "verify",
+                        "waited": true,
+                        "checked_granules": report.progress.total,
+                        "clean_granules": report.clean_granules,
+                        "mismatched_granules": report.mismatched_granules,
+                        "aborted": report.aborted,
+                        "duration_ms": completed.duration_ms,
+                        "exit_code": code,
+                    }))?
+                );
+            } else {
+                println!("verify complete:");
+                println!("  checked:    {} granules", report.progress.total);
+                println!("  clean:      {}", report.clean_granules);
+                println!("  mismatches: {}", report.mismatched_granules);
+                println!("  took:       {}", human_duration_ms(completed.duration_ms));
+            }
+            Ok(code)
+        }
+        JobOutcome::Scrub { report } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "job": "scrub",
+                        "waited": true,
+                        "checked_granules": report.progress.total,
+                        "clean_granules": report.clean,
+                        "repaired_parity": report.repaired_parity,
+                        "aborted": report.aborted,
+                        "duration_ms": completed.duration_ms,
+                        "exit_code": EXIT_OK,
+                    }))?
+                );
+            } else {
+                println!("scrub complete:");
+                println!("  checked:   {} granules", report.progress.total);
+                println!("  clean:     {}", report.clean);
+                println!("  repaired:  {} parity", report.repaired_parity);
+                render::print_scrub_repairs("  ", report);
+                println!("  took:      {}", human_duration_ms(completed.duration_ms));
+            }
+            Ok(EXIT_OK)
+        }
+        other => bail!("unexpected outcome for {}: {other:?}", op_kind.name()),
     }
-    Ok(EXIT_OK)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,26 +770,30 @@ pub fn cmd_job_control(
     }
 }
 
-// ---- Online PreviewPlan -> Execute mutations -------------------------------
+// ---- Shared socket job polling & online mutations --------------------------
 
-fn wait_for_rebuild_completion(
+fn poll_socket_job(
     socket: &Path,
+    op_kind: OpKind,
+    style: RenderStyle,
     emit_progress: bool,
-) -> Result<(ferraid_proto::status::RebuildSummary, u64)> {
+) -> Result<(CompletedJob, u64)> {
     let granule_size = fetch_status_watch(socket)?.status.granule_size;
-    let mut reporter = emit_progress.then(|| ProgressReporter::new("rebuild", granule_size));
-    let res = ferraid_datapath::ublk::array_target::poll_rebuild_to_completion(
+    let mut reporter =
+        emit_progress.then(|| ProgressReporter::with_style(op_kind.name(), granule_size, style));
+    let res = ferraid_datapath::ublk::array_target::poll_job_to_completion(
+        op_kind,
         poll_interval(),
         || {
             let info = fetch_status_watch(socket)?;
             Ok((
-                info.status.op(OpKind::Rebuild).cloned(),
-                info.status.last_rebuild.clone(),
+                info.status.op(op_kind).cloned(),
+                info.status.last_job(op_kind).cloned(),
             ))
         },
-        |r: OpProgress| {
+        |op| {
             if let Some(rep) = reporter.as_mut() {
-                rep.update(r.progress());
+                rep.update(op.progress());
             }
         },
     );
@@ -830,7 +803,12 @@ fn wait_for_rebuild_completion(
     Ok((res?, granule_size))
 }
 
-fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Result<()> {
+fn watch_or_detach_rebuild(
+    socket: &Path,
+    pool_name: &str,
+    no_wait: bool,
+    style: RenderStyle,
+) -> Result<()> {
     if no_wait {
         println!("poll `ferraid status {pool_name}` for progress and the outcome");
         return Ok(());
@@ -839,41 +817,54 @@ fn watch_or_detach_rebuild(socket: &Path, pool_name: &str, no_wait: bool) -> Res
         "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
          re-check with `ferraid status {pool_name}`)"
     );
-    let (s, granule_size) = wait_for_rebuild_completion(socket, true)?;
-    let bytes = s.bytes_rebuilt(granule_size);
+    let (completed, granule_size) = poll_socket_job(socket, OpKind::Rebuild, style, true)?;
+    let JobOutcome::Rebuild {
+        disk,
+        dev_path,
+        report,
+    } = &completed.outcome
+    else {
+        bail!("unexpected outcome for rebuild: {:?}", completed.outcome);
+    };
+    let bytes = completed.bytes_rebuilt(granule_size).unwrap_or(0);
     println!("rebuild complete:");
-    println!("  member:    {} (now on {})", s.disk, s.dev_path);
+    println!("  member:    {disk} (now on {dev_path})");
     println!(
         "  rebuilt:   {} granules, {}",
-        s.report.progress.cursor,
+        report.progress.cursor,
         human_bytes(bytes)
     );
-    if s.report.read_errors > 0 {
+    if report.read_errors > 0 {
         println!(
             "  errors:    {} read error(s) on survivors during the rebuild \
              (reconstructed around; check `ferraid status` for per-disk counts)",
-            s.report.read_errors
+            report.read_errors
         );
     }
     println!(
         "  took:      {} ({})",
-        human_duration_ms(s.duration_ms),
-        human_rate(bytes, s.duration_ms)
+        human_duration_ms(completed.duration_ms),
+        human_rate(bytes, completed.duration_ms)
     );
     Ok(())
 }
 
-fn rebuild_summary_json(
-    summary: &ferraid_proto::status::RebuildSummary,
-    granule_size: u64,
-) -> serde_json::Value {
+fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_json::Value {
+    let JobOutcome::Rebuild {
+        disk,
+        dev_path,
+        report,
+    } = &completed.outcome
+    else {
+        return serde_json::Value::Null;
+    };
     serde_json::json!({
-        "disk": summary.disk,
-        "dev_path": summary.dev_path,
-        "rebuilt_granules": summary.report.progress.cursor,
-        "rebuilt_bytes": summary.bytes_rebuilt(granule_size),
-        "read_errors": summary.report.read_errors,
-        "duration_ms": summary.duration_ms,
+        "disk": disk,
+        "dev_path": dev_path,
+        "rebuilt_granules": report.progress.cursor,
+        "rebuilt_bytes": completed.bytes_rebuilt(granule_size).unwrap_or(0),
+        "read_errors": report.read_errors,
+        "duration_ms": completed.duration_ms,
     })
 }
 
@@ -1003,7 +994,7 @@ pub fn cmd_disk_replace(
                 );
             } else {
                 let (summary, granule_size) =
-                    wait_for_rebuild_completion(&target.pool_sock, false)?;
+                    poll_socket_job(&target.pool_sock, OpKind::Rebuild, plan_args.style, false)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -1024,7 +1015,12 @@ pub fn cmd_disk_replace(
                 new_dev.display(),
                 target.pool_name
             );
-            watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+            watch_or_detach_rebuild(
+                &target.pool_sock,
+                &target.pool_name,
+                no_wait,
+                plan_args.style,
+            )?;
         }
     }
     Ok(EXIT_OK)
@@ -1064,7 +1060,7 @@ pub fn cmd_disk_reattach(
                 );
             } else {
                 let (summary, granule_size) =
-                    wait_for_rebuild_completion(&target.pool_sock, false)?;
+                    poll_socket_job(&target.pool_sock, OpKind::Rebuild, plan_args.style, false)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -1083,7 +1079,12 @@ pub fn cmd_disk_reattach(
                 "full rebuild of {disk} onto its recorded device started in pool '{}'",
                 target.pool_name
             );
-            watch_or_detach_rebuild(&target.pool_sock, &target.pool_name, no_wait)?;
+            watch_or_detach_rebuild(
+                &target.pool_sock,
+                &target.pool_name,
+                no_wait,
+                plan_args.style,
+            )?;
         }
     }
     Ok(EXIT_OK)
@@ -1423,11 +1424,7 @@ mod tests {
                         dirty_regions: 0,
                         members: Vec::new(),
                         ops: Vec::new(),
-                        last_rebuild: None,
-                        last_scrub: None,
-                        last_verify: None,
-                        last_recovery: None,
-                        last_idle_clear: None,
+                        recent_jobs: Vec::new(),
                         granule_size: 4096,
                         region_size: 65536,
                         parity_cover: 1 << 20,
@@ -1651,7 +1648,7 @@ mod tests {
         use ferraid_core::array::{ArrayStats, OpUnit, Progress, VerifyReport};
         use ferraid_core::meta::Guid;
         use ferraid_proto::rpc::{ArrayLiveTotals, PROTOCOL_VERSION};
-        use ferraid_proto::status::{ArrayStatus, MetadataStatus, VerifySummary};
+        use ferraid_proto::status::{ArrayStatus, CompletedJob, JobOutcome, MetadataStatus};
 
         let run_dir_guard = TmpDir::short();
         let run_dir = run_dir_guard.path.clone();
@@ -1697,27 +1694,26 @@ mod tests {
                     dirty_regions: 0,
                     members: Vec::new(),
                     ops: Vec::new(),
-                    last_rebuild: None,
-                    last_scrub: None,
-                    last_verify: Some(VerifySummary {
-                        report: VerifyReport {
-                            progress: Progress {
-                                kind: OpKind::Verify,
-                                unit: OpUnit::Granules,
-                                cursor: 10,
-                                total: 10,
-                                done: true,
+                    recent_jobs: vec![CompletedJob {
+                        outcome: JobOutcome::Verify {
+                            report: VerifyReport {
+                                progress: Progress {
+                                    kind: OpKind::Verify,
+                                    unit: OpUnit::Granules,
+                                    cursor: 10,
+                                    total: 10,
+                                    done: true,
+                                },
+                                clean_granules: 8,
+                                mismatched_granules: 2,
+                                mismatches: Default::default(),
+                                aborted: false,
                             },
-                            clean_granules: 8,
-                            mismatched_granules: 2,
-                            mismatches: Default::default(),
-                            aborted: false,
                         },
                         duration_ms: 42,
+                        finished_at_unix_ms: 0,
                         error: None,
-                    }),
-                    last_recovery: None,
-                    last_idle_clear: None,
+                    }],
                     granule_size: 4096,
                     region_size: 65536,
                     parity_cover: 1 << 20,

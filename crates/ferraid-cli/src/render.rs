@@ -8,15 +8,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress};
+use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
 use ferraid_proto::rpc::{
     ActionPlan, ArrayEvent, EventKind, FailureReason, MetricsTick, PlanImpact, Severity,
     StatusInfo, VdevMount,
 };
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, MetadataStatus, OpProgress, PoolWarning, RebuildSummary,
-    RecoverySummary, ScrubSummary, VerifySummary,
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, MetadataStatus, OpProgress, PoolWarning,
 };
 use ferraid_proto::telemetry::DiskLiveRates;
 
@@ -553,8 +552,9 @@ impl StatusOutcome {
 /// Whether an [`ArrayStatus`] warrants exit code `2`:
 /// non-healthy state, any config-`failed` member, accumulated IO errors
 /// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
-/// `last_idle_clear.error`, `unrecoverable_granules > 0`, failed last job,
-/// verify mismatches, or any active [`PoolWarning`].
+/// any active [`PoolWarning`], or any attention-worthy most-recent completed
+/// job per `OpKind` (recorded error, verify mismatches, or unrecoverable
+/// recovery granules).
 pub fn needs_attention(st: &ArrayStatus) -> bool {
     st.state != ArrayState::Healthy
         || st.intent_degraded
@@ -562,20 +562,18 @@ pub fn needs_attention(st: &ArrayStatus) -> bool {
         || !st.warnings.is_empty()
         || st.members.iter().any(|m| m.state == MemberState::Failed)
         || st.stats.read_errors + st.stats.write_errors + st.stats.intent_errors > 0
-        || st.last_rebuild.as_ref().is_some_and(|r| r.error.is_some())
-        || st.last_scrub.as_ref().is_some_and(|s| s.error.is_some())
-        || st
-            .last_verify
-            .as_ref()
-            .is_some_and(|v| v.error.is_some() || v.report.mismatched_granules > 0)
-        || st
-            .last_recovery
-            .as_ref()
-            .is_some_and(|r| r.error.is_some() || r.report.unrecoverable_granules > 0)
-        || st
-            .last_idle_clear
-            .as_ref()
-            .is_some_and(|c| c.error.is_some())
+        || [
+            OpKind::Rebuild,
+            OpKind::Scrub,
+            OpKind::Verify,
+            OpKind::Recovery,
+            OpKind::IdleClear,
+        ]
+        .into_iter()
+        .any(|kind| {
+            st.last_job(kind)
+                .is_some_and(CompletedJob::is_attention_worthy)
+        })
 }
 
 /// Shared exit-code classification honored identically in human and `--json`
@@ -769,26 +767,32 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         info.pid
     );
 
-    let idle_str = match &st.last_idle_clear {
+    let idle_str = match st.last_job(OpKind::IdleClear) {
         Some(c) if c.error.is_some() => format!(
             "{} err ({})",
             style.badge_fail(),
             c.error.as_deref().unwrap_or("")
         ),
-        Some(c) => format!(
-            "{} ok ({} cleared, {})",
+        Some(CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions },
+            duration_ms,
+            ..
+        }) => format!(
+            "{} ok ({cleared_regions} cleared, {})",
             style.badge_ok(),
-            c.cleared_regions,
-            human_duration_ms(c.duration_ms)
+            human_duration_ms(*duration_ms)
         ),
-        None => format!("{} ok", style.badge_ok()),
+        _ => format!("{} ok", style.badge_ok()),
     };
-    let verify_part = match &st.last_verify {
+    let verify_part = match st.last_job(OpKind::Verify) {
         Some(v) if v.error.is_some() => format!("  verified: {} err", style.badge_fail()),
-        Some(v) if v.report.mismatched_granules > 0 => format!(
+        Some(CompletedJob {
+            outcome: JobOutcome::Verify { report },
+            ..
+        }) if report.mismatched_granules > 0 => format!(
             "  verified: {} {} mismatches",
             style.badge_warn(),
-            v.report.mismatched_granules
+            report.mismatched_granules
         ),
         Some(v) => format!(
             "  verified: {} ok (0 mismatches, {})",
@@ -900,99 +904,13 @@ fn write_op(
     );
 }
 
-fn write_recovery_summary(out: &mut String, prefix: &str, r: &RecoverySummary) {
-    if let Some(e) = &r.error {
-        let _ = writeln!(
-            out,
-            "{prefix}recovery  FAILED after {} ({} of {} regions): {e}",
-            human_duration_ms(r.duration_ms),
-            r.report.progress.cursor,
-            r.report.progress.total
-        );
-    } else if r.report.was_clean {
-        let _ = writeln!(
-            out,
-            "{prefix}recovery  clean shutdown, nothing to sync (checked in {})",
-            human_duration_ms(r.duration_ms)
-        );
-    } else {
-        let unrec = if r.report.unrecoverable_granules > 0 {
-            format!(
-                ", {} UNRECOVERABLE granule(s)",
-                r.report.unrecoverable_granules
-            )
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "{prefix}recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {}",
-            r.report.progress.cursor,
-            r.report.granules_rewritten,
-            human_duration_ms(r.duration_ms)
-        );
-    }
-}
-
-fn write_scrub_recent(out: &mut String, prefix: &str, s: &ScrubSummary) {
-    let p = s.report.progress;
-    if let Some(e) = &s.error {
-        let _ = writeln!(
-            out,
-            "{prefix}scrub     FAILED after {} ({} of {} granules checked): {e}",
-            human_duration_ms(s.duration_ms),
-            p.cursor,
-            p.total
-        );
-    } else {
-        let aborted = if s.report.aborted { " (aborted)" } else { "" };
-        let _ = writeln!(
-            out,
-            "{prefix}scrub     {} granules checked, {} parity repaired{aborted}, in {}",
-            human_count(p.total),
-            s.report.repaired_parity,
-            human_duration_ms(s.duration_ms)
-        );
-    }
-    write_scrub_repairs(out, &format!("{prefix}          "), s);
-}
-
-fn write_verify_recent(out: &mut String, prefix: &str, v: &VerifySummary) {
-    let p = v.report.progress;
-    if let Some(e) = &v.error {
-        let _ = writeln!(
-            out,
-            "{prefix}verify    FAILED after {} ({} of {} granules checked): {e}",
-            human_duration_ms(v.duration_ms),
-            p.cursor,
-            p.total
-        );
-    } else {
-        let aborted = if v.report.aborted { " (aborted)" } else { "" };
-        let _ = writeln!(
-            out,
-            "{prefix}verify    {} granules checked, {} clean, {} mismatches{aborted}, in {}",
-            human_count(p.total),
-            v.report.clean_granules,
-            v.report.mismatched_granules,
-            human_duration_ms(v.duration_ms)
-        );
-    }
-}
-
-fn write_scrub_repairs(out: &mut String, indent: &str, s: &ScrubSummary) {
-    if s.report.repairs.items.is_empty() {
+fn write_scrub_repairs(out: &mut String, indent: &str, report: &ScrubReport) {
+    if report.repairs.items.is_empty() {
         return;
     }
-    let idx: Vec<String> = s
-        .report
-        .repairs
-        .items
-        .iter()
-        .map(|g| g.to_string())
-        .collect();
-    let more = if s.report.repairs.dropped > 0 {
-        format!(" ... and {} more", s.report.repairs.dropped)
+    let idx: Vec<String> = report.repairs.items.iter().map(u64::to_string).collect();
+    let more = if report.repairs.dropped > 0 {
+        format!(" ... and {} more", report.repairs.dropped)
     } else {
         String::new()
     };
@@ -1003,46 +921,126 @@ fn write_scrub_repairs(out: &mut String, indent: &str, s: &ScrubSummary) {
     );
 }
 
-pub(crate) fn print_scrub_repairs(indent: &str, s: &ScrubSummary) {
+pub(crate) fn print_scrub_repairs(indent: &str, report: &ScrubReport) {
     let mut out = String::new();
-    write_scrub_repairs(&mut out, indent, s);
+    write_scrub_repairs(&mut out, indent, report);
     print!("{out}");
 }
 
-fn write_rebuild_recent(out: &mut String, prefix: &str, r: &RebuildSummary, granule_size: u64) {
-    let p = r.report.progress;
-    let bytes = r.bytes_rebuilt(granule_size);
-    match &r.error {
-        Some(e) => {
-            let _ = writeln!(
-                out,
-                "{prefix}rebuild   {} onto {} -- FAILED after {} ({} of {} granules): {e}",
-                r.disk,
-                r.dev_path,
-                human_duration_ms(r.duration_ms),
-                p.cursor,
-                p.total
-            );
-            let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
-        }
-        None => {
-            let errs = if r.report.read_errors > 0 {
-                format!(
-                    " ({} read errors reconstructed around)",
-                    r.report.read_errors
-                )
+fn write_completed_job(
+    out: &mut String,
+    prefix: &str,
+    job: &CompletedJob,
+    granule_size: u64,
+    style: RenderStyle,
+) {
+    let dur = human_duration_ms(job.duration_ms);
+    let badge = if job.error.is_some() {
+        style.badge_fail()
+    } else if job.is_attention_worthy() || job.is_aborted() {
+        style.badge_warn()
+    } else {
+        style.badge_ok()
+    };
+    match &job.outcome {
+        JobOutcome::Recovery { report } => {
+            if let Some(e) = &job.error {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} recovery  FAILED after {dur} ({} of {} regions): {e}",
+                    report.progress.cursor, report.progress.total
+                );
+            } else if report.was_clean {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} recovery  clean shutdown, nothing to sync (checked in {dur})"
+                );
             } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "{prefix}rebuild   {} onto {} -- ok: {} in {} ({}){errs}",
-                r.disk,
-                r.dev_path,
-                human_bytes(bytes),
-                human_duration_ms(r.duration_ms),
-                human_rate(bytes, r.duration_ms)
-            );
+                let unrec = if report.unrecoverable_granules > 0 {
+                    format!(
+                        ", {} UNRECOVERABLE granule(s)",
+                        report.unrecoverable_granules
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {dur}",
+                    report.progress.cursor, report.granules_rewritten
+                );
+            }
+        }
+        JobOutcome::Scrub { report } => {
+            let p = report.progress;
+            if let Some(e) = &job.error {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} scrub     FAILED after {dur} ({} of {} granules checked): {e}",
+                    p.cursor, p.total
+                );
+            } else {
+                let aborted = if report.aborted { " (aborted)" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} scrub     {} granules checked, {} parity repaired{aborted}, in {dur}",
+                    human_count(p.total),
+                    report.repaired_parity
+                );
+            }
+            write_scrub_repairs(out, &format!("{prefix}          "), report);
+        }
+        JobOutcome::Verify { report } => {
+            let p = report.progress;
+            if let Some(e) = &job.error {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} verify    FAILED after {dur} ({} of {} granules checked): {e}",
+                    p.cursor, p.total
+                );
+            } else {
+                let aborted = if report.aborted { " (aborted)" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} verify    {} granules checked, {} clean, {} mismatches{aborted}, in {dur}",
+                    human_count(p.total),
+                    report.clean_granules,
+                    report.mismatched_granules
+                );
+            }
+        }
+        JobOutcome::Rebuild {
+            disk,
+            dev_path,
+            report,
+        } => {
+            let p = report.progress;
+            let bytes = job.bytes_rebuilt(granule_size).unwrap_or(0);
+            if let Some(e) = &job.error {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {} granules): {e}",
+                    p.cursor, p.total
+                );
+                let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
+            } else {
+                let errs = if report.read_errors > 0 {
+                    format!(" ({} read errors reconstructed around)", report.read_errors)
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} rebuild   {disk} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
+                    human_bytes(bytes),
+                    human_rate(bytes, job.duration_ms)
+                );
+            }
+        }
+        JobOutcome::IdleClear { .. } => {
+            if let Some(e) = &job.error {
+                let _ = writeln!(out, "{prefix}{badge} idle-clr  FAILED after {dur}: {e}");
+            }
         }
     }
 }
@@ -1474,35 +1472,16 @@ pub fn format_status_styled(
     }
 
     // 7. RECENT OPS & RECENT EVENTS
-    let idle_clear_err = st.last_idle_clear.as_ref().filter(|c| c.error.is_some());
-    if st.last_recovery.is_some()
-        || st.last_scrub.is_some()
-        || st.last_verify.is_some()
-        || st.last_rebuild.is_some()
-        || idle_clear_err.is_some()
-    {
+    let visible_recent: Vec<&CompletedJob> = st
+        .recent_jobs
+        .iter()
+        .filter(|j| !matches!(j.outcome, JobOutcome::IdleClear { .. }) || j.error.is_some())
+        .collect();
+    if !visible_recent.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", style.bold("RECENT OPS"));
-        if let Some(r) = &st.last_recovery {
-            write_recovery_summary(&mut out, "  ", r);
-        }
-        if let Some(s) = &st.last_scrub {
-            write_scrub_recent(&mut out, "  ", s);
-        }
-        if let Some(v) = &st.last_verify {
-            write_verify_recent(&mut out, "  ", v);
-        }
-        if let Some(r) = &st.last_rebuild {
-            write_rebuild_recent(&mut out, "  ", r, st.granule_size);
-        }
-        if let Some(c) = idle_clear_err
-            && let Some(e) = &c.error
-        {
-            let _ = writeln!(
-                out,
-                "  idle-clr  FAILED after {}: {e}",
-                human_duration_ms(c.duration_ms)
-            );
+        for job in visible_recent {
+            write_completed_job(&mut out, "  ", job, st.granule_size, style);
         }
     }
 
@@ -1988,11 +1967,7 @@ mod tests {
                 },
             ],
             ops: Vec::new(),
-            last_rebuild: None,
-            last_scrub: None,
-            last_verify: None,
-            last_recovery: None,
-            last_idle_clear: None,
+            recent_jobs: Vec::new(),
             granule_size: 4096,
             region_size: 1 << 30,
             parity_cover: 4 << 30,
@@ -2136,31 +2111,82 @@ mod tests {
         );
 
         let mut with_idle_err = base_status();
-        with_idle_err.last_idle_clear = Some(ferraid_proto::status::IdleClearSummary {
-            cleared_regions: 0,
+        with_idle_err.recent_jobs.push(CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
             duration_ms: 12,
+            finished_at_unix_ms: 0,
             error: Some("transient write error".into()),
         });
         assert_eq!(status_outcome(&with_idle_err).code(), 2);
 
         let mut with_unrec = base_status();
-        with_unrec.last_recovery = Some(RecoverySummary {
-            report: ferraid_core::array::RecoveryReport {
-                progress: Progress {
-                    kind: OpKind::Recovery,
-                    unit: OpUnit::Regions,
-                    cursor: 1,
-                    total: 1,
-                    done: true,
+        with_unrec.recent_jobs.push(CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: ferraid_core::array::RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 1,
+                        total: 1,
+                        done: true,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 3,
+                    was_clean: false,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 3,
-                was_clean: false,
             },
             duration_ms: 5,
+            finished_at_unix_ms: 0,
             error: None,
         });
         assert_eq!(status_outcome(&with_unrec).code(), 2);
+
+        // A succeeded rebuild supersedes an earlier failed rebuild in `recent_jobs`,
+        // so the pool does NOT stay stuck at exit 2.
+        let mut recovered_rebuild = base_status();
+        recovered_rebuild.recent_jobs = vec![
+            CompletedJob {
+                outcome: JobOutcome::Rebuild {
+                    disk: "d1".into(),
+                    dev_path: "/dev/sdf".into(),
+                    report: ferraid_core::array::RebuildReport {
+                        target: DiskRef::Data(1),
+                        progress: Progress {
+                            kind: OpKind::Rebuild,
+                            unit: OpUnit::Granules,
+                            cursor: 10,
+                            total: 10,
+                            done: true,
+                        },
+                        read_errors: 0,
+                    },
+                },
+                duration_ms: 50,
+                finished_at_unix_ms: 200,
+                error: None,
+            },
+            CompletedJob {
+                outcome: JobOutcome::Rebuild {
+                    disk: "d1".into(),
+                    dev_path: "/dev/sde".into(),
+                    report: ferraid_core::array::RebuildReport {
+                        target: DiskRef::Data(1),
+                        progress: Progress {
+                            kind: OpKind::Rebuild,
+                            unit: OpUnit::Granules,
+                            cursor: 3,
+                            total: 10,
+                            done: false,
+                        },
+                        read_errors: 0,
+                    },
+                },
+                duration_ms: 20,
+                finished_at_unix_ms: 100,
+                error: Some("rebuild cancelled".into()),
+            },
+        ];
+        assert_eq!(status_outcome(&recovered_rebuild).code(), 0);
     }
 
     #[test]

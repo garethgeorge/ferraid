@@ -7,11 +7,11 @@
 //!
 //! Per-operation metrics stay owned where they are produced: the core's
 //! report structs ([`RebuildReport`], [`RecoveryReport`], [`ScrubReport`],
-//! [`VerifyReport`]) are embedded whole in the `*Summary` and
-//! [`LiveJobSnapshot`] types here — the daemon adds only the facts the core
-//! cannot know (wall-clock `duration_ms` / `elapsed_ms`, sliding-window rate,
-//! pause/cancel flags, orchestration `error`, and for rebuild the config-side
-//! member identity).
+//! [`VerifyReport`]) are embedded whole in [`JobOutcome`] and
+//! [`LiveJobSnapshot`] here — the daemon adds only the facts the core
+//! cannot know (wall-clock `duration_ms` / `elapsed_ms` / `finished_at_unix_ms`,
+//! sliding-window rate, pause/cancel flags, orchestration `error`, and for
+//! rebuild the config-side member identity).
 //!
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
@@ -384,84 +384,186 @@ impl OpProgress {
     }
 }
 
-/// Outcome of the most recently completed rebuild (from a replace or
-/// reattach). The daemon records it BEFORE clearing the in-flight progress,
-/// so a poller that sees the rebuild op go absent can read this as that
-/// rebuild's outcome.
+/// Typed payload of a completed background operation, embedding the core's
+/// report struct verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RebuildSummary {
-    /// The member spec the rebuild targeted (as given to replace/reattach).
-    pub disk: String,
-    /// Device path the member was rebuilt onto.
-    pub dev_path: String,
-    /// The core's own report: progress high-water mark (== total on
-    /// success) and the errors observed over the rebuild's lifetime.
-    pub report: RebuildReport,
-    /// Wall-clock duration of the whole replace (prep + rebuild + the
-    /// completing config commit), in milliseconds.
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobOutcome {
+    Rebuild {
+        disk: String,
+        dev_path: String,
+        report: RebuildReport,
+    },
+    Scrub {
+        report: ScrubReport,
+    },
+    Verify {
+        report: VerifyReport,
+    },
+    Recovery {
+        report: RecoveryReport,
+    },
+    IdleClear {
+        cleared_regions: u64,
+    },
+}
+
+/// Outcome of one completed background operation recorded in
+/// [`ArrayStatus::recent_jobs`]. The coordinator records this BEFORE clearing
+/// the job's in-flight progress so a poller observing the op leave
+/// [`ArrayStatus::ops`] always sees its outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedJob {
+    pub outcome: JobOutcome,
     pub duration_ms: u64,
-    /// `None`: the rebuild completed and the member swap committed.
-    /// `Some(msg)`: the rebuild failed/cancelled; re-run replace with a fresh device.
+    #[serde(default)]
+    pub finished_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-impl RebuildSummary {
-    /// Bytes reconstructed onto the new device.
-    pub fn bytes_rebuilt(&self, granule_size: u64) -> u64 {
-        self.report.progress.cursor.saturating_mul(granule_size)
+impl CompletedJob {
+    /// Which background operation this completed job represents.
+    pub fn kind(&self) -> OpKind {
+        match &self.outcome {
+            JobOutcome::Rebuild { .. } => OpKind::Rebuild,
+            JobOutcome::Scrub { .. } => OpKind::Scrub,
+            JobOutcome::Verify { .. } => OpKind::Verify,
+            JobOutcome::Recovery { .. } => OpKind::Recovery,
+            JobOutcome::IdleClear { .. } => OpKind::IdleClear,
+        }
+    }
+
+    /// True if the job was cooperatively cancelled or interrupted before completion.
+    pub fn is_aborted(&self) -> bool {
+        match &self.outcome {
+            JobOutcome::Scrub { report } => report.aborted,
+            JobOutcome::Verify { report } => report.aborted,
+            JobOutcome::Rebuild { report, .. } => {
+                !report.progress.done
+                    && self
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("cancelled") || e.contains("interrupted"))
+            }
+            JobOutcome::Recovery { .. } | JobOutcome::IdleClear { .. } => false,
+        }
+    }
+
+    /// True if this completed job warrants operator attention (exit code 2):
+    /// recorded error, verify mismatches, or unrecoverable recovery granules.
+    pub fn is_attention_worthy(&self) -> bool {
+        self.error.is_some()
+            || match &self.outcome {
+                JobOutcome::Verify { report } => report.mismatched_granules > 0,
+                JobOutcome::Recovery { report } => report.unrecoverable_granules > 0,
+                _ => false,
+            }
+    }
+
+    /// Bytes reconstructed onto the target device (`Rebuild` only).
+    pub fn bytes_rebuilt(&self, granule_size: u64) -> Option<u64> {
+        match &self.outcome {
+            JobOutcome::Rebuild { report, .. } => {
+                Some(report.progress.cursor.saturating_mul(granule_size))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn scrub_report(&self) -> Option<&ScrubReport> {
+        match &self.outcome {
+            JobOutcome::Scrub { report } => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn verify_report(&self) -> Option<&VerifyReport> {
+        match &self.outcome {
+            JobOutcome::Verify { report } => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn recovery_report(&self) -> Option<&RecoveryReport> {
+        match &self.outcome {
+            JobOutcome::Recovery { report } => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn rebuild_report(&self) -> Option<&RebuildReport> {
+        match &self.outcome {
+            JobOutcome::Rebuild { report, .. } => Some(report),
+            _ => None,
+        }
     }
 }
 
-/// Outcome of the most recently completed scrub; carries the error (and the
-/// progress high-water mark) if it failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrubSummary {
-    /// The core's own report: totals, clean/repaired counts, and WHERE the
-    /// repairs happened (bounded sample of granule indices).
-    pub report: ScrubReport,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-    /// `None`: the sweep completed (or was cleanly cancelled with `report.aborted == true`).
-    /// `Some(msg)`: it failed (typically a member failure; rebuild first).
-    pub error: Option<String>,
+/// Maximum number of recent non-`IdleClear` jobs retained in [`JobHistory`]
+/// (in addition to preserving the newest entry of every `OpKind` that has ever
+/// run and the single coalesced latest `IdleClear`).
+pub const RECENT_NON_IDLE_CAP: usize = 8;
+
+const fn op_kind_slot(kind: OpKind) -> usize {
+    match kind {
+        OpKind::Recovery => 0,
+        OpKind::Rebuild => 1,
+        OpKind::Scrub => 2,
+        OpKind::Verify => 3,
+        OpKind::IdleClear => 4,
+    }
 }
 
-/// Outcome of the most recently completed read-only parity verification sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerifySummary {
-    /// The core's own read-only verify report.
-    pub report: VerifyReport,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-    /// `None`: the verification sweep completed (or was cancelled with `report.aborted == true`).
-    /// `Some(msg)`: the sweep failed.
-    pub error: Option<String>,
+/// Pure, deterministic bounded newest-first history of completed background jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobHistory {
+    jobs: Vec<CompletedJob>,
 }
 
-/// Outcome of the boot-time crash recovery (or initial/post-grow parity
-/// resync) this daemon most recently completed. Absent while recovery is
-/// still running (its progress is in `ops`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoverySummary {
-    /// The core's own report (regions recomputed, granules rewritten,
-    /// whether the previous shutdown was clean).
-    pub report: RecoveryReport,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-    /// `None`: recovery completed (the daemon only serves IO after that).
-    pub error: Option<String>,
-}
+impl JobHistory {
+    /// Record a completed job newest-first:
+    /// - `IdleClear` coalesces onto a single entry (never evicting real jobs).
+    /// - Non-`IdleClear` jobs preserve the [`RECENT_NON_IDLE_CAP`] newest
+    ///   non-`IdleClear` runs, the newest run of every `OpKind` ever seen, and
+    ///   the coalesced latest `IdleClear` if present.
+    pub fn push(&mut self, job: CompletedJob) {
+        if job.kind() == OpKind::IdleClear {
+            self.jobs.retain(|j| j.kind() != OpKind::IdleClear);
+            self.jobs.insert(0, job);
+            return;
+        }
+        self.jobs.insert(0, job);
+        let mut non_idle_kept = 0usize;
+        let mut seen_kind = [false; 5];
+        self.jobs.retain(|j| {
+            let kind = j.kind();
+            if kind == OpKind::IdleClear {
+                return true;
+            }
+            let slot = op_kind_slot(kind);
+            let is_newest_of_kind = !seen_kind[slot];
+            seen_kind[slot] = true;
+            if non_idle_kept < RECENT_NON_IDLE_CAP {
+                non_idle_kept += 1;
+                true
+            } else {
+                is_newest_of_kind
+            }
+        });
+    }
 
-/// Outcome of the most recent dwell-based idle intent clearing pass.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdleClearSummary {
-    /// Regions durably cleared by this pass.
-    pub cleared_regions: u64,
-    /// Wall-clock duration, in milliseconds.
-    pub duration_ms: u64,
-    /// A failed pass is retried on a later tick; the error is surfaced here
-    /// instead of vanishing into the daemon log.
-    pub error: Option<String>,
+    pub fn entries(&self) -> &[CompletedJob] {
+        &self.jobs
+    }
+
+    pub fn snapshot(&self) -> Vec<CompletedJob> {
+        self.jobs.clone()
+    }
+
+    pub fn into_vec(self) -> Vec<CompletedJob> {
+        self.jobs
+    }
 }
 
 /// The array-wide status document. Built inline by the coordinator's
@@ -484,12 +586,9 @@ pub struct ArrayStatus {
     /// Every in-flight background operation (recovery/rebuild/scrub/verify)
     /// with its live snapshot and windowed rate; empty when the array is idle.
     pub ops: Vec<OpProgress>,
-    pub last_rebuild: Option<RebuildSummary>,
-    pub last_scrub: Option<ScrubSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_verify: Option<VerifySummary>,
-    pub last_recovery: Option<RecoverySummary>,
-    pub last_idle_clear: Option<IdleClearSummary>,
+    /// Bounded newest-first history of completed background operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_jobs: Vec<CompletedJob>,
     /// Stripe-lock / background-step granule size in bytes (the unit of
     /// granule-typed cursors and `reconstructed_granules`).
     pub granule_size: u64,
@@ -528,6 +627,11 @@ impl ArrayStatus {
     /// The in-flight operation of `kind`, if one is running.
     pub fn op(&self, kind: OpKind) -> Option<&OpProgress> {
         self.ops.iter().find(|o| o.kind() == kind)
+    }
+
+    /// The most recently completed operation of `kind`, if any.
+    pub fn last_job(&self, kind: OpKind) -> Option<&CompletedJob> {
+        self.recent_jobs.iter().find(|j| j.kind() == kind)
     }
 }
 
@@ -582,10 +686,6 @@ mod tests {
             "dirty_regions": 0,
             "members": [],
             "ops": [],
-            "last_rebuild": null,
-            "last_scrub": null,
-            "last_recovery": null,
-            "last_idle_clear": null,
             "granule_size": 4096,
             "region_size": 16384,
             "parity_cover": 65536
@@ -605,14 +705,222 @@ mod tests {
         assert!(st.intent_degraded_members.is_empty());
         assert!(st.warnings.is_empty());
         assert_eq!(st.config_redundancy_warning, None);
-        assert_eq!(st.last_verify, None);
+        assert!(st.recent_jobs.is_empty());
+        assert_eq!(st.last_job(OpKind::Verify), None);
 
         // Empty optional vectors/options are skipped on serialization.
         let serialized = serde_json::to_value(&st).unwrap();
         assert!(serialized.get("intent_degraded_members").is_none());
         assert!(serialized.get("warnings").is_none());
         assert!(serialized.get("config_redundancy_warning").is_none());
-        assert!(serialized.get("last_verify").is_none());
+        assert!(serialized.get("recent_jobs").is_none());
+    }
+
+    fn mk_scrub(seq: u64, aborted: bool, error: Option<&str>) -> CompletedJob {
+        CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: seq,
+                        total: 100,
+                        done: !aborted && error.is_none(),
+                    },
+                    clean: seq,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted,
+                },
+            },
+            duration_ms: seq,
+            finished_at_unix_ms: 1_000 + seq,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn mk_recovery(unrecoverable: u64) -> CompletedJob {
+        CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 2,
+                        total: 2,
+                        done: true,
+                    },
+                    granules_rewritten: 4,
+                    unrecoverable_granules: unrecoverable,
+                    was_clean: false,
+                },
+            },
+            duration_ms: 15,
+            finished_at_unix_ms: 500,
+            error: None,
+        }
+    }
+
+    fn mk_rebuild(cursor: u64, done: bool, error: Option<&str>) -> CompletedJob {
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "d1".into(),
+                dev_path: "/dev/sde".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(1),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor,
+                        total: 100,
+                        done,
+                    },
+                    read_errors: 0,
+                },
+            },
+            duration_ms: 200,
+            finished_at_unix_ms: 700,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn mk_verify(mismatches: u64, aborted: bool) -> CompletedJob {
+        CompletedJob {
+            outcome: JobOutcome::Verify {
+                report: VerifyReport {
+                    progress: Progress {
+                        kind: OpKind::Verify,
+                        unit: OpUnit::Granules,
+                        cursor: 50,
+                        total: 50,
+                        done: !aborted,
+                    },
+                    clean_granules: 50 - mismatches,
+                    mismatched_granules: mismatches,
+                    mismatches: Default::default(),
+                    aborted,
+                },
+            },
+            duration_ms: 80,
+            finished_at_unix_ms: 800,
+            error: None,
+        }
+    }
+
+    fn mk_idle_clear(cleared: u64, error: Option<&str>) -> CompletedJob {
+        CompletedJob {
+            outcome: JobOutcome::IdleClear {
+                cleared_regions: cleared,
+            },
+            duration_ms: 5,
+            finished_at_unix_ms: 900 + cleared,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn completed_job_helpers_and_serde_roundtrip() {
+        let jobs = vec![
+            mk_recovery(0),
+            mk_recovery(3),
+            mk_rebuild(25, true, None),
+            mk_rebuild(10, false, Some("rebuild cancelled")),
+            mk_scrub(100, true, None),
+            mk_verify(2, false),
+            mk_idle_clear(4, Some("io error")),
+        ];
+        assert!(!jobs[0].is_attention_worthy());
+        assert!(jobs[1].is_attention_worthy());
+        assert_eq!(jobs[2].bytes_rebuilt(4096), Some(25 * 4096));
+        assert!(!jobs[2].is_aborted());
+        assert!(jobs[3].is_aborted());
+        assert!(jobs[3].is_attention_worthy());
+        assert!(jobs[4].is_aborted());
+        assert!(!jobs[4].is_attention_worthy());
+        assert!(jobs[5].is_attention_worthy());
+        assert!(jobs[6].is_attention_worthy());
+        assert_eq!(jobs[6].bytes_rebuilt(4096), None);
+
+        for job in &jobs {
+            let json = serde_json::to_string(job).unwrap();
+            let back: CompletedJob = serde_json::from_str(&json).unwrap();
+            assert_eq!(&back, job);
+        }
+    }
+
+    #[test]
+    fn job_history_preserves_cap_every_op_kind_and_coalesces_idle_clear() {
+        let mut h = JobHistory::default();
+        h.push(mk_recovery(0));
+        h.push(mk_rebuild(100, true, None));
+        h.push(mk_verify(0, false));
+        // Push 10 scrubs interleaved with repeated idle clears.
+        for i in 1..=10u64 {
+            h.push(mk_idle_clear(i, None));
+            h.push(mk_scrub(i, false, None));
+        }
+        h.push(mk_idle_clear(99, None));
+
+        let entries = h.entries();
+        // Exactly 1 IdleClear entry (the latest, coalesced at index 0).
+        let idle_entries: Vec<&CompletedJob> = entries
+            .iter()
+            .filter(|j| j.kind() == OpKind::IdleClear)
+            .collect();
+        assert_eq!(idle_entries.len(), 1);
+        assert_eq!(
+            idle_entries[0].outcome,
+            JobOutcome::IdleClear {
+                cleared_regions: 99
+            }
+        );
+
+        // Exactly RECENT_NON_IDLE_CAP (8) newest scrubs kept (10 down to 3).
+        let scrub_durations: Vec<u64> = entries
+            .iter()
+            .filter(|j| j.kind() == OpKind::Scrub)
+            .map(|j| j.duration_ms)
+            .collect();
+        assert_eq!(scrub_durations, vec![10, 9, 8, 7, 6, 5, 4, 3]);
+
+        // Boot Recovery, Rebuild, and Verify are ALL still preserved despite 10 scrubs + 11 idle clears!
+        assert!(entries.iter().any(|j| j.kind() == OpKind::Recovery));
+        assert!(entries.iter().any(|j| j.kind() == OpKind::Rebuild));
+        assert!(entries.iter().any(|j| j.kind() == OpKind::Verify));
+
+        // ArrayStatus::last_job returns the newest entry for each OpKind.
+        let st = ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid([0; 32]),
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: Vec::new(),
+            ops: Vec::new(),
+            recent_jobs: h.snapshot(),
+            granule_size: 4096,
+            region_size: 65536,
+            parity_cover: 65536,
+            metadata_mode: MetadataMode::Gpt,
+            metadata: MetadataStatus::default(),
+            parity_scheme: ParityScheme::Native,
+            read_only: false,
+            intent_degraded: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+            config_redundancy_warning: None,
+        };
+        assert_eq!(st.last_job(OpKind::Scrub).unwrap().duration_ms, 10);
+        assert_eq!(
+            st.last_job(OpKind::IdleClear).unwrap().outcome,
+            JobOutcome::IdleClear {
+                cleared_regions: 99
+            }
+        );
+        assert!(st.last_job(OpKind::Recovery).is_some());
+        assert!(st.last_job(OpKind::Rebuild).is_some());
+        assert!(st.last_job(OpKind::Verify).is_some());
     }
 
     #[test]

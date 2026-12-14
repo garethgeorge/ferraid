@@ -1,6 +1,6 @@
 //! Control-plane RPC Protocol v2: versioned NDJSON wire envelopes, observer
 //! and admin requests/responses, stateless `PreviewPlan -> Execute` guard
-//! schemas, compact high-frequency [`MetricsTick`] payloads, and
+//! schemas, high-frequency [`MetricsTick`] payloads, and
 //! [`StreamFrame`] streaming frames.
 //!
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
@@ -9,10 +9,9 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
-    ArrayEvent, ArrayState, ArrayStatus, EventKind, FailureReason, IdleClearSummary,
-    LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning, RebuildSummary,
-    RecoverySummary, ScrubSummary, Severity, StatusInfo, VdevMount, VdevStatus, VerifySummary,
-    WindowedRate,
+    ArrayEvent, ArrayState, ArrayStatus, CompletedJob, EventKind, FailureReason, JobHistory,
+    JobOutcome, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning,
+    RECENT_NON_IDLE_CAP, Severity, StatusInfo, VdevMount, VdevStatus, WindowedRate,
 };
 pub use crate::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, LatencyHist};
 use ferraid_core::array::OpKind;
@@ -311,255 +310,45 @@ pub struct ActionPlan {
     pub required_confirmations: ConfirmFlags,
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-fn is_default_rates(r: &DiskLiveRates) -> bool {
-    *r == DiskLiveRates::default()
-}
-
-fn is_default_totals(t: &ArrayLiveTotals) -> bool {
-    *t == ArrayLiveTotals::default()
-}
-
-mod compact_rates {
-    use super::DiskLiveRates;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RatesWire {
-        /// Compact 8-element positional array:
-        /// `[read_iops, write_iops, read_bps, write_bps, read_p50_us, read_p99_us, write_p50_us, write_p99_us]`
-        Tuple(
-            u64,
-            u64,
-            u64,
-            u64,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-            Option<u64>,
-        ),
-        /// Named object form (accepted for backward/manual JSON compatibility).
-        Object {
-            #[serde(default)]
-            read_iops: u64,
-            #[serde(default)]
-            write_iops: u64,
-            #[serde(default)]
-            read_bps: u64,
-            #[serde(default)]
-            write_bps: u64,
-            #[serde(default)]
-            read_p50_us: Option<u64>,
-            #[serde(default)]
-            read_p99_us: Option<u64>,
-            #[serde(default)]
-            write_p50_us: Option<u64>,
-            #[serde(default)]
-            write_p99_us: Option<u64>,
-        },
-    }
-
-    pub fn serialize<S: Serializer>(v: &DiskLiveRates, s: S) -> Result<S::Ok, S::Error> {
-        (
-            v.read_iops,
-            v.write_iops,
-            v.read_bps,
-            v.write_bps,
-            v.read_p50_us,
-            v.read_p99_us,
-            v.write_p50_us,
-            v.write_p99_us,
-        )
-            .serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DiskLiveRates, D::Error> {
-        match RatesWire::deserialize(d)? {
-            RatesWire::Tuple(
-                read_iops,
-                write_iops,
-                read_bps,
-                write_bps,
-                read_p50_us,
-                read_p99_us,
-                write_p50_us,
-                write_p99_us,
-            ) => Ok(DiskLiveRates {
-                read_iops,
-                write_iops,
-                read_bps,
-                write_bps,
-                read_p50_us,
-                read_p99_us,
-                write_p50_us,
-                write_p99_us,
-            }),
-            RatesWire::Object {
-                read_iops,
-                write_iops,
-                read_bps,
-                write_bps,
-                read_p50_us,
-                read_p99_us,
-                write_p50_us,
-                write_p99_us,
-            } => Ok(DiskLiveRates {
-                read_iops,
-                write_iops,
-                read_bps,
-                write_bps,
-                read_p50_us,
-                read_p99_us,
-                write_p50_us,
-                write_p99_us,
-            }),
-        }
-    }
-}
-
-mod compact_totals {
-    use super::{ArrayLiveTotals, is_zero_u64};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    struct CompactArrayLiveTotals {
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        guest_read_iops: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        guest_write_iops: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        guest_read_bps: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        guest_write_bps: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        dev_read_iops: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        dev_write_iops: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        dev_read_bps: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        dev_write_bps: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        intent_writes_per_sec: u64,
-        #[serde(default, skip_serializing_if = "is_zero_u64")]
-        intent_bps: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        write_amp_x100: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        guest_p50_us: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        guest_p99_us: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev_p50_us: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev_p99_us: Option<u64>,
-    }
-
-    pub fn serialize<S: Serializer>(v: &ArrayLiveTotals, s: S) -> Result<S::Ok, S::Error> {
-        CompactArrayLiveTotals {
-            guest_read_iops: v.guest_read_iops,
-            guest_write_iops: v.guest_write_iops,
-            guest_read_bps: v.guest_read_bps,
-            guest_write_bps: v.guest_write_bps,
-            dev_read_iops: v.dev_read_iops,
-            dev_write_iops: v.dev_write_iops,
-            dev_read_bps: v.dev_read_bps,
-            dev_write_bps: v.dev_write_bps,
-            intent_writes_per_sec: v.intent_writes_per_sec,
-            intent_bps: v.intent_bps,
-            write_amp_x100: v.write_amp_x100,
-            guest_p50_us: v.guest_p50_us,
-            guest_p99_us: v.guest_p99_us,
-            dev_p50_us: v.dev_p50_us,
-            dev_p99_us: v.dev_p99_us,
-        }
-        .serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ArrayLiveTotals, D::Error> {
-        let c = CompactArrayLiveTotals::deserialize(d)?;
-        Ok(ArrayLiveTotals {
-            guest_read_iops: c.guest_read_iops,
-            guest_write_iops: c.guest_write_iops,
-            guest_read_bps: c.guest_read_bps,
-            guest_write_bps: c.guest_write_bps,
-            dev_read_iops: c.dev_read_iops,
-            dev_write_iops: c.dev_write_iops,
-            dev_read_bps: c.dev_read_bps,
-            dev_write_bps: c.dev_write_bps,
-            intent_writes_per_sec: c.intent_writes_per_sec,
-            intent_bps: c.intent_bps,
-            write_amp_x100: c.write_amp_x100,
-            guest_p50_us: c.guest_p50_us,
-            guest_p99_us: c.guest_p99_us,
-            dev_p50_us: c.dev_p50_us,
-            dev_p99_us: c.dev_p99_us,
-        })
-    }
-}
-
-/// Compact per-disk telemetry sample carried inside [`MetricsTick`] (zero
-/// static strings; omits zero/`None` fields on the wire to keep 16-disk ticks
-/// under 2 KiB).
+/// Per-disk telemetry sample carried inside [`MetricsTick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskTickSample {
     /// Index into `StatusInfo.status.members` (stable for a given `config_seqno`).
     pub member_idx: u16,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub inflight: u32,
-    #[serde(
-        default,
-        skip_serializing_if = "is_default_rates",
-        with = "compact_rates"
-    )]
+    #[serde(default)]
     pub rates: DiskLiveRates,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub intent_writes_per_sec: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_p99_us: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub read_errors: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub write_errors: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub intent_errors: u64,
 }
 
-/// Compact per-vdev telemetry sample carried inside [`MetricsTick`].
+/// Per-vdev telemetry sample carried inside [`MetricsTick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdevTickSample {
     /// Index into `StatusInfo.vdevs`.
     pub vdev_idx: u16,
-    #[serde(
-        default,
-        skip_serializing_if = "is_default_rates",
-        with = "compact_rates"
-    )]
+    #[serde(default)]
     pub guest_rates: DiskLiveRates,
 }
 
-/// Lightweight real-time telemetry frame (~1–2 KiB JSON) emitted at 500–1000 ms
-/// cadence on `Subscribe` streams. Contains zero static strings (device paths,
-/// GUIDs, mount tables).
+/// Real-time telemetry frame emitted at 500–1000 ms cadence on `Subscribe`
+/// streams. Contains zero static strings (device paths, GUIDs, mount tables).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsTick {
     pub uptime_ms: u64,
     pub config_seqno: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub dirty_regions: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "is_default_totals",
-        with = "compact_totals"
-    )]
+    #[serde(default)]
     pub array_totals: ArrayLiveTotals,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<DiskTickSample>,
@@ -703,11 +492,7 @@ mod tests {
                 dirty_regions: 0,
                 members: Vec::new(),
                 ops: Vec::new(),
-                last_rebuild: None,
-                last_scrub: None,
-                last_verify: None,
-                last_recovery: None,
-                last_idle_clear: None,
+                recent_jobs: Vec::new(),
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,

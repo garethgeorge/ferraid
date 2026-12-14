@@ -26,9 +26,11 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::{AlignedBuf, ScratchPool};
 use ferraid_core::meta::ArrayMeta;
 use ferraid_proto::rpc::{EventKind, Severity, StopPhaseKind, VdevMount};
+use ferraid_proto::status::{CompletedJob, JobOutcome, OpProgress};
 use io_uring::{opcode, types};
 use libublk::ctrl::UblkCtrl;
 use libublk::helpers::IoBuf;
@@ -649,51 +651,47 @@ pub struct ArrayHandle {
     symlink_base_dir: Option<PathBuf>,
 }
 
-/// Poll a scrub to completion.
-pub fn poll_scrub_to_completion<P>(
+/// Poll a background job of `op_kind` until it leaves `ArrayStatus::ops` and
+/// return its [`CompletedJob`] outcome (bailing on a recorded job error).
+pub fn poll_job_to_completion(
+    op_kind: OpKind,
     interval: std::time::Duration,
-    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_proto::status::ScrubSummary>)>,
-    mut on_progress: impl FnMut(P),
-) -> Result<ferraid_proto::status::ScrubSummary> {
+    mut poll_status: impl FnMut() -> Result<(Option<OpProgress>, Option<CompletedJob>)>,
+    mut on_progress: impl FnMut(OpProgress),
+) -> Result<CompletedJob> {
     loop {
         std::thread::sleep(interval);
-        let (scrub, last) = fetch()?;
-        match scrub {
+        let (active, last) = poll_status()?;
+        match active {
             Some(p) => on_progress(p),
             None => {
                 let last = last.ok_or_else(|| {
-                    anyhow::anyhow!("scrub ended without a summary (see the daemon log)")
+                    anyhow::anyhow!(
+                        "{} ended without a summary (see the daemon log)",
+                        op_kind.name()
+                    )
                 })?;
                 if let Some(e) = &last.error {
-                    anyhow::bail!(
-                        "scrub failed after {} of {} granules: {e}",
-                        last.report.progress.cursor,
-                        last.report.progress.total
-                    );
-                }
-                return Ok(last);
-            }
-        }
-    }
-}
-
-/// Poll a rebuild to completion.
-pub fn poll_rebuild_to_completion<P>(
-    interval: std::time::Duration,
-    mut fetch: impl FnMut() -> Result<(Option<P>, Option<ferraid_proto::status::RebuildSummary>)>,
-    mut on_progress: impl FnMut(P),
-) -> Result<ferraid_proto::status::RebuildSummary> {
-    loop {
-        std::thread::sleep(interval);
-        let (rebuild, last) = fetch()?;
-        match rebuild {
-            Some(p) => on_progress(p),
-            None => {
-                let last = last.ok_or_else(|| {
-                    anyhow::anyhow!("rebuild ended without an outcome (see the daemon log)")
-                })?;
-                if let Some(e) = &last.error {
-                    anyhow::bail!("rebuild of {} failed: {e}", last.disk);
+                    match &last.outcome {
+                        JobOutcome::Rebuild { disk, .. } => {
+                            anyhow::bail!("rebuild of {disk} failed: {e}");
+                        }
+                        JobOutcome::Scrub { report } => {
+                            anyhow::bail!(
+                                "scrub failed after {} of {} granules: {e}",
+                                report.progress.cursor,
+                                report.progress.total
+                            );
+                        }
+                        JobOutcome::Verify { report } => {
+                            anyhow::bail!(
+                                "verify failed after {} of {} granules: {e}",
+                                report.progress.cursor,
+                                report.progress.total
+                            );
+                        }
+                        _ => anyhow::bail!("{} failed: {e}", op_kind.name()),
+                    }
                 }
                 return Ok(last);
             }
@@ -732,14 +730,15 @@ impl ArrayHandle {
     }
 
     /// Wait for the in-flight rebuild to complete.
-    pub fn wait_rebuild(&self) -> Result<ferraid_proto::status::RebuildSummary> {
-        poll_rebuild_to_completion(
+    pub fn wait_rebuild(&self) -> Result<CompletedJob> {
+        poll_job_to_completion(
+            OpKind::Rebuild,
             std::time::Duration::from_millis(50),
             || {
                 let snap = self.coord.status()?;
                 Ok((
-                    snap.op(ferraid_core::array::OpKind::Rebuild).cloned(),
-                    snap.last_rebuild,
+                    snap.op(OpKind::Rebuild).cloned(),
+                    snap.last_job(OpKind::Rebuild).cloned(),
                 ))
             },
             |_progress| {},
@@ -752,15 +751,16 @@ impl ArrayHandle {
     }
 
     /// Run a scrub to completion.
-    pub fn scrub(&self) -> Result<ferraid_proto::status::ScrubSummary> {
+    pub fn scrub(&self) -> Result<CompletedJob> {
         self.scrub_start()?;
-        poll_scrub_to_completion(
+        poll_job_to_completion(
+            OpKind::Scrub,
             std::time::Duration::from_millis(50),
             || {
                 let snap = self.coord.status()?;
                 Ok((
-                    snap.op(ferraid_core::array::OpKind::Scrub).cloned(),
-                    snap.last_scrub,
+                    snap.op(OpKind::Scrub).cloned(),
+                    snap.last_job(OpKind::Scrub).cloned(),
                 ))
             },
             |_progress| {},

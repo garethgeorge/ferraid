@@ -1492,21 +1492,19 @@ impl Driver<'_> {
             &self.socket,
             "scrub summary",
             Duration::from_secs(15),
-            |i| i.status.last_scrub.is_some(),
+            |i| i.status.last_job(OpKind::Scrub).is_some(),
         )?;
-        let last = info.status.last_scrub.unwrap();
+        let last = info.status.last_job(OpKind::Scrub).unwrap();
+        let report = last.scrub_report().unwrap();
         self.tr(format!(
             "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
-            last.report.progress.total,
-            last.report.clean,
-            last.report.repaired_parity,
-            last.duration_ms
+            report.progress.total, report.clean, report.repaired_parity, last.duration_ms
         ));
-        if last.report.repaired_parity != 0 {
+        if report.repaired_parity != 0 {
             return Err(format!(
                 "INVARIANT 2 (write hole) violated: scrub ({why}) repaired {} parity \
                  granules — recovery/settlement left an open write hole: {last:?}",
-                last.report.repaired_parity
+                report.repaired_parity
             ));
         }
         Ok(())
@@ -1598,7 +1596,7 @@ impl Driver<'_> {
             member_health(i, name) == Some(ferraid_core::array::DiskHealth::Healthy)
                 && i.status.op(OpKind::Rebuild).is_none()
         })?;
-        if let Some(last) = &info.status.last_rebuild
+        if let Some(last) = info.status.last_job(OpKind::Rebuild)
             && let Some(err) = &last.error
         {
             return Err(format!("rebuild of {name} recorded a failure: {err}"));

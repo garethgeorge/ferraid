@@ -16,7 +16,7 @@ use ferraid_datapath::coordinator::{
     spawn_with_options,
 };
 use ferraid_proto::rpc::StreamFrame;
-use ferraid_proto::status::{EventKind, ScrubSummary, VerifySummary};
+use ferraid_proto::status::{CompletedJob, EventKind};
 use ferraid_proto::telemetry::IoClass;
 use tempfile::TempDir;
 
@@ -124,30 +124,17 @@ fn stop_clean(boot: CoordinatorBoot) {
     boot.join.join().unwrap().unwrap();
 }
 
-fn wait_verify_done(handle: &CoordHandle) -> VerifySummary {
+fn wait_job_done(handle: &CoordHandle, kind: OpKind) -> CompletedJob {
     for _ in 0..1500 {
         let st = handle.status().unwrap();
-        if st.op(OpKind::Verify).is_none()
-            && let Some(last) = st.last_verify
+        if st.op(kind).is_none()
+            && let Some(last) = st.last_job(kind)
         {
-            return last;
+            return last.clone();
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("verify did not finish in time");
-}
-
-fn wait_scrub_done(handle: &CoordHandle) -> ScrubSummary {
-    for _ in 0..1500 {
-        let st = handle.status().unwrap();
-        if st.op(OpKind::Scrub).is_none()
-            && let Some(last) = st.last_scrub
-        {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("scrub did not finish in time");
+    panic!("{} did not finish in time", kind.name());
 }
 
 #[test]
@@ -187,21 +174,22 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
         "p0 must record Intent write OS latency"
     );
 
-    // Run read-only verify sweep and check VerifySummary + events via ferraid-obs.
+    // Run read-only verify sweep and check CompletedJob + events via ferraid-obs.
     let op = boot.handle.scrub_or_verify(true).unwrap();
     assert_eq!(op, OpKind::Verify);
-    let vs = wait_verify_done(&boot.handle);
+    let vs = wait_job_done(&boot.handle, OpKind::Verify);
     assert_eq!(vs.error, None);
-    assert!(!vs.report.aborted);
-    assert_eq!(vs.report.mismatched_granules, 0);
-    assert!(vs.report.clean_granules > 0);
+    let vrep = vs.verify_report().unwrap();
+    assert!(!vrep.aborted);
+    assert_eq!(vrep.mismatched_granules, 0);
+    assert!(vrep.clean_granules > 0);
 
     // Run full scrub sweep too.
     let sop = boot.handle.scrub_or_verify(false).unwrap();
     assert_eq!(sop, OpKind::Scrub);
-    let ss = wait_scrub_done(&boot.handle);
+    let ss = wait_job_done(&boot.handle, OpKind::Scrub);
     assert_eq!(ss.error, None);
-    assert!(!ss.report.aborted);
+    assert!(!ss.scrub_report().unwrap().aborted);
 
     let (evs, latest_seq) = obs.events(None, None).unwrap();
     assert!(latest_seq >= 4);
@@ -309,9 +297,9 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
         Some(StreamFrame::Snapshot(_))
     ));
 
-    // 1. Run Verify -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last_verify == Some.
+    // 1. Run Verify -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last Verify job.
     boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap();
-    let _ = wait_verify_done(&boot.handle);
+    let _ = wait_job_done(&boot.handle, OpKind::Verify);
     let mut saw_verify_snap = false;
     for _ in 0..10 {
         let Some(frame) = next_with_timeout(&queue) else {
@@ -319,7 +307,7 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
         };
         if let StreamFrame::Snapshot(info) = frame
             && info.status.ops.is_empty()
-            && info.status.last_verify.is_some()
+            && info.status.last_job(OpKind::Verify).is_some()
         {
             saw_verify_snap = true;
             break;
@@ -330,9 +318,9 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
         "subscriber must receive an immediate Snapshot after verify finishes"
     );
 
-    // 2. Run Scrub -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last_scrub == Some.
+    // 2. Run Scrub -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last Scrub job.
     boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap();
-    let _ = wait_scrub_done(&boot.handle);
+    let _ = wait_job_done(&boot.handle, OpKind::Scrub);
     let mut saw_scrub_snap = false;
     for _ in 0..10 {
         let Some(frame) = next_with_timeout(&queue) else {
@@ -340,7 +328,7 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
         };
         if let StreamFrame::Snapshot(info) = frame
             && info.status.ops.is_empty()
-            && info.status.last_scrub.is_some()
+            && info.status.last_job(OpKind::Scrub).is_some()
         {
             saw_scrub_snap = true;
             break;
