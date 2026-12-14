@@ -907,20 +907,22 @@ fn fuzz_rpc_json_deserialization() {
             force: false,
             timeout_ms: 30_000,
         },
-        RpcRequest::Plan {
+        RpcRequest::PreviewPlan {
             action: PlanAction::DiskFail { disk: "d0".into() },
         },
-        RpcRequest::Plan {
+        RpcRequest::PreviewPlan {
             action: PlanAction::DiskReplace {
                 disk: "d0".into(),
                 new_dev: "/dev/null".into(),
             },
         },
-        RpcRequest::Plan {
+        RpcRequest::PreviewPlan {
             action: PlanAction::DiskReattach { disk: "p0".into() },
         },
         RpcRequest::Execute {
-            plan_token: "aa".repeat(32),
+            action: PlanAction::DiskFail { disk: "d0".into() },
+            expected_fingerprint: "aa".repeat(32),
+            expected_seqno: 1,
             confirm: ConfirmFlags::default(),
         },
         RpcRequest::Scrub { verify_only: false },

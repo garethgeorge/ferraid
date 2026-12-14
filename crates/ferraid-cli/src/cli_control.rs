@@ -1,8 +1,7 @@
 //! Control-plane RPC clients: `status` (single-pool, `--all`, `--watch`),
 //! `top`, `events` (snapshot + `--follow`), `scrub` / `--verify-only`,
-//! cooperative job control (`cancel`/`pause`/`resume`), and Ring-2 online
-//! `Plan -> Execute` mutations (`pool rename`, `disk fail`/`replace`/`reattach`/
-//! `rename`).
+//! cooperative job control (`cancel`/`pause`/`resume`), and online
+//! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`/`rename`).
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -299,7 +298,7 @@ pub fn cmd_pool_list(
 }
 
 /// Plain-TTY / piped fallback for `ferraid status --watch --plain` and
-/// `ferraid top --plain` (Design 02 §7.4).
+/// `ferraid top --plain`.
 fn run_watch_plain(sock: &Path, interval_ms: u64, json: bool) -> Result<u8> {
     let client = IpcClient::new(sock);
     let interval_ms = interval_ms.clamp(250, 5000);
@@ -649,7 +648,7 @@ pub fn cmd_job_control(
     }
 }
 
-// ---- Ring-2 online Plan -> Execute mutations -------------------------------
+// ---- Online PreviewPlan -> Execute mutations -------------------------------
 
 fn wait_for_rebuild_completion(
     socket: &Path,
@@ -725,7 +724,7 @@ fn rebuild_summary_json(
     })
 }
 
-/// Shared two-step `Plan -> Execute` helper for all online Ring-2 verbs on
+/// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
 /// `pool.sock`. Returns `Ok(true)` if executed, `Ok(false)` if `--dry-run` or
 /// user declined interactive confirmation.
 pub fn execute_online_plan(
@@ -735,7 +734,9 @@ pub fn execute_online_plan(
     args: PlanConfirmArgs,
 ) -> Result<bool> {
     let client = IpcClient::new(socket);
-    let plan = match client.call(&RpcRequest::Plan { action })? {
+    let plan = match client.call(&RpcRequest::PreviewPlan {
+        action: action.clone(),
+    })? {
         RpcResponse::Plan(p) => p,
         RpcResponse::Conflict(reason) => {
             return Err(
@@ -746,13 +747,15 @@ pub fn execute_online_plan(
         other => bail!("unexpected plan response: {other:?}"),
     };
 
-    if !confirm_action_plan(&plan, None, &confirm, args)? {
+    if !confirm_action_plan(&plan, &confirm, args)? {
         return Ok(false);
     }
 
     match client.call_timeout(
         &RpcRequest::Execute {
-            plan_token: plan.plan_token,
+            action,
+            expected_fingerprint: plan.target_fingerprint,
+            expected_seqno: plan.config_seqno,
             confirm,
         },
         Some(Duration::from_secs(60)),
@@ -935,7 +938,7 @@ pub fn cmd_disk_reattach(
 
 /// `ferraid down <pool> [--force] [--timeout SECS]`: mount-aware phased stop,
 /// plus `--force` cleanup of orphaned quiesced `ublk.json` devices after a
-/// crash loop when no worker is running (Design 02 §2.4–§2.5).
+/// crash loop when no worker is running.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_down(
     pool: &str,
@@ -1244,11 +1247,9 @@ mod tests {
 
         let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
         let state_bg = Arc::clone(&state_slot);
-        let cur_gid = unsafe { libc::getegid() };
-        let policy = ferraid_engine::control::peer_auth::GroupPolicy {
-            admin_gid: Some(cur_gid),
-            mon_gid: None,
-        };
+        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+            libc::geteuid()
+        });
         let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => {
@@ -1390,17 +1391,14 @@ mod tests {
         )
         .unwrap();
 
-        let cur_gid = unsafe { libc::getegid() };
-        let policy = ferraid_engine::control::peer_auth::GroupPolicy {
-            admin_gid: Some(cur_gid),
-            mon_gid: None,
-        };
+        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+            libc::geteuid()
+        });
         let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
-            RpcRequest::Plan { action } => RpcResponse::Plan(ActionPlan {
-                plan_token: "a".repeat(64),
-                ttl_secs: 120,
+            RpcRequest::PreviewPlan { action } => RpcResponse::Plan(ActionPlan {
                 summary: format!("plan {action:?}"),
+                config_seqno: 1,
                 target_fingerprint: "b".repeat(64),
                 impacts: Vec::new(),
                 required_confirmations: ConfirmFlags::default(),

@@ -1,5 +1,5 @@
 //! Control-plane IPC Protocol v2: single non-blocking `smol` Unix-domain-socket
-//! NDJSON server & client (Design 02 §3.1 & §4.1–§4.2).
+//! NDJSON server & client.
 //!
 //! Architecture & invariants:
 //! - Single non-blocking `smol` reactor thread (`Async<UnixListener>` +
@@ -9,8 +9,9 @@
 //!   ([`peer_auth::authenticate_peer`]) runs IMMEDIATELY on accept BEFORE
 //!   reading a single byte from the peer. Unauthorized peers receive
 //!   `RpcResponse::Error { code: PermissionDenied, .. }` and are closed.
-//!   `PeerRole::ReadOnly` peers (`ferraid-mon`) are restricted to Ring-1
-//!   read-only ops (`Ping`, `Status`, `Events`, `Subscribe`).
+//!   [`PeerPersona::Observer`] peers (`ferraid-mon`) are restricted to
+//!   read-only ops (`Ping`, `Status`, `Events`, `Subscribe`); only
+//!   [`PeerPersona::Admin`] (`uid == 0`) may execute mutations.
 //! - [`WireHeader::protocol_version`] is verified against [`PROTOCOL_VERSION`]
 //!   BEFORE decoding `RpcRequest` payload variants, returning
 //!   [`RpcErrorCode::UnsupportedVersion`] on mismatch.
@@ -38,12 +39,12 @@ use ferraid_proto::rpc::{
 };
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::control::peer_auth::{GroupPolicy, PeerAuth, PeerRole, authenticate_peer};
+use crate::control::peer_auth::{GroupPolicy, PeerAuth, authenticate_peer};
 use crate::datapath::coordinator::SubscriberQueue;
 
 /// Maximum concurrent client connections accepted by the UDS server.
 pub const MAX_CONCURRENT_CONNS: usize = 64;
-/// Maximum NDJSON request frame size in bytes (1 MiB, Design 02 §4.1).
+/// Maximum NDJSON request frame size in bytes (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// Default client/server read & write timeout for single-reply RPCs.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,18 +96,16 @@ where
 
 /// Running non-blocking `smol` control-socket server. Dropping or calling
 /// [`Self::shutdown`] cleanly wakes the reactor, closes active streams, joins
-/// the thread, and unlinks the socket path when `unlink_on_drop` is true.
+/// the thread, and unlinks the socket path.
 pub struct IpcServer {
     shutdown_tx: Option<smol::channel::Sender<()>>,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    path: Option<PathBuf>,
-    unlink_on_drop: bool,
+    path: PathBuf,
 }
 
 impl IpcServer {
-    /// Stop the server cleanly, join its reactor thread, and remove the socket
-    /// when `unlink_on_drop` was set.
+    /// Stop the server cleanly, join its reactor thread, and remove the socket.
     pub fn shutdown(mut self) -> Result<()> {
         self.do_shutdown()
     }
@@ -119,11 +118,7 @@ impl IpcServer {
                 .join()
                 .map_err(|_| anyhow!("ipc reactor thread panicked"))?;
         }
-        if self.unlink_on_drop
-            && let Some(ref path) = self.path
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(&self.path);
         Ok(())
     }
 }
@@ -137,7 +132,7 @@ impl Drop for IpcServer {
 }
 
 /// Serve a simple single-reply closure handler using the system [`GroupPolicy`]
-/// (`root` / `ferraid` / `ferraid-mon`).
+/// (`root` admin / `ferraid-mon` observer).
 pub fn serve(
     socket_path: &Path,
     handler: impl Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static,
@@ -184,7 +179,7 @@ pub fn serve_v2<H: IpcHandler>(
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("bind control socket {}", socket_path.display()))?;
-    // Allow non-root `ferraid` / `ferraid-mon` users to reach `connect(2)`;
+    // Allow non-root `ferraid-mon` observers to reach `connect(2)`;
     // kernel `SO_PEERCRED` + `SO_PEERGROUPS` enforces authorization on accept.
     if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666)) {
         log::warn!(
@@ -193,42 +188,6 @@ pub fn serve_v2<H: IpcHandler>(
         );
     }
 
-    serve_v2_listener_inner(
-        listener,
-        Some(socket_path.to_path_buf()),
-        policy,
-        true,
-        handler,
-    )
-}
-
-/// Serve a full Protocol v2 [`IpcHandler`] over an already-bound listening
-/// [`UnixListener`] (e.g. a systemd socket-activated fd from `LISTEN_FDS`).
-///
-/// When `unlink_on_drop` is `false`, shutting down or dropping the returned
-/// [`IpcServer`] stops the accept reactor without unlinking the filesystem
-/// socket path (preserving systemd-managed sockets such as
-/// `/run/ferraid/admin.sock`).
-pub fn serve_v2_listener<H: IpcHandler>(
-    listener: UnixListener,
-    policy: GroupPolicy,
-    unlink_on_drop: bool,
-    handler: H,
-) -> Result<IpcServer> {
-    let path = listener
-        .local_addr()
-        .ok()
-        .and_then(|addr| addr.as_pathname().map(Path::to_path_buf));
-    serve_v2_listener_inner(listener, path, policy, unlink_on_drop, handler)
-}
-
-fn serve_v2_listener_inner<H: IpcHandler>(
-    listener: UnixListener,
-    path: Option<PathBuf>,
-    policy: GroupPolicy,
-    unlink_on_drop: bool,
-    handler: H,
-) -> Result<IpcServer> {
     let (shutdown_tx, shutdown_rx) = smol::channel::bounded::<()>(1);
     let stopping = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(handler);
@@ -249,8 +208,7 @@ fn serve_v2_listener_inner<H: IpcHandler>(
         shutdown_tx: Some(shutdown_tx),
         stopping,
         thread: Some(thread),
-        path,
-        unlink_on_drop,
+        path: socket_path.to_path_buf(),
     })
 }
 
@@ -444,7 +402,7 @@ async fn handle_connection<H: IpcHandler>(
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
     // 1. Authenticate peer via kernel SO_PEERCRED + SO_PEERGROUPS BEFORE
-    //    reading a single byte from the socket (Design 02 §3.1).
+    //    reading a single byte from the socket.
     let peer = match authenticate_peer(stream.as_raw_fd(), &policy) {
         Ok(auth) => auth,
         Err(auth_err) => {
@@ -499,7 +457,7 @@ async fn handle_connection<H: IpcHandler>(
     };
 
     // 3. Validate `protocol_version == PROTOCOL_VERSION` BEFORE decoding
-    //    `RpcRequest` payload variants (Design 02 §4.1).
+    //    `RpcRequest` payload variants.
     let header = match serde_json::from_str::<WireHeader>(&raw_line) {
         Ok(h) => h,
         Err(e) => {
@@ -545,20 +503,21 @@ async fn handle_connection<H: IpcHandler>(
         }
     };
 
-    // 4. Enforce Ring-1 ReadOnly vs Ring-2 Admin role before invoking handler.
-    if peer.role == PeerRole::ReadOnly && !wire_req.req.is_read_only() {
+    // 4. Enforce Observer (read-only) vs Admin (mutating) persona before invoking handler.
+    if !peer.persona.is_admin() && !wire_req.req.is_read_only() {
         log::warn!(
-            "ipc permission denied: pid={} uid={} gid={} role=read_only attempted mutating op {:?}",
+            "ipc permission denied: pid={} uid={} gid={} persona={:?} attempted mutating op {:?}",
             peer.pid,
             peer.uid,
             peer.gid,
+            peer.persona,
             wire_req.req
         );
         let resp = WireResponse::new(
             wire_req.id,
             RpcResponse::Error {
                 code: RpcErrorCode::PermissionDenied,
-                message: "permission denied: read-only peer cannot execute mutating RPC".into(),
+                message: "permission denied: observer peer cannot execute mutating RPC".into(),
             },
         );
         write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await?;
@@ -898,19 +857,23 @@ impl IpcClient {
         }
     }
 
-    /// Execute a Ring-2 two-step `Plan -> Execute` sequence over `pool.sock`.
+    /// Execute an online stateless `PreviewPlan -> Execute` sequence over `pool.sock`.
     pub fn plan_and_execute(
         &self,
         action: PlanAction,
         confirm: ConfirmFlags,
     ) -> Result<RpcResponse> {
-        let plan = match self.call(&RpcRequest::Plan { action })? {
+        let plan = match self.call(&RpcRequest::PreviewPlan {
+            action: action.clone(),
+        })? {
             RpcResponse::Plan(p) => p,
             other => return Ok(other),
         };
         self.call_timeout(
             &RpcRequest::Execute {
-                plan_token: plan.plan_token,
+                action,
+                expected_fingerprint: plan.target_fingerprint,
+                expected_seqno: plan.config_seqno,
                 confirm,
             },
             Some(Duration::from_secs(60)),
@@ -992,17 +955,11 @@ mod tests {
     }
 
     fn admin_policy_for_self() -> GroupPolicy {
-        GroupPolicy {
-            admin_gid: Some(unsafe { libc::getegid() }),
-            mon_gid: None,
-        }
+        GroupPolicy::for_test_admin_uid(unsafe { libc::geteuid() })
     }
 
-    fn readonly_policy_for_self() -> GroupPolicy {
-        GroupPolicy {
-            admin_gid: None,
-            mon_gid: Some(unsafe { libc::getegid() }),
-        }
+    fn observer_policy_for_self() -> GroupPolicy {
+        GroupPolicy::with_mon_gid(Some(unsafe { libc::getegid() }))
     }
 
     fn deny_policy_for_self() -> GroupPolicy {
@@ -1012,10 +969,7 @@ mod tests {
         while unused == egid || supp.contains(&unused) {
             unused += 1;
         }
-        GroupPolicy {
-            admin_gid: Some(unused),
-            mon_gid: Some(unused + 1),
-        }
+        GroupPolicy::with_mon_gid(Some(unused))
     }
 
     fn sample_status_info() -> StatusInfo {
@@ -1317,10 +1271,10 @@ mod tests {
     }
 
     #[test]
-    fn so_peercred_role_enforcement_admin_readonly_and_denied() {
-        // 1. Admin role permits both read-only and mutating RPCs.
+    fn so_peercred_persona_enforcement_admin_observer_and_denied() {
+        // 1. Admin persona permits both read-only and mutating RPCs.
         {
-            let path = sock_path("role_admin");
+            let path = sock_path("persona_admin");
             let server = serve_with_policy(&path, admin_policy_for_self(), test_handler).unwrap();
             assert!(matches!(
                 request(&path, &RpcRequest::Ping).unwrap(),
@@ -1335,13 +1289,13 @@ mod tests {
             server.shutdown().unwrap();
         }
 
-        // Non-root tests can exercise real kernel ReadOnly and Denied roles!
+        // Non-root tests exercise real kernel Observer and Denied personas.
         if unsafe { libc::geteuid() } != 0 {
-            // 2. ReadOnly role permits Ring-1 reads and rejects mutations.
+            // 2. Observer persona permits read-only RPCs and rejects mutations.
             {
-                let path = sock_path("role_ro");
+                let path = sock_path("persona_obs");
                 let server =
-                    serve_with_policy(&path, readonly_policy_for_self(), test_handler).unwrap();
+                    serve_with_policy(&path, observer_policy_for_self(), test_handler).unwrap();
                 assert!(matches!(
                     request(&path, &RpcRequest::Ping).unwrap(),
                     RpcResponse::Pong
@@ -1630,53 +1584,5 @@ mod tests {
         );
 
         server.shutdown().unwrap();
-    }
-
-    #[test]
-    fn serve_v2_listener_preserves_socket_when_unlink_on_drop_false() {
-        let path = sock_path("prebound_keep");
-        let _ = std::fs::remove_file(&path);
-        // Simulate systemd holding the listening fd while handing a dup'd fd
-        // to the socket-activated service.
-        let systemd_listener = UnixListener::bind(&path).unwrap();
-        let handoff = systemd_listener.try_clone().unwrap();
-
-        let server = serve_v2_listener(
-            handoff,
-            admin_policy_for_self(),
-            false,
-            FnHandler(test_handler),
-        )
-        .unwrap();
-        assert!(matches!(
-            request(&path, &RpcRequest::Ping).unwrap(),
-            RpcResponse::Pong
-        ));
-
-        // Shutting down must NOT unlink the pre-bound socket path.
-        server.shutdown().unwrap();
-        assert!(
-            path.exists(),
-            "socket path must survive shutdown when unlink_on_drop=false"
-        );
-
-        // A second activation on systemd's original listener works immediately
-        // and unlinks cleanly when unlink_on_drop=true.
-        let server2 = serve_v2_listener(
-            systemd_listener,
-            admin_policy_for_self(),
-            true,
-            FnHandler(test_handler),
-        )
-        .unwrap();
-        assert!(matches!(
-            request(&path, &RpcRequest::Ping).unwrap(),
-            RpcResponse::Pong
-        ));
-        server2.shutdown().unwrap();
-        assert!(
-            !path.exists(),
-            "socket path must be unlinked when unlink_on_drop=true"
-        );
     }
 }

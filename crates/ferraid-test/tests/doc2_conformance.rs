@@ -1,6 +1,6 @@
-//! Design 02 §8.3 — Linux VM Conformance Tests for `flock` Exclusivity,
-//! Mount-Aware Phased `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival,
-//! Kernel `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
+//! Linux VM Conformance Tests for `flock` Exclusivity, Mount-Aware Phased
+//! `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival, Kernel
+//! `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
 //! The 5 root VM conformance tests are `#[ignore]` and require Linux root +
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ferraid_engine::control::peer_auth::{ADMIN_GROUP_NAME, MON_GROUP_NAME, lookup_group_gid};
+use ferraid_engine::control::peer_auth::{MON_GROUP_NAME, lookup_group_gid};
 use ferraid_engine::storage::pool_lock::{
     RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
 };
@@ -712,11 +712,11 @@ fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
 }
 
 // ============================================================================
-// Root VM Conformance Tests (Design 02 §8.3 — 6 `#[ignore]` tests)
+// Root VM Conformance Tests (5 `#[ignore]` tests)
 // ============================================================================
 
-/// Doc 2 §8.3 #1: Live pool rejects duplicate worker, offline disk action, and
-/// an alternate `--run-dir` opener with exit code `3` (unbypassable `flock`).
+/// Live pool rejects duplicate worker, offline disk action, and an alternate
+/// `--run-dir` opener with exit code `3` (unbypassable `flock`).
 #[test]
 #[ignore]
 fn conformance_flock_exclusivity() -> Result<()> {
@@ -791,10 +791,10 @@ fn conformance_flock_exclusivity() -> Result<()> {
     Ok(())
 }
 
-/// Doc 2 §8.3 #2: Mount XFS via `/dev/disk/by-ferraid/<pool>/d0` at a path
-/// containing spaces plus a bind mount -> `ferraid down` exits `3` listing
-/// both mountpoints -> unmount -> `ferraid down` streams phases, exits `0`,
-/// and unlinks `pool.sock` strictly after teardown.
+/// Mount XFS via `/dev/disk/by-ferraid/<pool>/d0` at a path containing spaces
+/// plus a bind mount -> `ferraid down` exits `3` listing both mountpoints ->
+/// unmount -> `ferraid down` streams phases, exits `0`, and unlinks `pool.sock`
+/// strictly after teardown.
 #[test]
 #[ignore]
 fn conformance_mount_aware_down() -> Result<()> {
@@ -882,7 +882,7 @@ fn conformance_mount_aware_down() -> Result<()> {
     Ok(())
 }
 
-/// Doc 2 §8.3 #3: Active XFS write workload -> `kill -9` worker -> restart
+/// Active XFS write workload -> `kill -9` worker -> restart
 /// `ferraid serve <pool>` -> verify dirty-region recovery completes before
 /// `END_USER_RECOVERY`, XFS stays mounted R/W with 0 `-EIO`, and post-workload
 /// parity `verify` reports 0 mismatches.
@@ -1025,21 +1025,21 @@ fn doc2_peercred_probe_helper() -> Result<()> {
     let mode = std::env::var("FERRAID_DOC2_PROBE_MODE").unwrap_or_default();
 
     match mode.as_str() {
-        "mon" => {
-            // Ring-1: Status & Subscribe succeed.
+        "observer" => {
+            // Observer persona (`ferraid-mon`): Status & Subscribe succeed.
             let st = uds_rpc_sync(&sock, RpcRequest::Status)?;
             ensure!(
                 matches!(st.resp, RpcResponse::Status(_)),
-                "ferraid-mon Status failed: {:?}",
+                "observer Status failed: {:?}",
                 st.resp
             );
             let frame = uds_subscribe_first_frame_sync(&sock)?;
             ensure!(
                 matches!(frame, StreamFrame::Snapshot(_)),
-                "ferraid-mon Subscribe did not yield Snapshot: {frame:?}"
+                "observer Subscribe did not yield Snapshot: {frame:?}"
             );
 
-            // Ring-2 mutations MUST return PermissionDenied.
+            // Mutating RPCs MUST return PermissionDenied for Observer peers.
             let scrub = uds_rpc_sync(&sock, RpcRequest::Scrub { verify_only: false })?;
             ensure!(
                 matches!(
@@ -1049,7 +1049,7 @@ fn doc2_peercred_probe_helper() -> Result<()> {
                         ..
                     }
                 ),
-                "ferraid-mon Scrub must fail with PermissionDenied, got {:?}",
+                "observer Scrub must fail with PermissionDenied, got {:?}",
                 scrub.resp
             );
             let stop = uds_rpc_sync(
@@ -1067,15 +1067,22 @@ fn doc2_peercred_probe_helper() -> Result<()> {
                         ..
                     }
                 ),
-                "ferraid-mon Stop must fail with PermissionDenied, got {:?}",
+                "observer Stop must fail with PermissionDenied, got {:?}",
                 stop.resp
             );
         }
         "admin" => {
+            // Admin persona (`root` / uid 0): reads and mutations both succeed.
+            let st = uds_rpc_sync(&sock, RpcRequest::Status)?;
+            ensure!(
+                matches!(st.resp, RpcResponse::Status(_)),
+                "root Admin Status failed: {:?}",
+                st.resp
+            );
             let scrub = uds_rpc_sync(&sock, RpcRequest::Scrub { verify_only: true })?;
             ensure!(
                 matches!(scrub.resp, RpcResponse::Accepted { .. }),
-                "ferraid admin Scrub must succeed with Accepted, got {:?}",
+                "root Admin Scrub must succeed with Accepted, got {:?}",
                 scrub.resp
             );
         }
@@ -1156,14 +1163,13 @@ fn spawn_peercred_probe(
     Ok(())
 }
 
-/// Doc 2 §8.3 #4: Connect to `pool.sock` as `ferraid-mon` (`Status`/`Subscribe`
-/// succeed; `Scrub`/`Stop` -> `PermissionDenied`), as `ferraid` (`Scrub`
-/// succeeds), and as an unrelated UID (rejected pre-parse before writing bytes).
+/// Connect to `pool.sock` under the two authorization personas (`root` = Admin,
+/// `nobody:ferraid-mon` = Observer reads OK / mutations `PermissionDenied`) and
+/// as `nobody:nogroup` (rejected pre-parse before writing any bytes).
 #[test]
 #[ignore]
 fn conformance_so_peercred() -> Result<()> {
     let mon_gid = ensure_system_group(MON_GROUP_NAME)?;
-    let admin_gid = ensure_system_group(ADMIN_GROUP_NAME)?;
 
     let fx = Doc2PoolFixture::create("peercred", 2, 1, SMALL_DISK_BYTES)?;
     let guid = fx.find_pool_guid()?;
@@ -1172,13 +1178,13 @@ fn conformance_so_peercred() -> Result<()> {
 
     let sock = fx.pool_sock(&guid);
 
-    // 1. `ferraid-mon` (via supplementary GID — exercises SO_PEERGROUPS).
-    spawn_peercred_probe(&sock, "mon", NOBODY_UID, NOBODY_GID, vec![mon_gid])?;
+    // 1. `root` (uid == 0) -> Admin persona: reads and mutations succeed.
+    spawn_peercred_probe(&sock, "admin", 0, 0, Vec::new())?;
 
-    // 2. `ferraid` (via supplementary GID — Ring-2 online admin).
-    spawn_peercred_probe(&sock, "admin", NOBODY_UID, NOBODY_GID, vec![admin_gid])?;
+    // 2. `nobody:ferraid-mon` (via supplementary GID — exercises SO_PEERGROUPS) -> Observer.
+    spawn_peercred_probe(&sock, "observer", NOBODY_UID, NOBODY_GID, vec![mon_gid])?;
 
-    // 3. Unrelated UID with no ferraid groups — rejected pre-parse.
+    // 3. `nobody:nogroup` (unrelated UID, no ferraid-mon group) -> rejected pre-parse.
     spawn_peercred_probe(&sock, "unrelated", NOBODY_UID, NOBODY_GID, Vec::new())?;
 
     run_cmd_ok(
@@ -1205,9 +1211,9 @@ impl Drop for SystemdUnitGuard {
     }
 }
 
-/// Doc 2 §8.3 #5: `ferraid@<pool>.service` start verifying `READY=1` fires
-/// strictly after recovery + symlink creation, and `Restart=on-failure`
-/// recovers cleanly from simulated worker kill.
+/// `ferraid@<pool>.service` start verifying `READY=1` fires strictly after
+/// recovery + symlink creation, and `Restart=on-failure` recovers cleanly from
+/// simulated worker kill.
 #[test]
 #[ignore]
 fn conformance_systemd_unit() -> Result<()> {

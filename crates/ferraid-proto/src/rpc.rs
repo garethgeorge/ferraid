@@ -1,7 +1,7 @@
-//! Control-plane RPC Protocol v2: versioned NDJSON wire envelopes, Ring-1/2/3
-//! requests and responses, unified two-step `ActionPlan -> Execute` guard
+//! Control-plane RPC Protocol v2: versioned NDJSON wire envelopes, observer
+//! and admin requests/responses, stateless `PreviewPlan -> Execute` guard
 //! schemas, compact high-frequency [`MetricsTick`] payloads, and
-//! [`StreamFrame`] streaming frames (Design 02 §4.1–§4.3).
+//! [`StreamFrame`] streaming frames.
 //!
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
@@ -18,7 +18,7 @@ pub use crate::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, Laten
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
 
-/// Current control-plane wire protocol version (Design 02 §4.1).
+/// Current control-plane wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Minimal header decoded BEFORE payload deserialization so version mismatches
@@ -31,7 +31,7 @@ pub struct WireHeader {
     pub id: Option<u64>,
 }
 
-/// Versioned NDJSON request envelope sent by CLI / WebUI clients.
+/// Versioned NDJSON request envelope sent by CLI clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireRequest {
     pub protocol_version: u32,
@@ -61,7 +61,7 @@ impl WireRequest {
     }
 }
 
-/// Versioned NDJSON single-reply response envelope returned by pool/admin sockets.
+/// Versioned NDJSON single-reply response envelope returned by `pool.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireResponse {
     pub protocol_version: u32,
@@ -118,7 +118,7 @@ pub enum StopPhaseKind {
 }
 
 /// Structured conflict reason returned with [`RpcResponse::Conflict`] (CLI exit
-/// code `3` / HTTP `409`).
+/// code `3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ConflictReason {
@@ -132,14 +132,13 @@ pub enum ConflictReason {
         expected: String,
         current: String,
     },
-    PlanExpired,
     ForeignPoolNotImported {
         pool_guid: Guid,
     },
     UnverifiedNonraidPool,
 }
 
-/// Specification for Ring-3 `PlanAction::PoolCreate`.
+/// Specification for offline `PlanAction::PoolCreate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolCreateSpec {
     pub pool: String,
@@ -159,7 +158,7 @@ pub struct PoolCreateSpec {
     pub region_size: Option<u64>,
 }
 
-/// Specification for Ring-3 `PlanAction::NonraidImport`.
+/// Specification for offline `PlanAction::NonraidImport`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonraidImportSpec {
     pub pool: String,
@@ -176,14 +175,11 @@ pub struct NonraidImportSpec {
 }
 
 /// Every destructive, geometry-changing, or potentially surprising action
-/// routed through the shared two-step `ActionPlan -> Execute` guard.
+/// routed through the stateless `PreviewPlan -> Execute` guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanAction {
-    // Ring 2 (online on pool.sock)
-    PoolRename {
-        new_name: String,
-    },
+    // Online (served on pool.sock)
     DiskFail {
         disk: String,
     },
@@ -199,12 +195,16 @@ pub enum PlanAction {
         new_name: String,
     },
 
-    // Ring 3 (offline / host on admin.sock or direct CLI)
+    // Offline (direct root CLI on stopped pools)
     PoolCreate(PoolCreateSpec),
     PoolImport {
         pool_or_guid: String,
         #[serde(default)]
         assume_clean: bool,
+    },
+    PoolRename {
+        pool: String,
+        new_name: String,
     },
     PoolRecover {
         pool: String,
@@ -236,12 +236,11 @@ pub enum PlanAction {
 }
 
 impl PlanAction {
-    /// True for Ring-2 online actions served on `pool.sock`.
+    /// True for online actions served on `pool.sock`.
     pub const fn is_online(&self) -> bool {
         matches!(
             self,
-            PlanAction::PoolRename { .. }
-                | PlanAction::DiskFail { .. }
+            PlanAction::DiskFail { .. }
                 | PlanAction::DiskReplace { .. }
                 | PlanAction::DiskReattach { .. }
                 | PlanAction::DiskRename { .. }
@@ -296,57 +295,21 @@ pub enum PlanImpact {
     },
 }
 
-/// Result of Phase 1 (`RpcRequest::Plan`), carrying an anti-TOCTOU
-/// `plan_token` bound to `target_fingerprint` and required safety flags.
+/// Stateless preview returned by `RpcRequest::PreviewPlan` (or offline
+/// planning), carrying the observed `config_seqno`, anti-TOCTOU
+/// `target_fingerprint`, operator-facing impacts, and required safety flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPlan {
-    /// Hex SHA-256 over canonical action + target_fingerprint + config_seqno + nonce.
-    pub plan_token: String,
-    /// Plan lifetime in seconds (default 120 s).
-    pub ttl_secs: u64,
     /// Human-readable one-line summary of the planned mutation.
     pub summary: String,
+    /// Pool `config_seqno` observed when this plan was derived (`0` for new/unregistered pools).
+    pub config_seqno: u64,
     /// Deterministic SHA-256 fingerprint over sorted device identities + `config_seqno`.
     pub target_fingerprint: String,
     /// Structured impacts to present to the operator before execution.
     pub impacts: Vec<PlanImpact>,
     /// Minimum confirmation flags required to execute this plan.
     pub required_confirmations: ConfirmFlags,
-}
-
-/// One discovered pool entry returned in [`SystemScanResult`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScannedPool {
-    pub pool_name: String,
-    pub pool_guid: Guid,
-    pub config_seqno: u64,
-    pub metadata_mode: MetadataMode,
-    pub parity_scheme: ParityScheme,
-    pub local: bool,
-    pub member_count: usize,
-    pub found_members: usize,
-}
-
-/// One discovered block device returned in [`SystemScanResult`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScannedDevice {
-    pub path: String,
-    pub size_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signatures: Vec<String>,
-    #[serde(default)]
-    pub in_use: bool,
-}
-
-/// Result of Ring-3 `RpcRequest::ScanSystem`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemScanResult {
-    pub pools: Vec<ScannedPool>,
-    pub devices: Vec<ScannedDevice>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -629,12 +592,11 @@ pub enum StreamFrame {
     },
 }
 
-/// Control-plane requests sent over `pool.sock` (Ring 1 & Ring 2) and
-/// `admin.sock` (Ring 3).
+/// Control-plane requests sent over `pool.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RpcRequest {
-    // --- Ring 1: ReadOnly (pool.sock) ---
+    // --- Observer (read-only) ---
     Ping,
     Status,
     Events {
@@ -655,7 +617,7 @@ pub enum RpcRequest {
         status_interval_ms: Option<u64>,
     },
 
-    // --- Ring 2: Online Admin (pool.sock) ---
+    // --- Admin (mutating) ---
     Scrub {
         #[serde(default)]
         verify_only: bool,
@@ -672,29 +634,21 @@ pub enum RpcRequest {
         timeout_ms: u64,
     },
 
-    // --- Unified Two-Step Guard (Ring 2 on pool.sock, Ring 3 on admin.sock) ---
-    Plan {
+    // --- Stateless PreviewPlan -> Compare-and-Swap Execute ---
+    PreviewPlan {
         action: PlanAction,
     },
     Execute {
-        plan_token: String,
+        action: PlanAction,
+        expected_fingerprint: String,
+        expected_seqno: u64,
         #[serde(default)]
         confirm: ConfirmFlags,
-    },
-
-    // --- Ring 3: Host / Stopped-Pool Admin (admin.sock only) ---
-    ScanSystem,
-    StartPool {
-        pool: String,
-        #[serde(default)]
-        allow_degraded: bool,
-        #[serde(default)]
-        read_only: bool,
     },
 }
 
 impl RpcRequest {
-    /// True if this request is permitted for Ring-1 `PeerRole::ReadOnly` peers.
+    /// True if this request is permitted for read-only `Observer` peers.
     pub const fn is_read_only(&self) -> bool {
         matches!(
             self,
@@ -723,7 +677,6 @@ pub enum RpcResponse {
         job: Option<OpKind>,
     },
     Ok,
-    SystemScan(SystemScanResult),
     Conflict(ConflictReason),
     Error {
         code: RpcErrorCode,
@@ -816,18 +769,19 @@ mod tests {
                 force: true,
                 timeout_ms: 30_000,
             },
-            RpcRequest::Plan {
+            RpcRequest::PreviewPlan {
                 action: PlanAction::DiskReplace {
                     disk: "d1".into(),
                     new_dev: "/dev/sde".into(),
                 },
             },
-            RpcRequest::Plan {
+            RpcRequest::PreviewPlan {
                 action: PlanAction::PoolRename {
+                    pool: "tank".into(),
                     new_name: "vault".into(),
                 },
             },
-            RpcRequest::Plan {
+            RpcRequest::PreviewPlan {
                 action: PlanAction::PoolCreate(PoolCreateSpec {
                     pool: "tank".into(),
                     data: vec!["/dev/sda".into()],
@@ -840,7 +794,7 @@ mod tests {
                     region_size: Some(65536),
                 }),
             },
-            RpcRequest::Plan {
+            RpcRequest::PreviewPlan {
                 action: PlanAction::NonraidImport(NonraidImportSpec {
                     pool: "media".into(),
                     super_path: Some("/boot/config/super.dat".into()),
@@ -851,18 +805,14 @@ mod tests {
                 }),
             },
             RpcRequest::Execute {
-                plan_token: "deadbeef".into(),
+                action: PlanAction::DiskFail { disk: "d1".into() },
+                expected_fingerprint: "deadbeef".into(),
+                expected_seqno: 7,
                 confirm: ConfirmFlags {
                     adopt: true,
                     force: false,
                     confirm_pool: Some("tank".into()),
                 },
-            },
-            RpcRequest::ScanSystem,
-            RpcRequest::StartPool {
-                pool: "tank".into(),
-                allow_degraded: true,
-                read_only: false,
             },
         ];
 
@@ -904,9 +854,8 @@ mod tests {
                 latest_seq: 1,
             },
             RpcResponse::Plan(ActionPlan {
-                plan_token: "abc123".into(),
-                ttl_secs: 120,
                 summary: "replace d1".into(),
+                config_seqno: 7,
                 target_fingerprint: "fp".into(),
                 impacts: vec![
                     PlanImpact::DestroysData {
@@ -928,8 +877,6 @@ mod tests {
                 job: Some(OpKind::Rebuild),
             },
             RpcResponse::Ok,
-            RpcResponse::SystemScan(SystemScanResult::default()),
-            RpcResponse::Conflict(ConflictReason::PlanExpired),
             RpcResponse::Conflict(ConflictReason::MountedVdevs {
                 vdevs: vec![(
                     "d0".into(),

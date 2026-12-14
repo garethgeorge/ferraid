@@ -692,7 +692,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
     }
 }
 
-/// Execute a Ring-2 admin action (`Plan -> Execute`), accepting `Ok` or `Accepted`.
+/// Execute an online admin action (`PreviewPlan -> Execute`), accepting `Ok` or `Accepted`.
 fn admin_plan_exec(sock: &Path, action: PlanAction) -> Result<()> {
     match ipc::plan_and_execute(sock, action.clone(), ConfirmFlags::default())
         .with_context(|| format!("{action:?} plan+exec"))?

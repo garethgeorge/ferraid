@@ -28,13 +28,13 @@ use ferraid_proto::status::ArrayStatus;
 
 use crate::datapath::io::metered_dev::GuestVdevTelemetry;
 
-/// Per-subscriber bounded frame queue capacity (Design 02 §4.1).
+/// Per-subscriber bounded frame queue capacity.
 pub const SUBSCRIBER_QUEUE_CAP: usize = 64;
 
 /// `Status` / `Events` / `Heartbeat` are computed inline in the service loop
 /// (no IO, never spawned); the timeout only covers mailbox/scheduling slack.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`Plan`/`Execute` replies each
+/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`PreviewPlan`/`Execute` replies each
 /// cost at most a bounded amount of metadata IO (a mirrored-config commit; for
 /// `Replace`/`Reattach` also formatting the spare's intent log and anchor).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -162,7 +162,7 @@ struct SubQueueInner {
     closed: bool,
 }
 
-/// Bounded per-subscriber outbound frame queue (`CAP = 64`, Design 02 §4.1).
+/// Bounded per-subscriber outbound frame queue (`CAP = 64`).
 ///
 /// Producers (`CoordState`) push frames without ever blocking. If a subscriber
 /// falls behind and fills `cap`, oldest queued delta frames (`MetricsTick` /
@@ -391,25 +391,22 @@ pub enum CoordMsg {
         action: JobAction,
         done: mpsc::Sender<Result<(), CoordRpcError>>,
     },
-    /// Online pool rename (`ConfigMirror` commit + optional symlink rotation).
-    PoolRename {
-        new_name: String,
-        done: mpsc::Sender<Result<(), String>>,
-    },
     /// Online member rename (`ConfigMirror` commit + optional symlink update).
     DiskRename {
         disk: String,
         new_name: String,
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Phase 1 of two-step `ActionPlan -> Execute` guard for Ring-2 actions.
-    Plan {
+    /// Stateless preview (`ActionPlan`) for an online mutation.
+    PreviewPlan {
         action: PlanAction,
         done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
     },
-    /// Phase 2 of two-step `ActionPlan -> Execute` guard for Ring-2 actions.
+    /// Compare-and-swap execution for an online mutation.
     Execute {
-        plan_token: String,
+        action: PlanAction,
+        expected_fingerprint: String,
+        expected_seqno: u64,
         confirm: ConfirmFlags,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     },
@@ -601,13 +598,6 @@ impl CoordHandle {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Rename the live pool online.
-    pub fn pool_rename(&self, new_name: String) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::PoolRename { new_name, done: tx });
-        recv_reply(&rx, ADMIN_TIMEOUT, "pool_rename")
-    }
-
     /// Rename a member disk online.
     pub fn disk_rename(&self, disk: String, new_name: String) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -619,23 +609,30 @@ impl CoordHandle {
         recv_reply(&rx, ADMIN_TIMEOUT, "disk_rename")
     }
 
-    /// Phase 1 (`Plan`) for a Ring-2 online action.
-    pub fn plan_rpc(&self, action: PlanAction) -> Result<Result<ActionPlan, CoordRpcError>> {
+    /// Stateless preview (`PreviewPlan`) for an online action.
+    pub fn preview_plan_rpc(
+        &self,
+        action: PlanAction,
+    ) -> Result<Result<ActionPlan, CoordRpcError>> {
         let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Plan { action, done: tx });
+        self.send(CoordMsg::PreviewPlan { action, done: tx });
         rx.recv_timeout(ADMIN_TIMEOUT)
-            .context("coordinator did not answer plan")
+            .context("coordinator did not answer preview_plan")
     }
 
-    /// Phase 2 (`Execute`) for a Ring-2 online action.
+    /// Compare-and-swap execution (`Execute`) for an online action.
     pub fn execute_rpc(
         &self,
-        plan_token: String,
+        action: PlanAction,
+        expected_fingerprint: String,
+        expected_seqno: u64,
         confirm: ConfirmFlags,
     ) -> Result<Result<ExecuteOutcome, CoordRpcError>> {
         let (tx, rx) = mpsc::channel();
         self.send(CoordMsg::Execute {
-            plan_token,
+            action,
+            expected_fingerprint,
+            expected_seqno,
             confirm,
             done: tx,
         });

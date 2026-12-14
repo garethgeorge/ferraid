@@ -1,7 +1,0 @@
-[Unit]
-Description=Ferraid stateless Ring-3 admin helper
-Requires=ferraid-admin.socket
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/ferraid internal admin-helper --idle-timeout 30s

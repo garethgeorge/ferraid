@@ -1,19 +1,16 @@
-//! Production per-pool worker lifecycle (`PoolService`), Ring-3 socket-activated
-//! `admin-helper`, `udev-link` helper, unified pool target resolution, and
-//! exit-code classification (Design 02 §2.1–§2.5, §3.2, §7.2).
+//! Per-pool worker lifecycle (`PoolService`), `udev-link` helper, unified pool
+//! target resolution, and structured CLI exit-code classification.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::{FromRawFd, RawFd};
-use std::os::unix::net::UnixListener;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
@@ -22,17 +19,15 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigEnvelope, read_best};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
 use ferraid_core::meta::{ArrayMeta, Guid, MetadataMode, ParityScheme};
 use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
 use ferraid_proto::rpc::{
-    ConfirmFlags, ConflictReason, PROTOCOL_VERSION, PlanAction, RpcErrorCode, RpcRequest,
-    RpcResponse, ScannedDevice, ScannedPool, StopPhaseKind, StreamFrame, SystemScanResult,
-    VdevMount,
+    ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StopPhaseKind,
+    StreamFrame, VdevMount,
 };
 
 use crate::control::ipc::{self, HandlerAction, IpcHandler};
-use crate::control::peer_auth::{GroupPolicy, PeerAuth, PeerRole};
+use crate::control::peer_auth::{GroupPolicy, PeerAuth};
 use crate::datapath::coordinator::{
     self, CoordHandle, CoordRpcError, ExecuteOutcome, StartOptions, SubscriberQueue,
     SubscriberRegistration,
@@ -43,24 +38,18 @@ use crate::storage::discovery::identity_bind::BindPolicy;
 use crate::storage::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
 use crate::storage::host_config::{host_pools_dir, scan_host_configs, store_for_pool};
 use crate::storage::member_format::geometry_from_anchor;
-use crate::storage::planner::{
-    PlanCache, PlanValidationError, derive_offline_plan, fingerprint_paths, probe_device,
-};
-use crate::storage::pool_admin::{self, AddOptions, RemoveOptions};
-use crate::storage::pool_create::{
-    self, CreateOptions, DataInitMode, resolve_mirror_on_data_path, try_read_gpt_any_lbs,
-};
+use crate::storage::pool_create::{resolve_mirror_on_data_path, try_read_gpt_any_lbs};
 use crate::storage::pool_lock::{
     BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity, NOTIFY_SOCKET_ENV,
-    POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta, admin_sock_path,
-    consume_boot_start_hints, meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path,
-    read_ublk_table, remove_boot_start_hints, remove_pool_symlinks, remove_runtime_meta,
-    remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify, sd_notify_ready,
-    sd_notify_status, sd_notify_watchdog, start_opts_json_path, stat_dev_identity, ublk_json_path,
+    POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta, consume_boot_start_hints,
+    meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path, read_ublk_table,
+    remove_boot_start_hints, remove_pool_symlinks, remove_runtime_meta, remove_ublk_table,
+    resolve_run_dir, scan_runtime_pools, sd_notify, sd_notify_ready, sd_notify_status,
+    sd_notify_watchdog, start_opts_json_path, stat_dev_identity, ublk_json_path,
     validate_safe_name, write_boot_start_hints, write_runtime_meta, write_ublk_table,
 };
 
-// ---- Structured CLI exit codes (Design 02 §7.2) -----------------------------
+// ---- Structured CLI exit codes ---------------------------------------------
 
 /// Exit code `0`: healthy / success.
 pub const EXIT_OK: u8 = 0;
@@ -68,12 +57,12 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERR: u8 = 1;
 /// Exit code `2`: needs operator attention (`status`).
 pub const EXIT_ATTENTION: u8 = 2;
-/// Exit code `3`: busy / conflict (mounted vdevs, flock held, stale/expired
-/// plan, unimported foreign pool, unverified nonraid R/W).
+/// Exit code `3`: busy / conflict (mounted vdevs, flock held, stale plan,
+/// unimported foreign pool, unverified nonraid R/W).
 pub const EXIT_CONFLICT: u8 = 3;
 
-/// Typed CLI error carrying an exact Doc 2 §7.2 exit code and optional
-/// structured [`ConflictReason`].
+/// Typed CLI error carrying an exact exit code and optional structured
+/// [`ConflictReason`].
 #[derive(Debug, Clone)]
 pub struct CliExitError {
     pub code: u8,
@@ -128,9 +117,9 @@ impl fmt::Display for CliExitError {
 
 impl std::error::Error for CliExitError {}
 
-/// Classify any [`anyhow::Error`] into `(exit_code, already_printed)` honoring
-/// Doc 2 §7.2 (`3` for `PoolLockedError`, flock contention, mounted vdevs,
-/// stale/expired plans, unimported foreign pools, and unverified nonraid R/W).
+/// Classify any [`anyhow::Error`] into `(exit_code, already_printed)` (`3` for
+/// `PoolLockedError`, flock contention, mounted vdevs, stale plans, unimported
+/// foreign pools, and unverified nonraid R/W).
 pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
     if let Some(exit) = err.downcast_ref::<CliExitError>() {
         return (exit.code, exit.already_printed);
@@ -148,7 +137,6 @@ pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
         || lower.contains("foreign pool")
         || lower.contains("foreign (not imported)")
         || lower.contains("unverified nonraid")
-        || lower.contains("plan has expired")
         || lower.contains("stale plan")
     {
         return (EXIT_CONFLICT, false);
@@ -156,7 +144,7 @@ pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
     (EXIT_ERR, false)
 }
 
-// ---- Signal handling (shared by PoolService and admin-helper) ---------------
+// ---- Signal handling -------------------------------------------------------
 
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
 const FORCE_QUIT_AFTER: usize = 3;
@@ -193,10 +181,10 @@ fn install_signal_handlers() {
     }
 }
 
-// ---- Unified Pool Discovery & Target Resolution (Design 02 §2.2, §7) --------
+// ---- Unified Pool Discovery & Target Resolution ----------------------------
 
 /// Combined live / stopped / foreign pool descriptor used by CLI target
-/// resolution, `status --all`, `pool list`, `tui`, and `admin-helper`.
+/// resolution, `status --all`, `pool list`, and `tui`.
 #[derive(Debug, Clone)]
 pub struct KnownPool {
     pub pool_guid: Guid,
@@ -221,8 +209,8 @@ pub fn socket_answers_ping(sock: &Path) -> bool {
 }
 
 /// Discover all local pools (live `<run_dir>/pools/*/meta.json` + local stopped
-/// `<var_dir>/pools/*/config.json`), merged by `pool_guid`. Strictly Ring-1
-/// read-only (zero block-device IO).
+/// `<var_dir>/pools/*/config.json`), merged by `pool_guid`. Strictly read-only
+/// (zero block-device IO).
 pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> Vec<KnownPool> {
     let mut by_guid: BTreeMap<Guid, KnownPool> = BTreeMap::new();
     let host_base = host_pools_dir(host_config_dir);
@@ -462,7 +450,7 @@ pub fn discover_all_pools(
     Ok(list)
 }
 
-/// Pure target matcher (Doc 2 §7):
+/// Pure pool target matcher:
 /// - Exact `pool_name` match OR exact full GUID hex OR unique `>= 4`-char hex
 ///   GUID prefix.
 /// - Single-pool auto-selection when `query.is_none()` ONLY if
@@ -658,111 +646,6 @@ fn probe_devices_readonly(devices: &[PathBuf]) -> Option<(Guid, ArrayMeta)> {
     best.map(|(g, _, m)| (g, m))
 }
 
-/// Strictly read-only anchor/config probe for Ring-3 `PlanAction::DiskWipe`:
-/// returns `(seqno, Some(pool_guid), 0)` when every anchored target device
-/// belongs to a single pool, or `(0, None, 0)` if no ferraid anchors exist or
-/// multiple pools are mixed.
-fn probe_wipe_pool_context(
-    devices: &[String],
-    host_config_dir: Option<&Path>,
-) -> (u64, Option<Guid>, u64) {
-    let mut matched_guid: Option<Guid> = None;
-    let mut best_seqno: u64 = 0;
-
-    let mut record = |guid: Guid, seqno: u64| -> bool {
-        if let Some(prev) = matched_guid {
-            if prev != guid {
-                return false;
-            }
-        } else {
-            matched_guid = Some(guid);
-        }
-        best_seqno = best_seqno.max(seqno);
-        true
-    };
-
-    for raw in devices {
-        let Ok(canon) = std::fs::canonicalize(raw) else {
-            continue;
-        };
-        let Ok(file) = File::open(&canon) else {
-            continue;
-        };
-        let Ok(md) = file.metadata() else {
-            continue;
-        };
-        let is_block = md.file_type().is_block_device();
-        if !is_block && !md.file_type().is_file() {
-            continue;
-        }
-        let Ok(geo) = backing_geometry(&file) else {
-            continue;
-        };
-        let Ok(fdev) = FileDev::open(&canon, false) else {
-            continue;
-        };
-
-        // Direct anchor (v1 TailAll or v2 dedicated Partition 2).
-        if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev)) {
-            let seq = geometry_from_anchor(geo.size_bytes, &anchor)
-                .ok()
-                .and_then(|geom| {
-                    smol::block_on(read_best(&fdev, &geom, Some(&anchor.array_guid)))
-                        .ok()
-                        .flatten()
-                })
-                .map(|doc| doc.seqno)
-                .unwrap_or(0);
-            if !record(anchor.array_guid, seq) {
-                return (0, None, 0);
-            }
-            continue;
-        }
-
-        // Whole-disk GPT containing Partition 2.
-        let lbs = 1u64 << geo.logical_bs_shift;
-        if let Some(gpt) = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block) {
-            for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-                let p2_start = p2.start_bytes(gpt.logical_bs);
-                let p2_len = p2.len_bytes(gpt.logical_bs);
-                if p2_start.saturating_add(p2_len) > fdev.len_bytes() {
-                    continue;
-                }
-                if let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
-                    && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
-                {
-                    let seq = geometry_from_anchor(p2_len, &anchor)
-                        .ok()
-                        .and_then(|geom| {
-                            smol::block_on(read_best(&win, &geom, Some(&anchor.array_guid)))
-                                .ok()
-                                .flatten()
-                        })
-                        .map(|doc| doc.seqno)
-                        .unwrap_or(0);
-                    if !record(anchor.array_guid, seq) {
-                        return (0, None, 0);
-                    }
-                }
-            }
-        }
-    }
-
-    let Some(guid) = matched_guid else {
-        return (0, None, 0);
-    };
-    if best_seqno == 0 {
-        let host_base = host_pools_dir(host_config_dir);
-        if let Some((_, env)) = scan_host_configs(&host_base)
-            .into_iter()
-            .find(|(_, env)| env.meta.array_guid == guid)
-        {
-            best_seqno = env.seqno;
-        }
-    }
-    (best_seqno, Some(guid), 0)
-}
-
 /// Verify that every probed member path still resolves to the exact
 /// `(is_block, st_rdev, st_dev, st_ino)` captured under `member_probe`
 /// immediately before `coordinator::spawn_with_options`.
@@ -902,8 +785,8 @@ fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
 
 /// Process-local lock serializing [`PoolIpcHandler::refresh_runtime_files`]
 /// across concurrent `smol::unblock` IPC worker threads so read-modify-write
-/// updates to `meta.json` and `ublk.json` never interleave or clobber a newer
-/// online rename with a stale snapshot.
+/// updates to `ublk.json` never interleave or clobber a newer online disk
+/// rename with a stale snapshot.
 static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 struct PoolIpcHandler {
@@ -912,9 +795,7 @@ struct PoolIpcHandler {
     stopping: Arc<AtomicBool>,
     stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
     next_sub_id: AtomicU64,
-    meta_path: PathBuf,
     ublk_path: PathBuf,
-    runtime_meta: Arc<Mutex<RuntimeMeta>>,
 }
 
 impl PoolIpcHandler {
@@ -930,31 +811,17 @@ impl PoolIpcHandler {
         streams.lock().unwrap().clear();
     }
 
-    /// Synchronize atomic runtime files (`meta.json` pool name + `ublk.json`
-    /// member names) after any online `Execute` mutation so
-    /// `ferraid internal udev-link` and discovery reflect online renames
-    /// immediately.
+    /// Synchronize `ublk.json` member names after any online `Execute` mutation
+    /// so `ferraid internal udev-link` reflects online disk renames immediately.
     ///
     /// Serialized by [`RUNTIME_FILES_LOCK`] acquired BEFORE querying
     /// `self.coord.status_info()` so concurrent online mutations always write
-    /// monotonically fresh `meta.json` and `ublk.json` contents.
+    /// monotonically fresh `ublk.json` contents.
     fn refresh_runtime_files(&self) {
         let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(info) = self.coord.status_info() else {
             return;
         };
-        {
-            let mut guard = self.runtime_meta.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.pool_name != info.status.array_name {
-                guard.pool_name = info.status.array_name.clone();
-                if let Err(e) = write_runtime_meta(&self.meta_path, &guard) {
-                    log::warn!(
-                        "failed to update {} after online pool rename: {e:#}",
-                        self.meta_path.display()
-                    );
-                }
-            }
-        }
         if let Ok(Some(mut table)) = read_ublk_table(&self.ublk_path) {
             let mut changed = false;
             for entry in &mut table.devices {
@@ -1067,7 +934,7 @@ impl IpcHandler for PoolIpcHandler {
                     message: format!("{e:#}"),
                 }),
             },
-            RpcRequest::Plan { action } => match self.coord.plan_rpc(action) {
+            RpcRequest::PreviewPlan { action } => match self.coord.preview_plan_rpc(action) {
                 Ok(Ok(plan)) => HandlerAction::Reply(RpcResponse::Plan(plan)),
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
@@ -1076,9 +943,14 @@ impl IpcHandler for PoolIpcHandler {
                 }),
             },
             RpcRequest::Execute {
-                plan_token,
+                action,
+                expected_fingerprint,
+                expected_seqno,
                 confirm,
-            } => match self.coord.execute_rpc(plan_token, confirm) {
+            } => match self
+                .coord
+                .execute_rpc(action, expected_fingerprint, expected_seqno, confirm)
+            {
                 Ok(Ok(ExecuteOutcome::Ok)) => {
                     self.refresh_runtime_files();
                     HandlerAction::Reply(RpcResponse::Ok)
@@ -1093,12 +965,6 @@ impl IpcHandler for PoolIpcHandler {
                     message: format!("{e:#}"),
                 }),
             },
-            RpcRequest::ScanSystem | RpcRequest::StartPool { .. } => {
-                HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: "Ring-3 host operations are only supported on admin.sock".into(),
-                })
-            }
         }
     }
 
@@ -1107,7 +973,7 @@ impl IpcHandler for PoolIpcHandler {
     }
 }
 
-/// Meaningful systemd watchdog thread (`ferraid-watchdog`, Design 02 §2.3).
+/// Meaningful systemd watchdog thread (`ferraid-watchdog`).
 ///
 /// Rather than blindly ticking, this thread wakes every `interval`
 /// (`$WATCHDOG_USEC / 3`, clamped to `100ms..=10s`), submits a lightweight
@@ -1254,8 +1120,7 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
 }
 
 /// Merge one-shot `start_opts.json` boot hints (written by non-foreground
-/// `ferraid up` or Ring-3 `StartPool`) into `cfg`, removing the hint file
-/// atomically.
+/// `ferraid up`) into `cfg`, removing the hint file atomically.
 fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfig) -> Result<bool> {
     let hint_path = start_opts_json_path(run_dir, guid);
     let Some(hint) = consume_boot_start_hints(&hint_path)? else {
@@ -1298,7 +1163,7 @@ pub enum RecoveryProgressTick {
 }
 
 /// Shared runtime runner powering both `ferraid serve <pool>` and
-/// `ferraid up <pool> --foreground` (Design 02 §2.1–§2.5).
+/// `ferraid up <pool> --foreground`.
 pub struct PoolService;
 
 impl PoolService {
@@ -1693,7 +1558,6 @@ impl PoolService {
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let shared_rmeta = Arc::new(Mutex::new(rmeta));
 
         let server = match ipc::serve_v2(
             &sock_path,
@@ -1704,9 +1568,7 @@ impl PoolService {
                 stopping: stopping.clone(),
                 stop_streams: stop_streams.clone(),
                 next_sub_id: AtomicU64::new(0),
-                meta_path: meta_path.clone(),
                 ublk_path: ublk_path.clone(),
-                runtime_meta: shared_rmeta.clone(),
             },
         ) {
             Ok(s) => s,
@@ -2078,7 +1940,7 @@ pub enum DownOutcome {
 
 /// Mount-aware phased stop of a running pool, plus `--force` cleanup of
 /// orphaned quiesced `ublk.json` devices after a crash loop when no worker is
-/// running (Design 02 §2.4–§2.5).
+/// running.
 #[allow(clippy::too_many_arguments)]
 pub fn down_pool<F>(
     pool: &str,
@@ -2097,8 +1959,8 @@ where
     let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
 
     if !target.is_live {
-        // Crash-loop cleanup path (Design 02 §2.4): tear down orphaned quiesced
-        // ublk devices recorded in `ublk.json` when `--force` is given.
+        // Crash-loop cleanup path: tear down orphaned quiesced ublk devices
+        // recorded in `ublk.json` when `--force` is given.
         let ublk_path = ublk_json_path(&run_dir, target.pool_guid);
         if force && let Ok(Some(table)) = read_ublk_table(&ublk_path) {
             let deleted = array_target::force_delete_quiesced_vdevs(&table);
@@ -2151,7 +2013,7 @@ where
     }
 }
 
-// ---- `ferraid internal udev-link` (Design 02 §2.5) --------------------------
+// ---- `ferraid internal udev-link` ------------------------------------------
 
 /// Pure read-only lookup (zero block-device IO): inspect
 /// `<run_dir>/pools/*/ublk.json` and `meta.json` to map `ublkbN` (or
@@ -2194,773 +2056,6 @@ pub fn cmd_udev_link(devname: &str, run_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-// ---- `ferraid internal admin-helper` (Design 02 §3.2) -----------------------
-
-/// Configuration for [`run_admin_helper`].
-#[derive(Debug, Clone)]
-pub struct AdminHelperConfig {
-    pub idle_timeout: Duration,
-    pub run_dir: Option<PathBuf>,
-    pub host_config_dir: Option<PathBuf>,
-    pub scan_dir: Option<PathBuf>,
-    pub policy: Option<GroupPolicy>,
-}
-
-impl Default for AdminHelperConfig {
-    fn default() -> Self {
-        Self {
-            idle_timeout: Duration::from_secs(30),
-            run_dir: None,
-            host_config_dir: None,
-            scan_dir: None,
-            policy: None,
-        }
-    }
-}
-
-struct InFlightGuard(Arc<AtomicUsize>);
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct AdminHelperHandler {
-    run_dir: PathBuf,
-    host_config_dir: Option<PathBuf>,
-    scan_dir: Option<PathBuf>,
-    plan_cache: Arc<Mutex<PlanCache>>,
-    last_activity: Arc<Mutex<Instant>>,
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl AdminHelperHandler {
-    fn touch(&self) {
-        *self.last_activity.lock().unwrap() = Instant::now();
-    }
-
-    fn resolve_plan_context(&self, action: &PlanAction) -> (u64, Option<Guid>, u64) {
-        if let PlanAction::DiskWipe { devices } = action {
-            // Probe target device anchors read-only so `derive_offline_plan`
-            // binds `required_confirmations.confirm_pool` to the real owning
-            // pool GUID (matching `execute_offline_action` and `ferraid-web`).
-            return probe_wipe_pool_context(devices, self.host_config_dir.as_deref());
-        }
-        let pool_ref = match action {
-            PlanAction::PoolImport { pool_or_guid, .. } => Some(pool_or_guid.as_str()),
-            PlanAction::PoolRecover { pool }
-            | PlanAction::DiskAdd { pool, .. }
-            | PlanAction::DiskRemove { pool, .. }
-            | PlanAction::DiskRebind { pool, .. }
-            | PlanAction::NonraidConvert { pool } => Some(pool.as_str()),
-            _ => None,
-        };
-        let Some(q) = pool_ref else {
-            return (0, None, 0);
-        };
-        let pools = discover_all_pools(
-            &self.run_dir,
-            self.host_config_dir.as_deref(),
-            self.scan_dir.as_deref(),
-            true,
-        )
-        .unwrap_or_default();
-        if let Ok(found) = match_pool_in_list(&pools, Some(q), false) {
-            let pcover = found
-                .meta
-                .as_ref()
-                .map(|m| {
-                    m.members
-                        .iter()
-                        .filter(|mm| mm.role == ferraid_core::meta::MemberRole::Data)
-                        .map(|mm| mm.effective_usable())
-                        .max()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            (found.config_seqno, Some(found.pool_guid), pcover)
-        } else {
-            (0, None, 0)
-        }
-    }
-
-    /// Refuse offline Ring-3 mutations if `pool` is currently running, acquire
-    /// `pool.lock` when the pool GUID is known, and resolve member paths when
-    /// an explicit `scan_dir` is configured.
-    fn guard_stopped_pool(
-        &self,
-        pool: &str,
-    ) -> Result<(Option<PoolLockGuard>, Vec<PathBuf>), Box<RpcResponse>> {
-        if pool_admin::pool_daemon_running_in(pool, &self.run_dir, &[]).is_some() {
-            return Err(Box::new(RpcResponse::Conflict(
-                ConflictReason::PoolLocked { holder_pid: None },
-            )));
-        }
-        let pools = discover_all_pools(
-            &self.run_dir,
-            self.host_config_dir.as_deref(),
-            self.scan_dir.as_deref(),
-            true,
-        )
-        .unwrap_or_default();
-        let Ok(found) = match_pool_in_list(&pools, Some(pool), false) else {
-            return Ok((None, Vec::new()));
-        };
-        if found.is_live {
-            return Err(Box::new(RpcResponse::Conflict(
-                ConflictReason::PoolLocked {
-                    holder_pid: found.runtime_meta.as_ref().map(|m| m.pid),
-                },
-            )));
-        }
-        let lock_path = pool_lock_path(&self.run_dir, found.pool_guid);
-        let lock = PoolLockGuard::acquire(Some(&lock_path), &[])
-            .map_err(|e| Box::new(map_offline_err(e)))?;
-        let member_paths = if self.scan_dir.is_some()
-            && found
-                .meta
-                .as_ref()
-                .is_none_or(|m| m.metadata_mode != MetadataMode::OffArray)
-        {
-            found.member_paths.values().map(PathBuf::from).collect()
-        } else {
-            Vec::new()
-        };
-        Ok((Some(lock), member_paths))
-    }
-
-    fn execute_offline_action(&self, action: PlanAction, confirm: ConfirmFlags) -> RpcResponse {
-        match action {
-            PlanAction::PoolCreate(spec) => {
-                let data: Vec<PathBuf> = spec.data.iter().map(PathBuf::from).collect();
-                let parity: Vec<PathBuf> = spec.parity.iter().map(PathBuf::from).collect();
-                let data_init = if confirm.adopt {
-                    DataInitMode::Adopt
-                } else if spec.raw {
-                    DataInitMode::Raw
-                } else {
-                    DataInitMode::Fresh
-                };
-                let opts = CreateOptions {
-                    metadata_mode: spec.metadata_mode,
-                    data_init,
-                    force: confirm.force,
-                    host_config_dir: self.host_config_dir.clone(),
-                    meta_dir: spec.meta_dir.map(PathBuf::from),
-                    config_mirrors: spec.config_backups.into_iter().map(PathBuf::from).collect(),
-                    ..Default::default()
-                };
-                let granule = spec.granule_size.unwrap_or(DEFAULT_GRANULE_SIZE);
-                let region = spec.region_size.unwrap_or(DEFAULT_REGION_SIZE);
-                match pool_create::format_pool_with_options(
-                    &spec.pool, &data, &parity, granule, region, &opts,
-                ) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::PoolImport {
-                pool_or_guid,
-                assume_clean,
-            } => match pool_admin::import_pool(
-                &pool_or_guid,
-                &[],
-                assume_clean,
-                self.host_config_dir.as_deref(),
-                &[],
-            ) {
-                Ok(_) => RpcResponse::Ok,
-                Err(e) => map_offline_err(e),
-            },
-            PlanAction::PoolRecover { pool } => {
-                let (_lock, members) = match self.guard_stopped_pool(&pool) {
-                    Ok(g) => g,
-                    Err(resp) => return *resp,
-                };
-                match pool_admin::recover_pool_offline(
-                    &pool,
-                    &members,
-                    self.host_config_dir.as_deref(),
-                ) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::DiskAdd {
-                pool,
-                devices,
-                zeroed_slot,
-            } => {
-                if zeroed_slot.is_some() {
-                    return RpcResponse::Error {
-                        code: RpcErrorCode::InvalidState,
-                        message: "nonraid-compat --zeroed --slot implementation pending Doc 3"
-                            .into(),
-                    };
-                }
-                let (_lock, members) = match self.guard_stopped_pool(&pool) {
-                    Ok(g) => g,
-                    Err(resp) => return *resp,
-                };
-                let data: Vec<PathBuf> = devices.into_iter().map(PathBuf::from).collect();
-                let opts = AddOptions {
-                    data_init: if confirm.adopt {
-                        DataInitMode::Adopt
-                    } else {
-                        DataInitMode::Fresh
-                    },
-                    force: confirm.force,
-                    host_config_dir: self.host_config_dir.clone(),
-                    meta_dir: None,
-                };
-                match pool_admin::add_data_disks_with_options(&pool, &members, &data, &opts) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::DiskRemove { pool, disk, wipe } => {
-                let (_lock, members) = match self.guard_stopped_pool(&pool) {
-                    Ok(g) => g,
-                    Err(resp) => return *resp,
-                };
-                let opts = RemoveOptions {
-                    host_config_dir: self.host_config_dir.clone(),
-                    meta_dir: None,
-                };
-                match pool_admin::remove_disk_with_wipe(&pool, &members, &disk, wipe, &opts) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::DiskWipe { devices } => {
-                let Some(ref confirm_pool) = confirm.confirm_pool else {
-                    return RpcResponse::Error {
-                        code: RpcErrorCode::InvalidRequest,
-                        message:
-                            "confirmation required: pass --confirm-pool <pool-or-guid> for disk wipe"
-                                .into(),
-                    };
-                };
-                let paths: Vec<PathBuf> = devices.into_iter().map(PathBuf::from).collect();
-                match pool_admin::wipe_devices_for_pool(
-                    &paths,
-                    confirm_pool,
-                    self.host_config_dir.as_deref(),
-                    Some(&self.run_dir),
-                ) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::DiskRebind { pool, disk, dev } => {
-                let (_lock, members) = match self.guard_stopped_pool(&pool) {
-                    Ok(g) => g,
-                    Err(resp) => return *resp,
-                };
-                let maps = vec![(disk, PathBuf::from(dev))];
-                match pool_admin::rebind_disks_with_devices(
-                    &pool,
-                    &members,
-                    &maps,
-                    self.host_config_dir.as_deref(),
-                    confirm.force,
-                ) {
-                    Ok(_) => RpcResponse::Ok,
-                    Err(e) => map_offline_err(e),
-                }
-            }
-            PlanAction::NonraidImport(_) | PlanAction::NonraidConvert { .. } => {
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidState,
-                    message: "nonraid-compat runtime implementation pending Doc 3".into(),
-                }
-            }
-            _ => RpcResponse::Error {
-                code: RpcErrorCode::InvalidRequest,
-                message: "online Ring-2 actions must execute on pool.sock".into(),
-            },
-        }
-    }
-
-    fn scan_system(&self) -> SystemScanResult {
-        let pools = discover_all_pools(
-            &self.run_dir,
-            self.host_config_dir.as_deref(),
-            self.scan_dir.as_deref(),
-            true,
-        )
-        .unwrap_or_default();
-
-        let scanned_pools: Vec<ScannedPool> = pools
-            .iter()
-            .map(|p| {
-                let (metadata_mode, parity_scheme, member_count) = p
-                    .meta
-                    .as_ref()
-                    .map(|m| (m.metadata_mode, m.parity_scheme, m.members.len()))
-                    .unwrap_or((
-                        MetadataMode::ParityMeta,
-                        ParityScheme::Native,
-                        p.raw_anchor_count,
-                    ));
-                ScannedPool {
-                    pool_name: p.pool_name.clone(),
-                    pool_guid: p.pool_guid,
-                    config_seqno: p.config_seqno,
-                    metadata_mode,
-                    parity_scheme,
-                    local: p.locality == PoolLocality::Local,
-                    member_count,
-                    found_members: p.member_paths.len().max(p.raw_anchor_count),
-                }
-            })
-            .collect();
-
-        let mut scanned_devices = Vec::new();
-        let dev_dir = self
-            .scan_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(discovery::DEFAULT_SCAN_DIR));
-        if let Ok(rd) = std::fs::read_dir(&dev_dir) {
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for p in entries {
-                let probed = probe_device(&p);
-                if probed.exists && probed.len_bytes > 0 {
-                    let in_use = !probed.mounts.is_empty() || !probed.holders.is_empty();
-                    scanned_devices.push(ScannedDevice {
-                        path: probed.display_path,
-                        size_bytes: probed.len_bytes,
-                        model: None,
-                        serial: None,
-                        signatures: probed.signatures,
-                        in_use,
-                    });
-                }
-            }
-        }
-
-        SystemScanResult {
-            pools: scanned_pools,
-            devices: scanned_devices,
-        }
-    }
-}
-
-fn map_offline_err(err: anyhow::Error) -> RpcResponse {
-    if let Some(locked) = err.downcast_ref::<PoolLockedError>() {
-        return RpcResponse::Conflict(ConflictReason::PoolLocked {
-            holder_pid: locked.holder_pid,
-        });
-    }
-    let (code, _) = classify_error_exit(&err);
-    if code == EXIT_CONFLICT {
-        return RpcResponse::Conflict(ConflictReason::PoolLocked { holder_pid: None });
-    }
-    RpcResponse::Error {
-        code: RpcErrorCode::InvalidState,
-        message: format!("{err:#}"),
-    }
-}
-
-impl IpcHandler for AdminHelperHandler {
-    fn handle(&self, peer: PeerAuth, req: RpcRequest) -> HandlerAction {
-        let _guard = InFlightGuard(Arc::clone(&self.in_flight));
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        self.touch();
-
-        if peer.role != PeerRole::Admin {
-            return HandlerAction::Reply(RpcResponse::Error {
-                code: RpcErrorCode::PermissionDenied,
-                message: "admin.sock requires Ring-3 Admin privileges (root or ferraid group)"
-                    .into(),
-            });
-        }
-
-        match req {
-            RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
-            RpcRequest::ScanSystem => {
-                HandlerAction::Reply(RpcResponse::SystemScan(self.scan_system()))
-            }
-            RpcRequest::Plan { action } => {
-                if action.is_online() {
-                    return HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::InvalidRequest,
-                        message: "online Ring-2 actions must be planned on pool.sock".into(),
-                    });
-                }
-                let (seqno, guid, pcover) = self.resolve_plan_context(&action);
-                match derive_offline_plan(&action, seqno, guid, pcover) {
-                    Ok(derived) => {
-                        let plan = self.plan_cache.lock().unwrap().insert(
-                            action,
-                            derived,
-                            seqno,
-                            Instant::now(),
-                        );
-                        HandlerAction::Reply(RpcResponse::Plan(plan))
-                    }
-                    Err(msg) => HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::InvalidRequest,
-                        message: msg,
-                    }),
-                }
-            }
-            RpcRequest::Execute {
-                plan_token,
-                confirm,
-            } => {
-                let peeked = {
-                    let cache = self.plan_cache.lock().unwrap();
-                    cache
-                        .peek(&plan_token)
-                        .map(|p| (p.action.clone(), p.target_paths.clone()))
-                };
-                let Some((action_preview, target_paths)) = peeked else {
-                    return HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::NotFound,
-                        message: "unknown or already-consumed plan_token".into(),
-                    });
-                };
-                let (seqno, guid, _) = self.resolve_plan_context(&action_preview);
-                let (_probed, current_fp) = fingerprint_paths(&target_paths, seqno, guid);
-                let validated = self.plan_cache.lock().unwrap().validate_and_take(
-                    &plan_token,
-                    &current_fp,
-                    &confirm,
-                    Instant::now(),
-                );
-                match validated {
-                    Ok(pending) => {
-                        HandlerAction::Reply(self.execute_offline_action(pending.action, confirm))
-                    }
-                    Err(PlanValidationError::NotFound) => {
-                        HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::NotFound,
-                            message: "unknown or already-consumed plan_token".into(),
-                        })
-                    }
-                    Err(PlanValidationError::Conflict(reason)) => {
-                        HandlerAction::Reply(RpcResponse::Conflict(reason))
-                    }
-                    Err(PlanValidationError::MissingConfirmation(msg)) => {
-                        HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::InvalidRequest,
-                            message: msg,
-                        })
-                    }
-                }
-            }
-            RpcRequest::StartPool {
-                pool,
-                allow_degraded,
-                read_only,
-            } => {
-                let all = discover_all_pools(
-                    &self.run_dir,
-                    self.host_config_dir.as_deref(),
-                    self.scan_dir.as_deref(),
-                    true,
-                )
-                .unwrap_or_default();
-                let target = match match_pool_in_list(&all, Some(&pool), false) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::NotFound,
-                            message: format!("{e:#}"),
-                        });
-                    }
-                };
-                if target.locality == PoolLocality::Foreign {
-                    return HandlerAction::Reply(RpcResponse::Conflict(
-                        ConflictReason::ForeignPoolNotImported {
-                            pool_guid: target.pool_guid,
-                        },
-                    ));
-                }
-                if target
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.parity_scheme == ParityScheme::NonraidPq)
-                    && !read_only
-                {
-                    return HandlerAction::Reply(RpcResponse::Conflict(
-                        ConflictReason::UnverifiedNonraidPool,
-                    ));
-                }
-                if target.is_live {
-                    return HandlerAction::Reply(RpcResponse::Conflict(
-                        ConflictReason::PoolLocked {
-                            holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
-                        },
-                    ));
-                }
-                let hints_path = match sync_boot_start_hints(
-                    &self.run_dir,
-                    target.pool_guid,
-                    BootStartHints {
-                        allow_degraded,
-                        read_only,
-                    },
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::Internal,
-                            message: format!("write boot start hints: {e:#}"),
-                        });
-                    }
-                };
-                let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
-                match Command::new("systemctl").args(["start", &unit]).status() {
-                    Ok(s) if s.success() => HandlerAction::Reply(RpcResponse::Ok),
-                    Ok(s) => {
-                        let _ = remove_boot_start_hints(&hints_path);
-                        HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::Internal,
-                            message: format!("systemctl start {unit} failed with {s}"),
-                        })
-                    }
-                    Err(e) => {
-                        let _ = remove_boot_start_hints(&hints_path);
-                        HandlerAction::Reply(RpcResponse::Error {
-                            code: RpcErrorCode::Internal,
-                            message: format!("failed to run systemctl start {unit}: {e}"),
-                        })
-                    }
-                }
-            }
-            _ => HandlerAction::Reply(RpcResponse::Error {
-                code: RpcErrorCode::InvalidRequest,
-                message: "operation not supported on admin.sock (use pool.sock for live pools)"
-                    .into(),
-            }),
-        }
-    }
-}
-
-const SD_LISTEN_FDS_START: RawFd = 3;
-const LISTEN_PID_ENV: &str = "LISTEN_PID";
-const LISTEN_FDS_ENV: &str = "LISTEN_FDS";
-const LISTEN_FDNAMES_ENV: &str = "LISTEN_FDNAMES";
-
-/// Verify that `fd` is an open listening `AF_UNIX` `SOCK_STREAM` socket and
-/// mark it `FD_CLOEXEC` so child processes (`systemctl start`) never inherit
-/// systemd's listening descriptor.
-fn validate_unix_stream_listener_fd(fd: RawFd) -> Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("fcntl(F_GETFD) on systemd activation fd {fd}"));
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("fcntl(F_SETFD, FD_CLOEXEC) on fd {fd}"));
-    }
-
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("fstat systemd activation fd {fd}"));
-    }
-    ensure!(
-        (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK,
-        "systemd activation fd {fd} is not a socket"
-    );
-
-    let mut domain: libc::c_int = 0;
-    let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_DOMAIN,
-            (&mut domain as *mut libc::c_int).cast(),
-            &mut optlen,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("getsockopt(SO_DOMAIN) on fd {fd}"));
-    }
-    ensure!(
-        domain == libc::AF_UNIX,
-        "systemd activation fd {fd} domain {domain} != AF_UNIX"
-    );
-
-    let mut sock_type: libc::c_int = 0;
-    optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&mut sock_type as *mut libc::c_int).cast(),
-            &mut optlen,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("getsockopt(SO_TYPE) on fd {fd}"));
-    }
-    ensure!(
-        sock_type == libc::SOCK_STREAM,
-        "systemd activation fd {fd} type {sock_type} != SOCK_STREAM"
-    );
-
-    let mut accepting: libc::c_int = 0;
-    optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ACCEPTCONN,
-            (&mut accepting as *mut libc::c_int).cast(),
-            &mut optlen,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("getsockopt(SO_ACCEPTCONN) on fd {fd}"));
-    }
-    ensure!(
-        accepting != 0,
-        "systemd activation fd {fd} is not a listening socket"
-    );
-    Ok(())
-}
-
-fn adopt_systemd_listener_from(
-    listen_pid: Option<&str>,
-    listen_fds: Option<&str>,
-    current_pid: u32,
-    start_fd: RawFd,
-) -> Result<Option<UnixListener>> {
-    let Some(pid_str) = listen_pid.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let Ok(pid) = pid_str.parse::<u32>() else {
-        return Ok(None);
-    };
-    if pid != current_pid {
-        return Ok(None);
-    }
-    let Some(fds_str) = listen_fds.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let fds = fds_str
-        .parse::<usize>()
-        .with_context(|| format!("invalid {LISTEN_FDS_ENV} value {fds_str:?}"))?;
-    if fds < 1 {
-        return Ok(None);
-    }
-
-    validate_unix_stream_listener_fd(start_fd)?;
-    for extra in 1..fds {
-        let efd = start_fd + extra as RawFd;
-        let flags = unsafe { libc::fcntl(efd, libc::F_GETFD) };
-        if flags >= 0 {
-            let _ = unsafe { libc::fcntl(efd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-        }
-    }
-    // Safety: `start_fd` was handed off to this exact PID by systemd and
-    // verified as a listening AF_UNIX SOCK_STREAM socket.
-    Ok(Some(unsafe { UnixListener::from_raw_fd(start_fd) }))
-}
-
-fn adopt_systemd_admin_listener() -> Result<Option<UnixListener>> {
-    let listen_pid = std::env::var(LISTEN_PID_ENV).ok();
-    let listen_fds = std::env::var(LISTEN_FDS_ENV).ok();
-    let adopted = adopt_systemd_listener_from(
-        listen_pid.as_deref(),
-        listen_fds.as_deref(),
-        std::process::id(),
-        SD_LISTEN_FDS_START,
-    )?;
-    if adopted.is_some() {
-        // Clear systemd socket-activation variables before spawning reactor
-        // threads or child processes (`systemctl start`).
-        // Safety: invoked during single-threaded `admin-helper` startup before
-        // any threads are spawned.
-        unsafe {
-            std::env::remove_var(LISTEN_PID_ENV);
-            std::env::remove_var(LISTEN_FDS_ENV);
-            std::env::remove_var(LISTEN_FDNAMES_ENV);
-        }
-    }
-    Ok(adopted)
-}
-
-/// Run the optional stateless Ring-3 `admin-helper` socket server on
-/// `<run_dir>/admin.sock` (or an inherited systemd `LISTEN_FDS` socket fd 3
-/// without re-binding or unlinking it on exit), exiting cleanly after
-/// `cfg.idle_timeout` with zero active clients and zero unexpired plans
-/// (Design 02 §3.2).
-pub fn run_admin_helper(cfg: AdminHelperConfig) -> Result<()> {
-    let activated = adopt_systemd_admin_listener()?;
-    run_admin_helper_inner(cfg, activated)
-}
-
-fn run_admin_helper_inner(
-    cfg: AdminHelperConfig,
-    activated_listener: Option<UnixListener>,
-) -> Result<()> {
-    let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
-    let sock_path = admin_sock_path(&run_dir);
-    let policy = cfg.policy.unwrap_or_else(GroupPolicy::from_system);
-    let plan_cache = Arc::new(Mutex::new(PlanCache::new()));
-    let last_activity = Arc::new(Mutex::new(Instant::now()));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-
-    let handler = AdminHelperHandler {
-        run_dir,
-        host_config_dir: cfg.host_config_dir,
-        scan_dir: cfg.scan_dir,
-        plan_cache: Arc::clone(&plan_cache),
-        last_activity: Arc::clone(&last_activity),
-        in_flight: Arc::clone(&in_flight),
-    };
-
-    let server = if let Some(listener) = activated_listener {
-        log::info!("admin-helper adopted systemd socket-activation listener");
-        ipc::serve_v2_listener(listener, policy, false, handler)?
-    } else {
-        let srv = ipc::serve_v2(&sock_path, policy, handler)?;
-        // Tighten admin.sock permissions to 0660 per Design 02 §2.2 & §3.2.
-        if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660))
-        {
-            log::warn!("could not chmod 0660 {}: {e}", sock_path.display());
-        }
-        srv
-    };
-
-    reset_signal_counter();
-    install_signal_handlers();
-
-    loop {
-        if signalled() {
-            break;
-        }
-        let active = in_flight.load(Ordering::Acquire);
-        let has_plans = !plan_cache.lock().unwrap().is_empty();
-        let idle = last_activity.lock().unwrap().elapsed();
-        let plans_all_expired =
-            idle >= Duration::from_secs(crate::storage::planner::DEFAULT_PLAN_TTL_SECS);
-        if active == 0 && (!has_plans || plans_all_expired) && idle >= cfg.idle_timeout {
-            log::info!(
-                "admin-helper idle timeout ({:?}) reached with 0 active clients & 0 active plans; exiting",
-                cfg.idle_timeout
-            );
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    server.shutdown()?;
-    Ok(())
-}
-
 /// Helper for unit tests and CLI: return `<run_dir>/pools/<guid>` path.
 pub fn pool_runtime_dir_for(run_dir: &Path, guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, guid)
@@ -2969,9 +2064,13 @@ pub fn pool_runtime_dir_for(run_dir: &Path, guid: Guid) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::peer_auth::PeerPersona;
+    use crate::storage::pool_admin;
+    use crate::storage::pool_create::{self, CreateOptions, DataInitMode};
     use crate::storage::pool_lock::{
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
     };
+    use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
     use std::sync::atomic::AtomicU64;
 
     struct TmpDir(PathBuf);
@@ -3113,71 +2212,6 @@ mod tests {
     }
 
     #[test]
-    fn admin_helper_handles_ping_scan_plan_and_exits_on_idle_timeout() {
-        let dir = TmpDir::new("admin_helper");
-        let run_dir = dir.path().join("run");
-        let var_dir = dir.path().join("var");
-        let scan_dir = dir.path().join("scan");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        std::fs::create_dir_all(&var_dir).unwrap();
-        std::fs::create_dir_all(&scan_dir).unwrap();
-
-        // Use a custom GroupPolicy that authorizes current uid/gid as Admin.
-        let cur_gid = unsafe { libc::getegid() };
-        let policy = GroupPolicy {
-            admin_gid: Some(cur_gid),
-            mon_gid: None,
-        };
-        let cfg = AdminHelperConfig {
-            idle_timeout: Duration::from_millis(300),
-            run_dir: Some(run_dir.clone()),
-            host_config_dir: Some(var_dir),
-            scan_dir: Some(scan_dir),
-            policy: Some(policy),
-        };
-        let sock = admin_sock_path(&run_dir);
-        let handle = std::thread::spawn(move || run_admin_helper(cfg));
-
-        // Wait for admin.sock to appear.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !sock.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(sock.exists(), "admin.sock should bind");
-
-        // Ping works.
-        assert!(matches!(
-            ipc::request(&sock, &RpcRequest::Ping).unwrap(),
-            RpcResponse::Pong
-        ));
-        // ScanSystem works.
-        assert!(matches!(
-            ipc::request(&sock, &RpcRequest::ScanSystem).unwrap(),
-            RpcResponse::SystemScan(_)
-        ));
-        // Online action rejected on admin.sock.
-        assert!(matches!(
-            ipc::request(
-                &sock,
-                &RpcRequest::Plan {
-                    action: PlanAction::PoolRename {
-                        new_name: "renamed".into(),
-                    }
-                }
-            )
-            .unwrap(),
-            RpcResponse::Error {
-                code: RpcErrorCode::InvalidRequest,
-                ..
-            }
-        ));
-
-        // Server exits cleanly once idle_timeout elapses with 0 plans & 0 clients.
-        handle.join().unwrap().unwrap();
-        assert!(!sock.exists(), "admin.sock must be unlinked on idle exit");
-    }
-
-    #[test]
     fn classify_exit_codes_for_locks_foreign_and_conflicts() {
         let locked_err: anyhow::Error = PoolLockedError {
             path: PathBuf::from("/tmp/pool.lock"),
@@ -3312,96 +2346,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wiped.wiped_devices.len(), 1);
-    }
-
-    #[test]
-    fn systemd_socket_activation_validation_and_admin_helper_lifecycle() {
-        use std::os::unix::io::{AsRawFd, IntoRawFd};
-        use std::os::unix::net::UnixDatagram;
-
-        let dir = TmpDir::new("admin_sd_activate");
-        let run_dir = dir.path().join("run");
-        let var_dir = dir.path().join("var");
-        let scan_dir = dir.path().join("scan");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        std::fs::create_dir_all(&var_dir).unwrap();
-        std::fs::create_dir_all(&scan_dir).unwrap();
-
-        // 1. Regular file and SOCK_DGRAM sockets are rejected by validator.
-        let reg_path = dir.path().join("not_a_sock");
-        let reg_file = File::create(&reg_path).unwrap();
-        assert!(validate_unix_stream_listener_fd(reg_file.as_raw_fd()).is_err());
-
-        let dgram_path = dir.path().join("dgram.sock");
-        let dgram = UnixDatagram::bind(&dgram_path).unwrap();
-        assert!(validate_unix_stream_listener_fd(dgram.as_raw_fd()).is_err());
-
-        // 2. Pre-bound AF_UNIX SOCK_STREAM listener validates, sets FD_CLOEXEC,
-        //    and respects PID / LISTEN_FDS gating.
-        let sock = admin_sock_path(&run_dir);
-        let systemd_listener = UnixListener::bind(&sock).unwrap();
-        let pid = std::process::id();
-        let pid_str = pid.to_string();
-
-        // Wrong LISTEN_PID returns Ok(None) without taking ownership.
-        assert!(
-            adopt_systemd_listener_from(
-                Some("999999"),
-                Some("1"),
-                pid,
-                systemd_listener.as_raw_fd()
-            )
-            .unwrap()
-            .is_none()
-        );
-        // LISTEN_FDS=0 returns Ok(None).
-        assert!(
-            adopt_systemd_listener_from(
-                Some(&pid_str),
-                Some("0"),
-                pid,
-                systemd_listener.as_raw_fd()
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Matching PID + LISTEN_FDS=1 adopts a cloned fd and sets FD_CLOEXEC.
-        let handoff_fd = systemd_listener.try_clone().unwrap().into_raw_fd();
-        let adopted = adopt_systemd_listener_from(Some(&pid_str), Some("1"), pid, handoff_fd)
-            .unwrap()
-            .expect("should adopt pre-bound listening socket");
-        let fd_flags = unsafe { libc::fcntl(adopted.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
-
-        // 3. Running admin-helper with the adopted listener serves Ping/ScanSystem
-        //    and exits on idle timeout WITHOUT unlinking systemd's admin.sock!
-        let cur_gid = unsafe { libc::getegid() };
-        let cfg = AdminHelperConfig {
-            idle_timeout: Duration::from_millis(250),
-            run_dir: Some(run_dir),
-            host_config_dir: Some(var_dir),
-            scan_dir: Some(scan_dir),
-            policy: Some(GroupPolicy {
-                admin_gid: Some(cur_gid),
-                mon_gid: None,
-            }),
-        };
-        let handle = std::thread::spawn(move || run_admin_helper_inner(cfg, Some(adopted)));
-        assert!(matches!(
-            ipc::request(&sock, &RpcRequest::Ping).unwrap(),
-            RpcResponse::Pong
-        ));
-        assert!(matches!(
-            ipc::request(&sock, &RpcRequest::ScanSystem).unwrap(),
-            RpcResponse::SystemScan(_)
-        ));
-        handle.join().unwrap().unwrap();
-        assert!(
-            sock.exists(),
-            "socket-activated admin-helper must NOT unlink systemd's admin.sock on idle exit"
-        );
-        drop(systemd_listener);
     }
 
     #[test]
@@ -3542,25 +2486,24 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             stop_streams: Arc::new(Mutex::new(Vec::new())),
             next_sub_id: AtomicU64::new(0),
-            meta_path,
             ublk_path: ublk_path.clone(),
-            runtime_meta: Arc::new(Mutex::new(rmeta)),
         });
         let admin_peer = PeerAuth {
             pid: std::process::id() as i32,
             uid: 0,
             gid: 0,
-            role: PeerRole::Admin,
+            persona: PeerPersona::Admin,
         };
 
-        // Two-step Plan -> Execute online DiskRename through PoolIpcHandler.
+        // Stateless PreviewPlan -> Execute online DiskRename through PoolIpcHandler.
+        let rename_action = PlanAction::DiskRename {
+            disk: "d0".into(),
+            new_name: "media0".into(),
+        };
         let plan = match handler.handle(
             admin_peer,
-            RpcRequest::Plan {
-                action: PlanAction::DiskRename {
-                    disk: "d0".into(),
-                    new_name: "media0".into(),
-                },
+            RpcRequest::PreviewPlan {
+                action: rename_action.clone(),
             },
         ) {
             HandlerAction::Reply(RpcResponse::Plan(p)) => p,
@@ -3570,7 +2513,9 @@ mod tests {
             handler.handle(
                 admin_peer,
                 RpcRequest::Execute {
-                    plan_token: plan.plan_token,
+                    action: rename_action,
+                    expected_fingerprint: plan.target_fingerprint,
+                    expected_seqno: plan.config_seqno,
                     confirm: ConfirmFlags::default(),
                 },
             ),
@@ -3685,119 +2630,5 @@ mod tests {
             format!("{err:#}").contains("changed device identity"),
             "got: {err:#}"
         );
-    }
-
-    #[test]
-    fn admin_helper_disk_wipe_plan_and_execute_end_to_end() {
-        let dir = TmpDir::new("admin_wipe_e2e");
-        let run_dir = dir.path().join("run");
-        let host_dir = dir.path().join("var");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        std::fs::create_dir_all(&host_dir).unwrap();
-
-        let d0 = dir.path().join("d0.img");
-        let p0 = dir.path().join("p0.img");
-        for p in [&d0, &p0] {
-            let f = File::create(p).unwrap();
-            f.set_len(20 << 20).unwrap();
-        }
-        let created = pool_create::format_pool_with_options(
-            "wipepool",
-            std::slice::from_ref(&d0),
-            std::slice::from_ref(&p0),
-            4096,
-            64 << 10,
-            &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
-                data_init: DataInitMode::Fresh,
-                host_config_dir: Some(host_dir.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let handler = AdminHelperHandler {
-            run_dir,
-            host_config_dir: Some(host_dir),
-            scan_dir: None,
-            plan_cache: Arc::new(Mutex::new(PlanCache::new())),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-        };
-        let admin_peer = PeerAuth {
-            pid: std::process::id() as i32,
-            uid: 0,
-            gid: 0,
-            role: PeerRole::Admin,
-        };
-
-        // 1. Plan resolves owning pool GUID from p0's anchor and demands confirm_pool.
-        let plan = match handler.handle(
-            admin_peer,
-            RpcRequest::Plan {
-                action: PlanAction::DiskWipe {
-                    devices: vec![p0.display().to_string()],
-                },
-            },
-        ) {
-            HandlerAction::Reply(RpcResponse::Plan(p)) => p,
-            HandlerAction::Reply(other) => panic!("expected Plan reply, got {other:?}"),
-            _ => panic!("expected Reply action"),
-        };
-        assert_eq!(
-            plan.required_confirmations.confirm_pool.as_deref(),
-            Some(created.array_guid.to_hex().as_str())
-        );
-        assert!(!plan.required_confirmations.force);
-
-        // 2. Execute without confirm_pool is rejected with confirmation error.
-        match handler.handle(
-            admin_peer,
-            RpcRequest::Execute {
-                plan_token: plan.plan_token.clone(),
-                confirm: ConfirmFlags::default(),
-            },
-        ) {
-            HandlerAction::Reply(RpcResponse::Error {
-                code: RpcErrorCode::InvalidRequest,
-                message,
-            }) => {
-                assert!(
-                    message.contains("--confirm-pool"),
-                    "expected --confirm-pool message, got: {message}"
-                );
-            }
-            HandlerAction::Reply(other) => {
-                panic!("expected InvalidRequest confirmation error, got {other:?}")
-            }
-            _ => panic!("expected Reply action"),
-        }
-
-        // 3. Plan + Execute with matching confirm_pool succeeds cleanly and wipes p0.
-        let plan2 = match handler.handle(
-            admin_peer,
-            RpcRequest::Plan {
-                action: PlanAction::DiskWipe {
-                    devices: vec![p0.display().to_string()],
-                },
-            },
-        ) {
-            HandlerAction::Reply(RpcResponse::Plan(p)) => p,
-            HandlerAction::Reply(other) => panic!("expected Plan reply, got {other:?}"),
-            _ => panic!("expected Reply action"),
-        };
-        assert!(matches!(
-            handler.handle(
-                admin_peer,
-                RpcRequest::Execute {
-                    plan_token: plan2.plan_token,
-                    confirm: ConfirmFlags {
-                        confirm_pool: Some(created.array_guid.to_hex()),
-                        ..Default::default()
-                    },
-                },
-            ),
-            HandlerAction::Reply(RpcResponse::Ok)
-        ));
     }
 }

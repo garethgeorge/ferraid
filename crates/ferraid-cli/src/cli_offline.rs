@@ -1,15 +1,14 @@
-//! Offline / Ring-3 pool and disk verbs: `pool create`, `pool import`,
-//! `pool rename` (online or offline), `pool recover`, `disk add`, `disk remove`,
+//! Direct root offline pool and disk verbs: `pool create`, `pool import`,
+//! `pool rename` (offline only), `pool recover`, `disk add`, `disk remove`,
 //! `disk rename` (online or offline), `disk wipe`, `disk rebind`, and
 //! `nonraid import|verify|convert`.
 //!
-//! Every mutating verb routes through the shared [`ferraid_engine::storage::planner`]
-//! `ActionPlan -> Execute` guard (`--dry-run`, interactive TTY confirmation,
-//! `--yes`, required `--adopt`/`--force`/`--confirm-pool`, anti-TOCTOU
-//! fingerprint check, and `PoolLockGuard` exclusivity).
+//! Every mutating verb runs a stateless anti-TOCTOU sequence via
+//! [`ferraid_engine::storage::planner`]: probe -> render `ActionPlan` ->
+//! `--dry-run` or confirmation prompt -> acquire `PoolLockGuard` -> re-probe
+//! & compare fingerprint/seqno under lock -> execute.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::{Result, bail};
 use ferraid_core::meta::{Guid, MemberRole, MetadataMode};
@@ -25,16 +24,16 @@ use ferraid_engine::control::pool_service::{
 };
 use ferraid_engine::storage::host_config::{host_pools_dir, scan_host_configs};
 use ferraid_engine::storage::planner::{
-    DerivedPlan, PlanCache, PlanValidationError, derive_offline_plan, fingerprint_paths,
+    PlanVerifyError, derive_offline_plan, verify_stateless_plan,
 };
 use ferraid_engine::storage::pool_lock::{
     PoolLockGuard, PoolLockedError, pool_lock_path, resolve_run_dir,
 };
 use ferraid_engine::storage::{pool_admin, pool_create};
 
-/// Refuse an offline Ring-3 mutation with exit code `3` when a worker already
-/// serves `pool`.
-fn refuse_if_running(pool: &str, run_dir: &Path) -> Result<()> {
+/// Refuse an offline mutation with exit code `3` when a worker already serves
+/// `pool` (matched by socket name, pool name, or GUID prefix).
+fn refuse_if_running(pool: &str, run_dir: &Path, host_config_dir: Option<&Path>) -> Result<()> {
     if let Some(sock) = pool_admin::pool_daemon_running_in(pool, run_dir, &[]) {
         return Err(CliExitError::conflict(
             format!(
@@ -45,102 +44,77 @@ fn refuse_if_running(pool: &str, run_dir: &Path) -> Result<()> {
         )
         .into());
     }
+    let locals = discover_local_pools(run_dir, host_config_dir);
+    if let Ok(target) = match_pool_in_list(&locals, Some(pool), false)
+        && target.is_live
+    {
+        return Err(CliExitError::conflict(
+            format!(
+                "pool '{}' is being served by a running worker ({}); stop it with `ferraid down {}` first",
+                target.pool_name,
+                target.pool_sock.display(),
+                target.pool_name
+            ),
+            Some(ConflictReason::PoolLocked {
+                holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
+            }),
+        )
+        .into());
+    }
     Ok(())
 }
 
-/// Shared `PlanCache` insertion, confirmation prompt / `--dry-run`, and
-/// anti-TOCTOU fingerprint verification right before executing an offline
-/// Ring-3 mutation. Returns `Ok(true)` if execution should proceed, `Ok(false)`
-/// on `--dry-run` or declined confirmation.
-fn confirm_and_validate_offline_plan(
-    action: PlanAction,
-    derived: DerivedPlan,
-    config_seqno: u64,
-    pool_guid: Option<Guid>,
+/// Stateless offline `PreviewPlan -> confirm -> PoolLockGuard -> re-probe &
+/// compare fingerprint/seqno under lock` guard.
+///
+/// Returns `Ok(Some(lock))` when execution should proceed (holding any acquired
+/// `PoolLockGuard` across the mutation), or `Ok(None)` on `--dry-run` or a
+/// declined interactive prompt.
+#[allow(clippy::too_many_arguments)]
+fn plan_confirm_and_lock_offline(
+    action: &PlanAction,
+    extra_paths: &[PathBuf],
+    pool_query: Option<&str>,
+    lock_run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
     confirm: &ConfirmFlags,
     args: PlanConfirmArgs,
-) -> Result<bool> {
-    let mut cache = PlanCache::new();
-    let plan = cache.insert(action, derived, config_seqno, Instant::now());
+) -> Result<Option<Option<PoolLockGuard>>> {
+    let probe_hint = || -> (Option<Guid>, u64, u64) {
+        match pool_query {
+            Some(q) => lookup_host_pool_hint(q, host_config_dir),
+            None => (None, 0, 0),
+        }
+    };
 
-    if !confirm_action_plan(&plan, Some(config_seqno), confirm, args)? {
-        return Ok(false);
+    let (guid, seqno, pcover) = probe_hint();
+    let preview = derive_offline_plan(action, extra_paths, seqno, guid, pcover)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if !confirm_action_plan(&preview.plan, confirm, args)? {
+        return Ok(None);
     }
 
-    let target_paths = cache
-        .peek(&plan.plan_token)
-        .map(|p| p.target_paths.clone())
-        .unwrap_or_default();
-    let (_probed, current_fp) = fingerprint_paths(&target_paths, config_seqno, pool_guid);
-    match cache.validate_and_take(&plan.plan_token, &current_fp, confirm, Instant::now()) {
-        Ok(_) => Ok(true),
-        Err(PlanValidationError::Conflict(reason)) => {
+    let lock = match lock_run_dir {
+        Some(rdir) => acquire_pool_lock_if_known(rdir, guid)?,
+        None => None,
+    };
+
+    let (live_guid, live_seqno, live_pcover) = probe_hint();
+    let live = derive_offline_plan(action, extra_paths, live_seqno, live_guid, live_pcover)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    match verify_stateless_plan(
+        &live.plan,
+        &preview.plan.target_fingerprint,
+        preview.plan.config_seqno,
+        confirm,
+    ) {
+        Ok(()) => Ok(Some(lock)),
+        Err(PlanVerifyError::Stale(reason)) => {
             Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
         }
-        Err(e) => bail!("{e}"),
+        Err(PlanVerifyError::MissingConfirmation(msg)) => bail!("{msg}"),
     }
-}
-
-/// Run Phase 1 (`derive_offline_plan` + `confirm_action_plan`) and verify the
-/// anti-TOCTOU fingerprint right before executing an offline Ring-3 mutation.
-/// Returns `Ok(true)` if execution should proceed, `Ok(false)` on `--dry-run`
-/// or declined confirmation.
-fn plan_and_confirm_offline(
-    action: PlanAction,
-    config_seqno: u64,
-    pool_guid: Option<Guid>,
-    parity_cover_hint: u64,
-    confirm: &ConfirmFlags,
-    args: PlanConfirmArgs,
-) -> Result<bool> {
-    let derived = derive_offline_plan(&action, config_seqno, pool_guid, parity_cover_hint)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    confirm_and_validate_offline_plan(action, derived, config_seqno, pool_guid, confirm, args)
-}
-
-/// Derive a SHA-256-fingerprinted [`DerivedPlan`] for offline `pool rename`
-/// (routed through [`PlanCache`] so `--dry-run` and execution carry real
-/// SHA-256 `target_fingerprint` + `plan_token`).
-fn derive_offline_pool_rename_plan(
-    pool: &str,
-    new_name: &str,
-    devices: &[PathBuf],
-    config_seqno: u64,
-    pool_guid: Option<Guid>,
-) -> Result<DerivedPlan> {
-    ferraid_engine::storage::pool_lock::validate_safe_name(new_name)?;
-    let target_paths = devices.to_vec();
-    let (_probed, target_fingerprint) = fingerprint_paths(&target_paths, config_seqno, pool_guid);
-    Ok(DerivedPlan {
-        summary: format!("rename stopped pool '{pool}' -> '{new_name}'"),
-        target_paths,
-        target_fingerprint,
-        impacts: Vec::new(),
-        required_confirmations: ConfirmFlags::default(),
-    })
-}
-
-/// Derive a SHA-256-fingerprinted [`DerivedPlan`] for offline `disk rename`
-/// (routed through [`PlanCache`] so `--dry-run` and execution carry real
-/// SHA-256 `target_fingerprint` + `plan_token`).
-fn derive_offline_disk_rename_plan(
-    pool: &str,
-    disk: &str,
-    new_name: &str,
-    devices: &[PathBuf],
-    config_seqno: u64,
-    pool_guid: Option<Guid>,
-) -> Result<DerivedPlan> {
-    ferraid_engine::storage::pool_lock::validate_safe_name(new_name)?;
-    let target_paths = devices.to_vec();
-    let (_probed, target_fingerprint) = fingerprint_paths(&target_paths, config_seqno, pool_guid);
-    Ok(DerivedPlan {
-        summary: format!("rename disk '{disk}' -> '{new_name}' in stopped pool '{pool}'"),
-        target_paths,
-        target_fingerprint,
-        impacts: Vec::new(),
-        required_confirmations: ConfirmFlags::default(),
-    })
 }
 
 fn acquire_pool_lock_if_known(
@@ -251,14 +225,17 @@ pub fn cmd_pool_create(
         confirm_pool: None,
     };
 
-    if !plan_and_confirm_offline(
-        PlanAction::PoolCreate(spec),
-        0,
+    if plan_confirm_and_lock_offline(
+        &PlanAction::PoolCreate(spec),
+        &[],
         None,
-        0,
+        None,
+        opts.host_config_dir.as_deref(),
         &confirm,
         plan_args,
-    )? {
+    )?
+    .is_none()
+    {
         return Ok(EXIT_OK);
     }
 
@@ -322,19 +299,22 @@ pub fn cmd_pool_import(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
 
-    if !plan_and_confirm_offline(
-        PlanAction::PoolImport {
+    if plan_confirm_and_lock_offline(
+        &PlanAction::PoolImport {
             pool_or_guid: pool.to_string(),
             assume_clean,
         },
-        0,
+        devices,
         None,
-        0,
+        None,
+        host_config_dir,
         &ConfirmFlags::default(),
         plan_args,
-    )? {
+    )?
+    .is_none()
+    {
         return Ok(EXIT_OK);
     }
 
@@ -406,7 +386,7 @@ pub fn cmd_pool_import(
     Ok(EXIT_OK)
 }
 
-// ---- `ferraid pool rename` (online or offline) -----------------------------
+// ---- `ferraid pool rename` (offline only) ----------------------------------
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_rename(
@@ -419,58 +399,23 @@ pub fn cmd_pool_rename(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let locals = discover_local_pools(&run_dir, host_config_dir);
-    if let Ok(target) = match_pool_in_list(&locals, Some(pool), false)
-        && target.is_live
-    {
-        let ran = cli_control::execute_online_plan(
-            &target.pool_sock,
-            PlanAction::PoolRename {
-                new_name: new_name.to_string(),
-            },
-            ConfirmFlags::default(),
-            plan_args,
-        )?;
-        if ran {
-            if plan_args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "ok",
-                        "mode": "online",
-                        "old_name": target.pool_name,
-                        "new_name": new_name,
-                        "array_guid": target.pool_guid.to_hex(),
-                    }))?
-                );
-            } else {
-                println!(
-                    "pool '{}' renamed to '{new_name}' (online)",
-                    target.pool_name
-                );
-            }
-        }
-        return Ok(EXIT_OK);
-    }
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
 
-    // Offline path: verify not running, derive SHA-256-fingerprinted plan
-    // through PlanCache, acquire pool.lock, and commit offline.
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, _) = lookup_host_pool_hint(pool, host_config_dir);
-    let derived = derive_offline_pool_rename_plan(pool, new_name, devices, seqno, guid)?;
-    if !confirm_and_validate_offline_plan(
-        PlanAction::PoolRename {
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::PoolRename {
+            pool: pool.to_string(),
             new_name: new_name.to_string(),
         },
-        derived,
-        seqno,
-        guid,
+        devices,
+        Some(pool),
+        Some(&run_dir),
+        host_config_dir,
         &ConfirmFlags::default(),
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
+    };
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let rep = pool_admin::rename_pool_offline(pool, new_name, &members, host_config_dir)?;
     if plan_args.json {
@@ -508,23 +453,23 @@ pub fn cmd_pool_recover(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dir);
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
 
-    if !plan_and_confirm_offline(
-        PlanAction::PoolRecover {
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::PoolRecover {
             pool: pool.to_string(),
         },
-        seqno,
-        guid,
-        pcover,
+        devices,
+        Some(pool),
+        Some(&run_dir),
+        host_config_dir,
         &ConfirmFlags::default(),
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
+    };
 
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let rep = pool_admin::recover_pool_offline(pool, &members, host_config_dir)?;
     if plan_args.json {
@@ -563,7 +508,7 @@ pub fn cmd_disk_add(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
+    refuse_if_running(pool, &run_dir, opts.host_config_dir.as_deref())?;
     if zeroed && slot.is_none() {
         bail!("--zeroed requires --slot <K> on sparse nonraid-compat pools");
     }
@@ -571,33 +516,33 @@ pub fn cmd_disk_add(
         bail!("--slot requires --zeroed on sparse nonraid-compat pools");
     }
     let zeroed_slot = if zeroed { slot } else { None };
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, opts.host_config_dir.as_deref());
     let confirm = ConfirmFlags {
         adopt: opts.data_init == pool_create::DataInitMode::Adopt,
         force: opts.force,
         confirm_pool: None,
     };
 
-    if !plan_and_confirm_offline(
-        PlanAction::DiskAdd {
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::DiskAdd {
             pool: pool.to_string(),
             devices: data.iter().map(|p| p.display().to_string()).collect(),
             zeroed_slot,
         },
-        seqno,
-        guid,
-        pcover,
+        &[],
+        Some(pool),
+        Some(&run_dir),
+        opts.host_config_dir.as_deref(),
         &confirm,
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
+    };
 
     if zeroed_slot.is_some() {
-        bail!("nonraid-compat --zeroed --slot sparse slot insertion pending Doc 3");
+        bail!("nonraid-compat --zeroed --slot sparse slot insertion is not yet implemented");
     }
 
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
     let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
     let report = pool_admin::add_data_disks_with_options(pool, &members, data, opts)?;
     if plan_args.json {
@@ -660,29 +605,29 @@ pub fn cmd_disk_remove(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, opts.host_config_dir.as_deref());
+    refuse_if_running(pool, &run_dir, opts.host_config_dir.as_deref())?;
     let confirm = ConfirmFlags {
         force,
         ..Default::default()
     };
 
-    if !plan_and_confirm_offline(
-        PlanAction::DiskRemove {
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::DiskRemove {
             pool: pool.to_string(),
             disk: disk.to_string(),
             wipe,
         },
-        seqno,
-        guid,
-        pcover,
+        devices,
+        Some(pool),
+        Some(&run_dir),
+        opts.host_config_dir.as_deref(),
         &confirm,
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
+    };
 
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
     let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
     let report = pool_admin::remove_disk_with_wipe(pool, &members, disk, wipe, opts)?;
     if plan_args.json {
@@ -779,23 +724,22 @@ pub fn cmd_disk_rename(
         return Ok(EXIT_OK);
     }
 
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, _) = lookup_host_pool_hint(pool, host_config_dir);
-    let derived = derive_offline_disk_rename_plan(pool, disk, new_name, devices, seqno, guid)?;
-    if !confirm_and_validate_offline_plan(
-        PlanAction::DiskRename {
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::DiskRename {
             disk: disk.to_string(),
             new_name: new_name.to_string(),
         },
-        derived,
-        seqno,
-        guid,
+        devices,
+        Some(pool),
+        Some(&run_dir),
+        host_config_dir,
         &ConfirmFlags::default(),
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
+    };
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let rep = pool_admin::rename_disk_offline(pool, disk, new_name, &members, host_config_dir)?;
     if plan_args.json {
@@ -836,8 +780,8 @@ pub fn cmd_disk_wipe(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(confirm_pool, &run_dir)?;
-    let (guid, seqno, _) = lookup_host_pool_hint(confirm_pool, host_config_dir);
+    refuse_if_running(confirm_pool, &run_dir, host_config_dir)?;
+    let (guid, _, _) = lookup_host_pool_hint(confirm_pool, host_config_dir);
     // Match `derive_offline_plan`'s required confirmation token: if the pool is
     // registered locally, `confirm_pool` satisfies it via either name or GUID
     // without `--force`; for unregistered/foreign pools (`guid == None`),
@@ -850,18 +794,23 @@ pub fn cmd_disk_wipe(
             .or_else(|| Some(confirm_pool.to_string())),
     };
 
-    if !plan_and_confirm_offline(
-        PlanAction::DiskWipe {
+    // Note: `wipe_devices_for_pool` acquires `pool.lock` internally, so drop the
+    // verification lock immediately before handing off to avoid BSD flock self-contention.
+    let Some(lock) = plan_confirm_and_lock_offline(
+        &PlanAction::DiskWipe {
             devices: devices.iter().map(|p| p.display().to_string()).collect(),
         },
-        seqno,
-        guid,
-        0,
+        &[],
+        Some(confirm_pool),
+        Some(&run_dir),
+        host_config_dir,
         &confirm,
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
+    };
+    drop(lock);
 
     let rep =
         pool_admin::wipe_devices_for_pool(devices, confirm_pool, host_config_dir, Some(&run_dir))?;
@@ -907,29 +856,29 @@ pub fn cmd_disk_rebind(
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, _) = lookup_host_pool_hint(pool, host_config_dir);
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
     let confirm = ConfirmFlags {
         force,
         ..Default::default()
     };
 
-    if !plan_and_confirm_offline(
-        PlanAction::DiskRebind {
+    let Some(_lock) = plan_confirm_and_lock_offline(
+        &PlanAction::DiskRebind {
             pool: pool.to_string(),
             disk: disk.to_string(),
             dev: dev.display().to_string(),
         },
-        seqno,
-        guid,
-        0,
+        &[],
+        Some(pool),
+        Some(&run_dir),
+        host_config_dir,
         &confirm,
         plan_args,
-    )? {
+    )?
+    else {
         return Ok(EXIT_OK);
-    }
+    };
 
-    let _lock = acquire_pool_lock_if_known(&run_dir, guid)?;
     let maps = vec![(disk.to_string(), dev.to_path_buf())];
     let rep =
         pool_admin::rebind_disks_with_devices(pool, member_devices, &maps, host_config_dir, force)?;
@@ -980,17 +929,20 @@ pub fn cmd_nonraid_import(spec: NonraidImportSpec, plan_args: PlanConfirmArgs) -
     if spec.super_path.is_none() && !spec.from_nmdctl && spec.slots.is_empty() {
         bail!("nonraid import requires one of --super <PATH>, --from-nmdctl, or --slot K=DEV");
     }
-    if !plan_and_confirm_offline(
-        PlanAction::NonraidImport(spec),
-        0,
+    if plan_confirm_and_lock_offline(
+        &PlanAction::NonraidImport(spec),
+        &[],
         None,
-        0,
+        None,
+        None,
         &ConfirmFlags::default(),
         plan_args,
-    )? {
+    )?
+    .is_none()
+    {
         return Ok(EXIT_OK);
     }
-    bail!("nonraid-compat runtime implementation pending Doc 3")
+    bail!("nonraid-compat runtime import is not yet implemented")
 }
 
 pub fn cmd_nonraid_verify(
@@ -1008,7 +960,7 @@ pub fn cmd_nonraid_verify(
         return cli_control::cmd_scrub(Some(pool), true, no_wait, Some(&run_dir), host_config_dir);
     }
     bail!(
-        "nonraid-compat runtime implementation pending Doc 3 \
+        "offline nonraid-compat verify is not yet implemented \
          (for live pools, start read-only and run `ferraid scrub {pool} --verify-only`)"
     )
 }
@@ -1026,25 +978,27 @@ pub fn cmd_nonraid_convert(
         "nonraid convert requires explicit `--to-native` flag"
     );
     let run_dir = resolve_run_dir(run_dir);
-    refuse_if_running(pool, &run_dir)?;
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dir);
+    refuse_if_running(pool, &run_dir, host_config_dir)?;
     let confirm = ConfirmFlags {
         force,
         ..Default::default()
     };
-    if !plan_and_confirm_offline(
-        PlanAction::NonraidConvert {
+    if plan_confirm_and_lock_offline(
+        &PlanAction::NonraidConvert {
             pool: pool.to_string(),
         },
-        seqno,
-        guid,
-        pcover,
+        &[],
+        Some(pool),
+        Some(&run_dir),
+        host_config_dir,
         &confirm,
         plan_args,
-    )? {
+    )?
+    .is_none()
+    {
         return Ok(EXIT_OK);
     }
-    bail!("nonraid-compat runtime implementation pending Doc 3")
+    bail!("nonraid-compat conversion is not yet implemented")
 }
 
 #[cfg(test)]
@@ -1083,69 +1037,146 @@ mod tests {
     }
 
     #[test]
-    fn offline_rename_plans_use_real_sha256_fingerprint_and_token() {
+    fn offline_rename_plans_use_stateless_sha256_fingerprint_and_seqno() {
         let guid = Some(Guid([0x9a; 32]));
-        let mut cache = PlanCache::new();
-        let now = Instant::now();
 
-        let p_derived = derive_offline_pool_rename_plan("tank", "vault", &[], 7, guid).unwrap();
-        assert_eq!(p_derived.target_fingerprint.len(), 64);
+        let p_act = PlanAction::PoolRename {
+            pool: "tank".into(),
+            new_name: "vault".into(),
+        };
+        let p_plan = derive_offline_plan(&p_act, &[], 7, guid, 0).unwrap().plan;
+        assert_eq!(p_plan.config_seqno, 7);
+        assert_eq!(p_plan.target_fingerprint.len(), 64);
         assert!(
-            p_derived
+            p_plan
                 .target_fingerprint
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit())
         );
-        let p_plan = cache.insert(
-            PlanAction::PoolRename {
-                new_name: "vault".into(),
-            },
-            p_derived.clone(),
-            7,
-            now,
-        );
-        assert_eq!(p_plan.plan_token.len(), 64);
-        assert!(!p_plan.plan_token.starts_with("offline-rename-"));
-        assert_eq!(p_plan.target_fingerprint, p_derived.target_fingerprint);
         assert!(
-            cache
-                .validate_and_take(
-                    &p_plan.plan_token,
-                    &p_derived.target_fingerprint,
-                    &ConfirmFlags::default(),
-                    now,
-                )
-                .is_ok()
+            verify_stateless_plan(
+                &p_plan,
+                &p_plan.target_fingerprint,
+                7,
+                &ConfirmFlags::default(),
+            )
+            .is_ok()
         );
+        assert!(matches!(
+            verify_stateless_plan(
+                &p_plan,
+                &p_plan.target_fingerprint,
+                8,
+                &ConfirmFlags::default(),
+            ),
+            Err(PlanVerifyError::Stale(ConflictReason::StalePlan { .. }))
+        ));
 
-        let d_derived =
-            derive_offline_disk_rename_plan("vault", "d0", "media0", &[], 8, guid).unwrap();
-        assert_eq!(d_derived.target_fingerprint.len(), 64);
-        let d_plan = cache.insert(
-            PlanAction::DiskRename {
-                disk: "d0".into(),
-                new_name: "media0".into(),
-            },
-            d_derived.clone(),
-            8,
-            now,
-        );
-        assert_eq!(d_plan.plan_token.len(), 64);
-        assert!(!d_plan.plan_token.starts_with("offline-disk-rename-"));
+        let d_act = PlanAction::DiskRename {
+            disk: "d0".into(),
+            new_name: "media0".into(),
+        };
+        let d_plan = derive_offline_plan(&d_act, &[], 8, guid, 0).unwrap().plan;
+        assert_eq!(d_plan.config_seqno, 8);
+        assert_eq!(d_plan.target_fingerprint.len(), 64);
         assert!(
-            cache
-                .validate_and_take(
-                    &d_plan.plan_token,
-                    &d_derived.target_fingerprint,
-                    &ConfirmFlags::default(),
-                    now,
-                )
-                .is_ok()
+            verify_stateless_plan(
+                &d_plan,
+                &d_plan.target_fingerprint,
+                8,
+                &ConfirmFlags::default(),
+            )
+            .is_ok()
         );
 
         // Invalid names still fail fast before planning.
-        assert!(derive_offline_pool_rename_plan("tank", "../bad", &[], 7, guid).is_err());
-        assert!(derive_offline_disk_rename_plan("tank", "d0", "bad/name", &[], 7, guid).is_err());
+        assert!(
+            derive_offline_plan(
+                &PlanAction::PoolRename {
+                    pool: "tank".into(),
+                    new_name: "../bad".into(),
+                },
+                &[],
+                7,
+                guid,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            derive_offline_plan(
+                &PlanAction::DiskRename {
+                    disk: "d0".into(),
+                    new_name: "bad/name".into(),
+                },
+                &[],
+                7,
+                guid,
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pool_rename_refuses_when_daemon_is_running() {
+        use ferraid_engine::control::ipc;
+        use ferraid_engine::control::peer_auth::GroupPolicy;
+        use ferraid_engine::storage::pool_lock::{
+            RuntimeMeta, meta_json_path, pool_sock_path, write_runtime_meta,
+        };
+        use ferraid_proto::rpc::{PROTOCOL_VERSION, RpcRequest, RpcResponse};
+
+        // Keep socket path under Linux's 108-byte SUN_LEN limit.
+        let run_dir = PathBuf::from(format!("/tmp/fr_ren_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let host_dir = TmpDir::new("ren_live_host");
+        let guid = Guid([0x5a; 32]);
+        let sock = pool_sock_path(&run_dir, guid);
+        write_runtime_meta(
+            &meta_json_path(&run_dir, guid),
+            &RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "livepool".into(),
+                pid: std::process::id(),
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        let policy = GroupPolicy::for_test_admin_uid(unsafe { libc::geteuid() });
+        let server = ipc::serve_with_policy(&sock, policy, |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let err = cmd_pool_rename(
+            "livepool",
+            "newname",
+            &[],
+            None,
+            Some(&run_dir),
+            Some(&host_dir.0),
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: true,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            ferraid_engine::control::pool_service::classify_error_exit(&err).0,
+            ferraid_engine::control::pool_service::EXIT_CONFLICT
+        );
+        assert!(format!("{err:#}").contains("ferraid down livepool"));
+
+        server.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 
     #[test]

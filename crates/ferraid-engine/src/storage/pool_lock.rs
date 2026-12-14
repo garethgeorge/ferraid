@@ -1,6 +1,6 @@
 //! Pool exclusivity (`flock` lock ordering), standardized runtime directory
 //! schemas (`meta.json`, `ublk.json`), stable `/dev/disk/by-ferraid` symlink
-//! management, and pure-Rust `sd_notify` client (Design 02 §2.2–§2.5).
+//! management, and pure-Rust `sd_notify` client.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -40,8 +40,6 @@ pub const META_JSON_FILENAME: &str = "meta.json";
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 /// Per-pool one-shot systemd boot hint filename (`allow_degraded`, `read_only`).
 pub const START_OPTS_JSON_FILENAME: &str = "start_opts.json";
-/// Optional Ring-3 systemd socket-activated admin helper socket filename.
-pub const ADMIN_SOCK_FILENAME: &str = "admin.sock";
 
 /// Current schema version for [`UblkRecoveryTable`].
 pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 1;
@@ -54,8 +52,7 @@ const START_OPTS_JSON_MODE: u32 = 0o600;
 
 // ---- Safe pool / member name validation ----------------------------------
 
-/// Validate a pool or member name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`
-/// (Design 02 §2.5).
+/// Validate a pool or member name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`.
 ///
 /// Rejects empty names, names longer than 63 characters, leading `.`, `-`, or
 /// `_`, path separators (`/`), `..`, NUL bytes, whitespace, and non-ASCII
@@ -145,11 +142,6 @@ pub fn start_opts_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(START_OPTS_JSON_FILENAME)
 }
 
-/// `<run_dir>/admin.sock`
-pub fn admin_sock_path(run_dir: &Path) -> PathBuf {
-    run_dir.join(ADMIN_SOCK_FILENAME)
-}
-
 /// Legacy conventional socket paths (checked alongside `<run_dir>/pools/*/pool.sock`
 /// in [`crate::storage::pool_admin::pool_daemon_running_in`]).
 pub fn candidate_sockets(pool: &str) -> [PathBuf; 2] {
@@ -162,7 +154,7 @@ pub fn candidate_sockets(pool: &str) -> [PathBuf; 2] {
 // ---- Atomic runtime metadata & ublk recovery schemas ---------------------
 
 /// Atomic runtime identity & liveness metadata stored in
-/// `/run/ferraid/pools/<pool_guid>/meta.json` (`0644`, Design 02 §2.2).
+/// `/run/ferraid/pools/<pool_guid>/meta.json` (`0644`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeMeta {
     pub pool_guid: String,
@@ -183,7 +175,7 @@ pub struct UblkDeviceEntry {
 }
 
 /// Atomic `ublk` device table stored in
-/// `/run/ferraid/pools/<pool_guid>/ublk.json` (`0600`, Design 02 §2.2 & §2.4)
+/// `/run/ferraid/pools/<pool_guid>/ublk.json` (`0600`)
 /// to support `UBLK_F_USER_RECOVERY` across worker restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UblkRecoveryTable {
@@ -417,7 +409,7 @@ impl PendingMemberLock {
 
 /// RAII guard holding exclusive non-blocking kernel `flock(2)` locks on
 /// `pool.lock` (optional) and every target member device in deadlock-free
-/// ascending `(is_block, st_rdev, st_dev, st_ino)` order (Design 02 §2.5).
+/// ascending `(is_block, st_rdev, st_dev, st_ino)` order.
 ///
 /// Dropping the guard closes all file descriptors and atomically releases all
 /// kernel locks.
@@ -1285,10 +1277,6 @@ mod tests {
         assert_eq!(
             ublk_json_path(run, g),
             PathBuf::from(format!("/run/ferraid/pools/{hex}/ublk.json"))
-        );
-        assert_eq!(
-            admin_sock_path(run),
-            PathBuf::from("/run/ferraid/admin.sock")
         );
     }
 

@@ -2,7 +2,7 @@
 //! `NO_COLOR` / `--color=never` / `--plain` / non-TTY ASCII fallback, modern
 //! one-shot `status` view, multi-pool `POOLS` table, `ActionPlan` preview,
 //! busy-mount refusal table, event lines, and `--watch --plain` single-line
-//! metrics stream (Design 02 §7.2–§7.4).
+//! metrics stream.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -22,7 +22,7 @@ use ferraid_proto::telemetry::DiskLiveRates;
 
 use ferraid_engine::storage::discovery::PoolLocality;
 
-// ---- Color & ASCII fallback discipline (Design 02 §7.3) --------------------
+// ---- Color & ASCII fallback discipline -------------------------------------
 
 /// CLI `--color` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -525,7 +525,7 @@ impl ProgressReporter {
     }
 }
 
-// ---- Exit-code classification (Design 02 §7.2) -----------------------------
+// ---- Exit-code classification ----------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusOutcome {
@@ -542,7 +542,7 @@ impl StatusOutcome {
     }
 }
 
-/// Whether an [`ArrayStatus`] warrants exit code `2` (Design 02 §7.2):
+/// Whether an [`ArrayStatus`] warrants exit code `2`:
 /// non-healthy state, any config-`failed` member, accumulated IO errors
 /// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
 /// `last_idle_clear.error`, `unrecoverable_granules > 0`, failed last job,
@@ -670,7 +670,7 @@ pub fn format_event_line(
     )
 }
 
-// ---- Modern one-shot status view (Design 02 §7.3 Mockups 1 & 2) ------------
+// ---- Modern one-shot status view -------------------------------------------
 
 fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) -> String {
     if r == 0 && w == 0 && i == 0 {
@@ -1044,7 +1044,7 @@ fn write_rebuild_recent(out: &mut String, prefix: &str, r: &RebuildSummary, gran
     }
 }
 
-/// Render the full Doc 2 §7.3 one-shot `status` view with explicit [`RenderStyle`].
+/// Render the full one-shot `status` view with explicit [`RenderStyle`].
 pub fn format_status_styled(
     info: &StatusInfo,
     socket: &Path,
@@ -1534,7 +1534,7 @@ pub fn render_status(info: &StatusInfo, socket: &Path, style: RenderStyle) -> St
     outcome
 }
 
-// ---- Multi-pool POOLS table (Design 02 §7.3 Mockup 3) ----------------------
+// ---- Multi-pool POOLS table ------------------------------------------------
 
 /// One row of the `ferraid status --all` / `ferraid pool list` `POOLS` table.
 #[derive(Debug, Clone)]
@@ -1615,20 +1615,20 @@ pub fn format_pools_table(rows: &[PoolTableRow], style: RenderStyle) -> String {
     out
 }
 
-// ---- ActionPlan & Busy-Mount Refusal (Design 02 §7.3 Mockup 4) -------------
+// ---- ActionPlan & Busy-Mount Refusal ---------------------------------------
 
-pub fn format_action_plan(plan: &ActionPlan, seqno: Option<u64>, style: RenderStyle) -> String {
+pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
     let mut out = String::new();
-    let tok = plan
-        .plan_token
+    let fp = plan
+        .target_fingerprint
         .get(..12)
-        .unwrap_or(plan.plan_token.as_str());
-    let seq_str = seqno.map(|s| format!("seqno {s}, ")).unwrap_or_default();
+        .unwrap_or(plan.target_fingerprint.as_str());
     let _ = writeln!(
         out,
-        "{}  {} ({seq_str}token {tok}...)",
+        "{}  {} (seqno {}, fp {fp}...)",
         style.bold("PLAN"),
-        plan.summary
+        plan.summary,
+        plan.config_seqno
     );
     if !plan.impacts.is_empty() {
         let _ = writeln!(out, "  {}", style.bold("IMPACTS"));
@@ -1729,8 +1729,7 @@ pub fn format_action_plan(plan: &ActionPlan, seqno: Option<u64>, style: RenderSt
     out
 }
 
-/// Format the busy-mount refusal table for `ferraid down <pool>` (exit `3`,
-/// Design 02 §7.3 Mockup 4).
+/// Format the busy-mount refusal table for `ferraid down <pool>` (exit `3`).
 pub fn format_mounted_vdevs_refusal(
     pool: &str,
     vdevs: &[(String, Vec<VdevMount>)],
@@ -1775,7 +1774,7 @@ pub fn format_mounted_vdevs_refusal(
     out
 }
 
-// ---- Plain-TTY `--watch --plain` single-line stream (Design 02 §7.4) -------
+// ---- Plain-TTY `--watch --plain` single-line stream ------------------------
 
 pub fn format_watch_plain_line(ts_unix: u64, state: ArrayState, tick: &MetricsTick) -> String {
     let t = &tick.array_totals;
@@ -2164,10 +2163,9 @@ mod tests {
     #[test]
     fn action_plan_and_mounted_refusal_render_cleanly() {
         let plan = ActionPlan {
-            plan_token: "7a9f2c11aabbccddeeff001122334455".into(),
-            ttl_secs: 120,
             summary: "add 1 data disk to stopped pool 'backup'".into(),
-            target_fingerprint: "deadbeef".into(),
+            config_seqno: 9,
+            target_fingerprint: "7a9f2c11aabbccddeeff001122334455".into(),
             impacts: vec![PlanImpact::FullParityResync { bytes: 4 << 30 }],
             required_confirmations: ConfirmFlags {
                 adopt: true,
@@ -2175,8 +2173,9 @@ mod tests {
                 confirm_pool: None,
             },
         };
-        let txt = format_action_plan(&plan, Some(9), RenderStyle::PLAIN);
+        let txt = format_action_plan(&plan, RenderStyle::PLAIN);
         assert!(txt.contains("PLAN  add 1 data disk"));
+        assert!(txt.contains("seqno 9, fp 7a9f2c11aabb..."));
         assert!(txt.contains("FullParityResync"));
         assert!(txt.contains("--adopt"));
 

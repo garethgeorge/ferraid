@@ -1,6 +1,7 @@
 //! Kernel-enforced `SO_PEERCRED` + `SO_PEERGROUPS` Unix socket peer
-//! authentication for Ring-1 (`ReadOnly`) and Ring-2/Ring-3 (`Admin`) access
-//! (Design 02 §3.1).
+//! authentication for two personas:
+//! - [`PeerPersona::Admin`] (`uid == 0` only): full pool administration and observability.
+//! - [`PeerPersona::Observer`] (`uid == 0` or member of `ferraid-mon`): read-only observability.
 
 use std::ffi::CString;
 use std::fmt;
@@ -9,12 +10,8 @@ use std::os::unix::io::RawFd;
 
 use serde::{Deserialize, Serialize};
 
-/// Linux group granting Ring-2 online pool administration (and Ring-3 when
-/// `ferraid-admin.socket` is enabled).
-pub const ADMIN_GROUP_NAME: &str = "ferraid";
-
-/// Linux group granting Ring-1 read-only observability across live and stopped
-/// pools.
+/// Linux group granting read-only [`PeerPersona::Observer`] access to live and
+/// stopped pools.
 pub const MON_GROUP_NAME: &str = "ferraid-mon";
 
 /// Linux `NGROUPS_MAX` upper bound for `SO_PEERGROUPS` retry safety.
@@ -23,37 +20,75 @@ const MAX_PEER_GROUPS: usize = 65_536;
 /// Maximum scratch buffer size for `getgrnam_r` `ERANGE` retries (1 MiB).
 const MAX_GETGRNAM_BUF: usize = 1 << 20;
 
-/// Authorization ring assigned to an authenticated UDS peer.
+/// Authorization persona assigned to an authenticated Unix-socket peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PeerRole {
-    ReadOnly,
+pub enum PeerPersona {
+    /// Read-only observability (`uid == 0` or member of `ferraid-mon`).
+    Observer,
+    /// Full pool administration (`uid == 0` only).
     Admin,
 }
 
-/// Verified kernel credentials and resolved authorization role of a UDS peer.
+impl PeerPersona {
+    /// True if this peer has administrative privileges (`uid == 0`).
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    /// True if this peer is permitted to issue read-only observer requests.
+    pub const fn can_observe(self) -> bool {
+        matches!(self, Self::Admin | Self::Observer)
+    }
+}
+
+/// Verified kernel credentials and resolved authorization persona of a UDS peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerAuth {
     pub pid: i32,
     pub uid: u32,
     pub gid: u32,
-    pub role: PeerRole,
+    pub persona: PeerPersona,
 }
 
-/// Resolved host GIDs for `ferraid` (`Admin`) and `ferraid-mon` (`ReadOnly`).
+/// Host authorization policy for Unix-socket peers.
+///
+/// Production (`GroupPolicy::from_system()` / `Default`) grants
+/// [`PeerPersona::Admin`] exclusively to `uid == 0` (root) and
+/// [`PeerPersona::Observer`] to `uid == 0` or members of `ferraid-mon`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupPolicy {
-    pub admin_gid: Option<u32>,
     pub mon_gid: Option<u32>,
+    /// Test-only non-root UID override so unprivileged host unit tests can
+    /// exercise Admin RPCs over local sockets. Always `None` in production.
+    test_admin_uid: Option<u32>,
 }
 
 impl GroupPolicy {
-    /// Resolve `ferraid` and `ferraid-mon` group IDs from the local system
-    /// group database via thread-safe `getgrnam_r(3)`.
+    /// Resolve the `ferraid-mon` group ID from the local system group database
+    /// via thread-safe `getgrnam_r(3)`.
     pub fn from_system() -> Self {
         Self {
-            admin_gid: lookup_group_gid(ADMIN_GROUP_NAME),
             mon_gid: lookup_group_gid(MON_GROUP_NAME),
+            test_admin_uid: None,
+        }
+    }
+
+    /// Construct a policy with an explicit `ferraid-mon` GID (`uid == 0` only for Admin).
+    pub const fn with_mon_gid(mon_gid: Option<u32>) -> Self {
+        Self {
+            mon_gid,
+            test_admin_uid: None,
+        }
+    }
+
+    /// Test-only helper authorizing an unprivileged host test process UID as
+    /// `Admin` on a local test socket.
+    #[doc(hidden)]
+    pub const fn for_test_admin_uid(uid: u32) -> Self {
+        Self {
+            mon_gid: None,
+            test_admin_uid: Some(uid),
         }
     }
 }
@@ -79,7 +114,7 @@ impl fmt::Display for AuthError {
             Self::PermissionDenied { pid, uid, gid } => write!(
                 f,
                 "permission denied for peer (pid={pid}, uid={uid}, gid={gid}): \
-                 must be root or in '{ADMIN_GROUP_NAME}' / '{MON_GROUP_NAME}' group"
+                 must be root (admin) or in '{MON_GROUP_NAME}' group (observer)"
             ),
             Self::Os { op, source } => write!(f, "{op} failed: {source}"),
         }
@@ -126,8 +161,8 @@ pub fn lookup_group_gid(name: &str) -> Option<u32> {
 }
 
 /// Pure credential classifier backing [`authenticate_peer`]:
-/// - `uid == 0` OR `policy.admin_gid` in `{gid} ∪ supp_gids` -> [`PeerRole::Admin`]
-/// - else `policy.mon_gid` in `{gid} ∪ supp_gids` -> [`PeerRole::ReadOnly`]
+/// - `uid == 0` -> [`PeerPersona::Admin`] (both admin and observer permissions)
+/// - else `policy.mon_gid` in `{gid} ∪ supp_gids` -> [`PeerPersona::Observer`]
 /// - else -> `Err(AuthError::PermissionDenied { pid, uid, gid })`
 pub fn classify_credentials(
     pid: i32,
@@ -136,17 +171,15 @@ pub fn classify_credentials(
     supp_gids: &[u32],
     policy: &GroupPolicy,
 ) -> Result<PeerAuth, AuthError> {
-    let in_group = |target: Option<u32>| -> bool {
-        let Some(target_gid) = target else {
-            return false;
-        };
-        gid == target_gid || supp_gids.contains(&target_gid)
-    };
+    let is_admin = uid == 0 || policy.test_admin_uid == Some(uid);
+    let in_mon_group = policy
+        .mon_gid
+        .is_some_and(|target| gid == target || supp_gids.contains(&target));
 
-    let role = if uid == 0 || in_group(policy.admin_gid) {
-        PeerRole::Admin
-    } else if in_group(policy.mon_gid) {
-        PeerRole::ReadOnly
+    let persona = if is_admin {
+        PeerPersona::Admin
+    } else if in_mon_group {
+        PeerPersona::Observer
     } else {
         return Err(AuthError::PermissionDenied { pid, uid, gid });
     };
@@ -155,7 +188,7 @@ pub fn classify_credentials(
         pid,
         uid,
         gid,
-        role,
+        persona,
     })
 }
 
@@ -272,78 +305,51 @@ mod tests {
     }
 
     #[test]
-    fn classify_credentials_complete_authorization_matrix() {
-        let policy = GroupPolicy {
-            admin_gid: Some(900),
-            mon_gid: Some(901),
-        };
+    fn classify_credentials_two_persona_matrix() {
+        let policy = GroupPolicy::with_mon_gid(Some(901));
 
         // 1. Root (UID 0) is always Admin even with empty policy and unrelated groups.
         let root_no_policy = classify_credentials(10, 0, 0, &[], &GroupPolicy::default()).unwrap();
-        assert_eq!(root_no_policy.role, PeerRole::Admin);
+        assert_eq!(root_no_policy.persona, PeerPersona::Admin);
+        assert!(root_no_policy.persona.is_admin());
+        assert!(root_no_policy.persona.can_observe());
         let root_with_policy = classify_credentials(11, 0, 500, &[600], &policy).unwrap();
-        assert_eq!(root_with_policy.role, PeerRole::Admin);
+        assert_eq!(root_with_policy.persona, PeerPersona::Admin);
 
-        // 2. Primary GID == admin_gid -> Admin.
-        let prim_admin = classify_credentials(12, 1000, 900, &[], &policy).unwrap();
+        // 2. Primary GID == mon_gid -> Observer (cannot mutate).
+        let prim_mon = classify_credentials(14, 1000, 901, &[], &policy).unwrap();
         assert_eq!(
-            prim_admin,
+            prim_mon,
             PeerAuth {
-                pid: 12,
+                pid: 14,
                 uid: 1000,
-                gid: 900,
-                role: PeerRole::Admin,
+                gid: 901,
+                persona: PeerPersona::Observer,
             }
         );
+        assert!(!prim_mon.persona.is_admin());
+        assert!(prim_mon.persona.can_observe());
 
-        // 3. Supplementary GID contains admin_gid -> Admin.
-        let supp_admin = classify_credentials(13, 1000, 1000, &[10, 900, 42], &policy).unwrap();
-        assert_eq!(supp_admin.role, PeerRole::Admin);
-
-        // 4. Primary GID == mon_gid -> ReadOnly.
-        let prim_mon = classify_credentials(14, 1000, 901, &[], &policy).unwrap();
-        assert_eq!(prim_mon.role, PeerRole::ReadOnly);
-
-        // 5. Supplementary GID contains mon_gid -> ReadOnly.
+        // 3. Supplementary GID contains mon_gid -> Observer.
         let supp_mon = classify_credentials(15, 1000, 1000, &[20, 901], &policy).unwrap();
-        assert_eq!(supp_mon.role, PeerRole::ReadOnly);
+        assert_eq!(supp_mon.persona, PeerPersona::Observer);
 
-        // 6. Both admin_gid and mon_gid present -> promotes to Admin in every combination.
-        assert_eq!(
-            classify_credentials(16, 1000, 901, &[900], &policy)
-                .unwrap()
-                .role,
-            PeerRole::Admin
-        );
-        assert_eq!(
-            classify_credentials(17, 1000, 900, &[901], &policy)
-                .unwrap()
-                .role,
-            PeerRole::Admin
-        );
-        assert_eq!(
-            classify_credentials(18, 1000, 1000, &[901, 900], &policy)
-                .unwrap()
-                .role,
-            PeerRole::Admin
-        );
-
-        // 7. Unrelated UID and GIDs rejected with PermissionDenied carrying (pid, uid, gid).
-        let err = classify_credentials(19, 1000, 1000, &[10, 20, 30], &policy).unwrap_err();
+        // 4. Non-root with unrelated groups (even gid 0) is rejected.
+        let err = classify_credentials(19, 1000, 0, &[10, 20, 30], &policy).unwrap_err();
         assert!(err.is_permission_denied());
         assert!(matches!(
             err,
             AuthError::PermissionDenied {
                 pid: 19,
                 uid: 1000,
-                gid: 1000
+                gid: 0
             }
         ));
         assert!(err.to_string().contains("permission denied"));
 
-        // 8. Missing groups in policy rejects non-root peers.
+        // 5. Missing mon_gid in policy rejects all non-root peers.
         let err_empty =
-            classify_credentials(20, 1000, 900, &[901], &GroupPolicy::default()).unwrap_err();
+            classify_credentials(20, 1000, 901, &[901], &GroupPolicy::default()).unwrap_err();
         assert!(err_empty.is_permission_denied());
     }
 
@@ -375,67 +381,31 @@ mod tests {
         // Authenticate against policies constructed from our real live UID/GID/supplementary GIDs.
         if expected_uid == 0 {
             let auth = authenticate_peer(fd, &GroupPolicy::default()).unwrap();
-            assert_eq!(auth.role, PeerRole::Admin);
+            assert_eq!(auth.persona, PeerPersona::Admin);
         } else {
-            let admin_policy = GroupPolicy {
-                admin_gid: Some(expected_gid),
-                mon_gid: None,
-            };
+            let mon_policy = GroupPolicy::with_mon_gid(Some(expected_gid));
             assert_eq!(
-                authenticate_peer(fd, &admin_policy).unwrap().role,
-                PeerRole::Admin
-            );
-
-            let mon_policy = GroupPolicy {
-                admin_gid: None,
-                mon_gid: Some(expected_gid),
-            };
-            assert_eq!(
-                authenticate_peer(fd, &mon_policy).unwrap().role,
-                PeerRole::ReadOnly
+                authenticate_peer(fd, &mon_policy).unwrap().persona,
+                PeerPersona::Observer
             );
 
             // Pick a supplementary GID distinct from primary GID if one exists.
             if let Some(&distinct_sg) = expected_supp.iter().find(|&&g| g != expected_gid) {
                 assert_eq!(
-                    authenticate_peer(
-                        fd,
-                        &GroupPolicy {
-                            admin_gid: Some(distinct_sg),
-                            mon_gid: None,
-                        },
-                    )
-                    .unwrap()
-                    .role,
-                    PeerRole::Admin
-                );
-                assert_eq!(
-                    authenticate_peer(
-                        fd,
-                        &GroupPolicy {
-                            admin_gid: None,
-                            mon_gid: Some(distinct_sg),
-                        },
-                    )
-                    .unwrap()
-                    .role,
-                    PeerRole::ReadOnly
+                    authenticate_peer(fd, &GroupPolicy::with_mon_gid(Some(distinct_sg)))
+                        .unwrap()
+                        .persona,
+                    PeerPersona::Observer
                 );
             }
 
-            // Pick unused GIDs not in {expected_gid} U expected_supp -> PermissionDenied.
+            // Pick an unused GID not in {expected_gid} U expected_supp -> PermissionDenied.
             let mut unused = 4_000_000_000u32;
             while unused == expected_gid || expected_supp.contains(&unused) {
                 unused += 1;
             }
-            let deny_err = authenticate_peer(
-                fd,
-                &GroupPolicy {
-                    admin_gid: Some(unused),
-                    mon_gid: Some(unused + 1),
-                },
-            )
-            .unwrap_err();
+            let deny_err =
+                authenticate_peer(fd, &GroupPolicy::with_mon_gid(Some(unused))).unwrap_err();
             assert!(matches!(
                 deny_err,
                 AuthError::PermissionDenied {
@@ -467,15 +437,19 @@ mod tests {
 
         let expected_uid = unsafe { libc::geteuid() };
         let expected_gid = unsafe { libc::getegid() };
-        let policy = GroupPolicy {
-            admin_gid: Some(expected_gid),
-            mon_gid: None,
-        };
+        let policy = GroupPolicy::with_mon_gid(Some(expected_gid));
         let auth = authenticate_peer(server_stream.as_raw_fd(), &policy).unwrap();
         assert_eq!(auth.pid, std::process::id() as i32);
         assert_eq!(auth.uid, expected_uid);
         assert_eq!(auth.gid, expected_gid);
-        assert_eq!(auth.role, PeerRole::Admin);
+        assert_eq!(
+            auth.persona,
+            if expected_uid == 0 {
+                PeerPersona::Admin
+            } else {
+                PeerPersona::Observer
+            }
+        );
 
         drop(client);
         drop(server_stream);

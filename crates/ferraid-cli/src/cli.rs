@@ -1,13 +1,11 @@
-//! Clean-break hybrid `ferraid` command-line surface (Design 02 §7.1–§7.2):
-//! short daily top-level verbs (`status`, `top`, `events`, `up`, `down`,
-//! `scrub`, `cancel`, `pause`, `resume`, `serve`) plus explicit namespaces
-//! (`pool`, `disk`, `nonraid`) for structural and destructive operations, all
-//! mutating verbs routed through the shared `ActionPlan -> Execute` confirmation
-//! flow.
+//! Hybrid `ferraid` command-line surface: short daily top-level verbs
+//! (`status`, `top`, `events`, `up`, `down`, `scrub`, `cancel`, `pause`,
+//! `resume`, `serve`) plus explicit namespaces (`pool`, `disk`, `nonraid`) for
+//! structural and destructive operations, with mutating verbs routed through
+//! the stateless `PreviewPlan -> Execute` confirmation flow.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -17,7 +15,7 @@ use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction, NonraidImportSpec};
 
 use crate::render::{self, ColorMode, RenderStyle};
-use ferraid_engine::control::pool_service::{self, AdminHelperConfig, EXIT_OK};
+use ferraid_engine::control::pool_service::{self, EXIT_OK};
 use ferraid_engine::storage::planner::check_confirmations;
 use ferraid_engine::storage::pool_create::DataInitMode;
 
@@ -108,7 +106,7 @@ impl From<CliOffArrayIntentPolicy> for OffArrayIntentErrorPolicy {
     }
 }
 
-// ---- Clap command tree (Design 02 §7.1) ------------------------------------
+// ---- Clap command tree -----------------------------------------------------
 
 #[derive(Parser, Debug)]
 #[command(
@@ -362,7 +360,7 @@ pub enum Command {
         action: NonraidCommand,
     },
 
-    /// Internal systemd & udev helpers (`admin-helper`, `udev-link`).
+    /// Internal udev helper (`udev-link`).
     #[command(hide = true)]
     Internal {
         #[command(subcommand)]
@@ -495,16 +493,16 @@ pub enum PoolCommand {
         color: CliColorMode,
     },
 
-    /// Rename a pool (online via `pool.sock` if running, or offline if stopped).
+    /// Rename a stopped pool (offline only).
     Rename {
         /// Existing pool name or unique GUID prefix.
         pool: String,
         /// New pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
         new_name: String,
-        /// Explicit member device paths (offline rename only).
+        /// Explicit member device paths (repeatable).
         #[arg(long)]
         device: Vec<PathBuf>,
-        /// Directory to scan for member devices (offline rename only).
+        /// Directory to scan for member devices.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
         #[arg(long)]
@@ -817,15 +815,6 @@ pub enum NonraidCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum InternalCommand {
-    /// Stateless socket-activated Ring-3 admin helper (`ferraid-admin.service`).
-    AdminHelper {
-        /// Idle exit timeout in seconds (accepts `30` or `30s`).
-        #[arg(long, default_value = "30")]
-        idle_timeout: String,
-        /// Optional device scan directory override.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
-    },
     /// Read-only `udev` helper printing `ID_FERRAID_POOL` and `ID_FERRAID_MEMBER`.
     UdevLink {
         /// Kernel block device name (`ublkb0` or `/dev/ublkb0`).
@@ -855,10 +844,10 @@ pub enum TestPassthroughAction {
     },
 }
 
-// ---- Shared Plan -> Execute Confirmation Helper (Design 02 §4.3) -----------
+// ---- Shared PreviewPlan -> Execute Confirmation Helper ---------------------
 
-/// Common confirmation & output arguments for all mutating `Plan -> Execute`
-/// CLI commands.
+/// Common confirmation & output arguments for all mutating `PreviewPlan ->
+/// Execute` CLI commands.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanConfirmArgs {
     pub dry_run: bool,
@@ -867,7 +856,7 @@ pub struct PlanConfirmArgs {
     pub style: RenderStyle,
 }
 
-/// Evaluate Phase 1 [`ActionPlan`] confirmation rules:
+/// Evaluate [`ActionPlan`] confirmation rules:
 /// - `--dry-run`: render the plan (human or JSON) and return `Ok(false)`.
 /// - Validate all required [`ConfirmFlags`] (`--adopt`/`--force`/`--confirm-pool`).
 /// - `--yes`: return `Ok(true)` immediately.
@@ -875,27 +864,17 @@ pub struct PlanConfirmArgs {
 /// - Non-TTY without `--yes`: refuse cleanly with exit `1`.
 pub fn confirm_action_plan(
     plan: &ActionPlan,
-    seqno: Option<u64>,
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
 ) -> Result<bool> {
     let stdin_is_tty = unsafe { libc::isatty(0) == 1 };
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    confirm_action_plan_with_io(
-        plan,
-        seqno,
-        provided,
-        args,
-        stdin_is_tty,
-        &mut stdin,
-        &mut stdout,
-    )
+    confirm_action_plan_with_io(plan, provided, args, stdin_is_tty, &mut stdin, &mut stdout)
 }
 
 pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
     plan: &ActionPlan,
-    seqno: Option<u64>,
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
     stdin_is_tty: bool,
@@ -906,22 +885,14 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
         if args.json {
             writeln!(writer, "{}", serde_json::to_string_pretty(plan)?)?;
         } else {
-            write!(
-                writer,
-                "{}",
-                render::format_action_plan(plan, seqno, args.style)
-            )?;
+            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
         }
         return Ok(false);
     }
 
     if let Err(msg) = check_confirmations(&plan.required_confirmations, provided) {
         if !args.json {
-            write!(
-                writer,
-                "{}",
-                render::format_action_plan(plan, seqno, args.style)
-            )?;
+            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
         }
         bail!("{msg}");
     }
@@ -932,11 +903,7 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
 
     if !stdin_is_tty {
         if !args.json {
-            write!(
-                writer,
-                "{}",
-                render::format_action_plan(plan, seqno, args.style)
-            )?;
+            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
         }
         bail!(
             "confirmation required: re-run with `--yes` for non-interactive execution \
@@ -944,11 +911,7 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
         );
     }
 
-    write!(
-        writer,
-        "{}",
-        render::format_action_plan(plan, seqno, args.style)
-    )?;
+    write!(writer, "{}", render::format_action_plan(plan, args.style))?;
     write!(writer, "Proceed? [y/N]: ")?;
     writer.flush()?;
     let mut answer = String::new();
@@ -988,15 +951,6 @@ pub(crate) fn parse_slot_spec(spec: &str) -> Result<(u32, String)> {
     let dev = dev.trim();
     ensure!(!dev.is_empty(), "empty device path in --slot '{spec}'");
     Ok((slot, dev.to_string()))
-}
-
-pub(crate) fn parse_duration_secs(raw: &str) -> Result<Duration> {
-    let s = raw.trim();
-    let num_str = s.strip_suffix('s').unwrap_or(s);
-    let secs: u64 = num_str.parse().map_err(|_| {
-        anyhow::anyhow!("invalid duration '{raw}' (expected seconds, e.g. 30 or 30s)")
-    })?;
-    Ok(Duration::from_secs(secs))
 }
 
 // ---- Dispatch --------------------------------------------------------------
@@ -1611,20 +1565,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             ),
         },
         Command::Internal { action } => match action {
-            InternalCommand::AdminHelper {
-                idle_timeout,
-                scan_dir,
-            } => {
-                let dur = parse_duration_secs(&idle_timeout)?;
-                pool_service::run_admin_helper(AdminHelperConfig {
-                    idle_timeout: dur,
-                    run_dir,
-                    host_config_dir,
-                    scan_dir,
-                    policy: None,
-                })?;
-                Ok(EXIT_OK)
-            }
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;
                 Ok(EXIT_OK)
@@ -1847,17 +1787,8 @@ mod tests {
             ])
             .is_ok()
         );
-        assert!(
-            Cli::try_parse_from([
-                "ferraid",
-                "internal",
-                "admin-helper",
-                "--idle-timeout",
-                "30s"
-            ])
-            .is_ok()
-        );
         assert!(Cli::try_parse_from(["ferraid", "internal", "udev-link", "ublkb0"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "internal", "admin-helper"]).is_err());
 
         // Legacy flat commands no longer exist (clean break).
         assert!(Cli::try_parse_from(["ferraid", "create", "tank"]).is_err());
@@ -1868,10 +1799,9 @@ mod tests {
     #[test]
     fn action_plan_dry_run_confirm_flags_and_tty_prompt_gating() {
         let plan = ActionPlan {
-            plan_token: "abcdef1234567890".into(),
-            ttl_secs: 120,
             summary: "create pool 'tank'".into(),
-            target_fingerprint: "fp".into(),
+            config_seqno: 0,
+            target_fingerprint: "abcdef1234567890".into(),
             impacts: vec![PlanImpact::AdoptsExistingData {
                 device: "/dev/sda".into(),
                 fstype: Some("xfs".into()),
@@ -1888,7 +1818,6 @@ mod tests {
         let mut input = Cursor::new(b"" as &[u8]);
         let go = confirm_action_plan_with_io(
             &plan,
-            Some(0),
             &ConfirmFlags::default(),
             PlanConfirmArgs {
                 dry_run: true,
@@ -1910,7 +1839,6 @@ mod tests {
         let mut out2 = Vec::new();
         let err = confirm_action_plan_with_io(
             &plan,
-            Some(0),
             &ConfirmFlags::default(),
             PlanConfirmArgs {
                 dry_run: false,
@@ -1933,7 +1861,6 @@ mod tests {
         let mut out3 = Vec::new();
         let err_ntty = confirm_action_plan_with_io(
             &plan,
-            Some(0),
             &adopt_ok,
             PlanConfirmArgs {
                 dry_run: false,
@@ -1954,7 +1881,6 @@ mod tests {
         assert!(
             confirm_action_plan_with_io(
                 &plan,
-                Some(0),
                 &adopt_ok,
                 PlanConfirmArgs {
                     dry_run: false,
@@ -1974,7 +1900,6 @@ mod tests {
         assert!(
             !confirm_action_plan_with_io(
                 &plan,
-                Some(0),
                 &adopt_ok,
                 PlanConfirmArgs {
                     dry_run: false,

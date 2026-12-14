@@ -2,7 +2,7 @@
 //! stateful — all member-disk IO (via its own io_uring wrapped in
 //! [`MeteredUringDev`]), the per-parity-disk write-intent logs, the mirrored
 //! on-disk config, stripe locks, bounded event ring, adaptive telemetry ticker,
-//! subscriber fanout, Ring-2 anti-TOCTOU plan cache, and cooperative
+//! subscriber fanout, stateless `PreviewPlan -> Execute` guard, and cooperative
 //! background jobs.
 //!
 //! ublk queue threads forward every guest op here through the mailbox +
@@ -46,11 +46,9 @@ use crate::control::mountinfo;
 use crate::datapath::io::metered_dev::{DevOsTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::{UringDev, UringReactor};
 use crate::storage::planner::{
-    OnlinePoolContext, PlanCache, PlanValidationError, derive_online_plan, fingerprint_paths,
+    DerivedPlan, OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
 };
-use crate::storage::pool_lock::{
-    ensure_member_symlink, remove_member_symlink, rotate_pool_symlinks, validate_safe_name,
-};
+use crate::storage::pool_lock::{ensure_member_symlink, remove_member_symlink, validate_safe_name};
 
 mod boot;
 mod config;
@@ -77,13 +75,13 @@ type Core = ArrayCore<Dev>;
 
 /// Dwell before an idle dirty region is durably cleared.
 const DWELL_MS: u64 = 10_000;
-/// Idle ticker cadence when no fast `Subscribe` clients are attached (Design 02 §5.2).
+/// Idle ticker cadence when no fast `Subscribe` clients are attached.
 const TICK_IDLE_MS: u64 = 1_000;
-/// Floor for subscriber-requested telemetry cadence (Design 02 §4.1).
+/// Floor for subscriber-requested telemetry cadence.
 const TICK_MIN_SUB_MS: u64 = 250;
 /// Minimum interval between dwell idle-clear passes when ticker is running fast.
 const IDLE_CLEAR_CADENCE_MS: u64 = 1_000;
-/// Bounded in-memory event ring capacity (Design 02 §5.5).
+/// Bounded in-memory event ring capacity.
 const EVENT_RING_CAP: usize = 256;
 /// Number of recent events embedded directly in [`StatusInfo::recent_events`].
 const RECENT_EVENTS_COUNT: usize = 10;
@@ -505,7 +503,6 @@ pub(crate) struct CoordState {
     latest_disk_os: RefCell<BTreeMap<DiskRef, DiskOsSnapshot>>,
     latest_vdev_rates: RefCell<Vec<DiskLiveRates>>,
     last_idle_clear_tick_ms: Cell<u64>,
-    plan_cache: RefCell<PlanCache>,
     pub(crate) vdev_sizes: Vec<u64>,
     pub(crate) iparams: ferraid_core::intent::IntentParams,
     pub(crate) array_guid: Guid,
@@ -595,11 +592,6 @@ impl CoordState {
             }
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
-            CoordMsg::PoolRename { new_name, done } => {
-                self.on_pool_rename(new_name, move |res| {
-                    let _ = done.send(res);
-                });
-            }
             CoordMsg::DiskRename {
                 disk,
                 new_name,
@@ -609,12 +601,14 @@ impl CoordState {
                     let _ = done.send(res);
                 });
             }
-            CoordMsg::Plan { action, done } => self.on_plan(action, done),
+            CoordMsg::PreviewPlan { action, done } => self.on_preview_plan(action, done),
             CoordMsg::Execute {
-                plan_token,
+                action,
+                expected_fingerprint,
+                expected_seqno,
                 confirm,
                 done,
-            } => self.on_execute(plan_token, confirm, done),
+            } => self.on_execute(action, expected_fingerprint, expected_seqno, confirm, done),
             CoordMsg::Tick { now_ms } => self.on_tick(now_ms),
             CoordMsg::Shutdown => {
                 *shutting_down = true;
@@ -1523,69 +1517,6 @@ impl CoordState {
         }
     }
 
-    fn on_pool_rename(
-        self: &Rc<Self>,
-        new_name: String,
-        reply: impl FnOnce(Result<(), String>) + 'static,
-    ) {
-        if self.read_only {
-            reply(Err(
-                "array is mounted read-only; `pool rename` is disabled".into()
-            ));
-            return;
-        }
-        if self.recovery.running() {
-            reply(Err("array is recovering".into()));
-            return;
-        }
-        if let Err(e) = validate_safe_name(&new_name) {
-            reply(Err(format!("{e:#}")));
-            return;
-        }
-        let old_name = self.config.current().0.array_name;
-        if old_name == new_name {
-            reply(Ok(()));
-            return;
-        }
-        let state = Rc::clone(self);
-        self.spawn(async move {
-            let new_name_commit = new_name.clone();
-            let res = state
-                .config
-                .commit(|m| {
-                    m.array_name = new_name_commit.clone();
-                })
-                .await;
-            match res {
-                Ok(seqno) => {
-                    log::info!("renamed pool '{old_name}' -> '{new_name}' (config seqno {seqno})");
-                    if let Some(ref base) = state.symlink_base_dir {
-                        if let Err(e) = rotate_pool_symlinks(base, &old_name, &new_name) {
-                            log::warn!(
-                                "symlink rotation {} -> {} failed: {e:#}",
-                                old_name,
-                                new_name
-                            );
-                        } else {
-                            let mut vdevs = state.attached_vdevs.borrow_mut();
-                            for v in vdevs.iter_mut() {
-                                if v.symlink_path.is_some() {
-                                    v.symlink_path = Some(
-                                        base.join(&new_name).join(&v.name).display().to_string(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let info = state.build_status_info();
-                    state.events.broadcast_snapshot(&info);
-                    reply(Ok(()));
-                }
-                Err(e) => reply(Err(e)),
-            }
-        });
-    }
-
     fn on_disk_rename(
         self: &Rc<Self>,
         disk: String,
@@ -1686,31 +1617,28 @@ impl CoordState {
         });
     }
 
-    fn on_plan(&self, action: PlanAction, done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>) {
+    fn derive_live_plan(&self, action: &PlanAction) -> Result<DerivedPlan, CoordRpcError> {
         if self.read_only {
-            let _ = done.send(Err(CoordRpcError::err(
+            return Err(CoordRpcError::err(
                 RpcErrorCode::InvalidState,
                 "array is mounted read-only; mutations are disabled",
-            )));
-            return;
+            ));
         }
         if self.recovery.running() {
-            let _ = done.send(Err(CoordRpcError::err(
+            return Err(CoordRpcError::err(
                 RpcErrorCode::InvalidState,
                 "array is recovering",
-            )));
-            return;
+            ));
         }
         if !action.is_online() {
-            let _ = done.send(Err(CoordRpcError::err(
+            return Err(CoordRpcError::err(
                 RpcErrorCode::InvalidRequest,
-                "offline/host Ring-3 actions cannot be planned on pool.sock",
-            )));
-            return;
+                "offline actions cannot be planned or executed on pool.sock",
+            ));
         }
 
         let (doc, seqno) = self.config.current();
-        let target_disk_spec = match &action {
+        let target_disk_spec = match action {
             PlanAction::DiskFail { disk }
             | PlanAction::DiskReplace { disk, .. }
             | PlanAction::DiskReattach { disk }
@@ -1726,24 +1654,20 @@ impl CoordState {
                         .map(|m| m.name.clone())
                         .unwrap_or_else(|| spec.to_string());
                     let rec_path = self.config.dev_path(guid).map(PathBuf::from);
-                    if let PlanAction::DiskRename { ref new_name, .. } = action
+                    if let PlanAction::DiskRename { new_name, .. } = action
                         && doc
                             .members
                             .iter()
                             .any(|m| m.guid != guid && m.name == *new_name)
                     {
-                        let _ = done.send(Err(CoordRpcError::err(
+                        return Err(CoordRpcError::err(
                             RpcErrorCode::InvalidRequest,
                             format!("member name '{new_name}' is already in use"),
-                        )));
-                        return;
+                        ));
                     }
                     Some((name, role, rec_path))
                 }
-                Err(e) => {
-                    let _ = done.send(Err(CoordRpcError::err(RpcErrorCode::NotFound, e)));
-                    return;
-                }
+                Err(e) => return Err(CoordRpcError::err(RpcErrorCode::NotFound, e)),
             }
         } else {
             None
@@ -1769,24 +1693,23 @@ impl CoordState {
             target_member,
         };
 
-        let derived = match derive_online_plan(&action, &ctx) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = done.send(Err(CoordRpcError::err(RpcErrorCode::InvalidRequest, e)));
-                return;
-            }
-        };
+        derive_online_plan(action, &ctx)
+            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))
+    }
 
-        let plan = self
-            .plan_cache
-            .borrow_mut()
-            .insert(action, derived, seqno, Instant::now());
-        let _ = done.send(Ok(plan));
+    fn on_preview_plan(
+        &self,
+        action: PlanAction,
+        done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
+    ) {
+        let _ = done.send(self.derive_live_plan(&action).map(|d| d.plan));
     }
 
     fn on_execute(
         self: &Rc<Self>,
-        plan_token: String,
+        action: PlanAction,
+        expected_fingerprint: String,
+        expected_seqno: u64,
         confirm: ConfirmFlags,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     ) {
@@ -1804,57 +1727,52 @@ impl CoordState {
             )));
             return;
         }
+        if !action.is_online() {
+            let _ = done.send(Err(CoordRpcError::err(
+                RpcErrorCode::InvalidRequest,
+                "offline actions cannot execute on pool.sock",
+            )));
+            return;
+        }
 
-        let target_paths = {
-            let cache = self.plan_cache.borrow();
-            match cache.peek(&plan_token) {
-                Some(entry) => entry.target_paths.clone(),
-                None => {
-                    let _ = done.send(Err(CoordRpcError::err(
-                        RpcErrorCode::NotFound,
-                        "unknown or already-consumed plan_token",
-                    )));
-                    return;
-                }
+        // Check config_seqno before member resolution so a concurrent rename
+        // or topology change reliably reports StalePlan rather than NotFound.
+        let (_doc, live_seqno) = self.config.current();
+        if live_seqno != expected_seqno {
+            let _ = done.send(Err(CoordRpcError::Conflict(
+                ferraid_proto::rpc::ConflictReason::StalePlan {
+                    expected: format!("{expected_fingerprint} (seqno {expected_seqno})"),
+                    current: format!("seqno {live_seqno}"),
+                },
+            )));
+            return;
+        }
+
+        let derived = match self.derive_live_plan(&action) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = done.send(Err(err));
+                return;
             }
         };
 
-        let (_doc, seqno) = self.config.current();
-        let (_probed, current_fp) = fingerprint_paths(&target_paths, seqno, Some(self.array_guid));
-
-        let pending = match self.plan_cache.borrow_mut().validate_and_take(
-            &plan_token,
-            &current_fp,
+        if let Err(err) = verify_stateless_plan(
+            &derived.plan,
+            &expected_fingerprint,
+            expected_seqno,
             &confirm,
-            Instant::now(),
         ) {
-            Ok(p) => p,
-            Err(PlanValidationError::NotFound) => {
-                let _ = done.send(Err(CoordRpcError::err(
-                    RpcErrorCode::NotFound,
-                    "unknown or already-consumed plan_token",
-                )));
-                return;
-            }
-            Err(PlanValidationError::Conflict(reason)) => {
-                let _ = done.send(Err(CoordRpcError::Conflict(reason)));
-                return;
-            }
-            Err(PlanValidationError::MissingConfirmation(msg)) => {
-                let _ = done.send(Err(CoordRpcError::err(RpcErrorCode::InvalidRequest, msg)));
-                return;
-            }
-        };
+            let rpc_err = match err {
+                PlanVerifyError::Stale(reason) => CoordRpcError::Conflict(reason),
+                PlanVerifyError::MissingConfirmation(msg) => {
+                    CoordRpcError::err(RpcErrorCode::InvalidRequest, msg)
+                }
+            };
+            let _ = done.send(Err(rpc_err));
+            return;
+        }
 
-        match pending.action {
-            PlanAction::PoolRename { new_name } => {
-                self.on_pool_rename(new_name, move |res| {
-                    let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Ok)
-                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                    );
-                });
-            }
+        match action {
             PlanAction::DiskRename { disk, new_name } => {
                 self.on_disk_rename(disk, new_name, move |res| {
                     let _ = done.send(
@@ -1894,7 +1812,7 @@ impl CoordState {
             _ => {
                 let _ = done.send(Err(CoordRpcError::err(
                     RpcErrorCode::InvalidRequest,
-                    "offline Ring-3 plan cannot execute on pool.sock",
+                    "offline action cannot execute on pool.sock",
                 )));
             }
         }
@@ -2377,7 +2295,6 @@ fn run(
         latest_disk_os: RefCell::new(BTreeMap::new()),
         latest_vdev_rates: RefCell::new(Vec::new()),
         last_idle_clear_tick_ms: Cell::new(0),
-        plan_cache: RefCell::new(PlanCache::new()),
         vdev_sizes,
         iparams: boot.iparams,
         array_guid,
@@ -3710,37 +3627,63 @@ mod tests {
             0,
         );
 
-        // Plan two actions at the same config_seqno; executing the first must
-        // invalidate the second with ConflictReason::StalePlan!
-        let p1 = boot
+        // PoolRename is strictly offline-only and rejected on pool.sock.
+        let rename_pool_err = boot
             .handle
-            .plan_rpc(PlanAction::PoolRename {
+            .preview_plan_rpc(PlanAction::PoolRename {
+                pool: "origpool".into(),
                 new_name: "newpool".into(),
             })
+            .unwrap();
+        assert!(matches!(
+            rename_pool_err,
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+
+        // Preview two online actions at the same config_seqno; executing the
+        // first must invalidate the second with ConflictReason::StalePlan.
+        let rename_act = PlanAction::DiskRename {
+            disk: "d0".into(),
+            new_name: "alpha".into(),
+        };
+        let fail_act = PlanAction::DiskFail { disk: "d0".into() };
+        let p1 = boot
+            .handle
+            .preview_plan_rpc(rename_act.clone())
             .unwrap()
             .unwrap();
         let p2 = boot
             .handle
-            .plan_rpc(PlanAction::DiskRename {
-                disk: "d0".into(),
-                new_name: "alpha".into(),
-            })
+            .preview_plan_rpc(fail_act.clone())
             .unwrap()
             .unwrap();
 
         let ex1 = boot
             .handle
-            .execute_rpc(p1.plan_token, ConfirmFlags::default())
+            .execute_rpc(
+                rename_act,
+                p1.target_fingerprint,
+                p1.config_seqno,
+                ConfirmFlags::default(),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(ex1, ExecuteOutcome::Ok);
-        assert_eq!(boot.handle.status().unwrap().array_name, "newpool");
-        assert!(sym_dir.join("newpool").join("d0").is_symlink());
+        assert!(sym_dir.join("origpool").join("alpha").is_symlink());
+        assert!(!sym_dir.join("origpool").join("d0").exists());
 
         // Executing p2 now must fail with StalePlan because config_seqno moved.
         let ex2 = boot
             .handle
-            .execute_rpc(p2.plan_token, ConfirmFlags::default())
+            .execute_rpc(
+                fail_act,
+                p2.target_fingerprint,
+                p2.config_seqno,
+                ConfirmFlags::default(),
+            )
             .unwrap();
         assert!(
             matches!(
@@ -3750,33 +3693,23 @@ mod tests {
             "expected StalePlan after seqno change, got {ex2:?}"
         );
 
-        // Fresh plan for DiskRename succeeds and updates symlink.
-        let p3 = boot
-            .handle
-            .plan_rpc(PlanAction::DiskRename {
-                disk: "d0".into(),
-                new_name: "alpha".into(),
-            })
-            .unwrap()
-            .unwrap();
-        boot.handle
-            .execute_rpc(p3.plan_token, ConfirmFlags::default())
-            .unwrap()
-            .unwrap();
-        assert!(sym_dir.join("newpool").join("alpha").is_symlink());
-        assert!(!sym_dir.join("newpool").join("d0").exists());
-
-        // Plan -> Execute DiskFail works via Ring-2 guard.
+        // Fresh preview -> execute DiskFail succeeds cleanly.
+        let fail_alpha = PlanAction::DiskFail {
+            disk: "alpha".into(),
+        };
         let pf = boot
             .handle
-            .plan_rpc(PlanAction::DiskFail {
-                disk: "alpha".into(),
-            })
+            .preview_plan_rpc(fail_alpha.clone())
             .unwrap()
             .unwrap();
         assert!(!pf.impacts.is_empty());
         boot.handle
-            .execute_rpc(pf.plan_token, ConfirmFlags::default())
+            .execute_rpc(
+                fail_alpha,
+                pf.target_fingerprint,
+                pf.config_seqno,
+                ConfirmFlags::default(),
+            )
             .unwrap()
             .unwrap();
         let st = boot.handle.status().unwrap();
