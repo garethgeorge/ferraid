@@ -337,17 +337,18 @@ impl Geometry {
             && self.parity_au.iter().all(|&a| a == 512)
     }
 
-    fn meta_params(&self) -> MetaParams {
+    fn meta_part_bytes(&self) -> u64 {
         if self.intent_regions_override.is_some() {
             // 36 KiB = 1 anchor + 2 config slots + 6 intent pages (2 header +
             // 2 bitmap pairs covering > 32,128 regions).
-            MetaParams {
-                reserve_bytes: 36 * 1024,
-                config_slot_bytes: 4096,
-            }
+            36 * 1024
         } else {
-            testkit::small_meta()
+            testkit::SMALL_META_PART_BYTES
         }
+    }
+
+    fn meta_params(&self) -> MetaParams {
+        testkit::small_meta()
     }
 
     fn intent_region_count(&self, pcover: u64) -> u64 {
@@ -360,25 +361,42 @@ impl Geometry {
         if self.intent_regions_override.is_none() {
             return testkit::parity_dev_len(pcover, self.region);
         }
-        let meta = self.meta_params();
+        let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
+        let part2 = self.meta_part_bytes();
         let req_intent = device_len_required(self.intent_region_count(pcover));
-        let mut len = pcover + meta.reserve_bytes + 4096;
-        loop {
-            if let Ok(g) = MetaGeometry::parity(len, self.region, meta)
-                && g.usable() >= pcover
-                && g.intent_window_len() >= req_intent
-            {
-                return len;
-            }
-            len += 4096;
-        }
+        let g = MetaGeometry::dedicated_partition(part2, usable, self.region, self.meta_params())
+            .expect("sim parity meta geometry fits");
+        assert!(
+            g.intent_window_len() >= req_intent,
+            "sim parity intent window {} < required {req_intent}",
+            g.intent_window_len()
+        );
+        usable + part2
     }
 
     fn parity_member(&self, dev: &SimDev) -> Result<Wdev, String> {
-        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
-            .map_err(|e| format!("meta geometry: {e}"))?;
-        geom.parity_data(dev.clone())
-            .map_err(|e| format!("parity window: {e}"))
+        let part2 = self.meta_part_bytes();
+        let payload_len = dev
+            .len_bytes()
+            .checked_sub(part2)
+            .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
+        let _geom =
+            MetaGeometry::dedicated_partition(part2, payload_len, self.region, self.meta_params())
+                .map_err(|e| format!("meta geometry: {e}"))?;
+        WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
+    }
+
+    fn intent_window(&self, dev: &SimDev) -> Result<Wdev, String> {
+        let part2 = self.meta_part_bytes();
+        let payload_len = dev
+            .len_bytes()
+            .checked_sub(part2)
+            .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
+        let geom =
+            MetaGeometry::dedicated_partition(part2, payload_len, self.region, self.meta_params())
+                .map_err(|e| format!("meta geometry: {e}"))?;
+        WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
+            .map_err(|e| format!("intent window: {e}"))
     }
 
     async fn create_intent(
@@ -387,11 +405,7 @@ impl Geometry {
         pcover: u64,
         all_dirty: bool,
     ) -> Result<IntentLog<Wdev>, String> {
-        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
-            .map_err(|e| format!("meta geometry: {e}"))?;
-        let window = geom
-            .intent_window(dev.clone())
-            .map_err(|e| format!("intent window: {e}"))?;
+        let window = self.intent_window(dev)?;
         let rc = self.intent_region_count(pcover);
         let log = IntentLog::create(window, IntentParams::new(FUZZ_UUID, self.region, rc))
             .await
@@ -409,11 +423,7 @@ impl Geometry {
         dev: &SimDev,
         pcover: u64,
     ) -> Result<IntentLog<Wdev>, String> {
-        let geom = MetaGeometry::parity(dev.len_bytes(), self.region, self.meta_params())
-            .map_err(|e| format!("meta geometry: {e}"))?;
-        let window = geom
-            .intent_window(dev.clone())
-            .map_err(|e| format!("intent window: {e}"))?;
+        let window = self.intent_window(dev)?;
         match IntentLog::open(window).await {
             Ok(log) => Ok(log),
             Err(IntentError::NoValidHeader) => self.create_intent(dev, pcover, true).await,
@@ -4655,8 +4665,17 @@ fn topo_add_data_disk(
         h.summary.topo_pcover_grew += 1;
         let needed = h.geo.parity_dev_len(new_pcover);
         for (j, pdev) in h.rig.parity.iter_mut().enumerate() {
-            let fits = MetaGeometry::parity(pdev.len_bytes(), h.geo.region, h.geo.meta_params())
-                .is_ok_and(|g| g.usable() >= new_pcover);
+            let part2 = h.geo.meta_part_bytes();
+            let fits = pdev.len_bytes().checked_sub(part2).is_some_and(|usable| {
+                usable >= new_pcover
+                    && MetaGeometry::dedicated_partition(
+                        part2,
+                        usable,
+                        h.geo.region,
+                        h.geo.meta_params(),
+                    )
+                    .is_ok()
+            });
             if !fits {
                 *pdev = SimDev::with_atomic_unit(
                     needed,

@@ -332,21 +332,23 @@ fn windowed_tail_log_survives_underlying_power_cut() {
     let master = 0x0071_7A11;
     const REGION: u64 = 64 * 1024;
 
-    // A 1 MiB "parity disk" with a sim-scale tail metadata region.
+    // A 1 MiB "parity disk" with a sim-scale Partition 2 metadata tail (28 KiB).
+    const PART2_LEN: u64 = 28 * 1024;
     let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
+    let usable_u64 = dev.len_bytes() - PART2_LEN;
     let meta = MetaParams {
-        reserve_bytes: 28 * 1024,
         config_slot_bytes: 4096,
     };
-    let geom = MetaGeometry::parity(dev.len_bytes(), REGION, meta).unwrap();
-    let usable = geom.usable() as usize;
+    let geom = MetaGeometry::dedicated_partition(PART2_LEN, usable_u64, REGION, meta).unwrap();
+    let usable = usable_u64 as usize;
     let params = IntentParams::new([0xA5; 16], REGION, 8);
     assert!(geom.intent_window_len() >= params.device_len_required());
 
-    // Create + mark over the tail window.
+    // Create + mark over the Partition 2 intent window.
     {
         let mut ex = SimExecutor::from_seed(master);
-        let window: WindowedDev<SimDev> = geom.intent_window(dev.clone()).unwrap();
+        let window: WindowedDev<SimDev> =
+            WindowedDev::new(dev.clone(), usable_u64, geom.intent_window_len()).unwrap();
         let log = Rc::new(run_to(&mut ex, IntentLog::create(window, params.clone())).unwrap());
         let l = log.clone();
         run_to(&mut ex, async move {
@@ -369,7 +371,8 @@ fn windowed_tail_log_survives_underlying_power_cut() {
 
     // Reopen through a fresh window over the same disk.
     let mut ex = SimExecutor::from_seed(master + 1);
-    let window: WindowedDev<SimDev> = geom.intent_window(dev.clone()).unwrap();
+    let window: WindowedDev<SimDev> =
+        WindowedDev::new(dev.clone(), usable_u64, geom.intent_window_len()).unwrap();
     let log = run_to(&mut ex, IntentLog::open(window)).unwrap();
     assert_eq!(log.dirty_regions(), vec![2, 3, 4], "dirty set survives");
     assert_eq!(log.params(), &params, "geometry survives");

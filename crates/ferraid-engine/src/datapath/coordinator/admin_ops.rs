@@ -233,13 +233,13 @@ impl CoordState {
                         .map(|md| (md.dev(), md.ino()));
                     let self_replace = target_inode.is_some() && target_inode == old_inode;
 
-                    if !self_replace && metadata_mode != MetadataMode::TailAll {
+                    if !self_replace {
                         let target_role = match role {
                             MemberRole::Data => crate::storage::preflight::TargetRole::DataReplace,
                             MemberRole::Parity => crate::storage::preflight::TargetRole::Parity,
                         };
                         let pf_opts = crate::storage::preflight::PreflightOpts {
-                            off_array: metadata_mode == MetadataMode::OffArray,
+                            external_mode: metadata_mode == MetadataMode::External,
                             ..Default::default()
                         };
                         crate::storage::preflight::preflight_check_target(

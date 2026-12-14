@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use ferraid_core::array::{OffArrayIntentErrorPolicy, OpKind};
+use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
 use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction, NonraidImportSpec};
@@ -24,25 +24,19 @@ use ferraid_engine::storage::pool_create::DataInitMode;
 /// CLI value enum for `pool create --meta-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMetadataMode {
-    /// Native v2 (default): 0 ferraid bytes on data disks; GPT Partition 2 on
-    /// parity disks + local host config replica.
-    #[value(name = "parity-meta")]
-    ParityMeta,
-    /// Zero-touch on all disks: config.json + intent_p*.img off-array on host
-    /// storage.
-    #[value(name = "off-array")]
-    OffArray,
-    /// Legacy v1: raw 512 MiB tail reserve on every member disk.
-    #[value(name = "tail-all")]
-    TailAll,
+    /// Symmetric 2-partition GPT on every member disk (default).
+    #[value(name = "gpt")]
+    Gpt,
+    /// Zero-touch on all disks: config.json + intent_p*.img on host storage.
+    #[value(name = "external")]
+    External,
 }
 
 impl From<CliMetadataMode> for MetadataMode {
     fn from(m: CliMetadataMode) -> Self {
         match m {
-            CliMetadataMode::ParityMeta => MetadataMode::ParityMeta,
-            CliMetadataMode::OffArray => MetadataMode::OffArray,
-            CliMetadataMode::TailAll => MetadataMode::TailAll,
+            CliMetadataMode::Gpt => MetadataMode::Gpt,
+            CliMetadataMode::External => MetadataMode::External,
         }
     }
 }
@@ -97,11 +91,11 @@ pub enum CliOffArrayIntentPolicy {
     FailParity,
 }
 
-impl From<CliOffArrayIntentPolicy> for OffArrayIntentErrorPolicy {
+impl From<CliOffArrayIntentPolicy> for ExternalIntentErrorPolicy {
     fn from(p: CliOffArrayIntentPolicy) -> Self {
         match p {
-            CliOffArrayIntentPolicy::Degrade => OffArrayIntentErrorPolicy::DegradeIntent,
-            CliOffArrayIntentPolicy::FailParity => OffArrayIntentErrorPolicy::FailClosed,
+            CliOffArrayIntentPolicy::Degrade => ExternalIntentErrorPolicy::DegradeIntent,
+            CliOffArrayIntentPolicy::FailParity => ExternalIntentErrorPolicy::FailClosed,
         }
     }
 }
@@ -413,10 +407,10 @@ pub enum PoolCommand {
         /// Parity disk device path (repeatable; order defines p0, p1, ...).
         #[arg(long, required = true)]
         parity: Vec<PathBuf>,
-        /// Metadata persistence mode (default: `parity-meta`).
-        #[arg(long, value_enum, default_value_t = CliMetadataMode::ParityMeta)]
+        /// Metadata persistence mode (default: `gpt`).
+        #[arg(long, value_enum, default_value_t = CliMetadataMode::Gpt)]
         meta_mode: CliMetadataMode,
-        /// Override directory for OffArray `intent_p*.img` / `clean_state.json`.
+        /// Override directory for external `intent_p*.img` / `clean_state.json`.
         #[arg(long)]
         meta_dir: Option<PathBuf>,
         /// Secondary atomic config backup/mirror path (repeatable).
@@ -434,12 +428,9 @@ pub enum PoolCommand {
         /// Unpartitioned escape hatch: bind raw disks without writing a GPT.
         #[arg(long)]
         raw: bool,
-        /// Zero-touch adoption of pre-populated data disks (read-only probe).
+        /// Keep existing data on pre-populated data disks.
         #[arg(long)]
         adopt: bool,
-        /// Place ParityMeta Partition 2 inside the 1 MiB GPT head alignment gap.
-        #[arg(long)]
-        head_meta: bool,
         /// Preview the ActionPlan without modifying disks.
         #[arg(long)]
         dry_run: bool,
@@ -1046,7 +1037,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     allow_cloned_disk,
                     clean_flag_only,
                     config_mirror_on_data,
-                    offarray_policy: offarray_intent_policy.into(),
+                    external_intent_policy: offarray_intent_policy.into(),
                 },
                 foreground,
             )?;
@@ -1132,7 +1123,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 allow_cloned_disk,
                 clean_flag_only,
                 config_mirror_on_data,
-                offarray_policy: offarray_intent_policy.into(),
+                external_intent_policy: offarray_intent_policy.into(),
             })?;
             Ok(EXIT_OK)
         }
@@ -1163,7 +1154,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 region_size,
                 raw,
                 adopt,
-                head_meta,
                 dry_run,
                 force,
                 yes,
@@ -1176,7 +1166,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     metadata_mode: meta_mode.into(),
                     data_init,
                     force,
-                    head_meta,
                     host_config_dir,
                     meta_dir,
                     config_mirrors: config_backup,
@@ -1629,7 +1618,6 @@ mod tests {
             "--config-backup",
             "/mnt/usb/cfg.json",
             "--adopt",
-            "--head-meta",
             "--dry-run",
             "--yes",
         ])
@@ -1641,7 +1629,6 @@ mod tests {
                         pool,
                         meta_mode,
                         adopt,
-                        head_meta,
                         dry_run,
                         yes,
                         config_backup,
@@ -1649,8 +1636,8 @@ mod tests {
                     },
             } => {
                 assert_eq!(pool, "tank");
-                assert_eq!(meta_mode, CliMetadataMode::ParityMeta);
-                assert!(adopt && head_meta && dry_run && yes);
+                assert_eq!(meta_mode, CliMetadataMode::Gpt);
+                assert!(adopt && dry_run && yes);
                 assert_eq!(config_backup, vec![PathBuf::from("/mnt/usb/cfg.json")]);
             }
             other => panic!("unexpected: {other:?}"),

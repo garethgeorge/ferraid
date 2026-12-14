@@ -1,12 +1,12 @@
-//! Design 01 §7.1 #3 — Stale-Parity Epoch Simulator Suite (`stale_parity_epoch`).
+//! Stale-Parity Epoch Simulator Suite (`stale_parity_epoch`).
 //!
 //! Exercises both defense-in-depth layers against stale parity re-arrival
-//! (Design 01 §4.1–§4.2) deterministically with `SimDev`, `SimExecutor`,
+//! deterministically with `SimDev`, `SimExecutor`,
 //! `SimHostStore`, `ConfigMirror<SimDev, SimHostStore>`, `IntentLog`, and
 //! `ArrayCore`:
 //!
 //! 1. `p1_rw_degraded_boot_fences_stale_parity_and_rebuilds`:
-//!    Healthy `P=1` `ParityMeta` array -> clean shutdown (`parity_epoch == 0`,
+//!    Healthy `P=1` `Gpt` array -> clean shutdown (`parity_epoch == 0`,
 //!    clean `IntentLog`) -> detach `p0` -> degraded R/W boot commits `S+1` via
 //!    `fence_absent_parity_for_rw_degraded` (`p0.state == Failed`,
 //!    `p0.parity_epoch == 1`) -> land fresh guest writes -> replug stale `p0`
@@ -43,7 +43,7 @@ use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
     MemberRole, MemberState, MetaError, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
@@ -63,13 +63,22 @@ const REGION: u64 = 16384;
 
 type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
 
+fn data_part2_geom() -> MetaGeometry {
+    MetaGeometry::dedicated_data_partition(
+        PART2_LEN,
+        MetaParams {
+            config_slot_bytes: SLOT_BYTES,
+        },
+    )
+    .expect("valid sim dedicated data Partition 2 geometry")
+}
+
 fn part2_geom(parity_len: u64, region_size: u64) -> MetaGeometry {
     MetaGeometry::dedicated_partition(
         PART2_LEN,
         parity_len,
         region_size,
         MetaParams {
-            reserve_bytes: PART2_LEN,
             config_slot_bytes: SLOT_BYTES,
         },
     )
@@ -189,17 +198,20 @@ async fn verify_all_against_oracle(
     Ok(())
 }
 
-/// Self-contained `ParityMeta` array rig with dedicated Partition 2 meta devs,
-/// payload `SimDev`s, `SimHostStore`, and a byte-for-byte data oracle.
-struct ParityMetaRig {
+/// Self-contained symmetric `Gpt` array rig with dedicated Partition 2 meta
+/// devs on EVERY member (data + parity), payload `SimDev`s, `SimHostStore`, and
+/// a byte-for-byte data oracle.
+struct GptRig {
     array_guid: Guid,
     data_lens: Vec<u64>,
     parity_len: u64,
     granule_size: u64,
     region_size: u64,
     region_count: u64,
+    d2_geom: MetaGeometry,
     p2_geom: MetaGeometry,
     data_devs: Vec<SimDev>,
+    data_metas: Vec<SimDev>,
     parity_payloads: Vec<SimDev>,
     parity_metas: Vec<SimDev>,
     parity_guids: Vec<Guid>,
@@ -207,7 +219,7 @@ struct ParityMetaRig {
     oracle: Vec<Vec<u8>>,
 }
 
-impl ParityMetaRig {
+impl GptRig {
     fn build(
         ex: &mut SimExecutor,
         seed: u64,
@@ -225,6 +237,7 @@ impl ParityMetaRig {
         .expect("valid layout");
         let parity_len = layout.required_parity_len_aligned(data_lens.iter().copied(), 4096);
         let region_count = parity_len.div_ceil(region_size).max(1);
+        let d2_geom = data_part2_geom();
         let p2_geom = part2_geom(parity_len, region_size);
         let array_guid = make_guid(0xAA, 0, seed);
 
@@ -232,6 +245,9 @@ impl ParityMetaRig {
             .iter()
             .enumerate()
             .map(|(i, &len)| SimDev::with_atomic_unit(len, 4096, substream(seed, &format!("d{i}"))))
+            .collect();
+        let data_metas: Vec<SimDev> = (0..data_lens.len())
+            .map(|i| SimDev::new(PART2_LEN, substream(seed, &format!("dmeta{i}"))))
             .collect();
         let parity_payloads: Vec<SimDev> = (0..n_parity)
             .map(|j| SimDev::with_atomic_unit(parity_len, 4096, substream(seed, &format!("p{j}"))))
@@ -242,9 +258,12 @@ impl ParityMetaRig {
         let host = SimHostStore::new(substream(seed, "host"));
 
         let mut members = Vec::with_capacity(data_lens.len() + n_parity);
+        let mut data_guids = Vec::with_capacity(data_lens.len());
         for (i, &len) in data_lens.iter().enumerate() {
+            let dguid = make_guid(0xD0, i as u8, seed);
+            data_guids.push(dguid);
             members.push(MemberMeta {
-                guid: make_guid(0xD0, i as u8, seed),
+                guid: dguid,
                 name: format!("d{i}"),
                 role: MemberRole::Data,
                 state: MemberState::Ok,
@@ -252,7 +271,7 @@ impl ParityMetaRig {
                 io_offset: 0,
                 slot: None,
                 parity_epoch: 0,
-                tail_geom: None,
+                tail_geom: Some(d2_geom),
                 identity: Some(make_identity(&format!("d{seed:x}{i}"), len)),
             });
         }
@@ -275,8 +294,8 @@ impl ParityMetaRig {
         }
 
         let meta = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V2,
-            metadata_mode: MetadataMode::ParityMeta,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid,
             array_name: format!("epoch-pool-{seed:x}"),
@@ -286,9 +305,20 @@ impl ParityMetaRig {
             replacements: vec![],
             lineage: vec![],
         };
-        meta.validate().expect("valid ParityMeta");
+        meta.validate().expect("valid Gpt ArrayMeta");
 
-        // Stamp v2 dedicated anchors and epoch-0 IntentLogs inside each parity Partition 2.
+        // Stamp v2 dedicated anchors on EVERY data Partition 2, plus v2 anchors
+        // and epoch-0 IntentLogs inside each parity Partition 2.
+        for (i, dmeta) in data_metas.iter().enumerate() {
+            let dm = dmeta.clone();
+            let dguid = data_guids[i];
+            drive(ex, async move {
+                d2_geom
+                    .write_anchor_v2(&dm, array_guid, dguid, MemberRole::Data)
+                    .await
+                    .unwrap();
+            });
+        }
         for j in 0..n_parity {
             let pmeta = parity_metas[j].clone();
             let pguid = parity_guids[j];
@@ -296,7 +326,7 @@ impl ParityMetaRig {
                 IntentParams::new(array_guid.uuid16(), region_size, region_count).with_epoch(0);
             drive(ex, async move {
                 p2_geom
-                    .write_anchor_v2(&pmeta, array_guid, pguid)
+                    .write_anchor_v2(&pmeta, array_guid, pguid, MemberRole::Parity)
                     .await
                     .unwrap();
                 let win = p2_geom.intent_window(pmeta).unwrap();
@@ -304,9 +334,10 @@ impl ParityMetaRig {
             });
         }
 
-        // Format initial config (seqno == 1) across parity Partition 2s + SimHostStore.
-        let pairs: Vec<(SimDev, MetaGeometry)> =
-            parity_metas.iter().map(|d| (d.clone(), p2_geom)).collect();
+        // Format initial config (seqno == 1) across ALL member Partition 2s + SimHostStore.
+        let mut pairs: Vec<(SimDev, MetaGeometry)> =
+            data_metas.iter().map(|d| (d.clone(), d2_geom)).collect();
+        pairs.extend(parity_metas.iter().map(|d| (d.clone(), p2_geom)));
         let h = host.clone();
         let mirror = drive(ex, async move {
             ConfigMirror::format_with_host(pairs, h, meta).await
@@ -324,8 +355,10 @@ impl ParityMetaRig {
             granule_size,
             region_size,
             region_count,
+            d2_geom,
             p2_geom,
             data_devs,
+            data_metas,
             parity_payloads,
             parity_metas,
             parity_guids,
@@ -353,11 +386,18 @@ impl ParityMetaRig {
         .with_epoch(epoch)
     }
 
-    fn meta_pairs(&self, indices: &[usize]) -> Vec<(SimDev, MetaGeometry)> {
-        indices
+    fn meta_pairs(&self, parity_indices: &[usize]) -> Vec<(SimDev, MetaGeometry)> {
+        let mut out: Vec<(SimDev, MetaGeometry)> = self
+            .data_metas
             .iter()
-            .map(|&j| (self.parity_metas[j].clone(), self.p2_geom))
-            .collect()
+            .map(|d| (d.clone(), self.d2_geom))
+            .collect();
+        out.extend(
+            parity_indices
+                .iter()
+                .map(|&j| (self.parity_metas[j].clone(), self.p2_geom)),
+        );
+        out
     }
 
     fn open_intent(&self, ex: &mut SimExecutor, p_idx: usize) -> IntentLog<WindowedDev<SimDev>> {
@@ -450,7 +490,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     let mut rng: ChaCha8Rng = substream(seed, "workload");
     let data_lens = [64 * 1024u64, 48 * 1024u64];
 
-    let mut rig = ParityMetaRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
     let p0_guid = rig.parity_guids[0];
 
     // Step 1: Healthy P=1 boot, land initial writes, clean shutdown.
@@ -699,7 +739,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
     let mut rng: ChaCha8Rng = substream(seed, "ro-workload");
     let data_lens = [64 * 1024u64, 64 * 1024u64];
 
-    let mut rig = ParityMetaRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
     let p0_guid = rig.parity_guids[0];
 
     // Healthy boot, write data, settle cleanly.
@@ -840,7 +880,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
         let mut rng: ChaCha8Rng = substream(seed, "foreign-workload");
         let data_lens = vec![48 * 1024u64; n_data];
 
-        let mut rig = ParityMetaRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
+        let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
 
         // Initial healthy writes + clean shutdown (all parity IntentLogs clean at epoch 0).
         {
@@ -1028,7 +1068,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         data_lens.push(granules * GRANULE);
     }
 
-    let mut rig = ParityMetaRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
 
     // Phase 1: Initial healthy writes + clean shutdown.
     {

@@ -1,4 +1,4 @@
-//! Pre-flight safety guards and read-only foreign signature probing (Design 01 §5.4).
+//! Pre-flight safety guards and read-only foreign signature probing.
 //!
 //! Executed by destructive or topology-mutating commands (`pool create`,
 //! `disk add`, `disk replace`, `pool import`) **before** opening any target
@@ -12,7 +12,7 @@
 //!    `probe_fs_signature`) covering Ferraid anchors (direct & child GPT
 //!    `FERRAID_META_TYPE_GUID`), Protective/Legacy MBR, Primary/Backup GPT,
 //!    XFS, ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, LVM2 PV, and mdadm.
-//! 4. Exact enforcement policy matrix per Design 01 §5.4.
+//! 4. Role × signature enforcement policy matrix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -844,17 +844,17 @@ pub enum TargetRole {
 /// guards are **unconditional** and ignore `force`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreflightOpts {
-    /// Zero-touch adoption (`--adopt`): preserves existing data disk/partition
-    /// (or verified `OffArray` parity disk) without repartitioning.
+    /// Zero-touch adoption (`--adopt` / `--keep-existing-data`): preserves
+    /// existing data disk/partition (or verified `External` parity disk).
     pub adopt: bool,
     /// Explicit destructive override (`--force`) for foreign or inactive
     /// Ferraid signatures. Never bypasses mounts, holders, or active locks.
     pub force: bool,
     /// Allow unpartitioned raw data disk (`--raw`).
     pub raw: bool,
-    /// True when operating in `MetadataMode::OffArray` (permits `--adopt` on
-    /// verified parity disks per Design 01 §5.4).
-    pub off_array: bool,
+    /// True when operating in `MetadataMode::External` (permits zero-touch
+    /// `--adopt` on verified parity disks).
+    pub external_mode: bool,
 }
 
 /// Permitted action decided by [`preflight_check_target`] according to Design 01 §5.4.
@@ -992,7 +992,7 @@ fn evaluate_policy(
         }
         TargetRole::Parity => {
             if is_blank {
-                if opts.off_array && opts.adopt {
+                if opts.external_mode && opts.adopt {
                     Ok(PlannedAction::AdoptZeroTouch)
                 } else {
                     Ok(PlannedAction::FormatTarget)
@@ -1008,14 +1008,14 @@ fn evaluate_policy(
                         sig_summary()
                     );
                 }
-            } else if opts.off_array && opts.adopt {
+            } else if opts.external_mode && opts.adopt {
                 Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else {
                 bail!(
                     "{} is not blank (found: {}); refusing parity target without --force \
-                     (or OffArray --adopt for verified parity import)",
+                     (or External --adopt for verified parity import)",
                     path.display(),
                     sig_summary()
                 );
@@ -1102,9 +1102,9 @@ pub fn preflight_check_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::gpt::{generate_gpt_uuid, plan_parity_tail_gpt, write_gpt_layout};
+    use crate::storage::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
     use ferraid_core::file_dev::FileDev;
-    use ferraid_core::meta_region::{Anchor, MetaGeometry, MetaParams, PARITY_META_TAIL_BYTES};
+    use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TmpFile {
@@ -1273,18 +1273,21 @@ mod tests {
             assert!(sigs.contains(&ForeignSignature::Mdadm { offset: 4096 }));
         }
 
-        // Direct v1 Ferraid anchor at aligned_end - 4096.
+        // Direct v2 dedicated-partition Ferraid anchor at aligned_end - 4096 (e.g. kernel Partition 2).
         {
             let len = 1 << 20;
-            let tmp = TmpFile::new("anchor_v1", len);
+            let tmp = TmpFile::new("anchor_v2_direct", len);
             let dev = FileDev::open(&tmp.path, true).unwrap();
             let ag = Guid([0x11; 32]);
             let dg = Guid([0x22; 32]);
-            let geom = MetaGeometry::data(len, 64 << 10, 16 << 10).unwrap();
-            smol::block_on(
-                geom.write_anchor(&dev, &Anchor::v1(ag, dg, geom.meta_len(), MemberRole::Data)),
+            let geom = MetaGeometry::dedicated_data_partition(
+                len,
+                MetaParams {
+                    config_slot_bytes: 16 << 10,
+                },
             )
             .unwrap();
+            smol::block_on(geom.write_anchor_v2(&dev, ag, dg, MemberRole::Data)).unwrap();
 
             let sigs = probe_foreign_signatures(&tmp.file, len, 512).unwrap();
             assert_eq!(
@@ -1293,7 +1296,7 @@ mod tests {
                     array_guid: ag,
                     disk_guid: dg,
                     role: MemberRole::Data,
-                    format_version: 1,
+                    format_version: 2,
                     in_gpt_part: None,
                 }]
             );
@@ -1305,14 +1308,20 @@ mod tests {
             let lbs = 512u64;
             let tmp = TmpFile::new("gpt_anchor_v2", dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
-            let specs =
-                plan_parity_tail_gpt(dev_len, lbs, "poolx", PARITY_META_TAIL_BYTES).unwrap();
+            let specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Parity,
+                "ferraid-parity-poolx",
+                "poolx",
+                MEMBER_META_TAIL_BYTES,
+            )
+            .unwrap();
             let table = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
             let p2 = table.partition(2).unwrap();
             let p2_off = p2.start_bytes(lbs);
             let p2_len = p2.len_bytes(lbs);
 
-            // Seal a v2 dedicated-partition anchor at the end of Partition 2.
             let dev = FileDev::open(&tmp.path, true).unwrap();
             let p2_win = ferraid_core::dev_adapters::WindowedDev::new(dev, p2_off, p2_len).unwrap();
             let geom = MetaGeometry::dedicated_partition(
@@ -1324,7 +1333,7 @@ mod tests {
             .unwrap();
             let ag = Guid([0xAA; 32]);
             let dg = Guid([0xBB; 32]);
-            smol::block_on(geom.write_anchor_v2(&p2_win, ag, dg)).unwrap();
+            smol::block_on(geom.write_anchor_v2(&p2_win, ag, dg, MemberRole::Parity)).unwrap();
 
             let sigs = probe_foreign_signatures(&tmp.file, dev_len, lbs).unwrap();
             assert!(sigs.contains(&ForeignSignature::Mbr { protective: true }));
@@ -1531,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn enforcement_policy_matrix_doc1_section_5_4() {
+    fn enforcement_policy_matrix() {
         // Prepare 3 regular-file fixtures: Blank, XFS (foreign), Ferraid Anchor.
         let blank = TmpFile::new("mat_blank", 1 << 20);
 
@@ -1542,15 +1551,18 @@ mod tests {
         let anchored = TmpFile::new("mat_anchor", 1 << 20);
         {
             let dev = FileDev::open(&anchored.path, true).unwrap();
-            let geom = MetaGeometry::data(1 << 20, 64 << 10, 16 << 10).unwrap();
-            smol::block_on(geom.write_anchor(
+            let geom = MetaGeometry::dedicated_data_partition(
+                1 << 20,
+                MetaParams {
+                    config_slot_bytes: 16 << 10,
+                },
+            )
+            .unwrap();
+            smol::block_on(geom.write_anchor_v2(
                 &dev,
-                &Anchor::v1(
-                    Guid([1; 32]),
-                    Guid([2; 32]),
-                    geom.meta_len(),
-                    MemberRole::Parity,
-                ),
+                Guid([1; 32]),
+                Guid([2; 32]),
+                MemberRole::Parity,
             ))
             .unwrap();
         }
@@ -1568,9 +1580,9 @@ mod tests {
             raw: true,
             ..Default::default()
         };
-        let off_adopt = PreflightOpts {
+        let ext_adopt = PreflightOpts {
             adopt: true,
-            off_array: true,
+            external_mode: true,
             ..Default::default()
         };
         let both = PreflightOpts {
@@ -1626,7 +1638,7 @@ mod tests {
         assert!(preflight_check_target(&foreign.path, TargetRole::Parity, default).is_err());
         assert!(preflight_check_target(&foreign.path, TargetRole::Parity, adopt).is_err());
         assert_eq!(
-            preflight_check_target(&foreign.path, TargetRole::Parity, off_adopt)
+            preflight_check_target(&foreign.path, TargetRole::Parity, ext_adopt)
                 .unwrap()
                 .action,
             PlannedAction::AdoptZeroTouch
@@ -1638,7 +1650,7 @@ mod tests {
             PlannedAction::FormatTarget
         );
         assert!(preflight_check_target(&anchored.path, TargetRole::Parity, default).is_err());
-        assert!(preflight_check_target(&anchored.path, TargetRole::Parity, off_adopt).is_err());
+        assert!(preflight_check_target(&anchored.path, TargetRole::Parity, ext_adopt).is_err());
         assert_eq!(
             preflight_check_target(&anchored.path, TargetRole::Parity, force)
                 .unwrap()

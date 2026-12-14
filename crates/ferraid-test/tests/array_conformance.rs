@@ -199,11 +199,21 @@ fn array_eject_readable() {
         handle.stop().expect("clean stop");
     }
 
-    // Eject: mount the data-disk backing FILE directly, read-only via loop.
+    // Eject: mount GPT Partition 1 of the data-disk backing FILE directly,
+    // read-only via loop (proving zero ferraid metadata inside Partition 1).
     let backing = rig.data_backing(0).to_path_buf();
+    let (p1_off, p1_len) = {
+        let f = File::open(&backing).expect("open ejected backing");
+        let len = f.metadata().expect("stat backing").len();
+        let gpt = ferraid_engine::storage::gpt::read_gpt_at(&f, len, 512, 1)
+            .expect("read GPT")
+            .expect("GPT table on ejected data disk");
+        let p1 = gpt.partition(1).expect("Partition 1 on ejected data disk");
+        (p1.start_bytes(gpt.logical_bs), p1.len_bytes(gpt.logical_bs))
+    };
     let md = tempfile::tempdir().unwrap();
-    let guard =
-        fs::mount_loop_ro(&backing, md.path()).expect("loop-mount data backing file as plain XFS");
+    let guard = fs::mount_loop_ro_slice(&backing, md.path(), p1_off, p1_len)
+        .expect("loop-mount data backing Partition 1 as plain XFS");
     let n = workload::verify_workload(guard.path(), &wl).expect("verify ejected files");
     assert_eq!(
         n, wl.num_files,
@@ -233,8 +243,7 @@ fn array_unclean_restart_recovers() {
     const MARK_LEN: usize = 1024 * 1024; // 1 MiB
     let marker: Vec<u8> = (0..MARK_LEN).map(|i| (i as u8) ^ 0x5A).collect();
 
-    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     // Phase 1: run the real daemon and crash it.
     let mut daemon = DaemonChild::spawn(
@@ -460,7 +469,8 @@ fn array_replace_while_rebuilding_rejected() {
         spare1.clone(),
         rig.parity_paths[0].clone(),
     ];
-    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&devices)
+    let handle = rig
+        .start_with_devices(&devices)
         .expect("restart onto the rebuilt spare");
     assert!(
         handle.meta.replacements.is_empty(),
@@ -778,8 +788,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
-    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
     let dev_ids: Vec<i32> = {
@@ -913,7 +922,8 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         rig.data_paths[1].clone(),
         spare2.clone(),
     ];
-    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&devices)
+    let handle = rig
+        .start_with_devices(&devices)
         .expect("restart onto the rebuilt parity");
     assert!(
         handle.meta.replacements.is_empty(),
@@ -955,8 +965,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare = rig.make_spare(1).expect("data spare for d1");
 
-    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
     let dev_ids: Vec<i32> = {
@@ -1060,7 +1069,8 @@ fn array_missing_ok_member_rejected() {
 
     // Assemble with d1 (an OK data member) omitted → hard error.
     let without_d1 = vec![rig.data_paths[0].clone(), rig.parity_paths[0].clone()];
-    let err = ferraid_engine::datapath::ublk::array_target::start_array(&without_d1)
+    let err = rig
+        .start_with_devices(&without_d1)
         .map(|_| ())
         .expect_err("assembly without an ok member must be refused");
     let msg = format!("{err:#}");
@@ -1114,7 +1124,8 @@ fn array_missing_failed_parity_standin() {
         rig.parity_paths[0].clone(),
     ];
     {
-        let handle = ferraid_engine::datapath::ublk::array_target::start_array(&without_p1)
+        let handle = rig
+            .start_with_devices(&without_p1)
             .expect("assemble with a missing FAILED parity member (stand-in)");
 
         // Status shows p1 failed with no attached device (the stand-in has an
@@ -1189,7 +1200,8 @@ fn array_missing_failed_parity_standin() {
         rig.parity_paths[0].clone(),
         rig.parity_paths[1].parent().unwrap().join("spare_p1.img"),
     ];
-    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&full)
+    let handle = rig
+        .start_with_devices(&full)
         .expect("restart on the full new set");
     assert!(
         handle.was_clean,

@@ -147,3 +147,40 @@ pub fn mount_loop_ro(image: &Path, mount_point: &Path) -> Result<MountGuard> {
         unmounted: false,
     })
 }
+
+/// Mount a byte slice `[offset .. offset + sizelimit)` of a partitioned disk
+/// image read-only via a loop device (e.g. GPT Partition 1 of an ejected
+/// `MetadataMode::Gpt` data disk).
+pub fn mount_loop_ro_slice(
+    image: &Path,
+    mount_point: &Path,
+    offset: u64,
+    sizelimit: u64,
+) -> Result<MountGuard> {
+    log::info!(
+        "Loop-mounting {} [{}..+{}) read-only at {}",
+        image.display(),
+        offset,
+        sizelimit,
+        mount_point.display()
+    );
+
+    let opts = format!("loop,ro,norecovery,offset={offset},sizelimit={sizelimit}");
+    let output = Command::new("mount")
+        .arg("-o")
+        .arg(&opts)
+        .arg(image)
+        .arg(mount_point)
+        .output()
+        .context("failed to run mount -o loop,ro,offset=...,sizelimit=...")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("loop slice mount failed: {}", stderr);
+    }
+
+    Ok(MountGuard {
+        mount_point: mount_point.to_path_buf(),
+        unmounted: false,
+    })
+}

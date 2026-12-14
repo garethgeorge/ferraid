@@ -347,10 +347,10 @@ mod tests {
                 granule_size: 4096,
                 region_size: 1 << 30,
                 parity_cover: 4 << 30,
-                metadata_mode: MetadataMode::ParityMeta,
-                metadata: MetadataStatus::ParityMeta {
-                    placement: "tail_16m".into(),
+                metadata_mode: MetadataMode::Gpt,
+                metadata: MetadataStatus::Gpt {
                     copies: 2,
+                    intent_dir: None,
                 },
                 parity_scheme: ParityScheme::Native,
                 read_only: false,

@@ -62,11 +62,14 @@ impl RigParams {
     }
 }
 
-/// Sim-scale tail-metadata params (production uses `MetaParams::default()`;
+/// Dedicated Partition 2 length used at sim scale (1 anchor + 2 config slots +
+/// 4 intent pages = 28 KiB).
+pub const SMALL_META_PART_BYTES: u64 = 28 * 1024;
+
+/// Sim-scale Partition 2 metadata params (production uses `MetaParams::default()`;
 /// the geometry formula is the contract, the constants are scale).
 pub fn small_meta() -> MetaParams {
     MetaParams {
-        reserve_bytes: 28 * 1024,
         config_slot_bytes: 4096,
     }
 }
@@ -81,30 +84,46 @@ pub fn pcover(data_lens: &[u64], granule: u64) -> u64 {
     granules(data_lens.iter().copied().max().unwrap(), granule) * granule
 }
 
-/// Smallest parity SimDev length whose tail metadata geometry leaves at least
-/// `pcover` usable parity bytes (converges immediately at sim scale).
+/// Smallest parity SimDev length whose Partition 1 payload prefix + dedicated
+/// Partition 2 tail (`SMALL_META_PART_BYTES`) leaves at least `pcover` usable
+/// parity bytes.
 pub fn parity_dev_len(pcover: u64, region: u64) -> u64 {
-    let mut len = pcover + 8 * 4096;
-    loop {
-        if let Ok(g) = MetaGeometry::parity(len, region, small_meta())
-            && g.usable() >= pcover
-        {
-            return len;
-        }
-        len += 4096;
-    }
+    let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
+    assert!(
+        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, usable, region, small_meta())
+            .is_ok(),
+        "sim parity pcover={pcover} region={region} exceeds SMALL_META_PART_BYTES"
+    );
+    usable + SMALL_META_PART_BYTES
 }
 
-/// The parity-data member view of one parity SimDev.
+/// The parity-data member view (Partition 1 prefix) of one parity SimDev.
 pub fn parity_member(dev: &SimDev, region: u64) -> Result<Wdev, String> {
-    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
-        .map_err(|e| format!("meta geometry: {e}"))?;
-    geom.parity_data(dev.clone())
-        .map_err(|e| format!("parity window: {e}"))
+    let payload_len = dev
+        .len_bytes()
+        .checked_sub(SMALL_META_PART_BYTES)
+        .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
+    let _geom =
+        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, payload_len, region, small_meta())
+            .map_err(|e| format!("meta geometry: {e}"))?;
+    WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
 }
 
-/// Format a fresh intent log on `dev`'s tail window; `all_dirty` marks every
-/// region (the spare-replacement / recreate-after-damage path).
+/// The intent-log window inside Partition 2 of one parity SimDev.
+pub fn parity_intent_window(dev: &SimDev, region: u64) -> Result<Wdev, String> {
+    let payload_len = dev
+        .len_bytes()
+        .checked_sub(SMALL_META_PART_BYTES)
+        .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
+    let geom =
+        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, payload_len, region, small_meta())
+            .map_err(|e| format!("meta geometry: {e}"))?;
+    WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
+        .map_err(|e| format!("intent window: {e}"))
+}
+
+/// Format a fresh intent log on `dev`'s Partition 2 window; `all_dirty` marks
+/// every region (the spare-replacement / recreate-after-damage path).
 pub async fn create_intent(
     dev: &SimDev,
     region: u64,
@@ -112,11 +131,7 @@ pub async fn create_intent(
     uuid: [u8; 16],
     all_dirty: bool,
 ) -> Result<IntentLog<Wdev>, String> {
-    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
-        .map_err(|e| format!("meta geometry: {e}"))?;
-    let window = geom
-        .intent_window(dev.clone())
-        .map_err(|e| format!("intent window: {e}"))?;
+    let window = parity_intent_window(dev, region)?;
     let rc = pcover.div_ceil(region);
     let log = IntentLog::create(window, IntentParams::new(uuid, region, rc))
         .await
@@ -129,20 +144,17 @@ pub async fn create_intent(
     Ok(log)
 }
 
-/// Reopen one parity disk's own intent log from its tail window, mirroring the
-/// daemon: a window with no valid header (torn beyond both A/B slots) is
-/// recreated ALL-DIRTY — full recovery for that disk, the safe direction.
+/// Reopen one parity disk's own intent log from its Partition 2 window,
+/// mirroring the daemon: a window with no valid header (torn beyond both A/B
+/// slots) is recreated ALL-DIRTY — full recovery for that disk, the safe
+/// direction.
 pub async fn open_or_recreate_intent(
     dev: &SimDev,
     region: u64,
     pcover: u64,
     uuid: [u8; 16],
 ) -> Result<IntentLog<Wdev>, String> {
-    let geom = MetaGeometry::parity(dev.len_bytes(), region, small_meta())
-        .map_err(|e| format!("meta geometry: {e}"))?;
-    let window = geom
-        .intent_window(dev.clone())
-        .map_err(|e| format!("intent window: {e}"))?;
+    let window = parity_intent_window(dev, region)?;
     match IntentLog::open(window).await {
         Ok(log) => Ok(log),
         Err(IntentError::NoValidHeader) => create_intent(dev, region, pcover, uuid, true).await,

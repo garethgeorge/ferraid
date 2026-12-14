@@ -712,10 +712,10 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
-                metadata_mode: MetadataMode::ParityMeta,
-                metadata: MetadataStatus::ParityMeta {
-                    placement: "tail_16m".into(),
+                metadata_mode: MetadataMode::Gpt,
+                metadata: MetadataStatus::Gpt {
                     copies: 2,
+                    intent_dir: None,
                 },
                 parity_scheme: ParityScheme::Native,
                 read_only: false,
@@ -786,7 +786,7 @@ mod tests {
                     pool: "tank".into(),
                     data: vec!["/dev/sda".into()],
                     parity: vec!["/dev/sdb".into()],
-                    metadata_mode: MetadataMode::ParityMeta,
+                    metadata_mode: MetadataMode::Gpt,
                     meta_dir: None,
                     config_backups: Vec::new(),
                     raw: false,

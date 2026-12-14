@@ -185,7 +185,7 @@ impl DiskHealth {
 }
 
 use crate::blockdev::DevResult;
-pub use crate::disk::parity::{IntentLocation, OffArrayIntentErrorPolicy};
+pub use crate::disk::parity::{ExternalIntentErrorPolicy, IntentLocation};
 use crate::disk::{DataDiskManager, DiskMetrics, ManagedDisk, ParityDiskManager};
 use std::cell::Cell;
 
@@ -383,13 +383,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.parity_cover.saturating_sub(gstart).min(g) as usize
     }
 
-    /// Configure the intent-log physical location and off-array error policy
+    /// Configure the intent-log physical location and external error policy
     /// for parity disk `idx`.
     pub fn set_parity_intent_location(
         &self,
         idx: usize,
         loc: IntentLocation,
-        policy: OffArrayIntentErrorPolicy,
+        policy: ExternalIntentErrorPolicy,
     ) {
         self.parity[idx].set_intent_location(loc, policy);
     }
@@ -477,7 +477,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// parity disks eligible to clear dirty bits or record a clean shutdown
     /// (`clear_idle` and `settle_parity_logs`). A `Rebuilding` parity disk must
     /// keep its all-dirty log intact until rebuild finishes and promotes it to
-    /// `Healthy`; an `OffArray` parity disk with `intent_degraded == true` must
+    /// `Healthy`; an external-intent parity disk with `intent_degraded == true` must
     /// never clear dirty bits or claim `clean_shutdown = true`.
     fn healthy_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
         self.parity
@@ -551,9 +551,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         for p in self.writable_parity() {
             match p.mark_dirty(regions.clone()).await {
                 Ok(()) => {}
-                // OnParityDisk: fatal intent IO error already recorded and
+                // OnDisk: fatal intent IO error already recorded and
                 // marked this parity disk Failed (`!p.accepts_writes()`).
-                // OffArray + FailClosed keeps the parity disk Healthy and MUST
+                // External + FailClosed keeps the parity disk Healthy and MUST
                 // propagate the error to fail the guest write closed.
                 Err(IntentError::Dev(e)) if e.is_fatal() && !p.accepts_writes() => {}
                 Err(e) => return Err(e.into()),

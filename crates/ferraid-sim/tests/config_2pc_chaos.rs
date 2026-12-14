@@ -15,8 +15,8 @@
 //!    and Phase-2 vanished-parity tentative roll-forward).
 //! 5. Corrupt `HostReplica` detection and repair during `roll_forward`.
 //! 6. Multi-seed randomized 2PC chaos fuzzer (`ChaCha8Rng`, 64 seeds).
-//! 7. Zero-byte-diff proof (§7.1 #5) on `MetadataMode::ParityMeta` data disks
-//!    + parity Partition 1s, and `MetadataMode::OffArray` data + parity disks.
+//! 7. Zero-byte-diff proof on `MetadataMode::Gpt` Partition 1 payloads
+//!    and `MetadataMode::External` whole data + parity disks.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -28,11 +28,11 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, Hash128,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, Hash128,
     MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{
-    ANCHOR_FLAG_DEDICATED_PARTITION, META_FORMAT_VERSION_V2, MetaGeometry, MetaParams, probe_anchor,
+    ANCHOR_FLAG_DEDICATED_PARTITION, META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor,
 };
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{
@@ -53,7 +53,6 @@ const REGION: u64 = 16384;
 
 fn sim_params() -> MetaParams {
     MetaParams {
-        reserve_bytes: PART2_LEN,
         config_slot_bytes: SLOT_BYTES,
     }
 }
@@ -88,7 +87,7 @@ fn make_identity(tag: &str, len: u64) -> DataDiskIdentity {
     }
 }
 
-fn parity_meta_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
+fn gpt_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let g = part2_geom();
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
@@ -101,7 +100,7 @@ fn parity_meta_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
             io_offset: 0,
             slot: None,
             parity_epoch: 0,
-            tail_geom: None,
+            tail_geom: Some(g),
             identity: Some(make_identity(&format!("d{seed:x}{i}"), USABLE_LEN)),
         });
     }
@@ -120,8 +119,8 @@ fn parity_meta_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
         });
     }
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V2,
-        metadata_mode: MetadataMode::ParityMeta,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("pm-{seed}"),
@@ -133,7 +132,7 @@ fn parity_meta_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     }
 }
 
-fn off_array_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
+fn external_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         members.push(MemberMeta {
@@ -164,8 +163,8 @@ fn off_array_doc(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
         });
     }
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V2,
-        metadata_mode: MetadataMode::OffArray,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::External,
         parity_scheme: ParityScheme::Native,
         array_guid: make_guid(0xBB, 0, seed),
         array_name: format!("oa-{seed}"),
@@ -249,7 +248,7 @@ fn matrix_row_01_clean_steady_state() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -301,7 +300,7 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -385,7 +384,7 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -475,7 +474,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -553,7 +552,7 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -620,7 +619,7 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -676,7 +675,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -737,7 +736,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -811,7 +810,7 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     drive(
@@ -865,7 +864,7 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
 fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
     let seed = 0x2001_0010;
     let mut ex = SimExecutor::from_seed(seed);
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     // --- Part A: Single-step & Multi-step MemberDisk forks ---
@@ -1049,9 +1048,9 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
 fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
     let seed = 0x2001_0011;
     let mut ex = SimExecutor::from_seed(seed);
-    let p_devs = make_part2_devs(seed, 1);
+    let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 1);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     let mirror = drive(
@@ -1111,7 +1110,8 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
 fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
     for n_parity in [1usize, 2, 3] {
         let seed = 0x20C0_0000 + n_parity as u64;
-        let init_meta = parity_meta_doc(seed, 2, n_parity);
+        let n_disks = 1 + n_parity;
+        let init_meta = gpt_doc(seed, 1, n_parity);
         let array_guid = init_meta.array_guid;
 
         // Multi-page JSON (~5 KiB) so Phase 1 writes multiple blob pages + header + flush.
@@ -1120,7 +1120,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 
         // Measure total executor steps for one full 2PC update.
         let total_steps = {
-            let p_devs = make_part2_devs(seed, n_parity);
+            let p_devs = make_part2_devs(seed, n_disks);
             let host = SimHostStore::new(substream(seed, "host-measure"));
             let mut ex = SimExecutor::from_seed(seed);
             let m = Rc::new(
@@ -1143,7 +1143,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 
         for cut in 0..=total_steps {
             let cut_seed = seed ^ (cut.wrapping_mul(0x9E37_79B9));
-            let p_devs = make_part2_devs(cut_seed, n_parity);
+            let p_devs = make_part2_devs(cut_seed, n_disks);
             let host = SimHostStore::new(substream(cut_seed, "host"));
             let mut ex = SimExecutor::from_seed(cut_seed);
 
@@ -1224,7 +1224,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
         // returns -> MUST NEVER return Diverged or LineageDiverged!
         for cut in 0..=total_steps {
             let cut_seed = seed ^ 0xABCD_0000 ^ (cut.wrapping_mul(0x517C_C1B7));
-            let p_devs = make_part2_devs(cut_seed, n_parity);
+            let p_devs = make_part2_devs(cut_seed, n_disks);
             let host = SimHostStore::new(substream(cut_seed, "host-vanish"));
             let mut ex = SimExecutor::from_seed(cut_seed);
 
@@ -1300,7 +1300,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 2);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let array_guid = meta.array_guid;
 
     drive(
@@ -1336,7 +1336,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
 
     // OffArray with corrupt sole host replica -> NoValidConfig.
     let oa_host = SimHostStore::new(substream(seed, "oa-host"));
-    let oa_meta = off_array_doc(seed, 2, 1);
+    let oa_meta = external_doc(seed, 2, 1);
     let oa_guid = oa_meta.array_guid;
     drive(
         &mut ex,
@@ -1364,9 +1364,10 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
         let mut rng: ChaCha8Rng = substream(seed, "2pc-chaos-driver");
         let n_parity: usize = rng.random_range(1..=3);
         let n_data: usize = rng.random_range(1..=3);
-        let p_devs = make_part2_devs(seed, n_parity);
+        let n_disks = n_data + n_parity;
+        let p_devs = make_part2_devs(seed, n_disks);
         let host = SimHostStore::new(substream(seed, "host"));
-        let init_meta = parity_meta_doc(seed, n_data, n_parity);
+        let init_meta = gpt_doc(seed, n_data, n_parity);
         let array_guid = init_meta.array_guid;
 
         let mut ex = SimExecutor::from_seed(seed);
@@ -1421,7 +1422,7 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
                         };
                         host.push_fault(kind, HostFaultAction::ErrIo { transient: true });
                     } else {
-                        let victim = rng.random_range(0..n_parity);
+                        let victim = rng.random_range(0..n_disks);
                         p_devs[victim].push_fault(
                             if rng.random_bool(0.6) {
                                 OpKind::Write
@@ -1535,52 +1536,61 @@ fn zero_byte_diff_proof_parity_meta_and_off_array() {
         dev
     };
 
-    // --- Part A: MetadataMode::ParityMeta ---
-    // Data disks [d0, d1] and parity Partition 1s [p0_p1, p1_p1] MUST experience
-    // ZERO modified bytes across Anchor v2 write, format_with_host, 10 2PC updates,
-    // mid-update crash sweeps, and assemble_with_host!
+    // --- Part A: MetadataMode::Gpt ---
+    // Partition 1 payloads [d0_p1, d1_p1, p0_p1, p1_p1] MUST experience ZERO
+    // modified bytes across Anchor v2 write, format_with_host, 10 2PC updates,
+    // mid-update crash sweeps, and assemble_with_host on Partition 2s!
     {
-        let d0 = make_populated_disk("pm-d0", USABLE_LEN, &mut ex);
-        let d1 = make_populated_disk("pm-d1", USABLE_LEN, &mut ex);
-        let p0_payload = make_populated_disk("pm-p0-part1", USABLE_LEN, &mut ex);
-        let p1_payload = make_populated_disk("pm-p1-part1", USABLE_LEN, &mut ex);
-        let p0_meta = SimDev::new(PART2_LEN, substream(seed, "pm-p0-part2"));
-        let p1_meta = SimDev::new(PART2_LEN, substream(seed, "pm-p1-part2"));
+        let d0_payload = make_populated_disk("gpt-d0-part1", USABLE_LEN, &mut ex);
+        let d1_payload = make_populated_disk("gpt-d1-part1", USABLE_LEN, &mut ex);
+        let p0_payload = make_populated_disk("gpt-p0-part1", USABLE_LEN, &mut ex);
+        let p1_payload = make_populated_disk("gpt-p1-part1", USABLE_LEN, &mut ex);
+        let d0_meta = SimDev::new(PART2_LEN, substream(seed, "gpt-d0-part2"));
+        let d1_meta = SimDev::new(PART2_LEN, substream(seed, "gpt-d1-part2"));
+        let p0_meta = SimDev::new(PART2_LEN, substream(seed, "gpt-p0-part2"));
+        let p1_meta = SimDev::new(PART2_LEN, substream(seed, "gpt-p1-part2"));
         let host = SimHostStore::new(substream(seed, "pm-host"));
 
-        let d0_before = d0.durable_snapshot();
-        let d1_before = d1.durable_snapshot();
+        let d0_p1_before = d0_payload.durable_snapshot();
+        let d1_p1_before = d1_payload.durable_snapshot();
         let p0_p1_before = p0_payload.durable_snapshot();
         let p1_p1_before = p1_payload.durable_snapshot();
 
-        let meta = parity_meta_doc(seed, 2, 2);
+        let meta = gpt_doc(seed, 2, 2);
         assert_eq!(meta.validate(), Ok(()));
         let array_guid = meta.array_guid;
         let g = part2_geom();
 
-        // Stamp v2 dedicated-partition anchors on Partition 2 of p0 and p1 ONLY.
-        for (idx, mdev) in [&p0_meta, &p1_meta].iter().enumerate() {
-            let dev = (*mdev).clone();
-            let disk_guid = meta.members[2 + idx].guid;
+        // Stamp symmetric v2 dedicated-partition anchors on Partition 2 of ALL 4 members.
+        let part2s = vec![
+            d0_meta.clone(),
+            d1_meta.clone(),
+            p0_meta.clone(),
+            p1_meta.clone(),
+        ];
+        for (idx, mdev) in part2s.iter().enumerate() {
+            let dev = mdev.clone();
+            let disk_guid = meta.members[idx].guid;
+            let role = meta.members[idx].role;
             drive(&mut ex, async move {
-                g.write_anchor_v2(&dev, array_guid, disk_guid).await
+                g.write_anchor_v2(&dev, array_guid, disk_guid, role).await
             })
             .expect("write Anchor v2");
             let probed = drive(&mut ex, {
-                let d = (*mdev).clone();
+                let d = mdev.clone();
                 async move { probe_anchor(&d).await }
             })
             .unwrap()
             .expect("probe Anchor v2");
-            assert_eq!(probed.format_version, META_FORMAT_VERSION_V2);
+            assert_eq!(probed.format_version, META_FORMAT_VERSION);
             assert_eq!(probed.layout_flags, ANCHOR_FLAG_DEDICATED_PARTITION);
             assert!(probed.is_dedicated_partition());
+            assert_eq!(probed.role, role);
             assert_eq!(probed.config_slot_bytes, SLOT_BYTES);
             assert_eq!(probed.meta_len, PART2_LEN);
         }
 
-        // Format + 10 2PC updates + crash sweep + assemble on Partition 2s + SimHostStore.
-        let part2s = vec![p0_meta.clone(), p1_meta.clone()];
+        // Format + 10 2PC updates + crash sweep + assemble on all 4 Partition 2s + SimHostStore.
         let mirror = Rc::new(
             drive(
                 &mut ex,
@@ -1608,39 +1618,48 @@ fn zero_byte_diff_proof_parity_meta_and_off_array() {
         }
         ex.clear_tasks();
         drop(mirror);
-        p0_meta.power_cut();
-        p1_meta.power_cut();
+        for d in &part2s {
+            d.power_cut();
+        }
         host.power_cut();
 
         let (assembled, _) =
             assemble_host(&mut ex, pairs(&part2s), host.clone(), array_guid, false).unwrap();
         assert!(assembled.seqno() >= 11);
 
-        // ZERO modified bytes on BOTH data disks AND BOTH parity Partition 1s!
-        assert_eq!(d0.durable_snapshot(), d0_before, "ParityMeta touched d0!");
-        assert_eq!(d1.durable_snapshot(), d1_before, "ParityMeta touched d1!");
+        // ZERO modified bytes on ALL 4 Partition 1 payload windows!
+        assert_eq!(
+            d0_payload.durable_snapshot(),
+            d0_p1_before,
+            "Gpt touched d0 Partition 1!"
+        );
+        assert_eq!(
+            d1_payload.durable_snapshot(),
+            d1_p1_before,
+            "Gpt touched d1 Partition 1!"
+        );
         assert_eq!(
             p0_payload.durable_snapshot(),
             p0_p1_before,
-            "ParityMeta touched p0 Partition 1!"
+            "Gpt touched p0 Partition 1!"
         );
         assert_eq!(
             p1_payload.durable_snapshot(),
             p1_p1_before,
-            "ParityMeta touched p1 Partition 1!"
+            "Gpt touched p1 Partition 1!"
         );
-        // Neither data disk carries a ferraid anchor!
+        // No Partition 1 payload carries a ferraid anchor!
         assert_eq!(
-            drive(&mut ex, async move { probe_anchor(&d0).await }).unwrap(),
+            drive(&mut ex, async move { probe_anchor(&d0_payload).await }).unwrap(),
             None
         );
         assert_eq!(
-            drive(&mut ex, async move { probe_anchor(&d1).await }).unwrap(),
+            drive(&mut ex, async move { probe_anchor(&d1_payload).await }).unwrap(),
             None
         );
     }
 
-    // --- Part B: MetadataMode::OffArray ---
+    // --- Part B: MetadataMode::External ---
     // ALL 4 disks (d0, d1, p0, p1) MUST have ZERO modified bytes across format,
     // 10 2PC updates, crash sweeps, and assemble!
     {
@@ -1655,7 +1674,7 @@ fn zero_byte_diff_proof_parity_meta_and_off_array() {
             .map(|d| d.durable_snapshot())
             .collect();
 
-        let meta = off_array_doc(seed, 2, 2);
+        let meta = external_doc(seed, 2, 2);
         assert_eq!(meta.validate(), Ok(()));
         let array_guid = meta.array_guid;
 
@@ -1717,7 +1736,7 @@ fn canonical_hash_identical_between_binary_slot_and_host_json() {
     let mut ex = SimExecutor::from_seed(seed);
     let dev = SimDev::new(PART2_LEN, substream(seed, "p2"));
     let g = part2_geom();
-    let meta = parity_meta_doc(seed, 2, 2);
+    let meta = gpt_doc(seed, 1, 1);
     let expected_hash = canonical_meta_hash(&meta).unwrap();
 
     let d = dev.clone();
@@ -1763,9 +1782,9 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_part2_devs(seed, 3);
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta_doc(seed, 2, 3);
+    let meta = gpt_doc(seed, 1, 2);
     let array_guid = meta.array_guid;
-    let p1_guid = meta.members[3].guid;
+    let p1_guid = meta.members[2].guid;
 
     let mirror = drive(
         &mut ex,
@@ -1930,9 +1949,9 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_part2_devs(seed, 2);
         let host = SimHostStore::new(substream(seed, "host-a"));
-        let meta = parity_meta_doc(seed, 2, 2);
+        let meta = gpt_doc(seed, 1, 1);
         let array_guid = meta.array_guid;
-        let p0_guid = meta.members[2].guid;
+        let p0_guid = meta.members[1].guid;
 
         let mirror = drive(
             &mut ex,
@@ -1993,7 +2012,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let seed = 0x20F2_00B0 + u64::from(power_cut_p0);
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_part2_devs(seed, 2);
-        let meta = parity_meta_doc(seed, 2, 2);
+        let meta = gpt_doc(seed, 1, 1);
         let array_guid = meta.array_guid;
 
         let mirror = drive(&mut ex, ConfigMirror::format(pairs(&p_devs), meta)).unwrap();
@@ -2054,7 +2073,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_part2_devs(seed, 2);
         let host = SimHostStore::new(substream(seed, "host-c"));
-        let meta = parity_meta_doc(seed, 2, 2);
+        let meta = gpt_doc(seed, 1, 1);
         let array_guid = meta.array_guid;
         let d0_guid = meta.members[0].guid;
 
@@ -2119,7 +2138,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_part2_devs(seed, 2);
         let host = SimHostStore::new(substream(seed, "host-d"));
-        let meta = parity_meta_doc(seed, 2, 2);
+        let meta = gpt_doc(seed, 1, 1);
         let array_guid = meta.array_guid;
         let init_name = meta.array_name.clone();
 
@@ -2179,7 +2198,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_part2_devs(seed, 3);
         let host = SimHostStore::new(substream(seed, "host-e"));
-        let meta = parity_meta_doc(seed, 2, 3);
+        let meta = gpt_doc(seed, 1, 2);
         let array_guid = meta.array_guid;
 
         let mirror = drive(

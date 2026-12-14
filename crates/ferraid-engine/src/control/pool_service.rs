@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
-use ferraid_core::array::{OffArrayIntentErrorPolicy, OpKind};
+use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigEnvelope, read_best};
 use ferraid_core::dev_adapters::WindowedDev;
@@ -239,10 +239,10 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
     // 1. Local stopped / registered host configs (`/var/lib/ferraid/pools/*/config.json`).
     for (_path, env) in scan_host_configs(&host_base) {
         let guid = env.meta.array_guid;
-        let redundancy_warning = if env.meta.metadata_mode == MetadataMode::OffArray {
+        let redundancy_warning = if env.meta.metadata_mode == MetadataMode::External {
             store_for_pool(host_config_dir, guid, &[])
                 .ok()
-                .and_then(|s| s.check_offarray_redundancy())
+                .and_then(|s| s.check_external_redundancy())
         } else {
             None
         };
@@ -281,7 +281,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
                 }
                 existing.runtime_meta = Some(rmeta);
             } else if is_live {
-                // Live TailAll or unregistered pool running in this run_dir.
+                // Live unregistered pool running in this run_dir.
                 by_guid.insert(
                     guid,
                     KnownPool {
@@ -391,9 +391,6 @@ pub fn scan_gpt_meta_partitions_into(
                 if entry.pool_name.is_empty() || !entry.is_live {
                     entry.pool_name = doc.meta.array_name.clone();
                 }
-                if doc.meta.metadata_mode == MetadataMode::TailAll {
-                    entry.locality = PoolLocality::Local;
-                }
                 entry.meta = Some(doc.meta);
             }
         }
@@ -452,9 +449,6 @@ pub fn discover_all_pools(
                 entry.config_seqno = group.seqno;
                 if entry.pool_name.is_empty() || !entry.is_live {
                     entry.pool_name = meta.array_name.clone();
-                }
-                if meta.metadata_mode == MetadataMode::TailAll {
-                    entry.locality = PoolLocality::Local;
                 }
                 entry.meta = Some(meta);
             }
@@ -634,8 +628,9 @@ fn probe_devices_readonly(devices: &[PathBuf]) -> Option<(Guid, ArrayMeta)> {
         let Ok(fdev) = FileDev::open(&canon, false) else {
             continue;
         };
-        // Direct anchor (v1 TailAll or v2 dedicated Partition 2).
+        // Direct anchor (v2 dedicated Partition 2).
         if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev))
+            && anchor.is_dedicated_partition()
             && let Ok(geom) = geometry_from_anchor(geo.size_bytes, &anchor)
             && let Ok(Some(doc)) = smol::block_on(read_best(&fdev, &geom, Some(&anchor.array_guid)))
             && best.as_ref().is_none_or(|(_, s, _)| doc.seqno > *s)
@@ -772,7 +767,7 @@ pub struct PoolServiceConfig {
     pub allow_cloned_disk: bool,
     pub clean_flag_only: bool,
     pub config_mirror_on_data: Option<PathBuf>,
-    pub offarray_policy: OffArrayIntentErrorPolicy,
+    pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
 impl PoolServiceConfig {
@@ -792,7 +787,7 @@ impl PoolServiceConfig {
             allow_cloned_disk: false,
             clean_flag_only: false,
             config_mirror_on_data: None,
-            offarray_policy: OffArrayIntentErrorPolicy::DegradeIntent,
+            external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
     }
 }
@@ -1222,21 +1217,11 @@ impl PoolService {
                 by_partuuid: None,
                 by_parttypeuuid: None,
             });
-            if env.meta.metadata_mode == MetadataMode::TailAll {
-                let located = discovery::locate_pool_devices(
-                    &env.meta.array_name,
-                    &[],
-                    cfg.scan_dir.clone(),
-                )?;
-                let probed = probe_devices_readonly(&located);
-                (located, sdirs, probed)
-            } else {
-                (
-                    Vec::new(),
-                    sdirs,
-                    Some((env.meta.array_guid, env.meta.clone())),
-                )
-            }
+            (
+                Vec::new(),
+                sdirs,
+                Some((env.meta.array_guid, env.meta.clone())),
+            )
         } else {
             // Try scanning explicit `--scan-dir` (or default) read-only.
             let dir = discovery::scan_dir_or_default(cfg.scan_dir.clone());
@@ -1304,9 +1289,7 @@ impl PoolService {
                 validate_safe_name(&m.name)
                     .with_context(|| format!("invalid member name '{}' in config", m.name))?;
             }
-            if meta.metadata_mode != MetadataMode::TailAll
-                && classify_pool_locality(meta.array_guid, &host_base) == PoolLocality::Foreign
-            {
+            if classify_pool_locality(meta.array_guid, &host_base) == PoolLocality::Foreign {
                 let g = meta.array_guid;
                 return Err(CliExitError::conflict(
                     format!(
@@ -1424,14 +1407,14 @@ impl PoolService {
             pool_hint,
             host_config_dir: cfg.host_config_dir.clone(),
             extra_config_mirrors,
-            offarray_meta_dir: cfg.meta_dir.clone(),
+            intent_log_dir: cfg.meta_dir.clone(),
             bind_policy: BindPolicy {
                 allow_grown: cfg.allow_grown,
                 accept_fs_change: cfg.accept_fs_change,
                 allow_cloned_disk: cfg.allow_cloned_disk,
             },
             scan_dirs,
-            offarray_policy: cfg.offarray_policy,
+            external_intent_policy: cfg.external_intent_policy,
             clean_flag_only: cfg.clean_flag_only,
             symlink_base_dir: effective_by_ferraid.clone(),
             ..Default::default()
@@ -1472,9 +1455,7 @@ impl PoolService {
             abort_boot(boot);
             return Err(e);
         }
-        if boot.meta.metadata_mode != MetadataMode::TailAll
-            && classify_pool_locality(boot.meta.array_guid, &host_base) == PoolLocality::Foreign
-        {
+        if classify_pool_locality(boot.meta.array_guid, &host_base) == PoolLocality::Foreign {
             let g = boot.meta.array_guid;
             let name = boot.meta.array_name.clone();
             abort_boot(boot);
@@ -2307,7 +2288,7 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(orig_host.clone()),
                 ..Default::default()
@@ -2355,7 +2336,7 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
@@ -2464,7 +2445,7 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(host_dir.clone()),
                 ..Default::default()

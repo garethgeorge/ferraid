@@ -5,7 +5,7 @@
 //! 2. RAII `inflight` drop-cancellation safety and `CoreDiskError` /
 //!    `transient_errors` / `last_error` recording on `ManagedDisk` and
 //!    `IntentMeteredDev`.
-//! 3. `OffArray` `IntentError::Dev` (write and flush faults, `DegradeIntent`
+//! 3. `External` `IntentError::Dev` (write and flush faults, `DegradeIntent`
 //!    and `FailClosed`) bumping `intent_errors` + `last_error` and latching
 //!    `intent_degraded` without failing healthy parity disks, contrasted with
 //!    `OnParityDisk`.
@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use ferraid_core::array::{
-    ArrayCore, ArrayError, ArrayStats, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy,
+    ArrayCore, ArrayError, ArrayStats, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     OpKind, VERIFY_MISMATCH_SAMPLE_CAP,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
@@ -513,11 +513,11 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
 }
 
 // ============================================================================
-// 3. OffArray IntentError::Dev bumps intent_errors without failing parity disk
+// 3. External IntentError::Dev bumps intent_errors without failing parity disk
 // ============================================================================
 
 #[test]
-fn offarray_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_parity() {
+fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_parity() {
     let seed = 0xD203_0001u64;
     let disk_len = 4 * REGION;
     let rc = disk_len / REGION;
@@ -526,22 +526,22 @@ fn offarray_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
 
     for &(policy, fault_op, expected_op) in &[
         (
-            OffArrayIntentErrorPolicy::DegradeIntent,
+            ExternalIntentErrorPolicy::DegradeIntent,
             DevOp::Write,
             IoOpKind::IntentWrite,
         ),
         (
-            OffArrayIntentErrorPolicy::DegradeIntent,
+            ExternalIntentErrorPolicy::DegradeIntent,
             DevOp::Flush,
             IoOpKind::IntentFlush,
         ),
         (
-            OffArrayIntentErrorPolicy::FailClosed,
+            ExternalIntentErrorPolicy::FailClosed,
             DevOp::Write,
             IoOpKind::IntentWrite,
         ),
         (
-            OffArrayIntentErrorPolicy::FailClosed,
+            ExternalIntentErrorPolicy::FailClosed,
             DevOp::Flush,
             IoOpKind::IntentFlush,
         ),
@@ -559,7 +559,7 @@ fn offarray_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
             .unwrap()
         };
         let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
-        core.set_parity_intent_location(0, IntentLocation::OffArray, policy);
+        core.set_parity_intent_location(0, IntentLocation::External, policy);
 
         intent_dev.set_fault_all(fault_op, FaultAction::ErrIo { transient: false });
 
@@ -567,10 +567,10 @@ fn offarray_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
         let c = core.clone();
         let res = drive(&mut ex, async move { c.write(0, 0, &wbuf).await });
         match policy {
-            OffArrayIntentErrorPolicy::DegradeIntent => {
+            ExternalIntentErrorPolicy::DegradeIntent => {
                 res.expect("DegradeIntent must keep serving guest writes");
             }
-            OffArrayIntentErrorPolicy::FailClosed => {
+            ExternalIntentErrorPolicy::FailClosed => {
                 assert!(res.is_err(), "FailClosed must reject clean-region write");
             }
         }

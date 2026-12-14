@@ -34,7 +34,7 @@
 //!
 //! Assembly is strictly two-phase: `read_agree_with_host()` issues ZERO writes
 //! and inspects both slots of every member disk plus `(committed, tentative)`
-//! from `HostConfigStore`, enforcing all 11 rows of Design 01 §3.5:
+//! from `HostConfigStore`:
 //! - `Committed(S+1)` strictly outranks `Tentative(<= S+1)` (zero false
 //!   `Diverged` when a Phase-1 vanished disk returns).
 //! - Uncommitted `Tentative(S+1)` with all config-bearing members of `meta_S`
@@ -56,26 +56,20 @@ use crate::blockdev::{AlignedBuf, BlockDev, DevError};
 use crate::dev_adapters::WindowedDev;
 use crate::format::svp::{self, PAGE_SIZE, PageRole, seal_page};
 use crate::meta::{
-    ArrayMeta, Guid, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberRole, MemberState,
-    MetadataMode,
+    ArrayMeta, Guid, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetadataMode,
 };
 use crate::meta_region::MetaGeometry;
 
-// ---- header payload codec (fixed little-endian) -------------------------
+// ---- header payload codec (fixed 96-byte little-endian) -----------------
 //
-// v1 (80 bytes, backward-compatible decode):
 // [0..32)   array_guid  (full; bytes 0..16 must equal the SVP header uuid)
 // [32..40)  seqno       u64 LE
 // [40..48)  blob_len    u64 LE
 // [48..64)  blob_hash   XXH3-128 of exact blob bytes (seed 0), LE
-// [64..80)  reserved    (zero; decodes as parent_hash = ZERO, phase = Committed)
-//
-// v2 (96 bytes):
 // [64..80)  parent_hash XXH3-128 of parent Committed ArrayMeta blob (ZERO at seqno 1)
 // [80]      phase       u8 (0 = Tentative, 1 = Committed)
 // [81..96)  reserved    (zero)
 
-const HDR_V1_LEN: usize = 80;
 const HDR_LEN: usize = 96;
 
 /// 2PC commit state of a config version across all replicas.
@@ -390,7 +384,7 @@ struct DecodedHeader {
 }
 
 fn decode_header(svp_uuid: &[u8; 16], payload: &[u8]) -> Option<DecodedHeader> {
-    if payload.len() < HDR_V1_LEN {
+    if payload.len() != HDR_LEN {
         return None;
     }
     let mut g = [0u8; 32];
@@ -403,20 +397,12 @@ fn decode_header(svp_uuid: &[u8; 16], payload: &[u8]) -> Option<DecodedHeader> {
     let blob_len = u64::from_le_bytes(payload[40..48].try_into().unwrap());
     let mut blob_hash = [0u8; 16];
     blob_hash.copy_from_slice(&payload[48..64]);
-
-    let (parent_hash, phase) = if payload.len() == HDR_V1_LEN {
-        (Hash128::ZERO, CommitPhase::Committed)
-    } else if payload.len() >= HDR_LEN {
-        let mut ph = [0u8; 16];
-        ph.copy_from_slice(&payload[64..80]);
-        let phase = match payload[80] {
-            0 => CommitPhase::Tentative,
-            1 => CommitPhase::Committed,
-            _ => return None,
-        };
-        (Hash128(ph), phase)
-    } else {
-        return None;
+    let mut ph = [0u8; 16];
+    ph.copy_from_slice(&payload[64..80]);
+    let phase = match payload[80] {
+        0 => CommitPhase::Tentative,
+        1 => CommitPhase::Committed,
+        _ => return None,
     };
 
     Some(DecodedHeader {
@@ -424,7 +410,7 @@ fn decode_header(svp_uuid: &[u8; 16], payload: &[u8]) -> Option<DecodedHeader> {
         seqno,
         blob_len,
         blob_hash: Hash128(blob_hash),
-        parent_hash,
+        parent_hash: Hash128(ph),
         phase,
     })
 }
@@ -730,19 +716,18 @@ struct DiskSlotState {
 }
 
 /// Number of member-disk config replicas declared `MemberState::Ok` in `meta`.
+///
+/// In [`MetadataMode::Gpt`], EVERY `Ok` member disk (both data and parity)
+/// carries a dedicated Partition 2 config replica; in
+/// [`MetadataMode::External`], zero on-disk config replicas exist.
 fn expected_disk_replicas(meta: &ArrayMeta) -> usize {
     match meta.metadata_mode {
-        MetadataMode::TailAll => meta
+        MetadataMode::Gpt => meta
             .members
             .iter()
             .filter(|m| m.state == MemberState::Ok)
             .count(),
-        MetadataMode::ParityMeta => meta
-            .members
-            .iter()
-            .filter(|m| m.role == MemberRole::Parity && m.state == MemberState::Ok)
-            .count(),
-        MetadataMode::OffArray => 0,
+        MetadataMode::External => 0,
     }
 }
 
@@ -926,7 +911,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
 
     /// Phase 1 of assembly (strictly READ-ONLY): read **both** slots of every
     /// member disk plus `(committed, tentative)` from `host`, and deterministically
-    /// resolve according to all 11 rows of Design 01 §3.5.
+    /// resolve 2PC phase & lineage agreement.
     ///
     /// Issues ZERO writes so callers can classify and drop `Failed`/ejected
     /// disks (via [`Self::retain_disks`]) before calling [`Self::roll_forward`].
@@ -1827,27 +1812,48 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
 mod tests {
     use super::*;
     use crate::meta::{
-        ARRAY_META_FORMAT_V1, MemberMeta, MemberRole, MemberState, MetadataMode, ParityScheme,
+        ARRAY_META_FORMAT_VERSION, MemberMeta, MemberRole, MemberState, MetadataMode, ParityScheme,
     };
-    use crate::meta_region::MetaGeometry;
+    use crate::meta_region::{MetaGeometry, MetaParams};
 
     fn guid(seed: u8) -> Guid {
         Guid([seed; 32])
     }
 
+    fn member(seed: u8, name: &str, role: MemberRole, geom: MetaGeometry) -> MemberMeta {
+        MemberMeta {
+            guid: guid(seed),
+            name: name.into(),
+            role,
+            state: MemberState::Ok,
+            usable_bytes: 1 << 20,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(geom),
+            identity: None,
+        }
+    }
+
     fn meta() -> ArrayMeta {
-        let g = MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap();
+        let g = MetaGeometry::dedicated_data_partition(
+            3 * 4096,
+            MetaParams {
+                config_slot_bytes: 4096,
+            },
+        )
+        .unwrap();
         ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V1,
-            metadata_mode: MetadataMode::TailAll,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid: guid(0xAA),
             array_name: "tank".into(),
             granule_size: 4096,
             region_size: 16384,
             members: vec![
-                MemberMeta::legacy_tail(guid(1), "d0", MemberRole::Data, MemberState::Ok, g),
-                MemberMeta::legacy_tail(guid(2), "p0", MemberRole::Parity, MemberState::Ok, g),
+                member(1, "d0", MemberRole::Data, g),
+                member(2, "p0", MemberRole::Parity, g),
             ],
             replacements: vec![],
             lineage: vec![],
@@ -1855,13 +1861,12 @@ mod tests {
     }
 
     #[test]
-    fn header_codec_v1_and_v2_roundtrip_and_rejections() {
+    fn header_codec_roundtrip_and_rejections() {
         let g = guid(0xAA);
         let blob = canonical_meta_bytes(&meta()).unwrap();
         let blob_hash = Hash128::from_u128(xxh3_128(&blob));
         let parent_hash = Hash128([0x5A; 16]);
 
-        // v2 Tentative and Committed roundtrip.
         for phase in [CommitPhase::Tentative, CommitPhase::Committed] {
             let payload = encode_header(&g, 42, blob.len() as u64, blob_hash, parent_hash, phase);
             assert_eq!(payload.len(), HDR_LEN);
@@ -1876,11 +1881,10 @@ mod tests {
 
             // Wrong SVP uuid prefix.
             assert!(decode_header(&guid(0xBB).uuid16(), &payload).is_none());
-            // Truncated v2 (81..95 bytes) rejected.
+            // Truncated or legacy 80-byte payloads rejected.
             assert!(decode_header(&g.uuid16(), &payload[..HDR_LEN - 1]).is_none());
-            assert!(decode_header(&g.uuid16(), &payload[..HDR_V1_LEN + 1]).is_none());
-            // Short (< 80 bytes) rejected.
-            assert!(decode_header(&g.uuid16(), &payload[..HDR_V1_LEN - 1]).is_none());
+            assert!(decode_header(&g.uuid16(), &payload[..80]).is_none());
+            assert!(decode_header(&g.uuid16(), &payload[..79]).is_none());
         }
 
         // Invalid phase byte (> 1) rejected.
@@ -1894,17 +1898,6 @@ mod tests {
         );
         bad_phase[80] = 2;
         assert!(decode_header(&g.uuid16(), &bad_phase).is_none());
-
-        // Legacy v1 80-byte payload decodes as parent_hash = ZERO, phase = Committed.
-        let mut v1 = vec![0u8; HDR_V1_LEN];
-        v1[0..32].copy_from_slice(&g.0);
-        v1[32..40].copy_from_slice(&7u64.to_le_bytes());
-        v1[40..48].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-        v1[48..64].copy_from_slice(&blob_hash.0);
-        let hdr_v1 = decode_header(&g.uuid16(), &v1).expect("decodes v1");
-        assert_eq!(hdr_v1.seqno, 7);
-        assert_eq!(hdr_v1.parent_hash, Hash128::ZERO);
-        assert_eq!(hdr_v1.phase, CommitPhase::Committed);
     }
 
     #[test]
@@ -1976,18 +1969,24 @@ mod tests {
     }
 
     fn slot_meta() -> (ArrayMeta, MetaGeometry) {
-        let geom = MetaGeometry::data(2 << 20, 20 * 4096, 8 * 4096).unwrap();
+        let geom = MetaGeometry::dedicated_data_partition(
+            20 * 4096,
+            MetaParams {
+                config_slot_bytes: 8 * 4096,
+            },
+        )
+        .unwrap();
         let m = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V1,
-            metadata_mode: MetadataMode::TailAll,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid: guid(0xAA),
             array_name: "tank".into(),
             granule_size: 4096,
             region_size: 16384,
             members: vec![
-                MemberMeta::legacy_tail(guid(1), "d0", MemberRole::Data, MemberState::Ok, geom),
-                MemberMeta::legacy_tail(guid(2), "p0", MemberRole::Parity, MemberState::Ok, geom),
+                member(1, "d0", MemberRole::Data, geom),
+                member(2, "p0", MemberRole::Parity, geom),
             ],
             replacements: vec![],
             lineage: vec![],
@@ -1999,9 +1998,10 @@ mod tests {
     fn counter_overflow_rejected_cleanly() {
         smol::block_on(async {
             let (m, geom) = slot_meta();
+            let part_len = geom.meta_len() as usize;
 
             // 1. seqno == u64::MAX rejected at read_agree (no panic or wrap).
-            let dev = MemDev::new(2 << 20);
+            let dev = MemDev::new(part_len);
             write_next(&dev, &geom, u64::MAX, 1, &m).await.unwrap();
             let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
                 Err(e) => e,
@@ -2010,7 +2010,7 @@ mod tests {
             assert!(matches!(err, ConfigStoreError::CounterOverflow));
 
             // 2. epoch == u64::MAX rejected at read_agree.
-            let dev = MemDev::new(2 << 20);
+            let dev = MemDev::new(part_len);
             write_next(&dev, &geom, 1, u64::MAX, &m).await.unwrap();
             let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
                 Err(e) => e,
@@ -2020,7 +2020,7 @@ mod tests {
 
             // 3. seqno == u64::MAX - 1 opens cleanly, but update() rejects
             //    overflowing next_seqno instead of panicking or wrapping.
-            let dev = MemDev::new(2 << 20);
+            let dev = MemDev::new(part_len);
             write_next(&dev, &geom, u64::MAX - 1, 1, &m).await.unwrap();
             let mirror = ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid))
                 .await
@@ -2033,9 +2033,9 @@ mod tests {
 
             // 4. epoch == u64::MAX - 1: roll_forward onto 2 stale disks hits
             //    CounterOverflow without panicking or wrapping.
-            let d0 = MemDev::new(2 << 20);
-            let d1 = MemDev::new(2 << 20);
-            let d2 = MemDev::new(2 << 20);
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+            let d2 = MemDev::new(part_len);
             write_next(&d0, &geom, 2, u64::MAX - 1, &m).await.unwrap();
             write_next(&d1, &geom, 1, 1, &m).await.unwrap();
             write_next(&d2, &geom, 1, 1, &m).await.unwrap();
@@ -2050,8 +2050,8 @@ mod tests {
 
             // 5. epoch == u64::MAX - 3 on a 2-disk agreed mirror (2PC needs 4 epochs):
             //    update() fails fast with CounterOverflow before writing any disk.
-            let d0 = MemDev::new(2 << 20);
-            let d1 = MemDev::new(2 << 20);
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
             write_next(&d0, &geom, 2, u64::MAX - 3, &m).await.unwrap();
             write_next(&d1, &geom, 2, u64::MAX - 3, &m).await.unwrap();
             let mirror =

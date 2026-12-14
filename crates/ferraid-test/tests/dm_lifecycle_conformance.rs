@@ -627,8 +627,7 @@ fn dm_mounted_xfs_daemon_crash_story() {
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
-    let var_dir = scratch.join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     let wl = WorkloadConfig {
         seed: 0xF00D,
@@ -792,8 +791,7 @@ fn dm_kill9_during_initial_recovery() {
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
-    let var_dir = scratch.join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
     let marker: Vec<u8> = (0..REC_MARK_LEN).map(|i| (i as u8) ^ 0x6B).collect();
 
     // Running device list (data members then parity); grows with each add.
@@ -949,8 +947,7 @@ fn dm_clear_idle_ticker() {
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
     let devices = rig.device_paths();
-    let var_dir = rig.data_backing(0).parent().unwrap().join("var");
-    std::fs::create_dir_all(var_dir.join("pools")).expect("create var_dir/pools");
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
     // Start #1 completes the initial sync and installs the ticker.

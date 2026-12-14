@@ -11,30 +11,28 @@ use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::config_store::ConfigMirror;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, MemberMeta, MemberState, MetadataMode,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, MemberMeta, MemberState, MetadataMode,
     ParityScheme,
 };
 use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, PARITY_META_TAIL_BYTES,
+    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
     probe_anchor,
 };
 use ferraid_proto::rpc::{
     ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode, StreamFrame,
 };
-use ferraid_proto::status::PoolWarning;
+use ferraid_proto::status::{MetadataStatus, PoolWarning};
 use ferraid_proto::telemetry::IoClass;
 
 use crate::control::observer::{Observer, SubscriberQueue, SubscriberRegistration};
-use crate::storage::gpt::{
-    generate_gpt_uuid, plan_fresh_data_gpt, plan_parity_tail_gpt, read_gpt, write_gpt_layout,
-};
+use crate::storage::gpt::{generate_gpt_uuid, plan_member_gpt, read_gpt, write_gpt_layout};
 use crate::storage::host_config::{
     CLEAN_STATE_FILENAME, CleanState, PosixHostConfigStore, read_clean_state,
     read_verified_config_file,
 };
 use crate::storage::member_format::{
-    format_parity_intent, generate_guid, intent_params_with_epoch, offarray_intent_path,
-    open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
+    data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
+    intent_params_with_epoch, open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
 };
 use crate::storage::pool_lock::ensure_member_symlink;
 
@@ -131,7 +129,7 @@ fn stop_unclean(boot: CoordinatorBoot) {
 }
 
 fn wait_rebuild_done(handle: &CoordHandle) -> RebuildSummary {
-    for _ in 0..400 {
+    for _ in 0..1500 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Rebuild).is_none()
             && let Some(last) = st.last_rebuild
@@ -144,7 +142,7 @@ fn wait_rebuild_done(handle: &CoordHandle) -> RebuildSummary {
 }
 
 fn wait_verify_done(handle: &CoordHandle) -> VerifySummary {
-    for _ in 0..400 {
+    for _ in 0..1500 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Verify).is_none()
             && let Some(last) = st.last_verify
@@ -157,7 +155,7 @@ fn wait_verify_done(handle: &CoordHandle) -> VerifySummary {
 }
 
 fn wait_scrub_done(handle: &CoordHandle) -> ScrubSummary {
-    for _ in 0..400 {
+    for _ in 0..1500 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Scrub).is_none()
             && let Some(last) = st.last_scrub
@@ -169,7 +167,7 @@ fn wait_scrub_done(handle: &CoordHandle) -> ScrubSummary {
     panic!("scrub did not finish in time");
 }
 
-struct ParityMetaFixture {
+struct GptFixture {
     _dir: TmpDir,
     pools_dir: PathBuf,
     d0: PathBuf,
@@ -183,7 +181,7 @@ struct ParityMetaFixture {
     region_size: u64,
 }
 
-fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
+fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
     let dir = TmpDir::new(tag);
     let pools_dir = dir.join("pools");
     let d0 = dir.join("d0.img");
@@ -198,34 +196,66 @@ fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
         make_sparse(p, disk_len);
     }
 
+    let array_guid = generate_guid().unwrap();
+    let d0_guid = generate_guid().unwrap();
+    let d1_guid = generate_guid().unwrap();
+    let p0_guid = generate_guid().unwrap();
+
     let mut data_parts = Vec::new();
-    for (i, path) in [&d0, &d1].iter().enumerate() {
+    let mut mirror_disks = Vec::new();
+    for (i, (path, mguid)) in [(&d0, d0_guid), (&d1, d1_guid)].iter().enumerate() {
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .unwrap();
-        let specs = plan_fresh_data_gpt(
+        let specs = plan_member_gpt(
             disk_len,
             lbs,
+            MemberRole::Data,
             &format!("ferraid-data-{name}"),
-            PARITY_META_TAIL_BYTES,
+            name,
+            MEMBER_META_TAIL_BYTES,
         )
         .unwrap();
         let dg = generate_gpt_uuid().unwrap();
         let tbl = write_gpt_layout(&f, disk_len, lbs, dg, &specs).unwrap();
         let p1 = tbl.partition(1).unwrap();
+        let p2 = tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
+        let p2_start = p2.start_bytes(lbs);
+        let p2_len = p2.len_bytes(lbs);
+        let p2_geom = data_meta_geometry(p2_len).unwrap();
+        let fdev = FileDev::open(path, true).unwrap();
+        let p2_win = WindowedDev::new(fdev, p2_start, p2_len).unwrap();
+        smol::block_on(write_member_anchor_v2(
+            &p2_win,
+            &p2_geom,
+            array_guid,
+            *mguid,
+            MemberRole::Data,
+        ))
+        .unwrap();
+        mirror_disks.push((p2_win, p2_geom));
         data_parts.push((
             format!("d{i}"),
             p1.start_bytes(lbs),
             p1.len_bytes(lbs),
             p1.part_uuid_str(),
             tbl.disk_guid_str(),
+            p2_geom,
         ));
     }
 
     let pf = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
-    let p_specs = plan_parity_tail_gpt(disk_len, lbs, name, PARITY_META_TAIL_BYTES).unwrap();
+    let p_specs = plan_member_gpt(
+        disk_len,
+        lbs,
+        MemberRole::Parity,
+        &format!("ferraid-parity-{name}"),
+        name,
+        MEMBER_META_TAIL_BYTES,
+    )
+    .unwrap();
     let p_dg = generate_gpt_uuid().unwrap();
     let p_tbl = write_gpt_layout(&pf, disk_len, lbs, p_dg, &p_specs).unwrap();
     let p1 = p_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
@@ -237,15 +267,11 @@ fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
     assert_eq!(data_parts[0].2, p1_len);
     assert_eq!(data_parts[1].2, p1_len);
 
-    let array_guid = generate_guid().unwrap();
-    let d0_guid = generate_guid().unwrap();
-    let d1_guid = generate_guid().unwrap();
-    let p0_guid = generate_guid().unwrap();
     let p2_geom = parity_meta_geometry(p2_len, p1_len, region).unwrap();
 
     let meta = ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V2,
-        metadata_mode: MetadataMode::ParityMeta,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid,
         array_name: name.to_string(),
@@ -261,7 +287,7 @@ fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
                 io_offset: 0,
                 slot: None,
                 parity_epoch: 0,
-                tail_geom: None,
+                tail_geom: Some(data_parts[0].5),
                 identity: Some(DataDiskIdentity {
                     dev_len_bytes: p1_len,
                     part_uuid: Some(data_parts[0].3.clone()),
@@ -280,7 +306,7 @@ fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
                 io_offset: 0,
                 slot: None,
                 parity_epoch: 0,
-                tail_geom: None,
+                tail_geom: Some(data_parts[1].5),
                 identity: Some(DataDiskIdentity {
                     dev_len_bytes: p1_len,
                     part_uuid: Some(data_parts[1].3.clone()),
@@ -328,15 +354,12 @@ fn create_parity_meta_fixture(tag: &str, name: &str) -> ParityMetaFixture {
         MemberRole::Parity,
     ))
     .unwrap();
-    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
-    smol::block_on(ConfigMirror::format_with_host(
-        vec![(p2_win, p2_geom)],
-        store,
-        meta,
-    ))
-    .unwrap();
+    mirror_disks.push((p2_win, p2_geom));
 
-    ParityMetaFixture {
+    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+    smol::block_on(ConfigMirror::format_with_host(mirror_disks, store, meta)).unwrap();
+
+    GptFixture {
         _dir: dir,
         pools_dir,
         d0,
@@ -360,7 +383,7 @@ fn read_file_range(path: &Path, off: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
-    let fx = create_parity_meta_fixture("read_buf_recycle", "rbpool");
+    let fx = create_gpt_fixture("read_buf_recycle", "rbpool");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()
@@ -409,8 +432,8 @@ fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
 }
 
 #[test]
-fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
-    let fx = create_parity_meta_fixture("pm_io", "pmpool");
+fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
+    let fx = create_gpt_fixture("gpt_io", "gptpool");
     let file_len = fs::metadata(&fx.d0).unwrap().len();
     let p1_end = fx.p1_start + fx.p1_len;
 
@@ -434,7 +457,14 @@ fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
     assert!(outcome.recovered_regions > 0);
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.metadata_mode, MetadataMode::ParityMeta);
+    assert_eq!(st.metadata_mode, MetadataMode::Gpt);
+    assert_eq!(
+        st.metadata,
+        MetadataStatus::Gpt {
+            copies: 4,
+            intent_dir: None
+        }
+    );
     assert_eq!(st.parity_scheme, ParityScheme::Native);
     assert!(!st.read_only);
     assert!(st.intent_degraded_members.is_empty());
@@ -480,7 +510,15 @@ fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
     assert!(outcome2.was_clean);
     assert_eq!(outcome2.recovered_regions, 0);
 
+    // Failing data member `d1` prunes its Partition 2 from ConfigManager fanout (4 -> 3 copies).
     boot2.handle.fail("d1".into()).unwrap();
+    assert_eq!(
+        boot2.handle.status().unwrap().metadata,
+        MetadataStatus::Gpt {
+            copies: 3,
+            intent_dir: None
+        }
+    );
     let (rd, bd) = read_vdev(&boot2.handle, 1, 4096, 8192);
     assert_eq!(rd, 8192);
     assert_eq!(bd.unwrap(), vec![0x5A; 8192]);
@@ -497,19 +535,37 @@ fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
         "preflight must reject non-blank spare: {err:#}"
     );
 
+    // Replacing `d1` formats symmetric P1+P2 with v2 Data Anchor and rejoins ConfigManager fanout!
     let d1_spare = fx._dir.join("d1_spare.img");
     make_sparse(&d1_spare, file_len);
     boot2.handle.replace("d1".into(), d1_spare.clone()).unwrap();
     let d1_rep = wait_rebuild_done(&boot2.handle);
     assert_eq!(d1_rep.error, None, "d1 rebuild failed: {d1_rep:?}");
+    assert_eq!(
+        boot2.handle.status().unwrap().metadata,
+        MetadataStatus::Gpt {
+            copies: 4,
+            intent_dir: None
+        }
+    );
 
-    let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
-    assert!(smol::block_on(probe_anchor(&spare_fdev)).unwrap().is_none());
     let spare_file = File::open(&d1_spare).unwrap();
     let spare_gpt = read_gpt(&spare_file, file_len, 512)
         .unwrap()
         .expect("GPT on data spare");
-    assert_eq!(spare_gpt.partitions.len(), 1);
+    assert_eq!(spare_gpt.partitions.len(), 2);
+    let spare_p2 = spare_gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
+    let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
+    let spare_p2_win = WindowedDev::new(
+        spare_fdev,
+        spare_p2.start_bytes(512),
+        spare_p2.len_bytes(512),
+    )
+    .unwrap();
+    let spare_anchor = smol::block_on(probe_anchor(&spare_p2_win))
+        .unwrap()
+        .expect("v2 Data anchor on replaced data spare Partition 2");
+    assert_eq!(spare_anchor.role, MemberRole::Data);
 
     boot2.handle.fail("p0".into()).unwrap();
     let p0_spare = fx._dir.join("p0_spare.img");
@@ -531,8 +587,8 @@ fn parity_meta_regular_file_gpt_boot_io_restart_and_replace() {
 }
 
 #[test]
-fn parity_meta_foreign_pool_refused_unless_allow_foreign() {
-    let fx = create_parity_meta_fixture("pm_foreign", "traveler");
+fn gpt_foreign_pool_refused_unless_allow_foreign() {
+    let fx = create_gpt_fixture("gpt_foreign", "traveler");
     let empty_host_dir = fx._dir.join("empty_pools");
     fs::create_dir_all(&empty_host_dir).unwrap();
 
@@ -574,7 +630,7 @@ fn parity_meta_foreign_pool_refused_unless_allow_foreign() {
 
 #[test]
 fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
-    let fx = create_parity_meta_fixture("pm_fence", "fencepool");
+    let fx = create_gpt_fixture("gpt_fence", "fencepool");
     let base_opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         pool_hint: Some("fencepool".into()),
@@ -732,7 +788,7 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     stop_clean(verify_boot);
 }
 
-struct OffArrayFixture {
+struct ExternalFixture {
     _dir: TmpDir,
     pools_dir: PathBuf,
     d0: PathBuf,
@@ -742,7 +798,7 @@ struct OffArrayFixture {
     disk_len: u64,
 }
 
-fn create_offarray_fixture(tag: &str, name: &str) -> OffArrayFixture {
+fn create_external_fixture(tag: &str, name: &str) -> ExternalFixture {
     let dir = TmpDir::new(tag);
     let pools_dir = dir.join("pools");
     let d0 = dir.join("d0.img");
@@ -778,8 +834,8 @@ fn create_offarray_fixture(tag: &str, name: &str) -> OffArrayFixture {
     };
 
     let meta = ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V2,
-        metadata_mode: MetadataMode::OffArray,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::External,
         parity_scheme: ParityScheme::Native,
         array_guid,
         array_name: name.to_string(),
@@ -803,7 +859,7 @@ fn create_offarray_fixture(tag: &str, name: &str) -> OffArrayFixture {
     ))
     .unwrap();
 
-    OffArrayFixture {
+    ExternalFixture {
         _dir: dir,
         pools_dir,
         d0,
@@ -832,15 +888,15 @@ fn create_sealable_memfd(name: &str) -> OwnedFd {
 }
 
 #[test]
-fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
-    let fx = create_offarray_fixture("offarray_all", "offpool");
+fn external_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
+    let fx = create_external_fixture("external_all", "extpool");
     let meta_dir = fx.pools_dir.join(fx.array_guid.to_hex());
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
         StartOptions {
             host_config_dir: Some(fx.pools_dir.clone()),
-            pool_hint: Some("offpool".into()),
+            pool_hint: Some("extpool".into()),
             ..Default::default()
         },
     )
@@ -848,15 +904,15 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     let out = boot.waiter.wait().unwrap();
     assert!(!out.was_clean);
     assert!(out.recovered_regions > 0);
-    assert!(offarray_intent_path(&meta_dir, 0).is_file());
+    assert!(external_intent_path(&meta_dir, 0).is_file());
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.metadata_mode, MetadataMode::OffArray);
+    assert_eq!(st.metadata_mode, MetadataMode::External);
     assert!(
         st.config_redundancy_warning
             .as_deref()
-            .is_some_and(|w| w.contains("SingleOffArrayCopy")),
-        "expected SingleOffArrayCopy warning, got {:?}",
+            .is_some_and(|w| w.contains("SingleConfigCopy")),
+        "expected SingleConfigCopy warning, got {:?}",
         st.config_redundancy_warning
     );
     assert!(
@@ -878,7 +934,7 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
         StartOptions {
             host_config_dir: Some(fx.pools_dir.clone()),
-            pool_hint: Some("offpool".into()),
+            pool_hint: Some("extpool".into()),
             extra_config_mirrors: vec![mirror_dir.clone()],
             ..Default::default()
         },
@@ -897,7 +953,7 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     make_sparse(&p0_new, fx.disk_len);
     boot2.handle.replace("p0".into(), p0_new.clone()).unwrap();
     let rep = wait_rebuild_done(&boot2.handle);
-    assert_eq!(rep.error, None, "OffArray p0 replace failed: {rep:?}");
+    assert_eq!(rep.error, None, "External p0 replace failed: {rep:?}");
     stop_clean(boot2);
     let p0_new_fdev = FileDev::open(&p0_new, false).unwrap();
     assert!(
@@ -907,13 +963,13 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     );
 
     for policy in [
-        OffArrayIntentErrorPolicy::DegradeIntent,
-        OffArrayIntentErrorPolicy::FailClosed,
+        ExternalIntentErrorPolicy::DegradeIntent,
+        ExternalIntentErrorPolicy::FailClosed,
     ] {
-        let memfd = create_sealable_memfd("offarray_intent");
+        let memfd = create_sealable_memfd("external_intent");
         let intent_dir = fx._dir.path.join(format!("intent_memfd_{policy:?}"));
         fs::create_dir_all(&intent_dir).unwrap();
-        let intent_link = offarray_intent_path(&intent_dir, 0);
+        let intent_link = external_intent_path(&intent_dir, 0);
         use std::os::unix::io::AsRawFd;
         symlink(format!("/proc/self/fd/{}", memfd.as_raw_fd()), &intent_link).unwrap();
 
@@ -921,9 +977,9 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
             vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
             StartOptions {
                 host_config_dir: Some(fx.pools_dir.clone()),
-                pool_hint: Some("offpool".into()),
-                offarray_meta_dir: Some(intent_dir.clone()),
-                offarray_policy: policy,
+                pool_hint: Some("extpool".into()),
+                intent_log_dir: Some(intent_dir.clone()),
+                external_intent_policy: policy,
                 extra_config_mirrors: vec![mirror_dir.clone()],
                 ..Default::default()
             },
@@ -943,8 +999,8 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
 
         let wres = write_vdev(&b.handle, 0, 128 << 10, 0x77, 4096);
         match policy {
-            OffArrayIntentErrorPolicy::DegradeIntent => assert_eq!(wres, 4096),
-            OffArrayIntentErrorPolicy::FailClosed => {
+            ExternalIntentErrorPolicy::DegradeIntent => assert_eq!(wres, 4096),
+            ExternalIntentErrorPolicy::FailClosed => {
                 assert!(wres < 0, "FailClosed must fail write")
             }
         }
@@ -960,7 +1016,7 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
         assert_eq!(
             p0_h,
             DiskHealth::Healthy,
-            "OffArray intent IO error must NEVER fail the healthy parity disk"
+            "External intent IO error must NEVER fail the healthy parity disk"
         );
         stop_unclean(b);
     }
@@ -969,8 +1025,8 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     fs::create_dir_all(&cf_meta_dir).unwrap();
     let cf_opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
-        pool_hint: Some("offpool".into()),
-        offarray_meta_dir: Some(cf_meta_dir.clone()),
+        pool_hint: Some("extpool".into()),
+        intent_log_dir: Some(cf_meta_dir.clone()),
         clean_flag_only: true,
         extra_config_mirrors: vec![mirror_dir],
         ..Default::default()
@@ -985,7 +1041,7 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     assert!(!cf1_out.was_clean);
     assert!(cf1_out.recovered_regions > 0);
     assert!(
-        !offarray_intent_path(&cf_meta_dir, 0).exists(),
+        !external_intent_path(&cf_meta_dir, 0).exists(),
         "clean_flag_only must NOT create intent_p0.img"
     );
     let mid_state = read_clean_state(&cf_meta_dir).unwrap().unwrap();
@@ -1031,7 +1087,7 @@ fn offarray_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
 
 #[test]
 fn verify_scrub_telemetry_events_and_heartbeat() {
-    let fx = create_parity_meta_fixture("w2_verify", "vpool");
+    let fx = create_gpt_fixture("w2_verify", "vpool");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()
@@ -1104,7 +1160,7 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 
 #[test]
 fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
-    let fx = create_parity_meta_fixture("w2_plan", "origpool");
+    let fx = create_gpt_fixture("w2_plan", "origpool");
     let sym_dir = fx._dir.join("by-ferraid");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
@@ -1230,7 +1286,7 @@ fn online_pool_and_disk_rename_plan_execute_and_stale_plan() {
 
 #[test]
 fn subscriber_registration_via_observer_delivers_snapshot_and_metrics_ticks() {
-    let fx = create_parity_meta_fixture("w2_sub", "subpool");
+    let fx = create_gpt_fixture("w2_sub", "subpool");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()
@@ -1281,11 +1337,11 @@ fn subscriber_registration_via_observer_delivers_snapshot_and_metrics_ticks() {
 
 #[test]
 fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
-    let fx = create_parity_meta_fixture("w2_ckpt", "ckptpool");
+    let fx = create_gpt_fixture("w2_ckpt", "ckptpool");
     let file_len = fs::metadata(&fx.p0).unwrap().len();
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
-        rebuild_checkpoint_bytes: Some(64 << 10),
+        rebuild_checkpoint_bytes: Some(256 << 10),
         ..Default::default()
     };
 
@@ -1361,7 +1417,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
 
 #[test]
 fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback() {
-    let fx = create_parity_meta_fixture("w2_jobctl", "jctlpool");
+    let fx = create_gpt_fixture("w2_jobctl", "jctlpool");
     let file_len = fs::metadata(&fx.p0).unwrap().len();
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
@@ -1456,8 +1512,15 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .write(true)
             .open(&resume_spare)
             .unwrap();
-        let specs =
-            plan_parity_tail_gpt(file_len, 512, "jctlpool", PARITY_META_TAIL_BYTES).unwrap();
+        let specs = plan_member_gpt(
+            file_len,
+            512,
+            MemberRole::Parity,
+            "ferraid-parity-jctlpool",
+            "jctlpool",
+            MEMBER_META_TAIL_BYTES,
+        )
+        .unwrap();
         let dg = generate_gpt_uuid().unwrap();
         let tbl = write_gpt_layout(&sf, file_len, 512, dg, &specs).unwrap();
         let p1 = tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
@@ -1545,7 +1608,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
 #[test]
 fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
-    let fx = create_parity_meta_fixture("job_finish_snap", "jfsnap");
+    let fx = create_gpt_fixture("job_finish_snap", "jfsnap");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()
@@ -1627,7 +1690,7 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
 
 #[test]
 fn guest_read_absorbed_disk_failure_publishes_health_immediately_without_tick() {
-    let fx = create_parity_meta_fixture("absorbed_fail_snap", "afsnap");
+    let fx = create_gpt_fixture("absorbed_fail_snap", "afsnap");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()

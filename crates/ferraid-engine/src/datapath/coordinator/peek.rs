@@ -261,7 +261,7 @@ impl CoordState {
         }
     }
 
-    /// Detect newly degraded `OffArray` parity intent logs and emit a rare
+    /// Detect newly degraded external parity intent logs and emit a rare
     /// `EventKind::IntentDegraded` transition to `ferraid-obs`.
     pub(super) fn check_intent_degraded_transitions(&self) -> bool {
         let (doc, _) = self.config.current();
@@ -283,7 +283,7 @@ impl CoordState {
                     EventKind::IntentDegraded {
                         disk: name.clone(),
                         detail:
-                            "off-array intent log IO error; crash recovery will require full resync"
+                            "external intent log IO error; crash recovery will require full resync"
                                 .into(),
                     },
                     true,
@@ -401,15 +401,15 @@ impl CoordState {
             .map(|(_, m)| m.name.clone())
             .collect();
         let intent_degraded = !intent_degraded_members.is_empty();
-        let config_redundancy_warning = if doc.metadata_mode == MetadataMode::OffArray {
-            self.config.check_offarray_redundancy()
+        let config_redundancy_warning = if doc.metadata_mode == MetadataMode::External {
+            self.config.check_external_redundancy()
         } else {
             None
         };
         let metadata = self.config.metadata_status();
 
         let mut warnings = Vec::new();
-        if doc.metadata_mode == MetadataMode::OffArray && config_redundancy_warning.is_some() {
+        if doc.metadata_mode == MetadataMode::External && config_redundancy_warning.is_some() {
             warnings.push(PoolWarning::SingleConfigCopy {
                 parity_count: doc.members_of(MemberRole::Parity).count(),
             });
@@ -417,15 +417,12 @@ impl CoordState {
         for disk in &intent_degraded_members {
             warnings.push(PoolWarning::IntentDegraded {
                 disk: disk.clone(),
-                detail: "off-array intent log IO error; crash recovery will require full resync"
+                detail: "external intent log IO error; crash recovery will require full resync"
                     .into(),
             });
         }
         if self.user_recovery_unavailable.get() {
             warnings.push(PoolWarning::UserRecoveryUnavailable);
-        }
-        if doc.metadata_mode == MetadataMode::TailAll {
-            warnings.push(PoolWarning::LegacyMetadataFormat);
         }
 
         CoreStateSnapshot {
@@ -698,7 +695,7 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
-            metadata_mode: MetadataMode::ParityMeta,
+            metadata_mode: MetadataMode::Gpt,
             metadata: MetadataStatus::default(),
             parity_scheme: ParityScheme::Native,
             read_only: false,

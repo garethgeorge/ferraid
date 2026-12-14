@@ -113,19 +113,30 @@ fn dm_flakey_transient_eio() {
 
     // Format: data disk 1 (member d1) points straight at the mapper device;
     // the identity anchors + mirrored config land through the linear table.
+    let pools_dir = dir.join("pools");
+    std::fs::create_dir_all(&pools_dir).expect("create pools dir");
+    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        ..Default::default()
+    };
     let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
-    pool_create::format_pool(
+    pool_create::format_pool_with_options(
         "dmfault",
         &[d0.clone(), flakey_path.clone()],
         std::slice::from_ref(&p0),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
+        &pool_create::CreateOptions {
+            host_config_dir: Some(pools_dir),
+            ..Default::default()
+        },
     )
     .expect("format_pool (stamp identity + format metadata)");
 
     // First start: run the initial parity sync over the linear table, stop.
     {
-        let handle = array_target::start_array(&devices).expect("start array (initial sync)");
+        let handle = array_target::start_array_with_options(&devices, start_opts.clone())
+            .expect("start array (initial sync)");
         assert!(!handle.was_clean, "first start performs the initial sync");
         handle.stop().expect("clean stop after initial sync");
     }
@@ -139,7 +150,7 @@ fn dm_flakey_transient_eio() {
 
     // Discovery reads d1's anchor + config slots through the flakey target;
     // an unlucky down-window EIO fails the whole start, so retry a little.
-    let handle = start_with_retry(&devices, 3).expect("start array");
+    let handle = start_with_retry(&devices, &start_opts, 3).expect("start array");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     assert_eq!(vdevs.len(), 2, "expected 2 vdevs");
     let dev1 = DiskRef::Data(1);
@@ -246,13 +257,23 @@ fn dm_dust_silent_bad_sectors() {
     let dust = DmDevice::create(&dm_name, &table).expect("dmsetup create dust");
     let dust_path = dust.path();
 
+    let pools_dir = dir.join("pools");
+    std::fs::create_dir_all(&pools_dir).expect("create pools dir");
+    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        ..Default::default()
+    };
     let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
-    pool_create::format_pool(
+    pool_create::format_pool_with_options(
         "dmfault",
         &[d0.clone(), dust_path.clone()],
         std::slice::from_ref(&p0),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
+        &pool_create::CreateOptions {
+            host_config_dir: Some(pools_dir),
+            ..Default::default()
+        },
     )
     .expect("format_pool");
 
@@ -263,7 +284,8 @@ fn dm_dust_silent_bad_sectors() {
     // the marker's parity contribution is durable (reconstruction relies on
     // parity alone — there are no content hashes).
     {
-        let handle = array_target::start_array(&devices).expect("start #1");
+        let handle =
+            array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #1");
         let vdev1 = handle.vdevs()[1].bdev_path.clone();
         write_marker(&vdev1, off, &mark).expect("write marker to dust vdev");
         handle.stop().expect("clean stop #1");
@@ -271,7 +293,8 @@ fn dm_dust_silent_bad_sectors() {
 
     // Mark the marker's sectors bad on the dust target and enable failures, so
     // the next read of that region returns EIO from the underlying device.
-    let block = off / 512; // 512-byte dust blocks
+    // Under MetadataMode::Gpt, Partition 1 begins at 1 MiB (sector 2048).
+    let block = ((1 << 20) + off) / 512; // 512-byte dust blocks
     for i in 0..(mark.len() as u64 / 512) {
         dust.message(&format!("addbadblock {}", block + i))
             .expect("dmsetup message addbadblock");
@@ -281,7 +304,7 @@ fn dm_dust_silent_bad_sectors() {
     // Phase 2: restart and read the marker region back through the array. The
     // dust EIO fails the member; the coordinator reconstructs from parity. The
     // returned bytes must equal the original marker (never wrong bytes).
-    let handle = array_target::start_array(&devices).expect("start #2");
+    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start #2");
     let vdev1 = handle.vdevs()[1].bdev_path.clone();
     let dev1 = DiskRef::Data(1);
     flush_bufs(&vdev1).expect("flushbufs dust vdev");
@@ -490,19 +513,30 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     let dmdev = DmDevice::create(&dm_name, &linear_table).expect("dmsetup create linear");
     let dm_path = dmdev.path();
 
+    let pools_dir = dir.join("pools");
+    std::fs::create_dir_all(&pools_dir).expect("create pools dir");
+    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        ..Default::default()
+    };
     let devices = vec![d0.clone(), d1.clone(), dm_path.clone()];
-    pool_create::format_pool(
+    pool_create::format_pool_with_options(
         "dmerror",
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&dm_path),
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
+        &pool_create::CreateOptions {
+            host_config_dir: Some(pools_dir),
+            ..Default::default()
+        },
     )
     .expect("format_pool");
 
     // First start: initial parity sync over the benign linear table, stop.
     {
-        let handle = array_target::start_array(&devices).expect("start (initial sync)");
+        let handle = array_target::start_array_with_options(&devices, start_opts.clone())
+            .expect("start (initial sync)");
         handle.stop().expect("clean stop after initial sync");
     }
 
@@ -511,7 +545,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     // (intent-log mark and/or parity delta), whose EIO self-marks it Failed
     // — while the GUEST write still succeeds (redundancy degrades, life
     // goes on).
-    let handle = array_target::start_array(&devices).expect("start #2");
+    let handle =
+        array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #2");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     let par0 = DiskRef::Parity(0);
     dmdev
@@ -559,7 +594,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     dmdev
         .reload(&linear_table)
         .expect("heal: swap error table back to linear");
-    let handle = array_target::start_array(&devices).expect("restart after heal");
+    let handle =
+        array_target::start_array_with_options(&devices, start_opts).expect("restart after heal");
     assert_eq!(
         handle
             .meta
@@ -716,10 +752,14 @@ fn flush_bufs(dev: &Path) -> Result<()> {
 /// Start the array from explicit member device paths, retrying a few times:
 /// discovery reads anchors/config through the (possibly flakey) member
 /// devices, so a transient down-window EIO can fail an individual attempt.
-fn start_with_retry(devices: &[PathBuf], attempts: u32) -> Result<ArrayHandle> {
+fn start_with_retry(
+    devices: &[PathBuf],
+    opts: &ferraid_engine::datapath::coordinator::StartOptions,
+    attempts: u32,
+) -> Result<ArrayHandle> {
     let mut last = None;
     for i in 0..attempts {
-        match array_target::start_array(devices) {
+        match array_target::start_array_with_options(devices, opts.clone()) {
             Ok(h) => return Ok(h),
             Err(e) => {
                 log::warn!("start attempt {} failed: {e:#}", i + 1);

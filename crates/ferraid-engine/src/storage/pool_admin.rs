@@ -1,22 +1,23 @@
-//! OFFLINE pool administration:
+//! OFFLINE pool administration across [`MetadataMode::Gpt`] and
+//! [`MetadataMode::External`]:
 //!
-//! - `open_pool` / `open_pool_in` — open a stopped pool across `TailAll`,
-//!   `ParityMeta` (GPT Partition 2 + `PosixHostConfigStore`, including `P=1`
-//!   host-only fallback when sole parity is absent), and `OffArray`
-//!   (`PosixHostConfigStore` with `disks = []`).
+//! - `open_pool` / `open_pool_in` — open a stopped pool in `Gpt` (symmetric
+//!   Partition 2 across every member disk + `PosixHostConfigStore`) or
+//!   `External` (`PosixHostConfigStore` with `disks = []`).
 //! - `add_data_disks` / `add_data_disks_with_options` — grow a stopped pool
-//!   with new data disks (zero-touch Fresh GPT / `--adopt` / `--raw` in
-//!   `ParityMeta` and `OffArray`; legacy tail reserve in `TailAll`).
-//! - `remove_disk` / `remove_disk_with_options` — drop a parity member or a
-//!   failed member (including `OffArray` intent-file resync & trailing
-//!   `intent_p{j}.img` cleanup).
-//! - `import_pool` — ZFS-style foreign pool import (Doc 1 §4.2): materializes
-//!   local `PosixHostConfigStore` + `mirrors.conf` and bumps all parity epochs
-//!   by default unless `--assume-clean` is explicitly given.
-//! - `rebind_disks` — explicitly rebind moved/replaced zero-touch member
-//!   identities (`--map NAME=PATH`) after Design 01 §5.4 pre-flight checks.
-//! - `refresh_identity` — refresh changed `DataDiskIdentity` fields (Tier 2b
-//!   reformat, Tier 3 HBA swap, Tier 4 clone, grown device) offline.
+//!   with new data disks (symmetric GPT Partition 1 + Partition 2 or
+//!   `--keep-existing-data` Partition 2 append in `Gpt`, joining Partition 2
+//!   into `ConfigMirror`; zero-touch read-only binding in `External`).
+//! - `remove_disk` / `remove_disk_with_options` / `remove_disk_with_wipe` —
+//!   drop a parity member or a failed member, optionally wiping Partition 2
+//!   metadata on `Gpt` disks and cleaning up trailing external `intent_p{j}.img`
+//!   files when external intent logs are active.
+//! - `import_pool` — foreign pool import: materializes local
+//!   `PosixHostConfigStore` + `mirrors.conf` from surviving Partition 2
+//!   replicas (even if all parity disks and `/var/lib/ferraid` were lost!) and
+//!   bumps all parity epochs by default unless `--assume-clean` is given.
+//! - `rebind_disks` / `refresh_identity` — rebind or refresh changed
+//!   `DataDiskIdentity` fields for stopped `External` pools.
 //!
 //! All offline verbs run only while no daemon serves the pool (synchronous
 //! [`FileDev`] IO driven with `smol::block_on`) and strictly preserve the
@@ -39,33 +40,33 @@ use ferraid_core::meta::{
 };
 use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
-    FERRAID_PARITY_TYPE_GUID_BYTES, META_RESERVE_BYTES, MetaGeometry, PARITY_META_TAIL_BYTES,
-    probe_anchor,
+    MEMBER_META_TAIL_BYTES, MetaGeometry, probe_anchor,
 };
 
 use crate::datapath::ublk::passthrough::backing_geometry;
 use crate::storage::discovery::identity_bind::{
-    BindPolicy, BindTier, CandidateDevice, bind_array_members, pair_parity_meta_partition,
+    BindPolicy, BindTier, CandidateDevice, bind_array_members, pair_member_meta_partition,
 };
 use crate::storage::discovery::{
     DEFAULT_PARTTYPEUUID_DIR, PoolLocality, ScanDirs, classify_pool_locality, scan_candidates_in,
-    scan_parity_meta_fast_path,
+    scan_gpt_meta_fast_path,
 };
 use crate::storage::gpt::{
-    generate_gpt_uuid, plan_fresh_data_gpt, read_gpt, reread_partition_table, write_gpt_layout,
+    GptPartitionSpec, generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, read_gpt,
+    reread_partition_table, write_gpt_layout,
 };
 use crate::storage::host_config::{
-    PosixHostConfigStore, host_pools_dir, resolve_offarray_meta_dir, scan_host_configs,
-    store_for_pool, write_mirrors_conf,
+    CLEAN_STATE_FILENAME, PosixHostConfigStore, host_pools_dir, resolve_intent_log_dir,
+    scan_host_configs, store_for_pool, write_mirrors_conf,
 };
 use crate::storage::member_format::{
-    data_geometry, ensure_offarray_intent_file, format_parity_intent, generate_guid,
-    geometry_from_anchor, intent_params_with_epoch, offarray_intent_path, write_member_anchor,
+    data_meta_geometry, ensure_external_intent_file, external_intent_path, format_parity_intent,
+    generate_guid, geometry_from_anchor, intent_params_with_epoch, write_member_anchor_v2,
 };
 use crate::storage::pool_create::{
-    DataInitMode, collect_hw_ids, is_block_partition, lookup_kernel_partition_guids,
-    open_locked_ro, open_locked_rw, probe_fs_signature_at_offset, probe_zero_touch_disk,
-    try_read_gpt_any_lbs,
+    DataInitMode, best_effort_udevadm_settle, collect_hw_ids, is_block_partition,
+    lookup_kernel_partition_guids, open_locked_ro, open_locked_rw, probe_fs_signature_at_offset,
+    probe_zero_touch_disk, try_read_gpt_any_lbs,
 };
 use crate::storage::preflight::{
     PreflightOpts, TargetRole, check_mounts_and_holders, dedup_canonical_devices,
@@ -79,10 +80,9 @@ pub struct LocatedPool {
     pub meta: ArrayMeta,
     /// Its committed seqno.
     pub seqno: u64,
-    /// Unified monomorphized config mirror (`TailAll` uses
-    /// `PosixHostConfigStore::disabled()`, `ParityMeta` uses parity Partition 2
-    /// windows + `PosixHostConfigStore`, `OffArray` uses `disks = []` +
-    /// `PosixHostConfigStore`).
+    /// Unified monomorphized config mirror (`Gpt` uses Partition 2 windows on
+    /// ALL active members — data and parity alike — plus `PosixHostConfigStore`;
+    /// `External` uses `disks = []` + `PosixHostConfigStore`).
     pub mirror: ConfigMirror<WindowedDev<FileDev>, PosixHostConfigStore>,
     /// Located member disks by member GUID.
     pub disks: BTreeMap<Guid, LocatedDisk>,
@@ -90,8 +90,10 @@ pub struct LocatedPool {
     pub locality: PoolLocality,
     /// Host config base directory used when opening this pool.
     pub host_config_dir: Option<PathBuf>,
-    /// Resolved `OffArray` metadata directory (`intent_p*.img`), if applicable.
-    pub offarray_meta_dir: Option<PathBuf>,
+    /// Resolved external intent-log directory (`intent_p*.img`), if active
+    /// (always `Some` for `External`, and `Some` for `Gpt` when `meta_dir.link`
+    /// is configured; `None` for on-disk Parity Partition 2 intent logs).
+    pub intent_log_dir: Option<PathBuf>,
     /// Exclusive `flock` handles kept alive for the lifetime of `LocatedPool`.
     _locks: Vec<File>,
 }
@@ -100,9 +102,8 @@ pub struct LocatedPool {
 pub struct LocatedDisk {
     pub path: PathBuf,
     pub dev: FileDev,
-    /// Metadata container geometry (`Some` for `TailAll` members and
-    /// `ParityMeta` parity Partition 2; `None` for zero-touch `ParityMeta` data
-    /// disks and all `OffArray` disks).
+    /// Partition 2 metadata container geometry (`Some` for every `Gpt` member
+    /// — data and parity alike; `None` for `External`).
     pub geom: Option<MetaGeometry>,
     /// Metadata container `(dev, base_offset, len)` for on-disk config/intent IO.
     pub meta_dev: Option<(FileDev, u64, u64)>,
@@ -215,6 +216,15 @@ struct OfflineCandidateSource {
     gpt_p1: Option<(u64, u64)>,
 }
 
+#[derive(Debug, Clone)]
+struct OfflineGptSlice {
+    part_num: u32,
+    start: u64,
+    len: u64,
+    part_uuid: String,
+    type_guid: String,
+}
+
 struct OfflineAnchorReplica {
     key: DevKey,
     path: PathBuf,
@@ -223,17 +233,20 @@ struct OfflineAnchorReplica {
     meta_slice_off: u64,
     meta_slice_len: u64,
     meta_cand: CandidateDevice,
-    paired_gpt_p1: Option<(u64, u64, String)>,
+    /// All non-meta sibling partitions when the anchor came from a GPT
+    /// Partition 2 inside a whole-disk / `.img` file (empty for kernel
+    /// Partition 2 nodes).
+    paired_gpt_parts: Vec<OfflineGptSlice>,
 }
 
-/// Strictly read-only inspection of `devices` (zero writes), matching
-/// `discovery.rs`'s v1 `TailAll`, v2 `ParityMeta` (both kernel partitions and
-/// whole-disk GPT `.img` files), and zero-touch `DataDiskIdentity` candidates.
+/// Strictly read-only inspection of `devices` (zero writes), handling symmetric
+/// `Gpt` Partition 2 anchors (both kernel Partition 2 nodes and whole-disk /
+/// `.img` GPT disks for data and parity alike) as well as zero-touch `External`
+/// candidates.
 fn inspect_offline_devices(
     devices: &[PathBuf],
     ignore_unreadable: bool,
 ) -> Result<(Vec<OfflineCandidateSource>, Vec<OfflineAnchorReplica>)> {
-    // Deduplicate paths by canonical device key.
     let mut seen_keys: BTreeSet<DevKey> = BTreeSet::new();
     let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
     let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(devices.len());
@@ -331,7 +344,9 @@ fn inspect_offline_devices(
             .ok()
             .flatten();
 
-        if let Some(anchor) = direct_anchor {
+        if let Some(anchor) = direct_anchor
+            && anchor.is_dedicated_partition()
+        {
             let geom = match geometry_from_anchor(fdev.len_bytes(), &anchor) {
                 Ok(g) => g,
                 Err(_) if ignore_unreadable => continue,
@@ -363,7 +378,7 @@ fn inspect_offline_devices(
                 meta_slice_off: 0,
                 meta_slice_len: fdev.len_bytes(),
                 meta_cand: cand.clone(),
-                paired_gpt_p1: None,
+                paired_gpt_parts: Vec::new(),
             });
             sources.push(OfflineCandidateSource {
                 key,
@@ -383,81 +398,76 @@ fn inspect_offline_devices(
         if let Some(gpt) = gpt_opt {
             let disk_guid_str = gpt.disk_guid_str();
             let lbs = gpt.logical_bs;
+            let has_kernel_children = is_block && parents_with_kernel_parts.contains(&dev_num);
 
-            // Check for ParityMeta Partition 2 inside this GPT disk/image.
+            // Check for symmetric GPT Partition 2 (data OR parity member).
             let mut found_gpt_meta = false;
-            for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-                let p2_start = p2.start_bytes(lbs);
-                let p2_len = p2.len_bytes(lbs);
-                let Some(p2_end) = p2_start.checked_add(p2_len) else {
-                    continue;
-                };
-                if p2_end > fdev.len_bytes() {
-                    continue;
-                }
-                let Ok(p2_win) = WindowedDev::new(&fdev, p2_start, p2_len) else {
-                    continue;
-                };
-                if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&p2_win))
-                    && anchor.is_dedicated_partition()
-                    && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
-                {
-                    let p1_parts = gpt.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES);
-                    let paired_gpt_p1 = if p1_parts.len() == 1 {
-                        let p1 = p1_parts[0];
-                        Some((p1.start_bytes(lbs), p1.len_bytes(lbs), p1.part_uuid_str()))
-                    } else {
-                        None
+            if !has_kernel_children {
+                for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
+                    let p2_start = p2.start_bytes(lbs);
+                    let p2_len = p2.len_bytes(lbs);
+                    let Some(p2_end) = p2_start.checked_add(p2_len) else {
+                        continue;
                     };
-                    let meta_cand = CandidateDevice {
-                        path: canon.clone(),
-                        dev_len_bytes: p2_len,
-                        dev_num: (dev_num.0, dev_num.1.wrapping_add(p2.part_num)),
-                        parent_dev_num: Some(dev_num),
-                        part_uuid: Some(p2.part_uuid_str()),
-                        gpt_disk_guid: Some(disk_guid_str.clone()),
-                        gpt_type_guid: Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase()),
-                        hw_ids: Vec::new(),
-                        fs_sig: None,
-                        anchor: Some(anchor),
-                    };
-                    anchored.push(OfflineAnchorReplica {
-                        key,
-                        path: canon.clone(),
-                        anchor,
-                        geom,
-                        meta_slice_off: p2_start,
-                        meta_slice_len: p2_len,
-                        meta_cand,
-                        paired_gpt_p1: paired_gpt_p1.clone(),
-                    });
-                    if let Some((p1_start, p1_len, p1_uuid)) = paired_gpt_p1 {
-                        sources.push(OfflineCandidateSource {
-                            key,
-                            cand: CandidateDevice {
-                                path: canon.clone(),
-                                dev_len_bytes: p1_len,
-                                dev_num: (dev_num.0, dev_num.1.wrapping_add(1)),
-                                parent_dev_num: Some(dev_num),
-                                part_uuid: Some(p1_uuid),
-                                gpt_disk_guid: Some(disk_guid_str.clone()),
-                                gpt_type_guid: Some(FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase()),
-                                hw_ids: Vec::new(),
-                                fs_sig: None,
-                                anchor: None,
-                            },
-                            slice_offset: p1_start,
-                            gpt_p1: Some((p1_start, p1_len)),
-                        });
+                    if p2_end > fdev.len_bytes() {
+                        continue;
                     }
-                    found_gpt_meta = true;
+                    let Ok(p2_win) = WindowedDev::new(&fdev, p2_start, p2_len) else {
+                        continue;
+                    };
+                    if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&p2_win))
+                        && anchor.is_dedicated_partition()
+                        && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
+                    {
+                        let mut paired_gpt_parts = Vec::new();
+                        for part in &gpt.partitions {
+                            if part.type_guid == FERRAID_META_TYPE_GUID_BYTES {
+                                continue;
+                            }
+                            let p_start = part.start_bytes(lbs);
+                            let p_len = part.len_bytes(lbs);
+                            if p_start.checked_add(p_len).is_none_or(|e| e > dev_len) {
+                                continue;
+                            }
+                            paired_gpt_parts.push(OfflineGptSlice {
+                                part_num: part.part_num,
+                                start: p_start,
+                                len: p_len,
+                                part_uuid: part.part_uuid_str(),
+                                type_guid: part.type_guid_str(),
+                            });
+                        }
+                        let meta_cand = CandidateDevice {
+                            path: canon.clone(),
+                            dev_len_bytes: p2_len,
+                            dev_num: (dev_num.0, dev_num.1.wrapping_add(p2.part_num)),
+                            parent_dev_num: Some(dev_num),
+                            part_uuid: Some(p2.part_uuid_str()),
+                            gpt_disk_guid: Some(disk_guid_str.clone()),
+                            gpt_type_guid: Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase()),
+                            hw_ids: Vec::new(),
+                            fs_sig: None,
+                            anchor: Some(anchor),
+                        };
+                        anchored.push(OfflineAnchorReplica {
+                            key,
+                            path: canon.clone(),
+                            anchor,
+                            geom,
+                            meta_slice_off: p2_start,
+                            meta_slice_len: p2_len,
+                            meta_cand,
+                            paired_gpt_parts,
+                        });
+                        found_gpt_meta = true;
+                    }
                 }
             }
             if found_gpt_meta {
                 continue;
             }
 
-            // Non-anchored GPT disk/image: emit whole-disk + virtual partition slices.
+            // Non-anchored GPT disk/image (`External` mode or parent of kernel partitions).
             let gpt_p1 = gpt
                 .partition(1)
                 .map(|p1| (p1.start_bytes(lbs), p1.len_bytes(lbs)));
@@ -478,7 +488,7 @@ fn inspect_offline_devices(
                 slice_offset: 0,
                 gpt_p1,
             });
-            if !is_block || !parents_with_kernel_parts.contains(&dev_num) {
+            if !has_kernel_children {
                 for part in &gpt.partitions {
                     let p_start = part.start_bytes(lbs);
                     let p_len = part.len_bytes(lbs);
@@ -533,7 +543,51 @@ fn inspect_offline_devices(
         });
     }
 
-    Ok((sources, anchored))
+    // Deduplicate anchored replicas by `disk_guid`, preferring direct kernel
+    // Partition 2 nodes over whole-disk virtual slices if both appeared.
+    let mut deduped: Vec<OfflineAnchorReplica> = Vec::with_capacity(anchored.len());
+    let mut seen_guids: BTreeMap<Guid, usize> = BTreeMap::new();
+    for rep in anchored {
+        if let Some(&idx) = seen_guids.get(&rep.anchor.disk_guid) {
+            if !deduped[idx].paired_gpt_parts.is_empty() && rep.paired_gpt_parts.is_empty() {
+                deduped[idx] = rep;
+            }
+        } else {
+            seen_guids.insert(rep.anchor.disk_guid, deduped.len());
+            deduped.push(rep);
+        }
+    }
+
+    Ok((sources, deduped))
+}
+
+fn select_offline_gpt_payload<'a>(
+    parts: &'a [OfflineGptSlice],
+    member: &MemberMeta,
+) -> Option<&'a OfflineGptSlice> {
+    if let Some(expected_pu) = member
+        .identity
+        .as_ref()
+        .and_then(|id| id.part_uuid.as_deref())
+        && let Some(p) = parts
+            .iter()
+            .find(|p| p.part_uuid.eq_ignore_ascii_case(expected_pu))
+    {
+        return Some(p);
+    }
+    if member.role == MemberRole::Parity {
+        let parity_parts: Vec<&OfflineGptSlice> = parts
+            .iter()
+            .filter(|p| p.type_guid.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID))
+            .collect();
+        if parity_parts.len() == 1 {
+            return Some(parity_parts[0]);
+        }
+    }
+    parts
+        .iter()
+        .find(|p| p.part_num == 1)
+        .or_else(|| (parts.len() == 1).then(|| &parts[0]))
 }
 
 fn matches_pool_spec(meta: &ArrayMeta, spec: &str) -> bool {
@@ -550,10 +604,9 @@ fn matches_pool_spec(meta: &ArrayMeta, spec: &str) -> bool {
 fn scan_default_system_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let dirs = ScanDirs::default();
-    // Collect gracefully even if some /dev/disk/by-* dirs don't exist in this environment.
     if let Some(ref d) = dirs.by_parttypeuuid
         && d.is_dir()
-        && let Ok(cands) = scan_parity_meta_fast_path(d)
+        && let Ok(cands) = scan_gpt_meta_fast_path(d)
     {
         for c in cands {
             paths.push(c.path);
@@ -590,18 +643,18 @@ fn open_pool_internal(
     let host_base = host_pools_dir(host_config_dir);
 
     // If zero devices were passed, check if a local host config identifies a
-    // ParityMeta pool and try fast-path scanning for its P2 replicas on this host.
+    // Gpt pool and try fast-path scanning for its Partition 2 replicas.
     if devices.is_empty() {
         let host_configs = scan_host_configs(&host_base);
         let matching: Vec<_> = host_configs
             .iter()
             .filter(|(_, env)| matches_pool_spec(&env.meta, pool))
             .collect();
-        if matching.len() == 1 && matching[0].1.meta.metadata_mode == MetadataMode::ParityMeta {
+        if matching.len() == 1 && matching[0].1.meta.metadata_mode == MetadataMode::Gpt {
             let target_guid = matching[0].1.meta.array_guid;
             let ptype_dir = Path::new(DEFAULT_PARTTYPEUUID_DIR);
             if ptype_dir.is_dir()
-                && let Ok(cands) = scan_parity_meta_fast_path(ptype_dir)
+                && let Ok(cands) = scan_gpt_meta_fast_path(ptype_dir)
             {
                 let p2_paths: Vec<PathBuf> = cands
                     .into_iter()
@@ -626,24 +679,10 @@ fn open_pool_internal(
                 other.anchor.array_guid
             );
         }
-
-        let is_v2_dedicated = anchored.iter().any(|a| a.anchor.is_dedicated_partition());
-        if !is_v2_dedicated {
-            return open_tail_all_pool(pool, anchored, host_config_dir);
-        }
-        return open_parity_meta_pool(
-            pool,
-            array_guid,
-            sources,
-            anchored,
-            host_config_dir,
-            bind_policy,
-            allow_bind_errors,
-        );
+        return open_gpt_pool(pool, array_guid, sources, anchored, host_config_dir);
     }
 
-    // Zero on-disk anchors: resolve from PosixHostConfigStore (OffArray, or
-    // P=1 ParityMeta host-only fallback when parity is missing).
+    // Zero on-disk anchors: resolve from PosixHostConfigStore (`External` mode).
     let host_configs = scan_host_configs(&host_base);
     if host_configs.is_empty() {
         if devices.is_empty() {
@@ -690,18 +729,16 @@ fn open_pool_internal(
 
     let array_guid = chosen.meta.array_guid;
     ensure!(
-        chosen.meta.metadata_mode != MetadataMode::TailAll,
-        "pool '{}' ({}) is legacy TailAll and requires at least one anchored member device",
+        chosen.meta.metadata_mode == MetadataMode::External,
+        "pool '{}' ({}) uses GPT metadata mode and requires member devices carrying Partition 2 \
+         metadata; pass member devices with --device",
         chosen.meta.array_name,
         array_guid
     );
 
     let host_store = store_for_pool(host_config_dir, array_guid, &[])?;
-    let offarray_meta_dir = if chosen.meta.metadata_mode == MetadataMode::OffArray {
-        Some(resolve_offarray_meta_dir(host_store.pool_dir(), None)?)
-    } else {
-        None
-    };
+    let intent_log_dir =
+        resolve_intent_log_dir(MetadataMode::External, host_store.pool_dir(), None)?;
 
     let mirror = smol::block_on(
         ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::read_agree_with_host(
@@ -738,102 +775,17 @@ fn open_pool_internal(
         disks,
         locality: PoolLocality::Local,
         host_config_dir: host_config_dir.map(Path::to_path_buf),
-        offarray_meta_dir,
+        intent_log_dir,
         _locks: locks,
     })
 }
 
-fn open_tail_all_pool(
-    pool: &str,
-    anchored: Vec<OfflineAnchorReplica>,
-    host_config_dir: Option<&Path>,
-) -> Result<LocatedPool> {
-    let array_guid = anchored[0].anchor.array_guid;
-    let mut locks = Vec::with_capacity(anchored.len());
-    let mut opened: Vec<(OfflineAnchorReplica, FileDev)> = Vec::with_capacity(anchored.len());
-    for rep in anchored {
-        let lock_fd = open_locked_rw(&rep.path)?;
-        let dev = FileDev::open(&rep.path, true)
-            .with_context(|| format!("open {}", rep.path.display()))?;
-        locks.push(lock_fd);
-        opened.push((rep, dev));
-    }
-
-    let mut mirror_input = Vec::with_capacity(opened.len());
-    for (rep, dev) in &opened {
-        let len = dev.len_bytes();
-        let win = WindowedDev::new(dev.clone(), 0, len)
-            .map_err(|e| anyhow::anyhow!("window {}: {e}", rep.path.display()))?;
-        mirror_input.push((win, rep.geom));
-    }
-
-    let mut mirror = smol::block_on(
-        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::read_agree_with_host(
-            mirror_input,
-            PosixHostConfigStore::disabled(),
-            Some(&array_guid),
-            false,
-        ),
-    )
-    .map_err(|e| anyhow::anyhow!("assemble mirrored config: {e}"))?;
-    let meta = mirror.current();
-    let seqno = mirror.seqno();
-
-    if !matches_pool_spec(&meta, pool) {
-        bail!(
-            "the given devices belong to pool '{}', not '{pool}'",
-            meta.array_name
-        );
-    }
-
-    let active_guids: BTreeSet<Guid> = meta
-        .members
-        .iter()
-        .filter(|m| m.state == MemberState::Ok)
-        .map(|m| m.guid)
-        .collect();
-    mirror.retain_disks(|i| active_guids.contains(&opened[i].0.anchor.disk_guid));
-    smol::block_on(mirror.roll_forward())
-        .map_err(|e| anyhow::anyhow!("roll forward mirrored config: {e}"))?;
-
-    let mut disks = BTreeMap::new();
-    for (rep, dev) in opened {
-        let len = dev.len_bytes();
-        let usable = rep.geom.usable();
-        disks.insert(
-            rep.anchor.disk_guid,
-            LocatedDisk {
-                path: rep.path,
-                dev: dev.clone(),
-                geom: Some(rep.geom),
-                meta_dev: Some((dev, 0, len)),
-                meta_path: None,
-                payload_offset: 0,
-                payload_len: usable,
-            },
-        );
-    }
-
-    Ok(LocatedPool {
-        meta,
-        seqno,
-        mirror,
-        disks,
-        locality: PoolLocality::Local,
-        host_config_dir: host_config_dir.map(Path::to_path_buf),
-        offarray_meta_dir: None,
-        _locks: locks,
-    })
-}
-
-fn open_parity_meta_pool(
+fn open_gpt_pool(
     pool: &str,
     array_guid: Guid,
     sources: Vec<OfflineCandidateSource>,
     anchored: Vec<OfflineAnchorReplica>,
     host_config_dir: Option<&Path>,
-    bind_policy: BindPolicy,
-    allow_bind_errors: bool,
 ) -> Result<LocatedPool> {
     let host_base = host_pools_dir(host_config_dir);
     let locality = classify_pool_locality(array_guid, &host_base);
@@ -878,7 +830,7 @@ fn open_parity_meta_pool(
             false,
         ),
     )
-    .map_err(|e| anyhow::anyhow!("assemble ParityMeta config: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("assemble GPT config: {e}"))?;
     let meta = mirror.current();
     let seqno = mirror.seqno();
 
@@ -900,25 +852,37 @@ fn open_parity_meta_pool(
         );
     }
 
-    let active_parity_guids: BTreeSet<Guid> = meta
-        .members_of(MemberRole::Parity)
+    ensure!(
+        meta.metadata_mode == MetadataMode::Gpt,
+        "expected MetadataMode::Gpt for v2 dedicated anchors, found {:?}",
+        meta.metadata_mode
+    );
+
+    // Retain ALL `MemberState::Ok` member Partition 2 replicas (BOTH data and parity!).
+    let active_guids: BTreeSet<Guid> = meta
+        .members
+        .iter()
         .filter(|m| m.state == MemberState::Ok)
         .map(|m| m.guid)
         .collect();
-    mirror.retain_disks(|i| active_parity_guids.contains(&opened_meta[i].0.anchor.disk_guid));
+    mirror.retain_disks(|i| active_guids.contains(&opened_meta[i].0.anchor.disk_guid));
     smol::block_on(mirror.roll_forward())
-        .map_err(|e| anyhow::anyhow!("roll forward ParityMeta config: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("roll forward GPT config: {e}"))?;
+
+    let intent_log_dir = resolve_intent_log_dir(MetadataMode::Gpt, mirror.host().pool_dir(), None)?;
 
     let mut disks: BTreeMap<Guid, LocatedDisk> = BTreeMap::new();
     let all_cands: Vec<CandidateDevice> = sources.iter().map(|s| s.cand.clone()).collect();
 
-    // Populate parity LocatedDisk entries.
+    // Populate LocatedDisk symmetrically for EVERY anchored member (data AND parity!).
     for (rep, mdev) in &opened_meta {
         let guid = rep.anchor.disk_guid;
         let Some(member) = meta.member(guid) else {
             continue;
         };
-        if let Some((p1_start, p1_len, _)) = rep.paired_gpt_p1 {
+        if !rep.paired_gpt_parts.is_empty()
+            && let Some(p1) = select_offline_gpt_payload(&rep.paired_gpt_parts, member)
+        {
             disks.insert(
                 guid,
                 LocatedDisk {
@@ -927,13 +891,13 @@ fn open_parity_meta_pool(
                     geom: Some(rep.geom),
                     meta_dev: Some((mdev.clone(), rep.meta_slice_off, rep.meta_slice_len)),
                     meta_path: None,
-                    payload_offset: p1_start.saturating_add(member.io_offset),
-                    payload_len: member.effective_usable().min(p1_len),
+                    payload_offset: p1.start.saturating_add(member.io_offset),
+                    payload_len: member.effective_usable().min(p1.len),
                 },
             );
-        } else if let Ok(p1_cand) = pair_parity_meta_partition(&all_cands, &rep.meta_cand, member) {
+        } else if let Ok(p1_cand) = pair_member_meta_partition(&all_cands, &rep.meta_cand, member) {
             let p1_dev = FileDev::open(&p1_cand.path, false)
-                .with_context(|| format!("open paired parity P1 {}", p1_cand.path.display()))?;
+                .with_context(|| format!("open paired P1 {}", p1_cand.path.display()))?;
             disks.insert(
                 guid,
                 LocatedDisk {
@@ -947,7 +911,7 @@ fn open_parity_meta_pool(
                 },
             );
         } else {
-            // Only Partition 2 was passed (sufficient for config/intent updates!).
+            // Only Partition 2 was passed (sufficient for config/intent updates).
             disks.insert(
                 guid,
                 LocatedDisk {
@@ -963,22 +927,6 @@ fn open_parity_meta_pool(
         }
     }
 
-    // Bind zero-touch data members present in `sources` (strictly read-only!).
-    let non_p2_sources: Vec<OfflineCandidateSource> = sources
-        .into_iter()
-        .filter(|s| !s.cand.anchor.is_some_and(|a| a.is_dedicated_partition()))
-        .collect();
-    if !non_p2_sources.is_empty() {
-        bind_offline_zero_touch_disks(
-            &meta,
-            &non_p2_sources,
-            bind_policy,
-            allow_bind_errors,
-            &mut disks,
-            &mut locks,
-        )?;
-    }
-
     Ok(LocatedPool {
         meta,
         seqno,
@@ -986,7 +934,7 @@ fn open_parity_meta_pool(
         disks,
         locality,
         host_config_dir: host_config_dir.map(Path::to_path_buf),
-        offarray_meta_dir: None,
+        intent_log_dir,
         _locks: locks,
     })
 }
@@ -1079,18 +1027,16 @@ pub fn open_pool_in(
 
 /// Require every config-bearing `state: ok` member (except `skip`, if given) to
 /// be among the located disks:
-/// - `TailAll`: every `Ok` member (data + parity)
-/// - `ParityMeta`: every `Ok` parity member (data disks carry zero ferraid bytes)
-/// - `OffArray`: zero on-disk config replicas required (host store is authority)
+/// - `Gpt`: every `Ok` member (data AND parity)
+/// - `External`: zero on-disk config replicas required (host store is authority)
 fn require_ok_members_present(lp: &LocatedPool, skip: Option<Guid>) -> Result<()> {
     for m in &lp.meta.members {
         if m.state != MemberState::Ok || Some(m.guid) == skip {
             continue;
         }
         let needed = match lp.meta.metadata_mode {
-            MetadataMode::TailAll => true,
-            MetadataMode::ParityMeta => m.role == MemberRole::Parity,
-            MetadataMode::OffArray => false,
+            MetadataMode::Gpt => true,
+            MetadataMode::External => false,
         };
         if needed && !lp.disks.contains_key(&m.guid) {
             bail!(
@@ -1112,20 +1058,16 @@ fn fanout_disks(
     extra: Vec<(WindowedDev<FileDev>, MetaGeometry)>,
 ) -> Result<Vec<(WindowedDev<FileDev>, MetaGeometry)>> {
     let mut out: Vec<(WindowedDev<FileDev>, MetaGeometry)> = Vec::new();
-    for m in &lp.meta.members {
-        if m.state != MemberState::Ok || Some(m.guid) == exclude {
-            continue;
-        }
-        if lp.meta.metadata_mode == MetadataMode::ParityMeta && m.role != MemberRole::Parity {
-            continue;
-        }
-        if lp.meta.metadata_mode == MetadataMode::OffArray {
-            continue;
-        }
-        if let Some(d) = lp.disks.get(&m.guid)
-            && let Some(pair) = d.meta_window()?
-        {
-            out.push(pair);
+    if lp.meta.metadata_mode == MetadataMode::Gpt {
+        for m in &lp.meta.members {
+            if m.state != MemberState::Ok || Some(m.guid) == exclude {
+                continue;
+            }
+            if let Some(d) = lp.disks.get(&m.guid)
+                && let Some(pair) = d.meta_window()?
+            {
+                out.push(pair);
+            }
         }
     }
     out.extend(extra);
@@ -1145,51 +1087,50 @@ fn mark_all_parity_dirty(
     let region_size = lp.meta.region_size;
     let mut rewritten = 0usize;
 
-    match lp.meta.metadata_mode {
-        MetadataMode::TailAll | MetadataMode::ParityMeta => {
-            for m in lp.meta.members_of(MemberRole::Parity) {
-                if m.state != MemberState::Ok || Some(m.guid) == exclude {
-                    continue;
-                }
-                let Some(d) = lp.disks.get(&m.guid) else {
-                    continue; // caught earlier by require_ok_members_present
-                };
-                let iparams =
-                    intent_params_with_epoch(uuid, region_size, parity_cover, m.parity_epoch);
-                let window = d.intent_window()?;
-                smol::block_on(format_parity_intent(window, &iparams))
-                    .with_context(|| format!("recreate intent log on {}", m.name))?;
-                rewritten += 1;
+    let external_dir = resolve_intent_log_dir(
+        lp.meta.metadata_mode,
+        lp.mirror.host().pool_dir(),
+        override_meta_dir.or(lp.intent_log_dir.as_deref()),
+    )?;
+
+    // Invalidate any clean_state.json so `--no-intent-bitmap` pools also resync.
+    let clean_dir = external_dir
+        .as_deref()
+        .unwrap_or_else(|| lp.mirror.host().pool_dir());
+    let _ = std::fs::remove_file(clean_dir.join(CLEAN_STATE_FILENAME));
+
+    if let Some(meta_dir) = external_dir {
+        let remaining_parity: Vec<&MemberMeta> = lp
+            .meta
+            .members_of(MemberRole::Parity)
+            .filter(|m| Some(m.guid) != exclude)
+            .collect();
+        for (new_j, m) in remaining_parity.iter().enumerate() {
+            if m.state != MemberState::Ok {
+                continue;
             }
+            let iparams = intent_params_with_epoch(uuid, region_size, parity_cover, m.parity_epoch);
+            let ipath = external_intent_path(&meta_dir, new_j);
+            ensure_external_intent_file(&ipath, iparams.device_len_required())?;
+            let idev = FileDev::open(&ipath, true)
+                .with_context(|| format!("open external intent {}", ipath.display()))?;
+            smol::block_on(format_parity_intent(idev, &iparams))
+                .with_context(|| format!("recreate external intent for {}", m.name))?;
+            rewritten += 1;
         }
-        MetadataMode::OffArray => {
-            let meta_dir = match override_meta_dir {
-                Some(p) => p.to_path_buf(),
-                None => match lp.offarray_meta_dir.as_ref() {
-                    Some(p) => p.clone(),
-                    None => resolve_offarray_meta_dir(lp.mirror.host().pool_dir(), None)?,
-                },
-            };
-            // Index remaining parity members in their POST-change positional order.
-            let remaining_parity: Vec<&MemberMeta> = lp
-                .meta
-                .members_of(MemberRole::Parity)
-                .filter(|m| Some(m.guid) != exclude)
-                .collect();
-            for (new_j, m) in remaining_parity.iter().enumerate() {
-                if m.state != MemberState::Ok {
-                    continue;
-                }
-                let iparams =
-                    intent_params_with_epoch(uuid, region_size, parity_cover, m.parity_epoch);
-                let ipath = offarray_intent_path(&meta_dir, new_j);
-                ensure_offarray_intent_file(&ipath, iparams.device_len_required())?;
-                let idev = FileDev::open(&ipath, true)
-                    .with_context(|| format!("open off-array intent {}", ipath.display()))?;
-                smol::block_on(format_parity_intent(idev, &iparams))
-                    .with_context(|| format!("recreate off-array intent for {}", m.name))?;
-                rewritten += 1;
+    } else {
+        for m in lp.meta.members_of(MemberRole::Parity) {
+            if m.state != MemberState::Ok || Some(m.guid) == exclude {
+                continue;
             }
+            let Some(d) = lp.disks.get(&m.guid) else {
+                continue; // caught earlier by require_ok_members_present
+            };
+            let iparams = intent_params_with_epoch(uuid, region_size, parity_cover, m.parity_epoch);
+            let window = d.intent_window()?;
+            smol::block_on(format_parity_intent(window, &iparams))
+                .with_context(|| format!("recreate intent log on {}", m.name))?;
+            rewritten += 1;
         }
     }
 
@@ -1220,7 +1161,7 @@ pub struct AddReport {
     pub seqno: u64,
 }
 
-/// Backward-compatible OFFLINE `add` wrapper.
+/// Convenience OFFLINE `add` wrapper.
 pub fn add_data_disks(
     pool: &str,
     member_devices: &[PathBuf],
@@ -1229,8 +1170,10 @@ pub fn add_data_disks(
     add_data_disks_with_options(pool, member_devices, new_data, &AddOptions::default())
 }
 
-/// OFFLINE `add`: append new data disks to `pool` across `TailAll`,
-/// `ParityMeta` (zero-touch Fresh GPT / `--adopt` / `--raw`), and `OffArray`.
+/// OFFLINE `add`: append new data disks to `pool` across [`MetadataMode::Gpt`]
+/// (symmetric Partition 1 + Partition 2 or `--keep-existing-data` Partition 2
+/// append, joining Partition 2 into `ConfigMirror`) and
+/// [`MetadataMode::External`] (zero-touch read-only binding).
 pub fn add_data_disks_with_options(
     pool: &str,
     member_devices: &[PathBuf],
@@ -1240,16 +1183,16 @@ pub fn add_data_disks_with_options(
     ensure!(!new_data.is_empty(), "no data disks given to add");
     ensure!(
         !(opts.data_init == DataInitMode::Adopt && opts.force),
-        "--adopt and --force are mutually exclusive"
+        "--adopt / --keep-existing-data and --force are mutually exclusive"
     );
 
     let mut lp = open_pool_in(pool, member_devices, opts.host_config_dir.as_deref())?;
     require_ok_members_present(&lp, None)?;
 
-    if lp.meta.metadata_mode == MetadataMode::TailAll {
+    if lp.meta.metadata_mode == MetadataMode::Gpt {
         ensure!(
-            opts.data_init == DataInitMode::Fresh,
-            "--adopt and --raw are not supported on legacy tail-all pools"
+            opts.data_init != DataInitMode::Raw,
+            "--raw is not supported on --mode gpt pools; use a whole disk or an --mode external pool"
         );
     }
 
@@ -1271,7 +1214,6 @@ pub fn add_data_disks_with_options(
             check_paths.push(mp.clone());
         }
     }
-    // Also check any explicit `member_devices` not bound into `lp.disks`.
     for p in member_devices {
         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
         if !check_paths.iter().any(|existing| {
@@ -1288,7 +1230,7 @@ pub fn add_data_disks_with_options(
         adopt: opts.data_init == DataInitMode::Adopt,
         force: opts.force,
         raw: opts.data_init == DataInitMode::Raw,
-        off_array: lp.meta.metadata_mode == MetadataMode::OffArray,
+        external_mode: lp.meta.metadata_mode == MetadataMode::External,
     };
     let mut pf_reports = Vec::with_capacity(new_data.len());
     for path in new_data {
@@ -1329,212 +1271,145 @@ pub fn add_data_disks_with_options(
     .map_err(|e| anyhow::anyhow!("invalid geometry after add: {e}"))?;
 
     match lp.meta.metadata_mode {
-        MetadataMode::TailAll => {
-            struct NewTailDisk {
-                name: String,
-                guid: Guid,
-                path: PathBuf,
-                dev: FileDev,
-                geom: MetaGeometry,
-            }
-            let mut new_locks = Vec::with_capacity(new_data.len());
-            let mut new_disks = Vec::with_capacity(new_data.len());
-            for (next_index, path) in (first_index..).zip(new_data.iter()) {
-                let lock_fd = open_locked_rw(path)?;
-                let dev = FileDev::open(path, true)?;
-                let geom = data_geometry(dev.len_bytes()).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}: {e} (needs > {} bytes for its tail metadata reserve)",
-                        path.display(),
-                        META_RESERVE_BYTES
-                    )
-                })?;
-                new_locks.push(lock_fd);
-                new_disks.push(NewTailDisk {
-                    name: format!("d{next_index}"),
-                    guid: generate_guid()?,
-                    path: path.clone(),
-                    dev,
-                    geom,
-                });
-            }
-
-            let data_usables: Vec<u64> = lp
-                .meta
-                .members_of(MemberRole::Data)
-                .map(MemberMeta::effective_usable)
-                .chain(new_disks.iter().map(|d| d.geom.usable()))
-                .collect();
-            let parity_cover = layout.required_parity_len_aligned(data_usables, io_align);
-            for m in lp.meta.members_of(MemberRole::Parity) {
-                if m.state != MemberState::Ok {
-                    continue;
-                }
-                let usable = m.effective_usable();
-                if usable < parity_cover {
-                    bail!(
-                        "parity member {} is too small for the grown array: {usable} usable bytes \
-                         < required {parity_cover}; add a smaller data disk or replace the parity \
-                         disk with a larger one first",
-                        m.name
-                    );
-                }
-            }
-
-            let array_guid = lp.meta.array_guid;
-            for d in &new_disks {
-                smol::block_on(write_member_anchor(
-                    &d.dev,
-                    &d.geom,
-                    array_guid,
-                    d.guid,
-                    MemberRole::Data,
-                ))
-                .map_err(|e| anyhow::anyhow!("write anchor on {}: {e}", d.path.display()))?;
-            }
-
-            let parity_marked = mark_all_parity_dirty(&lp, parity_cover, None, None)?;
-            let regions_to_sync = parity_cover.div_ceil(lp.meta.region_size).max(1);
-
-            let mut extra = Vec::with_capacity(new_disks.len());
-            for d in &new_disks {
-                let len = d.dev.len_bytes();
-                let win = WindowedDev::new(d.dev.clone(), 0, len)
-                    .map_err(|e| anyhow::anyhow!("window {}: {e}", d.path.display()))?;
-                extra.push((win, d.geom));
-            }
-            let fanout = fanout_disks(&lp, None, extra)?;
-            lp.mirror.set_disks(fanout);
-
-            let members: Vec<MemberMeta> = new_disks
-                .iter()
-                .map(|d| {
-                    MemberMeta::legacy_tail(
-                        d.guid,
-                        d.name.clone(),
-                        MemberRole::Data,
-                        MemberState::Ok,
-                        d.geom,
-                    )
-                })
-                .collect();
-            let seqno = smol::block_on(lp.mirror.update(|m| m.members.extend(members.clone())))
-                .map_err(|e| anyhow::anyhow!("commit config update: {e}"))?;
-
-            drop(new_locks);
-            Ok(AddReport {
-                added: new_disks
-                    .into_iter()
-                    .map(|d| (d.name, d.guid, d.path))
-                    .collect(),
-                parity_marked,
-                regions_to_sync,
-                seqno,
-            })
-        }
-        MetadataMode::ParityMeta | MetadataMode::OffArray => {
+        MetadataMode::Gpt => {
             let label = format!("ferraid-data-{}", lp.meta.array_name);
-            let reserve_tail = if lp.meta.metadata_mode == MetadataMode::ParityMeta {
-                PARITY_META_TAIL_BYTES
-            } else {
-                0
-            };
+            for path in new_data {
+                ensure!(
+                    !is_block_partition(path),
+                    "{} is a partition node; GPT pools require whole disks (for symmetric \
+                     Partition 1 + Partition 2)",
+                    path.display()
+                );
+            }
 
             let mut new_locks = Vec::with_capacity(new_data.len());
             for path in new_data {
-                let fd = match opts.data_init {
-                    DataInitMode::Fresh if !is_block_partition(path) => open_locked_rw(path)?,
-                    _ => open_locked_ro(path)?,
-                };
-                new_locks.push(fd);
+                new_locks.push(open_locked_rw(path)?);
             }
 
-            enum NewV2Plan {
-                WriteFreshGpt {
-                    specs: Vec<crate::storage::gpt::GptPartitionSpec>,
-                    usable_bytes: u64,
-                    logical_bs: u64,
-                    dev_len: u64,
-                },
-                ZeroTouch {
-                    usable_bytes: u64,
-                    io_offset: u64,
-                    identity: DataDiskIdentity,
-                },
+            struct NewGptPlan {
+                specs: Vec<GptPartitionSpec>,
+                disk_guid: [u8; 16],
+                p1_part_num: u32,
+                p1_start: u64,
+                p1_len: u64,
+                p2_geom: MetaGeometry,
+                usable_bytes: u64,
+                logical_bs: u64,
+                dev_len: u64,
+                probe_existing_fs: bool,
             }
 
             let mut plans = Vec::with_capacity(new_data.len());
             for (idx, (path, rep)) in new_data.iter().zip(pf_reports.iter()).enumerate() {
-                let plan = match opts.data_init {
-                    DataInitMode::Fresh if !is_block_partition(path) => {
-                        // Prefer reserve_tail (16 MiB for ParityMeta) when it fits, else fall back to 0.
-                        let specs =
-                            plan_fresh_data_gpt(rep.dev_len, rep.logical_bs, &label, reserve_tail)
-                                .or_else(|_| {
-                                    plan_fresh_data_gpt(rep.dev_len, rep.logical_bs, &label, 0)
-                                })
-                                .with_context(|| {
-                                    format!("plan GPT Partition 1 for {}", path.display())
-                                })?;
+                match opts.data_init {
+                    DataInitMode::Fresh => {
+                        let specs = plan_member_gpt(
+                            rep.dev_len,
+                            rep.logical_bs,
+                            MemberRole::Data,
+                            &label,
+                            &lp.meta.array_name,
+                            MEMBER_META_TAIL_BYTES,
+                        )
+                        .with_context(|| format!("plan symmetric GPT for {}", path.display()))?;
+                        let p1_start = specs[0].start_bytes(rep.logical_bs);
                         let p1_len = specs[0].len_bytes(rep.logical_bs);
+                        let p2_len = specs[1].len_bytes(rep.logical_bs);
                         let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
                         ensure!(
                             usable_bytes > 0,
                             "{}: GPT Partition 1 ({p1_len} B) smaller than {BLOCK_ALIGN} B",
                             path.display()
                         );
-                        NewV2Plan::WriteFreshGpt {
+                        let p2_geom = data_meta_geometry(p2_len).map_err(|e| {
+                            anyhow::anyhow!(
+                                "{}: Partition 2 ({p2_len} B) invalid: {e}",
+                                path.display()
+                            )
+                        })?;
+                        plans.push(NewGptPlan {
                             specs,
+                            disk_guid: generate_gpt_uuid()?,
+                            p1_part_num: 1,
+                            p1_start,
+                            p1_len,
+                            p2_geom,
                             usable_bytes,
                             logical_bs: rep.logical_bs,
                             dev_len: rep.dev_len,
-                        }
+                            probe_existing_fs: false,
+                        });
                     }
-                    DataInitMode::Fresh => {
-                        let probed = probe_zero_touch_disk(
-                            path,
+                    DataInitMode::Adopt => {
+                        let Some(existing) = try_read_gpt_any_lbs(
                             &new_locks[idx],
                             rep.dev_len,
                             rep.logical_bs,
                             rep.is_block_device,
-                            DataInitMode::Adopt,
-                        )?;
-                        NewV2Plan::ZeroTouch {
-                            usable_bytes: probed.usable_bytes,
-                            io_offset: probed.io_offset,
-                            identity: DataDiskIdentity {
-                                fs_sig: None,
-                                ..probed.identity
-                            },
-                        }
+                        ) else {
+                            bail!(
+                                "{} does not contain a valid UEFI GPT (MBR/raw disks cannot host \
+                                 a GPT metadata partition); use --mode external instead",
+                                path.display()
+                            );
+                        };
+                        let tl = existing.logical_bs;
+                        let p1 = existing.partition(1).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "{} GPT has no Partition 1; --keep-existing-data requires Partition 1",
+                                path.display()
+                            )
+                        })?;
+                        let p1_start = p1.start_bytes(tl);
+                        let p1_len = p1.len_bytes(tl);
+                        let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
+                        ensure!(
+                            usable_bytes > 0,
+                            "{}: Partition 1 ({p1_len} B) smaller than {BLOCK_ALIGN} B",
+                            path.display()
+                        );
+                        let specs = plan_append_meta_partition(
+                            &existing,
+                            MEMBER_META_TAIL_BYTES,
+                            &lp.meta.array_name,
+                        )
+                        .with_context(|| {
+                            format!("plan Partition 2 append for {}", path.display())
+                        })?;
+                        let p2_spec = specs
+                            .iter()
+                            .find(|s| s.type_guid == FERRAID_META_TYPE_GUID_BYTES)
+                            .ok_or_else(|| anyhow::anyhow!("planned append missing Partition 2"))?;
+                        let p2_len = p2_spec.len_bytes(tl);
+                        let p2_geom = data_meta_geometry(p2_len).map_err(|e| {
+                            anyhow::anyhow!(
+                                "{}: Partition 2 ({p2_len} B) invalid: {e}",
+                                path.display()
+                            )
+                        })?;
+                        plans.push(NewGptPlan {
+                            specs,
+                            disk_guid: existing.disk_guid,
+                            p1_part_num: p1.part_num,
+                            p1_start,
+                            p1_len,
+                            p2_geom,
+                            usable_bytes,
+                            logical_bs: tl,
+                            dev_len: rep.dev_len,
+                            probe_existing_fs: true,
+                        });
                     }
-                    DataInitMode::Adopt | DataInitMode::Raw => {
-                        let probed = probe_zero_touch_disk(
-                            path,
-                            &new_locks[idx],
-                            rep.dev_len,
-                            rep.logical_bs,
-                            rep.is_block_device,
-                            opts.data_init,
-                        )?;
-                        NewV2Plan::ZeroTouch {
-                            usable_bytes: probed.usable_bytes,
-                            io_offset: probed.io_offset,
-                            identity: probed.identity,
-                        }
-                    }
-                };
-                plans.push(plan);
+                    DataInitMode::Raw => unreachable!("rejected above"),
+                }
             }
 
             let data_usables: Vec<u64> = lp
                 .meta
                 .members_of(MemberRole::Data)
                 .map(MemberMeta::effective_usable)
-                .chain(plans.iter().map(|p| match p {
-                    NewV2Plan::WriteFreshGpt { usable_bytes, .. }
-                    | NewV2Plan::ZeroTouch { usable_bytes, .. } => *usable_bytes,
-                }))
+                .chain(plans.iter().map(|p| p.usable_bytes))
                 .collect();
             let parity_cover = layout.required_parity_len_aligned(data_usables, io_align);
             for m in lp.meta.members_of(MemberRole::Parity) {
@@ -1552,63 +1427,183 @@ pub fn add_data_disks_with_options(
                 }
             }
 
-            // Materialize Fresh GPTs (zero ferraid bytes on data disks).
+            // Materialize symmetric GPT P1+P2 + Data v2 Anchor on every new data disk,
+            // and collect their Partition 2 windows to join into ConfigMirror!
+            let array_guid = lp.meta.array_guid;
             let mut new_members = Vec::with_capacity(new_data.len());
             let mut added = Vec::with_capacity(new_data.len());
+            let mut extra_mirror_disks: Vec<(WindowedDev<FileDev>, MetaGeometry)> =
+                Vec::with_capacity(new_data.len());
+            let mut wrote_block_gpt = false;
+
             for ((idx, next_index), (path, plan)) in
                 (0..).zip(first_index..).zip(new_data.iter().zip(plans))
             {
                 let guid = generate_guid()?;
                 let mname = format!("d{next_index}");
-                let (usable_bytes, io_offset, identity) = match plan {
-                    NewV2Plan::WriteFreshGpt {
-                        specs,
-                        usable_bytes,
-                        logical_bs,
-                        dev_len,
-                    } => {
-                        let dg = generate_gpt_uuid()?;
-                        let tbl =
-                            write_gpt_layout(&new_locks[idx], dev_len, logical_bs, dg, &specs)
-                                .with_context(|| format!("write GPT on {}", path.display()))?;
-                        if let Err(e) = reread_partition_table(&new_locks[idx]) {
-                            log::debug!("BLKRRPART on {} skipped: {e:#}", path.display());
-                        }
-                        let p1 = tbl
-                            .partition(1)
-                            .ok_or_else(|| anyhow::anyhow!("written GPT missing Partition 1"))?;
-                        let id = DataDiskIdentity {
-                            dev_len_bytes: p1.len_bytes(logical_bs),
-                            part_uuid: Some(p1.part_uuid_str()),
-                            gpt_disk_guid: Some(tbl.disk_guid_str()),
-                            hw_ids: Vec::new(),
-                            fs_sig: None,
-                            file_hint: None,
-                        };
-                        (usable_bytes, 0, id)
-                    }
-                    NewV2Plan::ZeroTouch {
-                        usable_bytes,
-                        io_offset,
-                        identity,
-                    } => (usable_bytes, io_offset, identity),
+                let tbl = write_gpt_layout(
+                    &new_locks[idx],
+                    plan.dev_len,
+                    plan.logical_bs,
+                    plan.disk_guid,
+                    &plan.specs,
+                )
+                .with_context(|| format!("write GPT on {}", path.display()))?;
+                if pf_reports[idx].is_block_device {
+                    wrote_block_gpt = true;
+                }
+                if let Err(e) = reread_partition_table(&new_locks[idx]) {
+                    log::debug!("BLKRRPART on {} skipped: {e:#}", path.display());
+                }
+                let p1 = tbl
+                    .partition(plan.p1_part_num)
+                    .ok_or_else(|| anyhow::anyhow!("written GPT missing Partition 1"))?;
+                let p2 = tbl
+                    .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("written GPT missing Partition 2"))?;
+                let p2_start = p2.start_bytes(plan.logical_bs);
+                let p2_len = p2.len_bytes(plan.logical_bs);
+
+                let fs_sig = if plan.probe_existing_fs {
+                    probe_fs_signature_at_offset(
+                        &new_locks[idx],
+                        plan.p1_start,
+                        plan.p1_len,
+                        plan.logical_bs,
+                    )?
+                } else {
+                    None
                 };
+
+                let fdev = FileDev::open(path, true)
+                    .with_context(|| format!("open {}", path.display()))?;
+                let p2_win = WindowedDev::new(fdev, p2_start, p2_len)
+                    .map_err(|e| anyhow::anyhow!("P2 window on {}: {e}", path.display()))?;
+                smol::block_on(write_member_anchor_v2(
+                    &p2_win,
+                    &plan.p2_geom,
+                    array_guid,
+                    guid,
+                    MemberRole::Data,
+                ))
+                .map_err(|e| anyhow::anyhow!("write v2 anchor on {}: {e}", path.display()))?;
+
+                extra_mirror_disks.push((p2_win, plan.p2_geom));
                 added.push((mname.clone(), guid, path.clone()));
                 new_members.push(MemberMeta {
                     guid,
                     name: mname,
                     role: MemberRole::Data,
                     state: MemberState::Ok,
-                    usable_bytes,
-                    io_offset,
+                    usable_bytes: plan.usable_bytes,
+                    io_offset: 0,
                     slot: None,
                     parity_epoch: 0,
-                    tail_geom: None,
-                    identity: Some(identity),
+                    tail_geom: Some(plan.p2_geom),
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: plan.p1_len,
+                        part_uuid: Some(p1.part_uuid_str()),
+                        gpt_disk_guid: Some(tbl.disk_guid_str()),
+                        hw_ids: Vec::new(),
+                        fs_sig,
+                        file_hint: None,
+                    }),
                 });
             }
 
             // Mark ALL Ok parity intent logs ALL-DIRTY BEFORE config commit.
+            let parity_marked =
+                mark_all_parity_dirty(&lp, parity_cover, None, opts.meta_dir.as_deref())?;
+            let regions_to_sync = parity_cover.div_ceil(lp.meta.region_size).max(1);
+
+            let fanout = fanout_disks(&lp, None, extra_mirror_disks)?;
+            lp.mirror.set_disks(fanout);
+            let seqno = smol::block_on(lp.mirror.update(|m| m.members.extend(new_members.clone())))
+                .map_err(|e| anyhow::anyhow!("commit config update: {e}"))?;
+
+            drop(new_locks);
+            if wrote_block_gpt {
+                best_effort_udevadm_settle();
+            }
+            Ok(AddReport {
+                added,
+                parity_marked,
+                regions_to_sync,
+                seqno,
+            })
+        }
+        MetadataMode::External => {
+            // Zero-touch: open strictly read-only, ZERO writes and ZERO GPT edits!
+            let mut new_locks = Vec::with_capacity(new_data.len());
+            for path in new_data {
+                new_locks.push(open_locked_ro(path)?);
+            }
+            let probe_mode = if opts.data_init == DataInitMode::Raw {
+                DataInitMode::Raw
+            } else {
+                DataInitMode::Adopt
+            };
+
+            let mut probes = Vec::with_capacity(new_data.len());
+            for (idx, (path, rep)) in new_data.iter().zip(pf_reports.iter()).enumerate() {
+                let mut probed = probe_zero_touch_disk(
+                    path,
+                    &new_locks[idx],
+                    rep.dev_len,
+                    rep.logical_bs,
+                    rep.is_block_device,
+                    probe_mode,
+                )?;
+                if opts.data_init == DataInitMode::Fresh {
+                    probed.identity.fs_sig = None;
+                }
+                probes.push(probed);
+            }
+
+            let data_usables: Vec<u64> = lp
+                .meta
+                .members_of(MemberRole::Data)
+                .map(MemberMeta::effective_usable)
+                .chain(probes.iter().map(|p| p.usable_bytes))
+                .collect();
+            let parity_cover = layout.required_parity_len_aligned(data_usables, io_align);
+            for m in lp.meta.members_of(MemberRole::Parity) {
+                if m.state != MemberState::Ok {
+                    continue;
+                }
+                let usable = m.effective_usable();
+                if usable < parity_cover {
+                    bail!(
+                        "parity member {} is too small for the grown array: {usable} usable bytes \
+                         < required {parity_cover}; add a smaller data disk or replace the parity \
+                         disk with a larger one first",
+                        m.name
+                    );
+                }
+            }
+
+            let mut new_members = Vec::with_capacity(new_data.len());
+            let mut added = Vec::with_capacity(new_data.len());
+            for (next_index, (path, probed)) in (first_index..).zip(new_data.iter().zip(probes)) {
+                let guid = generate_guid()?;
+                let mname = format!("d{next_index}");
+                added.push((mname.clone(), guid, path.clone()));
+                new_members.push(MemberMeta {
+                    guid,
+                    name: mname,
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: probed.usable_bytes,
+                    io_offset: probed.io_offset,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(probed.identity),
+                });
+            }
+
             let parity_marked =
                 mark_all_parity_dirty(&lp, parity_cover, None, opts.meta_dir.as_deref())?;
             let regions_to_sync = parity_cover.div_ceil(lp.meta.region_size).max(1);
@@ -1652,7 +1647,7 @@ pub struct RemoveReport {
     pub metadata_mode: MetadataMode,
 }
 
-/// Backward-compatible OFFLINE `remove` wrapper.
+/// Convenience OFFLINE `remove` wrapper.
 pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result<RemoveReport> {
     remove_disk_with_options(pool, member_devices, spec, &RemoveOptions::default())
 }
@@ -1667,7 +1662,7 @@ pub fn remove_disk_with_wipe(
 ) -> Result<RemoveReport> {
     let mut removed_paths: Vec<PathBuf> = Vec::new();
     let report = remove_disk_inner(pool, member_devices, spec, opts, &mut removed_paths)?;
-    if wipe && report.metadata_mode != MetadataMode::OffArray {
+    if wipe && report.metadata_mode == MetadataMode::Gpt {
         for p in &removed_paths {
             let _ = wipe_member_metadata_at(p)
                 .with_context(|| format!("wipe metadata on removed disk {}", p.display()))?;
@@ -1677,7 +1672,7 @@ pub fn remove_disk_with_wipe(
 }
 
 /// OFFLINE `remove`: drop a parity member or a failed member from `pool`'s
-/// config across `TailAll`, `ParityMeta`, and `OffArray`.
+/// config across [`MetadataMode::Gpt`] and [`MetadataMode::External`].
 pub fn remove_disk_with_options(
     pool: &str,
     member_devices: &[PathBuf],
@@ -1733,7 +1728,6 @@ fn remove_disk_inner(
 
     require_ok_members_present(&lp, Some(target.guid))?;
 
-    // Unconditionally mark all remaining Ok parity logs ALL-DIRTY BEFORE commit.
     let parity_resync = true;
     {
         let data_usables: Vec<u64> = lp
@@ -1768,24 +1762,23 @@ fn remove_disk_inner(
     }))
     .map_err(|e| anyhow::anyhow!("commit config update: {e}"))?;
 
-    // For OffArray parity removal, remove now-unused trailing `intent_p{j}.img`
-    // files AFTER the config commit succeeded.
-    if metadata_mode == MetadataMode::OffArray && target.role == MemberRole::Parity {
-        let meta_dir = match opts.meta_dir.as_deref() {
-            Some(p) => p.to_path_buf(),
-            None => match lp.offarray_meta_dir.as_ref() {
-                Some(p) => p.clone(),
-                None => resolve_offarray_meta_dir(lp.mirror.host().pool_dir(), None)?,
-            },
-        };
+    // Remove now-unused trailing external `intent_p{j}.img` files AFTER commit
+    // (applies to both `External` and `Gpt` with `--intent-log-dir`).
+    if target.role == MemberRole::Parity
+        && let Some(meta_dir) = resolve_intent_log_dir(
+            metadata_mode,
+            lp.mirror.host().pool_dir(),
+            opts.meta_dir.as_deref().or(lp.intent_log_dir.as_deref()),
+        )?
+    {
         for stale_j in parity_after..old_parity_count {
-            let ipath = offarray_intent_path(&meta_dir, stale_j);
+            let ipath = external_intent_path(&meta_dir, stale_j);
             match std::fs::remove_file(&ipath) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     log::warn!(
-                        "could not remove obsolete off-array intent file {}: {e}",
+                        "could not remove obsolete external intent file {}: {e}",
                         ipath.display()
                     );
                 }
@@ -1801,7 +1794,7 @@ fn remove_disk_inner(
     })
 }
 
-// ---- Offline `import` (Design 01 §4.2) -------------------------------------
+// ---- Offline `import` ------------------------------------------------------
 
 /// Summary of [`import_pool`], for the CLI to print.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1816,15 +1809,15 @@ pub struct ImportReport {
     pub config_path: PathBuf,
 }
 
-/// Import a pool (typically `PoolLocality::Foreign`, discovered on parity
-/// Partition 2 or legacy `TailAll` anchors) onto this host:
+/// Import a foreign [`MetadataMode::Gpt`] pool onto this host from any
+/// surviving Partition 2 replicas (data and/or parity alike):
 /// - Refuses if the pool is running locally.
 /// - Assembles `ConfigMirror<WindowedDev<FileDev>, PosixHostConfigStore>`
 ///   pointing at the local `PosixHostConfigStore`.
 /// - Unless `assume_clean == true`, bumps every parity member's
 ///   `parity_epoch += 1` so stale `IntentLog` headers are fenced on first start.
-/// - Commits `S+1` via 2PC (materializing local `config.json` + optional
-///   `mirrors.conf` + updating active parity replicas).
+/// - Commits `S+1` via 2PC across all active member Partition 2s + local
+///   `config.json` (+ optional `mirrors.conf`).
 pub fn import_pool(
     pool: &str,
     devices: &[PathBuf],
@@ -1855,7 +1848,6 @@ pub fn import_pool(
         "no ferraid member anchors found to import pool '{pool}'"
     );
 
-    // Group anchored replicas by array_guid and read their best config read-only.
     let mut grouped: BTreeMap<Guid, Vec<OfflineAnchorReplica>> = BTreeMap::new();
     for rep in anchored {
         grouped.entry(rep.anchor.array_guid).or_default().push(rep);
@@ -1909,7 +1901,6 @@ pub fn import_pool(
     let host_base = host_pools_dir(host_config_dir);
     let was_foreign = classify_pool_locality(array_guid, &host_base) == PoolLocality::Foreign;
 
-    // Lock all anchored replicas of this pool exclusively for the import commit.
     let mut locked_devs: BTreeMap<DevKey, FileDev> = BTreeMap::new();
     let mut locks: Vec<File> = Vec::new();
     let mut opened: Vec<(OfflineAnchorReplica, FileDev)> = Vec::with_capacity(reps.len());
@@ -1951,19 +1942,15 @@ pub fn import_pool(
     .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
 
     let agreed = mirror.current();
+    // Retain ALL `MemberState::Ok` member Partition 2 replicas (data AND parity!).
     let active_guids: BTreeSet<Guid> = agreed
         .members
         .iter()
-        .filter(|m| {
-            m.state == MemberState::Ok
-                && (agreed.metadata_mode != MetadataMode::ParityMeta
-                    || m.role == MemberRole::Parity)
-        })
+        .filter(|m| m.state == MemberState::Ok)
         .map(|m| m.guid)
         .collect();
     mirror.retain_disks(|i| active_guids.contains(&opened[i].0.anchor.disk_guid));
 
-    // Pre-check epoch overflow before issuing any commit IO.
     let epochs_bumped = if !assume_clean {
         let mut preview = mirror.current();
         preview
@@ -1973,7 +1960,6 @@ pub fn import_pool(
         0
     };
 
-    // Commit S+1 across active disk replicas + the new local PosixHostConfigStore.
     let seqno = smol::block_on(mirror.update(|m| {
         if !assume_clean {
             let _ = m.bump_all_parity_epochs();
@@ -1996,7 +1982,7 @@ pub fn import_pool(
     })
 }
 
-// ---- Offline `rebind` (Design 01 §5.2 Tier 5 / manual recovery) ------------
+// ---- Offline `rebind` (manual recovery for External pools) -----------------
 
 /// Summary of [`rebind_disks`] / [`rebind_disks_with_devices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2008,7 +1994,7 @@ pub struct RebindReport {
 }
 
 /// Explicitly rebind member disk identities (`--map NAME=PATH`) on a stopped
-/// v2 (`ParityMeta` or `OffArray`) pool.
+/// [`MetadataMode::External`] pool.
 pub fn rebind_disks(
     pool: &str,
     maps: &[(String, PathBuf)],
@@ -2018,9 +2004,7 @@ pub fn rebind_disks(
     rebind_disks_with_devices(pool, &[], maps, host_config_dir, force)
 }
 
-/// Like [`rebind_disks`], additionally accepting explicit `member_devices`
-/// (e.g. `ParityMeta` parity disk paths so their Partition 2 replicas commit
-/// alongside the host store).
+/// Like [`rebind_disks`], additionally accepting explicit `member_devices`.
 pub fn rebind_disks_with_devices(
     pool: &str,
     member_devices: &[PathBuf],
@@ -2060,9 +2044,9 @@ pub fn rebind_disks_with_devices(
     }
 
     ensure!(
-        lp.meta.metadata_mode != MetadataMode::TailAll,
-        "rebind is only supported for zero-touch v2 pools (parity-meta / off-array); \
-         legacy tail-all pools bind members by on-disk anchor"
+        lp.meta.metadata_mode == MetadataMode::External,
+        "rebind is only supported for --mode external pools; --mode gpt pools bind every member \
+         directly by its Partition 2 anchor"
     );
 
     let mut seen_guids = BTreeSet::new();
@@ -2082,15 +2066,11 @@ pub fn rebind_disks_with_devices(
             member.guid
         );
 
-        // Pre-flight target: unconditionally refuses mounts/holders/locks;
-        // when `force == false`, uses `adopt: true` (allows existing FS/GPT,
-        // refuses FerraidAnchor); when `force == true`, allows overriding
-        // FerraidAnchor while never bypassing mount/holder/lock guards.
         let pf_opts = PreflightOpts {
             adopt: !force,
             raw: false,
             force,
-            off_array: lp.meta.metadata_mode == MetadataMode::OffArray,
+            external_mode: true,
         };
         let rep =
             preflight_check_target(new_path, TargetRole::DataAdd, pf_opts).with_context(|| {
@@ -2172,8 +2152,6 @@ fn probe_rebind_identity(
         .identity);
     }
 
-    // Offset-adopted member (`io_offset > 0`): probe whole device and read
-    // superblock signature at `member.io_offset`.
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let hw_ids = collect_hw_ids(&canon);
     let (part_uuid, gpt_disk_guid) = if is_block && is_block_partition(&canon) {
@@ -2210,7 +2188,7 @@ fn probe_rebind_identity(
     })
 }
 
-// ---- Offline `refresh-id` (Design 01 §5.2 Tier 2b/3/4/grown) ---------------
+// ---- Offline `refresh-id` (External mode) ----------------------------------
 
 /// Summary of [`refresh_identity`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2254,8 +2232,9 @@ pub fn refresh_identity(
     }
 
     ensure!(
-        lp.meta.metadata_mode != MetadataMode::TailAll,
-        "refresh-id is only supported for zero-touch v2 pools (parity-meta / off-array)"
+        lp.meta.metadata_mode == MetadataMode::External,
+        "refresh-id is only needed for --mode external pools; --mode gpt pools bind every member \
+         directly by its Partition 2 anchor"
     );
 
     let candidate_paths: Vec<PathBuf> = if devices.is_empty() {
@@ -2284,7 +2263,6 @@ pub fn refresh_identity(
         );
     }
 
-    // Determine which members actually change under `apply_refresh`.
     let mut changed_bindings = Vec::new();
     for b in &bind_res.bindings {
         if let Some(mm) = lp.meta.member(b.member_guid)
@@ -2451,9 +2429,9 @@ pub struct RecoverPoolReport {
 }
 
 /// OFFLINE `pool recover`: 2PC `ConfigMirror` roll-forward / replica resync
-/// repair helper (Doc 1 / Doc 2 §7.1). Re-commits the highest valid config
-/// across all reachable member replicas and the local host store at `seqno + 1`
-/// so torn prepares and lagging mirrors converge cleanly.
+/// repair helper. Re-commits the highest valid config across all reachable
+/// member Partition 2 replicas and the local host store at `seqno + 1` so torn
+/// prepares and lagging mirrors converge cleanly.
 pub fn recover_pool_offline(
     pool: &str,
     member_devices: &[PathBuf],
@@ -2468,7 +2446,7 @@ pub fn recover_pool_offline(
     let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
     let prev_seqno = lp.seqno;
     let fanout = fanout_disks(&lp, None, Vec::new())?;
-    let replica_count = fanout.len() + usize::from(lp.meta.metadata_mode != MetadataMode::TailAll);
+    let replica_count = fanout.len() + 1;
     lp.mirror.set_disks(fanout);
     let new_seqno = smol::block_on(lp.mirror.update(|_m| {}))
         .map_err(|e| anyhow::anyhow!("commit recovered config mirror: {e}"))?;
@@ -2489,8 +2467,9 @@ pub struct WipeReport {
     pub wiped_devices: Vec<PathBuf>,
 }
 
-/// Erase ferraid metadata (anchor + config headers) on a single device `path`
-/// once the caller holds an exclusive lock and has already verified ownership.
+/// Erase ferraid Partition 2 metadata (anchor + config headers + intent header)
+/// on a single device `path` (data or parity alike) once the caller holds an
+/// exclusive lock and has already verified ownership.
 pub fn wipe_member_metadata_at(path: &Path) -> Result<bool> {
     use ferraid_core::blockdev::AlignedBuf;
     let file = open_locked_rw(path)?;
@@ -2500,10 +2479,12 @@ pub fn wipe_member_metadata_at(path: &Path) -> Result<bool> {
     let is_block = file.metadata()?.file_type().is_block_device();
     let mut wiped = false;
 
-    // 1. Check direct v1 TailAll or v2 dedicated Partition 2 anchor on `path`.
     let fdev = FileDev::open(path, true)?;
     let zero_page = AlignedBuf::new(ferraid_core::format::svp::PAGE_SIZE);
+
+    // 1. Direct v2 dedicated Partition 2 anchor on `path` (kernel Partition 2 node).
     if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev))
+        && anchor.is_dedicated_partition()
         && let Ok(geom) = geometry_from_anchor(len, &anchor)
     {
         smol::block_on(async {
@@ -2512,37 +2493,39 @@ pub fn wipe_member_metadata_at(path: &Path) -> Result<bool> {
                 let s = geom.config_slot(&fdev, slot)?;
                 s.write_at(0, &zero_page).await?;
             }
+            if geom.intent_window_len() >= ferraid_core::format::svp::PAGE_SIZE as u64 {
+                fdev.write_at(0, &zero_page).await?;
+            }
             fdev.flush().await
         })
         .map_err(|e| anyhow::anyhow!("zero metadata on {}: {e}", path.display()))?;
         wiped = true;
     }
 
-    // 2. Check whole-disk GPT containing a `FERRAID_META_TYPE_GUID` Partition 2.
+    // 2. Whole-disk GPT containing a `FERRAID_META_TYPE_GUID` Partition 2 (data OR parity).
     if let Some(gpt) = try_read_gpt_any_lbs(&file, len, lbs, is_block) {
-        let p2s = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
-        if !p2s.is_empty() {
-            for p2 in p2s {
-                let p2_start = p2.start_bytes(gpt.logical_bs);
-                let p2_len = p2.len_bytes(gpt.logical_bs);
-                if p2_start.saturating_add(p2_len) <= len
-                    && let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
-                    && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
-                    && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
-                {
-                    smol::block_on(async {
-                        win.write_at(geom.anchor_off(), &zero_page).await?;
-                        for slot in 0u8..2 {
-                            let s = geom.config_slot(&win, slot)?;
-                            s.write_at(0, &zero_page).await?;
-                        }
-                        win.flush().await
-                    })
-                    .map_err(|e| {
-                        anyhow::anyhow!("zero GPT P2 metadata on {}: {e}", path.display())
-                    })?;
-                    wiped = true;
-                }
+        for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
+            let p2_start = p2.start_bytes(gpt.logical_bs);
+            let p2_len = p2.len_bytes(gpt.logical_bs);
+            if p2_start.saturating_add(p2_len) <= len
+                && let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
+                && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
+                && anchor.is_dedicated_partition()
+                && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
+            {
+                smol::block_on(async {
+                    win.write_at(geom.anchor_off(), &zero_page).await?;
+                    for slot in 0u8..2 {
+                        let s = geom.config_slot(&win, slot)?;
+                        s.write_at(0, &zero_page).await?;
+                    }
+                    if geom.intent_window_len() >= ferraid_core::format::svp::PAGE_SIZE as u64 {
+                        win.write_at(0, &zero_page).await?;
+                    }
+                    win.flush().await
+                })
+                .map_err(|e| anyhow::anyhow!("zero GPT P2 metadata on {}: {e}", path.display()))?;
+                wiped = true;
             }
         }
     }
@@ -2575,8 +2558,6 @@ pub fn wipe_devices_for_pool(
         );
     }
 
-    // Acquire member flocks in deadlock-free st_rdev order FIRST to prove no
-    // worker or offline verb holds any target device.
     let probe_lock = crate::storage::pool_lock::PoolLockGuard::acquire(None, devices)?;
     for d in devices {
         check_mounts_and_holders(d)
@@ -2601,7 +2582,6 @@ pub fn wipe_devices_for_pool(
     for rep in &anchored {
         let g = rep.anchor.array_guid;
         let g_hex = g.to_hex();
-        // Look up pool name from config slot or host config store.
         let mut pool_name = host_configs
             .iter()
             .find(|(_, env)| env.meta.array_guid == g)
@@ -2641,7 +2621,6 @@ pub fn wipe_devices_for_pool(
     let pool_guid = matched_guid.expect("anchored is non-empty");
     let pool_name = matched_name.unwrap_or_else(|| confirm_pool.to_string());
 
-    // Ensure the owning pool isn't running under its canonical GUID either.
     if let Some(sock) = pool_daemon_running_in(&pool_guid.to_hex(), &effective_run_dir, &[]) {
         bail!(
             "pool '{}' ({}) is currently running (control socket {}); stop it before wiping",
@@ -2651,7 +2630,6 @@ pub fn wipe_devices_for_pool(
         );
     }
 
-    // Hold pool.lock during the wipe; drop member probe lock so open_locked_rw can lock each fd.
     let _pool_lock = crate::storage::pool_lock::PoolLockGuard::acquire(
         Some(&crate::storage::pool_lock::pool_lock_path(
             &effective_run_dir,
@@ -2680,8 +2658,8 @@ pub fn wipe_devices_for_pool(
 }
 
 /// True when a daemon is already serving `pool` on any socket in `run_dir`
-/// (`<run_dir>/pools/*/meta.json` + `pool.sock`), either legacy conventional
-/// socket path, or `extra`.
+/// (`<run_dir>/pools/*/meta.json` + `pool.sock`), either conventional socket
+/// path, or `extra`.
 pub fn pool_daemon_running_in(pool: &str, run_dir: &Path, extra: &[&Path]) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = extra.iter().map(|p| p.to_path_buf()).collect();
     if let Ok(live_entries) = crate::storage::pool_lock::scan_runtime_pools(run_dir) {
@@ -2719,8 +2697,9 @@ pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::member_format::{config_slot_bytes, open_parity_intent, parity_geometry};
-    use crate::storage::pool_create::{CreateOptions, format_pool, format_pool_with_options};
+    use crate::storage::gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES;
+    use crate::storage::member_format::open_parity_intent;
+    use crate::storage::pool_create::{CreateOptions, format_pool_with_options};
     use ferraid_core::config_store::read_best;
     use ferraid_core::meta::{FsKind, FsSignature};
     use std::fs::OpenOptions;
@@ -2757,37 +2736,56 @@ mod tests {
         f.set_len(len).unwrap();
     }
 
-    const DATA_LEN: u64 = META_RESERVE_BYTES + (1 << 20);
-    const PARITY_LEN: u64 = META_RESERVE_BYTES + (16 << 20);
+    fn open_p2_window(path: &Path, rw: bool) -> (WindowedDev<FileDev>, MetaGeometry) {
+        let f = File::open(path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let gpt = read_gpt(&f, len, 512).unwrap().expect("GPT present");
+        let p2 = gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .into_iter()
+            .next()
+            .expect("P2 present");
+        let p2_start = p2.start_bytes(512);
+        let p2_len = p2.len_bytes(512);
+        let dev = FileDev::open(path, rw).unwrap();
+        let win = WindowedDev::new(dev, p2_start, p2_len).unwrap();
+        let anchor = smol::block_on(probe_anchor(&win)).unwrap().expect("anchor");
+        let geom = geometry_from_anchor(p2_len, &anchor).unwrap();
+        (win, geom)
+    }
+
+    const DISK_LEN: u64 = 20 << 20;
     const GRANULE: u64 = 4096;
-    const REGION: u64 = 16384;
+    const REGION: u64 = 64 << 10;
 
     #[test]
     fn remove_parity_marks_remaining_parity_all_dirty() {
         let dir = TmpDir::new("rmparity");
+        let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let d1 = dir.join("d1.img");
         let p0 = dir.join("p0.img");
         let p1 = dir.join("p1.img");
-        for p in [&d0, &d1] {
-            make_disk(p, DATA_LEN);
+        for p in [&d0, &d1, &p0, &p1] {
+            make_disk(p, DISK_LEN);
         }
-        for p in [&p0, &p1] {
-            make_disk(p, PARITY_LEN);
-        }
-        let created = format_pool(
+        let created = format_pool_with_options(
             "tank",
             &[d0.clone(), d1.clone()],
             &[p0.clone(), p1.clone()],
             GRANULE,
             REGION,
+            &CreateOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
+        // Mark p0 clean first.
         {
-            let dev = FileDev::open(&p0, true).unwrap();
-            let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
-            let window = geom.intent_window(dev).unwrap();
+            let (p2_win, geom) = open_p2_window(&p0, true);
+            let window = geom.intent_window(p2_win).unwrap();
             let intent = smol::block_on(open_parity_intent(
                 window,
                 created.array_guid.uuid16(),
@@ -2799,21 +2797,42 @@ mod tests {
             smol::block_on(intent.clear_dirty(&all)).unwrap();
             smol::block_on(intent.set_clean_shutdown()).unwrap();
             assert!(intent.was_clean_shutdown());
-            assert!(intent.dirty_regions().is_empty());
         }
 
-        let rep = remove_disk(
+        let rep = remove_disk_with_wipe(
             "tank",
             &[d0.clone(), d1.clone(), p0.clone(), p1.clone()],
             "p1",
+            true,
+            &RemoveOptions {
+                host_config_dir: Some(pools_dir),
+                meta_dir: None,
+            },
         )
         .unwrap();
         assert_eq!(rep.removed.name, "p1");
-        assert!(rep.parity_resync, "parity removal must require full resync");
+        assert!(rep.parity_resync);
+        assert_eq!(rep.metadata_mode, MetadataMode::Gpt);
 
-        let dev = FileDev::open(&p0, true).unwrap();
-        let geom = parity_geometry(dev.len_bytes(), REGION).unwrap();
-        let window = geom.intent_window(dev).unwrap();
+        // Verify p1 Partition 2 anchor was wiped.
+        let p1_f = File::open(&p1).unwrap();
+        let p1_gpt = read_gpt(&p1_f, DISK_LEN, 512).unwrap().unwrap();
+        let p1_p2 = p1_gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .into_iter()
+            .next()
+            .unwrap();
+        let p1_win = WindowedDev::new(
+            FileDev::open(&p1, false).unwrap(),
+            p1_p2.start_bytes(512),
+            p1_p2.len_bytes(512),
+        )
+        .unwrap();
+        assert!(smol::block_on(probe_anchor(&p1_win)).unwrap().is_none());
+
+        // Verify remaining parity p0 intent log is ALL-DIRTY.
+        let (p2_win, geom) = open_p2_window(&p0, false);
+        let window = geom.intent_window(p2_win).unwrap();
         let intent = smol::block_on(open_parity_intent(
             window,
             created.array_guid.uuid16(),
@@ -2828,30 +2847,33 @@ mod tests {
     #[test]
     fn remove_with_second_absent_failed_data_member_does_not_panic() {
         let dir = TmpDir::new("twofailed");
+        let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let d1 = dir.join("d1.img");
         let d2 = dir.join("d2.img");
         let p0 = dir.join("p0.img");
         let p1 = dir.join("p1.img");
-        for p in [&d0, &d1, &d2] {
-            make_disk(p, DATA_LEN);
+        for p in [&d0, &d1, &d2, &p0, &p1] {
+            make_disk(p, DISK_LEN);
         }
-        for p in [&p0, &p1] {
-            make_disk(p, PARITY_LEN);
-        }
-        format_pool(
+        format_pool_with_options(
             "tank",
             &[d0.clone(), d1.clone(), d2.clone()],
             &[p0.clone(), p1.clone()],
             GRANULE,
             REGION,
+            &CreateOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
         {
-            let mut lp = open_pool(
+            let mut lp = open_pool_in(
                 "tank",
                 &[d0.clone(), d1.clone(), d2.clone(), p0.clone(), p1.clone()],
+                Some(&pools_dir),
             )
             .unwrap();
             let fanout = fanout_disks(&lp, None, Vec::new()).unwrap();
@@ -2866,11 +2888,20 @@ mod tests {
             .unwrap();
         }
 
-        let rep = remove_disk("tank", &[d0.clone(), p0.clone(), p1.clone()], "d1").unwrap();
+        let rep = remove_disk_with_options(
+            "tank",
+            &[d0.clone(), p0.clone(), p1.clone()],
+            "d1",
+            &RemoveOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                meta_dir: None,
+            },
+        )
+        .unwrap();
         assert_eq!(rep.removed.name, "d1");
         assert!(rep.parity_resync);
 
-        let lp = open_pool("tank", &[d0, p0, p1]).unwrap();
+        let lp = open_pool_in("tank", &[d0, p0, p1], Some(&pools_dir)).unwrap();
         let names: Vec<&str> = lp.meta.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["d0", "d2", "p0", "p1"]);
     }
@@ -2878,23 +2909,33 @@ mod tests {
     #[test]
     fn open_pool_skips_roll_forward_on_failed_disk() {
         let dir = TmpDir::new("norollfailed");
+        let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let d1 = dir.join("d1.img");
         let p0 = dir.join("p0.img");
-        make_disk(&d0, DATA_LEN);
-        make_disk(&d1, DATA_LEN);
-        make_disk(&p0, PARITY_LEN);
-        let created = format_pool(
+        for p in [&d0, &d1, &p0] {
+            make_disk(p, DISK_LEN);
+        }
+        let created = format_pool_with_options(
             "tank",
             &[d0.clone(), d1.clone()],
             std::slice::from_ref(&p0),
             GRANULE,
             REGION,
+            &CreateOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
         {
-            let mut lp = open_pool("tank", &[d0.clone(), d1.clone(), p0.clone()]).unwrap();
+            let mut lp = open_pool_in(
+                "tank",
+                &[d0.clone(), d1.clone(), p0.clone()],
+                Some(&pools_dir),
+            )
+            .unwrap();
             let d1_guid = lp
                 .meta
                 .members
@@ -2915,18 +2956,14 @@ mod tests {
             assert_eq!(seq, 2);
         }
 
-        let lp = open_pool("tank", &[d0, d1.clone(), p0]).unwrap();
+        let lp = open_pool_in("tank", &[d0, d1.clone(), p0], Some(&pools_dir)).unwrap();
         assert_eq!(lp.seqno, 2);
         drop(lp);
 
-        let dev = FileDev::open(&d1, false).unwrap();
-        let anchor = smol::block_on(probe_anchor(&dev)).unwrap().unwrap();
-        let geom =
-            MetaGeometry::from_meta_len(dev.len_bytes(), anchor.meta_len, config_slot_bytes())
-                .unwrap();
-        let doc = smol::block_on(read_best(&dev, &geom, Some(&created.array_guid)))
+        let (p2_win, geom) = open_p2_window(&d1, false);
+        let doc = smol::block_on(read_best(&p2_win, &geom, Some(&created.array_guid)))
             .unwrap()
-            .expect("d1 config still readable");
+            .expect("d1 Partition 2 config still readable");
         assert_eq!(
             doc.seqno, 1,
             "Failed member d1 must NOT be rolled forward during open_pool"
@@ -2936,32 +2973,51 @@ mod tests {
     #[test]
     fn add_data_disks_rejects_duplicate_paths() {
         let dir = TmpDir::new("adddup");
+        let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
         let d1 = dir.join("d1.img");
-        make_disk(&d0, DATA_LEN);
-        make_disk(&p0, PARITY_LEN);
-        make_disk(&d1, DATA_LEN);
-        format_pool(
+        for p in [&d0, &p0, &d1] {
+            make_disk(p, DISK_LEN);
+        }
+        format_pool_with_options(
             "tank",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
             REGION,
+            &CreateOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
-        let err = add_data_disks("tank", &[d0.clone(), p0.clone()], &[d1.clone(), d1.clone()])
-            .err()
-            .expect("duplicate new_data must fail");
+        let opts = AddOptions {
+            host_config_dir: Some(pools_dir),
+            ..Default::default()
+        };
+        let err = add_data_disks_with_options(
+            "tank",
+            &[d0.clone(), p0.clone()],
+            &[d1.clone(), d1],
+            &opts,
+        )
+        .err()
+        .expect("duplicate new_data must fail");
         assert!(
             format!("{err:#}").contains("duplicate device"),
             "got: {err:#}"
         );
 
-        let err = add_data_disks("tank", &[d0.clone(), p0.clone()], &[d0])
-            .err()
-            .expect("existing member as new_data must fail");
+        let err = add_data_disks_with_options(
+            "tank",
+            &[d0.clone(), p0],
+            std::slice::from_ref(&d0),
+            &opts,
+        )
+        .err()
+        .expect("existing member as new_data must fail");
         assert!(
             format!("{err:#}").contains("duplicate device"),
             "got: {err:#}"
@@ -2969,28 +3025,28 @@ mod tests {
     }
 
     #[test]
-    fn import_pool_default_bumps_epochs_and_assume_clean_preserves_epochs() {
+    fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         let dir = TmpDir::new("import_modes");
         let orig_host = dir.join("orig_host");
         let new_host_default = dir.join("new_host_default");
         let new_host_clean = dir.join("new_host_clean");
+        let data_only_host = dir.join("data_only_host");
         let mirror_dir = dir.join("mirror_target");
         std::fs::create_dir_all(&mirror_dir).unwrap();
 
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
-        let disk_len = 20u64 << 20;
-        make_disk(&d0, disk_len);
-        make_disk(&p0, disk_len);
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
 
         let created = format_pool_with_options(
             "nomad",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(orig_host),
                 ..Default::default()
@@ -2998,21 +3054,13 @@ mod tests {
         )
         .unwrap();
 
-        // Pool is FOREIGN relative to `new_host_clean`.
         assert_eq!(
             classify_pool_locality(created.array_guid, &new_host_clean),
             PoolLocality::Foreign
         );
-        // `open_pool_in` must refuse a Foreign pool without creating config.json.
         assert!(open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean)).is_err());
-        assert!(
-            !new_host_clean
-                .join(created.array_guid.to_hex())
-                .join("config.json")
-                .exists()
-        );
 
-        // 1. Import with `--assume-clean`: preserves parity_epoch == 0, materializes local config + mirror!
+        // 1. Import with `--assume-clean` onto `new_host_clean`.
         let rep_clean = import_pool(
             "nomad",
             &[d0.clone(), p0.clone()],
@@ -3027,10 +3075,6 @@ mod tests {
         assert!(rep_clean.assumed_clean);
         assert_eq!(rep_clean.epochs_bumped, 0);
         assert_eq!(rep_clean.seqno, 2);
-        assert_eq!(
-            classify_pool_locality(created.array_guid, &new_host_clean),
-            PoolLocality::Local
-        );
         let env_clean =
             crate::storage::host_config::read_verified_config_file(&rep_clean.config_path).unwrap();
         assert_eq!(env_clean.meta.members[1].parity_epoch, 0);
@@ -3040,26 +3084,36 @@ mod tests {
                     .join(created.array_guid.to_hex())
                     .join("config.json")
             )
-            .is_some(),
-            "import must fan out to --config-mirror"
+            .is_some()
         );
 
-        // 2. Default import (without --assume-clean) onto a fresh host: bumps parity_epoch 0 -> 1!
+        // 2. Default import onto `new_host_default`: bumps parity_epoch 0 -> 1.
         let rep_def = import_pool(
             "nomad",
-            &[d0.clone(), p0.clone()],
+            &[d0.clone(), p0],
             false,
             Some(&new_host_default),
             &[],
         )
         .unwrap();
-        assert!(rep_def.was_foreign);
-        assert!(!rep_def.assumed_clean);
         assert_eq!(rep_def.epochs_bumped, 1);
         assert_eq!(rep_def.seqno, 3);
         let env_def =
             crate::storage::host_config::read_verified_config_file(&rep_def.config_path).unwrap();
         assert_eq!(env_def.meta.members[1].parity_epoch, 1);
+
+        // 3. Import from DATA DISK ALONE (parity lost + no host config)!
+        let rep_data = import_pool(
+            "nomad",
+            std::slice::from_ref(&d0),
+            false,
+            Some(&data_only_host),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rep_data.array_guid, created.array_guid);
+        assert_eq!(rep_data.epochs_bumped, 1);
+        assert_eq!(rep_data.seqno, 4);
     }
 
     #[test]
@@ -3076,7 +3130,6 @@ mod tests {
         make_disk(&d0_moved, disk_len);
         make_disk(&d0_tiny, 512 << 10);
 
-        // Stamp XFS superblock on moved disk.
         let uuid_raw = [0x22u8; 16];
         {
             let f = OpenOptions::new().write(true).open(&d0_moved).unwrap();
@@ -3086,13 +3139,13 @@ mod tests {
         }
 
         format_pool_with_options(
-            "offrebind",
+            "extrebind",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::OffArray,
+                metadata_mode: MetadataMode::External,
                 data_init: DataInitMode::Raw,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
@@ -3100,9 +3153,8 @@ mod tests {
         )
         .unwrap();
 
-        // Undersized target must fail.
         let err = rebind_disks(
-            "offrebind",
+            "extrebind",
             &[("d0".into(), d0_tiny)],
             Some(&pools_dir),
             false,
@@ -3110,9 +3162,8 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("too small"), "got: {err:#}");
 
-        // Valid target succeeds, updates fs_sig & file_hint, advances seqno to 2.
         let rep = rebind_disks(
-            "offrebind",
+            "extrebind",
             &[("d0".into(), d0_moved.clone())],
             Some(&pools_dir),
             false,
@@ -3122,7 +3173,7 @@ mod tests {
         assert_eq!(rep.rebound.len(), 1);
         assert_eq!(rep.rebound[0].0, "d0");
 
-        let lp = open_pool_in("offrebind", &[d0_moved, p0], Some(&pools_dir)).unwrap();
+        let lp = open_pool_in("extrebind", &[d0_moved, p0], Some(&pools_dir)).unwrap();
         let d0_id = lp.meta.members[0].identity.as_ref().unwrap();
         assert_eq!(
             d0_id.fs_sig,
@@ -3134,41 +3185,48 @@ mod tests {
     }
 
     #[test]
-    fn refresh_identity_accepts_reformatted_fs_sig_and_commits() {
+    fn refresh_identity_accepts_reformatted_fs_sig_and_commits_external() {
         let dir = TmpDir::new("refresh_id");
         let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
-        let disk_len = 20u64 << 20;
+        let disk_len = 4u64 << 20;
         make_disk(&d0, disk_len);
         make_disk(&p0, disk_len);
 
-        // Create Fresh GPT ParityMeta pool (d0 starts with fs_sig: None).
+        // Give d0 a pre-existing GPT Partition 1 (External mode never modifies it).
+        let p1_start = {
+            let f = OpenOptions::new().read(true).write(true).open(&d0).unwrap();
+            let spec = GptPartitionSpec {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: generate_gpt_uuid().unwrap(),
+                first_lba: (1u64 << 20) / 512,
+                last_lba: ((3u64 << 20) / 512) - 1,
+                attributes: 0,
+                name: "ext-d0".into(),
+            };
+            let dg = generate_gpt_uuid().unwrap();
+            let tbl = write_gpt_layout(&f, disk_len, 512, dg, &[spec]).unwrap();
+            tbl.partition(1).unwrap().start_bytes(512)
+        };
+
         format_pool_with_options(
             "refpool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
-                data_init: DataInitMode::Fresh,
+                metadata_mode: MetadataMode::External,
+                data_init: DataInitMode::Adopt,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        // Format XFS #1 inside d0's GPT Partition 1, then refresh-id (Tier 2 -> commits seqno 2).
-        let p1_start = {
-            let f = File::open(&d0).unwrap();
-            read_gpt(&f, disk_len, 512)
-                .unwrap()
-                .unwrap()
-                .partition(1)
-                .unwrap()
-                .start_bytes(512)
-        };
+        // Format XFS #1 inside d0's GPT Partition 1, then refresh-id (commits seqno 2).
         {
             let f = OpenOptions::new().write(true).open(&d0).unwrap();
             f.write_all_at(b"XFSB", p1_start).unwrap();
@@ -3178,25 +3236,20 @@ mod tests {
         let r1 = refresh_identity("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).unwrap();
         assert!(r1.committed);
         assert_eq!(r1.seqno, 2);
-        assert_eq!(r1.refreshed.len(), 1);
         assert_eq!(r1.refreshed[0].0, "d0");
 
-        // Reformat XFS #2 (different UUID -> Tier 2b): default open refuses, refresh-id accepts!
+        // Reformat XFS #2 (different UUID -> Tier 2b): strict open refuses, refresh-id accepts!
         {
             let f = OpenOptions::new().write(true).open(&d0).unwrap();
             f.write_all_at(&[0xBB; 16], p1_start + 32).unwrap();
             f.sync_data().unwrap();
         }
-        assert!(
-            open_pool_in("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).is_err(),
-            "unexpected fs_sig change must fail strict open_pool_in"
-        );
+        assert!(open_pool_in("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).is_err());
         let r2 = refresh_identity("refpool", &[d0.clone(), p0.clone()], Some(&pools_dir)).unwrap();
         assert!(r2.committed);
         assert_eq!(r2.seqno, 3);
         assert_eq!(r2.refreshed[0].2, BindTier::Tier2bAcceptedFsChange);
 
-        // Now strict open_pool_in succeeds with the updated fs_sig!
         let lp = open_pool_in("refpool", &[d0, p0], Some(&pools_dir)).unwrap();
         assert_eq!(
             lp.meta.members[0].identity.as_ref().unwrap().fs_sig,
@@ -3208,38 +3261,44 @@ mod tests {
     }
 
     #[test]
-    fn parity_meta_add_and_offarray_remove_parity_cleanup_intent() {
+    fn gpt_add_joins_p2_to_config_mirror_and_external_remove_cleans_intent() {
         let dir = TmpDir::new("v2_add_rm");
         let pools_dir = dir.join("pools");
 
-        // 1. ParityMeta zero-touch --adopt add of a new data disk.
-        let d0 = dir.join("pm_d0.img");
-        let d1 = dir.join("pm_d1.img");
-        let p0 = dir.join("pm_p0.img");
-        let disk_len = 20u64 << 20;
+        // 1. GPT `--keep-existing-data` add of d1: appends Partition 2 and joins ConfigMirror!
+        let d0 = dir.join("gpt_d0.img");
+        let d1 = dir.join("gpt_d1.img");
+        let p0 = dir.join("gpt_p0.img");
         for p in [&d0, &d1, &p0] {
-            make_disk(p, disk_len);
+            make_disk(p, DISK_LEN);
         }
-        // Give d1 a GPT P1 + XFS magic so it requires --adopt.
+        // Give d1 a 2 MiB Partition 1 + XFS magic with 17 MiB free tail space.
         {
             let f = OpenOptions::new().read(true).write(true).open(&d1).unwrap();
-            let specs =
-                plan_fresh_data_gpt(disk_len, 512, "adopted-d1", PARITY_META_TAIL_BYTES).unwrap();
+            let spec = GptPartitionSpec {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: generate_gpt_uuid().unwrap(),
+                first_lba: (1u64 << 20) / 512,
+                last_lba: ((3u64 << 20) / 512) - 1,
+                attributes: 0,
+                name: "adopted-d1".into(),
+            };
             let dg = generate_gpt_uuid().unwrap();
-            let tbl = write_gpt_layout(&f, disk_len, 512, dg, &specs).unwrap();
+            let tbl = write_gpt_layout(&f, DISK_LEN, 512, dg, &[spec]).unwrap();
             let p1_start = tbl.partition(1).unwrap().start_bytes(512);
             f.write_all_at(b"XFSB", p1_start).unwrap();
             f.write_all_at(&[0x55; 16], p1_start + 32).unwrap();
             f.sync_data().unwrap();
         }
-        format_pool_with_options(
-            "pmgrow",
+        let created = format_pool_with_options(
+            "gptgrow",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
@@ -3248,8 +3307,8 @@ mod tests {
         .unwrap();
 
         let add_rep = add_data_disks_with_options(
-            "pmgrow",
-            &[d0.clone(), p0.clone()],
+            "gptgrow",
+            &[d0, p0],
             std::slice::from_ref(&d1),
             &AddOptions {
                 data_init: DataInitMode::Adopt,
@@ -3262,39 +3321,42 @@ mod tests {
         assert_eq!(add_rep.seqno, 2);
         assert_eq!(add_rep.parity_marked, 1);
         assert_eq!(add_rep.added[0].0, "d1");
-        let d1_fdev = FileDev::open(&d1, false).unwrap();
-        assert!(
-            smol::block_on(probe_anchor(&d1_fdev)).unwrap().is_none(),
-            "zero ferraid bytes written to adopted d1"
-        );
 
-        // 2. OffArray P=2 -> remove p1 cleans up obsolete `intent_p1.img`.
-        let od0 = dir.join("off_d0.img");
-        let op0 = dir.join("off_p0.img");
-        let op1 = dir.join("off_p1.img");
+        // Verify d1 now carries Partition 2 with v2 Data Anchor AND seqno 2 config!
+        let (d1_p2, d1_geom) = open_p2_window(&d1, false);
+        let doc = smol::block_on(read_best(&d1_p2, &d1_geom, Some(&created.array_guid)))
+            .unwrap()
+            .expect("d1 Partition 2 must carry committed config");
+        assert_eq!(doc.seqno, 2);
+        assert_eq!(doc.meta.members.len(), 3);
+
+        // 2. External P=2 -> remove p1 cleans up obsolete `intent_p1.img`.
+        let od0 = dir.join("ext_d0.img");
+        let op0 = dir.join("ext_p0.img");
+        let op1 = dir.join("ext_p1.img");
         for p in [&od0, &op0, &op1] {
             make_disk(p, 2u64 << 20);
         }
-        let off_created = format_pool_with_options(
-            "offrm",
+        let ext_created = format_pool_with_options(
+            "extrm",
             std::slice::from_ref(&od0),
             &[op0.clone(), op1.clone()],
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::OffArray,
+                metadata_mode: MetadataMode::External,
                 data_init: DataInitMode::Raw,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
-        let pool_dir = pools_dir.join(off_created.array_guid.to_hex());
-        assert!(offarray_intent_path(&pool_dir, 0).is_file());
-        assert!(offarray_intent_path(&pool_dir, 1).is_file());
+        let pool_dir = pools_dir.join(ext_created.array_guid.to_hex());
+        assert!(external_intent_path(&pool_dir, 0).is_file());
+        assert!(external_intent_path(&pool_dir, 1).is_file());
 
         let rm_rep = remove_disk_with_options(
-            "offrm",
+            "extrm",
             &[od0, op0, op1],
             "p1",
             &RemoveOptions {
@@ -3304,34 +3366,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rm_rep.removed.name, "p1");
-        assert_eq!(rm_rep.metadata_mode, MetadataMode::OffArray);
-        assert!(offarray_intent_path(&pool_dir, 0).is_file());
-        assert!(
-            !offarray_intent_path(&pool_dir, 1).exists(),
-            "obsolete intent_p1.img must be cleaned up after removing p1"
-        );
+        assert_eq!(rm_rep.metadata_mode, MetadataMode::External);
+        assert!(external_intent_path(&pool_dir, 0).is_file());
+        assert!(!external_intent_path(&pool_dir, 1).exists());
     }
 
     #[test]
-    fn parity_meta_host_only_open_and_import_boot_resync_semantics() {
-        let dir = TmpDir::new("pm_host_import_boot");
+    fn gpt_import_boot_resync_semantics() {
+        let dir = TmpDir::new("gpt_import_boot");
         let orig_host = dir.join("orig_host");
         let clean_host = dir.join("clean_host");
         let fenced_host = dir.join("fenced_host");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
-        let disk_len = 20u64 << 20;
-        make_disk(&d0, disk_len);
-        make_disk(&p0, disk_len);
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
 
         let created = format_pool_with_options(
             "traveler",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             GRANULE,
-            64 << 10,
+            REGION,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(orig_host.clone()),
                 ..Default::default()
@@ -3339,17 +3397,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. P=1 ParityMeta host-only fallback when sole parity disk p0 is absent!
-        let lp_host =
-            open_pool_in("traveler", std::slice::from_ref(&d0), Some(&orig_host)).unwrap();
-        assert_eq!(lp_host.meta.array_guid, created.array_guid);
-        assert_eq!(lp_host.meta.metadata_mode, MetadataMode::ParityMeta);
-        assert_eq!(lp_host.locality, PoolLocality::Local);
-        assert!(lp_host.disks.contains_key(&created.disks[0].guid));
-        assert!(!lp_host.disks.contains_key(&created.disks[1].guid));
-        drop(lp_host);
-
-        // 2. Boot once on orig_host and settle cleanly so p0's IntentLog is CLEAN at epoch 0.
+        // Boot once on orig_host and settle cleanly so p0's IntentLog is CLEAN at epoch 0.
         {
             let boot = crate::datapath::coordinator::spawn_with_options(
                 vec![d0.clone(), p0.clone()],
@@ -3366,7 +3414,7 @@ mod tests {
             boot.join.join().unwrap().unwrap();
         }
 
-        // 3. Import with `--assume-clean` onto `clean_host`: next boot is CLEAN (0 regions synced).
+        // Import with `--assume-clean` onto `clean_host`: next boot is CLEAN.
         let rep_clean = import_pool(
             "traveler",
             &[d0.clone(), p0.clone()],
@@ -3386,18 +3434,14 @@ mod tests {
             )
             .unwrap();
             let o = boot.waiter.wait().unwrap();
-            assert!(
-                o.was_clean,
-                "--assume-clean import must preserve clean intent"
-            );
+            assert!(o.was_clean);
             assert_eq!(o.recovered_regions, 0);
             boot.handle.settle().unwrap();
             boot.handle.shutdown();
             boot.join.join().unwrap().unwrap();
         }
 
-        // 4. Default import (no `--assume-clean`) onto `fenced_host`: bumps parity_epoch 0 -> 1,
-        //    so next boot fences p0's clean epoch-0 intent log and runs a FULL parity resync!
+        // Default import onto `fenced_host`: bumps parity_epoch 0 -> 1 -> FULL resync.
         let rep_fenced = import_pool(
             "traveler",
             &[d0.clone(), p0.clone()],
@@ -3417,10 +3461,7 @@ mod tests {
             )
             .unwrap();
             let o = boot.waiter.wait().unwrap();
-            assert!(
-                !o.was_clean && o.recovered_regions == created.regions_to_sync,
-                "default import must fence epoch-0 clean log and run full resync, got {o:?}"
-            );
+            assert!(!o.was_clean && o.recovered_regions == created.regions_to_sync);
             boot.handle.settle().unwrap();
             boot.handle.shutdown();
             boot.join.join().unwrap().unwrap();

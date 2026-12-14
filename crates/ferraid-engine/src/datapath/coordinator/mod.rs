@@ -17,7 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_core::array::{ArrayCore, OffArrayIntentErrorPolicy};
+use ferraid_core::array::{ArrayCore, ExternalIntentErrorPolicy};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole};
@@ -165,10 +165,10 @@ pub(crate) struct CoordState {
     pub(crate) parity_cover: u64,
     pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,
-    pub(crate) offarray_meta_dir: Option<PathBuf>,
+    pub(crate) intent_log_dir: Option<PathBuf>,
     pub(crate) clean_flag_only: bool,
     #[allow(dead_code)]
-    offarray_policy: OffArrayIntentErrorPolicy,
+    external_intent_policy: ExternalIntentErrorPolicy,
     pub(crate) symlink_base_dir: Option<PathBuf>,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
@@ -368,10 +368,10 @@ fn run(
         boot.meta_paths,
         boot.dev_inodes,
         boot.config_redundancy_warning,
-        boot.offarray_meta_dir.clone(),
+        boot.intent_log_dir.clone(),
         Some(Arc::clone(&doorbell)),
     ));
-    config.set_offarray_intent_inodes(boot.offarray_intent_inodes);
+    config.set_external_intent_inodes(boot.external_intent_inodes);
     config.attach_telemetry(Rc::clone(&dev_telemetry));
 
     let checkpoint_bytes = opts
@@ -432,9 +432,9 @@ fn run(
         parity_cover: boot.parity_cover,
         scrub_total_granules: boot.scrub_total_granules,
         read_only,
-        offarray_meta_dir: boot.offarray_meta_dir,
+        intent_log_dir: boot.intent_log_dir,
         clean_flag_only: boot.clean_flag_only,
-        offarray_policy: boot.offarray_policy,
+        external_intent_policy: boot.external_intent_policy,
         symlink_base_dir: opts.symlink_base_dir,
         rebuild_checkpoint_bytes: checkpoint_bytes,
         rebuild_checkpoint_interval: checkpoint_interval,

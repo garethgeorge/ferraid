@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use ferraid_core::array::OffArrayIntentErrorPolicy;
+use ferraid_core::array::ExternalIntentErrorPolicy;
 
 use ferraid_engine::control::pool_service::{
     self, PoolService, PoolServiceConfig, RecoveryProgressTick,
@@ -27,7 +27,7 @@ pub struct ServeCmdArgs {
     pub allow_cloned_disk: bool,
     pub clean_flag_only: bool,
     pub config_mirror_on_data: Option<PathBuf>,
-    pub offarray_policy: OffArrayIntentErrorPolicy,
+    pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
 impl From<ServeCmdArgs> for PoolServiceConfig {
@@ -47,7 +47,7 @@ impl From<ServeCmdArgs> for PoolServiceConfig {
             allow_cloned_disk: a.allow_cloned_disk,
             clean_flag_only: a.clean_flag_only,
             config_mirror_on_data: a.config_mirror_on_data,
-            offarray_policy: a.offarray_policy,
+            external_intent_policy: a.external_intent_policy,
         }
     }
 }

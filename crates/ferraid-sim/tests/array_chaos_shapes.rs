@@ -33,7 +33,7 @@ use ferraid_core::intent::{
 };
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme, ReplacementMeta,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
@@ -331,9 +331,9 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     }
     assert_eq!(device_len_required(REGION_COUNT), 6 * PAGE);
 
-    // Custom sim tail reserve with 7-page intent window (28 KiB >= 24 KiB needed).
+    // Custom sim Partition 2 with 7-page intent window (28 KiB >= 24 KiB needed).
+    const WIDE_PART2_BYTES: u64 = 40 * 1024;
     let wide_meta = MetaParams {
-        reserve_bytes: 40 * 1024,
         config_slot_bytes: PAGE,
     };
 
@@ -352,9 +352,9 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     let pc = pcover(&data_lens, GRANULE);
     assert_eq!(pc, FULL_LEN);
 
-    let parity_len = FULL_LEN + wide_meta.reserve_bytes;
-    let pgeom = MetaGeometry::parity(parity_len, REGION, wide_meta).expect("wide parity geom");
-    assert_eq!(pgeom.usable(), FULL_LEN);
+    let parity_len = FULL_LEN + WIDE_PART2_BYTES;
+    let pgeom = MetaGeometry::dedicated_partition(WIDE_PART2_BYTES, FULL_LEN, REGION, wide_meta)
+        .expect("wide parity geom");
     assert!(pgeom.intent_window_len() >= device_len_required(REGION_COUNT));
 
     let mut ex = SimExecutor::from_seed(SEED);
@@ -378,18 +378,22 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         for pdev in parity {
             let pdev_cl = pdev.clone();
             let log = if fresh {
-                let win = pgeom.intent_window(pdev_cl).unwrap();
+                let win = WindowedDev::new(pdev_cl, FULL_LEN, pgeom.intent_window_len()).unwrap();
                 drive(ex, async move {
                     IntentLog::create(win, IntentParams::new(UUID, REGION, REGION_COUNT)).await
                 })
                 .expect("create multi-page intent")
             } else {
                 drive(ex, async move {
-                    let win1 = pgeom.intent_window(pdev_cl.clone()).unwrap();
+                    let win1 =
+                        WindowedDev::new(pdev_cl.clone(), FULL_LEN, pgeom.intent_window_len())
+                            .unwrap();
                     match IntentLog::open(win1).await {
                         Ok(l) => Ok(l),
                         Err(IntentError::NoValidHeader) => {
-                            let win2 = pgeom.intent_window(pdev_cl).unwrap();
+                            let win2 =
+                                WindowedDev::new(pdev_cl, FULL_LEN, pgeom.intent_window_len())
+                                    .unwrap();
                             let l = IntentLog::create(
                                 win2,
                                 IntentParams::new(UUID, REGION, REGION_COUNT),
@@ -413,7 +417,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             .collect();
         let p_wins = parity
             .iter()
-            .map(|p| pgeom.parity_data(p.clone()).unwrap())
+            .map(|p| WindowedDev::new(p.clone(), 0, FULL_LEN).unwrap())
             .collect();
         ArrayCore::new(layout, d_wins, p_wins, intents).expect("wide ArrayCore::new")
     };
@@ -926,13 +930,19 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 // 4. Simulated Coordinator State-Machine Race Harness on `SimExecutor`
 // ============================================================================
 
-/// Tail reserve for the coordinator race harness: holds anchor (1p) + config A/B
-/// (2 x 2p = 4p) + intent window (4p) = 9 pages (36 KiB) on EVERY disk.
+/// Dedicated Partition 2 size for the coordinator race harness: holds anchor
+/// (1p) + config A/B (2 x 2p = 4p) + intent window (4p) = 9 pages (36 KiB) on
+/// EVERY disk (data + parity).
+const COORD_PART2_BYTES: u64 = 9 * PAGE;
+
 fn coord_meta_params() -> MetaParams {
     MetaParams {
-        reserve_bytes: 9 * PAGE,
         config_slot_bytes: 2 * PAGE,
     }
+}
+
+fn coord_part2_win(dev: &SimDev, usable_len: u64) -> Wdev {
+    WindowedDev::new(dev.clone(), usable_len, COORD_PART2_BYTES).unwrap()
 }
 
 fn coord_guid(seed: u64, tag: u8, idx: u8) -> Guid {
@@ -943,23 +953,23 @@ fn coord_guid(seed: u64, tag: u8, idx: u8) -> Guid {
     Guid(b)
 }
 
-/// RefCell-await-safe `CoordinatorConfig` storing `Rc<ConfigMirror<SimDev>>` behind
+/// RefCell-await-safe `CoordinatorConfig` storing `Rc<ConfigMirror<Wdev>>` behind
 /// an `AsyncMutex` (simulating `ferraidd`'s `ConfigManager` + `reconcile_failed_members`),
 /// so no `RefCell` borrow is ever held across an `.await`.
 struct CoordinatorConfig {
     lock: AsyncMutex,
-    mirror: RefCell<Rc<ConfigMirror<SimDev>>>,
+    mirror: RefCell<Rc<ConfigMirror<Wdev>>>,
     fanout_guids: RefCell<Vec<Guid>>,
-    all_disks: RefCell<Vec<(Guid, SimDev, MetaGeometry)>>,
+    all_disks: RefCell<Vec<(Guid, SimDev, u64, MetaGeometry)>>,
     commits: Cell<u64>,
 }
 
 impl CoordinatorConfig {
     fn new(
-        mirror: ConfigMirror<SimDev>,
-        initial_disks: Vec<(Guid, SimDev, MetaGeometry)>,
+        mirror: ConfigMirror<Wdev>,
+        initial_disks: Vec<(Guid, SimDev, u64, MetaGeometry)>,
     ) -> Rc<Self> {
-        let guids: Vec<Guid> = initial_disks.iter().map(|(g, _, _)| *g).collect();
+        let guids: Vec<Guid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
         Rc::new(Self {
             lock: AsyncMutex::new(),
             mirror: RefCell::new(Rc::new(mirror)),
@@ -1018,6 +1028,7 @@ impl CoordinatorConfig {
         &self,
         new_guid: Guid,
         new_dev: SimDev,
+        new_usable: u64,
         new_geom: MetaGeometry,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
@@ -1025,16 +1036,16 @@ impl CoordinatorConfig {
             let _guard = self.lock.lock().await;
             self.all_disks
                 .borrow_mut()
-                .push((new_guid, new_dev.clone(), new_geom));
+                .push((new_guid, new_dev.clone(), new_usable, new_geom));
             let mut guids = self.fanout_guids.borrow_mut();
             guids.push(new_guid);
-            let live_set: Vec<(SimDev, MetaGeometry)> = {
+            let live_set: Vec<(Wdev, MetaGeometry)> = {
                 let all = self.all_disks.borrow();
                 guids
                     .iter()
                     .map(|g| {
-                        let (_, d, gm) = all.iter().find(|(ag, _, _)| ag == g).unwrap();
-                        (d.clone(), *gm)
+                        let (_, d, ulen, gm) = all.iter().find(|(ag, _, _, _)| ag == g).unwrap();
+                        (coord_part2_win(d, *ulen), *gm)
                     })
                     .collect()
             };
@@ -1103,58 +1114,71 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
         let mut ex = SimExecutor::from_seed(seed);
 
-        // Build raw disks with tail metadata reserve on EVERY disk (data + parity).
+        // Build raw disks with symmetric Partition 2 metadata on EVERY disk (data + parity).
         let mut raw_data: Vec<SimDev> = Vec::with_capacity(n_data);
         let mut data_geoms: Vec<MetaGeometry> = Vec::with_capacity(n_data);
         for (i, &ulen) in data_usable_lens.iter().enumerate() {
-            let dev_len = ulen + mp.reserve_bytes;
-            let g = MetaGeometry::data(dev_len, mp.reserve_bytes, mp.config_slot_bytes).unwrap();
-            assert_eq!(g.usable(), ulen);
+            let dev_len = ulen + COORD_PART2_BYTES;
+            let g = MetaGeometry::dedicated_data_partition(COORD_PART2_BYTES, mp).unwrap();
             raw_data.push(SimDev::new(dev_len, substream(seed, &format!("cd{i}"))));
             data_geoms.push(g);
         }
         let mut raw_parity: Vec<SimDev> = Vec::with_capacity(N_PARITY as usize);
         let mut parity_geoms: Vec<MetaGeometry> = Vec::with_capacity(N_PARITY as usize);
         for j in 0..N_PARITY as usize {
-            let dev_len = pc + mp.reserve_bytes;
-            let g = MetaGeometry::parity(dev_len, REGION, mp).unwrap();
-            assert_eq!(g.usable(), pc);
+            let dev_len = pc + COORD_PART2_BYTES;
+            let g = MetaGeometry::dedicated_partition(COORD_PART2_BYTES, pc, REGION, mp).unwrap();
             raw_parity.push(SimDev::new(dev_len, substream(seed, &format!("cp{j}"))));
             parity_geoms.push(g);
         }
 
-        // Format initial ArrayMeta + ConfigMirror across all N + P disks.
+        // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 windows.
         let mut members = Vec::with_capacity(n_data + N_PARITY as usize);
         let mut slot_guids_map: BTreeMap<DiskRef, Guid> = BTreeMap::new();
-        let mut init_disk_entries: Vec<(Guid, SimDev, MetaGeometry)> = Vec::new();
+        let mut init_disk_entries: Vec<(Guid, SimDev, u64, MetaGeometry)> = Vec::new();
         for i in 0..n_data {
             let guid = coord_guid(seed, 0xD0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
-            members.push(MemberMeta::legacy_tail(
+            members.push(MemberMeta {
                 guid,
-                format!("d{i}"),
-                MemberRole::Data,
-                MemberState::Ok,
+                name: format!("d{i}"),
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                usable_bytes: data_usable_lens[i],
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(data_geoms[i]),
+                identity: None,
+            });
+            init_disk_entries.push((
+                guid,
+                raw_data[i].clone(),
+                data_usable_lens[i],
                 data_geoms[i],
             ));
-            init_disk_entries.push((guid, raw_data[i].clone(), data_geoms[i]));
         }
         for j in 0..N_PARITY as usize {
             let guid = coord_guid(seed, 0xE0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
-            members.push(MemberMeta::legacy_tail(
+            members.push(MemberMeta {
                 guid,
-                format!("p{j}"),
-                MemberRole::Parity,
-                MemberState::Ok,
-                parity_geoms[j],
-            ));
-            init_disk_entries.push((guid, raw_parity[j].clone(), parity_geoms[j]));
+                name: format!("p{j}"),
+                role: MemberRole::Parity,
+                state: MemberState::Ok,
+                usable_bytes: pc,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(parity_geoms[j]),
+                identity: None,
+            });
+            init_disk_entries.push((guid, raw_parity[j].clone(), pc, parity_geoms[j]));
         }
 
         let init_meta = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V1,
-            metadata_mode: MetadataMode::TailAll,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid,
             array_name: format!("race-pool-{seed}"),
@@ -1164,20 +1188,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             replacements: vec![],
             lineage: vec![],
         };
-        let fmt_pairs: Vec<(SimDev, MetaGeometry)> = init_disk_entries
+        let fmt_pairs: Vec<(Wdev, MetaGeometry)> = init_disk_entries
             .iter()
-            .map(|(_, d, g)| (d.clone(), *g))
+            .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
             .collect();
         let mirror = drive(&mut ex, ConfigMirror::format(fmt_pairs, init_meta))
             .expect("coord format config");
         let cfg = CoordinatorConfig::new(mirror, init_disk_entries);
 
-        // Format intent logs on parity disks & construct ArrayCore over usable prefixes.
+        // Format intent logs on parity Partition 2 windows & construct ArrayCore over usable prefixes.
         let mut intents = Vec::with_capacity(N_PARITY as usize);
         for j in 0..N_PARITY as usize {
-            let win = parity_geoms[j]
-                .intent_window(raw_parity[j].clone())
-                .unwrap();
+            let win = WindowedDev::new(
+                raw_parity[j].clone(),
+                pc,
+                parity_geoms[j].intent_window_len(),
+            )
+            .unwrap();
             let rc = pc.div_ceil(REGION);
             let log = drive(&mut ex, async move {
                 IntentLog::create(win, IntentParams::new(uuid, REGION, rc)).await
@@ -1188,13 +1215,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, N_PARITY).unwrap();
         let data_wins: Vec<Wdev> = raw_data
             .iter()
-            .zip(&data_geoms)
-            .map(|(d, g)| WindowedDev::new(d.clone(), 0, g.usable()).unwrap())
+            .zip(&data_usable_lens)
+            .map(|(d, &ulen)| WindowedDev::new(d.clone(), 0, ulen).unwrap())
             .collect();
         let parity_wins: Vec<Wdev> = raw_parity
             .iter()
-            .zip(&parity_geoms)
-            .map(|(p, g)| g.parity_data(p.clone()).unwrap())
+            .map(|p| WindowedDev::new(p.clone(), 0, pc).unwrap())
             .collect();
         let core = ArrayCore::new(layout, data_wins, parity_wins, intents).expect("coord core");
 
@@ -1345,17 +1371,18 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 // 2. Prepare spare #1, record `ReplacementMeta` under `AsyncMutex`, start rebuild!
                 let spare1_guid = coord_guid(seed, 0xF1, 1);
-                let (spare1, spare1_geom) = match first_target {
+                let (spare1, spare1_usable, spare1_geom) = match first_target {
                     DiskRef::Data(i) => {
                         let d = SimDev::new(
-                            dl[i as usize] + mp.reserve_bytes,
+                            dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare1"),
                         );
-                        (d, dg[i as usize])
+                        (d, dl[i as usize], dg[i as usize])
                     }
                     DiskRef::Parity(j) => {
-                        let d = SimDev::new(pc + mp.reserve_bytes, substream(seed, "coord-spare1"));
-                        (d, pg[j as usize])
+                        let d =
+                            SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare1"));
+                        (d, pc, pg[j as usize])
                     }
                 };
                 let old_guid = sg.borrow()[&first_target];
@@ -1377,19 +1404,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 match first_target {
                     DiskRef::Data(i) => {
-                        let win =
-                            WindowedDev::new(spare1.clone(), 0, spare1_geom.usable()).unwrap();
+                        let win = WindowedDev::new(spare1.clone(), 0, spare1_usable).unwrap();
                         c.replace_disk(first_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare1.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = spare1_geom.intent_window(spare1.clone()).unwrap();
+                        let iwin = WindowedDev::new(
+                            spare1.clone(),
+                            spare1_usable,
+                            spare1_geom.intent_window_len(),
+                        )
+                        .unwrap();
                         let rc = pc.div_ceil(REGION);
                         let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
                             .await
                             .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = spare1_geom.parity_data(spare1.clone()).unwrap();
+                        let pwin = WindowedDev::new(spare1.clone(), 0, spare1_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare1.clone();
                     }
@@ -1433,34 +1464,40 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 // Replace `first_target` with spare #2 and drive rebuild to completion!
                 let spare2_guid = coord_guid(seed, 0xF2, 2);
-                let (spare2, spare2_geom) = match first_target {
+                let (spare2, spare2_usable, spare2_geom) = match first_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
-                            dl[i as usize] + mp.reserve_bytes,
+                            dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare2"),
                         ),
+                        dl[i as usize],
                         dg[i as usize],
                     ),
                     DiskRef::Parity(j) => (
-                        SimDev::new(pc + mp.reserve_bytes, substream(seed, "coord-spare2")),
+                        SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare2")),
+                        pc,
                         pg[j as usize],
                     ),
                 };
                 match first_target {
                     DiskRef::Data(i) => {
-                        let win =
-                            WindowedDev::new(spare2.clone(), 0, spare2_geom.usable()).unwrap();
+                        let win = WindowedDev::new(spare2.clone(), 0, spare2_usable).unwrap();
                         c.replace_disk(first_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare2.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = spare2_geom.intent_window(spare2.clone()).unwrap();
+                        let iwin = WindowedDev::new(
+                            spare2.clone(),
+                            spare2_usable,
+                            spare2_geom.intent_window_len(),
+                        )
+                        .unwrap();
                         let rc = pc.div_ceil(REGION);
                         let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
                             .await
                             .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = spare2_geom.parity_data(spare2.clone()).unwrap();
+                        let pwin = WindowedDev::new(spare2.clone(), 0, spare2_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare2.clone();
                     }
@@ -1475,7 +1512,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 // Atomic completion commit: attach spare #2 to ConfigMirror fan-out & swap GUID!
                 cfg_c
-                    .add_peer_and_commit(spare2_guid, spare2, spare2_geom, |meta| {
+                    .add_peer_and_commit(spare2_guid, spare2, spare2_usable, spare2_geom, |meta| {
                         if let Some(mm) = meta.members.iter_mut().find(|m| m.guid == old_guid) {
                             mm.guid = spare2_guid;
                             mm.state = MemberState::Ok;
@@ -1489,34 +1526,40 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 // Replace & rebuild `second_target` with spare #3 as well!
                 let spare3_guid = coord_guid(seed, 0xF3, 3);
                 let old2_guid = sg.borrow()[&second_target];
-                let (spare3, spare3_geom) = match second_target {
+                let (spare3, spare3_usable, spare3_geom) = match second_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
-                            dl[i as usize] + mp.reserve_bytes,
+                            dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare3"),
                         ),
+                        dl[i as usize],
                         dg[i as usize],
                     ),
                     DiskRef::Parity(j) => (
-                        SimDev::new(pc + mp.reserve_bytes, substream(seed, "coord-spare3")),
+                        SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare3")),
+                        pc,
                         pg[j as usize],
                     ),
                 };
                 match second_target {
                     DiskRef::Data(i) => {
-                        let win =
-                            WindowedDev::new(spare3.clone(), 0, spare3_geom.usable()).unwrap();
+                        let win = WindowedDev::new(spare3.clone(), 0, spare3_usable).unwrap();
                         c.replace_disk(second_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare3.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = spare3_geom.intent_window(spare3.clone()).unwrap();
+                        let iwin = WindowedDev::new(
+                            spare3.clone(),
+                            spare3_usable,
+                            spare3_geom.intent_window_len(),
+                        )
+                        .unwrap();
                         let rc = pc.div_ceil(REGION);
                         let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
                             .await
                             .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = spare3_geom.parity_data(spare3.clone()).unwrap();
+                        let pwin = WindowedDev::new(spare3.clone(), 0, spare3_usable).unwrap();
                         c.replace_disk(second_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare3.clone();
                     }
@@ -1529,7 +1572,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 }
                 cfg_c
-                    .add_peer_and_commit(spare3_guid, spare3, spare3_geom, |meta| {
+                    .add_peer_and_commit(spare3_guid, spare3, spare3_usable, spare3_geom, |meta| {
                         if let Some(mm) = meta.members.iter_mut().find(|m| m.guid == old2_guid) {
                             mm.guid = spare3_guid;
                             mm.state = MemberState::Ok;
@@ -1567,12 +1610,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             assert!(core.health().iter().all(|&(_, h)| h == DiskHealth::Healthy));
 
             // Audit config agreement across ALL non-dead disks (no divergence!).
-            let surviving_cfg_disks: Vec<(SimDev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, g)| (d.clone(), *g))
+                .filter(|(_, d, _, _)| !d.is_dead())
+                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let agreed = drive(&mut ex, async move {
                 ConfigMirror::read_agree(surviving_cfg_disks, Some(&array_guid)).await
@@ -1584,10 +1627,6 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             // Audit data shadow & full RS parity on live disks!
             let ld = live_data.borrow().clone();
             let lp = live_parity.borrow().clone();
-            // Note: `check_parity` uses `[0, pcover)` of each disk's durable snapshot,
-            // which matches our `usable()` prefix `[0, ulen)`!
-            // Build temporary views trimmed to usable lengths? Actually `data_devs` have
-            // tail metadata at `[ulen, ulen + reserve)`, so check parity only up to `ulen`!
             check_usable_parity(&ld, &lp, &data_usable_lens, N_PARITY, GRANULE, None)
                 .unwrap_or_else(|e| panic!("seed {seed}: post-settle parity error: {e}"));
             {
@@ -1623,12 +1662,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             }
 
             // 1. Reboot config assembly across all non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(SimDev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, g)| (d.clone(), *g))
+                .filter(|(_, d, _, _)| !d.is_dead())
+                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
                 ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
@@ -1643,11 +1682,13 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let pg_j = parity_geoms[j];
                 let rc = pc.div_ceil(REGION);
                 let log = drive(&mut ex, async move {
-                    let win1 = pg_j.intent_window(pdev_cl.clone()).unwrap();
+                    let win1 =
+                        WindowedDev::new(pdev_cl.clone(), pc, pg_j.intent_window_len()).unwrap();
                     match IntentLog::open(win1).await {
                         Ok(l) => Ok(l),
                         Err(IntentError::NoValidHeader) => {
-                            let win2 = pg_j.intent_window(pdev_cl).unwrap();
+                            let win2 =
+                                WindowedDev::new(pdev_cl, pc, pg_j.intent_window_len()).unwrap();
                             let l = IntentLog::create(win2, IntentParams::new(uuid, REGION, rc))
                                 .await?;
                             l.mark_dirty(0..rc).await?;
@@ -1662,12 +1703,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             let reopened_core = ArrayCore::new(
                 layout,
                 ld.iter()
-                    .zip(&data_geoms)
-                    .map(|(d, g)| WindowedDev::new(d.clone(), 0, g.usable()).unwrap())
+                    .zip(&data_usable_lens)
+                    .map(|(d, &ulen)| WindowedDev::new(d.clone(), 0, ulen).unwrap())
                     .collect(),
                 lp.iter()
-                    .zip(&parity_geoms)
-                    .map(|(p, g)| g.parity_data(p.clone()).unwrap())
+                    .map(|p| WindowedDev::new(p.clone(), 0, pc).unwrap())
                     .collect(),
                 reopened_intents,
             )
@@ -1715,7 +1755,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             let mut lp = live_parity.borrow().clone();
             drop(core);
 
-            for (_, d, _) in cfg.all_disks.borrow().iter() {
+            for (_, d, _, _) in cfg.all_disks.borrow().iter() {
                 if !d.is_dead() {
                     d.power_cut();
                 }
@@ -1727,12 +1767,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             }
 
             // 1. Config assembly across ALL non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(SimDev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, g)| (d.clone(), *g))
+                .filter(|(_, d, _, _)| !d.is_dead())
+                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
                 ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
@@ -1762,8 +1802,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     );
                     d_wins.push(WindowedDev::new(standin, 0, data_usable_lens[i]).unwrap());
                 } else {
-                    d_wins
-                        .push(WindowedDev::new(ld[i].clone(), 0, data_geoms[i].usable()).unwrap());
+                    d_wins.push(WindowedDev::new(ld[i].clone(), 0, data_usable_lens[i]).unwrap());
                 }
             }
 
@@ -1787,11 +1826,13 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     let pg_j = parity_geoms[j];
                     let rc = pc.div_ceil(REGION);
                     let log = drive(&mut ex, async move {
-                        let win1 = pg_j.intent_window(pdev_cl.clone()).unwrap();
+                        let win1 = WindowedDev::new(pdev_cl.clone(), pc, pg_j.intent_window_len())
+                            .unwrap();
                         match IntentLog::open(win1).await {
                             Ok(l) => Ok(l),
                             Err(IntentError::NoValidHeader) => {
-                                let win2 = pg_j.intent_window(pdev_cl).unwrap();
+                                let win2 = WindowedDev::new(pdev_cl, pc, pg_j.intent_window_len())
+                                    .unwrap();
                                 let l =
                                     IntentLog::create(win2, IntentParams::new(uuid, REGION, rc))
                                         .await?;
@@ -1802,7 +1843,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         }
                     })
                     .expect("reopen healthy parity intent");
-                    p_wins.push(pg_j.parity_data(lp[j].clone()).unwrap());
+                    p_wins.push(WindowedDev::new(lp[j].clone(), 0, pc).unwrap());
                     p_intents.push(Some(log));
                 }
             }
@@ -1831,31 +1872,32 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 match dref {
                     DiskRef::Data(i) => {
                         let sp = SimDev::new(
-                            data_usable_lens[i as usize] + mp.reserve_bytes,
+                            data_usable_lens[i as usize] + COORD_PART2_BYTES,
                             substream(seed, &format!("post-crash-sp-d{i}-{r_idx}")),
                         );
-                        let win = WindowedDev::new(sp.clone(), 0, data_geoms[i as usize].usable())
-                            .unwrap();
+                        let win =
+                            WindowedDev::new(sp.clone(), 0, data_usable_lens[i as usize]).unwrap();
                         reopened_core.replace_disk(dref, win, None).unwrap();
                         ld[i as usize] = sp;
                     }
                     DiskRef::Parity(j) => {
                         let sp = SimDev::new(
-                            pc + mp.reserve_bytes,
+                            pc + COORD_PART2_BYTES,
                             substream(seed, &format!("post-crash-sp-p{j}-{r_idx}")),
                         );
                         let sp_cl = sp.clone();
                         let pg_j = parity_geoms[j as usize];
                         let rc = pc.div_ceil(REGION);
                         let ilog = drive(&mut ex, async move {
-                            let iwin = pg_j.intent_window(sp_cl).unwrap();
+                            let iwin =
+                                WindowedDev::new(sp_cl, pc, pg_j.intent_window_len()).unwrap();
                             let l = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
                                 .await
                                 .unwrap();
                             l.mark_dirty(0..rc).await.unwrap();
                             l
                         });
-                        let pwin = pg_j.parity_data(sp.clone()).unwrap();
+                        let pwin = WindowedDev::new(sp.clone(), 0, pc).unwrap();
                         reopened_core.replace_disk(dref, pwin, Some(ilog)).unwrap();
                         lp[j as usize] = sp;
                     }

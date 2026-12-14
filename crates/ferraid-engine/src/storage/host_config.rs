@@ -32,7 +32,7 @@ use ferraid_core::blockdev::DevError;
 use ferraid_core::config_store::{
     CommitPhase, ConfigEnvelope, HostConfigStore, canonical_meta_hash,
 };
-use ferraid_core::meta::Guid;
+use ferraid_core::meta::{Guid, MetadataMode};
 
 use crate::offload::{OffloadError, OffloadPool};
 
@@ -51,11 +51,12 @@ pub const TENTATIVE_FILENAME: &str = "config.tentative.json";
 /// Host-local secondary mirror target list inside a pool directory.
 pub const MIRRORS_CONF_FILENAME: &str = "mirrors.conf";
 
-/// Durable clean-shutdown state file for `OffArray --clean-flag-only` mode.
+/// Durable clean-shutdown state file for `--no-intent-bitmap` (`clean_flag_only`) mode.
 pub const CLEAN_STATE_FILENAME: &str = "clean_state.json";
 
 /// Optional pointer file inside `<pool_dir>` naming an operator-configured
-/// `--meta-dir` for `OffArray` intent logs / `clean_state.json`.
+/// `--intent-log-dir` for external intent logs / `clean_state.json` (supported
+/// uniformly in both [`MetadataMode::Gpt`] and [`MetadataMode::External`]).
 pub const META_DIR_LINK_FILENAME: &str = "meta_dir.link";
 
 /// Environment variable overriding the `/var/lib/ferraid` base directory
@@ -78,8 +79,8 @@ const FILE_MODE: u32 = 0o640;
 /// Maximum scratch buffer size for `getgrnam_r` `ERANGE` retries (1 MiB).
 const MAX_GETGRNAM_BUF: usize = 1 << 20;
 
-/// Durable clean-shutdown flag persisted in `clean_state.json` for
-/// `MetadataMode::OffArray` pools running with `--clean-flag-only`.
+/// Durable clean-shutdown flag persisted in `clean_state.json` for pools
+/// running with `--no-intent-bitmap` (`clean_flag_only`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CleanState {
     pub seqno: u64,
@@ -648,8 +649,8 @@ impl Drop for ReleaseHookGuard {
 
 impl PosixHostConfigStore {
     /// Construct a disabled no-op host store (`is_enabled() == false`) so
-    /// legacy `TailAll` pools share the exact monomorphized
-    /// `ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>` type with
+    /// foreign read-only probes share the exact monomorphized
+    /// `ConfigMirror<WindowedDev<D>, PosixHostConfigStore>` type with
     /// zero `dyn Trait`.
     pub fn disabled() -> Self {
         Self {
@@ -826,22 +827,22 @@ impl PosixHostConfigStore {
         }
     }
 
-    /// Check secondary-mirror redundancy for `MetadataMode::OffArray` pools:
-    /// emits an actionable `SingleOffArrayCopy` warning if 0 secondary mirror
+    /// Check secondary-mirror redundancy for [`MetadataMode::External`] pools:
+    /// emits an actionable `SingleConfigCopy` warning if 0 secondary mirror
     /// targets are configured or reachable.
     ///
     /// When an [`OffloadPool`] is attached, this method never performs
     /// synchronous filesystem probes on secondary mirror paths; it reports
     /// from the shared [`MirrorReport`] populated by the background worker.
-    pub fn check_offarray_redundancy(&self) -> Option<String> {
+    pub fn check_external_redundancy(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
         if self.secondary_mirrors.is_empty() {
             return Some(
-                "SingleOffArrayCopy: OffArray pool config has no secondary mirror targets \
+                "SingleConfigCopy: External pool config has no secondary mirror targets \
                  configured (only 1 copy exists on the host); configure a backup mirror via \
-                 --config-mirror <path> or mirrors.conf"
+                 --config-backup <path> or mirrors.conf"
                     .to_string(),
             );
         }
@@ -849,9 +850,9 @@ impl PosixHostConfigStore {
         if report.configured > 0 {
             if report.reachable == 0 {
                 return Some(format!(
-                    "SingleOffArrayCopy: 0 of {} configured secondary config mirror target(s) \
+                    "SingleConfigCopy: 0 of {} configured secondary config mirror target(s) \
                      were reachable on the last commit; check target availability or add another \
-                     mirror via --config-mirror <path>",
+                     mirror via --config-backup <path>",
                     report.configured
                 ));
             }
@@ -867,9 +868,9 @@ impl PosixHostConfigStore {
             .count();
         if reachable == 0 {
             return Some(format!(
-                "SingleOffArrayCopy: 0 of {} configured secondary config mirror target(s) \
+                "SingleConfigCopy: 0 of {} configured secondary config mirror target(s) \
                  are currently reachable; ensure a mirror target is mounted or add one via \
-                 --config-mirror <path>",
+                 --config-backup <path>",
                 self.secondary_mirrors.len()
             ));
         }
@@ -1140,29 +1141,76 @@ pub fn store_for_pool(
     Ok(store)
 }
 
-/// Resolve the `OffArray` metadata directory for intent files and
+/// Read `<pool_dir>/meta_dir.link` if present and non-empty (supported
+/// uniformly in both [`MetadataMode::Gpt`] and [`MetadataMode::External`]).
+pub fn read_meta_dir_link(pool_dir: &Path) -> Result<Option<PathBuf>> {
+    let link_file = pool_dir.join(META_DIR_LINK_FILENAME);
+    match fs::read_to_string(&link_file) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(trimmed)))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", link_file.display())),
+    }
+}
+
+/// Atomically persist `<pool_dir>/meta_dir.link` naming an operator-configured
+/// `--intent-log-dir` (uniformly for both [`MetadataMode::Gpt`] and
+/// [`MetadataMode::External`]).
+pub fn write_meta_dir_link(pool_dir: &Path, meta_dir: &Path) -> Result<()> {
+    ensure_dir_mode(pool_dir, DIR_MODE)
+        .with_context(|| format!("create pool dir {}", pool_dir.display()))?;
+    let s = meta_dir.to_str().ok_or_else(|| {
+        anyhow::anyhow!("intent-log-dir is not valid UTF-8: {}", meta_dir.display())
+    })?;
+    let trimmed = s.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r'),
+        "invalid intent-log-dir path: {s:?}"
+    );
+    let content = format!("{trimmed}\n");
+    atomic_write_in_dir(pool_dir, META_DIR_LINK_FILENAME, content.as_bytes())
+        .with_context(|| format!("write {}", pool_dir.join(META_DIR_LINK_FILENAME).display()))
+}
+
+/// Resolve the external intent-log directory for `mode`:
+/// - `override_meta_dir` (`Some`) -> `Some(override)` in BOTH `Gpt` and `External`
+/// - `<pool_dir>/meta_dir.link` (`Some`) -> `Some(linked)` in BOTH `Gpt` and `External`
+/// - Otherwise: `None` in `MetadataMode::Gpt` (intent logs live on Parity Partition 2),
+///   `Some(pool_dir)` in `MetadataMode::External`.
+pub fn resolve_intent_log_dir(
+    mode: MetadataMode,
+    pool_dir: &Path,
+    override_meta_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    if let Some(dir) = override_meta_dir {
+        return Ok(Some(dir.to_path_buf()));
+    }
+    if let Some(linked) = read_meta_dir_link(pool_dir)? {
+        return Ok(Some(linked));
+    }
+    match mode {
+        MetadataMode::Gpt => Ok(None),
+        MetadataMode::External => Ok(Some(pool_dir.to_path_buf())),
+    }
+}
+
+/// Resolve the external metadata directory for intent files and
 /// `clean_state.json`: `override_meta_dir` -> `<pool_dir>/meta_dir.link` ->
 /// `pool_dir`.
-pub fn resolve_offarray_meta_dir(
+pub fn resolve_external_meta_dir(
     pool_dir: &Path,
     override_meta_dir: Option<&Path>,
 ) -> Result<PathBuf> {
     if let Some(dir) = override_meta_dir {
         return Ok(dir.to_path_buf());
     }
-    let link_file = pool_dir.join(META_DIR_LINK_FILENAME);
-    match fs::read_to_string(&link_file) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(pool_dir.to_path_buf())
-            } else {
-                Ok(PathBuf::from(trimmed))
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(pool_dir.to_path_buf()),
-        Err(e) => Err(e).with_context(|| format!("read {}", link_file.display())),
-    }
+    Ok(read_meta_dir_link(pool_dir)?.unwrap_or_else(|| pool_dir.to_path_buf()))
 }
 
 /// Read `<meta_dir>/clean_state.json` for `OffArray --clean-flag-only`.
@@ -1602,7 +1650,7 @@ mod tests {
     use ferraid_core::config_store::ConfigMirror;
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, Hash128, MemberMeta, MemberRole,
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Hash128, MemberMeta, MemberRole,
         MemberState, MetadataMode, ParityScheme,
     };
     use ferraid_core::meta_region::{MetaGeometry, MetaParams};
@@ -1644,14 +1692,14 @@ mod tests {
         let usable = 16 << 20;
         let region_size = 1 << 20;
         let params = MetaParams {
-            reserve_bytes: part2_len,
             config_slot_bytes: 16 << 10,
         };
+        let d_geom = MetaGeometry::dedicated_data_partition(part2_len, params).unwrap();
         let p_geom =
             MetaGeometry::dedicated_partition(part2_len, usable, region_size, params).unwrap();
         let meta = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V2,
-            metadata_mode: MetadataMode::ParityMeta,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid: pool_guid,
             array_name: pool_name.to_string(),
@@ -1667,7 +1715,7 @@ mod tests {
                     io_offset: 0,
                     slot: None,
                     parity_epoch: 0,
-                    tail_geom: None,
+                    tail_geom: Some(d_geom),
                     identity: Some(DataDiskIdentity {
                         dev_len_bytes: usable,
                         part_uuid: Some("11111111-1111-4111-8111-111111111111".into()),
@@ -1763,23 +1811,26 @@ mod tests {
     fn tentative_crash_and_discard_in_2pc() {
         let tmp = TmpDir::new("tentative");
         let pools_base = tmp.path.join("pools");
+        let d0_path = tmp.path.join("d0_meta.img");
         let p0_path = tmp.path.join("p0_meta.img");
         let part2_len = 256 << 10;
         let pool_guid = guid(2);
-        let (meta, geom) = make_v2_parity_meta(pool_guid, "alpha", part2_len);
+        let (meta, p_geom) = make_v2_parity_meta(pool_guid, "alpha", part2_len);
+        let d_geom = meta.members[0].tail_geom.unwrap();
 
-        let dev = FileDev::create_sized(&p0_path, part2_len).unwrap();
+        let d0_dev = FileDev::create_sized(&d0_path, part2_len).unwrap();
+        let p0_dev = FileDev::create_sized(&p0_path, part2_len).unwrap();
         let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid);
 
         let _mirror = smol::block_on(ConfigMirror::format_with_host(
-            vec![(dev.clone(), geom)],
+            vec![(d0_dev.clone(), d_geom), (p0_dev.clone(), p_geom)],
             store.clone(),
             meta.clone(),
         ))
         .unwrap();
 
         // Simulate a Phase-1 crash where host wrote config.tentative.json at seqno 2,
-        // while Committed(1) remains intact on both parity disk and host.
+        // while Committed(1) remains intact on all member Partition 2s and host.
         let committed1 = smol::block_on(store.read_committed()).unwrap().unwrap();
         let mut meta2 = meta;
         meta2.array_name = "alpha-aborted".into();
@@ -1802,7 +1853,7 @@ mod tests {
         // Assembly with all members of meta_1 present must discard Tentative(2)
         // and clean up config.tentative.json on roll_forward.
         let (reopened, report) = smol::block_on(ConfigMirror::assemble_with_host(
-            vec![(dev, geom)],
+            vec![(d0_dev, d_geom), (p0_dev, p_geom)],
             store.clone(),
             Some(&pool_guid),
             false,
@@ -2007,7 +2058,7 @@ mod tests {
         let store = PosixHostConfigStore::disabled();
         assert!(!store.is_enabled());
         assert!(!HostConfigStore::is_enabled(&store));
-        assert!(store.check_offarray_redundancy().is_none());
+        assert!(store.check_external_redundancy().is_none());
 
         let pool_guid = guid(21);
         let (meta, _) = make_v2_parity_meta(pool_guid, "disabled", 256 << 10);
@@ -2056,24 +2107,53 @@ mod tests {
             store_for_pool(Some(&pools_base), g, &[m1.clone(), m2.clone(), m2.clone()]).unwrap();
         assert_eq!(store.secondary_mirrors(), &[m1.clone(), m2.clone()]);
         assert!(
-            store.check_offarray_redundancy().is_none(),
-            "reachable mirrors must suppress SingleOffArrayCopy"
+            store.check_external_redundancy().is_none(),
+            "reachable mirrors must suppress SingleConfigCopy"
         );
 
-        // No secondary mirrors -> SingleOffArrayCopy warning.
+        // No secondary mirrors -> SingleConfigCopy warning.
         let lonely = store_for_pool(Some(&pools_base), guid(23), &[]).unwrap();
         let warn = lonely
-            .check_offarray_redundancy()
-            .expect("expected SingleOffArrayCopy warning");
-        assert!(warn.contains("SingleOffArrayCopy"), "got: {warn}");
+            .check_external_redundancy()
+            .expect("expected SingleConfigCopy warning");
+        assert!(warn.contains("SingleConfigCopy"), "got: {warn}");
 
-        // Only unreachable mirror -> SingleOffArrayCopy warning.
+        // Only unreachable mirror -> SingleConfigCopy warning.
         let unreach =
             store_for_pool(Some(&pools_base), guid(24), std::slice::from_ref(&missing)).unwrap();
         let warn2 = unreach
-            .check_offarray_redundancy()
-            .expect("expected SingleOffArrayCopy warning for unreachable mirror");
-        assert!(warn2.contains("SingleOffArrayCopy"), "got: {warn2}");
+            .check_external_redundancy()
+            .expect("expected SingleConfigCopy warning for unreachable mirror");
+        assert!(warn2.contains("SingleConfigCopy"), "got: {warn2}");
+
+        // meta_dir.link works uniformly for both Gpt and External modes.
+        let custom_intent = tmp.path.join("nvme_intent");
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::Gpt, &pool_dir, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, None).unwrap(),
+            Some(pool_dir.clone())
+        );
+        write_meta_dir_link(&pool_dir, &custom_intent).unwrap();
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::Gpt, &pool_dir, None).unwrap(),
+            Some(custom_intent.clone())
+        );
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, None).unwrap(),
+            Some(custom_intent.clone())
+        );
+        let override_dir = tmp.path.join("override_intent");
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::Gpt, &pool_dir, Some(&override_dir)).unwrap(),
+            Some(override_dir.clone())
+        );
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, Some(&override_dir)).unwrap(),
+            Some(override_dir)
+        );
     }
 
     #[test]
@@ -2114,11 +2194,11 @@ mod tests {
         fs::write(meta_dir.join(CLEAN_STATE_FILENAME), b"not json").unwrap();
         assert_eq!(read_clean_state(&meta_dir).unwrap(), None);
 
-        // resolve_offarray_meta_dir honors override -> meta_dir.link -> pool_dir.
+        // resolve_external_meta_dir honors override -> meta_dir.link -> pool_dir.
         let pool_dir = tmp.path.join("pool");
         fs::create_dir_all(&pool_dir).unwrap();
         assert_eq!(
-            resolve_offarray_meta_dir(&pool_dir, None).unwrap(),
+            resolve_external_meta_dir(&pool_dir, None).unwrap(),
             pool_dir
         );
         let linked = tmp.path.join("external_meta");
@@ -2127,10 +2207,10 @@ mod tests {
             format!("{}\n", linked.display()),
         )
         .unwrap();
-        assert_eq!(resolve_offarray_meta_dir(&pool_dir, None).unwrap(), linked);
+        assert_eq!(resolve_external_meta_dir(&pool_dir, None).unwrap(), linked);
         let explicit = tmp.path.join("override_meta");
         assert_eq!(
-            resolve_offarray_meta_dir(&pool_dir, Some(&explicit)).unwrap(),
+            resolve_external_meta_dir(&pool_dir, Some(&explicit)).unwrap(),
             explicit
         );
     }
@@ -2353,7 +2433,7 @@ mod tests {
         assert_eq!(report.failed.len(), 2);
         assert_eq!(report.failed[0].0, missing_dir);
         assert_eq!(report.failed[1].0, missing_file);
-        assert!(store.check_offarray_redundancy().is_none());
+        assert!(store.check_external_redundancy().is_none());
 
         let good_copy =
             read_verified_config_file(&good_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
@@ -2361,7 +2441,7 @@ mod tests {
         assert_eq!(good_copy, env1);
 
         // 2. All mirrors unreachable: primary commit still succeeds and
-        //    check_offarray_redundancy surfaces SingleOffArrayCopy from MirrorReport.
+        //    check_external_redundancy surfaces SingleConfigCopy from MirrorReport.
         let mut all_bad = store.clone();
         all_bad.set_secondary_mirrors(vec![missing_dir.clone(), missing_file.clone()]);
         let env2 = make_committed_env(pool_guid, 2, "unreach-2", env1.blob_hash);
@@ -2373,9 +2453,9 @@ mod tests {
         assert_eq!(bad_report.reachable, 0);
         assert_eq!(bad_report.failed.len(), 2);
         let warn = all_bad
-            .check_offarray_redundancy()
-            .expect("expected SingleOffArrayCopy warning when all mirrors fail");
-        assert!(warn.contains("SingleOffArrayCopy"), "got: {warn}");
+            .check_external_redundancy()
+            .expect("expected SingleConfigCopy warning when all mirrors fail");
+        assert!(warn.contains("SingleConfigCopy"), "got: {warn}");
 
         // 3. Stalled mirror hitting short mirror_ttl records timeout failure in
         //    MirrorReport without failing primary commit.

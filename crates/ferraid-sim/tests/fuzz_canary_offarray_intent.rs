@@ -1,12 +1,12 @@
 //! Harness validation: with the `canary-offarray-fail-parity-on-intent-eio`
 //! bug compiled in (`ParityDiskManager::classify_intent_result` erroneously
-//! calls `self.disk.record_io_error(e, true)` on `IntentLocation::OffArray`
+//! calls `self.disk.record_io_error(e, true)` on `IntentLocation::External`
 //! intent IO errors), injecting a fatal `EIO` on the host-side off-array intent
 //! device MUST falsely fail the healthy parity disk and get caught cleanly,
 //! proving our off-array intent resilience tests are genuinely falsifiable.
 #![cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
 
-use ferraid_core::array::{ArrayCore, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy};
+use ferraid_core::array::{ArrayCore, DiskHealth, ExternalIntentErrorPolicy, IntentLocation};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
@@ -20,7 +20,7 @@ const REGION: u64 = 64 * 1024;
 const DISK_LEN: u64 = 4 * REGION;
 const UUID: [u8; 16] = [0xCA; 16];
 
-fn run_seed(seed: u64, policy: OffArrayIntentErrorPolicy) -> Result<(), String> {
+fn run_seed(seed: u64, policy: ExternalIntentErrorPolicy) -> Result<(), String> {
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "offarray-canary");
 
@@ -40,7 +40,7 @@ fn run_seed(seed: u64, policy: OffArrayIntentErrorPolicy) -> Result<(), String> 
     };
 
     let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
-    core.set_parity_intent_location(0, IntentLocation::OffArray, policy);
+    core.set_parity_intent_location(0, IntentLocation::External, policy);
 
     // Inject a fatal write EIO on the off-array host intent device (not the parity HDD).
     intent_dev.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
@@ -68,8 +68,8 @@ fn run_seed(seed: u64, policy: OffArrayIntentErrorPolicy) -> Result<(), String> 
 #[test]
 fn canary_offarray_fail_parity_on_intent_eio_is_caught() {
     for policy in [
-        OffArrayIntentErrorPolicy::DegradeIntent,
-        OffArrayIntentErrorPolicy::FailClosed,
+        ExternalIntentErrorPolicy::DegradeIntent,
+        ExternalIntentErrorPolicy::FailClosed,
     ] {
         let mut caught = false;
         for k in 0..64u64 {

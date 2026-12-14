@@ -181,7 +181,7 @@ fn locate_offline_members(
         env.meta.array_name == pool || hex == q_lower || (is_prefix && hex.starts_with(&q_lower))
     });
     if let Some((_, ref env)) = host_match
-        && env.meta.metadata_mode == MetadataMode::OffArray
+        && env.meta.metadata_mode == MetadataMode::External
     {
         return Ok(Vec::new());
     }
@@ -657,9 +657,7 @@ pub fn cmd_disk_remove(
     );
     if wipe {
         println!("  ferraid metadata on removed member wiped");
-    } else if report.removed.role == MemberRole::Parity
-        && report.metadata_mode != MetadataMode::OffArray
-    {
+    } else if report.metadata_mode == MetadataMode::Gpt {
         println!(
             "NOTE: the removed disk still carries a stale ferraid anchor. Run `ferraid disk wipe` \
              before reusing it elsewhere."
@@ -1202,7 +1200,7 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
         let create_opts = pool_create::CreateOptions {
-            metadata_mode: MetadataMode::ParityMeta,
+            metadata_mode: MetadataMode::Gpt,
             data_init: pool_create::DataInitMode::Fresh,
             host_config_dir: Some(host_dir.clone()),
             ..Default::default()
@@ -1336,7 +1334,7 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: pool_create::DataInitMode::Fresh,
                 host_config_dir: Some(orig_host),
                 ..Default::default()

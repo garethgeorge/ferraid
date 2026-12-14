@@ -181,9 +181,8 @@ pub fn strip_ansi(s: &str) -> String {
 
 pub fn metadata_mode_str(mode: MetadataMode) -> &'static str {
     match mode {
-        MetadataMode::TailAll => "tail-all",
-        MetadataMode::ParityMeta => "parity-meta",
-        MetadataMode::OffArray => "off-array",
+        MetadataMode::Gpt => "gpt",
+        MetadataMode::External => "external",
     }
 }
 
@@ -730,22 +729,17 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     );
 
     let meta_desc = match &st.metadata {
-        MetadataStatus::ParityMeta { placement, copies } => {
-            let p_str = match placement.as_str() {
-                "tail_16m" => "tail 16 MiB",
-                "head_960k" => "head 960 KiB",
-                other => other,
-            };
-            format!("parity-meta ({p_str}, {copies} copies)")
-        }
-        MetadataStatus::OffArray {
+        MetadataStatus::Gpt { copies, intent_dir } => match intent_dir {
+            Some(dir) => format!("gpt ({copies} copies, intent: {dir})"),
+            None => format!("gpt ({copies} copies)"),
+        },
+        MetadataStatus::External {
             meta_dir,
             config_copies,
             ..
         } => {
-            format!("off-array ({meta_dir}, {config_copies} config copy/copies)")
+            format!("external ({meta_dir}, {config_copies} config copy/copies)")
         }
-        MetadataStatus::LegacyTailAll { copies } => format!("tail-all ({copies} copies)"),
     };
 
     let dirty_bytes = st.dirty_regions.saturating_mul(st.region_size);
@@ -1097,13 +1091,6 @@ pub fn format_status_styled(
                     let _ = writeln!(
                         out,
                         "  {} UBLK_F_USER_RECOVERY unavailable on this kernel; worker crashes will drop mounted vdevs",
-                        style.badge_warn()
-                    );
-                }
-                PoolWarning::LegacyMetadataFormat => {
-                    let _ = writeln!(
-                        out,
-                        "  {} legacy tail-all v1 metadata layout (consider migrating to parity-meta)",
                         style.badge_warn()
                     );
                 }
@@ -1836,7 +1823,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         parity_scheme_str(meta.parity_scheme),
         pool_locality_str(view.locality)
     );
-    if view.locality == PoolLocality::Foreign && meta.metadata_mode != MetadataMode::TailAll {
+    if view.locality == PoolLocality::Foreign {
         let _ = writeln!(
             out,
             "  hint: foreign pool not registered locally -- run `ferraid pool import {}` to import it",
@@ -1849,10 +1836,10 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     }
     for m in &meta.members {
         let found = view.member_paths.get(&m.guid).cloned().unwrap_or_else(|| {
-            if meta.metadata_mode == MetadataMode::TailAll || m.role == MemberRole::Parity {
+            if meta.metadata_mode == MetadataMode::Gpt {
                 "(device not found)".to_string()
             } else {
-                "(zero-touch identity)".to_string()
+                "(external identity)".to_string()
             }
         });
         let epoch_tag = if m.role == MemberRole::Parity {
@@ -1878,7 +1865,7 @@ mod tests {
     use ferraid_core::array::ArrayStats;
     use ferraid_core::disk::DiskMetrics;
     use ferraid_core::disk_ref::DiskRef;
-    use ferraid_core::meta::{ARRAY_META_FORMAT_V2, MemberMeta};
+    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta};
     use ferraid_proto::rpc::{ArrayLiveTotals, ConfirmFlags, MemberStatus, VdevStatus};
     use ferraid_proto::telemetry::LatencyHist;
     use std::collections::BTreeMap;
@@ -1982,10 +1969,10 @@ mod tests {
             granule_size: 4096,
             region_size: 1 << 30,
             parity_cover: 4 << 30,
-            metadata_mode: MetadataMode::ParityMeta,
-            metadata: MetadataStatus::ParityMeta {
-                placement: "tail_16m".into(),
+            metadata_mode: MetadataMode::Gpt,
+            metadata: MetadataStatus::Gpt {
                 copies: 2,
+                intent_dir: None,
             },
             parity_scheme: ParityScheme::Native,
             read_only: false,
@@ -2135,7 +2122,7 @@ mod tests {
     #[test]
     fn nonraid_status_renders_slot_offset_and_warnings() {
         let mut st = base_status();
-        st.metadata_mode = MetadataMode::OffArray;
+        st.metadata_mode = MetadataMode::External;
         st.parity_scheme = ParityScheme::NonraidPq;
         st.members[0].slot = Some(1);
         st.members[1].slot = Some(0);
@@ -2200,8 +2187,8 @@ mod tests {
     #[test]
     fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         let meta = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V2,
-            metadata_mode: MetadataMode::ParityMeta,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid: Guid([0xAA; 32]),
             array_name: "nomad".into(),
@@ -2245,7 +2232,7 @@ mod tests {
             seqno: 7,
             locality: PoolLocality::Foreign,
             daemon: "not running",
-            config_redundancy_warning: Some("SingleOffArrayCopy: no backup mirror"),
+            config_redundancy_warning: Some("SingleConfigCopy: no backup mirror"),
             member_paths: &paths,
         });
         assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));

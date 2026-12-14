@@ -116,20 +116,22 @@ impl<M: BlockDev> BlockDev for IntentMeteredDev<M> {
 /// Where this parity disk's write-intent log physically resides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IntentLocation {
-    /// Intent log lives on the parity disk itself (`TailAll` / `ParityMeta`).
-    /// Fatal intent IO errors record a disk IO error and fail the parity disk.
+    /// Intent log lives on the parity disk itself (Partition 2 in
+    /// [`crate::meta::MetadataMode::Gpt`]). Fatal intent IO errors record a
+    /// disk IO error and fail the parity disk.
     #[default]
-    OnParityDisk,
-    /// Intent log lives off-array on host storage (`OffArray`).
+    OnDisk,
+    /// Intent log lives externally on host storage ([`crate::meta::MetadataMode::External`]
+    /// or [`crate::meta::MetadataMode::Gpt`] with `--intent-log-dir`).
     /// Intent IO errors never fail the healthy parity disk; they latch
     /// `intent_degraded` instead.
-    OffArray,
+    External,
 }
 
-/// Write-path failure policy when an [`IntentLocation::OffArray`] intent log
+/// Write-path failure policy when an [`IntentLocation::External`] intent log
 /// encounters a device IO error (`EIO` / `ENOSPC` / `Dead`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OffArrayIntentErrorPolicy {
+pub enum ExternalIntentErrorPolicy {
     /// Latch `intent_degraded = true`, treat all regions as conservatively
     /// dirty, suppress clears and clean-shutdown writes, and allow guest writes
     /// to continue updating data + parity (an unclean crash triggers a full
@@ -151,7 +153,7 @@ pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
     /// slots booted already `Failed` (avoiding IO to dead disks or stand-ins).
     intent: RefCell<Option<Rc<IntentLog<IntentMeteredDev<M>>>>>,
     intent_location: Cell<IntentLocation>,
-    offarray_policy: Cell<OffArrayIntentErrorPolicy>,
+    external_policy: Cell<ExternalIntentErrorPolicy>,
     intent_degraded: Cell<bool>,
 }
 
@@ -163,8 +165,8 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         Self {
             disk,
             intent: RefCell::new(Some(Rc::new(metered))),
-            intent_location: Cell::new(IntentLocation::OnParityDisk),
-            offarray_policy: Cell::new(OffArrayIntentErrorPolicy::DegradeIntent),
+            intent_location: Cell::new(IntentLocation::OnDisk),
+            external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
             intent_degraded: Cell::new(false),
         }
     }
@@ -179,8 +181,8 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         Self {
             disk,
             intent: RefCell::new(None),
-            intent_location: Cell::new(IntentLocation::OnParityDisk),
-            offarray_policy: Cell::new(OffArrayIntentErrorPolicy::DegradeIntent),
+            intent_location: Cell::new(IntentLocation::OnDisk),
+            external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
             intent_degraded: Cell::new(false),
         }
     }
@@ -190,10 +192,10 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     }
 
     /// Configure whether this parity disk's intent log resides on the parity
-    /// disk itself or off-array on host storage, and the off-array error policy.
-    pub fn set_intent_location(&self, loc: IntentLocation, policy: OffArrayIntentErrorPolicy) {
+    /// disk itself or externally on host storage, and the external error policy.
+    pub fn set_intent_location(&self, loc: IntentLocation, policy: ExternalIntentErrorPolicy) {
         self.intent_location.set(loc);
-        self.offarray_policy.set(policy);
+        self.external_policy.set(policy);
     }
 
     /// Configured physical location of this parity disk's intent log.
@@ -201,12 +203,12 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         self.intent_location.get()
     }
 
-    /// Configured off-array intent error policy.
-    pub fn offarray_policy(&self) -> OffArrayIntentErrorPolicy {
-        self.offarray_policy.get()
+    /// Configured external intent error policy.
+    pub fn external_policy(&self) -> ExternalIntentErrorPolicy {
+        self.external_policy.get()
     }
 
-    /// True if an [`IntentLocation::OffArray`] intent log experienced a device
+    /// True if an [`IntentLocation::External`] intent log experienced a device
     /// IO error and latched degraded mode (all regions conservatively dirty;
     /// clears and clean-shutdown markers suppressed until [`Self::replace_log`]).
     pub fn intent_degraded(&self) -> bool {
@@ -273,8 +275,8 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     /// `IntentMeteredDev` has already recorded `intent_errors`,
     /// `transient_errors` (if transient), and `last_error` (`IoOpKind::Intent*`
     /// with the exact byte offset) on the shared `DiskMetrics`.
-    /// - `OnParityDisk`: a fatal device error marks this parity disk `Failed`.
-    /// - `OffArray`: latches `intent_degraded = true` WITHOUT failing the
+    /// - `OnDisk`: a fatal device error marks this parity disk `Failed`.
+    /// - `External`: latches `intent_degraded = true` WITHOUT failing the
     ///   healthy parity disk (leaving `write_errors == 0` and `failed == 0`).
     fn classify_intent_result(
         &self,
@@ -283,13 +285,13 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     ) -> Result<(), IntentError> {
         if let Err(IntentError::Dev(e)) = &res {
             match self.intent_location.get() {
-                IntentLocation::OnParityDisk => {
+                IntentLocation::OnDisk => {
                     if e.is_fatal() {
                         self.disk.mark_failed(e);
                     }
                 }
-                IntentLocation::OffArray => {
-                    // CANARY: erroneously propagate off-array intent EIO to the
+                IntentLocation::External => {
+                    // CANARY: erroneously propagate external intent EIO to the
                     // parity disk itself, falsely failing a healthy parity HDD.
                     // Never ships enabled.
                     #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
@@ -299,15 +301,15 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
 
                     if !self.intent_degraded.replace(true) {
                         log::warn!(
-                            "parity disk {:?} off-array intent log IO error ({e}); \
+                            "parity disk {:?} external intent log IO error ({e}); \
                              latching intent_degraded (policy={:?}); parity disk stays {:?}",
                             self.disk.id(),
-                            self.offarray_policy.get(),
+                            self.external_policy.get(),
                             self.disk.health(),
                         );
                     }
                     if !is_mark
-                        || self.offarray_policy.get() == OffArrayIntentErrorPolicy::DegradeIntent
+                        || self.external_policy.get() == ExternalIntentErrorPolicy::DegradeIntent
                     {
                         return Ok(());
                     }
@@ -322,8 +324,8 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
             return Err(IntentError::Dev(DevError::Dead));
         };
         if self.intent_degraded.get()
-            && self.intent_location.get() == IntentLocation::OffArray
-            && self.offarray_policy.get() == OffArrayIntentErrorPolicy::DegradeIntent
+            && self.intent_location.get() == IntentLocation::External
+            && self.external_policy.get() == ExternalIntentErrorPolicy::DegradeIntent
         {
             if regions.start < regions.end && regions.end > log.params().region_count() {
                 return Err(IntentError::RegionOutOfRange {

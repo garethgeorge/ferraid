@@ -104,15 +104,14 @@ pub const REGIONS_PER_PAGE: u64 = (PAYLOAD_CAPACITY as u64) * 8;
 /// Bitmap bytes covered by one page (== one bitmap page's payload length).
 const PAIR_BYTES: u64 = PAYLOAD_CAPACITY as u64;
 
-// ---- fixed header payload codec ---------------------------------------------
+// ---- fixed 41-byte header payload codec -------------------------------------
 //
 // [0..16)  array_uuid       [u8; 16]
 // [16..24) region_count     u64
 // [24..32) region_size      u64
 // [32]     clean_shutdown   u8  (0 or 1)
-// [33..41) parity_epoch     u64 (v2; legacy v1 33-byte payloads decode as 0)
+// [33..41) parity_epoch     u64
 
-const LEGACY_HDR_LEN: usize = 33;
 const HDR_LEN: usize = 41;
 
 /// Number of bitmap page pairs needed to cover `region_count` regions.
@@ -208,19 +207,16 @@ fn encode_header(
     b
 }
 
-/// Decode a header payload, cross-checking its UUID against the SVP header's.
-///
-/// Accepts both v1 (`LEGACY_HDR_LEN = 33` bytes, decoding `parity_epoch = 0`)
-/// and v2 (`HDR_LEN = 41` bytes, decoding `parity_epoch` at `[33..41)`).
+/// Decode a 41-byte header payload, cross-checking its UUID against the SVP
+/// header's.
 fn decode_header(
     header_uuid: &[u8; 16],
     payload: &[u8],
 ) -> Result<([u8; 16], u64, u64, bool, u64), IntentError> {
-    let parity_epoch = match payload.len() {
-        LEGACY_HDR_LEN => 0,
-        HDR_LEN => u64::from_le_bytes(payload[33..41].try_into().unwrap()),
-        _ => return Err(IntentError::CorruptHeader),
-    };
+    if payload.len() != HDR_LEN {
+        return Err(IntentError::CorruptHeader);
+    }
+    let parity_epoch = u64::from_le_bytes(payload[33..41].try_into().unwrap());
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&payload[0..16]);
     if &uuid != header_uuid {
@@ -283,7 +279,7 @@ impl IntentParams {
         self.region_count
     }
 
-    /// The parity member epoch bound into the header (`0` for legacy v1 logs).
+    /// The parity member epoch bound into the header.
     pub fn parity_epoch(&self) -> u64 {
         self.parity_epoch
     }
@@ -1081,22 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn header_decodes_legacy_v1_33_byte_payload_as_epoch_zero() {
-        let mut v1 = vec![0u8; LEGACY_HDR_LEN];
-        v1[0..16].copy_from_slice(&UUID);
-        v1[16..24].copy_from_slice(&512u64.to_le_bytes());
-        v1[24..32].copy_from_slice(&(1u64 << 20).to_le_bytes());
-        v1[32] = 1;
-
-        let (uuid, rc, rs, cs, pe) = decode_header(&UUID, &v1).unwrap();
-        assert_eq!(uuid, UUID);
-        assert_eq!(rc, 512);
-        assert_eq!(rs, 1 << 20);
-        assert!(cs);
-        assert_eq!(pe, 0);
-    }
-
-    #[test]
     fn header_rejects_wrong_uuid_and_invalid_lengths() {
         let payload = encode_header(&UUID, 1, 1, true, 7);
         let mut other = UUID;
@@ -1105,8 +1085,8 @@ mod tests {
             decode_header(&other, &payload),
             Err(IntentError::CorruptHeader)
         );
-        // Short (< 33), mid (34..40), and overlong (> 41) lengths must be rejected.
-        for bad_len in [0usize, 10, 32, 34, 40] {
+        // Any length other than 41 bytes (including retired 33-byte v1) must be rejected.
+        for bad_len in [0usize, 10, 32, 33, 34, 40] {
             assert_eq!(
                 decode_header(&UUID, &payload[..bad_len]),
                 Err(IntentError::CorruptHeader),

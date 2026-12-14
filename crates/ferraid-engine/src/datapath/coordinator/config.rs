@@ -58,7 +58,7 @@ pub(crate) struct ConfigManager {
     commit_lock: AsyncMutex,
     mirror: RefCell<Option<Mirror>>,
     /// Cheap `Arc`-backed clone of the mirror's host store so lock-free
-    /// `last_mirror_report`, `check_offarray_redundancy`, and bounded
+    /// `last_mirror_report`, `check_external_redundancy`, and bounded
     /// `drain_mirrors_async` work even while `mirror` is taken across an await.
     host_store: PosixHostConfigStore,
     /// Optional coordinator doorbell used to bridge offloaded host-config
@@ -70,8 +70,8 @@ pub(crate) struct ConfigManager {
     meta_paths: RefCell<BTreeMap<Guid, PathBuf>>,
     dev_inodes: RefCell<BTreeMap<Guid, (u64, u64)>>,
     redundancy_warning: RefCell<Option<String>>,
-    offarray_intent_inodes: RefCell<BTreeMap<u16, (u64, u64)>>,
-    offarray_meta_dir: Option<PathBuf>,
+    external_intent_inodes: RefCell<BTreeMap<u16, (u64, u64)>>,
+    intent_log_dir: Option<PathBuf>,
     /// Optional reference to per-member atomic OS telemetry handles so config
     /// mirror commits record `IoClass::Config` latency and errors.
     dev_telemetry: RefCell<Option<TelemetryMap>>,
@@ -88,7 +88,7 @@ impl ConfigManager {
         meta_paths: BTreeMap<Guid, PathBuf>,
         dev_inodes: BTreeMap<Guid, (u64, u64)>,
         redundancy_warning: Option<String>,
-        offarray_meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         doorbell: Option<Arc<EventfdDoorbell>>,
     ) -> Self {
         let host_store = mirror.host().clone();
@@ -103,29 +103,33 @@ impl ConfigManager {
             meta_paths: RefCell::new(meta_paths),
             dev_inodes: RefCell::new(dev_inodes),
             redundancy_warning: RefCell::new(redundancy_warning),
-            offarray_intent_inodes: RefCell::new(BTreeMap::new()),
-            offarray_meta_dir,
+            external_intent_inodes: RefCell::new(BTreeMap::new()),
+            intent_log_dir,
             dev_telemetry: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn host_pool_dir(&self) -> PathBuf {
+        self.host_store.pool_dir().to_path_buf()
     }
 
     pub(crate) fn attach_telemetry(&self, telemetry: TelemetryMap) {
         *self.dev_telemetry.borrow_mut() = Some(telemetry);
     }
 
-    pub(crate) fn set_offarray_intent_inodes(&self, inodes: BTreeMap<u16, (u64, u64)>) {
-        *self.offarray_intent_inodes.borrow_mut() = inodes;
+    pub(crate) fn set_external_intent_inodes(&self, inodes: BTreeMap<u16, (u64, u64)>) {
+        *self.external_intent_inodes.borrow_mut() = inodes;
     }
 
-    pub(crate) fn offarray_intent_inode(&self, parity_idx: u16) -> Option<(u64, u64)> {
-        self.offarray_intent_inodes
+    pub(crate) fn external_intent_inode(&self, parity_idx: u16) -> Option<(u64, u64)> {
+        self.external_intent_inodes
             .borrow()
             .get(&parity_idx)
             .copied()
     }
 
-    pub(crate) fn set_offarray_intent_inode(&self, parity_idx: u16, inode: Option<(u64, u64)>) {
-        let mut map = self.offarray_intent_inodes.borrow_mut();
+    pub(crate) fn set_external_intent_inode(&self, parity_idx: u16, inode: Option<(u64, u64)>) {
+        let mut map = self.external_intent_inodes.borrow_mut();
         match inode {
             Some(ino) => {
                 map.insert(parity_idx, ino);
@@ -162,7 +166,7 @@ impl ConfigManager {
         let doc = mirror.current();
         let seqno = mirror.seqno();
         *self.cache.borrow_mut() = (doc.clone(), seqno);
-        *self.redundancy_warning.borrow_mut() = mirror.host().check_offarray_redundancy();
+        *self.redundancy_warning.borrow_mut() = mirror.host().check_external_redundancy();
         let mut paths = self.dev_paths.borrow_mut();
         paths.retain(|g, _| doc.members.iter().any(|m| m.guid == *g));
         for m in &doc.members {
@@ -270,17 +274,15 @@ impl ConfigManager {
         self.host_store.last_mirror_report()
     }
 
-    /// Lock-free `SingleOffArrayCopy` redundancy warning check for snapshots.
-    pub(crate) fn check_offarray_redundancy(&self) -> Option<String> {
-        let live = self.host_store.check_offarray_redundancy();
+    /// Lock-free `SingleConfigCopy` redundancy warning check for snapshots.
+    pub(crate) fn check_external_redundancy(&self) -> Option<String> {
+        let live = self.host_store.check_external_redundancy();
         if live.is_some() {
             *self.redundancy_warning.borrow_mut() = live.clone();
             live
         } else if self.host_store.has_offload()
             && self.host_store.last_mirror_report().configured == 0
         {
-            // Preserve any boot-time unreachable-mirror warning until the first
-            // offloaded mirror report completes.
             self.redundancy_warning.borrow().clone()
         } else {
             *self.redundancy_warning.borrow_mut() = None;
@@ -293,28 +295,19 @@ impl ConfigManager {
         let doc = self.cache.borrow().0.clone();
         let fanout_count = self.fanout.borrow().len();
         match doc.metadata_mode {
-            MetadataMode::TailAll => MetadataStatus::LegacyTailAll {
-                copies: fanout_count,
-            },
-            MetadataMode::ParityMeta => {
-                let is_head = doc
-                    .members_of(MemberRole::Parity)
-                    .filter_map(|m| m.tail_geom)
-                    .any(|g| g.meta_len() <= (1 << 20));
-                let placement = if is_head {
-                    "head_960k".to_string()
-                } else {
-                    "tail_16m".to_string()
-                };
+            MetadataMode::Gpt => {
                 let host_copy = usize::from(self.host_store.is_enabled());
-                MetadataStatus::ParityMeta {
-                    placement,
+                MetadataStatus::Gpt {
                     copies: fanout_count + host_copy,
+                    intent_dir: self
+                        .intent_log_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
                 }
             }
-            MetadataMode::OffArray => {
+            MetadataMode::External => {
                 let meta_dir = self
-                    .offarray_meta_dir
+                    .intent_log_dir
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
@@ -325,7 +318,7 @@ impl ConfigManager {
                     .map(|p| p.display().to_string())
                     .collect();
                 let config_copies = 1 + backup_paths.len();
-                MetadataStatus::OffArray {
+                MetadataStatus::External {
                     meta_dir,
                     config_copies,
                     backup_paths,
@@ -424,11 +417,11 @@ mod tests {
     use super::*;
     use crate::datapath::coordinator::boot::drive_to_completion;
     use crate::datapath::io::uring_dev::UringReactor;
-    use crate::storage::member_format::config_slot_bytes;
-    use crate::storage::pool_create::format_pool;
-    use ferraid_core::blockdev::BlockDev;
-    use ferraid_core::meta_region::{META_RESERVE_BYTES, probe_anchor};
-    use std::path::PathBuf;
+    use crate::storage::gpt::read_gpt;
+    use crate::storage::member_format::geometry_from_anchor;
+    use crate::storage::pool_create::{CreateOptions, format_pool_with_options};
+    use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -457,24 +450,38 @@ mod tests {
         }
     }
 
+    fn p2_slice(path: &Path, dev: &UringDev) -> UringSlice {
+        let f = std::fs::File::open(path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let gpt = read_gpt(&f, len, 512).unwrap().expect("GPT present");
+        let p2 = gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .into_iter()
+            .next()
+            .expect("P2 present");
+        UringSlice::new(dev.clone(), p2.start_bytes(512), p2.len_bytes(512))
+    }
+
     #[test]
     fn config_manager_serializes_concurrent_commits_without_collision() {
         let dir = TmpDir::new("serial");
+        let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
-        for (p, len) in [
-            (&d0, META_RESERVE_BYTES + (1 << 20)),
-            (&p0, META_RESERVE_BYTES + (16 << 20)),
-        ] {
+        for p in [&d0, &p0] {
             let f = std::fs::File::create(p).unwrap();
-            f.set_len(len).unwrap();
+            f.set_len(20 << 20).unwrap();
         }
-        format_pool(
+        format_pool_with_options(
             "tank",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             4096,
-            16384,
+            64 << 10,
+            &CreateOptions {
+                host_config_dir: Some(pools_dir),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -485,20 +492,17 @@ mod tests {
             UringDev::open(&d0, reactor.clone()).unwrap(),
             UringDev::open(&p0, reactor.clone()).unwrap(),
         );
+        let s0 = p2_slice(&d0, &dev0);
+        let s1 = p2_slice(&p0, &dev1);
         let (mgr, first_guid) = drive_to_completion(&exe, &reactor, async move {
-            let a0 = probe_anchor(&dev0).await.unwrap().unwrap();
-            let a1 = probe_anchor(&dev1).await.unwrap().unwrap();
-            let g0 =
-                MetaGeometry::from_meta_len(dev0.len_bytes(), a0.meta_len, config_slot_bytes())
-                    .unwrap();
-            let g1 =
-                MetaGeometry::from_meta_len(dev1.len_bytes(), a1.meta_len, config_slot_bytes())
-                    .unwrap();
+            let w0 = s0.to_window().unwrap();
+            let w1 = s1.to_window().unwrap();
+            let a0 = probe_anchor(&w0).await.unwrap().unwrap();
+            let a1 = probe_anchor(&w1).await.unwrap().unwrap();
+            let g0 = geometry_from_anchor(s0.len, &a0).unwrap();
+            let g1 = geometry_from_anchor(s1.len, &a1).unwrap();
             let (mirror, rep) = ConfigMirror::assemble_with_host(
-                vec![
-                    (UringSlice::whole(dev0.clone()).to_window().unwrap(), g0),
-                    (UringSlice::whole(dev1.clone()).to_window().unwrap(), g1),
-                ],
+                vec![(w0, g0), (w1, g1)],
                 PosixHostConfigStore::disabled(),
                 Some(&a0.array_guid),
                 false,
@@ -507,8 +511,8 @@ mod tests {
             .unwrap();
             let doc = mirror.current();
             let mut fanout = BTreeMap::new();
-            fanout.insert(a0.disk_guid, (UringSlice::whole(dev0), g0));
-            fanout.insert(a1.disk_guid, (UringSlice::whole(dev1), g1));
+            fanout.insert(a0.disk_guid, (s0, g0));
+            fanout.insert(a1.disk_guid, (s1, g1));
             let mgr = Rc::new(ConfigManager::new(
                 mirror,
                 doc,
@@ -573,28 +577,25 @@ mod tests {
 
     #[test]
     fn config_manager_refreshes_cache_when_phase2_host_commit_fails_after_disk_commit() {
-        // Verify the Wave 1 caller invariant: if Phase 1 succeeds on disk + host,
-        // Phase 2 commits on disk (advancing `mirror.seqno()`), and then host
-        // Phase 2 fails (non-fatal Err((None, _))), `ConfigManager` MUST still
-        // refresh `cache` + `dev_paths` so snapshots never serve a stale seqno.
         let dir = TmpDir::new("phase2_refresh");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
         let host_dir = dir.join("host_pool");
         std::fs::create_dir_all(&host_dir).unwrap();
-        for (p, len) in [
-            (&d0, META_RESERVE_BYTES + (1 << 20)),
-            (&p0, META_RESERVE_BYTES + (16 << 20)),
-        ] {
+        for p in [&d0, &p0] {
             let f = std::fs::File::create(p).unwrap();
-            f.set_len(len).unwrap();
+            f.set_len(20 << 20).unwrap();
         }
-        format_pool(
+        format_pool_with_options(
             "tank",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             4096,
-            16384,
+            64 << 10,
+            &CreateOptions {
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -602,23 +603,20 @@ mod tests {
         let exe = Rc::new(smol::LocalExecutor::new());
         let dev0 = UringDev::open(&d0, reactor.clone()).unwrap();
         let dev1 = UringDev::open(&p0, reactor.clone()).unwrap();
+        let s0 = p2_slice(&d0, &dev0);
+        let s1 = p2_slice(&p0, &dev1);
 
         let (mgr, host_dir_for_sabotage) = drive_to_completion(&exe, &reactor, async move {
-            let a0 = probe_anchor(&dev0).await.unwrap().unwrap();
-            let a1 = probe_anchor(&dev1).await.unwrap().unwrap();
-            let g0 =
-                MetaGeometry::from_meta_len(dev0.len_bytes(), a0.meta_len, config_slot_bytes())
-                    .unwrap();
-            let g1 =
-                MetaGeometry::from_meta_len(dev1.len_bytes(), a1.meta_len, config_slot_bytes())
-                    .unwrap();
+            let w0 = s0.to_window().unwrap();
+            let w1 = s1.to_window().unwrap();
+            let a0 = probe_anchor(&w0).await.unwrap().unwrap();
+            let a1 = probe_anchor(&w1).await.unwrap().unwrap();
+            let g0 = geometry_from_anchor(s0.len, &a0).unwrap();
+            let g1 = geometry_from_anchor(s1.len, &a1).unwrap();
             let store = PosixHostConfigStore::in_base_dir(&host_dir, a0.array_guid);
             let pool_dir = store.pool_dir().to_path_buf();
             let (mirror, rep) = ConfigMirror::assemble_with_host(
-                vec![
-                    (UringSlice::whole(dev0.clone()).to_window().unwrap(), g0),
-                    (UringSlice::whole(dev1.clone()).to_window().unwrap(), g1),
-                ],
+                vec![(w0, g0), (w1, g1)],
                 store,
                 Some(&a0.array_guid),
                 false,
@@ -627,8 +625,8 @@ mod tests {
             .unwrap();
             let doc = mirror.current();
             let mut fanout = BTreeMap::new();
-            fanout.insert(a0.disk_guid, (UringSlice::whole(dev0), g0));
-            fanout.insert(a1.disk_guid, (UringSlice::whole(dev1), g1));
+            fanout.insert(a0.disk_guid, (s0, g0));
+            fanout.insert(a1.disk_guid, (s1, g1));
             let mut dev_paths = BTreeMap::new();
             dev_paths.insert(a0.disk_guid, d0.display().to_string());
             dev_paths.insert(a1.disk_guid, p0.display().to_string());
@@ -648,10 +646,6 @@ mod tests {
         })
         .unwrap();
 
-        // Replace `config.json` with a non-empty directory so Phase 1
-        // (`write_tentative` -> `config.tentative.json`) succeeds, disk Phase 2
-        // commits seqno 2, and host Phase 2 (`rename` onto `config.json`) fails
-        // with `EISDIR`!
         let cfg_path = host_dir_for_sabotage.join("config.json");
         std::fs::remove_file(&cfg_path).unwrap();
         std::fs::create_dir_all(cfg_path.join("blocker")).unwrap();

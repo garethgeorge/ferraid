@@ -107,21 +107,28 @@ pub struct VdevStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum MetadataStatus {
-    /// Native v2 parity-only metadata (`"tail_16m"` or `"head_960k"`).
-    ParityMeta { placement: String, copies: usize },
-    /// Zero-touch off-array metadata under `/var/lib/ferraid/pools/<guid>/`.
-    OffArray {
+    /// Symmetric 2-partition GPT on every member disk (16 MiB Partition 2
+    /// carrying Anchor + 2PC ConfigMirror, plus parity IntentLog unless
+    /// overridden via `intent_dir`) paired with local host config store.
+    Gpt {
+        copies: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent_dir: Option<String>,
+    },
+    /// Zero-touch external metadata under `/var/lib/ferraid/pools/<guid>/`.
+    External {
         meta_dir: String,
         config_copies: usize,
         backup_paths: Vec<String>,
     },
-    /// Retired v1 tail-all metadata layout.
-    LegacyTailAll { copies: usize },
 }
 
 impl Default for MetadataStatus {
     fn default() -> Self {
-        Self::LegacyTailAll { copies: 0 }
+        Self::Gpt {
+            copies: 0,
+            intent_dir: None,
+        }
     }
 }
 
@@ -129,17 +136,15 @@ impl Default for MetadataStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "warning", rename_all = "snake_case")]
 pub enum PoolWarning {
-    /// Emitted when `OffArray` mode with `P >= 2` (or 0 backup mirrors) has only
+    /// Emitted when `External` mode with `P >= 2` (or 0 backup mirrors) has only
     /// 1 `config.json` copy.
     SingleConfigCopy { parity_count: usize },
-    /// Off-array intent log hit EIO; crash recovery will require full resync.
+    /// External intent log hit EIO; crash recovery will require full resync.
     IntentDegraded { disk: String, detail: String },
     /// Imported nonraid pool has not completed read-only parity verification.
     UnverifiedNonraidPool,
     /// Kernel lacks `UBLK_F_USER_RECOVERY`; crashes will drop mounted vdevs.
     UserRecoveryUnavailable,
-    /// Pool uses retired v1 tail-all metadata layout.
-    LegacyMetadataFormat,
 }
 
 /// Event severity level for [`ArrayEvent`].
@@ -490,10 +495,10 @@ pub struct ArrayStatus {
     pub region_size: u64,
     /// Bytes of each parity disk covering data (the parity extent).
     pub parity_cover: u64,
-    /// Pool metadata persistence mode (`tail_all`, `parity_meta`, `off_array`).
+    /// Pool metadata persistence mode (`gpt`, `external`).
     #[serde(default)]
     pub metadata_mode: MetadataMode,
-    /// Structured metadata persistence details (`placement`/`copies`/`meta_dir`).
+    /// Structured metadata persistence details (`copies`/`intent_dir`/`meta_dir`).
     #[serde(default)]
     pub metadata: MetadataStatus,
     /// Positional parity coding scheme (`native`, `nonraid_pq`).
@@ -502,16 +507,16 @@ pub struct ArrayStatus {
     /// True when the array is mounted/served strictly read-only.
     #[serde(default)]
     pub read_only: bool,
-    /// True when at least one parity member's off-array intent log latched degraded.
+    /// True when at least one parity member's external intent log latched degraded.
     #[serde(default)]
     pub intent_degraded: bool,
-    /// Parity member names whose off-array intent log latched `intent_degraded`.
+    /// Parity member names whose external intent log latched `intent_degraded`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intent_degraded_members: Vec<String>,
-    /// Active structured pool warnings (Doc 2 §5.6).
+    /// Active structured pool warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<PoolWarning>,
-    /// Non-fatal config redundancy warning string (e.g. `SingleOffArrayCopy`).
+    /// Non-fatal config redundancy warning string (e.g. `SingleConfigCopy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_redundancy_warning: Option<String>,
 }
@@ -583,8 +588,14 @@ mod tests {
             "parity_cover": 65536
         });
         let st: ArrayStatus = serde_json::from_value(legacy).unwrap();
-        assert_eq!(st.metadata_mode, MetadataMode::TailAll);
-        assert_eq!(st.metadata, MetadataStatus::LegacyTailAll { copies: 0 });
+        assert_eq!(st.metadata_mode, MetadataMode::Gpt);
+        assert_eq!(
+            st.metadata,
+            MetadataStatus::Gpt {
+                copies: 0,
+                intent_dir: None
+            }
+        );
         assert_eq!(st.parity_scheme, ParityScheme::Native);
         assert!(!st.read_only);
         assert!(!st.intent_degraded);
@@ -665,7 +676,6 @@ mod tests {
             },
             PoolWarning::UnverifiedNonraidPool,
             PoolWarning::UserRecoveryUnavailable,
-            PoolWarning::LegacyMetadataFormat,
         ];
         let wraw = serde_json::to_string(&warns).unwrap();
         assert_eq!(

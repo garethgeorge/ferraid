@@ -18,11 +18,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
-use ferraid_core::meta_region::MetaGeometry;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive, power_cut_all, small_meta};
+use ferraid_sim::testkit::{
+    self, RigParams, SimRig, Wdev, drive, parity_intent_window, power_cut_all,
+};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -331,8 +332,7 @@ fn failed_parity_skipped_and_replaced() {
     {
         let p0 = rig.parity[0].clone();
         drive(&mut exe, async move {
-            let geom = MetaGeometry::parity(p0.len_bytes(), REGION, small_meta()).unwrap();
-            let log = IntentLog::open(geom.intent_window(p0.clone()).unwrap())
+            let log = IntentLog::open(parity_intent_window(&p0, REGION).unwrap())
                 .await
                 .expect("parity 0's log is intact (the disk never died)");
             assert!(
@@ -931,8 +931,7 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
         {
             let sp = spare.clone();
             drive(&mut exe, async move {
-                let geom = MetaGeometry::parity(sp.len_bytes(), REGION, small_meta()).unwrap();
-                let log = IntentLog::open(geom.intent_window(sp).unwrap())
+                let log = IntentLog::open(parity_intent_window(&sp, REGION).unwrap())
                     .await
                     .expect("open spare intent log");
                 assert!(
@@ -1034,8 +1033,7 @@ fn recover_settle_degrades_on_fatal_parity_intent_error() {
     {
         let p1 = rig.parity[1].clone();
         drive(&mut exe, async move {
-            let geom = MetaGeometry::parity(p1.len_bytes(), REGION, small_meta()).unwrap();
-            let log = IntentLog::open(geom.intent_window(p1).unwrap())
+            let log = IntentLog::open(parity_intent_window(&p1, REGION).unwrap())
                 .await
                 .expect("open parity[1] intent log");
             assert!(log.dirty_regions().is_empty());

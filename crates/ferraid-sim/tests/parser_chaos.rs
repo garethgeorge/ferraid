@@ -27,11 +27,12 @@ use ferraid_core::format::svp::{
 };
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
 use ferraid_core::meta_region::{
-    Anchor, META_FORMAT_VERSION, META_FORMAT_VERSION_V2, MetaGeometry, probe_anchor,
+    ANCHOR_FLAG_DEDICATED_PARTITION, Anchor, META_FORMAT_VERSION, MetaGeometry, MetaParams,
+    probe_anchor,
 };
 use ferraid_proto::rpc::{
     ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist, MemberStatus,
@@ -56,40 +57,61 @@ fn sample_guid(seed: u8) -> Guid {
 }
 
 fn sample_geom() -> MetaGeometry {
-    MetaGeometry::data(16 * PAGE, 5 * PAGE, 2 * PAGE).unwrap()
+    MetaGeometry::dedicated_data_partition(
+        16 * PAGE,
+        MetaParams {
+            config_slot_bytes: 2 * PAGE,
+        },
+    )
+    .unwrap()
 }
 
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V1,
-        metadata_mode: MetadataMode::TailAll,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: sample_guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
         members: vec![
-            MemberMeta::legacy_tail(
-                sample_guid(0x10),
-                "d0",
-                MemberRole::Data,
-                MemberState::Ok,
-                sample_geom(),
-            ),
-            MemberMeta::legacy_tail(
-                sample_guid(0x20),
-                "d1",
-                MemberRole::Data,
-                MemberState::Ok,
-                sample_geom(),
-            ),
-            MemberMeta::legacy_tail(
-                sample_guid(0x30),
-                "p0",
-                MemberRole::Parity,
-                MemberState::Ok,
-                sample_geom(),
-            ),
+            MemberMeta {
+                guid: sample_guid(0x10),
+                name: "d0".into(),
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                usable_bytes: 1 << 20,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(sample_geom()),
+                identity: None,
+            },
+            MemberMeta {
+                guid: sample_guid(0x20),
+                name: "d1".into(),
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                usable_bytes: 1 << 20,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(sample_geom()),
+                identity: None,
+            },
+            MemberMeta {
+                guid: sample_guid(0x30),
+                name: "p0".into(),
+                role: MemberRole::Parity,
+                state: MemberState::Ok,
+                usable_bytes: 1 << 20,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(sample_geom()),
+                identity: None,
+            },
         ],
         replacements: vec![],
         lineage: vec![],
@@ -384,8 +406,15 @@ fn fuzz_anchor_probe_and_decode() {
 
     // Valid anchor baseline page.
     let dev = SimDev::new(4 * PAGE, substream(1, "anchor-fuzz-dev"));
-    let g = MetaGeometry::data(4 * PAGE, 3 * PAGE, PAGE).unwrap();
-    let valid_anchor = Anchor::v1(array_guid, disk_guid, 3 * PAGE, MemberRole::Data);
+    let g = MetaGeometry::dedicated_data_partition(
+        4 * PAGE,
+        MetaParams {
+            config_slot_bytes: PAGE,
+        },
+    )
+    .unwrap();
+    let valid_anchor =
+        Anchor::v2_dedicated(array_guid, disk_guid, MemberRole::Data, 4 * PAGE, PAGE);
     {
         let d = dev.clone();
         drive(
@@ -451,16 +480,18 @@ fn fuzz_anchor_probe_and_decode() {
         let meta_len = extreme_meta_lens[(i / 9) % extreme_meta_lens.len()];
         payload[64..72].copy_from_slice(&meta_len.to_le_bytes());
         payload[72] = (i % 2) as u8;
+        payload[73] = ANCHOR_FLAG_DEDICATED_PARTITION;
         payload[76..80].copy_from_slice(&META_FORMAT_VERSION.to_le_bytes());
+        payload[80..88].copy_from_slice(&PAGE.to_le_bytes());
 
         let mut svp_uuid = array_guid.uuid16();
         let mut role = PageRole::MetaAnchor;
         let mut expect_none = false;
 
         match i % 9 {
-            // Truncated payload (< 80 bytes for v1)
+            // Truncated payload (< 96 bytes for v2)
             0 => {
-                let len = rng.random_range(0..80usize);
+                let len = rng.random_range(0..96usize);
                 payload.truncate(len);
                 expect_none = true;
             }
@@ -478,8 +509,8 @@ fn fuzz_anchor_probe_and_decode() {
             3 => {
                 let bad_ver: u32 = match i % 3 {
                     0 => 0,
-                    1 => META_FORMAT_VERSION_V2 + 1,
-                    _ => u32::MAX,
+                    1 => META_FORMAT_VERSION + 1,
+                    _ => 1,
                 };
                 payload[76..80].copy_from_slice(&bad_ver.to_le_bytes());
                 expect_none = true;
@@ -495,11 +526,12 @@ fn fuzz_anchor_probe_and_decode() {
                 for _ in 0..extra {
                     payload.push(rng.random());
                 }
+                expect_none = true;
             }
-            // Non-zero reserved bytes [73..76) and [80..96)
+            // Non-zero reserved bytes [74..76) and [88..96)
             6 => {
-                rng.fill(&mut payload[73..76]);
-                rng.fill(&mut payload[80..96]);
+                rng.fill(&mut payload[74..76]);
+                rng.fill(&mut payload[88..96]);
             }
             // Random payload of arbitrary length <= PAYLOAD_CAPACITY
             7 => {
@@ -526,7 +558,8 @@ fn fuzz_anchor_probe_and_decode() {
         if let Some(a) = anchor_opt {
             // Reconstructing geometry from untrusted anchor `meta_len` must NEVER panic
             // or integer-overflow (even for `meta_len = u64::MAX - 4095`!).
-            let _ = MetaGeometry::from_meta_len(4 * PAGE, a.meta_len, PAGE);
+            let _ =
+                MetaGeometry::from_dedicated_partition(4 * PAGE, a.meta_len, a.config_slot_bytes);
         }
     }
 }
@@ -546,11 +579,12 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
     let dev = SimDev::new(win_len, substream(1, "intent-fuzz-dev"));
 
     let encode_raw_hdr = |u: &[u8; 16], rc: u64, rs: u64, clean: u8| -> Vec<u8> {
-        let mut b = vec![0u8; 33];
+        let mut b = vec![0u8; 41];
         b[0..16].copy_from_slice(u);
         b[16..24].copy_from_slice(&rc.to_le_bytes());
         b[24..32].copy_from_slice(&rs.to_le_bytes());
         b[32] = clean;
+        b[33..41].copy_from_slice(&0u64.to_le_bytes());
         b
     };
 
@@ -1084,11 +1118,12 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
     let slot_cap = (2 * PAGE) - PAGE; // 1 blob page = 4096 bytes
 
     let make_cfg_hdr_payload = |guid: &Guid, seqno: u64, blob_len: u64, hash: u128| -> Vec<u8> {
-        let mut b = vec![0u8; 80];
+        let mut b = vec![0u8; 96];
         b[0..32].copy_from_slice(&guid.0);
         b[32..40].copy_from_slice(&seqno.to_le_bytes());
         b[40..48].copy_from_slice(&blob_len.to_le_bytes());
         b[48..64].copy_from_slice(&hash.to_le_bytes());
+        b[80] = 1; // CommitPhase::Committed
         b
     };
 

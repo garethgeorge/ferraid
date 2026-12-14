@@ -1,11 +1,14 @@
 //! Pure-Rust UEFI GPT reader, writer, validator, and Ferraid layout planners.
 //!
-//! Implements Design 01 §2.1 & §2.2 with zero external crates:
+//! Zero external crates:
 //! - Table-driven IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`)
 //! - Protective MBR (LBA 0) + Primary GPT (LBA 1..) + Backup GPT (last LBAs)
-//! - Exact `ParityMeta` Variant A (16 MiB tail Partition 2), matching fresh
-//!   blank data disk GPT (`data_p1_len == parity_p1_len`), and Variant B
-//!   (head Partition 2 at `LBA 40..=2047` on 512 B or `LBA 6..=255` on 4Kn)
+//! - Symmetric 2-partition GPT planning for [`MetadataMode::Gpt`]
+//!   ([`plan_member_gpt`]: Partition 1 payload + 16 MiB tail Partition 2
+//!   metadata on every member disk, with bit-for-bit identical Partition 1
+//!   sizes on equal-sized data and parity disks)
+//! - Non-destructive Partition 2 append for `--keep-existing-data`
+//!   ([`plan_append_meta_partition`])
 //! - Safe `BLKRRPART` partition-table reread helper (no-op on regular files)
 
 use std::collections::BTreeSet;
@@ -14,10 +17,11 @@ use std::io::Read;
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::AsRawFd;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ferraid_core::layout::align_down;
+use ferraid_core::meta::MemberRole;
 use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, PARITY_META_TAIL_BYTES,
+    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
     format_gpt_guid,
 };
 
@@ -121,6 +125,8 @@ pub struct GptPartition {
     pub first_lba: u64,
     /// Ending LBA (inclusive, per UEFI spec).
     pub last_lba: u64,
+    /// UEFI partition attribute bitmask (preserved verbatim on table updates).
+    pub attributes: u64,
     /// Decoded UTF-16LE partition name (up to 36 UTF-16 code units).
     pub name: String,
 }
@@ -457,6 +463,7 @@ pub fn read_gpt_at(
         if first_lba > last_lba || first_lba < first_usable_lba || last_lba > last_usable_lba {
             return Ok(None);
         }
+        let attributes = u64::from_le_bytes(raw[48..56].try_into().unwrap());
         let mut name_raw = [0u8; 72];
         name_raw.copy_from_slice(&raw[56..128]);
         let name = decode_gpt_name(&name_raw);
@@ -466,6 +473,7 @@ pub fn read_gpt_at(
             part_uuid,
             first_lba,
             last_lba,
+            attributes,
             name,
         });
     }
@@ -624,6 +632,7 @@ pub fn write_gpt_layout(
                 part_uuid: s.part_uuid,
                 first_lba: s.first_lba,
                 last_lba: s.last_lba,
+                attributes: s.attributes,
                 name,
             }
         })
@@ -639,70 +648,24 @@ pub fn write_gpt_layout(
     })
 }
 
-// ---- Ferraid Doc 1 §2.1 & §2.2 Layout Planners ---------------------------
+// ---- Symmetric MetadataMode::Gpt Layout Planners -------------------------
 
-/// Plan a fresh blank data disk GPT layout (Design 01 §2.1):
+/// Plan a symmetric 2-partition UEFI GPT layout for ANY member disk (data or
+/// parity) in `MetadataMode::Gpt`:
 ///
-/// Single 1 MiB-aligned `Linux filesystem` Partition 1 stopping
-/// `reserve_tail_bytes` (normally [`PARITY_META_TAIL_BYTES`] = 16 MiB) shy of
-/// the 1 MiB-aligned ceiling below Backup GPT so identical-size fresh data and
-/// parity disks have bit-for-bit identical `data_p1_len == parity_p1_len`.
-/// Zero ferraid bytes are written into that trailing slack.
-pub fn plan_fresh_data_gpt(
+/// - Partition 1 (`[1 MiB .. p2_start)`):
+///   - `MemberRole::Data`: `LINUX_FILESYSTEM_TYPE_GUID_BYTES`
+///   - `MemberRole::Parity`: `FERRAID_PARITY_TYPE_GUID_BYTES`
+/// - Partition 2 (`[p2_start .. p2_end)`, exact `meta_bytes` = 16 MiB):
+///   `FERRAID_META_TYPE_GUID_BYTES` on EVERY member disk (data and parity alike)
+///
+/// Equal-sized data and parity disks get bit-for-bit identical Partition 1 and
+/// Partition 2 LBA bounds (`data_p1_len == parity_p1_len`).
+pub fn plan_member_gpt(
     dev_len: u64,
     logical_bs: u64,
-    label: &str,
-    reserve_tail_bytes: u64,
-) -> Result<Vec<GptPartitionSpec>> {
-    let (_, _, first_usable_lba, last_usable_lba) = standard_gpt_bounds(dev_len, logical_bs)?;
-    ensure!(
-        reserve_tail_bytes.is_multiple_of(GPT_ALIGN_4KIB),
-        "reserve_tail_bytes ({reserve_tail_bytes}) must be 4 KiB-aligned"
-    );
-
-    let usable_end_bytes = (last_usable_lba + 1) * logical_bs;
-    let ceil_1mib = align_down(usable_end_bytes, GPT_ALIGN_1MIB);
-    let p1_start = GPT_ALIGN_1MIB;
-    let p1_end = ceil_1mib.checked_sub(reserve_tail_bytes).ok_or_else(|| {
-        anyhow::anyhow!(
-            "disk too small ({dev_len} B) for 1 MiB alignment + {reserve_tail_bytes} B tail reserve"
-        )
-    })?;
-    ensure!(
-        p1_end > p1_start,
-        "disk too small ({dev_len} B): P1 end ({p1_end}) <= P1 start ({p1_start})"
-    );
-
-    let first_lba = p1_start / logical_bs;
-    let last_lba = p1_end / logical_bs - 1;
-    ensure!(
-        first_lba >= first_usable_lba && last_lba <= last_usable_lba,
-        "planned data partition {first_lba}..={last_lba} outside usable bounds {first_usable_lba}..={last_usable_lba}"
-    );
-
-    Ok(vec![GptPartitionSpec {
-        part_num: 1,
-        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-        part_uuid: generate_gpt_uuid()?,
-        first_lba,
-        last_lba,
-        attributes: 0,
-        name: label.to_string(),
-    }])
-}
-
-/// Plan a `MetadataMode::ParityMeta` Variant A (default tail Partition 2) GPT
-/// layout (Design 01 §2.2):
-///
-/// - Partition 1: `FERRAID_PARITY_TYPE_GUID`, `[1 MiB .. P2_start)`
-/// - Partition 2: `FERRAID_META_TYPE_GUID`, `[P2_start .. P2_end)` of exact
-///   length `meta_bytes` (default [`PARITY_META_TAIL_BYTES`] = 16 MiB)
-///
-/// Matches [`plan_fresh_data_gpt`] with `reserve_tail_bytes == meta_bytes` so
-/// `data_p1_len == parity_p1_len` to the exact byte.
-pub fn plan_parity_tail_gpt(
-    dev_len: u64,
-    logical_bs: u64,
+    role: MemberRole,
+    part1_label: &str,
     pool_name: &str,
     meta_bytes: u64,
 ) -> Result<Vec<GptPartitionSpec>> {
@@ -720,7 +683,7 @@ pub fn plan_parity_tail_gpt(
     let p1_start = GPT_ALIGN_1MIB;
     ensure!(
         p2_start > p1_start,
-        "disk too small ({dev_len} B): no room for parity Partition 1 before tail Partition 2"
+        "disk too small ({dev_len} B): no room for Partition 1 before {meta_bytes} B tail metadata partition"
     );
 
     let p1_first_lba = p1_start / logical_bs;
@@ -729,86 +692,23 @@ pub fn plan_parity_tail_gpt(
     let p2_last_lba = p2_end / logical_bs - 1;
     ensure!(
         p1_first_lba >= first_usable_lba && p2_last_lba <= last_usable_lba,
-        "planned parity partitions outside usable bounds {first_usable_lba}..={last_usable_lba}"
+        "planned partitions outside usable bounds {first_usable_lba}..={last_usable_lba}"
     );
 
-    Ok(vec![
-        GptPartitionSpec {
-            part_num: 1,
-            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
-            part_uuid: generate_gpt_uuid()?,
-            first_lba: p1_first_lba,
-            last_lba: p1_last_lba,
-            attributes: 0,
-            name: format!("ferraid-parity-{pool_name}"),
-        },
-        GptPartitionSpec {
-            part_num: 2,
-            type_guid: FERRAID_META_TYPE_GUID_BYTES,
-            part_uuid: generate_gpt_uuid()?,
-            first_lba: p2_first_lba,
-            last_lba: p2_last_lba,
-            attributes: 0,
-            name: format!("ferraid-meta-{pool_name}"),
-        },
-    ])
-}
-
-/// Plan a `MetadataMode::ParityMeta` Variant B (opportunistic head Partition 2)
-/// GPT layout for equal-sized adoption of 1 MiB-aligned full-capacity data
-/// disks (Design 01 §2.2):
-///
-/// - Partition 2 (`FERRAID_META_TYPE_GUID`):
-///   - 512 B logical sectors: `LBA 40..=2047` (`[20 KiB, 1024 KiB)`, `1,004 KiB` = `251` × 4 KiB pages)
-///   - 4096 B (4Kn) logical sectors: `LBA 6..=255` (`[24 KiB, 1024 KiB)`, `1,000 KiB` = `250` × 4 KiB pages)
-/// - Partition 1 (`FERRAID_PARITY_TYPE_GUID`):
-///   - `[1 MiB .. align_down((last_usable_lba + 1) * lbs, 4 KiB))`
-///   - Verifies `P1_len >= min_p1_len`.
-pub fn plan_parity_head_gpt(
-    dev_len: u64,
-    logical_bs: u64,
-    pool_name: &str,
-    min_p1_len: u64,
-) -> Result<Vec<GptPartitionSpec>> {
-    let (_, _, first_usable_lba, last_usable_lba) = standard_gpt_bounds(dev_len, logical_bs)?;
-
-    let (p2_first_lba, p2_last_lba) = match logical_bs {
-        512 => (40u64, 2047u64),
-        4096 => (6u64, 255u64),
-        other => bail!(
-            "Variant B head Partition 2 requires 512 B or 4096 B logical sectors (got {other})"
-        ),
+    let p1_type = match role {
+        MemberRole::Data => LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        MemberRole::Parity => FERRAID_PARITY_TYPE_GUID_BYTES,
     };
 
-    let p1_start = GPT_ALIGN_1MIB;
-    let usable_end_bytes = (last_usable_lba + 1) * logical_bs;
-    let p1_end = align_down(usable_end_bytes, GPT_ALIGN_4KIB);
-    let p1_len = p1_end.checked_sub(p1_start).ok_or_else(|| {
-        anyhow::anyhow!("disk too small ({dev_len} B) for Variant B head-gap GPT layout")
-    })?;
-    ensure!(
-        p1_len > 0 && p1_len >= min_p1_len,
-        "parity Partition 1 ({p1_len} B) is smaller than required min_p1_len ({min_p1_len} B)"
-    );
-
-    let p1_first_lba = p1_start / logical_bs;
-    let p1_last_lba = p1_end / logical_bs - 1;
-    ensure!(
-        p2_first_lba >= first_usable_lba
-            && p2_last_lba < p1_first_lba
-            && p1_last_lba <= last_usable_lba,
-        "Variant B partitions outside usable bounds {first_usable_lba}..={last_usable_lba}"
-    );
-
     Ok(vec![
         GptPartitionSpec {
             part_num: 1,
-            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            type_guid: p1_type,
             part_uuid: generate_gpt_uuid()?,
             first_lba: p1_first_lba,
             last_lba: p1_last_lba,
             attributes: 0,
-            name: format!("ferraid-parity-{pool_name}"),
+            name: part1_label.to_string(),
         },
         GptPartitionSpec {
             part_num: 2,
@@ -822,8 +722,119 @@ pub fn plan_parity_head_gpt(
     ])
 }
 
-/// Default tail metadata size re-exported for callers planning fresh pools.
-pub const DEFAULT_PARITY_META_TAIL_BYTES: u64 = PARITY_META_TAIL_BYTES;
+/// Non-destructively append a dedicated `FERRAID_META_TYPE_GUID` metadata
+/// partition (exact length `meta_bytes`, normally 16 MiB) in free tail space
+/// after all existing partitions on an existing UEFI GPT disk
+/// (`--mode gpt --keep-existing-data`).
+///
+/// - Preserves EVERY existing partition entry verbatim (`part_num`, `type_guid`,
+///   `part_uuid`, `first_lba`, `last_lba`, `attributes`, `name`).
+/// - Callers must pass `existing.disk_guid` to [`write_gpt_layout`] so the
+///   existing `DiskGUID` is also preserved verbatim.
+/// - Refuses if a `FERRAID_META_TYPE_GUID` partition already exists.
+/// - Returns a clear error if fewer than `meta_bytes` remain free at the GPT
+///   tail, advising freeing 16 MiB at the GPT tail or using `--mode external`.
+pub fn plan_append_meta_partition(
+    existing: &GptTable,
+    meta_bytes: u64,
+    pool_name: &str,
+) -> Result<Vec<GptPartitionSpec>> {
+    validate_logical_bs(existing.logical_bs)?;
+    ensure!(
+        meta_bytes > 0 && meta_bytes.is_multiple_of(GPT_ALIGN_4KIB),
+        "meta_bytes ({meta_bytes}) must be a positive 4 KiB multiple"
+    );
+    ensure!(
+        existing
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .is_empty(),
+        "disk already contains a ferraid metadata partition ({}); refusing to append another",
+        ferraid_core::meta_region::FERRAID_META_TYPE_GUID
+    );
+
+    let mut used_nums: BTreeSet<u32> = BTreeSet::new();
+    let mut specs: Vec<GptPartitionSpec> = Vec::with_capacity(existing.partitions.len() + 1);
+    let mut max_last_lba: Option<u64> = None;
+    for p in &existing.partitions {
+        used_nums.insert(p.part_num);
+        max_last_lba = Some(max_last_lba.map_or(p.last_lba, |m| m.max(p.last_lba)));
+        specs.push(GptPartitionSpec {
+            part_num: p.part_num,
+            type_guid: p.type_guid,
+            part_uuid: p.part_uuid,
+            first_lba: p.first_lba,
+            last_lba: p.last_lba,
+            attributes: p.attributes,
+            name: p.name.clone(),
+        });
+    }
+
+    let next_part_num = (1..=GPT_ENTRY_COUNT)
+        .find(|n| !used_nums.contains(n))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "GPT partition table is full (all {GPT_ENTRY_COUNT} slots occupied); \
+                 free a partition slot or use --mode external"
+            )
+        })?;
+
+    let lbs = existing.logical_bs;
+    let min_start_lba = max_last_lba.map_or(existing.first_usable_lba, |l| l.saturating_add(1));
+    let min_start_bytes = min_start_lba.saturating_mul(lbs);
+    let usable_end_bytes = existing
+        .last_usable_lba
+        .saturating_add(1)
+        .saturating_mul(lbs);
+
+    // Prefer 1 MiB end-alignment at the GPT tail; fall back to 4 KiB alignment
+    // if 1 MiB rounding trims away just enough slack to prevent a fit.
+    let candidate_1m = align_down(usable_end_bytes, GPT_ALIGN_1MIB)
+        .checked_sub(meta_bytes)
+        .filter(|&start| start >= min_start_bytes)
+        .map(|start| (start, start + meta_bytes));
+    let candidate_4k = align_down(usable_end_bytes, GPT_ALIGN_4KIB)
+        .checked_sub(meta_bytes)
+        .filter(|&start| start >= min_start_bytes)
+        .map(|start| (start, start + meta_bytes));
+
+    let Some((p2_start, p2_end)) = candidate_1m.or(candidate_4k) else {
+        let free_bytes = usable_end_bytes.saturating_sub(min_start_bytes);
+        let need_mib = meta_bytes.div_ceil(GPT_ALIGN_1MIB);
+        anyhow::bail!(
+            "insufficient free space at GPT tail for {meta_bytes} B ({need_mib} MiB) ferraid \
+             metadata partition (only {free_bytes} B free after last partition); \
+             shrink the last partition to free at least {need_mib} MiB at the GPT tail or use \
+             --mode external"
+        );
+    };
+
+    let p2_first_lba = p2_start / lbs;
+    let p2_last_lba = p2_end / lbs - 1;
+    ensure!(
+        p2_first_lba >= existing.first_usable_lba
+            && p2_last_lba <= existing.last_usable_lba
+            && max_last_lba.is_none_or(|m| p2_first_lba > m),
+        "planned appended metadata partition {p2_first_lba}..={p2_last_lba} conflicts with \
+         existing partitions or usable bounds {}..={}",
+        existing.first_usable_lba,
+        existing.last_usable_lba
+    );
+
+    specs.push(GptPartitionSpec {
+        part_num: next_part_num,
+        type_guid: FERRAID_META_TYPE_GUID_BYTES,
+        part_uuid: generate_gpt_uuid()?,
+        first_lba: p2_first_lba,
+        last_lba: p2_last_lba,
+        attributes: 0,
+        name: format!("ferraid-meta-{pool_name}"),
+    });
+    specs.sort_by_key(|s| s.part_num);
+    Ok(specs)
+}
+
+/// Default tail metadata size re-exported for callers planning `MetadataMode::Gpt` pools.
+pub const DEFAULT_MEMBER_META_TAIL_BYTES: u64 = MEMBER_META_TAIL_BYTES;
 
 // ---- Kernel partition table reread ---------------------------------------
 
@@ -936,7 +947,15 @@ mod tests {
             let dev_len = 64 << 20; // 64 MiB
             let tmp = TmpFile::new(&format!("rt_{lbs}"), dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
-            let specs = plan_parity_tail_gpt(dev_len, lbs, "tank", PARITY_META_TAIL_BYTES).unwrap();
+            let specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Parity,
+                "ferraid-parity-tank",
+                "tank",
+                MEMBER_META_TAIL_BYTES,
+            )
+            .unwrap();
 
             let written = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
             assert_eq!(written.logical_bs, lbs);
@@ -983,8 +1002,15 @@ mod tests {
         let dev_len = 64 << 20;
         let tmp = TmpFile::new("fallback", dev_len);
         let disk_guid = generate_gpt_uuid().unwrap();
-        let specs =
-            plan_fresh_data_gpt(dev_len, lbs, "ferraid-data-tank", PARITY_META_TAIL_BYTES).unwrap();
+        let specs = plan_member_gpt(
+            dev_len,
+            lbs,
+            MemberRole::Data,
+            "ferraid-data-tank",
+            "tank",
+            MEMBER_META_TAIL_BYTES,
+        )
+        .unwrap();
         let written = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
 
         // Corrupt one byte in Primary GPT header (breaks header CRC32).
@@ -1015,36 +1041,51 @@ mod tests {
     }
 
     #[test]
-    fn variant_a_exact_layout_and_data_p1_equals_parity_p1() {
-        // Test both round capacities and realistic odd HDD sizes on 512 B and 4Kn.
+    fn symmetric_member_gpt_data_p1_equals_parity_p1() {
         let cases = [
             (64u64 << 20, 512u64),
             (64u64 << 20, 4096u64),
-            // Realistic odd-sized 20 TB drive (not a 1 MiB multiple).
             (20_000_588_955_648u64, 512u64),
             (20_000_588_955_648u64, 4096u64),
-            // 100 MiB + 123 * 4096 bytes.
             ((100 << 20) + 123 * 4096, 512u64),
             ((100 << 20) + 123 * 4096, 4096u64),
         ];
 
         for (dev_len, lbs) in cases {
-            let data_specs =
-                plan_fresh_data_gpt(dev_len, lbs, "ferraid-data-pool0", PARITY_META_TAIL_BYTES)
-                    .unwrap();
-            let parity_specs =
-                plan_parity_tail_gpt(dev_len, lbs, "pool0", PARITY_META_TAIL_BYTES).unwrap();
+            let data_specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Data,
+                "ferraid-data-pool0",
+                "pool0",
+                MEMBER_META_TAIL_BYTES,
+            )
+            .unwrap();
+            let parity_specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Parity,
+                "ferraid-parity-pool0",
+                "pool0",
+                MEMBER_META_TAIL_BYTES,
+            )
+            .unwrap();
 
-            assert_eq!(data_specs.len(), 1);
+            assert_eq!(data_specs.len(), 2);
             assert_eq!(parity_specs.len(), 2);
 
             let dp1 = &data_specs[0];
+            let dp2 = &data_specs[1];
             let pp1 = &parity_specs[0];
             let pp2 = &parity_specs[1];
 
             // Partition numbers & types.
             assert_eq!(dp1.part_num, 1);
             assert_eq!(dp1.type_guid, LINUX_FILESYSTEM_TYPE_GUID_BYTES);
+            assert_eq!(dp2.part_num, 2);
+            assert_eq!(dp2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
+            assert_eq!(dp2.name, "ferraid-meta-pool0");
+
             assert_eq!(pp1.part_num, 1);
             assert_eq!(pp1.type_guid, FERRAID_PARITY_TYPE_GUID_BYTES);
             assert_eq!(pp1.name, "ferraid-parity-pool0");
@@ -1052,108 +1093,144 @@ mod tests {
             assert_eq!(pp2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
             assert_eq!(pp2.name, "ferraid-meta-pool0");
 
-            // Exact alignment & byte-identical data_p1_len == parity_p1_len!
+            // Exact symmetric alignment & byte-identical data_p1_len == parity_p1_len and P2 bounds!
             assert_eq!(dp1.start_bytes(lbs), GPT_ALIGN_1MIB);
             assert_eq!(pp1.start_bytes(lbs), GPT_ALIGN_1MIB);
-            assert_eq!(dp1.len_bytes(lbs), pp1.len_bytes(lbs));
             assert_eq!(dp1.first_lba, pp1.first_lba);
             assert_eq!(dp1.last_lba, pp1.last_lba);
+            assert_eq!(dp1.len_bytes(lbs), pp1.len_bytes(lbs));
             assert_eq!(pp1.len_bytes(lbs) % GPT_ALIGN_1MIB, 0);
 
-            // Partition 2 sits immediately after Partition 1 and is exact 16 MiB.
+            assert_eq!(dp2.first_lba, pp2.first_lba);
+            assert_eq!(dp2.last_lba, pp2.last_lba);
             assert_eq!(pp2.first_lba, pp1.last_lba + 1);
-            assert_eq!(pp2.len_bytes(lbs), PARITY_META_TAIL_BYTES);
+            assert_eq!(pp2.len_bytes(lbs), MEMBER_META_TAIL_BYTES);
             assert_eq!(pp2.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
 
             // Backup GPT stays completely intact above Partition 2.
             let (_, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
             assert!(pp2.last_lba <= last_usable);
 
-            // Partition 2 satisfies MetaGeometry::dedicated_partition at 1 GiB regions.
-            let geom = MetaGeometry::dedicated_partition(
+            // Both data and parity Partition 2 satisfy MetaGeometry constructors.
+            let dg =
+                MetaGeometry::dedicated_data_partition(dp2.len_bytes(lbs), MetaParams::default())
+                    .unwrap();
+            let pg = MetaGeometry::dedicated_partition(
                 pp2.len_bytes(lbs),
                 pp1.len_bytes(lbs),
                 1 << 30,
                 MetaParams::default(),
             )
             .unwrap();
-            assert_eq!(geom.meta_len(), PARITY_META_TAIL_BYTES);
-            assert_eq!(geom.usable(), 0);
+            assert_eq!(dg, pg);
+            assert_eq!(pg.meta_len(), MEMBER_META_TAIL_BYTES);
+            assert_eq!(pg.usable(), 0);
         }
     }
 
     #[test]
-    fn variant_b_exact_doc1_table_512b_and_4kn() {
-        // 512 B: Partition 2 at LBA 40..=2047 ([20 KiB, 1024 KiB) = 1,004 KiB = 1,028,096 B = 251 pages).
-        let dev_len_512 = 1u64 << 30; // 1 GiB
-        let specs_512 = plan_parity_head_gpt(dev_len_512, 512, "adopted", 0).unwrap();
-        assert_eq!(specs_512.len(), 2);
-        let p1 = &specs_512[0];
-        let p2 = &specs_512[1];
-        assert_eq!(p1.part_num, 1);
-        assert_eq!(p1.type_guid, FERRAID_PARITY_TYPE_GUID_BYTES);
-        assert_eq!(p2.part_num, 2);
-        assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
-        assert_eq!(p2.first_lba, 40);
-        assert_eq!(p2.last_lba, 2047);
-        assert_eq!(p2.start_bytes(512), 20 * 1024);
-        assert_eq!(p2.len_bytes(512), 1_028_096); // 1,004 KiB
-        assert_eq!(p2.len_bytes(512) / 4096, 251);
-        assert_eq!(p1.first_lba, 2048); // 1 MiB
-        assert_eq!(p1.start_bytes(512), GPT_ALIGN_1MIB);
-        let (_, last_usable_512) = usable_lba_bounds(dev_len_512, 512).unwrap();
-        let expected_p1_end_512 = align_down((last_usable_512 + 1) * 512, 4096);
-        assert_eq!(p1.len_bytes(512), expected_p1_end_512 - GPT_ALIGN_1MIB);
-        assert_eq!(p1.len_bytes(512) % 4096, 0);
+    fn plan_append_meta_partition_preserves_p1_and_payload_verbatim() {
+        for &lbs in &[512u64, 4096u64] {
+            let dev_len = 64u64 << 20;
+            let tmp = TmpFile::new(&format!("append_{lbs}"), dev_len);
+            let orig_disk_guid = generate_gpt_uuid().unwrap();
+            let orig_p1_uuid = generate_gpt_uuid().unwrap();
+            let p1_first_lba = GPT_ALIGN_1MIB / lbs;
+            let p1_last_lba = (40u64 << 20) / lbs - 1; // leaves > 23 MiB at GPT tail
+            let orig_specs = vec![GptPartitionSpec {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: orig_p1_uuid,
+                first_lba: p1_first_lba,
+                last_lba: p1_last_lba,
+                attributes: 0x0000_0000_0000_0005, // custom UEFI attribute bits
+                name: "existing-user-data".into(),
+            }];
+            let initial_table =
+                write_gpt_layout(&tmp.file, dev_len, lbs, orig_disk_guid, &orig_specs).unwrap();
 
-        // Verify Variant B 512 B Partition 2 fits MetaGeometry::dedicated_partition (122 intent pages).
-        let geom_512 = MetaGeometry::dedicated_partition(
-            p2.len_bytes(512),
-            p1.len_bytes(512),
-            1 << 26, // 64 MiB regions
-            MetaParams::default(),
-        )
-        .unwrap();
-        assert_eq!(geom_512.intent_window_len(), 122 * 4096);
+            // Write recognizable user payload bytes across Partition 1 head & tail.
+            let head_pattern = vec![0xA5u8; 8192];
+            let tail_pattern = vec![0x5Au8; 8192];
+            let p1_start = p1_first_lba * lbs;
+            let p1_end = (p1_last_lba + 1) * lbs;
+            tmp.file.write_all_at(&head_pattern, p1_start).unwrap();
+            tmp.file
+                .write_all_at(&tail_pattern, p1_end - tail_pattern.len() as u64)
+                .unwrap();
 
-        // 4Kn: Partition 2 at LBA 6..=255 ([24 KiB, 1024 KiB) = 1,000 KiB = 1,024,000 B = 250 pages).
-        let dev_len_4k = 1u64 << 30;
-        let specs_4k = plan_parity_head_gpt(dev_len_4k, 4096, "adopted", 0).unwrap();
-        let p1_4k = &specs_4k[0];
-        let p2_4k = &specs_4k[1];
-        assert_eq!(p2_4k.first_lba, 6);
-        assert_eq!(p2_4k.last_lba, 255);
-        assert_eq!(p2_4k.start_bytes(4096), 24 * 1024);
-        assert_eq!(p2_4k.len_bytes(4096), 1_024_000); // 1,000 KiB
-        assert_eq!(p2_4k.len_bytes(4096) / 4096, 250);
-        assert_eq!(p1_4k.first_lba, 256); // 1 MiB
-        assert_eq!(p1_4k.start_bytes(4096), GPT_ALIGN_1MIB);
-        let (_, last_usable_4k) = usable_lba_bounds(dev_len_4k, 4096).unwrap();
-        let expected_p1_end_4k = align_down((last_usable_4k + 1) * 4096, 4096);
-        assert_eq!(p1_4k.len_bytes(4096), expected_p1_end_4k - GPT_ALIGN_1MIB);
+            let appended_specs =
+                plan_append_meta_partition(&initial_table, MEMBER_META_TAIL_BYTES, "keeppool")
+                    .unwrap();
+            assert_eq!(appended_specs.len(), 2);
+            let updated_table = write_gpt_layout(
+                &tmp.file,
+                dev_len,
+                lbs,
+                initial_table.disk_guid,
+                &appended_specs,
+            )
+            .unwrap();
 
-        let geom_4k = MetaGeometry::dedicated_partition(
-            p2_4k.len_bytes(4096),
-            p1_4k.len_bytes(4096),
-            1 << 26,
-            MetaParams::default(),
-        )
-        .unwrap();
-        assert_eq!(geom_4k.intent_window_len(), 121 * 4096);
+            // DiskGUID and EVERY Partition 1 field must be preserved verbatim.
+            assert_eq!(updated_table.disk_guid, orig_disk_guid);
+            let p1_before = initial_table.partition(1).unwrap();
+            let p1_after = updated_table.partition(1).unwrap();
+            assert_eq!(p1_after, p1_before);
+            assert_eq!(p1_after.attributes, 0x0000_0000_0000_0005);
+            assert_eq!(p1_after.name, "existing-user-data");
+            assert_eq!(p1_after.part_uuid, orig_p1_uuid);
 
-        // Verify Variant B writes and round-trips cleanly on disk (note P2 precedes P1 on disk!).
-        let tmp = TmpFile::new("var_b", 8 << 20);
-        let specs = plan_parity_head_gpt(8 << 20, 512, "bpool", 6 << 20).unwrap();
-        let disk_guid = generate_gpt_uuid().unwrap();
-        let written = write_gpt_layout(&tmp.file, 8 << 20, 512, disk_guid, &specs).unwrap();
-        let read = read_gpt(&tmp.file, 8 << 20, 512).unwrap().unwrap();
-        assert_eq!(read, written);
-        assert_eq!(read.partition(2).unwrap().first_lba, 40);
-        assert_eq!(read.partition(2).unwrap().last_lba, 2047);
-        assert_eq!(read.partition(1).unwrap().first_lba, 2048);
+            // Partition 2 sits strictly after Partition 1 with exact 16 MiB size.
+            let p2 = updated_table.partition(2).unwrap();
+            assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
+            assert_eq!(p2.name, "ferraid-meta-keeppool");
+            assert!(p2.first_lba > p1_after.last_lba);
+            assert_eq!(p2.len_bytes(lbs), MEMBER_META_TAIL_BYTES);
 
-        // min_p1_len larger than available must fail.
-        assert!(plan_parity_head_gpt(8 << 20, 512, "bpool", 8 << 20).is_err());
+            // Partition 1 payload bytes must be 100% untouched.
+            let mut got_head = vec![0u8; head_pattern.len()];
+            let mut got_tail = vec![0u8; tail_pattern.len()];
+            tmp.file.read_exact_at(&mut got_head, p1_start).unwrap();
+            tmp.file
+                .read_exact_at(&mut got_tail, p1_end - tail_pattern.len() as u64)
+                .unwrap();
+            assert_eq!(got_head, head_pattern);
+            assert_eq!(got_tail, tail_pattern);
+
+            // Refuses if a FERRAID_META_TYPE_GUID partition already exists.
+            let err =
+                plan_append_meta_partition(&updated_table, MEMBER_META_TAIL_BYTES, "keeppool")
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("already contains"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // Refuses with actionable --mode external hint when < 16 MiB free at GPT tail.
+        let dev_len = 64u64 << 20;
+        let lbs = 512u64;
+        let (_, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
+        let full_table = GptTable {
+            logical_bs: lbs,
+            disk_guid: generate_gpt_uuid().unwrap(),
+            first_usable_lba: 34,
+            last_usable_lba: last_usable,
+            partitions: vec![GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: generate_gpt_uuid().unwrap(),
+                first_lba: 2048,
+                last_lba: last_usable - 1024, // only 512 KiB free
+                attributes: 0,
+                name: "full-data".into(),
+            }],
+        };
+        let err =
+            plan_append_meta_partition(&full_table, MEMBER_META_TAIL_BYTES, "pool0").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--mode external"), "unexpected error: {msg}");
     }
 
     #[test]
@@ -1197,16 +1274,27 @@ mod tests {
             let cases: Vec<(&str, Vec<GptPartitionSpec>)> = vec![
                 (
                     "data",
-                    plan_fresh_data_gpt(dev_len, lbs, "ferraid-data-pool0", PARITY_META_TAIL_BYTES)
-                        .unwrap(),
+                    plan_member_gpt(
+                        dev_len,
+                        lbs,
+                        MemberRole::Data,
+                        "ferraid-data-pool0",
+                        "pool0",
+                        MEMBER_META_TAIL_BYTES,
+                    )
+                    .unwrap(),
                 ),
                 (
-                    "parity_tail",
-                    plan_parity_tail_gpt(dev_len, lbs, "pool0", PARITY_META_TAIL_BYTES).unwrap(),
-                ),
-                (
-                    "parity_head",
-                    plan_parity_head_gpt(dev_len, lbs, "pool0", 60 << 20).unwrap(),
+                    "parity",
+                    plan_member_gpt(
+                        dev_len,
+                        lbs,
+                        MemberRole::Parity,
+                        "ferraid-parity-pool0",
+                        "pool0",
+                        MEMBER_META_TAIL_BYTES,
+                    )
+                    .unwrap(),
                 ),
             ];
 

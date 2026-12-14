@@ -159,9 +159,11 @@ impl CoordState {
                         .config
                         .drain_mirrors_async(DEFAULT_MIRROR_DRAIN_TIMEOUT)
                         .await;
-                    if state.clean_flag_only
-                        && let Some(meta_dir) = state.offarray_meta_dir.clone()
-                    {
+                    if state.clean_flag_only {
+                        let meta_dir = state
+                            .intent_log_dir
+                            .clone()
+                            .unwrap_or_else(|| state.config.host_pool_dir());
                         let (doc, seqno) = state.config.current();
                         let n_parity = doc.members_of(MemberRole::Parity).count();
                         let any_intent_degraded =

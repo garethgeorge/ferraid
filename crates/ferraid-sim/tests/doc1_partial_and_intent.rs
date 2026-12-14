@@ -1,4 +1,4 @@
-//! Doc 1 Phase 1 (Part A) integration tests:
+//! Partial-granule, epoch-bound intent log, and external-intent integration tests:
 //!
 //! 1. Partial final granule clamping across RMW writes, degraded reads, crash +
 //!    `recover`, `rebuild` (both data and parity targets), and `scrub` repair:
@@ -10,21 +10,21 @@
 //!      `[65_536 + 512, 512]` with `atomic_unit = 512`, final `span = 512 B`)
 //! 2. Epoch-bound `IntentLog` header (`HDR_LEN = 41`, `parity_epoch: u64`):
 //!    - round-trip across create, mark, clear, clean shutdown, and reopen
-//!    - backward-compatible open of legacy v1 33-byte header (`parity_epoch == 0`)
+//!    - legacy truncated 33-byte header rejected (`IntentError::NoValidHeader`)
 //!    - epoch mismatch detection & all-dirty recreation at new epoch
-//! 3. `IntentLocation::OffArray` `intent_degraded` resilience on fatal `EIO`:
-//!    - `OffArrayIntentErrorPolicy::DegradeIntent` (writes continue, parity HDD
+//! 3. `IntentLocation::External` `intent_degraded` resilience on fatal `EIO`:
+//!    - `ExternalIntentErrorPolicy::DegradeIntent` (writes continue, parity HDD
 //!      stays `Healthy`, `intent_degraded == true`, `clear_idle` & `settle`
 //!      refuse to clear/mark clean, crash + recreate all-dirty + `recover`
 //!      restores 100% consistent parity, `replace_log` resets `intent_degraded`)
-//!    - `OffArrayIntentErrorPolicy::FailClosed` (clean-region write returns
+//!    - `ExternalIntentErrorPolicy::FailClosed` (clean-region write returns
 //!      `Err`, already-dirty region still writes, parity HDD stays `Healthy`,
 //!      `intent_degraded == true`)
 
 use std::rc::Rc;
 
 use ferraid_core::array::{
-    ArrayCore, ArrayError, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy,
+    ArrayCore, ArrayError, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk_ref::DiskRef;
@@ -923,16 +923,16 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
         assert_ne!(log.params().parity_epoch(), expected_next.parity_epoch());
     }
 
-    // Part B: Backward-compatible open of a legacy v1 33-byte header payload.
+    // Part B: Truncated legacy 33-byte header payloads are rejected as NoValidHeader.
     let v1_dev = SimDev::new(device_len_required(16), substream(seed, "intent-v1"));
     let mut v1_hdr = vec![0u8; 33];
     v1_hdr[0..16].copy_from_slice(&UUID);
     v1_hdr[16..24].copy_from_slice(&16u64.to_le_bytes());
     v1_hdr[24..32].copy_from_slice(&REGION_64K.to_le_bytes());
-    v1_hdr[32] = 0; // unclean
+    v1_hdr[32] = 0;
 
     let mut bitmap_bytes = vec![0u8; 2];
-    bitmap_bytes[0] = 0b0000_0101; // regions 0 and 2 dirty
+    bitmap_bytes[0] = 0b0000_0101;
 
     {
         let d = v1_dev.clone();
@@ -966,33 +966,18 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
         });
     }
 
-    // Open legacy v1 log -> parity_epoch decodes as 0, dirty regions intact.
     {
         let d = v1_dev.clone();
-        let log = Rc::new(drive(&mut ex, async move { IntentLog::open(d).await }).unwrap());
-        assert_eq!(log.params().parity_epoch(), 0);
-        assert_eq!(log.params().region_count(), 16);
-        assert_eq!(log.params().region_size(), REGION_64K);
-        assert!(!log.was_clean_shutdown());
-        assert_eq!(log.dirty_regions(), vec![0, 2]);
-        // Clearing and setting clean shutdown seamlessly upgrades header slot to v2 with epoch 0.
-        let l2 = log.clone();
-        drive(&mut ex, async move {
-            l2.clear_dirty(&[0, 2]).await.unwrap();
-            l2.set_clean_shutdown().await.unwrap();
-        });
-    }
-    {
-        let d = v1_dev.clone();
-        let log = drive(&mut ex, async move { IntentLog::open(d).await }).unwrap();
-        assert_eq!(log.params().parity_epoch(), 0);
-        assert!(log.was_clean_shutdown());
-        assert!(log.dirty_regions().is_empty());
+        let err = drive(&mut ex, async move { IntentLog::open(d).await.err() });
+        assert!(
+            matches!(err, Some(IntentError::NoValidHeader)),
+            "legacy 33-byte intent header must be rejected, got {err:?}"
+        );
     }
 }
 
 // ============================================================================
-// 3. OffArray IntentLocation fatal EIO resilience (DegradeIntent & FailClosed)
+// 3. External IntentLocation fatal EIO resilience (DegradeIntent & FailClosed)
 // ============================================================================
 
 #[test]
@@ -1006,8 +991,8 @@ fn offarray_intent_eio_degrade_intent_resilience() {
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
     rig.core.set_parity_intent_location(
         0,
-        IntentLocation::OffArray,
-        OffArrayIntentErrorPolicy::DegradeIntent,
+        IntentLocation::External,
+        ExternalIntentErrorPolicy::DegradeIntent,
     );
     assert!(!rig.core.parity_intent_degraded(0));
 
@@ -1183,12 +1168,12 @@ fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "offarray-failclosed");
 
-    // --- Part A: OffArray + FailClosed ---
+    // --- Part A: External + FailClosed ---
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
     rig.core.set_parity_intent_location(
         0,
-        IntentLocation::OffArray,
-        OffArrayIntentErrorPolicy::FailClosed,
+        IntentLocation::External,
+        ExternalIntentErrorPolicy::FailClosed,
     );
 
     // Mark region 0 durable-dirty BEFORE the off-array EIO hits.

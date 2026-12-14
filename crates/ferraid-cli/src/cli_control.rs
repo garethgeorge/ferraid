@@ -198,7 +198,7 @@ fn build_pool_list_entry(kp: &KnownPool) -> (PoolTableRow, PoolListJsonItem, u8)
                 && kp
                     .meta
                     .as_ref()
-                    .is_some_and(|m| m.metadata_mode == MetadataMode::OffArray)
+                    .is_some_and(|m| m.metadata_mode == MetadataMode::External)
             {
                 EXIT_ATTENTION
             } else {
@@ -1168,7 +1168,7 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::ParityMeta,
+                metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Fresh,
                 host_config_dir: Some(orig_host),
                 ..Default::default()
@@ -1187,7 +1187,7 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::OffArray,
+                metadata_mode: MetadataMode::External,
                 data_init: DataInitMode::Raw,
                 host_config_dir: Some(local_host.clone()),
                 ..Default::default()
@@ -1199,7 +1199,7 @@ mod tests {
             .unwrap();
         assert!(text.contains("pool foreign_pm"), "got:\n{text}");
         assert!(
-            text.contains("mode: parity-meta   scheme: native   locality: FOREIGN (not imported)"),
+            text.contains("mode: gpt   scheme: native   locality: FOREIGN (not imported)"),
             "got:\n{text}"
         );
         assert!(
@@ -1208,10 +1208,10 @@ mod tests {
         );
         assert!(text.contains("pool local_off"), "got:\n{text}");
         assert!(
-            text.contains("mode: off-array   scheme: native   locality: local"),
+            text.contains("mode: external   scheme: native   locality: local"),
             "got:\n{text}"
         );
-        assert!(text.contains("SingleOffArrayCopy"), "got:\n{text}");
+        assert!(text.contains("SingleConfigCopy"), "got:\n{text}");
         assert!(text.contains("epoch=0"), "got:\n{text}");
     }
 
@@ -1276,10 +1276,10 @@ mod tests {
                         granule_size: 4096,
                         region_size: 65536,
                         parity_cover: 1 << 20,
-                        metadata_mode: MetadataMode::ParityMeta,
-                        metadata: MetadataStatus::ParityMeta {
-                            placement: "tail_16m".into(),
+                        metadata_mode: MetadataMode::Gpt,
+                        metadata: MetadataStatus::Gpt {
                             copies: 1,
+                            intent_dir: None,
                         },
                         parity_scheme: ParityScheme::Native,
                         read_only: false,

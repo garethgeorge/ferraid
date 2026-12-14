@@ -1188,7 +1188,7 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 16 << 20,
-            metadata_mode: MetadataMode::ParityMeta,
+            metadata_mode: MetadataMode::Gpt,
             metadata: MetadataStatus::default(),
             parity_scheme: ParityScheme::Native,
             read_only: false,

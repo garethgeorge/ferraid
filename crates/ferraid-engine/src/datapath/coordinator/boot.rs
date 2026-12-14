@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use ferraid_core::array::{ArrayCore, IntentLocation, OffArrayIntentErrorPolicy};
+use ferraid_core::array::{ArrayCore, ExternalIntentErrorPolicy, IntentLocation};
 use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
 use ferraid_core::config_store::ConfigMirror;
 use ferraid_core::dev_adapters::WindowedDev;
@@ -22,7 +22,7 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::align_up;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, MetaGeometry, probe_anchor};
 use ferraid_proto::status::FailureReason;
 use ferraid_proto::telemetry::IoClass;
@@ -39,8 +39,8 @@ use crate::storage::discovery::{AssembleOptions, ScanDirs, UringSlice};
 use crate::storage::gpt::read_gpt;
 use crate::storage::host_config::{PosixHostConfigStore, mark_dirty_for_boot, read_clean_state};
 use crate::storage::member_format::{
-    ensure_offarray_intent_file, format_parity_intent, intent_params, intent_params_with_epoch,
-    offarray_intent_path, open_parity_intent,
+    ensure_external_intent_file, external_intent_path, format_parity_intent, intent_params,
+    intent_params_with_epoch, open_parity_intent,
 };
 
 /// Default bytes written between durable rebuild `cursor_granule` checkpoints (1 GiB).
@@ -49,7 +49,7 @@ pub const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
 pub const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 
 /// Options controlling pool assembly, degraded parity fencing, `--read-only`
-/// enforcement, `OffArray` runtime behavior, symlink rotation, and rebuild
+/// enforcement, external intent runtime behavior, symlink rotation, and rebuild
 /// checkpointing in [`super::spawn_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
@@ -68,16 +68,18 @@ pub struct StartOptions {
     pub host_config_dir: Option<PathBuf>,
     /// Extra secondary config mirror paths appended to `mirrors.conf`.
     pub extra_config_mirrors: Vec<PathBuf>,
-    /// Override metadata directory for `OffArray` intent logs / `clean_state.json`.
-    pub offarray_meta_dir: Option<PathBuf>,
+    /// Override directory for external intent logs (`intent_p*.img`) /
+    /// `clean_state.json` (supported in both `Gpt` via `--intent-log-dir` and
+    /// `External`).
+    pub intent_log_dir: Option<PathBuf>,
     /// Policy overrides for layered `DataDiskIdentity` binding.
     pub bind_policy: BindPolicy,
     /// Optional `ScanDirs` override for candidate scanning.
     pub scan_dirs: Option<ScanDirs>,
-    /// `OffArray` intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
-    pub offarray_policy: OffArrayIntentErrorPolicy,
-    /// Omit `intent_p*.img` bitmaps in `OffArray` mode and track clean shutdown
-    /// via atomic `clean_state.json`.
+    /// External intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
+    pub external_intent_policy: ExternalIntentErrorPolicy,
+    /// Omit intent bitmaps (`--no-intent-bitmap`) and track clean shutdown via
+    /// atomic `clean_state.json` (supported in both `Gpt` and `External`).
     pub clean_flag_only: bool,
     /// Optional base directory for `/dev/disk/by-ferraid/<pool>/<member>`
     /// symlink updates on online `DiskRename`.
@@ -100,7 +102,7 @@ impl StartOptions {
             pool_hint: self.pool_hint.clone(),
             host_config_dir: self.host_config_dir.clone(),
             extra_config_mirrors: self.extra_config_mirrors.clone(),
-            offarray_meta_dir: self.offarray_meta_dir.clone(),
+            intent_log_dir: self.intent_log_dir.clone(),
             bind_policy: self.bind_policy,
             scan_dirs: self.scan_dirs.clone(),
         }
@@ -204,11 +206,11 @@ pub(super) struct BootAssembly {
     pub(super) scrub_total_granules: u64,
     pub(super) read_only: bool,
     pub(super) read_only_was_clean: bool,
-    pub(super) offarray_meta_dir: Option<PathBuf>,
+    pub(super) intent_log_dir: Option<PathBuf>,
     pub(super) clean_flag_only: bool,
-    pub(super) offarray_policy: OffArrayIntentErrorPolicy,
+    pub(super) external_intent_policy: ExternalIntentErrorPolicy,
     pub(super) config_redundancy_warning: Option<String>,
-    pub(super) offarray_intent_inodes: BTreeMap<u16, (u64, u64)>,
+    pub(super) external_intent_inodes: BTreeMap<u16, (u64, u64)>,
     pub(super) resume_rebuild: Option<PendingResumeRebuild>,
 }
 
@@ -224,7 +226,8 @@ pub(super) fn generate_boot_id() -> u64 {
     now_ms.wrapping_add(seq)
 }
 
-/// Ephemeral unlinked backing file for `OffArray --clean-flag-only` intent logs.
+/// Ephemeral unlinked backing file for `--no-intent-bitmap` / `clean_flag_only`
+/// intent logs.
 pub(super) fn make_ephemeral_intent_dev(min_len: u64, reactor: &UringReactor) -> Result<UringDev> {
     static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -304,12 +307,13 @@ fn path_carries_spare_anchor(path: &Path, array_guid: Guid, spare_guid: Guid) ->
         return false;
     };
     if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev))
+        && anchor.is_dedicated_partition()
         && anchor.array_guid == array_guid
         && anchor.disk_guid == spare_guid
     {
         return true;
     }
-    // Also check ParityMeta GPT Partition 2 inside whole-disk / `.img` spares.
+    // Also check symmetric GPT Partition 2 inside whole-disk / `.img` spares.
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -344,10 +348,11 @@ fn path_carries_spare_anchor(path: &Path, array_guid: Guid, spare_guid: Guid) ->
     false
 }
 
-/// Assemble the pool across `TailAll`, `ParityMeta`, or `OffArray`, construct
-/// the per-array [`OffloadPool`] wired into [`PosixHostConfigStore::with_offload`],
-/// wrap every member and intent log in [`MeteredUringDev`] sharing one
-/// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`].
+/// Assemble the pool across [`MetadataMode::Gpt`] or [`MetadataMode::External`],
+/// construct the per-array [`OffloadPool`] wired into
+/// [`PosixHostConfigStore::with_offload`], wrap every member and intent log in
+/// [`MeteredUringDev`] sharing one `Arc<AtomicDiskTelemetry>` per physical disk,
+/// and build the live [`Core`].
 ///
 /// Leaves `channel`'s eventfd armed on `reactor` with `doorbell_buf` so the
 /// coordinator service loop can enter immediately upon return.
@@ -393,11 +398,6 @@ pub(super) fn assemble_core(
             .filter(|md| md.member.state == MemberState::Ok && !md.standin)
             .filter_map(|md| {
                 let (slice, geom) = md.meta.as_ref()?;
-                if meta.metadata_mode == MetadataMode::ParityMeta
-                    && md.member.role == MemberRole::Data
-                {
-                    return None;
-                }
                 Some((slice.clone(), *geom))
             })
             .map(|(slice, geom)| {
@@ -426,19 +426,18 @@ pub(super) fn assemble_core(
         assembly.mirror
     };
 
-    let clean_flag_pre_clean =
-        if meta.metadata_mode == MetadataMode::OffArray && opts.clean_flag_only {
-            let meta_dir = assembly
-                .offarray_meta_dir
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("OffArray assembly missing offarray_meta_dir"))?;
-            matches!(
-                read_clean_state(meta_dir)?,
-                Some(st) if st.clean && st.seqno == initial_seqno
-            )
-        } else {
-            false
-        };
+    let clean_state_dir = assembly
+        .intent_log_dir
+        .clone()
+        .unwrap_or_else(|| mirror.host().pool_dir().to_path_buf());
+    let clean_flag_pre_clean = if opts.clean_flag_only {
+        matches!(
+            read_clean_state(&clean_state_dir)?,
+            Some(st) if st.clean && st.seqno == initial_seqno
+        )
+    } else {
+        false
+    };
 
     // ---- Pre-write degraded parity fencing & pending identity refreshes ----
     // When starting R/W degraded with an absent parity member, durably mark it
@@ -582,13 +581,13 @@ pub(super) fn assemble_core(
             expected: IntentParams,
             name: String,
         },
-        OffArrayFile {
+        ExternalFile {
             path: PathBuf,
             telem: Arc<AtomicDiskTelemetry>,
             expected: IntentParams,
             name: String,
         },
-        OffArrayCleanFlag {
+        CleanFlag {
             telem: Arc<AtomicDiskTelemetry>,
             expected: IntentParams,
             was_clean: bool,
@@ -616,57 +615,47 @@ pub(super) fn assemble_core(
             });
             continue;
         }
-        match meta.metadata_mode {
-            MetadataMode::TailAll | MetadataMode::ParityMeta => {
-                let (meta_slice, meta_geom) = md.meta.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "parity member {} missing metadata container geometry",
-                        md.member.name
-                    )
+        if opts.clean_flag_only {
+            plans.push(IntentOpenPlan::CleanFlag {
+                telem,
+                expected,
+                was_clean: clean_flag_pre_clean && !has_fence,
+                name: md.member.name.clone(),
+            });
+        } else if let Some(ref meta_dir) = assembly.intent_log_dir {
+            plans.push(IntentOpenPlan::ExternalFile {
+                path: external_intent_path(meta_dir, j),
+                telem,
+                expected,
+                name: md.member.name.clone(),
+            });
+        } else {
+            let (meta_slice, meta_geom) = md.meta.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "parity member {} missing Partition 2 metadata container geometry",
+                    md.member.name
+                )
+            })?;
+            let intent_off = meta_slice
+                .base
+                .checked_add(meta_geom.usable())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("intent window offset overflow for {}", md.member.name)
                 })?;
-                let intent_off =
-                    meta_slice
-                        .base
-                        .checked_add(meta_geom.usable())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("intent window offset overflow for {}", md.member.name)
-                        })?;
-                let intent_len = meta_geom.intent_window_len();
-                plans.push(IntentOpenPlan::OnDiskSlice {
-                    slice: UringSlice::new(meta_slice.dev.clone(), intent_off, intent_len),
-                    telem,
-                    expected,
-                    name: md.member.name.clone(),
-                });
-            }
-            MetadataMode::OffArray => {
-                let meta_dir = assembly
-                    .offarray_meta_dir
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("OffArray missing offarray_meta_dir"))?;
-                if opts.clean_flag_only {
-                    plans.push(IntentOpenPlan::OffArrayCleanFlag {
-                        telem,
-                        expected,
-                        was_clean: clean_flag_pre_clean && !has_fence,
-                        name: md.member.name.clone(),
-                    });
-                } else {
-                    plans.push(IntentOpenPlan::OffArrayFile {
-                        path: offarray_intent_path(meta_dir, j),
-                        telem,
-                        expected,
-                        name: md.member.name.clone(),
-                    });
-                }
-            }
+            let intent_len = meta_geom.intent_window_len();
+            plans.push(IntentOpenPlan::OnDiskSlice {
+                slice: UringSlice::new(meta_slice.dev.clone(), intent_off, intent_len),
+                telem,
+                expected,
+                name: md.member.name.clone(),
+            });
         }
     }
 
     struct OpenedIntents {
         intents: Vec<Option<IntentLog<Dev>>>,
         read_only_was_clean: bool,
-        offarray_intent_inodes: BTreeMap<u16, (u64, u64)>,
+        external_intent_inodes: BTreeMap<u16, (u64, u64)>,
     }
 
     let read_only = opts.read_only;
@@ -674,7 +663,7 @@ pub(super) fn assemble_core(
     let OpenedIntents {
         intents,
         read_only_was_clean,
-        offarray_intent_inodes,
+        external_intent_inodes,
     } = drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
         let mut intents = Vec::with_capacity(plans.len());
         let mut ro_clean = true;
@@ -731,7 +720,7 @@ pub(super) fn assemble_core(
                         }
                     }
                 }
-                IntentOpenPlan::OffArrayFile {
+                IntentOpenPlan::ExternalFile {
                     path,
                     telem,
                     expected,
@@ -744,7 +733,7 @@ pub(super) fn assemble_core(
                             .is_some_and(|m| m.is_file() && m.len() >= req_len);
                         if !existing_ok {
                             log::warn!(
-                                "read-only boot: off-array intent file {} for {name} missing or \
+                                "read-only boot: external intent file {} for {name} missing or \
                                  too small; holding parity failed without creating file",
                                 path.display()
                             );
@@ -754,7 +743,7 @@ pub(super) fn assemble_core(
                         }
                         let idev = UringDev::open(&path, reactor_for_intents.clone())
                             .with_context(|| {
-                                format!("open off-array intent file {}", path.display())
+                                format!("open external intent file {}", path.display())
                             })?;
                         let len = idev.len_bytes();
                         let mdev = MeteredUringDev::with_telemetry(idev, telem, IoClass::Intent);
@@ -769,7 +758,7 @@ pub(super) fn assemble_core(
                             }
                             None => {
                                 log::warn!(
-                                    "read-only boot: off-array intent file {} for {name} is \
+                                    "read-only boot: external intent file {} for {name} is \
                                      invalid/stale; holding parity failed without mutating file",
                                     path.display()
                                 );
@@ -778,10 +767,10 @@ pub(super) fn assemble_core(
                             }
                         }
                     } else {
-                        ensure_offarray_intent_file(&path, req_len)?;
+                        ensure_external_intent_file(&path, req_len)?;
                         let idev = UringDev::open(&path, reactor_for_intents.clone())
                             .with_context(|| {
-                                format!("open off-array intent file {}", path.display())
+                                format!("open external intent file {}", path.display())
                             })?;
                         let idev_ino = idev.dev_inode();
                         let len = idev.len_bytes();
@@ -803,14 +792,14 @@ pub(super) fn assemble_core(
                             }
                             None => {
                                 log::warn!(
-                                    "off-array parity {name}: recreating {} all-dirty at parity_epoch={}",
+                                    "external parity intent {name}: recreating {} all-dirty at parity_epoch={}",
                                     path.display(),
                                     expected.parity_epoch()
                                 );
                                 let log = format_parity_intent(mk_win()?, &expected)
                                     .await
                                     .with_context(|| {
-                                        format!("format off-array intent file {}", path.display())
+                                        format!("format external intent file {}", path.display())
                                     })?;
                                 if let Some(ino) = idev_ino {
                                     intent_inodes.insert(j as u16, ino);
@@ -820,7 +809,7 @@ pub(super) fn assemble_core(
                         }
                     }
                 }
-                IntentOpenPlan::OffArrayCleanFlag {
+                IntentOpenPlan::CleanFlag {
                     telem,
                     expected,
                     was_clean,
@@ -850,7 +839,7 @@ pub(super) fn assemble_core(
         Ok::<_, anyhow::Error>(OpenedIntents {
             intents,
             read_only_was_clean: ro_clean,
-            offarray_intent_inodes: intent_inodes,
+            external_intent_inodes: intent_inodes,
         })
     })??;
 
@@ -858,9 +847,13 @@ pub(super) fn assemble_core(
     let core: Rc<Core> = ArrayCore::new_with_optional_intents(layout, data, parity, intents)
         .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
 
-    if meta.metadata_mode == MetadataMode::OffArray {
+    if opts.clean_flag_only || assembly.intent_log_dir.is_some() {
         for j in 0..assembly.parity.len() {
-            core.set_parity_intent_location(j, IntentLocation::OffArray, opts.offarray_policy);
+            core.set_parity_intent_location(
+                j,
+                IntentLocation::External,
+                opts.external_intent_policy,
+            );
         }
     }
 
@@ -901,12 +894,8 @@ pub(super) fn assemble_core(
         }
     }
 
-    if meta.metadata_mode == MetadataMode::OffArray
-        && opts.clean_flag_only
-        && !opts.read_only
-        && let Some(ref meta_dir) = assembly.offarray_meta_dir
-    {
-        mark_dirty_for_boot(meta_dir, seqno)?;
+    if opts.clean_flag_only && !opts.read_only {
+        mark_dirty_for_boot(&clean_state_dir, seqno)?;
     }
 
     let parity_cover = core.parity_cover();
@@ -917,6 +906,8 @@ pub(super) fn assemble_core(
         .map(|i| core.vdev_io_align(i).unwrap_or(512))
         .collect();
 
+    // Symmetric fanout: EVERY present Ok non-standin member with Partition 2
+    // metadata (BOTH data and parity in Gpt mode; empty in External mode).
     let fanout: BTreeMap<Guid, (UringSlice, MetaGeometry)> = assembly
         .data
         .iter()
@@ -924,10 +915,6 @@ pub(super) fn assemble_core(
         .filter(|md| md.member.state == MemberState::Ok && !md.standin)
         .filter_map(|md| {
             let (slice, geom) = md.meta.as_ref()?;
-            if meta.metadata_mode == MetadataMode::ParityMeta && md.member.role == MemberRole::Data
-            {
-                return None;
-            }
             Some((md.member.guid, (slice.clone(), *geom)))
         })
         .collect();
@@ -988,11 +975,11 @@ pub(super) fn assemble_core(
         scrub_total_granules,
         read_only: opts.read_only,
         read_only_was_clean,
-        offarray_meta_dir: assembly.offarray_meta_dir,
+        intent_log_dir: assembly.intent_log_dir,
         clean_flag_only: opts.clean_flag_only,
-        offarray_policy: opts.offarray_policy,
+        external_intent_policy: opts.external_intent_policy,
         config_redundancy_warning: assembly.config_redundancy_warning,
-        offarray_intent_inodes,
+        external_intent_inodes,
         resume_rebuild,
     })
 }

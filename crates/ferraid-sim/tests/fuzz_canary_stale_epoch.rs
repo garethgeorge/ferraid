@@ -20,7 +20,7 @@ use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
     MemberRole, MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
@@ -37,13 +37,22 @@ const REGION: u64 = 16384;
 
 type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
 
+fn data_part2_geom() -> MetaGeometry {
+    MetaGeometry::dedicated_data_partition(
+        PART2_LEN,
+        MetaParams {
+            config_slot_bytes: SLOT_BYTES,
+        },
+    )
+    .expect("valid sim dedicated data Partition 2")
+}
+
 fn part2_geom(parity_len: u64) -> MetaGeometry {
     MetaGeometry::dedicated_partition(
         PART2_LEN,
         parity_len,
         REGION,
         MetaParams {
-            reserve_bytes: PART2_LEN,
             config_slot_bytes: SLOT_BYTES,
         },
     )
@@ -103,8 +112,10 @@ struct CanaryRig {
     data_lens: Vec<u64>,
     parity_len: u64,
     region_count: u64,
+    d2_geom: MetaGeometry,
     p2_geom: MetaGeometry,
     data_devs: Vec<SimDev>,
+    data_metas: Vec<SimDev>,
     p0_payload: SimDev,
     p0_meta: SimDev,
     host: SimHostStore,
@@ -119,12 +130,16 @@ impl CanaryRig {
         let data_lens = vec![disk_len; n_data];
         let parity_len = disk_len;
         let region_count = parity_len.div_ceil(REGION);
+        let d2_geom = data_part2_geom();
         let p2_geom = part2_geom(parity_len);
         let array_guid = make_guid(0xAA, 0, seed);
         let p0_guid = make_guid(0xE0, 0, seed);
 
         let data_devs: Vec<SimDev> = (0..n_data)
             .map(|i| SimDev::with_atomic_unit(disk_len, 4096, substream(seed, &format!("d{i}"))))
+            .collect();
+        let data_metas: Vec<SimDev> = (0..n_data)
+            .map(|i| SimDev::new(PART2_LEN, substream(seed, &format!("d{i}-meta"))))
             .collect();
         let p0_payload = SimDev::with_atomic_unit(parity_len, 4096, substream(seed, "p0"));
         let p0_meta = SimDev::new(PART2_LEN, substream(seed, "p0-meta"));
@@ -141,7 +156,7 @@ impl CanaryRig {
                 io_offset: 0,
                 slot: None,
                 parity_epoch: 0,
-                tail_geom: None,
+                tail_geom: Some(d2_geom),
                 identity: Some(DataDiskIdentity {
                     dev_len_bytes: disk_len,
                     part_uuid: Some(format!("00000000-0000-4000-8000-{seed:08x}000{i}")),
@@ -176,8 +191,8 @@ impl CanaryRig {
         });
 
         let meta = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_V2,
-            metadata_mode: MetadataMode::ParityMeta,
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
             parity_scheme: ParityScheme::Native,
             array_guid,
             array_name: format!("canary-epoch-{seed:x}"),
@@ -190,11 +205,21 @@ impl CanaryRig {
         meta.validate().unwrap();
 
         let expected0 = IntentParams::new(array_guid.uuid16(), REGION, region_count).with_epoch(0);
+        for (i, dmeta) in data_metas.iter().enumerate() {
+            let dm = dmeta.clone();
+            let dguid = make_guid(0xD0, i as u8, seed);
+            drive(ex, async move {
+                d2_geom
+                    .write_anchor_v2(&dm, array_guid, dguid, MemberRole::Data)
+                    .await
+                    .unwrap();
+            });
+        }
         {
             let pm = p0_meta.clone();
             drive(ex, async move {
                 p2_geom
-                    .write_anchor_v2(&pm, array_guid, p0_guid)
+                    .write_anchor_v2(&pm, array_guid, p0_guid, MemberRole::Parity)
                     .await
                     .unwrap();
                 let win = p2_geom.intent_window(pm).unwrap();
@@ -202,10 +227,12 @@ impl CanaryRig {
             });
         }
         {
-            let pm = p0_meta.clone();
+            let mut pairs: Vec<(SimDev, MetaGeometry)> =
+                data_metas.iter().map(|d| (d.clone(), d2_geom)).collect();
+            pairs.push((p0_meta.clone(), p2_geom));
             let h = host.clone();
             let mirror = drive(ex, async move {
-                ConfigMirror::format_with_host(vec![(pm, p2_geom)], h, meta).await
+                ConfigMirror::format_with_host(pairs, h, meta).await
             })
             .unwrap();
             drop(mirror);
@@ -241,13 +268,25 @@ impl CanaryRig {
             data_lens,
             parity_len,
             region_count,
+            d2_geom,
             p2_geom,
             data_devs,
+            data_metas,
             p0_payload,
             p0_meta,
             host,
             oracle,
         }
+    }
+
+    fn all_meta_pairs(&self) -> Vec<(SimDev, MetaGeometry)> {
+        let mut out: Vec<(SimDev, MetaGeometry)> = self
+            .data_metas
+            .iter()
+            .map(|d| (d.clone(), self.d2_geom))
+            .collect();
+        out.push((self.p0_meta.clone(), self.p2_geom));
+        out
     }
 
     fn layout(&self) -> ArrayLayout {
@@ -309,12 +348,11 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
 
     // 3. Replug stale p0 -> assemble config and check Layer-2 `matches_expected`.
     let (replug_mirror, _) = {
-        let pm = rig.p0_meta.clone();
-        let g = rig.p2_geom;
+        let pairs = rig.all_meta_pairs();
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(vec![(pm, g)], h, Some(&ag), false).await
+            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
         })
         .unwrap()
     };
@@ -399,11 +437,10 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
     // Foreign import into a new host store bumps parity_epoch 0 -> 1.
     let new_host = SimHostStore::new(substream(seed, "new-host"));
     let (mirror, _) = {
-        let pm = rig.p0_meta.clone();
-        let g = rig.p2_geom;
+        let pairs = rig.all_meta_pairs();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(vec![(pm, g)], new_host, Some(&ag), false).await
+            ConfigMirror::assemble_with_host(pairs, new_host, Some(&ag), false).await
         })
         .unwrap()
     };

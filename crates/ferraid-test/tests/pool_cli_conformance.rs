@@ -158,7 +158,7 @@ fn pool_cli_end_to_end() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // 1. pool create --meta-mode tail-all --yes
+    // 1. pool create --meta-mode gpt --yes
     let out = cli_ok(
         &binary,
         &[
@@ -166,7 +166,7 @@ fn pool_cli_end_to_end() {
             os("create"),
             os(POOL),
             os("--meta-mode"),
-            os("tail-all"),
+            os("gpt"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -221,7 +221,7 @@ fn pool_cli_end_to_end() {
             .expect("daemon printed its socket");
         wait_for_ping(&conv_sock, Duration::from_secs(30)).expect("daemon #1 answers ping");
 
-        // 4. status <pool> --plain (TailAll carries LegacyMetadataFormat warning -> exit 2).
+        // 4. status <pool> --plain.
         let (code, status_out, _) = cli_run(
             &binary,
             &[
@@ -631,7 +631,7 @@ fn status_exit_codes() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // Default `--meta-mode parity-meta` (zero LegacyMetadataFormat warnings).
+    // Default `--meta-mode gpt` (clean symmetric GPT).
     cli_ok(
         &binary,
         &[
@@ -771,7 +771,7 @@ fn double_start_refused() {
             os("create"),
             os(POOL2),
             os("--meta-mode"),
-            os("tail-all"),
+            os("gpt"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -880,7 +880,7 @@ fn remove_end_to_end() {
             os("create"),
             os(RPOOL),
             os("--meta-mode"),
-            os("tail-all"),
+            os("gpt"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1137,7 +1137,7 @@ fn add_alternate_run_dir_flock_guard() {
             os("create"),
             os(SPOOL),
             os("--meta-mode"),
-            os("tail-all"),
+            os("gpt"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),

@@ -12,8 +12,8 @@ use std::rc::Rc;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole, MemberState,
-    MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
+    MemberState, MetadataMode, ParityScheme,
 };
 use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
@@ -34,7 +34,6 @@ fn part2_geom() -> MetaGeometry {
         USABLE_LEN,
         REGION,
         MetaParams {
-            reserve_bytes: PART2_LEN,
             config_slot_bytes: SLOT_BYTES,
         },
     )
@@ -49,7 +48,7 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn parity_meta(seed: u64, n_parity: usize) -> ArrayMeta {
+fn gpt_meta(seed: u64, n_parity: usize) -> ArrayMeta {
     let g = part2_geom();
     let mut members = vec![MemberMeta {
         guid: make_guid(0xD0, 0, seed),
@@ -60,7 +59,7 @@ fn parity_meta(seed: u64, n_parity: usize) -> ArrayMeta {
         io_offset: 0,
         slot: None,
         parity_epoch: 0,
-        tail_geom: None,
+        tail_geom: Some(g),
         identity: Some(DataDiskIdentity {
             dev_len_bytes: USABLE_LEN,
             part_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
@@ -85,8 +84,8 @@ fn parity_meta(seed: u64, n_parity: usize) -> ArrayMeta {
         });
     }
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V2,
-        metadata_mode: MetadataMode::ParityMeta,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("canary-2pc-{seed}"),
@@ -100,13 +99,14 @@ fn parity_meta(seed: u64, n_parity: usize) -> ArrayMeta {
 
 fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "2pc-canary");
-    let n_parity: usize = rng.random_range(2..=3);
+    let n_parity: usize = rng.random_range(1..=2);
+    let n_disks = 1 + n_parity; // d0 + p0..p{n_parity-1}
     let g = part2_geom();
-    let p_devs: Vec<SimDev> = (0..n_parity)
+    let p_devs: Vec<SimDev> = (0..n_disks)
         .map(|j| SimDev::new(PART2_LEN, substream(seed, &format!("p2-{j}"))))
         .collect();
     let host = SimHostStore::new(substream(seed, "host"));
-    let meta = parity_meta(seed, n_parity);
+    let meta = gpt_meta(seed, n_parity);
     let array_guid = meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);

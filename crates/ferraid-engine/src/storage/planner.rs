@@ -418,7 +418,7 @@ pub fn derive_offline_plan(
                     bytes: max_data_len,
                 });
             }
-            if spec.metadata_mode == MetadataMode::OffArray
+            if spec.metadata_mode == MetadataMode::External
                 && spec.parity.len() >= 2
                 && spec.config_backups.is_empty()
             {
@@ -534,7 +534,7 @@ pub fn derive_offline_plan(
                 to: ParityScheme::Native,
             });
             confirm.force = true;
-            format!("convert nonraid pool '{pool}' to native ParityMeta")
+            format!("convert nonraid pool '{pool}' to native GPT")
         }
         _ => return Err("action is an online operation and must be planned on pool.sock".into()),
     };

@@ -19,7 +19,7 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
 use ferraid_core::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
@@ -30,8 +30,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// A 1-page slot has zero blob capacity (the header takes the whole page),
 /// so sim slots are 2 pages: 1 header page + 1 blob page.
 const SLOT_BYTES: u64 = 2 * PAGE;
-/// Data-disk tail region at sim scale: anchor page + two 2-page slots.
-const META_LEN: u64 = PAGE + 2 * SLOT_BYTES;
+/// Dedicated Partition 2 device length at sim scale.
 const DEV_LEN: u64 = 64 * 1024;
 
 // ---- rig helpers ---------------------------------------------------------
@@ -41,28 +40,56 @@ fn guid(seed: u8) -> Guid {
 }
 
 fn base_meta() -> ArrayMeta {
-    let g = MetaGeometry::data(2 << 20, 3 * 4096, 4096).unwrap();
+    let g = geom();
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V1,
-        metadata_mode: MetadataMode::TailAll,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
         members: vec![
-            MemberMeta::legacy_tail(guid(1), "d0", MemberRole::Data, MemberState::Ok, g),
-            MemberMeta::legacy_tail(guid(2), "p0", MemberRole::Parity, MemberState::Ok, g),
+            MemberMeta {
+                guid: guid(1),
+                name: "d0".into(),
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                usable_bytes: 2 << 20,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(g),
+                identity: None,
+            },
+            MemberMeta {
+                guid: guid(2),
+                name: "p0".into(),
+                role: MemberRole::Parity,
+                state: MemberState::Ok,
+                usable_bytes: 2 << 20,
+                io_offset: 0,
+                slot: None,
+                parity_epoch: 0,
+                tail_geom: Some(g),
+                identity: None,
+            },
         ],
         replacements: vec![],
         lineage: vec![],
     }
 }
 
-/// Sim-scale DATA-disk tail geometry (the formula is the contract; these
-/// constants are just scale). Verified by `MetaGeometry::data`'s validation.
+/// Sim-scale dedicated Partition 2 geometry (the formula is the contract;
+/// these constants are just scale).
 fn geom() -> MetaGeometry {
-    MetaGeometry::data(DEV_LEN, META_LEN, SLOT_BYTES).unwrap()
+    MetaGeometry::dedicated_data_partition(
+        DEV_LEN,
+        MetaParams {
+            config_slot_bytes: SLOT_BYTES,
+        },
+    )
+    .unwrap()
 }
 
 fn make_disks(master: u64, n: usize) -> Vec<SimDev> {
@@ -415,14 +442,15 @@ fn anchor_probe_roundtrip() {
     let master = 0xA2C4_0207;
     let mut ex = SimExecutor::from_seed(master);
 
-    // Data-geometry disk.
+    // Data-member dedicated Partition 2 disk.
     let data_dev = SimDev::new(DEV_LEN, substream(master, "anchor-data"));
     let data_geom = geom();
-    let data_anchor = Anchor::v1(
+    let data_anchor = Anchor::v2_dedicated(
         guid(0xAA),
         guid(0x11),
-        data_geom.meta_len(),
         MemberRole::Data,
+        data_geom.meta_len(),
+        data_geom.config_slot_bytes(),
     );
     {
         let d = data_dev.clone();
@@ -439,22 +467,23 @@ fn anchor_probe_roundtrip() {
         assert_eq!(got, data_anchor);
     }
 
-    // Parity-geometry disk (sim-scale MetaParams).
-    let parity_dev = SimDev::new(256 * 1024, substream(master, "anchor-parity"));
-    let parity_geom = MetaGeometry::parity(
+    // Parity-member dedicated Partition 2 disk (sim-scale MetaParams).
+    let parity_dev = SimDev::new(28 * 1024, substream(master, "anchor-parity"));
+    let parity_geom = MetaGeometry::dedicated_partition(
         parity_dev.len_bytes(),
+        256 * 1024,
         64 * 1024,
         MetaParams {
-            reserve_bytes: 28 * 1024,
             config_slot_bytes: 4096,
         },
     )
     .unwrap();
-    let parity_anchor = Anchor::v1(
+    let parity_anchor = Anchor::v2_dedicated(
         guid(0xAA),
         guid(0x22),
-        parity_geom.meta_len(),
         MemberRole::Parity,
+        parity_geom.meta_len(),
+        parity_geom.config_slot_bytes(),
     );
     {
         let d = parity_dev.clone();

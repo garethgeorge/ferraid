@@ -24,10 +24,10 @@ use std::rc::Rc;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, read_best, read_best_with_slot};
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
     MemberState, MetadataMode, ParityScheme, ReplacementMeta,
 };
-use ferraid_core::meta_region::MetaGeometry;
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -36,13 +36,17 @@ use rand_chacha::ChaCha8Rng;
 const PAGE: u64 = PAGE_SIZE as u64;
 /// 1 header page + 3 blob pages (12 KiB JSON capacity, allowing multi-page blobs).
 const SLOT_BYTES: u64 = 4 * PAGE;
-/// Tail reserve: anchor (1 page) + slot A (4 pages) + slot B (4 pages) = 9 pages.
-const META_LEN: u64 = PAGE + 2 * SLOT_BYTES;
-/// Disk length: 16 pages = 64 KiB (28 KiB usable + 36 KiB tail reserve).
+/// Dedicated Partition 2 length: 16 pages = 64 KiB.
 const DISK_LEN: u64 = 16 * PAGE;
 
 fn geom() -> MetaGeometry {
-    MetaGeometry::data(DISK_LEN, META_LEN, SLOT_BYTES).expect("valid sim data geometry")
+    MetaGeometry::dedicated_data_partition(
+        DISK_LEN,
+        MetaParams {
+            config_slot_bytes: SLOT_BYTES,
+        },
+    )
+    .expect("valid sim Partition 2 geometry")
 }
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
@@ -60,26 +64,36 @@ fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let g = geom();
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
-        members.push(MemberMeta::legacy_tail(
-            make_guid(0xD0, i as u8, seed),
-            format!("d{i}"),
-            MemberRole::Data,
-            MemberState::Ok,
-            g,
-        ));
+        members.push(MemberMeta {
+            guid: make_guid(0xD0, i as u8, seed),
+            name: format!("d{i}"),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            usable_bytes: 1 << 20,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(g),
+            identity: None,
+        });
     }
     for j in 0..n_parity {
-        members.push(MemberMeta::legacy_tail(
-            make_guid(0xE0, j as u8, seed),
-            format!("p{j}"),
-            MemberRole::Parity,
-            MemberState::Ok,
-            g,
-        ));
+        members.push(MemberMeta {
+            guid: make_guid(0xE0, j as u8, seed),
+            name: format!("p{j}"),
+            role: MemberRole::Parity,
+            state: MemberState::Ok,
+            usable_bytes: 1 << 20,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(g),
+            identity: None,
+        });
     }
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V1,
-        metadata_mode: MetadataMode::TailAll,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("pool-s{seed}-init"),

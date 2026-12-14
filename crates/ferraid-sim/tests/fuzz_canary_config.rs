@@ -14,18 +14,17 @@ use std::task::{Context, Poll, Waker};
 
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
-use ferraid_core::meta_region::MetaGeometry;
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::{FaultAction, OpKind, SimDev, substream};
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
 
-const DEV_LEN: u64 = 2 << 20;
+const DEV_LEN: u64 = 20 * 4096;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
-const META_LEN: u64 = 20 * 4096;
 const CFG_SLOT_BYTES: u64 = 8 * 4096;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -47,25 +46,30 @@ fn initial_meta(n_disks: usize, geom: MetaGeometry) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks {
         let is_parity = i + 1 == n_disks;
-        members.push(MemberMeta::legacy_tail(
-            guid((i as u8) + 1),
-            if is_parity {
+        members.push(MemberMeta {
+            guid: guid((i as u8) + 1),
+            name: if is_parity {
                 format!("p{i}")
             } else {
                 format!("d{i}")
             },
-            if is_parity {
+            role: if is_parity {
                 MemberRole::Parity
             } else {
                 MemberRole::Data
             },
-            MemberState::Ok,
-            geom,
-        ));
+            state: MemberState::Ok,
+            usable_bytes: 2 << 20,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(geom),
+            identity: None,
+        });
     }
     ArrayMeta {
-        format_version: ARRAY_META_FORMAT_V1,
-        metadata_mode: MetadataMode::TailAll,
+        format_version: ARRAY_META_FORMAT_VERSION,
+        metadata_mode: MetadataMode::Gpt,
         parity_scheme: ParityScheme::Native,
         array_guid: guid(0xC0),
         array_name: "pool-0".into(),
@@ -94,7 +98,13 @@ fn inject_fault(dev: &SimDev, rng: &mut ChaCha8Rng) {
 fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "config-canary");
     let n_disks = 3 + next_usize(&mut rng, 3); // 3..=5 disks
-    let geom = MetaGeometry::data(DEV_LEN, META_LEN, CFG_SLOT_BYTES).expect("valid geom");
+    let geom = MetaGeometry::dedicated_data_partition(
+        DEV_LEN,
+        MetaParams {
+            config_slot_bytes: CFG_SLOT_BYTES,
+        },
+    )
+    .expect("valid geom");
 
     let all_disks: Vec<(SimDev, MetaGeometry)> = (0..n_disks)
         .map(|i| {

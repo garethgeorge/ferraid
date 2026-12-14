@@ -2227,7 +2227,7 @@ fn dm_soak_random_walk() {
             os("create"),
             os(POOL),
             os("--meta-mode"),
-            os("tail-all"),
+            os("gpt"),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--yes"),

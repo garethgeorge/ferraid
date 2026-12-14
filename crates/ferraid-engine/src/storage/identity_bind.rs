@@ -1,13 +1,13 @@
-//! Pure, deterministic layered `DataDiskIdentity` binding engine (Doc 1
-//! §5.2–§5.3).
+//! Pure, deterministic layered `DataDiskIdentity` binding engine and symmetric
+//! GPT Partition 2 <-> Partition 1 pairing.
 //!
 //! Zero filesystem or kernel IO lives in this module: discovery gathers
 //! read-only [`CandidateDevice`] snapshots and passes them here so every
 //! matching tier, ambiguity check, parent/child exclusion rule, and
-//! `ParityMeta` Partition 2 <-> Partition 1 pairing can be exhaustively
+//! `MetadataMode::Gpt` Partition 2 <-> Partition 1 pairing can be exhaustively
 //! unit-tested deterministically.
 //!
-//! # Tiered Match Precedence (Doc 1 §5.2)
+//! # Tiered Match Precedence (`MetadataMode::External`)
 //!
 //! 1. **Exact byte-size gate:** reject any candidate smaller than
 //!    `io_offset + effective_usable()` or smaller than `id.dev_len_bytes`;
@@ -75,8 +75,7 @@ pub struct CandidateDevice {
     pub hw_ids: Vec<String>,
     /// Read-only filesystem superblock signature, if recognized.
     pub fs_sig: Option<FsSignature>,
-    /// Probed ferraid anchor (v1 `TailAll` or v2 dedicated Partition 2), if
-    /// present.
+    /// Probed ferraid anchor (v2 dedicated Partition 2), if present.
     pub anchor: Option<Anchor>,
 }
 
@@ -99,7 +98,7 @@ pub struct BindPolicy {
 /// Which tier of Doc 1 §5.2 matched a member to a [`CandidateDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindTier {
-    /// Legacy v1 member matched via on-disk `Anchor::disk_guid`.
+    /// Member matched via on-disk dedicated Partition 2 `Anchor::disk_guid`.
     Anchor,
     /// Tier 1: strong identity match (`part_uuid`, `hw_ids` + `fs_sig`, or
     /// whole-disk `gpt_disk_guid` + `hw_ids`).
@@ -518,12 +517,9 @@ pub enum ParityPairError {
 impl fmt::Display for ParityPairError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParityPairError::InvalidMetaPartition { path, reason } => write!(
-                f,
-                "invalid ParityMeta Partition 2 {}: {}",
-                path.display(),
-                reason
-            ),
+            ParityPairError::InvalidMetaPartition { path, reason } => {
+                write!(f, "invalid GPT Partition 2 {}: {}", path.display(), reason)
+            }
             ParityPairError::MissingParityPayload {
                 member_guid,
                 member_name,
@@ -691,8 +687,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
     }
 
     let Some(id) = member.identity.as_ref() else {
-        // Legacy v1 `TailAll` member without `DataDiskIdentity`: match by
-        // on-disk anchor disk_guid.
+        // Anchored member without `DataDiskIdentity`: match by on-disk anchor disk_guid.
         if cand.anchor.is_some_and(|a| a.disk_guid == member.guid) {
             return PairEval::Matched(MatchKind::Anchor);
         }
@@ -1221,12 +1216,12 @@ pub fn bind_array_members(
     bind_members(&meta.array_name, &meta.members, candidates, policy)
 }
 
-/// Match a `MetadataMode::ParityMeta` Partition 2 (`FERRAID_META_TYPE_GUID`)
-/// to its sibling Partition 1 (`FERRAID_PARITY_TYPE_GUID`) on the same parent
-/// whole disk (`parent_dev_num`), cross-checked against
-/// `member.identity.part_uuid` and `member.effective_usable()` (Doc 1 §5.3).
+/// Match a `MetadataMode::Gpt` dedicated Partition 2 (`FERRAID_META_TYPE_GUID`)
+/// to its sibling payload Partition 1 on the same parent whole disk
+/// (`parent_dev_num`), for EITHER `MemberRole::Data` or `MemberRole::Parity`,
+/// cross-checked against `member.identity.part_uuid` and `member.effective_usable()`.
 #[allow(clippy::result_large_err)]
-pub fn pair_parity_meta_partition<'a>(
+pub fn pair_member_meta_partition<'a>(
     candidates: &'a [CandidateDevice],
     meta_cand: &CandidateDevice,
     member: &MemberMeta,
@@ -1251,16 +1246,40 @@ pub fn pair_parity_meta_partition<'a>(
         });
     };
 
-    let siblings: Vec<&CandidateDevice> = candidates
+    let mut siblings: Vec<&CandidateDevice> = candidates
         .iter()
         .filter(|c| {
-            c.dev_num != meta_cand.dev_num
-                && c.parent_dev_num == Some(parent)
-                && c.gpt_type_guid
+            if c.dev_num == meta_cand.dev_num || c.parent_dev_num != Some(parent) {
+                return false;
+            }
+            match member.role {
+                MemberRole::Parity => c
+                    .gpt_type_guid
                     .as_deref()
-                    .is_some_and(|g| guid_eq(g, FERRAID_PARITY_TYPE_GUID))
+                    .is_some_and(|g| guid_eq(g, FERRAID_PARITY_TYPE_GUID)),
+                MemberRole::Data => !c.gpt_type_guid.as_deref().is_some_and(|g| {
+                    guid_eq(g, FERRAID_META_TYPE_GUID) || guid_eq(g, FERRAID_PARITY_TYPE_GUID)
+                }),
+            }
         })
         .collect();
+
+    if member.role == MemberRole::Data
+        && siblings.len() > 1
+        && let Some(expected_uuid) = member
+            .identity
+            .as_ref()
+            .and_then(|id| id.part_uuid.as_deref())
+    {
+        let exact: Vec<&CandidateDevice> = siblings
+            .iter()
+            .copied()
+            .filter(|c| opt_guid_eq(Some(expected_uuid), c.part_uuid.as_deref()))
+            .collect();
+        if !exact.is_empty() {
+            siblings = exact;
+        }
+    }
 
     let payload = match siblings.len() {
         0 => {
@@ -1317,6 +1336,16 @@ pub fn pair_parity_meta_partition<'a>(
     }
 
     Ok(payload)
+}
+
+/// Alias for [`pair_member_meta_partition`] for parity-specific callers.
+#[allow(clippy::result_large_err)]
+pub fn pair_parity_meta_partition<'a>(
+    candidates: &'a [CandidateDevice],
+    meta_cand: &CandidateDevice,
+    member: &MemberMeta,
+) -> Result<&'a CandidateDevice, ParityPairError> {
+    pair_member_meta_partition(candidates, meta_cand, member)
 }
 
 /// Enforce Doc 1 §5.3's parent/child exclusion invariant:
@@ -2307,10 +2336,10 @@ mod tests {
             BindError::PartitionIdentityChanged { .. }
         ));
 
-        // Legacy v1 member (`identity: None`) binds by Anchor::disk_guid.
-        let m_v1 = MemberMeta {
+        // Member without identity (`identity: None`) binds by dedicated Anchor::disk_guid.
+        let m_anc = MemberMeta {
             guid: guid(9),
-            name: "v1_d0".into(),
+            name: "anc_d0".into(),
             role: MemberRole::Data,
             state: MemberState::Ok,
             usable_bytes: DISK_LEN,
@@ -2320,12 +2349,18 @@ mod tests {
             tail_geom: None,
             identity: None,
         };
-        let mut c_v1 = cand("/dev/sde", (8, 64));
-        c_v1.anchor = Some(Anchor::v1(guid(0xAA), guid(9), 512 << 20, MemberRole::Data));
+        let mut c_anc = cand("/dev/sde2", (8, 66));
+        c_anc.anchor = Some(Anchor::v2_dedicated(
+            guid(0xAA),
+            guid(9),
+            MemberRole::Data,
+            16 << 20,
+            256 << 10,
+        ));
 
-        let res_v1 = bind_members("tank", &[m_v1], &[c_v1], BindPolicy::default());
-        assert!(res_v1.is_ok());
-        assert_eq!(res_v1.bindings[0].tier, BindTier::Anchor);
+        let res_anc = bind_members("tank", &[m_anc], &[c_anc], BindPolicy::default());
+        assert!(res_anc.is_ok());
+        assert_eq!(res_anc.bindings[0].tier, BindTier::Anchor);
     }
 
     #[test]
