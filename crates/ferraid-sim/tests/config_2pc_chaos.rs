@@ -1,9 +1,9 @@
-//! Deterministic simulation & chaos tests for Design 01 Phase 1 (2PC
-//! `ConfigMirror<D, H>`, `SimHostStore`, `ArrayMeta` v2, `Anchor` v2, and
+//! Deterministic simulation & chaos tests for 2PC config mirroring
+//! (`ConfigMirror<D, H>`, `SimHostStore`, `ArrayMeta`, `Anchor`, and
 //! zero-touch proofs).
 //!
 //! Covers:
-//! 1. All 11 rows of Design 01 §3.5's Failure-Resolution Matrix explicitly.
+//! 1. All 11 rows of the 2PC failure-resolution matrix explicitly.
 //! 2. Exhaustive power-cut crash-point sweeps across Phase 1 & Phase 2 for
 //!    `P ∈ {1, 2, 3}` dedicated-partition parity `SimDev`s + `SimHostStore`
 //!    (including vanish-`p0` + survivor commit + `p0` return).
@@ -237,7 +237,7 @@ fn read_agree_disks(
 }
 
 // ============================================================================
-// 1. All 11 Rows of Design 01 §3.5 Failure-Resolution Matrix
+// 1. All 11 Rows of the 2PC Failure-Resolution Matrix
 // ============================================================================
 
 /// Row 1: Clean steady state — all replicas hold Committed(S, H_S); assemble
@@ -1291,7 +1291,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 }
 
 // ============================================================================
-// 3. Corrupt HostReplica Handling (ParityMeta repair & OffArray rejection)
+// 3. Corrupt HostReplica Handling (Gpt repair & External rejection)
 // ============================================================================
 
 #[test]
@@ -1334,7 +1334,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
         format!("pm-{seed}")
     );
 
-    // OffArray with corrupt sole host replica -> NoValidConfig.
+    // External with corrupt sole host replica -> NoValidConfig.
     let oa_host = SimHostStore::new(substream(seed, "oa-host"));
     let oa_meta = external_doc(seed, 2, 1);
     let oa_guid = oa_meta.array_guid;
@@ -1512,11 +1512,11 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
 }
 
 // ============================================================================
-// 5. Zero-Byte-Diff Proof (§7.1 #5): ParityMeta & OffArray
+// 5. Zero-Byte-Diff Proof: MetadataMode::Gpt & MetadataMode::External
 // ============================================================================
 
 #[test]
-fn zero_byte_diff_proof_parity_meta_and_off_array() {
+fn zero_byte_diff_proof_gpt_and_external() {
     let seed = 0x2E80_700C;
     let mut ex = SimExecutor::from_seed(seed);
 
@@ -1697,7 +1697,7 @@ fn zero_byte_diff_proof_parity_meta_and_off_array() {
             .unwrap();
             assert_eq!(s, k);
         }
-        // Mid-update crash on OffArray host store -> Row 2 discards tentative back to 11.
+        // Mid-update crash on External host store -> Row 2 discards tentative back to 11.
         {
             let r = mirror.clone();
             ex.spawn(async move {
@@ -1722,7 +1722,7 @@ fn zero_byte_diff_proof_parity_meta_and_off_array() {
             assert_eq!(
                 &dev.durable_snapshot(),
                 before,
-                "OffArray touched member disk {idx}!"
+                "External mode touched member disk {idx}!"
             );
         }
     }

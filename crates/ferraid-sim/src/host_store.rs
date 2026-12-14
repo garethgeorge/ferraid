@@ -2,8 +2,7 @@
 //! [`ferraid_core::config_store::HostConfigStore`] for host simulation and
 //! 2PC chaos testing.
 //!
-//! Models POSIX crash physics (matching `PosixHostConfigStore` in Design 01
-//! §3.2):
+//! Models POSIX crash physics (matching `PosixHostConfigStore`):
 //! - Separate durable `committed` (`config.json`) and `tentative`
 //!   (`config.tentative.json`) slots plus `unflushed` staging for in-flight
 //!   writes/renames/unlinks.

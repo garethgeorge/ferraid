@@ -17,7 +17,7 @@
 //! 3. **re-run converges** — a scrub re-run to completion after recovery
 //!    leaves the durable array a valid codeword at every granule position
 //!    (a torn repair may leave parity inconsistent at that granule *until*
-//!    the re-run; the design does not promise more, see docs/01 §3+§6)
+//!    the re-run; scrub without per-granule intent logging does not promise more)
 //! 4. **completed scrub + settle is already consistent** — when the cut
 //!    lands after the scrub finished (its done-flush ran) and the
 //!    supervisor settle completed, durable parity is consistent immediately

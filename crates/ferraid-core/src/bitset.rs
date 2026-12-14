@@ -12,8 +12,8 @@
 //! The intent log serializes [`Bitset::as_bytes`] (and page-sized sub-slices
 //! via [`Bitset::byte_slice`]) directly into `IntentBitmap` pages, and
 //! reconstructs a `Bitset` from those bytes on open via [`Bitset::from_bytes`].
-//! Do NOT change this mapping without a format migration — see
-//! `docs/04-on-disk-formats.md`.
+//! Do NOT change this mapping without a format migration — existing on-disk
+//! `IntentBitmap` pages depend on this exact bit layout.
 //!
 //! ## Invariants
 //!

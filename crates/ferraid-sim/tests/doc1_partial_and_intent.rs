@@ -981,12 +981,12 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
 // ============================================================================
 
 #[test]
-fn offarray_intent_eio_degrade_intent_resilience() {
+fn external_intent_eio_degrade_intent_resilience() {
     let seed = 0xD0C1_0030u64;
     let data_lens = [4 * REGION_64K, 4 * REGION_64K];
     let parity_len = 4 * REGION_64K;
     let mut ex = SimExecutor::from_seed(seed);
-    let mut rng = substream(seed, "offarray-degrade");
+    let mut rng = substream(seed, "external-degrade");
 
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
     rig.core.set_parity_intent_location(
@@ -1011,7 +1011,7 @@ fn offarray_intent_eio_degrade_intent_resilience() {
     assert!(!rig.core.parity_intent_degraded(0));
     assert!(rig.core.dirty_region_union().is_empty());
 
-    // Inject sticky fatal EIO on the off-array intent SimDev (simulating host OS SSD death).
+    // Inject sticky fatal EIO on the external intent SimDev (simulating host OS SSD death).
     rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
 
     // Guest writes across regions 0, 1, 2 MUST continue succeeding under DegradeIntent!
@@ -1032,7 +1032,7 @@ fn offarray_intent_eio_degrade_intent_resilience() {
             .into_iter()
             .find(|(d, _)| *d == DiskRef::Parity(0)),
         Some((DiskRef::Parity(0), DiskHealth::Healthy)),
-        "off-array intent EIO must NEVER fail a healthy parity HDD"
+        "external intent EIO must NEVER fail a healthy parity HDD"
     );
     let p_metrics = rig
         .core
@@ -1101,7 +1101,7 @@ fn offarray_intent_eio_degrade_intent_resilience() {
         "torn parity write must be inconsistent prior to full resync"
     );
 
-    // Boot recovery after degraded off-array intent: recreate off-array intent
+    // Boot recovery after degraded external intent: recreate external intent
     // ALL-DIRTY and run recover() -> 100% consistent parity restored!
     let fresh_intent_dev = SimDev::new(device_len_required(4), substream(seed, "fresh-intent"));
     let core2 = reopen_exact_rig(
@@ -1161,12 +1161,12 @@ fn offarray_intent_eio_degrade_intent_resilience() {
 }
 
 #[test]
-fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
+fn external_intent_eio_fail_closed_and_on_parity_contrast() {
     let seed = 0xD0C1_0040u64;
     let data_lens = [4 * REGION_64K, 4 * REGION_64K];
     let parity_len = 4 * REGION_64K;
     let mut ex = SimExecutor::from_seed(seed);
-    let mut rng = substream(seed, "offarray-failclosed");
+    let mut rng = substream(seed, "external-failclosed");
 
     // --- Part A: External + FailClosed ---
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
@@ -1176,7 +1176,7 @@ fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
         ExternalIntentErrorPolicy::FailClosed,
     );
 
-    // Mark region 0 durable-dirty BEFORE the off-array EIO hits.
+    // Mark region 0 durable-dirty BEFORE the external intent EIO hits.
     {
         let buf = make_buf(4096, &mut rng);
         let c = rig.core.clone();
@@ -1184,7 +1184,7 @@ fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
     }
     assert!(!rig.core.parity_intent_degraded(0));
 
-    // Inject sticky fatal EIO on off-array intent SimDev.
+    // Inject sticky fatal EIO on external intent SimDev.
     rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
 
     // Write to CLEAN region 1 MUST fail closed with IntentError::Dev(fatal EIO)!
@@ -1194,7 +1194,7 @@ fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
         let buf = make_buf(4096, &mut rng);
         let c = rig.core.clone();
         let err = drive(&mut ex, async move { c.write(0, REGION_64K, &buf).await })
-            .expect_err("FailClosed must reject write to clean region on off-array EIO");
+            .expect_err("FailClosed must reject write to clean region on external intent EIO");
         assert!(
             matches!(
                 err,
@@ -1215,7 +1215,7 @@ fn offarray_intent_eio_fail_closed_and_on_parity_contrast() {
             .into_iter()
             .find(|(d, _)| *d == DiskRef::Parity(0)),
         Some((DiskRef::Parity(0), DiskHealth::Healthy)),
-        "FailClosed off-array intent EIO must keep parity HDD Healthy"
+        "FailClosed external intent EIO must keep parity HDD Healthy"
     );
     let p_metrics = rig
         .core

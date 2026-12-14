@@ -29,7 +29,7 @@
 //!    matching `part_uuid` (or whole-disk `gpt_disk_guid`), `hw_ids` is
 //!    disjoint, and old `hw_ids` is absent -> refuse with
 //!    [`BindError::ClonedDisk`] unless [`BindPolicy::allow_cloned_disk`].
-//! 7. **Tier 5 (`--raw` blank disk moved across HBA):** `part_uuid`,
+//! 7. **Tier 5 (unpartitioned blank raw disk moved across HBA):** `part_uuid`,
 //!    `gpt_disk_guid`, and `fs_sig` are all `None` and `hw_ids` changed ->
 //!    never guess; refuse with [`BindError::RawBlankDiskMoved`] instructing
 //!    `ferraid disk rebind`.
@@ -79,7 +79,7 @@ pub struct CandidateDevice {
     pub anchor: Option<Anchor>,
 }
 
-/// Operator policy overrides for non-Tier-1 identity transitions (Doc 1 §5.2).
+/// Operator policy overrides for non-Tier-1 identity transitions.
 /// All flags default to `false` (strict safe mode).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BindPolicy {
@@ -95,7 +95,7 @@ pub struct BindPolicy {
     pub allow_cloned_disk: bool,
 }
 
-/// Which tier of Doc 1 §5.2 matched a member to a [`CandidateDevice`].
+/// Which layered identity tier matched a member to a [`CandidateDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindTier {
     /// Member matched via on-disk dedicated Partition 2 `Anchor::disk_guid`.
@@ -190,7 +190,7 @@ impl MemberBinding {
     }
 }
 
-/// Structured refusal from the layered `DataDiskIdentity` binder (Doc 1 §5.2).
+/// Structured refusal from the layered `DataDiskIdentity` binder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindError {
     /// Exact byte-size gate rejected a candidate that otherwise matched this
@@ -220,7 +220,7 @@ pub enum BindError {
         old_hw_ids: Vec<String>,
         candidate: CandidateDevice,
     },
-    /// Tier 5: `--raw` blank disk (`part_uuid`, `gpt_disk_guid`, `fs_sig` all
+    /// Tier 5: unpartitioned blank raw disk (`part_uuid`, `gpt_disk_guid`, `fs_sig` all
     /// `None`) whose `hw_ids` changed; refuses to guess and directs the
     /// operator to `ferraid disk rebind`.
     RawBlankDiskMoved {
@@ -258,7 +258,7 @@ pub enum BindError {
 }
 
 /// Format a candidate's full identifying tuple for operator diagnostics:
-/// `(path, major:minor, hw_ids, part_uuid, fs_sig)` per Doc 1 §5.2.
+/// `(path, major:minor, hw_ids, part_uuid, fs_sig)`.
 pub fn format_candidate(c: &CandidateDevice) -> String {
     let fs = match &c.fs_sig {
         Some(sig) => format!("{:?}:{}", sig.kind, sig.uuid),
@@ -293,7 +293,7 @@ impl fmt::Display for BindError {
                     write!(
                         f,
                         "member '{}' ({}) grew from {} to {} bytes ({}); \
-                         re-run with --allow-grown to accept the expanded device",
+                         re-run with --allow-grown-disk to accept the expanded device",
                         member_name,
                         member_guid,
                         expected_dev_len,
@@ -366,7 +366,7 @@ impl fmt::Display for BindError {
                     .unwrap_or_else(|| "<path>".to_string());
                 write!(
                     f,
-                    "member '{}' ({}) is a blank --raw disk with no PARTUUID/GPT/filesystem \
+                    "member '{}' ({}) is a blank raw disk with no PARTUUID/GPT/filesystem \
                      signature whose hardware IDs changed (was {:?}); refusing to guess. \
                      Rebind explicitly with: `ferraid disk rebind {} --map {}={}` \
                      (matching-size blank candidates: [{}])",
@@ -729,7 +729,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
             .as_deref()
             .is_some_and(|hint| cand.path == Path::new(hint));
 
-    // Gate 1: Exact byte-size gate (Doc 1 §5.2 item 1).
+    // Gate 1: Exact byte-size gate (refuse shrunk or unexpectedly grown devices).
     let (required_end, end_overflow) = member.io_offset.overflowing_add(member.effective_usable());
     let too_small =
         end_overflow || cand.dev_len_bytes < required_end || cand.dev_len_bytes < id.dev_len_bytes;
@@ -856,7 +856,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice, policy: BindPolicy
     PairEval::NoMatch
 }
 
-/// Bind `members` against `candidates` using Doc 1 §5.2's layered
+/// Bind `members` against `candidates` using the layered
 /// `DataDiskIdentity` protocol.
 ///
 /// Pure and deterministic: performs no IO and uses ordered collections only.
@@ -883,7 +883,7 @@ pub fn bind_members(
         }
     }
 
-    // In `N=1, P=1` `OffArray` pools (where parity disks do not carry a Ferraid
+    // In `N=1, P=1` `MetadataMode::External` pools (where parity disks do not carry a Ferraid
     // GPT type GUID), parity holds `XOR(d0)` — a literal copy of `d0`'s
     // filesystem superblock. Drop any `fs_sig`-only Data-member match or size
     // reject against a candidate already claimed by a `MemberRole::Parity`
@@ -956,7 +956,7 @@ pub fn bind_members(
             let cand = &candidates[ci];
             let id = member.identity.as_ref();
 
-            // Guard for Tier 3 & Tier 4 (Doc 1 §5.2): verify no OTHER present
+            // Guard for Tier 3 & Tier 4: verify no OTHER present
             // device still holds any of the member's old `hw_ids` (even if
             // that device was resized or wiped).
             if matches!(
@@ -1159,7 +1159,7 @@ pub fn bind_members(
             continue;
         }
 
-        // Tier 5: `--raw` blank disk moved across HBA before `mkfs`.
+        // Tier 5: unpartitioned blank raw disk moved across HBA before `mkfs`.
         if let Some(id) = member.identity.as_ref()
             && id.part_uuid.is_none()
             && id.gpt_disk_guid.is_none()
@@ -1348,16 +1348,16 @@ pub fn pair_parity_meta_partition<'a>(
     pair_member_meta_partition(candidates, meta_cand, member)
 }
 
-/// Enforce Doc 1 §5.3's parent/child exclusion invariant:
+/// Enforce the parent/child device exclusion invariant:
 ///
 /// - **Whole-disk owns children:** if a whole disk's `dev_num` is in
-///   `claimed_whole_devs` (e.g. legacy `TailAll`, `--raw`, or whole-disk
-///   `--adopt`), all of its child partitions (`parent_dev_num == Some(whole)`)
+///   `claimed_whole_devs` (e.g. an unpartitioned raw or whole-disk-adopted
+///   device), all of its child partitions (`parent_dev_num == Some(whole)`)
 ///   are excluded.
 /// - **Partition owns parent:** if any partition's parent whole-disk `dev_num`
-///   is in `claimed_part_parents` (e.g. `ParityMeta` Partition 1/2 or a bound
-///   GPT data partition), that parent whole disk (`parent_dev_num.is_none()`
-///   and `dev_num == parent`) is excluded.
+///   is in `claimed_part_parents` (e.g. a `MetadataMode::Gpt` Partition 1/2
+///   or a bound GPT data partition), that parent whole disk
+///   (`parent_dev_num.is_none()` and `dev_num == parent`) is excluded.
 pub fn exclude_parent_child_conflicts(
     candidates: &[CandidateDevice],
     claimed_whole_devs: &BTreeSet<DevNum>,
@@ -1499,7 +1499,11 @@ mod tests {
             res_refused.errors[0],
             BindError::SizeMismatch { .. }
         ));
-        assert!(res_refused.errors[0].to_string().contains("--allow-grown"));
+        assert!(
+            res_refused.errors[0]
+                .to_string()
+                .contains("--allow-grown-disk")
+        );
 
         let res_ok = bind_members(
             "tank",
@@ -1792,7 +1796,7 @@ mod tests {
 
     #[test]
     fn tier4_dd_clone_guard_refuses_unless_allow_cloned_disk() {
-        // 4a. Unpartitioned `--raw` disk dd'd onto another drive (no part_uuid).
+        // 4a. Unpartitioned raw disk dd'd onto another drive (no part_uuid).
         let id = DataDiskIdentity {
             dev_len_bytes: DISK_LEN,
             part_uuid: None,
@@ -2252,7 +2256,7 @@ mod tests {
 
     #[test]
     fn tier2_raw_mkfs_and_tier3_hba_swap_with_mkfs() {
-        // Tier 2 on a `--raw` disk matched solely by hw_ids.
+        // Tier 2 on an unpartitioned raw disk matched solely by hw_ids.
         let m_raw = data_member(
             1,
             "d0",
@@ -2408,17 +2412,17 @@ mod tests {
         c_d0.fs_sig = Some(shared_xfs.clone());
 
         // In N=1, P=1, p0 holds XOR(d0) -> literal copy of d0's XFS superblock.
-        let mut c_p0_offarray = cand("/dev/loop1p1", (7, 9));
-        c_p0_offarray.parent_dev_num = Some((7, 8));
-        c_p0_offarray.part_uuid = Some(p0_part_uuid.into());
-        c_p0_offarray.hw_ids = vec!["ata-P0-part1".into()];
-        c_p0_offarray.fs_sig = Some(shared_xfs.clone());
+        let mut c_p0_external = cand("/dev/loop1p1", (7, 9));
+        c_p0_external.parent_dev_num = Some((7, 8));
+        c_p0_external.part_uuid = Some(p0_part_uuid.into());
+        c_p0_external.hw_ids = vec!["ata-P0-part1".into()];
+        c_p0_external.fs_sig = Some(shared_xfs.clone());
 
         // 1. Post-mkfs Boot #2: d0 refreshes fs_sig, p0 MUST NOT refresh fs_sig.
         let res_boot2 = bind_members(
             "fencepool",
             &[d0_blank.clone(), p0_blank.clone()],
-            &[c_d0.clone(), c_p0_offarray.clone()],
+            &[c_d0.clone(), c_p0_external.clone()],
             BindPolicy::default(),
         );
         assert!(
@@ -2460,21 +2464,21 @@ mod tests {
         assert_eq!(res_p0_absent.missing, vec![(p0_polluted.guid, "p0".into())]);
 
         // 3. Healthy Boot #3 (replug p0 after d0.identity.fs_sig is persisted):
-        //    both OffArray (no Ferraid GPT type GUID) and ParityMeta (Data-only
+        //    both External (no Ferraid GPT type GUID) and Gpt (Data-only
         //    bind with FERRAID_PARITY_TYPE_GUID on p0_p1) must bind cleanly.
-        let res_offarray_replug = bind_members(
+        let res_external_replug = bind_members(
             "fencepool",
             &[d0_with_fs.clone(), p0_blank.clone()],
-            &[c_d0.clone(), c_p0_offarray.clone()],
+            &[c_d0.clone(), c_p0_external.clone()],
             BindPolicy::default(),
         );
         assert!(
-            res_offarray_replug.is_ok(),
-            "OffArray N=1 P=1 replug must not fail with AmbiguousMember/DuplicateCandidate: {:?}",
-            res_offarray_replug.errors
+            res_external_replug.is_ok(),
+            "External N=1 P=1 replug must not fail with AmbiguousMember/DuplicateCandidate: {:?}",
+            res_external_replug.errors
         );
         assert_eq!(
-            res_offarray_replug
+            res_external_replug
                 .binding_for(d0_with_fs.guid)
                 .unwrap()
                 .candidate
@@ -2482,61 +2486,61 @@ mod tests {
             c_d0.path
         );
         assert_eq!(
-            res_offarray_replug
+            res_external_replug
                 .binding_for(p0_blank.guid)
                 .unwrap()
                 .candidate
                 .path,
-            c_p0_offarray.path
+            c_p0_external.path
         );
 
-        let mut c_p0_parity_meta = c_p0_offarray.clone();
-        c_p0_parity_meta.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase());
+        let mut c_p0_gpt = c_p0_external.clone();
+        c_p0_gpt.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase());
         let res_pm_replug = bind_members(
             "fencepool",
             std::slice::from_ref(&d0_with_fs),
-            &[c_d0, c_p0_parity_meta.clone()],
+            &[c_d0, c_p0_gpt.clone()],
             BindPolicy::default(),
         );
         assert!(
             res_pm_replug.is_ok(),
-            "ParityMeta Data-only bind must ignore FERRAID_PARITY_TYPE_GUID candidate: {:?}",
+            "Gpt Data-only bind must ignore FERRAID_PARITY_TYPE_GUID candidate: {:?}",
             res_pm_replug.errors
         );
         assert_eq!(res_pm_replug.bindings.len(), 1);
         assert_eq!(res_pm_replug.bindings[0].member_guid, d0_with_fs.guid);
 
         // 4. Degraded boot with d0 ABSENT and p0 PRESENT: d0 must stay missing
-        //    and never bind p0 as a Tier4ClonedDisk (both OffArray and ParityMeta).
-        let res_d0_absent_offarray = bind_members(
+        //    and never bind p0 as a Tier4ClonedDisk (both External and Gpt).
+        let res_d0_absent_external = bind_members(
             "fencepool",
             &[d0_with_fs.clone(), p0_blank],
-            &[c_p0_offarray],
+            &[c_p0_external],
             BindPolicy::default(),
         );
         assert!(
-            res_d0_absent_offarray.is_ok(),
-            "OffArray degraded boot with d0 absent failed: {:?}",
-            res_d0_absent_offarray.errors
+            res_d0_absent_external.is_ok(),
+            "External degraded boot with d0 absent failed: {:?}",
+            res_d0_absent_external.errors
         );
         assert_eq!(
-            res_d0_absent_offarray.missing,
+            res_d0_absent_external.missing,
             vec![(d0_with_fs.guid, "d0".into())]
         );
 
-        let res_d0_absent_pm = bind_members(
+        let res_d0_absent_gpt = bind_members(
             "fencepool",
             std::slice::from_ref(&d0_with_fs),
-            &[c_p0_parity_meta],
+            &[c_p0_gpt],
             BindPolicy::default(),
         );
         assert!(
-            res_d0_absent_pm.is_ok(),
-            "ParityMeta degraded boot with d0 absent failed: {:?}",
-            res_d0_absent_pm.errors
+            res_d0_absent_gpt.is_ok(),
+            "Gpt degraded boot with d0 absent failed: {:?}",
+            res_d0_absent_gpt.errors
         );
         assert_eq!(
-            res_d0_absent_pm.missing,
+            res_d0_absent_gpt.missing,
             vec![(d0_with_fs.guid, "d0".into())]
         );
     }

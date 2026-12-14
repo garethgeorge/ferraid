@@ -746,7 +746,7 @@ impl ArrayMeta {
     }
 
     /// Increment `parity_epoch` on every parity member via `checked_add(1)`
-    /// (used by non-`--assume-clean` foreign pool `import`).
+    /// (used by foreign pool `import` when `--trust-existing-parity` is not set).
     /// Atomic on overflow: leaves `self` unchanged if any parity member would
     /// overflow `u64::MAX`. Returns the number of parity members bumped.
     pub fn bump_all_parity_epochs(&mut self) -> Result<usize, MetaError> {

@@ -395,7 +395,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     }
 
     /// True if parity disk `idx` has latched `intent_degraded` after an
-    /// off-array intent log IO error.
+    /// external intent log IO error.
     pub fn parity_intent_degraded(&self, idx: usize) -> bool {
         self.parity.get(idx).is_some_and(|p| p.intent_degraded())
     }

@@ -1,5 +1,5 @@
 //! POSIX [`HostConfigStore`] implementation (`PosixHostConfigStore`), host-local
-//! secondary mirror fan-out (`mirrors.conf`), and Ring-1 pool config scanning.
+//! secondary mirror fan-out (`mirrors.conf`), and unprivileged pool config scanning.
 //!
 //! Layout and durability contract:
 //! - Default per-pool directory: `/var/lib/ferraid/pools/<pool_guid_hex>/` (`0750 root:ferraid-mon`)
@@ -39,7 +39,7 @@ use crate::offload::{OffloadError, OffloadPool};
 /// Production base directory for host-side pool config replicas.
 pub const DEFAULT_POOLS_DIR: &str = "/var/lib/ferraid/pools";
 
-/// Unprivileged Ring-1 monitoring group granted read access (`0640` / `0750`).
+/// Unprivileged monitoring group granted read access (`0640` / `0750`).
 pub const FERRAID_MON_GROUP: &str = "ferraid-mon";
 
 /// Committed `ConfigEnvelope` filename inside a pool directory.
@@ -891,7 +891,7 @@ impl PosixHostConfigStore {
     }
 
     /// Atomically mark `clean_state.json` dirty (`clean = false`) before
-    /// serving writable IO in `OffArray --clean-flag-only` mode.
+    /// serving writable IO in `MetadataMode::External --no-intent-bitmap` mode.
     pub fn mark_dirty_for_boot(&self, seqno: u64) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -900,7 +900,7 @@ impl PosixHostConfigStore {
     }
 
     /// Atomically mark `clean_state.json` clean (`clean = true`) on clean
-    /// shutdown after all disks have flushed in `OffArray --clean-flag-only` mode.
+    /// shutdown after all disks have flushed in `MetadataMode::External --no-intent-bitmap` mode.
     pub fn mark_clean_on_shutdown(&self, seqno: u64) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -1213,7 +1213,7 @@ pub fn resolve_external_meta_dir(
     Ok(read_meta_dir_link(pool_dir)?.unwrap_or_else(|| pool_dir.to_path_buf()))
 }
 
-/// Read `<meta_dir>/clean_state.json` for `OffArray --clean-flag-only`.
+/// Read `clean_state.json` from the external metadata dir for `MetadataMode::External --no-intent-bitmap`.
 /// Missing or corrupt JSON returns `Ok(None)` (callers treat `None` as dirty).
 pub fn read_clean_state(meta_dir: &Path) -> Result<Option<CleanState>> {
     let path = meta_dir.join(CLEAN_STATE_FILENAME);
@@ -1246,7 +1246,7 @@ pub fn write_clean_state(meta_dir: &Path, state: &CleanState) -> Result<()> {
 }
 
 /// Atomically persist `CleanState { seqno, clean: false }` before serving
-/// writable guest IO in `OffArray --clean-flag-only` mode.
+/// writable guest IO in `MetadataMode::External --no-intent-bitmap` mode.
 pub fn mark_dirty_for_boot(meta_dir: &Path, seqno: u64) -> Result<()> {
     write_clean_state(
         meta_dir,
@@ -1258,7 +1258,7 @@ pub fn mark_dirty_for_boot(meta_dir: &Path, seqno: u64) -> Result<()> {
 }
 
 /// Atomically persist `CleanState { seqno, clean: true }` on clean shutdown
-/// after all array devices have been flushed in `OffArray --clean-flag-only` mode.
+/// after all array devices have been flushed in `MetadataMode::External --no-intent-bitmap` mode.
 pub fn mark_clean_on_shutdown(meta_dir: &Path, seqno: u64) -> Result<()> {
     write_clean_state(meta_dir, &CleanState { seqno, clean: true })
 }
@@ -1277,7 +1277,7 @@ fn secondary_mirror_is_reachable(target: &Path) -> bool {
             .is_some_and(|p| !p.as_os_str().is_empty() && p.is_dir())
 }
 
-// ---- Ring-1 discovery scan & mirrors.conf helpers ------------------------
+// ---- Pool config discovery scan & mirrors.conf helpers ------------------
 
 /// Read and verify a single `ConfigEnvelope` file (`CommitPhase::Committed`).
 /// Returns `None` (with `log::error!`) if missing, unreadable, or corrupt.
@@ -1295,7 +1295,7 @@ pub fn read_verified_config_file(path: &Path) -> Option<ConfigEnvelope> {
 /// `(config_json_path, ConfigEnvelope)` sorted deterministically by path.
 ///
 /// Corrupt or unreadable pool configs are logged and skipped so one damaged
-/// entry never blocks listing other pools (used by Ring-1 `status` / discovery).
+/// entry never blocks listing other pools (used by unprivileged `status` / discovery).
 pub fn scan_host_configs(base_dir: &Path) -> Vec<(PathBuf, ConfigEnvelope)> {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return Vec::new();

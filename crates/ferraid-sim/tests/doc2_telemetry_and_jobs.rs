@@ -1,4 +1,4 @@
-//! Deterministic simulator tests for Doc 2 Wave 1-1:
+//! Deterministic simulator tests for telemetry, error accounting, verify, and rebuild checkpoints:
 //! 1. Exact `guest_*`, `dev_*`, and `intent_*` counter & byte ratios under RMW
 //!    writes (clean vs steady-state dirty), guest flushes, healthy reads,
 //!    degraded reads, rebuild, scrub, and read-only verify.
@@ -522,7 +522,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
     let disk_len = 4 * REGION;
     let rc = disk_len / REGION;
     let mut ex = SimExecutor::from_seed(seed);
-    let mut rng = substream(seed, "offarray-telemetry");
+    let mut rng = substream(seed, "external-telemetry");
 
     for &(policy, fault_op, expected_op) in &[
         (

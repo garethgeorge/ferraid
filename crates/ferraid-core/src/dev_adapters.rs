@@ -4,7 +4,8 @@
 //! a reserved region at the tail of a member disk while their code sees an
 //! ordinary little device starting at offset 0. `flush()` forwards to the
 //! whole underlying device — which is exactly what mark-durability needs
-//! (there is no ranged flush primitive anyway; see docs/01 §4).
+//! (there is no ranged flush primitive anyway; mark durability requires a
+//! whole-device flush).
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 

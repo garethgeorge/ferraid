@@ -1,4 +1,4 @@
-//! `st_rdev`-matched `/proc/self/mountinfo` tracking (Design 02 §2.5).
+//! `st_rdev`-matched `/proc/self/mountinfo` tracking.
 //!
 //! Replaces brittle string path matching against `/proc/self/mounts` (which
 //! misses `UUID=`/`LABEL=`/`/dev/disk/by-ferraid/...` aliases, bind mounts, and
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 pub const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 
 /// One active mount entry matched to a vdev's kernel `(major, minor)` device
-/// number (maps directly to wire `VdevMount` in Doc 2 §4.2).
+/// number (maps directly to wire `VdevMount` in `ferraid-proto`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdevMountEntry {
     pub mountpoint: String,

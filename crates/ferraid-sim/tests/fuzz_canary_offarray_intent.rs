@@ -1,9 +1,9 @@
 //! Harness validation: with the `canary-offarray-fail-parity-on-intent-eio`
 //! bug compiled in (`ParityDiskManager::classify_intent_result` erroneously
 //! calls `self.disk.record_io_error(e, true)` on `IntentLocation::External`
-//! intent IO errors), injecting a fatal `EIO` on the host-side off-array intent
+//! intent IO errors), injecting a fatal `EIO` on the host-side external intent
 //! device MUST falsely fail the healthy parity disk and get caught cleanly,
-//! proving our off-array intent resilience tests are genuinely falsifiable.
+//! proving our external intent resilience tests are genuinely falsifiable.
 #![cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
 
 use ferraid_core::array::{ArrayCore, DiskHealth, ExternalIntentErrorPolicy, IntentLocation};
@@ -22,7 +22,7 @@ const UUID: [u8; 16] = [0xCA; 16];
 
 fn run_seed(seed: u64, policy: ExternalIntentErrorPolicy) -> Result<(), String> {
     let mut ex = SimExecutor::from_seed(seed);
-    let mut rng = substream(seed, "offarray-canary");
+    let mut rng = substream(seed, "external-intent-canary");
 
     let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
     let d0 = SimDev::with_atomic_unit(DISK_LEN, 4096, substream(seed, "d0"));
@@ -42,7 +42,7 @@ fn run_seed(seed: u64, policy: ExternalIntentErrorPolicy) -> Result<(), String> 
     let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
     core.set_parity_intent_location(0, IntentLocation::External, policy);
 
-    // Inject a fatal write EIO on the off-array host intent device (not the parity HDD).
+    // Inject a fatal write EIO on the external host intent device (not the parity HDD).
     intent_dev.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
 
     let mut buf = AlignedBuf::new(4096);
@@ -75,14 +75,16 @@ fn canary_offarray_fail_parity_on_intent_eio_is_caught() {
         for k in 0..64u64 {
             let seed = 0x0FFA_0000 + k;
             if let Err(msg) = run_seed(seed, policy) {
-                eprintln!("offarray-fail-parity canary caught as expected: seed={seed:#x} {msg}");
+                eprintln!(
+                    "external-intent-fail-parity canary caught as expected: seed={seed:#x} {msg}"
+                );
                 caught = true;
                 break;
             }
         }
         assert!(
             caught,
-            "off-array resilience check failed to catch canary-offarray-fail-parity-on-intent-eio under {policy:?}"
+            "external intent resilience check failed to catch canary-offarray-fail-parity-on-intent-eio under {policy:?}"
         );
     }
 }

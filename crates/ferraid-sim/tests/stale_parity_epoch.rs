@@ -902,7 +902,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             assert_eq!(log.params().parity_epoch(), 0);
         }
 
-        // Simulate the P=1 + wiped-OS hazard (Doc 1 §4.2): d0 receives an out-of-band
+        // Simulate the P=1 + wiped-OS hazard: d0 receives an out-of-band
         // write while the parity disks were detached and the old host OS was wiped.
         {
             let prev = rig.oracle[0][0..8192].to_vec();
@@ -934,7 +934,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             .expect("assemble foreign disks into new host store")
         };
 
-        // Non-`--assume-clean` foreign import bumps EVERY parity member's epoch (0 -> 1).
+        // Foreign import without `--trust-existing-parity` bumps EVERY parity member's epoch (0 -> 1).
         let m_rc = Rc::new(import_mirror);
         let m_ref = m_rc.clone();
         let seq_import = drive(&mut ex, async move {

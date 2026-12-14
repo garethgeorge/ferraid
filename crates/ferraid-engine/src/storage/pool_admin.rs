@@ -15,7 +15,7 @@
 //! - `import_pool` — foreign pool import: materializes local
 //!   `PosixHostConfigStore` + `mirrors.conf` from surviving Partition 2
 //!   replicas (even if all parity disks and `/var/lib/ferraid` were lost!) and
-//!   bumps all parity epochs by default unless `--assume-clean` is given.
+//!   bumps all parity epochs by default unless `--trust-existing-parity` is given.
 //! - `rebind_disks` / `refresh_identity` — rebind or refresh changed
 //!   `DataDiskIdentity` fields for stopped `External` pools.
 //!
@@ -1183,7 +1183,7 @@ pub fn add_data_disks_with_options(
     ensure!(!new_data.is_empty(), "no data disks given to add");
     ensure!(
         !(opts.data_init == DataInitMode::Adopt && opts.force),
-        "--adopt / --keep-existing-data and --force are mutually exclusive"
+        "--keep-existing-data and --force are mutually exclusive"
     );
 
     let mut lp = open_pool_in(pool, member_devices, opts.host_config_dir.as_deref())?;
@@ -1192,7 +1192,7 @@ pub fn add_data_disks_with_options(
     if lp.meta.metadata_mode == MetadataMode::Gpt {
         ensure!(
             opts.data_init != DataInitMode::Raw,
-            "--raw is not supported on --mode gpt pools; use a whole disk or an --mode external pool"
+            "unpartitioned raw data disks are not supported on --mode gpt pools; use a whole disk or a --mode external pool"
         );
     }
 
@@ -1652,7 +1652,7 @@ pub fn remove_disk(pool: &str, member_devices: &[PathBuf], spec: &str) -> Result
     remove_disk_with_options(pool, member_devices, spec, &RemoveOptions::default())
 }
 
-/// OFFLINE `remove` with optional post-commit metadata wipe (`--wipe`).
+/// OFFLINE `remove` with optional post-commit metadata wipe (`--wipe-metadata`).
 pub fn remove_disk_with_wipe(
     pool: &str,
     member_devices: &[PathBuf],
@@ -3060,7 +3060,7 @@ mod tests {
         );
         assert!(open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean)).is_err());
 
-        // 1. Import with `--assume-clean` onto `new_host_clean`.
+        // 1. Import with `--trust-existing-parity` onto `new_host_clean`.
         let rep_clean = import_pool(
             "nomad",
             &[d0.clone(), p0.clone()],
@@ -3414,7 +3414,7 @@ mod tests {
             boot.join.join().unwrap().unwrap();
         }
 
-        // Import with `--assume-clean` onto `clean_host`: next boot is CLEAN.
+        // Import with `--trust-existing-parity` onto `clean_host`: next boot is CLEAN.
         let rep_clean = import_pool(
             "traveler",
             &[d0.clone(), p0.clone()],

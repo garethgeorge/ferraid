@@ -428,7 +428,7 @@ pub fn probe_fs_signature(
     Ok(None)
 }
 
-/// Strictly read-only signature probe across fixed small offsets (Design 01 §5.4).
+/// Strictly read-only signature probe across fixed small offsets.
 ///
 /// Issues **zero writes** and never mutates the file cursor (uses `pread`).
 pub fn probe_foreign_signatures(
@@ -593,7 +593,7 @@ pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Resu
 
 /// Reject duplicate canonical devices (`(major, minor)` for block devices,
 /// `(st_dev, st_ino)` for regular files) AND parent whole-disk + child
-/// partition combinations (Design 01 §5.4 #1).
+/// partition combinations.
 pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
     let sysfs_root = Path::new("/sys");
     let mut infos = Vec::with_capacity(paths.len());
@@ -807,7 +807,7 @@ fn check_mounts_and_holders_with_roots(
 
 /// Unconditionally refuse if `path` (or any parent whole disk / child
 /// partition of `path`) is mounted in `/proc/self/mountinfo` or has active
-/// kernel holders under `/sys/dev/block/<maj>:<min>/holders/` (Design 01 §5.4 #2).
+/// kernel holders under `/sys/dev/block/<maj>:<min>/holders/`.
 ///
 /// Never bypassable by `--force`. Safe no-op on regular files.
 pub fn check_mounts_and_holders(path: &Path) -> Result<()> {
@@ -828,7 +828,7 @@ pub fn check_mounts_and_holders(path: &Path) -> Result<()> {
 // ---- Target role, options, and full pre-flight enforcement ---------------
 
 /// Role of the target device in the pending administrative command
-/// (Design 01 §5.4 enforcement matrix).
+/// (drives the role x signature safety matrix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetRole {
     /// Data disk target in `pool create` or `disk add`.
@@ -844,25 +844,25 @@ pub enum TargetRole {
 /// guards are **unconditional** and ignore `force`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreflightOpts {
-    /// Zero-touch adoption (`--adopt` / `--keep-existing-data`): preserves
+    /// Zero-touch adoption (`--keep-existing-data`): preserves
     /// existing data disk/partition (or verified `External` parity disk).
     pub adopt: bool,
     /// Explicit destructive override (`--force`) for foreign or inactive
     /// Ferraid signatures. Never bypasses mounts, holders, or active locks.
     pub force: bool,
-    /// Allow unpartitioned raw data disk (`--raw`).
+    /// Allow unpartitioned raw data disk (no GPT partitioning).
     pub raw: bool,
     /// True when operating in `MetadataMode::External` (permits zero-touch
-    /// `--adopt` on verified parity disks).
+    /// `--keep-existing-data` on verified parity disks).
     pub external_mode: bool,
 }
 
-/// Permitted action decided by [`preflight_check_target`] according to Design 01 §5.4.
+/// Permitted action decided by [`preflight_check_target`] from target role, flags, and on-disk signatures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlannedAction {
     /// Blank (or forced) data disk: create a standard 1 MiB-aligned GPT Partition 1.
     CreateFreshGpt,
-    /// Blank (or forced) data disk with `--raw`: bind raw without partitioning.
+    /// Blank (or forced) unpartitioned raw data disk: bind directly without GPT partitioning.
     UseRawBlank,
     /// Zero-touch adoption: do not repartition or write ferraid metadata.
     AdoptZeroTouch,
@@ -902,7 +902,7 @@ fn probe_block_o_excl(path: &Path) -> Result<()> {
     // Opening a Linux block device with O_RDONLY | O_EXCL still claims
     // BLK_OPEN_EXCL in the kernel and returns EBUSY if any mount, swap,
     // mdraid, dm, or other exclusive consumer holds it, while granting zero
-    // write access (respecting zero-touch `--adopt`) and crucially NOT
+    // write access (respecting zero-touch `--keep-existing-data`) and crucially NOT
     // triggering IN_CLOSE_WRITE inotify events that cause systemd-udevd 260+
     // to grab a LOCK_EX flock on the block device (e.g. /dev/loop0) right
     // before `format_parity_meta::open_locked_rw` runs.
@@ -931,7 +931,7 @@ fn evaluate_policy(
 ) -> Result<PlannedAction> {
     ensure!(
         !(opts.adopt && opts.force),
-        "{}: --adopt and --force are mutually exclusive",
+        "{}: --keep-existing-data and --force are mutually exclusive",
         path.display()
     );
 
@@ -983,7 +983,7 @@ fn evaluate_policy(
                 })
             } else {
                 bail!(
-                    "{} is not blank (found: {}); pass --adopt for zero-touch adoption \
+                    "{} is not blank (found: {}); pass --keep-existing-data for zero-touch adoption \
                      or --force to wipe",
                     path.display(),
                     sig_summary()
@@ -1015,7 +1015,7 @@ fn evaluate_policy(
             } else {
                 bail!(
                     "{} is not blank (found: {}); refusing parity target without --force \
-                     (or External --adopt for verified parity import)",
+                     (or External --keep-existing-data for verified parity import)",
                     path.display(),
                     sig_summary()
                 );
@@ -1042,7 +1042,7 @@ fn evaluate_policy(
     }
 }
 
-/// Run the full Design 01 §5.4 pre-flight pipeline on a single target path:
+/// Run the full pre-flight safety pipeline on a single target path:
 /// 1. Unconditional mount & sysfs holder guard (`check_mounts_and_holders`)
 /// 2. Non-blocking `flock(LOCK_EX | LOCK_NB)` + block-device `O_RDONLY | O_EXCL` probe
 /// 3. Strictly read-only signature & filesystem probe
@@ -1083,7 +1083,7 @@ pub fn preflight_check_target(
     let signatures = probe_foreign_signatures(&file, dev_len, logical_bs)?;
     let fs_sig = probe_fs_signature(&file, dev_len, logical_bs)?;
 
-    // 4. Enforce Design 01 §5.4 matrix.
+    // 4. Enforce role x signature safety matrix.
     let action = evaluate_policy(path, role, opts, &signatures)?;
 
     Ok(PreflightReport {
@@ -1604,7 +1604,7 @@ mod tests {
                 .action,
             PlannedAction::UseRawBlank
         );
-        // Foreign on DataAdd: refused by default; allowed with --adopt (zero-touch) or --force (wipe).
+        // Foreign on DataAdd: refused by default; allowed with --keep-existing-data (zero-touch) or --force (wipe).
         assert!(preflight_check_target(&foreign.path, TargetRole::DataAdd, default).is_err());
         let adopted_rep =
             preflight_check_target(&foreign.path, TargetRole::DataAdd, adopt).unwrap();
@@ -1616,7 +1616,7 @@ mod tests {
                 .action,
             PlannedAction::CreateFreshGpt
         );
-        // Existing Ferraid anchor on DataAdd: refused by default AND refused with --adopt; needs --force.
+        // Existing Ferraid anchor on DataAdd: refused by default AND refused with --keep-existing-data; needs --force.
         assert!(preflight_check_target(&anchored.path, TargetRole::DataAdd, default).is_err());
         assert!(preflight_check_target(&anchored.path, TargetRole::DataAdd, adopt).is_err());
         assert_eq!(
@@ -1625,7 +1625,7 @@ mod tests {
                 .action,
             PlannedAction::CreateFreshGpt
         );
-        // Mutual exclusion of --adopt && --force.
+        // Mutual exclusion of --keep-existing-data && --force.
         assert!(preflight_check_target(&foreign.path, TargetRole::DataAdd, both).is_err());
 
         // --- Row 2: Parity (create / add / replace) ---

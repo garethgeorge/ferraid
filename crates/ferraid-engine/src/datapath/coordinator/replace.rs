@@ -4,7 +4,7 @@
 //! Contracts & invariants:
 //! - Blocking spare syscalls (spare preflight, `write_gpt_layout`,
 //!   `reread_partition_table`, `/sys/dev/block` + `DEFAULT_SCAN_DIR` hardware-id
-//!   scans, off-array intent file sizing, and post-rebuild `probe_fs_sig_at`)
+//!   scans, external intent file sizing, and post-rebuild `probe_fs_sig_at`)
 //!   all execute on [`OffloadPool`] so live disk replacement never stalls guest
 //!   IO or `CoordMsg::Heartbeat` on `ferraid-coord`.
 //! - Wraps the replacement device and (for parity) its intent log in
