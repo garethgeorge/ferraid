@@ -1624,3 +1624,46 @@ fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
     obs.shutdown();
     stop_clean(boot);
 }
+
+#[test]
+fn guest_read_absorbed_disk_failure_publishes_health_immediately_without_tick() {
+    let fx = create_parity_meta_fixture("absorbed_fail_snap", "afsnap");
+    let opts = StartOptions {
+        host_config_dir: Some(fx.pools_dir.clone()),
+        ..Default::default()
+    };
+    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    boot.waiter.wait().unwrap();
+
+    // Write a known pattern to vdev 1 (`d1`) and flush it cleanly so parity holds it.
+    let off = 8 * 4096;
+    assert_eq!(write_vdev(&boot.handle, 1, off, 0xA7, 4096), 4096);
+    assert_eq!(flush_vdev(&boot.handle, 1), 0);
+
+    // Truncate `d1` behind the coordinator's open fd so the next read triggers a
+    // short-read EIO on `Data(1)` while parity reconstruction still succeeds
+    // (`result == 4096 > 0`).
+    OpenOptions::new()
+        .write(true)
+        .open(&fx.d1)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+
+    let (rc, got) = read_vdev(&boot.handle, 1, off, 4096);
+    assert_eq!(rc, 4096, "parity must reconstruct read cleanly");
+    assert_eq!(got.as_deref(), Some(&[0xA7; 4096][..]));
+
+    // Immediately querying status (with NO sleep or HousekeepingTick wait) must
+    // already report `Data(1)` as Failed and the array as Degraded.
+    let st = boot.handle.status().unwrap();
+    let d1_health = st
+        .members
+        .iter()
+        .find(|m| m.dref == DiskRef::Data(1))
+        .map(|m| m.health);
+    assert_eq!(d1_health, Some(DiskHealth::Failed));
+    assert_eq!(st.state, ArrayState::Degraded);
+
+    stop_unclean(boot);
+}

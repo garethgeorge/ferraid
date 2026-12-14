@@ -291,6 +291,8 @@ impl CoordState {
             }
             prev[j] = now_deg;
         }
+        self.last_intent_degraded_count
+            .set(prev.iter().filter(|&&b| b).count());
         changed
     }
 
@@ -462,6 +464,7 @@ impl CoordState {
 
     /// Publish a fresh [`CoreStateSnapshot`] to [`PeekHandle`].
     pub(super) fn publish_core_snapshot(&self) {
+        self.last_failed_count.set(self.core.failed_disk_count());
         let snap = self.build_core_snapshot();
         self.peek.publish_core_snapshot(snap);
     }

@@ -599,6 +599,27 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         self.all_disks().map(|d| (d.id(), d.health())).collect()
     }
 
+    /// Current health of data disk `vdev`, with zero heap allocations.
+    pub fn data_health(&self, vdev: usize) -> Option<DiskHealth> {
+        self.data.get(vdev).map(|d| d.health())
+    }
+
+    /// Number of member disks currently in [`DiskHealth::Failed`], with zero
+    /// heap allocations.
+    pub fn failed_disk_count(&self) -> usize {
+        self.all_disks()
+            .filter(|d| d.health() == DiskHealth::Failed)
+            .count()
+    }
+
+    /// Number of parity members whose intent log has entered
+    /// `intent_degraded` mode, with zero heap allocations.
+    pub fn intent_degraded_count(&self) -> usize {
+        (0..self.parity.len())
+            .filter(|&j| self.parity_intent_degraded(j))
+            .count()
+    }
+
     /// Test/CLI hook: administratively fail a disk.
     pub fn fail_disk(&self, disk: DiskRef) {
         self.member(disk).fail();

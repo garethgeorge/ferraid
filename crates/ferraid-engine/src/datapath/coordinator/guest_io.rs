@@ -20,7 +20,6 @@ use std::sync::mpsc;
 
 use ferraid_core::array::{ArrayError, DiskHealth};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::MemberRole;
 
 use super::mailbox::{IoReply, QueueBridge, VdevOp};
@@ -114,23 +113,26 @@ impl CoordState {
         let is_degraded_read = matches!(op, VdevOp::Read { .. })
             && self
                 .core
-                .health()
-                .iter()
-                .any(|&(d, h)| d == DiskRef::Data(vdev as u32) && h != DiskHealth::Healthy);
+                .data_health(vdev)
+                .is_some_and(|h| h != DiskHealth::Healthy);
         let state = Rc::clone(self);
         self.spawn(async move {
             let (result, data) = handle_io(&state.core, vdev, op).await;
-            // On normal healthy reads/writes, avoid snapshot publication; only
-            // publish immediately on barriers (Flush), degraded-read
-            // reconstructions, errors, or newly degraded intent/state
-            // transitions.
-            let intent_changed = state.check_intent_degraded_transitions();
-            let state_changed = if result < 0 {
-                state.check_state_transition()
-            } else {
-                false
-            };
-            if is_flush || is_degraded_read || result < 0 || intent_changed || state_changed {
+            // On normal healthy reads/writes, avoid heap allocations or snapshot
+            // publications; only inspect transitions and publish immediately on
+            // barriers (Flush), degraded-read reconstructions, errors, or any
+            // newly failed disk / degraded intent transition (even when parity
+            // redundancy absorbed the fault and `result > 0`).
+            let health_changed = state.core.failed_disk_count() != state.last_failed_count.get();
+            let intent_changed =
+                state.core.intent_degraded_count() != state.last_intent_degraded_count.get();
+            if health_changed || result < 0 {
+                state.check_state_transition();
+            }
+            if intent_changed {
+                state.check_intent_degraded_transitions();
+            }
+            if is_flush || is_degraded_read || result < 0 || health_changed || intent_changed {
                 state.publish_core_snapshot();
             }
             reply.complete(IoReply { tag, result, data });
