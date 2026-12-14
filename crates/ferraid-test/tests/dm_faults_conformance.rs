@@ -482,9 +482,9 @@ fn dm_fallback_random_corruption_scrub() {
 ///
 /// The victim is the PARITY member: that is the case the reconciler exists
 /// for (stale parity re-admitted as trusted = silent corruption), and it is
-/// the only role that can complete the restart leg — boot refuses to start
-/// with a failed DATA member at all ("degraded start is future work", see
-/// docs/06), which this test also relies on staying true elsewhere.
+/// the only role that can complete the non-degraded restart leg — default boot
+/// without `--allow-degraded` refuses to start with a failed DATA member,
+/// which this test also relies on staying true elsewhere.
 #[test]
 #[ignore]
 fn dm_error_runtime_failure_persisted_then_reattached() {

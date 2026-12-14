@@ -650,8 +650,8 @@ fn array_replace_foreign_anchor_rejected() {
 // These drive the most choreographed crash-safety path the daemon has: a
 // replacement whose `ReplacementMeta` row is committed to the mirrored config
 // BEFORE the core swap, so a daemon that dies mid-rebuild leaves the half-done
-// replacement discoverable at the next assembly (docs/02 §4.3). They spawn the
-// REAL `ferraidd` binary (so it can be `kill -9`ed) and then re-assemble
+// replacement discoverable at the next assembly. They spawn the
+// REAL `ferraid` binary (so it can be `kill -9`ed) and then re-assemble
 // in-process.
 // ===========================================================================
 
@@ -942,8 +942,8 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     handle.stop().expect("final clean stop");
 }
 
-/// Group 1, DATA-member leg — the honest operational trap (docs/06 §1: the
-/// RAM-only replace gap + "recovery requires all data disks present").
+/// Group 1, DATA-member leg — non-degraded restart refusal after mid-rebuild
+/// crash (default boot requires all data disks present without `--allow-degraded`).
 ///
 /// Same choreography with d1 (a DATA member) as the victim: `fail d1`,
 /// `replace d1`, `kill -9` mid-rebuild. Then a restart with the ORIGINAL

@@ -15,7 +15,7 @@
 //!
 //! The three tests pin, in order:
 //!
-//! 1. [`dm_mounted_xfs_daemon_crash_story`] — the docs/06 §1 operator story:
+//! 1. [`dm_mounted_xfs_daemon_crash_story`] — crash behind a mounted XFS:
 //!    `kill -9` behind a mounted XFS shuts the filesystem down; recovery is
 //!    umount + restart (new device ids) + remount, and every flushed byte
 //!    survives (a regression guard for that story BEFORE `UBLK_F_USER_RECOVERY`
@@ -26,7 +26,7 @@
 //!    not lose a pre-crash durable marker; plus the `stop`-mid-recovery leg
 //!    (abort cleanly, the next start redoes the resync).
 //! 3. [`dm_clear_idle_ticker`] — the 2 s ticker + 10 s dwell settlement
-//!    (`coordinator::{TICK_MS, DWELL_MS}`, docs/02 §4) clears a write-idle
+//!    (`coordinator::{TICK_MS, DWELL_MS}`) clears a write-idle
 //!    dirty region, so a `kill -9` after the array has gone idle recovers
 //!    (near-)nothing — bounded crash recovery after idle.
 //!
@@ -529,8 +529,8 @@ struct XfsMount {
 
 impl XfsMount {
     /// Mount `dev` at a private mount dir, retrying on the transient
-    /// duplicate-UUID window a `kill -9`'d XFS instance leaves behind
-    /// (docs/06 §1). Falls back to `-o nouuid` once the deadline nears.
+    /// duplicate-UUID window a `kill -9`'d XFS instance leaves behind.
+    /// Falls back to `-o nouuid` once the deadline nears.
     fn mount_retry(dev: &Path, dir: PathBuf, timeout: Duration) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
         let deadline = Instant::now() + timeout;
@@ -606,21 +606,20 @@ impl Drop for XfsMount {
 }
 
 // ===========================================================================
-// Test 1: daemon crash behind a mounted XFS (docs/06 §1 operator story).
+// Test 1: daemon crash behind a mounted XFS.
 // ===========================================================================
 
-/// `kill -9` of `ferraidd` behind a mounted, actively-used XFS: the mount
+/// `kill -9` of the daemon behind a mounted, actively-used XFS: the mount
 /// dies (IO errors / log shutdown), umount + a restart onto NEW device ids +
 /// remount recovers it, and every flushed byte survives the crash. Pins the
-/// docs/06 §1 story (a regression guard BEFORE `UBLK_F_USER_RECOVERY` changes
-/// it) and the write-back-vdev flush fix (commit 8736bb5): the synced workload
-/// must re-verify fully after the remount.
+/// pre-`UBLK_F_USER_RECOVERY` crash-recovery path and write-back-vdev flush
+/// durability: the synced workload must re-verify fully after the remount.
 #[test]
 #[ignore] // root + ublk_drv; nightly (timing): just conformance dm_mounted
 fn dm_mounted_xfs_daemon_crash_story() {
     env_logger::try_init().ok();
 
-    // One data vdev sized for XFS (mkfs.xfs refuses < 300 MB; docs §7).
+    // One data vdev sized for XFS (mkfs.xfs refuses < 300 MB).
     let rig = ArrayRig::create_mb(&[512], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid");
     let run_dir = rig.run_dir().to_path_buf();
@@ -929,7 +928,7 @@ const DWELL_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0
 const DWELL_MARK_LEN: usize = 256 * 1024; // 256 KiB
 
 /// The dwell-based settlement path (`coordinator::{TICK_MS = 2 s, DWELL_MS =
-/// 10 s}`, docs/02 §4) is unreachable by the wall-clock-free simulator. Here:
+/// 10 s}`) is unreachable by the wall-clock-free simulator. Here:
 /// write + flush a marker → `dirty_regions >= 1`; wait past tick + dwell →
 /// `dirty_regions == 0` (the region cleared once write-idle); then `kill -9` →
 /// restart → recovery had (near-)nothing to do (`regions_recovered == 0`) — the

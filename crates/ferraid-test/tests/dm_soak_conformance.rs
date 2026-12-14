@@ -25,11 +25,11 @@
 //!
 //! # Reproducibility stance
 //!
-//! Like the rest of `ferraid-test` (see `workload.rs` and docs/05 §1), this
+//! Like the rest of `ferraid-test` (see `workload.rs`), this
 //! harness uses `SmallRng` and needs only RUN-LOCAL reproducibility: the
 //! seed pins the op sequence, victims, and dwell times, but real kernel
 //! scheduling, ublk timing, and dm up/down windows make exact replay
-//! impossible (that is the deterministic sim fuzzer's job — docs/05 §4).
+//! impossible (that is the deterministic sim fuzzer's job).
 //! The diagnosis artifact for a failure is therefore the SEED plus the full
 //! op/event TRACE, which is dumped verbatim on any failure.
 //!
@@ -89,7 +89,7 @@
 //! - **Quiescent verifies** (workers parked, at every settle point):
 //!   every lane is checked; lanes without exact knowledge are held to
 //!   per-sector legality over `[floor, max]` — post-crash torn states are
-//!   legal at 512-byte sector granularity (docs/01 §4), lost durable data
+//!   legal at 512-byte sector granularity, lost durable data
 //!   or third values never are.
 //!
 //! The invariants:
@@ -100,7 +100,7 @@
 //! 2. **Write hole**: at every settle point, a full scrub must report
 //!    `repaired_parity == 0` — INCLUDING the first scrub after a `kill -9`
 //!    and INCLUDING scrubs run with live guest writes racing. The argument
-//!    (docs/01 §5): a durable dirty bit precedes the first data/parity
+//!    The invariant: a durable dirty bit precedes the first data/parity
 //!    write into any region, so every stripe a crash could have torn lies
 //!    in a durably-dirty region; recovery recomputes parity for every
 //!    dirty region from data before serving IO; hence post-recovery parity
@@ -122,8 +122,8 @@
 //! # Falsifiability
 //!
 //! Proven before trusting green (see the soak report): a `ferraidd` built
-//! with `--features ferraid-common/canary-skip-intent` (the deliberate
-//! write-hole bug the sim canary uses, docs/05 §4) makes a short
+//! with `--features ferraid-core/canary-skip-intent` (the deliberate
+//! write-hole bug the sim canary uses) makes a short
 //! kill9-biased soak (`FERRAID_SOAK_OPS_FILTER=kill9`) trip invariant 2.
 //!
 //! # Scope
@@ -797,7 +797,7 @@ fn reader_thread(sh: &Shared, seed: u64) {
         // change during the read (no new write was issued). A read that
         // overlaps an in-flight write may legally observe mixed bytes at
         // ANY granularity — healthy-path guest reads are deliberately
-        // lockless (docs/02) and the block contract makes overlapping
+        // lockless and the block contract makes overlapping
         // read/write content undefined — so those reads are counted and
         // skipped. Quiescent per-sector legality is enforced by the paused
         // full verifications at every settle point instead.
@@ -1567,7 +1567,7 @@ impl Driver<'_> {
                     }
                     // Quiescent (workers parked): per-sector legality over
                     // the durability window — post-crash torn states are
-                    // legal at 512-byte sector granularity (docs/01 §4),
+                    // legal at 512-byte sector granularity,
                     // never below the floor, never a third value.
                     _ => {
                         self.sh.stats.range_checks.fetch_add(1, Ordering::Relaxed);
@@ -1861,7 +1861,7 @@ impl Driver<'_> {
         // INVARIANT 2 (write hole), the deterministic half: the writers
         // were mid-flight when the SIGKILL landed, so the regions they
         // were writing were durably marked dirty BEFORE any data/parity
-        // write (the intent discipline, docs/01 §5) and nothing cleared
+        // write (the write-intent ordering invariant) and nothing cleared
         // them (dwell-based clearing needs 10 s of write-idle; the
         // hammering workers never give it that). A post-kill-9 boot that
         // reports clean therefore means the dirty marks never became
@@ -2226,7 +2226,7 @@ fn dm_soak_random_walk() {
             os("pool"),
             os("create"),
             os(POOL),
-            os("--meta-mode"),
+            os("--mode"),
             os("gpt"),
             os("--run-dir"),
             run_dir.as_os_str(),
