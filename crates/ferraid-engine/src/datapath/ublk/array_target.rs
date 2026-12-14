@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use ferraid_core::blockdev::ScratchPool;
+use ferraid_core::blockdev::{AlignedBuf, ScratchPool};
 use ferraid_core::meta::ArrayMeta;
 use ferraid_proto::rpc::{EventKind, Severity, StopPhaseKind, VdevMount};
 use io_uring::{opcode, types};
@@ -47,9 +47,43 @@ use crate::storage::pool_lock::{
 };
 
 /// Kernel ublk feature flags enabling crash-surviving user recovery with
-/// automatic reissue of quiesced in-flight IOs (Design 02 §2.4).
+/// automatic kernel reissue of quiesced in-flight IOs after a worker restart.
 const USER_RECOVERY_FLAGS: u64 =
     (libublk::sys::UBLK_F_USER_RECOVERY | libublk::sys::UBLK_F_USER_RECOVERY_REISSUE) as u64;
+
+/// RAII scope guard that unconditionally returns a coordinator-returned
+/// [`AlignedBuf`] back into the queue thread's [`ScratchPool`] on drop,
+/// covering success, IO error, and early-unwind paths alike.
+struct ReturnToPool<'a> {
+    pool: &'a RefCell<ScratchPool>,
+    buf: Option<AlignedBuf>,
+}
+
+impl<'a> ReturnToPool<'a> {
+    fn new(pool: &'a RefCell<ScratchPool>, buf: AlignedBuf) -> Self {
+        Self {
+            pool,
+            buf: Some(buf),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.buf
+            .as_ref()
+            .expect("ReturnToPool holds buffer until drop")
+            .as_slice()
+    }
+}
+
+impl Drop for ReturnToPool<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && let Ok(mut pool) = self.pool.try_borrow_mut()
+        {
+            pool.put(buf);
+        }
+    }
+}
 
 /// Queue-thread-local completion router: per-tag parked wakers + results.
 struct ReplyRouter {
@@ -137,12 +171,22 @@ async fn vd_io_task(
             None
         } else {
             match op {
-                libublk::sys::UBLK_IO_OP_READ => Some(VdevOp::Read { off, len: bytes }),
+                libublk::sys::UBLK_IO_OP_READ => {
+                    let pooled = ScratchPool::take_pooled(pool, bytes as usize);
+                    Some(VdevOp::Read {
+                        off,
+                        buf: pooled.into_inner(),
+                    })
+                }
                 libublk::sys::UBLK_IO_OP_WRITE => {
-                    let mut data = pool.borrow_mut().get(bytes as usize);
-                    data.as_mut_slice()
+                    let mut pooled = ScratchPool::take_pooled(pool, bytes as usize);
+                    pooled
+                        .as_mut_slice()
                         .copy_from_slice(&buf.as_slice()[..bytes as usize]);
-                    Some(VdevOp::Write { off, data })
+                    Some(VdevOp::Write {
+                        off,
+                        data: pooled.into_inner(),
+                    })
                 }
                 libublk::sys::UBLK_IO_OP_FLUSH => Some(VdevOp::Flush),
                 _ => None,
@@ -155,7 +199,7 @@ async fn vd_io_task(
                 -libc::EINVAL
             }
             Some(vop) => {
-                let is_write = matches!(vop, VdevOp::Write { .. });
+                let is_read = matches!(vop, VdevOp::Read { .. });
                 coord.send(CoordMsg::Io {
                     vdev,
                     tag,
@@ -163,12 +207,17 @@ async fn vd_io_task(
                     reply: bridge.clone(),
                 });
                 let reply = TagReply { router, tag }.await;
-                match reply.data {
-                    Some(data) if is_write => pool.borrow_mut().put(data),
-                    Some(data) => {
-                        buf.as_mut_slice()[..data.len()].copy_from_slice(data.as_slice());
+                if let Some(data) = reply.data {
+                    // Guard guarantees immediate ScratchPool recycling on BOTH
+                    // READ and WRITE and across BOTH success and error replies.
+                    let returned = ReturnToPool::new(pool, data);
+                    if is_read && reply.result > 0 {
+                        let copy_len = (reply.result as usize)
+                            .min(buf.len())
+                            .min(returned.as_slice().len());
+                        buf.as_mut_slice()[..copy_len]
+                            .copy_from_slice(&returned.as_slice()[..copy_len]);
                     }
-                    None => {}
                 }
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 match op {
@@ -260,7 +309,7 @@ fn vd_queue_fn(
 }
 
 /// Live `st_rdev`-matched mount entries for one block device path via
-/// `/proc/self/mountinfo` (Design 02 §2.5).
+/// `/proc/self/mountinfo`.
 pub fn vdev_mounts(bdev_path: &Path) -> Vec<VdevMount> {
     mountinfo::mounts_for_bdev(bdev_path)
         .unwrap_or_default()
@@ -685,7 +734,7 @@ impl ArrayHandle {
     }
 
     /// Clean stop emitting structured [`StopPhaseKind`] lifecycle callbacks
-    /// for phased streaming `RpcRequest::Stop` (Design 02 §4.1).
+    /// for phased streaming `RpcRequest::Stop`.
     pub fn stop_with_phases(mut self, on_phase: impl FnMut(StopPhaseKind, &str)) -> Result<()> {
         self.do_stop_with_phases(on_phase)
     }
@@ -1450,5 +1499,34 @@ mod tests {
                 .unwrap_err()
                 .contains("logical_bs_shift")
         );
+    }
+
+    #[test]
+    fn return_to_pool_recycles_read_and_write_buffers_with_zero_reallocation() {
+        let pool = RefCell::new(ScratchPool::new(4));
+
+        // First READ allocates one buffer and hands it to the coordinator.
+        let read_buf = ScratchPool::take_pooled(&pool, 8192).into_inner();
+        let first_ptr = read_buf.as_ptr();
+
+        // Simulate a successful READ reply returning the same buffer.
+        {
+            let mut guest = vec![0u8; 8192];
+            let returned = ReturnToPool::new(&pool, read_buf);
+            guest.copy_from_slice(returned.as_slice());
+        }
+
+        // Next WRITE reuses the exact same backing allocation with zero alloc.
+        let write_buf = ScratchPool::take_pooled(&pool, 4096).into_inner();
+        assert_eq!(write_buf.as_ptr(), first_ptr);
+
+        // Simulate an error reply: ReturnToPool still recycles the buffer.
+        {
+            let _returned = ReturnToPool::new(&pool, write_buf);
+        }
+
+        // Follow-up READ reuses the exact same allocation again.
+        let read_buf2 = ScratchPool::take_pooled(&pool, 8192).into_inner();
+        assert_eq!(read_buf2.as_ptr(), first_ptr);
     }
 }

@@ -2,19 +2,25 @@
 //! single owner: [`ConfigManager`].
 //!
 //! Bundles:
-//! - the config **mirror** over the live member disks + optional host store,
-//!   serialized via `AsyncMutex` and taken out of its `RefCell` across awaits;
-//! - the committed **document + seqno cache** for lock-free `Status` reads;
+//! - the config **mirror** over live member disks + optional offloaded host
+//!   store, serialized via `AsyncMutex` and taken out of its `RefCell` across
+//!   awaits;
+//! - the committed **document + seqno cache** for lock-free snapshot builds
+//!   (kept monotonically aligned even if a Phase-2 commit partially succeeded
+//!   before returning a non-fatal error);
 //! - the live mirror **fan-out set**, keyed by member GUID;
 //! - the member GUID → **device-path / metadata-path / inode** maps;
 //! - per-member `IoClass::Config` write-latency recording into the member's
-//!   shared `Rc<Cell<DevOsTelemetry>>`.
+//!   shared `Arc<AtomicDiskTelemetry>`;
+//! - non-blocking secondary-mirror drain (`drain_mirrors_async`) and
+//!   `last_mirror_report()` inspection against [`PosixHostConfigStore`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
@@ -25,14 +31,15 @@ use ferraid_core::meta_region::MetaGeometry;
 use ferraid_proto::status::MetadataStatus;
 use ferraid_proto::telemetry::IoClass;
 
-use crate::datapath::io::metered_dev::DevOsTelemetry;
+use super::mailbox::{EventfdDoorbell, wake_doorbell};
+use crate::datapath::io::metered_dev::AtomicDiskTelemetry;
 use crate::datapath::io::uring_dev::UringDev;
 use crate::storage::discovery::UringSlice;
-use crate::storage::host_config::PosixHostConfigStore;
+use crate::storage::host_config::{MirrorReport, PosixHostConfigStore};
 
 /// One config member as the committed document records it (identity + layout +
-/// dev path only — live health and per-disk metrics are joined in by the
-/// status handler, which owns the core).
+/// dev path only — live health and per-disk metrics are joined in by
+/// `CoordState::build_core_snapshot`).
 pub(crate) struct ConfigMember {
     pub(crate) name: String,
     pub(crate) guid: Guid,
@@ -45,11 +52,18 @@ pub(crate) struct ConfigMember {
 }
 
 type Mirror = ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>;
-type TelemetryMap = Rc<RefCell<BTreeMap<DiskRef, Rc<Cell<DevOsTelemetry>>>>>;
+type TelemetryMap = Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>;
 
 pub(crate) struct ConfigManager {
     commit_lock: AsyncMutex,
     mirror: RefCell<Option<Mirror>>,
+    /// Cheap `Arc`-backed clone of the mirror's host store so lock-free
+    /// `last_mirror_report`, `check_offarray_redundancy`, and bounded
+    /// `drain_mirrors_async` work even while `mirror` is taken across an await.
+    host_store: PosixHostConfigStore,
+    /// Optional coordinator doorbell used to bridge offloaded host-config
+    /// worker wakes directly into `UringReactor::submit_and_drain`.
+    doorbell: Option<Arc<EventfdDoorbell>>,
     cache: RefCell<(ArrayMeta, u64)>,
     fanout: RefCell<BTreeMap<Guid, (UringSlice, MetaGeometry)>>,
     dev_paths: RefCell<BTreeMap<Guid, String>>,
@@ -58,8 +72,8 @@ pub(crate) struct ConfigManager {
     redundancy_warning: RefCell<Option<String>>,
     offarray_intent_inodes: RefCell<BTreeMap<u16, (u64, u64)>>,
     offarray_meta_dir: Option<PathBuf>,
-    /// Optional reference to per-member OS telemetry cells so config mirror
-    /// commits record `IoClass::Config` latency and errors.
+    /// Optional reference to per-member atomic OS telemetry handles so config
+    /// mirror commits record `IoClass::Config` latency and errors.
     dev_telemetry: RefCell<Option<TelemetryMap>>,
 }
 
@@ -75,10 +89,14 @@ impl ConfigManager {
         dev_inodes: BTreeMap<Guid, (u64, u64)>,
         redundancy_warning: Option<String>,
         offarray_meta_dir: Option<PathBuf>,
+        doorbell: Option<Arc<EventfdDoorbell>>,
     ) -> Self {
+        let host_store = mirror.host().clone();
         Self {
             commit_lock: AsyncMutex::new(),
             mirror: RefCell::new(Some(mirror)),
+            host_store,
+            doorbell,
             cache: RefCell::new((doc, seqno)),
             fanout: RefCell::new(fanout),
             dev_paths: RefCell::new(dev_paths),
@@ -127,21 +145,39 @@ impl ConfigManager {
         let now = Instant::now();
         for (m, dref) in doc.members_with_refs() {
             if guids.contains(&m.guid)
-                && let Some(cell) = telem_map.get(&dref)
+                && let Some(telem) = telem_map.get(&dref)
             {
-                let mut st = cell.get();
-                st.record_write_us(IoClass::Config, us);
+                telem.record_write_us(IoClass::Config, us);
                 if failed_guid == Some(m.guid) {
-                    st.record_error(now);
+                    telem.record_error(now);
                 }
-                cell.set(st);
             }
+        }
+    }
+
+    /// Synchronize the in-RAM cache, device-path map, and redundancy warning
+    /// directly from `mirror` whenever `mirror.seqno()` advanced (including on
+    /// partial Phase-2 commits that later return a non-fatal error).
+    fn refresh_from_mirror(&self, mirror: &Mirror) {
+        let doc = mirror.current();
+        let seqno = mirror.seqno();
+        *self.cache.borrow_mut() = (doc.clone(), seqno);
+        *self.redundancy_warning.borrow_mut() = mirror.host().check_offarray_redundancy();
+        let mut paths = self.dev_paths.borrow_mut();
+        paths.retain(|g, _| doc.members.iter().any(|m| m.guid == *g));
+        for m in &doc.members {
+            paths.entry(m.guid).or_default();
         }
     }
 
     /// Commit one config edit through the mirror. Prunes fatally failed member
     /// replicas from `fanout` and retries on remaining replicas; records
     /// `IoClass::Config` latency for every fanned-out replica.
+    ///
+    /// If Phase 2 already committed on at least one replica before another
+    /// replica returned an error (`mirror.seqno() > cached_seqno`), refreshes
+    /// `cache`, `dev_paths`, and `redundancy_warning` from `mirror` so
+    /// `CoreStateSnapshot` never serves a stale seqno.
     pub(crate) async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
         let _guard = self.commit_lock.lock().await;
         loop {
@@ -172,13 +208,19 @@ impl ConfigManager {
             }
             mirror.set_disks(disks);
             let t0 = Instant::now();
-            let res = mirror.update_reporting_failed(|m| edit(m)).await;
+            let res = if let Some(ref doorbell) = self.doorbell {
+                wake_doorbell(
+                    Arc::clone(doorbell),
+                    mirror.update_reporting_failed(|m| edit(m)),
+                )
+                .await
+            } else {
+                mirror.update_reporting_failed(|m| edit(m)).await
+            };
             let us = t0.elapsed().as_micros() as u64;
             match res {
                 Ok(seqno) => {
-                    *self.cache.borrow_mut() = (mirror.current(), seqno);
-                    *self.redundancy_warning.borrow_mut() =
-                        mirror.host().check_offarray_redundancy();
+                    self.refresh_from_mirror(&mirror);
                     *self.mirror.borrow_mut() = Some(mirror);
                     self.record_config_io_timing(&fanout_guids, us, None);
                     return Ok(seqno);
@@ -190,11 +232,17 @@ impl ConfigManager {
                          dropping it from mirror fan-out and retrying"
                     );
                     self.fanout.borrow_mut().remove(&dead_guid);
+                    if mirror.seqno() > self.cache.borrow().1 {
+                        self.refresh_from_mirror(&mirror);
+                    }
                     *self.mirror.borrow_mut() = Some(mirror);
                     self.record_config_io_timing(&fanout_guids, us, Some(dead_guid));
                     continue;
                 }
                 Err((_, e)) => {
+                    if mirror.seqno() > self.cache.borrow().1 {
+                        self.refresh_from_mirror(&mirror);
+                    }
                     *self.mirror.borrow_mut() = Some(mirror);
                     self.record_config_io_timing(&fanout_guids, us, None);
                     return Err(format!("config update failed: {e}"));
@@ -203,16 +251,44 @@ impl ConfigManager {
         }
     }
 
-    /// Lock-free `SingleOffArrayCopy` redundancy warning check for `Status`.
-    pub(crate) fn check_offarray_redundancy(&self) -> Option<String> {
-        if let Some(mirror) = self.mirror.borrow().as_ref() {
-            mirror.host().check_offarray_redundancy()
+    /// Asynchronously wait up to `timeout` for any queued or in-flight
+    /// background secondary config mirror fan-out to flush cleanly.
+    pub(crate) async fn drain_mirrors_async(&self, timeout: Duration) -> bool {
+        if let Some(ref doorbell) = self.doorbell {
+            wake_doorbell(
+                Arc::clone(doorbell),
+                self.host_store.drain_mirrors_async(timeout),
+            )
+            .await
         } else {
-            self.redundancy_warning.borrow().clone()
+            self.host_store.drain_mirrors_async(timeout).await
         }
     }
 
-    /// Build structured [`MetadataStatus`] for `ArrayStatus::metadata`.
+    /// Latest secondary-mirror fan-out report from [`PosixHostConfigStore`].
+    pub(crate) fn last_mirror_report(&self) -> MirrorReport {
+        self.host_store.last_mirror_report()
+    }
+
+    /// Lock-free `SingleOffArrayCopy` redundancy warning check for snapshots.
+    pub(crate) fn check_offarray_redundancy(&self) -> Option<String> {
+        let live = self.host_store.check_offarray_redundancy();
+        if live.is_some() {
+            *self.redundancy_warning.borrow_mut() = live.clone();
+            live
+        } else if self.host_store.has_offload()
+            && self.host_store.last_mirror_report().configured == 0
+        {
+            // Preserve any boot-time unreachable-mirror warning until the first
+            // offloaded mirror report completes.
+            self.redundancy_warning.borrow().clone()
+        } else {
+            *self.redundancy_warning.borrow_mut() = None;
+            None
+        }
+    }
+
+    /// Build structured [`MetadataStatus`] for `CoreStateSnapshot::metadata`.
     pub(crate) fn metadata_status(&self) -> MetadataStatus {
         let doc = self.cache.borrow().0.clone();
         let fanout_count = self.fanout.borrow().len();
@@ -230,12 +306,7 @@ impl ConfigManager {
                 } else {
                     "tail_16m".to_string()
                 };
-                let host_copy = self
-                    .mirror
-                    .borrow()
-                    .as_ref()
-                    .map(|m| usize::from(m.host().is_enabled()))
-                    .unwrap_or(1);
+                let host_copy = usize::from(self.host_store.is_enabled());
                 MetadataStatus::ParityMeta {
                     placement,
                     copies: fanout_count + host_copy,
@@ -248,17 +319,11 @@ impl ConfigManager {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 let backup_paths: Vec<String> = self
-                    .mirror
-                    .borrow()
-                    .as_ref()
-                    .map(|m| {
-                        m.host()
-                            .secondary_mirrors()
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .host_store
+                    .secondary_mirrors()
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
                 let config_copies = 1 + backup_paths.len();
                 MetadataStatus::OffArray {
                     meta_dir,
@@ -454,6 +519,7 @@ mod tests {
                 BTreeMap::new(),
                 None,
                 None,
+                None,
             ));
             (mgr, a0.disk_guid)
         })
@@ -503,5 +569,109 @@ mod tests {
                 .state,
             MemberState::Failed
         );
+    }
+
+    #[test]
+    fn config_manager_refreshes_cache_when_phase2_host_commit_fails_after_disk_commit() {
+        // Verify the Wave 1 caller invariant: if Phase 1 succeeds on disk + host,
+        // Phase 2 commits on disk (advancing `mirror.seqno()`), and then host
+        // Phase 2 fails (non-fatal Err((None, _))), `ConfigManager` MUST still
+        // refresh `cache` + `dev_paths` so snapshots never serve a stale seqno.
+        let dir = TmpDir::new("phase2_refresh");
+        let d0 = dir.join("d0.img");
+        let p0 = dir.join("p0.img");
+        let host_dir = dir.join("host_pool");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        for (p, len) in [
+            (&d0, META_RESERVE_BYTES + (1 << 20)),
+            (&p0, META_RESERVE_BYTES + (16 << 20)),
+        ] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(len).unwrap();
+        }
+        format_pool(
+            "tank",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            16384,
+        )
+        .unwrap();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let dev0 = UringDev::open(&d0, reactor.clone()).unwrap();
+        let dev1 = UringDev::open(&p0, reactor.clone()).unwrap();
+
+        let (mgr, host_dir_for_sabotage) = drive_to_completion(&exe, &reactor, async move {
+            let a0 = probe_anchor(&dev0).await.unwrap().unwrap();
+            let a1 = probe_anchor(&dev1).await.unwrap().unwrap();
+            let g0 =
+                MetaGeometry::from_meta_len(dev0.len_bytes(), a0.meta_len, config_slot_bytes())
+                    .unwrap();
+            let g1 =
+                MetaGeometry::from_meta_len(dev1.len_bytes(), a1.meta_len, config_slot_bytes())
+                    .unwrap();
+            let store = PosixHostConfigStore::in_base_dir(&host_dir, a0.array_guid);
+            let pool_dir = store.pool_dir().to_path_buf();
+            let (mirror, rep) = ConfigMirror::assemble_with_host(
+                vec![
+                    (UringSlice::whole(dev0.clone()).to_window().unwrap(), g0),
+                    (UringSlice::whole(dev1.clone()).to_window().unwrap(), g1),
+                ],
+                store,
+                Some(&a0.array_guid),
+                false,
+            )
+            .await
+            .unwrap();
+            let doc = mirror.current();
+            let mut fanout = BTreeMap::new();
+            fanout.insert(a0.disk_guid, (UringSlice::whole(dev0), g0));
+            fanout.insert(a1.disk_guid, (UringSlice::whole(dev1), g1));
+            let mut dev_paths = BTreeMap::new();
+            dev_paths.insert(a0.disk_guid, d0.display().to_string());
+            dev_paths.insert(a1.disk_guid, p0.display().to_string());
+            let mgr = Rc::new(ConfigManager::new(
+                mirror,
+                doc,
+                rep.adopted_seqno,
+                fanout,
+                dev_paths,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                None,
+                None,
+                None,
+            ));
+            (mgr, pool_dir)
+        })
+        .unwrap();
+
+        // Replace `config.json` with a non-empty directory so Phase 1
+        // (`write_tentative` -> `config.tentative.json`) succeeds, disk Phase 2
+        // commits seqno 2, and host Phase 2 (`rename` onto `config.json`) fails
+        // with `EISDIR`!
+        let cfg_path = host_dir_for_sabotage.join("config.json");
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::fs::create_dir_all(cfg_path.join("blocker")).unwrap();
+
+        let mgr_c = mgr.clone();
+        let res = drive_to_completion(&exe, &reactor, async move {
+            mgr_c
+                .commit(|m| {
+                    m.array_name = "tank-phase2".into();
+                })
+                .await
+        })
+        .unwrap();
+
+        assert!(res.is_err(), "host Phase-2 EISDIR must surface as Err");
+        let (cached_doc, cached_seqno) = mgr.current();
+        assert_eq!(
+            cached_seqno, 2,
+            "cache must advance to seqno 2 after partial Phase-2 disk commit"
+        );
+        assert_eq!(cached_doc.array_name, "tank-phase2");
     }
 }

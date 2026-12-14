@@ -1,40 +1,41 @@
-//! The queue↔coordinator transport: the mailbox, its doorbell eventfd, the
-//! per-queue completion bridges, bounded per-subscriber streaming queues, and
-//! the message/wire types that travel over them.
+//! The queue↔coordinator transport: [`DoorbellChannel`], its [`EventfdDoorbell`],
+//! [`QueueBridge`] completion channels, [`CoordHandle`], cross-thread external
+//! wake adapter ([`DoorbellWakeFuture`]), and the storage/mutation message types
+//! that travel to `ferraid-coord`.
 //!
-//! ublk queue threads forward every guest op to the coordinator through the
-//! mailbox ([`CoordHandle`]) + eventfd doorbell; completions travel back
-//! through per-queue [`QueueBridge`]s that wake the queue's own ring. Both
-//! directions ring an [`EventfdDoorbell`] — a fresh eventfd whose only two
-//! `unsafe` uses (create it, fire it) live in that one wrapper.
+//! Both directions (ublk queue → coordinator mailbox via [`CoordHandle`], and
+//! coordinator → ublk queue completions via [`QueueBridge`]) share the single
+//! audited [`DoorbellChannel<T>`] primitive, which pairs a `Mutex<VecDeque<T>>`
+//! with an edge-triggered [`EventfdDoorbell`] (`was_empty -> ring()`).
 //!
-//! No array logic lives here: this module is purely the wire.
+//! Read-only observability (`StatusInfo`, `Events`, `Subscribe`) does NOT travel
+//! over this mailbox; those queries are served directly by `ferraid-obs` over
+//! [`PeekHandle`].
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_proto::rpc::{
-    ActionPlan, ArrayEvent, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction,
-    RpcErrorCode, Severity, StatusInfo, StreamFrame,
+    ActionPlan, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction, RpcErrorCode,
+    Severity,
 };
 use ferraid_proto::status::ArrayStatus;
 
+use super::peek::PeekHandle;
 use crate::datapath::io::metered_dev::GuestVdevTelemetry;
 
-/// Per-subscriber bounded frame queue capacity.
-pub const SUBSCRIBER_QUEUE_CAP: usize = 64;
-
-/// `Status` / `Events` / `Heartbeat` are computed inline in the service loop
-/// (no IO, never spawned); the timeout only covers mailbox/scheduling slack.
-const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`PreviewPlan`/`Execute` replies each
+/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Rename`/`PreviewPlan`/`Execute` replies
 /// cost at most a bounded amount of metadata IO (a mirrored-config commit; for
 /// `Replace`/`Reattach` also formatting the spare's intent log and anchor).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,15 +78,24 @@ impl EventfdDoorbell {
     /// blocked reader (the coordinator ring, or a queue's own ring) wakes.
     pub(crate) fn ring(&self) {
         let one: u64 = 1;
-        // Safety: 8-byte write to our own eventfd.
-        let rc = unsafe {
-            libc::write(
-                self.0.as_raw_fd(),
-                &one as *const u64 as *const libc::c_void,
-                8,
-            )
-        };
-        debug_assert_eq!(rc, 8);
+        loop {
+            // Safety: 8-byte write to our own eventfd.
+            let rc = unsafe {
+                libc::write(
+                    self.0.as_raw_fd(),
+                    &one as *const u64 as *const libc::c_void,
+                    8,
+                )
+            };
+            if rc == 8 {
+                return;
+            }
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            debug_assert_eq!(rc, 8);
+            return;
+        }
     }
 
     pub(crate) fn as_raw_fd(&self) -> i32 {
@@ -93,9 +103,148 @@ impl EventfdDoorbell {
     }
 }
 
+/// Unified edge-triggered wakeup channel bundling a `Mutex<VecDeque<T>>` with
+/// an [`EventfdDoorbell`].
+///
+/// Only the transition from empty → non-empty rings the eventfd, coalescing
+/// bursts of messages into a single kernel wakeup while guaranteeing no lost
+/// wakeups when the consumer drains the full batch before re-arming.
+pub(crate) struct DoorbellChannel<T> {
+    queue: Mutex<VecDeque<T>>,
+    doorbell: Arc<EventfdDoorbell>,
+}
+
+impl<T> DoorbellChannel<T> {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            queue: Mutex::new(VecDeque::new()),
+            doorbell: Arc::new(EventfdDoorbell::new()?),
+        })
+    }
+
+    /// Enqueue `item`, ringing the eventfd only on the empty → non-empty edge.
+    pub(crate) fn push(&self, item: T) {
+        let was_empty = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = q.is_empty();
+            q.push_back(item);
+            was_empty
+        };
+        if was_empty {
+            self.doorbell.ring();
+        }
+    }
+
+    /// Drain all currently queued items in FIFO order.
+    pub(crate) fn drain(&self) -> Vec<T> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// Raw file descriptor of the underlying wakeup eventfd for io_uring
+    /// `opcode::Read` arming.
+    pub(crate) fn eventfd_raw(&self) -> i32 {
+        self.doorbell.as_raw_fd()
+    }
+
+    /// Clone the underlying [`EventfdDoorbell`] handle so offloaded worker
+    /// tasks can wake the coordinator's io_uring loop directly on completion.
+    pub(crate) fn doorbell(&self) -> Arc<EventfdDoorbell> {
+        Arc::clone(&self.doorbell)
+    }
+}
+
+struct DoorbellWaker {
+    inner: Waker,
+    doorbell: Arc<EventfdDoorbell>,
+    home_thread: ThreadId,
+}
+
+impl Wake for DoorbellWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Mark the task runnable in `smol::LocalExecutor` BEFORE ringing the
+        // eventfd so the coordinator observes the runnable task immediately on
+        // wakeup with zero lost wakeups.
+        self.inner.wake_by_ref();
+        if std::thread::current().id() != self.home_thread {
+            self.doorbell.ring();
+        }
+    }
+}
+
+/// Future wrapper that bridges cross-thread completions (`OffloadPool`,
+/// `smol::Timer`) into `ferraid-coord`'s `io_uring`-backed event loop by
+/// ringing the coordinator's [`EventfdDoorbell`] whenever a worker thread wakes
+/// the task.
+pub(crate) struct DoorbellWakeFuture<F> {
+    fut: F,
+    doorbell: Arc<EventfdDoorbell>,
+    home_thread: ThreadId,
+    cached_waker: Option<(Waker, Waker)>,
+}
+
+/// Wrap `fut` so cross-thread wakes ring `doorbell` immediately.
+pub(crate) fn wake_doorbell<F: Future>(
+    doorbell: Arc<EventfdDoorbell>,
+    fut: F,
+) -> DoorbellWakeFuture<F> {
+    DoorbellWakeFuture {
+        fut,
+        doorbell,
+        home_thread: std::thread::current().id(),
+        cached_waker: None,
+    }
+}
+
+impl<F: Future> Future for DoorbellWakeFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // Safety: structural pinning — `fut` is never moved out of `self`; all
+        // other fields (`doorbell`, `home_thread`, `cached_waker`) are `Unpin`.
+        let this = unsafe { self.get_unchecked_mut() };
+        let needs_new = this
+            .cached_waker
+            .as_ref()
+            .is_none_or(|(orig, _)| !orig.will_wake(cx.waker()));
+        if needs_new {
+            let orig = cx.waker().clone();
+            let wrapped = Waker::from(Arc::new(DoorbellWaker {
+                inner: orig.clone(),
+                doorbell: Arc::clone(&this.doorbell),
+                home_thread: this.home_thread,
+            }));
+            this.cached_waker = Some((orig, wrapped));
+        }
+        let wrapped = &this.cached_waker.as_ref().expect("just populated").1;
+        let mut sub_cx = TaskContext::from_waker(wrapped);
+        // Safety: `this.fut` remains pinned in place for the lifetime of `self`.
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        fut.poll(&mut sub_cx)
+    }
+}
+
 pub enum VdevOp {
-    Read { off: u64, len: u32 },
-    Write { off: u64, data: AlignedBuf },
+    /// Guest read carrying a caller-pooled staging buffer filled directly by
+    /// the coordinator and returned in [`IoReply::data`] on both success and
+    /// error for zero-alloc recycling.
+    Read {
+        off: u64,
+        buf: AlignedBuf,
+    },
+    /// Guest write carrying a caller-pooled staging buffer returned in
+    /// [`IoReply::data`] for immediate recycling.
+    Write {
+        off: u64,
+        data: AlignedBuf,
+    },
     Flush,
 }
 
@@ -103,49 +252,41 @@ pub struct IoReply {
     pub tag: u16,
     /// ublk result convention: bytes transferred, or negative errno.
     pub result: i32,
-    /// Filled for successful reads (and returned write staging buffers).
+    /// Returned caller-owned staging buffer for reads (filled on success; still
+    /// returned on error so the queue recycles it) and writes.
     pub data: Option<AlignedBuf>,
 }
 
-/// Coordinator→queue completion channel. Owned jointly (Arc) so replies
-/// arriving after a queue thread exits still have a live eventfd to hit.
+/// Coordinator→queue completion channel built on [`DoorbellChannel`]. Owned
+/// jointly (`Arc`) so replies arriving after a queue thread exits still have a
+/// live eventfd to hit.
 pub struct QueueBridge {
-    incoming: Mutex<VecDeque<IoReply>>,
-    doorbell: EventfdDoorbell,
+    channel: DoorbellChannel<IoReply>,
 }
 
 impl QueueBridge {
     pub fn new() -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            incoming: Mutex::new(VecDeque::new()),
-            doorbell: EventfdDoorbell::new()?,
+            channel: DoorbellChannel::new()?,
         }))
     }
 
     pub fn eventfd_raw(&self) -> i32 {
-        self.doorbell.as_raw_fd()
+        self.channel.eventfd_raw()
     }
 
     pub fn drain(&self) -> Vec<IoReply> {
-        self.incoming.lock().unwrap().drain(..).collect()
+        self.channel.drain()
     }
 
     pub(crate) fn complete(&self, reply: IoReply) {
-        let was_empty = {
-            let mut incoming = self.incoming.lock().unwrap();
-            let was_empty = incoming.is_empty();
-            incoming.push_back(reply);
-            was_empty
-        };
-        if was_empty {
-            self.doorbell.ring();
-        }
+        self.channel.push(reply);
     }
 }
 
 /// Metadata + lock-free guest latency handle for one attached ublk data vdev,
 /// registered with the coordinator once vdevs come online.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AttachedVdevBinding {
     pub name: String,
     pub dev_id: i32,
@@ -153,138 +294,6 @@ pub struct AttachedVdevBinding {
     pub symlink_path: Option<String>,
     pub size_bytes: u64,
     pub guest_telemetry: Arc<GuestVdevTelemetry>,
-}
-
-struct SubQueueInner {
-    frames: VecDeque<StreamFrame>,
-    pending_lagged: u64,
-    snapshot_sent: bool,
-    closed: bool,
-}
-
-/// Bounded per-subscriber outbound frame queue (`CAP = 64`).
-///
-/// Producers (`CoordState`) push frames without ever blocking. If a subscriber
-/// falls behind and fills `cap`, oldest queued delta frames (`MetricsTick` /
-/// `Event`) are dropped and `pending_lagged` is incremented so the reader
-/// emits a [`StreamFrame::Lagged`] notice before resuming fresher frames.
-pub struct SubscriberQueue {
-    cap: usize,
-    inner: Mutex<SubQueueInner>,
-    notify_tx: smol::channel::Sender<()>,
-    notify_rx: smol::channel::Receiver<()>,
-}
-
-impl SubscriberQueue {
-    /// Construct a new bounded queue with default `SUBSCRIBER_QUEUE_CAP` (64).
-    pub fn new() -> Arc<Self> {
-        Self::with_capacity(SUBSCRIBER_QUEUE_CAP)
-    }
-
-    /// Construct a bounded queue with an explicit frame cap (used by tests).
-    pub fn with_capacity(cap: usize) -> Arc<Self> {
-        let (notify_tx, notify_rx) = smol::channel::bounded(1);
-        Arc::new(Self {
-            cap: cap.max(1),
-            inner: Mutex::new(SubQueueInner {
-                frames: VecDeque::with_capacity(cap.min(64)),
-                pending_lagged: 0,
-                snapshot_sent: false,
-                closed: false,
-            }),
-            notify_tx,
-            notify_rx,
-        })
-    }
-
-    /// Non-blocking enqueue from the coordinator thread. Returns `false` if the
-    /// subscriber has disconnected/closed (so the coordinator prunes it).
-    pub fn push(&self, frame: StreamFrame) -> bool {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return false;
-            }
-            if inner.frames.len() < self.cap {
-                inner.frames.push_back(frame);
-            } else {
-                // Evict oldest delta frame first (preserving an unsent initial
-                // Snapshot if present); otherwise drop front.
-                if let Some(pos) = inner
-                    .frames
-                    .iter()
-                    .position(|f| matches!(f, StreamFrame::MetricsTick(_) | StreamFrame::Event(_)))
-                {
-                    inner.frames.remove(pos);
-                } else if let Some(StreamFrame::Lagged { skipped_events }) = inner.frames.front() {
-                    let prev = *skipped_events;
-                    inner.frames.pop_front();
-                    inner.pending_lagged = inner.pending_lagged.saturating_add(prev);
-                } else {
-                    inner.frames.pop_front();
-                }
-                inner.pending_lagged = inner.pending_lagged.saturating_add(1);
-                inner.frames.push_back(frame);
-            }
-        }
-        let _ = self.notify_tx.try_send(());
-        true
-    }
-
-    /// Pop the next ready frame without blocking, emitting a coalesced
-    /// [`StreamFrame::Lagged`] frame whenever delta frames were dropped.
-    pub fn try_pop(&self) -> Option<StreamFrame> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.snapshot_sent && inner.pending_lagged > 0 {
-            let skipped_events = std::mem::take(&mut inner.pending_lagged);
-            return Some(StreamFrame::Lagged { skipped_events });
-        }
-        let frame = inner.frames.pop_front()?;
-        if matches!(frame, StreamFrame::Snapshot(_)) {
-            inner.snapshot_sent = true;
-        }
-        Some(frame)
-    }
-
-    /// Asynchronously await the next outbound frame (or `None` when closed and
-    /// drained).
-    pub async fn next_frame(&self) -> Option<StreamFrame> {
-        loop {
-            if let Some(frame) = self.try_pop() {
-                return Some(frame);
-            }
-            if self.is_closed() {
-                return None;
-            }
-            if self.notify_rx.recv().await.is_err() {
-                return self.try_pop();
-            }
-        }
-    }
-
-    /// Mark the subscriber closed (disconnect or server shutdown) and wake any
-    /// awaiting reader.
-    pub fn close(&self) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.closed = true;
-        }
-        self.notify_tx.close();
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap().closed
-    }
-}
-
-/// Registration payload sent to the coordinator when a `Subscribe` client
-/// attaches.
-pub struct SubscriberRegistration {
-    pub id: u64,
-    pub since_event_seq: Option<u64>,
-    pub metrics_interval_ms: Option<u64>,
-    pub status_interval_ms: Option<u64>,
-    pub queue: Arc<SubscriberQueue>,
 }
 
 /// Structured coordinator error carrying an [`RpcErrorCode`] or
@@ -322,6 +331,10 @@ pub enum ExecuteOutcome {
     Accepted { job: Option<OpKind> },
 }
 
+/// Storage, liveness, and mutation messages accepted by `ferraid-coord`.
+///
+/// Read-only observability (`StatusInfo`, `Events`, `Subscribe`) lives in
+/// `ferraid-obs` and never enters this mailbox.
 pub enum CoordMsg {
     /// Guest data path: one forwarded ublk op against data vdev `vdev`.
     Io {
@@ -336,23 +349,6 @@ pub enum CoordMsg {
     Settle {
         done: mpsc::Sender<Result<(), String>>,
     },
-    /// Sample current array status document (inline, lock-free).
-    Status { done: mpsc::Sender<ArrayStatus> },
-    /// Sample full Protocol v2 [`StatusInfo`] including OS histograms, live
-    /// rates, vdevs + live mounts, and recent events (inline, lock-free).
-    StatusInfo { done: mpsc::Sender<StatusInfo> },
-    /// Query bounded [`ArrayEvent`] ring (`CAP = 256`).
-    Events {
-        since_seq: Option<u64>,
-        limit: Option<usize>,
-        done: mpsc::Sender<(Vec<ArrayEvent>, u64)>,
-    },
-    /// Register a `Subscribe` stream client (coordinator immediately sends
-    /// initial `Snapshot` + missed events and steps ticker cadence as needed).
-    RegisterSubscriber { sub: SubscriberRegistration },
-    /// Unregister a disconnected `Subscribe` client (drops ticker back to idle
-    /// `1000 ms` once no fast subscribers remain).
-    UnregisterSubscriber { id: u64 },
     /// Publish attached ublk vdevs + guest latency handles into coordinator
     /// state (also records `user_recovery_unavailable` and `WorkerRecovered`).
     SetVdevs {
@@ -360,9 +356,6 @@ pub enum CoordMsg {
         user_recovery_unavailable: bool,
         reattached_count: usize,
     },
-    /// Emit an external operational event (e.g. stale `ublk.json` fallback
-    /// warning) into the coordinator event ring and subscriber fanout.
-    EmitEvent { severity: Severity, kind: EventKind },
     /// Administratively fail a member disk.
     Fail {
         disk: String,
@@ -410,45 +403,32 @@ pub enum CoordMsg {
         confirm: ConfirmFlags,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     },
-    /// Periodic heartbeat from the adaptive ticker thread (`500 ms` active /
-    /// `1000 ms` idle; clamped subscriber min `>= 250 ms`).
-    Tick { now_ms: u64 },
-    /// Request a graceful shutdown (wakes any paused background jobs too).
+    /// Storage-only 1 s housekeeping tick (runtime failure reconciliation,
+    /// dwell-based idle intent clearing, and `CoreStateSnapshot` publication).
+    HousekeepingTick { now_ms: u64 },
+    /// Request a graceful shutdown (wakes any paused background jobs and drains
+    /// pending secondary config mirrors).
     Shutdown,
 }
 
 #[derive(Clone)]
 pub struct CoordHandle {
-    mailbox: Arc<Mutex<VecDeque<CoordMsg>>>,
-    doorbell: Arc<EventfdDoorbell>,
+    channel: Arc<DoorbellChannel<CoordMsg>>,
+    peek: PeekHandle,
 }
 
 impl CoordHandle {
-    pub(crate) fn new() -> Result<Self> {
-        Ok(Self {
-            mailbox: Arc::new(Mutex::new(VecDeque::new())),
-            doorbell: Arc::new(EventfdDoorbell::new()?),
-        })
+    pub(crate) fn from_parts(channel: Arc<DoorbellChannel<CoordMsg>>, peek: PeekHandle) -> Self {
+        Self { channel, peek }
     }
 
-    pub(crate) fn take_all(&self) -> Vec<CoordMsg> {
-        self.mailbox.lock().unwrap().drain(..).collect()
-    }
-
-    pub(crate) fn doorbell_raw(&self) -> i32 {
-        self.doorbell.as_raw_fd()
+    /// Lock-free storage inspection handle shared with `ferraid-obs`.
+    pub fn peek(&self) -> &PeekHandle {
+        &self.peek
     }
 
     pub fn send(&self, msg: CoordMsg) {
-        let was_empty = {
-            let mut mailbox = self.mailbox.lock().unwrap();
-            let was_empty = mailbox.is_empty();
-            mailbox.push_back(msg);
-            was_empty
-        };
-        if was_empty {
-            self.doorbell.ring();
-        }
+        self.channel.push(msg);
     }
 
     /// Lightweight mailbox liveness probe for systemd `WatchdogSec` petting.
@@ -465,45 +445,11 @@ impl CoordHandle {
         recv_reply(&rx, SETTLE_TIMEOUT, "settle")
     }
 
+    /// Read the latest [`ArrayStatus`] directly from the published
+    /// [`CoreStateSnapshot`] without sending a message to `ferraid-coord`.
     pub fn status(&self) -> Result<ArrayStatus> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Status { done: tx });
-        rx.recv_timeout(STATUS_TIMEOUT)
-            .context("coordinator not responding")
-    }
-
-    /// Full Protocol v2 [`StatusInfo`] snapshot.
-    pub fn status_info(&self) -> Result<StatusInfo> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::StatusInfo { done: tx });
-        rx.recv_timeout(STATUS_TIMEOUT)
-            .context("coordinator not responding")
-    }
-
-    /// Query events from the bounded event ring.
-    pub fn events(
-        &self,
-        since_seq: Option<u64>,
-        limit: Option<usize>,
-    ) -> Result<(Vec<ArrayEvent>, u64)> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Events {
-            since_seq,
-            limit,
-            done: tx,
-        });
-        rx.recv_timeout(STATUS_TIMEOUT)
-            .context("coordinator not responding")
-    }
-
-    /// Register a `Subscribe` stream client with the coordinator.
-    pub fn register_subscriber(&self, sub: SubscriberRegistration) {
-        self.send(CoordMsg::RegisterSubscriber { sub });
-    }
-
-    /// Unregister a disconnected `Subscribe` client.
-    pub fn unregister_subscriber(&self, id: u64) {
-        self.send(CoordMsg::UnregisterSubscriber { id });
+        anyhow::ensure!(self.peek.is_alive(), "coordinator not responding (stopped)");
+        Ok(self.peek.array_status())
     }
 
     /// Publish attached ublk vdevs and guest telemetry handles into the
@@ -521,9 +467,10 @@ impl CoordHandle {
         });
     }
 
-    /// Record an operational event into the coordinator's bounded ring.
+    /// Record an operational event directly into the bounded transition ring
+    /// consumed by `ferraid-obs` (zero coordinator mailbox traffic).
     pub fn emit_event(&self, severity: Severity, kind: EventKind) {
-        self.send(CoordMsg::EmitEvent { severity, kind });
+        self.peek.record_transition(severity, kind, false);
     }
 
     /// Administratively fail the member named `disk`.
@@ -642,5 +589,82 @@ impl CoordHandle {
 
     pub fn shutdown(&self) {
         self.send(CoordMsg::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_eventfd_counter(fd: i32) -> u64 {
+        let mut counter = 0u64;
+        let rc = unsafe { libc::read(fd, &mut counter as *mut u64 as *mut libc::c_void, 8) };
+        assert_eq!(rc, 8, "eventfd read failed");
+        counter
+    }
+
+    #[test]
+    fn doorbell_channel_edge_triggers_and_batches_fifo() {
+        let ch = DoorbellChannel::<u32>::new().unwrap();
+        ch.push(10);
+        ch.push(20);
+        ch.push(30);
+
+        // Only the empty -> non-empty edge rang the eventfd (counter == 1).
+        assert_eq!(read_eventfd_counter(ch.eventfd_raw()), 1);
+        assert_eq!(ch.drain(), vec![10, 20, 30]);
+        assert!(ch.drain().is_empty());
+
+        // Subsequent push after empty triggers a fresh wakeup edge.
+        ch.push(40);
+        assert_eq!(read_eventfd_counter(ch.eventfd_raw()), 1);
+        assert_eq!(ch.drain(), vec![40]);
+    }
+
+    #[test]
+    fn queue_bridge_delegates_to_doorbell_channel() {
+        let bridge = QueueBridge::new().unwrap();
+        bridge.complete(IoReply {
+            tag: 3,
+            result: 4096,
+            data: None,
+        });
+        bridge.complete(IoReply {
+            tag: 7,
+            result: 0,
+            data: None,
+        });
+        assert_eq!(read_eventfd_counter(bridge.eventfd_raw()), 1);
+        let drained = bridge.drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].tag, 3);
+        assert_eq!(drained[1].tag, 7);
+    }
+
+    #[test]
+    fn doorbell_wake_future_rings_eventfd_on_cross_thread_completion() {
+        let ch = DoorbellChannel::<()>::new().unwrap();
+        let doorbell = ch.doorbell();
+        let (tx, rx) = smol::channel::bounded::<u64>(1);
+        let exe = smol::LocalExecutor::new();
+
+        let task = exe.spawn(wake_doorbell(
+            doorbell,
+            async move { rx.recv().await.unwrap() },
+        ));
+        assert!(exe.try_tick(), "initial poll registers waker on channel");
+        assert!(
+            !exe.try_tick(),
+            "task should now be parked waiting on channel"
+        );
+
+        let sender = std::thread::spawn(move || {
+            tx.send_blocking(99).unwrap();
+        });
+        assert_eq!(read_eventfd_counter(ch.eventfd_raw()), 1);
+        sender.join().unwrap();
+
+        let out = smol::block_on(exe.run(task));
+        assert_eq!(out, 99);
     }
 }

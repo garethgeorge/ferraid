@@ -2,23 +2,32 @@
 //! NDJSON server & client.
 //!
 //! Architecture & invariants:
-//! - Single non-blocking `smol` reactor thread (`Async<UnixListener>` +
+//! - **NDJSON framing & bounds:** Each RPC request and response is a single
+//!   newline-delimited JSON line capped strictly at [`MAX_FRAME_BYTES`] (1 MiB)
+//!   served on one non-blocking `smol` reactor thread (`Async<UnixListener>` +
 //!   `Async<UnixStream>`, max [`MAX_CONCURRENT_CONNS`] = 64 concurrent
-//!   connections, [`MAX_FRAME_BYTES`] = 1 MiB frame cap, zero `dyn Trait`).
-//! - Kernel `SO_PEERCRED` + `SO_PEERGROUPS` authentication
-//!   ([`peer_auth::authenticate_peer`]) runs IMMEDIATELY on accept BEFORE
+//!   connections, zero `dyn Trait`). [`WireHeader::protocol_version`] is
+//!   checked against [`PROTOCOL_VERSION`] BEFORE decoding `RpcRequest`
+//!   variants, returning [`RpcErrorCode::UnsupportedVersion`] on mismatch.
+//! - **Two-persona kernel authentication (`SO_PEERCRED` + `SO_PEERGROUPS`):**
+//!   [`peer_auth::authenticate_peer`] runs immediately on `accept()` BEFORE
 //!   reading a single byte from the peer. Unauthorized peers receive
 //!   `RpcResponse::Error { code: PermissionDenied, .. }` and are closed.
-//!   [`PeerPersona::Observer`] peers (`ferraid-mon`) are restricted to
+//!   [`PeerPersona::Observer`] (`ferraid-mon`) is strictly confined to
 //!   read-only ops (`Ping`, `Status`, `Events`, `Subscribe`); only
-//!   [`PeerPersona::Admin`] (`uid == 0`) may execute mutations.
-//! - [`WireHeader::protocol_version`] is verified against [`PROTOCOL_VERSION`]
-//!   BEFORE decoding `RpcRequest` payload variants, returning
-//!   [`RpcErrorCode::UnsupportedVersion`] on mismatch.
-//! - Supports both single-reply RPCs (`WireResponse`) and newline-delimited
-//!   [`StreamFrame`] streams (`Subscribe` over bounded [`SubscriberQueue`]s
-//!   with `Lagged` backpressure notices, and mount-aware phased `Stop` keeping
-//!   `pool.sock` open until teardown completes).
+//!   [`PeerPersona::Admin`] (`uid == 0`) may execute mutating RPCs.
+//! - **Non-blocking streaming & backpressure:** `Subscribe` streams pull
+//!   [`StreamFrame`]s from bounded per-subscriber [`SubscriberQueue`]s
+//!   (`CAP = 64`). Producers never block on slow clients: when a queue fills,
+//!   oldest delta frames (`MetricsTick` / `Event`) are evicted (preserving an
+//!   unsent initial `Snapshot`) and a coalesced [`StreamFrame::Lagged`] notice
+//!   is emitted before resuming fresher frames. Phased `Stop` streams keep
+//!   `pool.sock` open until teardown completes.
+//! - **Separation from `ferraid-coord`:** Request handlers run on `smol`'s
+//!   blocking pool so slow admin RPCs never stall the UDS reactor, and the pool
+//!   service routes read-only observability (`Status`, `Events`, `Subscribe`)
+//!   exclusively to `ferraid-obs` (`ObserverHandle`) so control-plane queries
+//!   never touch `ferraid-coord`'s mailbox or disturb guest IO.
 
 use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Write};
@@ -39,8 +48,8 @@ use ferraid_proto::rpc::{
 };
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::control::observer::SubscriberQueue;
 use crate::control::peer_auth::{GroupPolicy, PeerAuth, authenticate_peer};
-use crate::datapath::coordinator::SubscriberQueue;
 
 /// Maximum concurrent client connections accepted by the UDS server.
 pub const MAX_CONCURRENT_CONNS: usize = 64;

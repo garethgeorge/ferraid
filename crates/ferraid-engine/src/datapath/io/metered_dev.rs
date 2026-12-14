@@ -1,62 +1,138 @@
-//! OS wall-clock latency instrumentation at the `BlockDev` and ublk boundaries
-//! (Design 02 §5.2).
+//! Lock-free OS wall-clock latency instrumentation at the `BlockDev` and ublk
+//! boundaries.
 //!
-//! `ferraid-common` stays 100% clock-free; all `Instant::now()` latency
-//! measurements attach strictly here in `ferraidd`:
+//! `ferraid-core` remains strictly clock-free for deterministic simulation; all
+//! `Instant::now()` latency measurements attach here in `ferraid-engine`:
 //! - [`MeteredUringDev`] wraps [`UringDev`] with a shared
-//!   `Rc<Cell<DevOsTelemetry>>` and an [`IoClass`] tag so Data, Parity, Intent,
-//!   and Config IO on the same physical disk share one telemetry cell without
-//!   any `RefCell` borrow across `.await` and with zero `dyn Trait`.
-//! - [`AtomicLatencyHist`] and [`GuestVdevTelemetry`] provide lock-free
-//!   histogram recording on ublk queue threads for end-to-end guest IO latency.
+//!   `Arc<AtomicDiskTelemetry>` and an [`IoClass`] tag so Data, Parity, Intent,
+//!   and Config IO on the same physical disk share one lock-free telemetry
+//!   record without `dyn Trait` and without copying a full histogram struct on
+//!   every IOP (each IOP updates one 8-byte bucket plus count/sum/max via
+//!   `Relaxed` atomics).
+//! - [`AtomicDiskTelemetry`] and [`GuestVdevTelemetry`] are `Send + Sync`,
+//!   allowing `ferraid-obs` to snapshot OS and guest histograms directly from
+//!   its own thread without blocking or interrupting `ferraid-coord`.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevResult};
-use ferraid_proto::telemetry::{DevIoClassHist, IoClass, LatencyHist};
+use ferraid_proto::telemetry::{ClassLatencyHists, DevIoClassHist, IoClass, LatencyHist};
 
 use crate::datapath::io::uring_dev::UringDev;
 
-/// Per-physical-disk OS-layer telemetry cell: cumulative [`LatencyHist`]s per
-/// `(IoClass, op)` plus the wall-clock [`Instant`] of the most recent IO error.
-///
-/// `Copy` so it fits inside `Rc<Cell<DevOsTelemetry>>` with zero `RefCell`
-/// borrow-across-await hazards.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DevOsTelemetry {
-    pub hists: DevIoClassHist,
-    pub last_error_at: Option<Instant>,
+/// Sentinel value stored in [`AtomicDiskTelemetry::last_error_ms`] when no IO
+/// error has been observed on this physical disk yet.
+const NO_ERROR_MS: u64 = u64::MAX;
+
+/// Lock-free 24-bucket log2-microsecond latency histogram (`Send + Sync`, zero
+/// locks).
+pub struct AtomicLatencyHist {
+    buckets: [AtomicU64; LatencyHist::NUM_BUCKETS],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
 }
 
-impl DevOsTelemetry {
-    /// Record a read completion duration (microseconds) under `class`.
-    #[inline]
-    pub fn record_read_us(&mut self, class: IoClass, us: u64) {
-        self.hists.record_read_us(class, us);
+impl Default for AtomicLatencyHist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AtomicLatencyHist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicLatencyHist")
+            .field("snapshot", &self.snapshot())
+            .finish()
+    }
+}
+
+impl AtomicLatencyHist {
+    /// Construct an empty lock-free latency histogram.
+    pub const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; LatencyHist::NUM_BUCKETS],
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
     }
 
-    /// Record a write completion duration (microseconds) under `class`.
+    /// Record one latency observation in microseconds using `Relaxed` atomics
+    /// (touches only 1 bucket slot + count/sum/max).
     #[inline]
-    pub fn record_write_us(&mut self, class: IoClass, us: u64) {
-        self.hists.record_write_us(class, us);
+    pub fn record_us(&self, us: u64) {
+        let idx = LatencyHist::bucket_index(us);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    /// Record a flush completion duration (microseconds) under `class`.
-    #[inline]
-    pub fn record_flush_us(&mut self, class: IoClass, us: u64) {
-        self.hists.record_flush_us(class, us);
+    /// Capture a consistent [`LatencyHist`] value snapshot.
+    ///
+    /// Computes `count` directly from the loaded bucket counts so the
+    /// `buckets.iter().sum() == count` invariant holds even under concurrent
+    /// lock-free recording.
+    pub fn snapshot(&self) -> LatencyHist {
+        let mut buckets = [0u64; LatencyHist::NUM_BUCKETS];
+        let mut count = 0u64;
+        for (dst, src) in buckets.iter_mut().zip(self.buckets.iter()) {
+            let v = src.load(Ordering::Relaxed);
+            *dst = v;
+            count = count.saturating_add(v);
+        }
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let max_us = self.max_us.load(Ordering::Relaxed);
+        let _raw_count = self.count.load(Ordering::Relaxed);
+        LatencyHist {
+            buckets,
+            count,
+            sum_us,
+            max_us,
+        }
+    }
+}
+
+/// Lock-free read, write, and flush [`AtomicLatencyHist`]s for one [`IoClass`].
+#[derive(Debug, Default)]
+pub struct AtomicIoClassHist {
+    pub read: AtomicLatencyHist,
+    pub write: AtomicLatencyHist,
+    pub flush: AtomicLatencyHist,
+}
+
+impl AtomicIoClassHist {
+    pub const fn new() -> Self {
+        Self {
+            read: AtomicLatencyHist::new(),
+            write: AtomicLatencyHist::new(),
+            flush: AtomicLatencyHist::new(),
+        }
     }
 
-    /// Stamp the wall-clock timestamp of an IO error.
-    #[inline]
-    pub fn record_error(&mut self, now: Instant) {
-        self.last_error_at = Some(now);
+    /// Capture a point-in-time [`ClassLatencyHists`] snapshot.
+    pub fn snapshot(&self) -> ClassLatencyHists {
+        ClassLatencyHists {
+            read: self.read.snapshot(),
+            write: self.write.snapshot(),
+            flush: self.flush.snapshot(),
+        }
     }
+}
 
+/// Point-in-time value snapshot of one physical disk's [`AtomicDiskTelemetry`],
+/// consumed by `ferraid-obs` to compute rolling rates and build `DiskOsSnapshot`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DevOsSnapshot {
+    pub hists: DevIoClassHist,
+    pub last_error_age_ms: Option<u64>,
+}
+
+impl DevOsSnapshot {
     /// Cumulative histogram for `(class, write)` (`false` = read, `true` = write).
     #[inline]
     pub const fn hist(&self, class: IoClass, write: bool) -> LatencyHist {
@@ -69,41 +145,137 @@ impl DevOsTelemetry {
     pub const fn flush_hist(&self, class: IoClass) -> LatencyHist {
         self.hists.class(class).flush
     }
+}
 
-    /// Milliseconds elapsed between `last_error_at` and `now`, if any error has
-    /// occurred on this device.
+/// Lock-free per-physical-disk OS-layer telemetry shared between
+/// [`MeteredUringDev`] handles (Data, Parity, Intent, Config on `ferraid-coord`)
+/// and cross-thread readers (`ferraid-obs`).
+#[derive(Debug)]
+pub struct AtomicDiskTelemetry {
+    classes: [AtomicIoClassHist; 4],
+    started_at: Instant,
+    /// Milliseconds elapsed since `started_at` at the most recent IO error, or
+    /// [`NO_ERROR_MS`] (`u64::MAX`) when no error has occurred.
+    last_error_ms: AtomicU64,
+}
+
+impl Default for AtomicDiskTelemetry {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl AtomicDiskTelemetry {
+    /// Construct an empty telemetry block anchored to the array's shared
+    /// `started_at` clock epoch.
+    pub fn new(started_at: Instant) -> Self {
+        Self {
+            classes: [const { AtomicIoClassHist::new() }; 4],
+            started_at,
+            last_error_ms: AtomicU64::new(NO_ERROR_MS),
+        }
+    }
+
+    /// Reference epoch used for [`Self::last_error_age_ms`].
+    #[inline]
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    /// Access the atomic histograms for `class`.
+    #[inline]
+    pub fn class(&self, class: IoClass) -> &AtomicIoClassHist {
+        &self.classes[class.index()]
+    }
+
+    /// Record a read completion duration (microseconds) under `class`.
+    #[inline]
+    pub fn record_read_us(&self, class: IoClass, us: u64) {
+        self.classes[class.index()].read.record_us(us);
+    }
+
+    /// Record a write completion duration (microseconds) under `class`.
+    #[inline]
+    pub fn record_write_us(&self, class: IoClass, us: u64) {
+        self.classes[class.index()].write.record_us(us);
+    }
+
+    /// Record a flush completion duration (microseconds) under `class`.
+    #[inline]
+    pub fn record_flush_us(&self, class: IoClass, us: u64) {
+        self.classes[class.index()].flush.record_us(us);
+    }
+
+    /// Record the timestamp of an IO error relative to `started_at`.
+    #[inline]
+    pub fn record_error(&self, now: Instant) {
+        let ms = now
+            .saturating_duration_since(self.started_at)
+            .as_millis()
+            .min((NO_ERROR_MS - 1) as u128) as u64;
+        self.last_error_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Milliseconds elapsed between the most recent error and `now`, or `None`
+    /// if no error has been recorded on this disk.
     #[inline]
     pub fn last_error_age_ms(&self, now: Instant) -> Option<u64> {
-        self.last_error_at
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+        let err_ms = self.last_error_ms.load(Ordering::Relaxed);
+        if err_ms == NO_ERROR_MS {
+            return None;
+        }
+        let now_ms = now
+            .saturating_duration_since(self.started_at)
+            .as_millis()
+            .min((NO_ERROR_MS - 1) as u128) as u64;
+        Some(now_ms.saturating_sub(err_ms))
+    }
+
+    /// Snapshot all four [`IoClass`] histogram triples lock-free.
+    pub fn hists_snapshot(&self) -> DevIoClassHist {
+        DevIoClassHist {
+            data: self.classes[IoClass::Data.index()].snapshot(),
+            parity: self.classes[IoClass::Parity.index()].snapshot(),
+            intent: self.classes[IoClass::Intent.index()].snapshot(),
+            config: self.classes[IoClass::Config.index()].snapshot(),
+        }
+    }
+
+    /// Capture a complete lock-free [`DevOsSnapshot`] at wall-clock `now`.
+    pub fn snapshot(&self, now: Instant) -> DevOsSnapshot {
+        DevOsSnapshot {
+            hists: self.hists_snapshot(),
+            last_error_age_ms: self.last_error_age_ms(now),
+        }
     }
 }
 
 /// Monomorphized [`BlockDev`] wrapper around [`UringDev`] that times every
 /// `read_at`, `write_at`, and `flush` with [`Instant::now()`] into a shared
-/// `Rc<Cell<DevOsTelemetry>>` tagged by [`IoClass`].
+/// `Arc<AtomicDiskTelemetry>` tagged by [`IoClass`].
 #[derive(Clone)]
 pub struct MeteredUringDev {
     inner: UringDev,
-    telemetry: Rc<Cell<DevOsTelemetry>>,
+    telemetry: Arc<AtomicDiskTelemetry>,
     class: IoClass,
 }
 
 impl MeteredUringDev {
-    /// Wrap `inner` with a fresh [`DevOsTelemetry`] cell tagged with `class`.
+    /// Wrap `inner` with a fresh [`AtomicDiskTelemetry`] anchored to now and
+    /// tagged with `class`.
     pub fn new(inner: UringDev, class: IoClass) -> Self {
         Self {
             inner,
-            telemetry: Rc::new(Cell::new(DevOsTelemetry::default())),
+            telemetry: Arc::new(AtomicDiskTelemetry::new(Instant::now())),
             class,
         }
     }
 
-    /// Wrap `inner` sharing an existing `Rc<Cell<DevOsTelemetry>>` tagged with
+    /// Wrap `inner` sharing an existing `Arc<AtomicDiskTelemetry>` tagged with
     /// `class`.
     pub fn with_telemetry(
         inner: UringDev,
-        telemetry: Rc<Cell<DevOsTelemetry>>,
+        telemetry: Arc<AtomicDiskTelemetry>,
         class: IoClass,
     ) -> Self {
         Self {
@@ -114,23 +286,24 @@ impl MeteredUringDev {
     }
 
     /// Clone this handle tagged with another [`IoClass`] (`Data`, `Parity`,
-    /// `Intent`, `Config`) while sharing the EXACT same `Rc<Cell<DevOsTelemetry>>`.
+    /// `Intent`, `Config`) while sharing the exact same
+    /// `Arc<AtomicDiskTelemetry>`.
     pub fn with_class(&self, class: IoClass) -> Self {
         Self {
             inner: self.inner.clone(),
-            telemetry: Rc::clone(&self.telemetry),
+            telemetry: Arc::clone(&self.telemetry),
             class,
         }
     }
 
-    /// Access the shared OS telemetry cell.
-    pub fn telemetry(&self) -> &Rc<Cell<DevOsTelemetry>> {
+    /// Access the shared atomic OS telemetry block.
+    pub fn telemetry(&self) -> &Arc<AtomicDiskTelemetry> {
         &self.telemetry
     }
 
-    /// Read a point-in-time copy of this device's OS telemetry.
-    pub fn telemetry_snapshot(&self) -> DevOsTelemetry {
-        self.telemetry.get()
+    /// Capture a point-in-time snapshot of this device's OS telemetry.
+    pub fn telemetry_snapshot(&self, now: Instant) -> DevOsSnapshot {
+        self.telemetry.snapshot(now)
     }
 
     /// Logical IO class tag on this handle.
@@ -168,12 +341,10 @@ impl BlockDev for MeteredUringDev {
         let res = self.inner.read_at(off, buf).await;
         let now = Instant::now();
         let us = now.saturating_duration_since(t0).as_micros() as u64;
-        let mut st = self.telemetry.get();
-        st.record_read_us(self.class, us);
+        self.telemetry.record_read_us(self.class, us);
         if res.is_err() {
-            st.record_error(now);
+            self.telemetry.record_error(now);
         }
-        self.telemetry.set(st);
         res
     }
 
@@ -182,12 +353,10 @@ impl BlockDev for MeteredUringDev {
         let res = self.inner.write_at(off, buf).await;
         let now = Instant::now();
         let us = now.saturating_duration_since(t0).as_micros() as u64;
-        let mut st = self.telemetry.get();
-        st.record_write_us(self.class, us);
+        self.telemetry.record_write_us(self.class, us);
         if res.is_err() {
-            st.record_error(now);
+            self.telemetry.record_error(now);
         }
-        self.telemetry.set(st);
         res
     }
 
@@ -196,87 +365,16 @@ impl BlockDev for MeteredUringDev {
         let res = self.inner.flush().await;
         let now = Instant::now();
         let us = now.saturating_duration_since(t0).as_micros() as u64;
-        let mut st = self.telemetry.get();
-        st.record_flush_us(self.class, us);
+        self.telemetry.record_flush_us(self.class, us);
         if res.is_err() {
-            st.record_error(now);
+            self.telemetry.record_error(now);
         }
-        self.telemetry.set(st);
         res
     }
 }
 
-/// Lock-free 24-bucket log2-microsecond latency histogram for ublk queue
-/// threads (`Send + Sync`, zero locks).
-pub struct AtomicLatencyHist {
-    buckets: [AtomicU64; LatencyHist::NUM_BUCKETS],
-    count: AtomicU64,
-    sum_us: AtomicU64,
-    max_us: AtomicU64,
-}
-
-impl Default for AtomicLatencyHist {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for AtomicLatencyHist {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AtomicLatencyHist")
-            .field("snapshot", &self.snapshot())
-            .finish()
-    }
-}
-
-impl AtomicLatencyHist {
-    /// Construct an empty lock-free latency histogram.
-    pub const fn new() -> Self {
-        Self {
-            buckets: [const { AtomicU64::new(0) }; LatencyHist::NUM_BUCKETS],
-            count: AtomicU64::new(0),
-            sum_us: AtomicU64::new(0),
-            max_us: AtomicU64::new(0),
-        }
-    }
-
-    /// Record one latency observation in microseconds.
-    #[inline]
-    pub fn record_us(&self, us: u64) {
-        let idx = LatencyHist::bucket_index(us);
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(us, Ordering::Relaxed);
-        self.max_us.fetch_max(us, Ordering::Relaxed);
-    }
-
-    /// Capture a consistent [`LatencyHist`] value snapshot.
-    ///
-    /// Computes `count` directly from the loaded bucket counts so the
-    /// `buckets.iter().sum() == count` invariant holds even under concurrent
-    /// lock-free recording.
-    pub fn snapshot(&self) -> LatencyHist {
-        let mut buckets = [0u64; LatencyHist::NUM_BUCKETS];
-        let mut count = 0u64;
-        for (dst, src) in buckets.iter_mut().zip(self.buckets.iter()) {
-            let v = src.load(Ordering::Relaxed);
-            *dst = v;
-            count = count.saturating_add(v);
-        }
-        let sum_us = self.sum_us.load(Ordering::Relaxed);
-        let max_us = self.max_us.load(Ordering::Relaxed);
-        let _raw_count = self.count.load(Ordering::Relaxed);
-        LatencyHist {
-            buckets,
-            count,
-            sum_us,
-            max_us,
-        }
-    }
-}
-
 /// Lock-free per-vdev guest request latency histograms shared between a ublk
-/// queue thread (writer) and the coordinator (reader).
+/// queue thread (writer) and `ferraid-obs` (reader).
 #[derive(Debug, Default)]
 pub struct GuestVdevTelemetry {
     pub read: AtomicLatencyHist,
@@ -317,7 +415,7 @@ mod tests {
     use super::*;
     use crate::datapath::coordinator::drive_to_completion;
     use crate::datapath::io::uring_dev::UringReactor;
-    use std::sync::Arc;
+    use std::rc::Rc;
     use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
     fn tmp_file(tag: &str, len: u64) -> std::path::PathBuf {
@@ -334,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn metered_uring_dev_shares_cell_across_classes_and_records_errors() {
+    fn metered_uring_dev_shares_atomic_telemetry_across_classes_and_records_errors() {
         let path = tmp_file("classes", 65536);
         let reactor = UringReactor::new(32).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -345,10 +443,10 @@ mod tests {
         let intent_dev = data_dev.with_class(IoClass::Intent);
         let config_dev = data_dev.with_class(IoClass::Config);
 
-        // All four handles point to the exact same Rc<Cell<DevOsTelemetry>>.
-        assert!(Rc::ptr_eq(data_dev.telemetry(), parity_dev.telemetry()));
-        assert!(Rc::ptr_eq(data_dev.telemetry(), intent_dev.telemetry()));
-        assert!(Rc::ptr_eq(data_dev.telemetry(), config_dev.telemetry()));
+        // All four handles point to the exact same Arc<AtomicDiskTelemetry>.
+        assert!(Arc::ptr_eq(data_dev.telemetry(), parity_dev.telemetry()));
+        assert!(Arc::ptr_eq(data_dev.telemetry(), intent_dev.telemetry()));
+        assert!(Arc::ptr_eq(data_dev.telemetry(), config_dev.telemetry()));
 
         let snap = drive_to_completion(&exe, &reactor, async move {
             let mut buf = AlignedBuf::new(4096);
@@ -363,7 +461,7 @@ mod tests {
             // Out-of-range read must record an error timestamp as well as latency.
             assert!(data_dev.read_at(65536, &mut buf).await.is_err());
 
-            data_dev.telemetry_snapshot()
+            data_dev.telemetry_snapshot(Instant::now())
         })
         .unwrap();
 
@@ -374,8 +472,33 @@ mod tests {
         assert_eq!(snap.hist(IoClass::Parity, true).count, 1);
         assert_eq!(snap.flush_hist(IoClass::Intent).count, 1);
         assert_eq!(snap.hist(IoClass::Config, false).count, 1);
-        assert!(snap.last_error_at.is_some());
-        assert!(snap.last_error_age_ms(Instant::now()).is_some());
+        assert!(snap.last_error_age_ms.is_some());
+    }
+
+    #[test]
+    fn atomic_disk_telemetry_lock_free_cross_thread_snapshot() {
+        let started_at = Instant::now();
+        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        assert_eq!(telem.last_error_age_ms(Instant::now()), None);
+
+        let writer = Arc::clone(&telem);
+        let th = std::thread::spawn(move || {
+            for i in 0..200u64 {
+                writer.record_read_us(IoClass::Data, 50 + i);
+                writer.record_write_us(IoClass::Parity, 100 + i);
+                writer.record_flush_us(IoClass::Intent, 200 + i);
+                writer.record_write_us(IoClass::Config, 300 + i);
+            }
+            writer.record_error(Instant::now());
+        });
+        th.join().unwrap();
+
+        let snap = telem.snapshot(Instant::now());
+        assert_eq!(snap.hist(IoClass::Data, false).count, 200);
+        assert_eq!(snap.hist(IoClass::Parity, true).count, 200);
+        assert_eq!(snap.flush_hist(IoClass::Intent).count, 200);
+        assert_eq!(snap.hist(IoClass::Config, true).count, 200);
+        assert!(snap.last_error_age_ms.is_some());
     }
 
     #[test]

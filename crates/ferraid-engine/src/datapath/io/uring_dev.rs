@@ -322,6 +322,15 @@ impl UringDev {
     }
 
     fn open_with_lock(path: &std::path::Path, reactor: UringReactor, lock: bool) -> Result<Self> {
+        let (file, len, io_align) = Self::open_backing(path, lock)?;
+        Ok(Self::from_opened(file, len, io_align, reactor))
+    }
+
+    /// Blocking half of [`Self::open`]: open `path`, optionally take a
+    /// non-blocking exclusive `flock`, and query backing geometry (`ioctl`/stat).
+    /// Returns `Send` values so live disk replacement can run this on
+    /// `OffloadPool` without stalling the coordinator event loop.
+    pub fn open_backing(path: &std::path::Path, lock: bool) -> Result<(File, u64, u32)> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -331,12 +340,18 @@ impl UringDev {
             flock_exclusive(&file, path)?;
         }
         let geo = crate::datapath::ublk::passthrough::backing_geometry(&file)?;
-        Ok(Self {
+        Ok((file, geo.size_bytes, 1u32 << geo.logical_bs_shift))
+    }
+
+    /// Wrap an already-opened `(file, len, io_align)` from [`Self::open_backing`]
+    /// on the coordinator thread's `UringReactor`.
+    pub fn from_opened(file: File, len: u64, io_align: u32, reactor: UringReactor) -> Self {
+        Self {
             reactor,
             file: Rc::new(file),
-            len: geo.size_bytes,
-            io_align: 1u32 << geo.logical_bs_shift,
-        })
+            len,
+            io_align,
+        }
     }
 
     /// Acquire a non-blocking exclusive `flock` on this open handle (used

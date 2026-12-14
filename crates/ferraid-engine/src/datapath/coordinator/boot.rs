@@ -1,16 +1,16 @@
-//! One-shot boot/assembly: turns member device PATHS into a live [`ArrayCore`]
-//! wrapped in [`MeteredUringDev`]s plus coordinator-owned config/intent/telemetry
-//! state, run once on the coordinator thread before the service loop starts.
+//! One-shot boot/assembly: turns member device paths into a live [`ArrayCore`]
+//! wrapped in [`MeteredUringDev`]s plus coordinator-owned config, intent,
+//! offload pool, and lock-free atomic telemetry state, run once on the
+//! coordinator thread before the service loop starts.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, mpsc};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, IntentLocation, OffArrayIntentErrorPolicy};
@@ -27,10 +27,13 @@ use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, MetaGeometry, prob
 use ferraid_proto::status::FailureReason;
 use ferraid_proto::telemetry::IoClass;
 
-use super::{CoordHandle, Core, Dev};
-use crate::datapath::io::metered_dev::{DevOsTelemetry, MeteredUringDev};
+use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, wake_doorbell};
+use super::peek::PeekHandle;
+use super::{Core, Dev};
+use crate::datapath::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::{UringDev, UringReactor};
 use crate::datapath::ublk::passthrough::backing_geometry;
+use crate::offload::{DEFAULT_OFFLOAD_WORKERS, OffloadPool};
 use crate::storage::discovery::identity_bind::BindPolicy;
 use crate::storage::discovery::{AssembleOptions, ScanDirs, UringSlice};
 use crate::storage::gpt::read_gpt;
@@ -52,7 +55,8 @@ pub const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 pub struct StartOptions {
     /// Allow degraded assembly when data or parity members are missing/failed.
     pub allow_degraded: bool,
-    /// Mount/serve the array strictly read-only (Design 01 §4.1).
+    /// Mount/serve the array strictly read-only (zero disk writes, zero
+    /// degraded parity fencing, zero recovery resync).
     pub read_only: bool,
     /// Permit starting a `PoolLocality::Foreign` pool without prior import.
     pub allow_foreign: bool,
@@ -76,7 +80,7 @@ pub struct StartOptions {
     /// via atomic `clean_state.json`.
     pub clean_flag_only: bool,
     /// Optional base directory for `/dev/disk/by-ferraid/<pool>/<member>`
-    /// symlink updates on online `PoolRename` / `DiskRename`.
+    /// symlink updates on online `DiskRename`.
     pub symlink_base_dir: Option<PathBuf>,
     /// Override bytes threshold between persisted rebuild checkpoints (defaults
     /// to [`DEFAULT_REBUILD_CHECKPOINT_BYTES`], 1 GiB).
@@ -105,6 +109,9 @@ impl StartOptions {
 
 pub struct CoordinatorBoot {
     pub handle: CoordHandle,
+    /// Narrow non-blocking storage snapshot / telemetry / transition handle
+    /// passed to `ferraid-obs` (`Observer::spawn(boot.peek.clone())`).
+    pub peek: PeekHandle,
     pub join: std::thread::JoinHandle<Result<()>>,
     /// vdev sizes = each data member's logical USABLE length, in `DiskRef::Data` order.
     pub vdev_sizes: Vec<u64>,
@@ -183,12 +190,14 @@ pub(super) struct PendingResumeRebuild {
 pub(super) struct BootAssembly {
     pub(super) core: Rc<Core>,
     pub(super) info: AssembledInfo,
+    pub(super) started_at: Instant,
+    pub(super) offload: OffloadPool,
     pub(super) mirror: ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>,
     pub(super) fanout: BTreeMap<Guid, (UringSlice, MetaGeometry)>,
     pub(super) dev_paths: BTreeMap<Guid, String>,
     pub(super) meta_paths: BTreeMap<Guid, PathBuf>,
     pub(super) dev_inodes: BTreeMap<Guid, (u64, u64)>,
-    pub(super) dev_telemetry: BTreeMap<DiskRef, Rc<Cell<DevOsTelemetry>>>,
+    pub(super) dev_telemetry: BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>,
     pub(super) failure_reasons: BTreeMap<Guid, FailureReason>,
     pub(super) iparams: IntentParams,
     pub(super) parity_cover: u64,
@@ -252,7 +261,6 @@ fn detect_present_resume_rebuild(
         return None;
     }
 
-    // Collect candidate paths not already bound to an assembled member.
     let mut unused_paths = Vec::new();
     for path in devices {
         let Ok(canon) = std::fs::canonicalize(path) else {
@@ -336,25 +344,87 @@ fn path_carries_spare_anchor(path: &Path, array_guid: Guid, spare_guid: Guid) ->
     false
 }
 
-/// Assemble the pool across `TailAll`, `ParityMeta`, or `OffArray`, wrap every
-/// member and intent log in [`MeteredUringDev`] sharing one
-/// `Rc<Cell<DevOsTelemetry>>` per physical disk, and build the live [`Core`].
+/// Assemble the pool across `TailAll`, `ParityMeta`, or `OffArray`, construct
+/// the per-array [`OffloadPool`] wired into [`PosixHostConfigStore::with_offload`],
+/// wrap every member and intent log in [`MeteredUringDev`] sharing one
+/// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`].
+///
+/// Leaves `channel`'s eventfd armed on `reactor` with `doorbell_buf` so the
+/// coordinator service loop can enter immediately upon return.
 pub(super) fn assemble_core(
     devices: &[PathBuf],
     opts: &StartOptions,
     reactor: &UringReactor,
     exe: &Rc<smol::LocalExecutor<'static>>,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
 ) -> Result<BootAssembly> {
+    let started_at = Instant::now();
     let boot_id = generate_boot_id();
+    let offload =
+        OffloadPool::new(DEFAULT_OFFLOAD_WORKERS).context("create coordinator offload pool")?;
     let reactor_rc = Rc::new(reactor.clone());
     let mut assembly = crate::storage::discovery::assemble_with_options(
         devices,
         &opts.to_assemble_options(),
         &reactor_rc,
     )?;
+
+    // Arm the coordinator's wakeup eventfd now so offloaded host-config futures
+    // driven during boot wake `UringReactor::submit_and_drain` immediately.
+    reactor.arm_doorbell(
+        channel.eventfd_raw(),
+        &mut **doorbell_buf as *mut u64 as *mut u8,
+    )?;
+
     let mut meta = assembly.meta.clone();
     let mut seqno = assembly.seqno;
     let initial_seqno = seqno;
+
+    // Wire the bounded OffloadPool into PosixHostConfigStore so all runtime
+    // host config reads/writes and secondary mirror fan-out run off the
+    // coordinator event loop.
+    let mirror = if assembly.mirror.host().is_enabled() {
+        let offloaded_host = assembly.mirror.host().clone().with_offload(offload.clone());
+        let active_disks: Vec<(WindowedDev<UringDev>, MetaGeometry)> = assembly
+            .data
+            .iter()
+            .chain(assembly.parity.iter())
+            .filter(|md| md.member.state == MemberState::Ok && !md.standin)
+            .filter_map(|md| {
+                let (slice, geom) = md.meta.as_ref()?;
+                if meta.metadata_mode == MetadataMode::ParityMeta
+                    && md.member.role == MemberRole::Data
+                {
+                    return None;
+                }
+                Some((slice.clone(), *geom))
+            })
+            .map(|(slice, geom)| {
+                slice
+                    .to_window()
+                    .map(|w| (w, geom))
+                    .map_err(|e| anyhow::anyhow!("config window build failed: {e}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let expected_guid = meta.array_guid;
+        let trust_host = opts.trust_host_config;
+        let rebuilt =
+            drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
+                ConfigMirror::read_agree_with_host(
+                    active_disks,
+                    offloaded_host,
+                    Some(&expected_guid),
+                    trust_host,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("re-bind offloaded host config mirror: {e}"))
+            })??;
+        debug_assert_eq!(rebuilt.seqno(), seqno);
+        rebuilt
+    } else {
+        assembly.mirror
+    };
 
     let clean_flag_pre_clean =
         if meta.metadata_mode == MetadataMode::OffArray && opts.clean_flag_only {
@@ -370,7 +440,10 @@ pub(super) fn assemble_core(
             false
         };
 
-    // ---- Boot fencing & pending identity refreshes (Doc 1 §4.1 Layer 1) ----
+    // ---- Pre-write degraded parity fencing & pending identity refreshes ----
+    // When starting R/W degraded with an absent parity member, durably mark it
+    // Failed and increment its `parity_epoch` before any guest write can occur,
+    // preventing a stale replugged parity disk from later claiming a clean log.
     let absent_ok_parity: Vec<Guid> = if opts.allow_degraded {
         assembly
             .parity
@@ -386,33 +459,33 @@ pub(super) fn assemble_core(
 
     let mirror = if !opts.read_only && (has_refreshes || has_fence) {
         if has_fence {
-            let mut preview = assembly.mirror.current();
+            let mut preview = mirror.current();
             preview
                 .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
                 .map_err(|e| anyhow::anyhow!("fence absent parity members: {e}"))?;
         }
         let refreshes = assembly.pending_identity_refreshes.clone();
         let fence_guids = absent_ok_parity.clone();
-        let mirror = assembly.mirror;
-        let (mirror, new_seqno) = drive_to_completion(exe, reactor, async move {
-            let s = mirror
-                .update(|m| {
-                    for binding in &refreshes {
-                        if let Some(mm) =
-                            m.members.iter_mut().find(|x| x.guid == binding.member_guid)
-                            && let Some(ref mut id) = mm.identity
-                        {
-                            binding.apply_refresh(id);
+        let (mirror, new_seqno) =
+            drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
+                let s = mirror
+                    .update(|m| {
+                        for binding in &refreshes {
+                            if let Some(mm) =
+                                m.members.iter_mut().find(|x| x.guid == binding.member_guid)
+                                && let Some(ref mut id) = mm.identity
+                            {
+                                binding.apply_refresh(id);
+                            }
                         }
-                    }
-                    if !fence_guids.is_empty() {
-                        let _ = m.fence_absent_parity_for_rw_degraded(&fence_guids);
-                    }
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("pre-write boot config commit failed: {e}"))?;
-            Ok::<_, anyhow::Error>((mirror, s))
-        })??;
+                        if !fence_guids.is_empty() {
+                            let _ = m.fence_absent_parity_for_rw_degraded(&fence_guids);
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pre-write boot config commit failed: {e}"))?;
+                Ok::<_, anyhow::Error>((mirror, s))
+            })??;
         meta = mirror.current();
         seqno = new_seqno;
         if has_fence {
@@ -443,7 +516,7 @@ pub(super) fn assemble_core(
                 assembly.pending_identity_refreshes.len()
             );
         }
-        assembly.mirror
+        mirror
     };
 
     let layout = meta
@@ -452,17 +525,18 @@ pub(super) fn assemble_core(
     let array_guid = meta.array_guid;
     let uuid = array_guid.uuid16();
 
-    // Per-member OS latency cells (keyed by DiskRef, shared across payload +
-    // intent + config handles for each physical disk).
-    let mut dev_telemetry: BTreeMap<DiskRef, Rc<Cell<DevOsTelemetry>>> = BTreeMap::new();
+    // Per-member lock-free OS latency blocks (keyed by DiskRef, shared across
+    // payload + intent + config handles for each physical disk and peeked by
+    // `ferraid-obs` across threads).
+    let mut dev_telemetry: BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>> = BTreeMap::new();
 
     // Data members: payload windows wrapped in MeteredUringDev(IoClass::Data).
     let mut data: Vec<Dev> = Vec::with_capacity(assembly.data.len());
     let mut vdev_names: Vec<String> = Vec::with_capacity(assembly.data.len());
     let mut vdev_guids: Vec<Guid> = Vec::with_capacity(assembly.data.len());
     for (i, md) in assembly.data.iter().enumerate() {
-        let telem = Rc::new(Cell::new(DevOsTelemetry::default()));
-        dev_telemetry.insert(DiskRef::Data(i as u32), telem.clone());
+        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        dev_telemetry.insert(DiskRef::Data(i as u32), Arc::clone(&telem));
         let mdev = MeteredUringDev::with_telemetry(md.dev.clone(), telem, IoClass::Data);
         data.push(
             WindowedDev::new(mdev, md.payload_offset, md.payload_len)
@@ -475,12 +549,12 @@ pub(super) fn assemble_core(
 
     // Parity members: payload windows wrapped in MeteredUringDev(IoClass::Parity).
     let mut parity: Vec<Dev> = Vec::with_capacity(assembly.parity.len());
-    let mut parity_telems: Vec<Rc<Cell<DevOsTelemetry>>> =
+    let mut parity_telems: Vec<Arc<AtomicDiskTelemetry>> =
         Vec::with_capacity(assembly.parity.len());
     for (j, md) in assembly.parity.iter().enumerate() {
-        let telem = Rc::new(Cell::new(DevOsTelemetry::default()));
-        dev_telemetry.insert(DiskRef::Parity(j as u32), telem.clone());
-        parity_telems.push(telem.clone());
+        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        dev_telemetry.insert(DiskRef::Parity(j as u32), Arc::clone(&telem));
+        parity_telems.push(Arc::clone(&telem));
         let mdev = MeteredUringDev::with_telemetry(md.dev.clone(), telem, IoClass::Parity);
         parity.push(
             WindowedDev::new(mdev, md.payload_offset, md.payload_len)
@@ -504,18 +578,18 @@ pub(super) fn assemble_core(
         },
         OnDiskSlice {
             slice: UringSlice,
-            telem: Rc<Cell<DevOsTelemetry>>,
+            telem: Arc<AtomicDiskTelemetry>,
             expected: IntentParams,
             name: String,
         },
         OffArrayFile {
             path: PathBuf,
-            telem: Rc<Cell<DevOsTelemetry>>,
+            telem: Arc<AtomicDiskTelemetry>,
             expected: IntentParams,
             name: String,
         },
         OffArrayCleanFlag {
-            telem: Rc<Cell<DevOsTelemetry>>,
+            telem: Arc<AtomicDiskTelemetry>,
             expected: IntentParams,
             was_clean: bool,
             name: String,
@@ -524,7 +598,7 @@ pub(super) fn assemble_core(
 
     let mut plans: Vec<IntentOpenPlan> = Vec::with_capacity(assembly.parity.len());
     for (j, md) in assembly.parity.iter().enumerate() {
-        let telem = parity_telems[j].clone();
+        let telem = Arc::clone(&parity_telems[j]);
         let expected = intent_params_with_epoch(
             uuid,
             layout.region_size(),
@@ -601,7 +675,7 @@ pub(super) fn assemble_core(
         intents,
         read_only_was_clean,
         offarray_intent_inodes,
-    } = drive_to_completion(exe, reactor, async move {
+    } = drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
         let mut intents = Vec::with_capacity(plans.len());
         let mut ro_clean = true;
         let mut intent_inodes: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
@@ -622,7 +696,7 @@ pub(super) fn assemble_core(
                     let mk_win = || -> Result<Dev> {
                         let mdev = MeteredUringDev::with_telemetry(
                             slice.dev.clone(),
-                            telem.clone(),
+                            Arc::clone(&telem),
                             IoClass::Intent,
                         );
                         WindowedDev::new(mdev, slice.base, slice.len)
@@ -714,7 +788,7 @@ pub(super) fn assemble_core(
                         let mk_win = || -> Result<Dev> {
                             let mdev = MeteredUringDev::with_telemetry(
                                 idev.clone(),
-                                telem.clone(),
+                                Arc::clone(&telem),
                                 IoClass::Intent,
                             );
                             WindowedDev::new(mdev, 0, len)
@@ -900,6 +974,8 @@ pub(super) fn assemble_core(
     Ok(BootAssembly {
         core,
         info,
+        started_at,
+        offload,
         mirror,
         fanout,
         dev_paths,
@@ -921,7 +997,8 @@ pub(super) fn assemble_core(
     })
 }
 
-/// Drive one future to completion on the (otherwise idle) executor+reactor.
+/// Drive one pure-io_uring future to completion on the (otherwise idle)
+/// executor+reactor.
 pub(crate) fn drive_to_completion<T: 'static>(
     exe: &Rc<smol::LocalExecutor<'static>>,
     reactor: &UringReactor,
@@ -946,6 +1023,47 @@ pub(crate) fn drive_to_completion<T: 'static>(
         if let Err(e) = reactor.submit_and_drain() {
             reactor.cancel_and_drain();
             return Err(e);
+        }
+    }
+}
+
+/// Drive one future that may await both io_uring ops and offloaded `OffloadPool`
+/// tasks to completion while the coordinator doorbell eventfd is armed on
+/// `reactor`.
+fn drive_to_completion_with_doorbell<T: 'static>(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    fut: impl std::future::Future<Output = T> + 'static,
+) -> Result<T> {
+    let slot: Rc<std::cell::RefCell<Option<T>>> = Rc::new(std::cell::RefCell::new(None));
+    let wrapped = wake_doorbell(channel.doorbell(), fut);
+    {
+        let slot = slot.clone();
+        exe.spawn(async move {
+            *slot.borrow_mut() = Some(wrapped.await);
+        })
+        .detach();
+    }
+    loop {
+        while exe.try_tick() {}
+        if let Some(v) = slot.borrow_mut().take() {
+            return Ok(v);
+        }
+        match reactor.submit_and_drain() {
+            Ok(doorbell_fired) => {
+                if doorbell_fired {
+                    reactor.arm_doorbell(
+                        channel.eventfd_raw(),
+                        &mut **doorbell_buf as *mut u64 as *mut u8,
+                    )?;
+                }
+            }
+            Err(e) => {
+                reactor.cancel_and_drain();
+                return Err(e);
+            }
         }
     }
 }

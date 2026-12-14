@@ -1,5 +1,26 @@
 //! Per-pool worker lifecycle (`PoolService`), `udev-link` helper, unified pool
 //! target resolution, and structured CLI exit-code classification.
+//!
+//! Runtime isolation & crash-survival contracts:
+//! - **Storage vs. observability split:** Each live pool runs `ferraid-coord`
+//!   (single-threaded `io_uring` storage engine) alongside a dedicated
+//!   `ferraid-obs` thread ([`Observer`]) sitting on top of `PeekHandle`.
+//!   `PoolIpcHandler` routes read-only observability RPCs (`Status`, `Events`,
+//!   `Subscribe`) strictly to `ferraid-obs` while routing mutations and
+//!   watchdog liveness probes to `ferraid-coord`.
+//! - **Meaningful systemd watchdog (`ferraid-watchdog`):** When systemd
+//!   supervision is active (`$NOTIFY_SOCKET` + `$WATCHDOG_USEC > 0`),
+//!   `WatchdogGuard` sends a lightweight `CoordMsg::Heartbeat` through
+//!   `ferraid-coord`'s mailbox every `WATCHDOG_USEC / 3` and emits `WATCHDOG=1`
+//!   ONLY on a clean reply. If the storage loop wedges, `WATCHDOG=1` is
+//!   withheld so systemd aborts and restarts the worker.
+//! - **Crash-surviving ublk reattach (`UBLK_F_USER_RECOVERY`):** On worker
+//!   restart, dirty-region crash recovery ALWAYS runs to completion BEFORE
+//!   reattaching quiesced `/dev/ublkb*` devices recorded in `ublk.json`
+//!   (`UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE`), so mounted
+//!   guest filesystems survive worker crashes without losing consistency.
+//!   `READY=1` is sent strictly after recovery, vdev attach, and symlinks
+//!   succeed.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -27,10 +48,10 @@ use ferraid_proto::rpc::{
 };
 
 use crate::control::ipc::{self, HandlerAction, IpcHandler};
+use crate::control::observer::{Observer, ObserverHandle, SubscriberQueue, SubscriberRegistration};
 use crate::control::peer_auth::{GroupPolicy, PeerAuth};
 use crate::datapath::coordinator::{
-    self, CoordHandle, CoordRpcError, ExecuteOutcome, StartOptions, SubscriberQueue,
-    SubscriberRegistration,
+    self, CoordHandle, CoordRpcError, ExecuteOutcome, StartOptions,
 };
 use crate::datapath::ublk::array_target::{self, UblkRecoveryContext};
 use crate::datapath::ublk::passthrough::backing_geometry;
@@ -789,8 +810,11 @@ fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
 /// rename with a stale snapshot.
 static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
+/// Control-socket RPC dispatcher bridging `ferraid-ipc` to `ferraid-obs`
+/// (read-only `Status`/`Events`/`Subscribe`) and `ferraid-coord` (mutations).
 struct PoolIpcHandler {
     coord: CoordHandle,
+    obs: ObserverHandle,
     stop_requested: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
@@ -814,25 +838,23 @@ impl PoolIpcHandler {
     /// Synchronize `ublk.json` member names after any online `Execute` mutation
     /// so `ferraid internal udev-link` reflects online disk renames immediately.
     ///
-    /// Serialized by [`RUNTIME_FILES_LOCK`] acquired BEFORE querying
-    /// `self.coord.status_info()` so concurrent online mutations always write
-    /// monotonically fresh `ublk.json` contents.
+    /// Serialized by [`RUNTIME_FILES_LOCK`] acquired BEFORE reading the latest
+    /// published [`CoreStateSnapshot`] from `PeekHandle` so concurrent online
+    /// mutations always write monotonically fresh `ublk.json` contents without
+    /// touching `ferraid-coord` or polling `/proc/self/mountinfo`.
     fn refresh_runtime_files(&self) {
         let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(info) = self.coord.status_info() else {
-            return;
-        };
+        let snap = self.coord.peek().snapshot();
         if let Ok(Some(mut table)) = read_ublk_table(&self.ublk_path) {
             let mut changed = false;
             for entry in &mut table.devices {
-                let new_name = info
+                let new_name = snap
                     .vdevs
                     .iter()
                     .find(|v| v.dev_id == entry.dev_id)
                     .map(|v| v.name.as_str())
                     .or_else(|| {
-                        info.status
-                            .members
+                        snap.members
                             .iter()
                             .find(|m| m.guid.to_hex() == entry.member_guid)
                             .map(|m| m.name.as_str())
@@ -859,7 +881,7 @@ impl IpcHandler for PoolIpcHandler {
         match req {
             RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
             RpcRequest::Stop { force, .. } => {
-                if !force && let Ok(info) = self.coord.status_info() {
+                if !force && let Ok(info) = self.obs.status_info() {
                     let mounted: Vec<_> = info
                         .vdevs
                         .into_iter()
@@ -884,14 +906,14 @@ impl IpcHandler for PoolIpcHandler {
                     message: "daemon is stopping".into(),
                 })
             }
-            RpcRequest::Status => match self.coord.status_info() {
+            RpcRequest::Status => match self.obs.status_info() {
                 Ok(info) => HandlerAction::Reply(RpcResponse::Status(info)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
                     code: RpcErrorCode::Internal,
                     message: format!("{e:#}"),
                 }),
             },
-            RpcRequest::Events { since_seq, limit } => match self.coord.events(since_seq, limit) {
+            RpcRequest::Events { since_seq, limit } => match self.obs.events(since_seq, limit) {
                 Ok((events, latest_seq)) => {
                     HandlerAction::Reply(RpcResponse::Events { events, latest_seq })
                 }
@@ -907,7 +929,7 @@ impl IpcHandler for PoolIpcHandler {
             } => {
                 let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let queue = SubscriberQueue::new();
-                self.coord.register_subscriber(SubscriberRegistration {
+                self.obs.register_subscriber(SubscriberRegistration {
                     id: sub_id,
                     since_event_seq,
                     metrics_interval_ms,
@@ -969,7 +991,7 @@ impl IpcHandler for PoolIpcHandler {
     }
 
     fn on_unsubscribe(&self, sub_id: u64) {
-        self.coord.unregister_subscriber(sub_id);
+        self.obs.unregister_subscriber(sub_id);
     }
 }
 
@@ -1530,8 +1552,17 @@ impl PoolService {
             }
         }
 
-        // 5. Write atomic `meta.json` and bind `pool.sock` immediately so
-        //    `status`/`Ping`/`Events`/`Subscribe`/`Stop` work during recovery.
+        // 5. Spawn dedicated `ferraid-obs` observer thread on top of `PeekHandle`,
+        //    write atomic `meta.json`, and bind `pool.sock` immediately so
+        //    `status`/`Ping`/`Events`/`Subscribe`/`Stop` work during recovery
+        //    without ever touching `ferraid-coord`'s mailbox.
+        let mut observer = match Observer::spawn(boot.peek.clone()) {
+            Ok(obs) => Some(obs),
+            Err(e) => {
+                abort_boot(boot);
+                return Err(e);
+            }
+        };
         let sock_path = pool_sock_path(&run_dir, array_guid);
         let meta_path = meta_json_path(&run_dir, array_guid);
         let ublk_path = ublk_json_path(&run_dir, array_guid);
@@ -1548,6 +1579,9 @@ impl PoolService {
             started_at_unix,
         };
         if let Err(e) = write_runtime_meta(&meta_path, &rmeta) {
+            if let Some(obs) = observer.take() {
+                obs.shutdown();
+            }
             abort_boot(boot);
             return Err(e);
         }
@@ -1564,6 +1598,7 @@ impl PoolService {
             GroupPolicy::from_system(),
             PoolIpcHandler {
                 coord: boot.handle.clone(),
+                obs: observer.as_ref().expect("observer spawned").handle(),
                 stop_requested: stop_requested.clone(),
                 stopping: stopping.clone(),
                 stop_streams: stop_streams.clone(),
@@ -1573,6 +1608,9 @@ impl PoolService {
         ) {
             Ok(s) => s,
             Err(e) => {
+                if let Some(obs) = observer.take() {
+                    obs.shutdown();
+                }
                 abort_boot(boot);
                 let _ = remove_runtime_meta(&meta_path);
                 return Err(e);
@@ -1619,6 +1657,9 @@ impl PoolService {
                         w.stop();
                     }
                     abort_boot(boot);
+                    if let Some(obs) = observer.take() {
+                        obs.shutdown();
+                    }
                     let _ = server.shutdown();
                     let _ = remove_runtime_meta(&meta_path);
                     drop(pool_lock_guard);
@@ -1658,6 +1699,9 @@ impl PoolService {
                             },
                         );
                         PoolIpcHandler::close_stop_streams(&stop_streams);
+                        if let Some(obs) = observer.take() {
+                            obs.shutdown();
+                        }
                         let _ = server.shutdown();
                         let _ = remove_runtime_meta(&meta_path);
                         drop(pool_lock_guard);
@@ -1697,6 +1741,9 @@ impl PoolService {
                 stopping.store(true, Ordering::Release);
                 if let Some(w) = watchdog.take() {
                     w.stop();
+                }
+                if let Some(obs) = observer.take() {
+                    obs.shutdown();
                 }
                 let _ = server.shutdown();
                 let _ = remove_runtime_meta(&meta_path);
@@ -1801,8 +1848,12 @@ impl PoolService {
         }
         PoolIpcHandler::close_stop_streams(&stop_streams);
 
-        // STRICTLY AFTER `ArrayHandle::stop()` finishes: shutdown IPC reactor
+        // STRICTLY AFTER `ArrayHandle::stop()` finishes: shutdown `ferraid-obs`
+        // (closing any active subscriber queues), shutdown IPC reactor
         // (unlinking `pool.sock`), unlink `meta.json`, and release `PoolLockGuard`.
+        if let Some(obs) = observer.take() {
+            obs.shutdown();
+        }
         let srv_res = server.shutdown();
         let _ = remove_runtime_meta(&meta_path);
         drop(pool_lock_guard);
@@ -2480,8 +2531,10 @@ mod tests {
             0,
         );
 
+        let observer = Observer::spawn(boot.peek.clone()).unwrap();
         let handler = Arc::new(PoolIpcHandler {
             coord: boot.handle.clone(),
+            obs: observer.handle(),
             stop_requested: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             stop_streams: Arc::new(Mutex::new(Vec::new())),
@@ -2553,6 +2606,7 @@ mod tests {
         let after_concurrent = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(after_concurrent.devices[0].name, "media0");
 
+        observer.shutdown();
         boot.handle.settle().unwrap();
         boot.handle.shutdown();
         boot.join.join().unwrap().unwrap();

@@ -1,26 +1,39 @@
-//! Reusable bookkeeping cell for background work (`Recovery`, `Rebuild`,
-//! `Scrub`, `Verify`, `IdleClear`), plus the cooperative `Cancel`/`Pause`
-//! tokens, 8-sample [`RateWindow`] tracking, and scrub/verify drivers
-//! (Design 02 §5.4).
+//! Reusable bookkeeping cell for background storage work (`Recovery`,
+//! `Rebuild`, `Scrub`, `Verify`, `IdleClear`), cooperative `Cancel`/`Pause`
+//! tokens, and the async step drivers.
+//!
+//! Sliding-window rate/ETA calculation (`RateWindow`) does NOT live here — it
+//! runs strictly inside `ferraid-obs` from published [`RawJobProgress`]
+//! snapshots.
 //!
 //! Preserves the two load-bearing publication orderings:
-//! 1. **Acceptance before reply:** call [`publish_snapshot`] BEFORE replying
-//!    acceptance so a racing `Status` never sees an accepted job as absent.
-//! 2. **Outcome before progress clears:** [`finish`] records `last` FIRST,
-//!    then clears the in-flight snapshot and running flag so "progress gone"
-//!    always implies "outcome visible".
+//! 1. **Acceptance before reply:** call [`BackgroundJob::publish_snapshot`]
+//!    (and publish [`CoreStateSnapshot`]) BEFORE replying acceptance so a
+//!    racing status read never sees an accepted job as absent.
+//! 2. **Outcome before progress clears:** [`BackgroundJob::finish`] records
+//!    `last` FIRST, then clears the in-flight snapshot and running flag so
+//!    "progress gone" always implies "outcome visible".
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ferraid_core::array::{ArrayError, ScrubReport, VerifyReport};
-use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
-use ferraid_proto::telemetry::RateWindow;
+use anyhow::{Context as _, Result};
+use ferraid_core::array::{
+    ArrayError, OpKind, OpUnit, Progress, RecoveryReport, ScrubReport, VerifyReport,
+};
+use ferraid_proto::status::{
+    EventKind, IdleClearSummary, LiveJobSnapshot, RecoverySummary, Severity,
+};
 
-use super::Core;
+use super::boot::{PendingResumeRebuild, RecoveryOutcome};
+use super::mailbox::{CoordMsg, DoorbellChannel};
+use super::peek::RawJobProgress;
+use super::{CoordState, Core};
 
 /// Cooperative single-threaded `Cancel` / `Pause` / `Resume` control tokens.
 ///
@@ -115,14 +128,13 @@ impl JobControlTokens {
 }
 
 /// Bookkeeping for one class of background work: an at-most-one-running flag,
-/// its full in-flight [`LiveJobSnapshot`], 8-sample [`RateWindow`],
-/// cooperative [`JobControlTokens`], and the last completed outcome `O`.
+/// its current [`LiveJobSnapshot`], cooperative [`JobControlTokens`], and the
+/// last completed outcome `O`.
 pub(crate) struct BackgroundJob<O> {
     running: Cell<bool>,
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
-    rate_window: RefCell<RateWindow>,
     tokens: JobControlTokens,
     last: RefCell<Option<O>>,
     started: Cell<Option<Instant>>,
@@ -135,7 +147,6 @@ impl<O> BackgroundJob<O> {
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(None),
-            rate_window: RefCell::new(RateWindow::new()),
             tokens: JobControlTokens::new(),
             last: RefCell::new(None),
             started: Cell::new(None),
@@ -148,20 +159,38 @@ impl<O> BackgroundJob<O> {
         unit_bytes: u64,
         cancellable: bool,
     ) -> Self {
-        let start_bytes = initial.progress().cursor.saturating_mul(unit_bytes);
         Self {
             running: Cell::new(true),
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(Some(initial)),
-            rate_window: RefCell::new(RateWindow::with_start(start_bytes, 0)),
             tokens: JobControlTokens::new(),
             last: RefCell::new(None),
             started: Cell::new(Some(Instant::now())),
         }
     }
 
-    /// Claim the single running slot; resets control tokens and rate window.
+    /// Initial boot-time recovery job, born running before the first step.
+    pub(crate) fn new_boot_recovery(region_size: u64) -> Self {
+        Self::new_running(
+            LiveJobSnapshot::Recovery(RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 0,
+                    total: 0,
+                    done: false,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 0,
+                was_clean: false,
+            }),
+            region_size,
+            false,
+        )
+    }
+
+    /// Claim the single running slot and reset control tokens.
     pub(crate) fn try_begin(&self) -> bool {
         if self.running.get() {
             return false;
@@ -169,15 +198,7 @@ impl<O> BackgroundJob<O> {
         self.running.set(true);
         self.tokens.reset();
         self.started.set(Some(Instant::now()));
-        self.rate_window.borrow_mut().reset();
         true
-    }
-
-    /// Anchor the 8-sample [`RateWindow`] at a known starting cursor (important
-    /// for checkpoint-resumed rebuilds starting at `cursor_granule > 0`).
-    pub(crate) fn anchor_rate_start(&self, start_units: u64) {
-        let start_bytes = start_units.saturating_mul(self.unit_bytes.get());
-        *self.rate_window.borrow_mut() = RateWindow::with_start(start_bytes, self.elapsed_ms());
     }
 
     /// Roll back a [`Self::try_begin`] rejected by a pre-flight check without
@@ -207,32 +228,14 @@ impl<O> BackgroundJob<O> {
         if !self.running.get() || !self.cancellable.get() {
             return false;
         }
-        if self.tokens.request_pause() {
-            self.rate_window.borrow_mut().pause();
-            true
-        } else {
-            false
-        }
+        self.tokens.request_pause()
     }
 
     pub(crate) fn request_resume(&self) -> bool {
         if !self.running.get() || !self.cancellable.get() {
             return false;
         }
-        if self.tokens.request_resume() {
-            let cursor_bytes = self
-                .snapshot
-                .borrow()
-                .as_ref()
-                .map(|s| s.progress().cursor.saturating_mul(self.unit_bytes.get()))
-                .unwrap_or(0);
-            self.rate_window
-                .borrow_mut()
-                .resume(cursor_bytes, self.elapsed_ms());
-            true
-        } else {
-            false
-        }
+        self.tokens.request_resume()
     }
 
     pub(crate) fn wake_for_shutdown(&self) {
@@ -243,34 +246,9 @@ impl<O> BackgroundJob<O> {
         self.tokens.wait_if_paused(shutdown).await;
     }
 
-    /// Publish an updated in-flight [`LiveJobSnapshot`] and feed the sliding
-    /// rate window.
+    /// Update the in-flight [`LiveJobSnapshot`].
     pub(crate) fn publish_snapshot(&self, snap: LiveJobSnapshot) {
-        let cursor_bytes = snap.progress().cursor.saturating_mul(self.unit_bytes.get());
-        let elapsed = self.elapsed_ms();
         *self.snapshot.borrow_mut() = Some(snap);
-        self.rate_window.borrow_mut().observe_with_pause(
-            cursor_bytes,
-            elapsed,
-            self.tokens.is_paused(),
-        );
-    }
-
-    /// Periodic tick hook: advances the 8-sample [`RateWindow`] even when a
-    /// step batch hasn't finished yet, preserving accurate pause/resume math.
-    pub(crate) fn tick_rate(&self) {
-        if !self.running.get() {
-            return;
-        }
-        let Some(cursor) = self.snapshot.borrow().as_ref().map(|s| s.progress().cursor) else {
-            return;
-        };
-        let cursor_bytes = cursor.saturating_mul(self.unit_bytes.get());
-        self.rate_window.borrow_mut().observe_with_pause(
-            cursor_bytes,
-            self.elapsed_ms(),
-            self.tokens.is_paused(),
-        );
     }
 
     /// Complete the run: record `outcome` into `last` FIRST, then clear the
@@ -278,25 +256,18 @@ impl<O> BackgroundJob<O> {
     pub(crate) fn finish(&self, outcome: Option<O>) {
         *self.last.borrow_mut() = outcome;
         *self.snapshot.borrow_mut() = None;
-        self.rate_window.borrow_mut().reset();
         self.tokens.reset();
         self.running.set(false);
     }
 
-    /// Build the wire [`OpProgress`] for `StatusInfo` / `MetricsTick`, or
+    /// Snapshot raw active progress for [`super::peek::CoreStateSnapshot`], or
     /// `None` when idle.
-    pub(crate) fn op_progress(&self) -> Option<OpProgress> {
+    pub(crate) fn raw_progress(&self) -> Option<RawJobProgress> {
         let snapshot = self.snapshot.borrow().clone()?;
-        let p = snapshot.progress();
-        let remaining_bytes = p
-            .total
-            .saturating_sub(p.cursor)
-            .saturating_mul(self.unit_bytes.get());
-        let rate = self.rate_window.borrow().compute(remaining_bytes);
-        Some(OpProgress {
+        Some(RawJobProgress {
             snapshot,
+            unit_bytes: self.unit_bytes.get(),
             elapsed_ms: self.elapsed_ms(),
-            rate,
             paused: self.tokens.is_paused(),
             cancellable: self.cancellable.get(),
         })
@@ -314,6 +285,61 @@ impl<O: Clone> BackgroundJob<O> {
     pub(crate) fn last(&self) -> Option<O> {
         self.last.borrow().clone()
     }
+}
+
+/// Drive boot-time dirty-region recovery to completion, updating progress
+/// snapshots after each region and aborting cleanly on shutdown.
+pub(crate) async fn run_recovery<O>(
+    core: &Core,
+    job: &BackgroundJob<O>,
+    shutdown: &Cell<bool>,
+    mut on_progress: impl FnMut(),
+) -> Result<Option<RecoveryReport>, ArrayError> {
+    let plan = core.recover_step(0).await?;
+    job.publish_snapshot(LiveJobSnapshot::Recovery(plan));
+    on_progress();
+    if plan.progress.done {
+        return Ok(Some(plan));
+    }
+    loop {
+        if shutdown.get() {
+            return Ok(None);
+        }
+        let r = core.recover_step(1).await?;
+        job.publish_snapshot(LiveJobSnapshot::Recovery(r));
+        on_progress();
+        if r.progress.done {
+            return Ok(Some(r));
+        }
+    }
+}
+
+/// Drive one dwell-based lazy intent-clear pass (`core.clear_idle`) and return
+/// the completed [`IdleClearSummary`] plus optional error string for transition
+/// emission.
+pub(crate) async fn run_idle_clear(
+    core: &Core,
+    job: &BackgroundJob<IdleClearSummary>,
+    now_ms: u64,
+    dwell_ms: u64,
+) -> (IdleClearSummary, Option<String>) {
+    let (cleared_regions, error) = match core.clear_idle(now_ms, dwell_ms).await {
+        Ok(0) => (0, None),
+        Ok(n) => {
+            log::debug!("cleared {n} idle intent region(s)");
+            (n, None)
+        }
+        Err(e) => {
+            log::warn!("clear_idle failed: {e}");
+            (0, Some(e.to_string()))
+        }
+    };
+    let summary = IdleClearSummary {
+        cleared_regions,
+        duration_ms: job.elapsed_ms(),
+        error: error.clone(),
+    };
+    (summary, error)
 }
 
 /// Outcome of driving a scrub: completed, cancelled, interrupted by shutdown,
@@ -408,6 +434,182 @@ pub(crate) async fn run_verify<O>(
                 }
             }
             Err(e) => return VerifyRunOutcome::Failed(last, e),
+        }
+    }
+}
+
+impl CoordState {
+    /// Start boot-time dirty-region recovery (or complete immediately in
+    /// read-only mode), notifying `ready_tx` and resuming any checkpointed
+    /// rebuild once recovery completes cleanly.
+    pub(super) fn start_boot_recovery(
+        self: &Rc<Self>,
+        read_only: bool,
+        read_only_was_clean: bool,
+        resume_rebuild: Option<PendingResumeRebuild>,
+        ready_tx: mpsc::Sender<Result<RecoveryOutcome, String>>,
+    ) {
+        if read_only {
+            let report = RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 0,
+                    total: 0,
+                    done: true,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 0,
+                was_clean: read_only_was_clean,
+            };
+            self.recovery.finish(Some(RecoverySummary {
+                report,
+                duration_ms: self.recovery.elapsed_ms(),
+                error: None,
+            }));
+            self.check_state_transition();
+            self.publish_core_snapshot();
+            self.peek.notify_snapshot_changed();
+            let _ = ready_tx.send(Ok(RecoveryOutcome {
+                recovered_regions: 0,
+                was_clean: read_only_was_clean,
+            }));
+            return;
+        }
+
+        let st = Rc::clone(self);
+        self.spawn(async move {
+            st.peek.record_transition(
+                Severity::Info,
+                EventKind::JobStarted {
+                    op: OpKind::Recovery,
+                },
+                true,
+            );
+            let st_prog = Rc::clone(&st);
+            match run_recovery(&st.core, &st.recovery, &st.shutdown_flag, move || {
+                st_prog.publish_core_snapshot();
+            })
+            .await
+            {
+                Ok(Some(r)) => {
+                    log::info!(
+                        "recovery: clean={} regions={} granules={}",
+                        r.was_clean,
+                        r.progress.total,
+                        r.granules_rewritten
+                    );
+                    let outcome = RecoveryOutcome {
+                        recovered_regions: r.progress.total,
+                        was_clean: r.was_clean,
+                    };
+                    st.recovery.finish(Some(RecoverySummary {
+                        report: r,
+                        duration_ms: st.recovery.elapsed_ms(),
+                        error: None,
+                    }));
+                    st.check_state_transition();
+                    st.publish_core_snapshot();
+                    st.peek.record_transition(
+                        Severity::Info,
+                        EventKind::JobFinished {
+                            op: OpKind::Recovery,
+                            error: None,
+                            aborted: false,
+                        },
+                        true,
+                    );
+                    if let Some(plan) = resume_rebuild {
+                        st.start_resumed_rebuild(plan);
+                    }
+                    let _ = ready_tx.send(Ok(outcome));
+                }
+                Ok(None) => {
+                    log::info!("recovery interrupted by shutdown; resumes on the next start");
+                    st.publish_core_snapshot();
+                    st.peek.record_transition(
+                        Severity::Warn,
+                        EventKind::JobFinished {
+                            op: OpKind::Recovery,
+                            error: None,
+                            aborted: true,
+                        },
+                        true,
+                    );
+                    let _ = ready_tx.send(Err("shut down during recovery".into()));
+                }
+                Err(e) => {
+                    let msg = format!("recovery failed: {e}");
+                    log::error!("{msg}");
+                    st.publish_core_snapshot();
+                    st.peek.record_transition(
+                        Severity::Error,
+                        EventKind::JobFinished {
+                            op: OpKind::Recovery,
+                            error: Some(msg.clone()),
+                            aborted: false,
+                        },
+                        true,
+                    );
+                    let _ = ready_tx.send(Err(msg));
+                }
+            }
+        });
+    }
+}
+
+/// Fixed-cadence storage-only housekeeping timer (`ferraid-hk`), stopped and
+/// joined automatically when dropped on coordinator exit.
+pub(super) struct HousekeepingTimer {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HousekeepingTimer {
+    pub(super) fn spawn(
+        channel: Arc<DoorbellChannel<CoordMsg>>,
+        started_at: Instant,
+        interval: Duration,
+    ) -> Result<Self> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let join = std::thread::Builder::new()
+            .name("ferraid-hk".into())
+            .spawn(move || {
+                let (lock, cv) = &*stop_bg;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
+                    let (g, timeout) = cv
+                        .wait_timeout(guard, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if *guard {
+                        break;
+                    }
+                    if timeout.timed_out() {
+                        drop(guard);
+                        channel.push(CoordMsg::HousekeepingTick {
+                            now_ms: started_at.elapsed().as_millis() as u64,
+                        });
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            })
+            .context("spawn housekeeping timer thread")?;
+        Ok(Self {
+            stop,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for HousekeepingTimer {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
         }
     }
 }
