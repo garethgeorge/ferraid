@@ -1,5 +1,5 @@
 //! `SimDev`: a deterministic in-memory mock disk implementing
-//! [`ferraid_common::blockdev::BlockDev`].
+//! [`ferraid_core::blockdev::BlockDev`].
 //!
 //! The point of this module is the *physics*: it models a real drive's
 //! volatile write cache so the oracle can reason about exactly which writes
@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use ferraid_common::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 

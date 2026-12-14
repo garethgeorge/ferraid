@@ -36,8 +36,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::ArrayCore;
-use ferraid_common::blockdev::AlignedBuf;
+use ferraid_core::array::ArrayCore;
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive, power_cut_all};
 use ferraid_sim::{RunOutcome, SimExecutor, substream, yield_now};
 use rand::Rng;

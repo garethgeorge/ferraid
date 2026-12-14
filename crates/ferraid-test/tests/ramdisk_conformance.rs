@@ -1,7 +1,7 @@
+use ferraid_engine::datapath::ublk::ramdisk::RamdiskConfig;
 use ferraid_test::conformance::{ConformanceTestConfig, run_conformance_test};
 use ferraid_test::fs::FsType;
 use ferraid_test::workload::WorkloadConfig;
-use ferraidd::ramdisk::RamdiskConfig;
 
 #[test]
 #[ignore] // Requires root + ublk_drv; run with: just conformance

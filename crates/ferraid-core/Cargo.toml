@@ -1,0 +1,59 @@
+[package]
+name = "ferraid-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reed-solomon-simd = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }
+smol = { workspace = true }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[[bench]]
+name = "alloc_counts"
+harness = false
+
+[features]
+# Deliberate bugs for fuzz-harness validation ("canaries"): the harness MUST
+# catch these. Never enable outside the canary tests.
+canary-skip-intent = []
+# Swallows a data-write error in the RMW write path (treats a failed write as
+# acked). Only observable when a write actually fails, so it is caught only by
+# the fault-injection fuzz phase — the falsifiability proof for that coverage.
+canary-ignore-write-error = []
+# Skips the pre-clear whole-device flush in `ArrayCore::clear_idle`. Deliberate
+# write-hole bug for proving `clear_idle` fuzz coverage is falsifiable.
+canary-clear-idle-no-flush = []
+# Includes `Rebuilding` parity disks in `ArrayCore::clear_idle` (iterating
+# `writable_parity()` / `dirty_region_union()` instead of `healthy_parity()` /
+# `healthy_dirty_region_union()`). Deliberate write-hole bug for proving chaos
+# rebuild + `clear_idle` fuzz coverage is falsifiable.
+canary-rebuilding-parity-clear = []
+# Reuses committed `seqno + 1` instead of monotonic `next_seqno` in
+# `ConfigMirror::update_reporting_failed`. Deliberate split-brain bug
+# (`ConfigStoreError::Diverged`) for proving `ConfigMirror` fuzz coverage is
+# falsifiable.
+canary-config-reuse-seqno = []
+# Skips Phase 1 (`Tentative`) in `ConfigMirror::update_reporting_failed` and
+# writes `Committed` directly. Deliberate 2PC bug for proving Phase-1 vanish +
+# survivor commit + return fuzz coverage is falsifiable.
+canary-2pc-skip-prepare = []
+# Fails a healthy parity disk on `OffArray` intent-log `EIO`. Deliberate bug
+# for proving off-array intent resilience tests are falsifiable.
+canary-offarray-fail-parity-on-intent-eio = []
+# Skips `parity_epoch` bump or validation on degraded R/W boot / intent open.
+# Deliberate bug for proving stale-parity epoch fencing tests are falsifiable.
+canary-stale-parity-epoch = []

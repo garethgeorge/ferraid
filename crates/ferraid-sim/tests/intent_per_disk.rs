@@ -17,11 +17,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, DiskHealth};
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::intent::IntentLog;
-use ferraid_common::meta_region::MetaGeometry;
+use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::intent::IntentLog;
+use ferraid_core::meta_region::MetaGeometry;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive, power_cut_all, small_meta};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -702,12 +702,10 @@ fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
             assert!(
                 matches!(
                     err,
-                    ferraid_common::array::ArrayError::Dev(
-                        ferraid_common::blockdev::DevError::Io {
-                            transient: true,
-                            ..
-                        }
-                    )
+                    ferraid_core::array::ArrayError::Dev(ferraid_core::blockdev::DevError::Io {
+                        transient: true,
+                        ..
+                    })
                 ),
                 "expected transient IO error, got {err:?}"
             );

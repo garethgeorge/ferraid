@@ -28,16 +28,16 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{DiskHealth, OpKind};
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::meta::{MemberRole, MemberState};
-use ferraid_common::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
-use ferraid_common::status::ArrayState;
+use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::meta::{MemberRole, MemberState};
+use ferraid_engine::control::ipc;
+use ferraid_engine::datapath::ublk::array_target::ArrayHandle;
+use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
+use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::array_target::ArrayHandle;
-use ferraidd::ipc;
 
 /// Format XFS on `dev`, mount it, run the randomized workload, then unmount.
 /// The `MountGuard` unmounts even if the workload panics.
@@ -460,8 +460,8 @@ fn array_replace_while_rebuilding_rejected() {
         spare1.clone(),
         rig.parity_paths[0].clone(),
     ];
-    let handle =
-        ferraidd::array_target::start_array(&devices).expect("restart onto the rebuilt spare");
+    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&devices)
+        .expect("restart onto the rebuilt spare");
     assert!(
         handle.meta.replacements.is_empty(),
         "no ReplacementMeta rows may survive a completed replace, got {:?}",
@@ -913,8 +913,8 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         rig.data_paths[1].clone(),
         spare2.clone(),
     ];
-    let handle =
-        ferraidd::array_target::start_array(&devices).expect("restart onto the rebuilt parity");
+    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&devices)
+        .expect("restart onto the rebuilt parity");
     assert!(
         handle.meta.replacements.is_empty(),
         "a completed replace must leave no ReplacementMeta rows, got {:?}",
@@ -1010,7 +1010,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     // the same highest-seqno mirror merge discovery does — a plain per-disk
     // scan is unreliable here, since d1 was dropped from the config fan-out
     // before the fail/replace commits and still holds a stale doc.
-    let lp = ferraidd::pool_admin::open_pool("rig", &rig.device_paths())
+    let lp = ferraid_engine::storage::pool_admin::open_pool("rig", &rig.device_paths())
         .expect("offline open of the crashed pool");
     assert!(
         lp.meta
@@ -1060,7 +1060,7 @@ fn array_missing_ok_member_rejected() {
 
     // Assemble with d1 (an OK data member) omitted → hard error.
     let without_d1 = vec![rig.data_paths[0].clone(), rig.parity_paths[0].clone()];
-    let err = ferraidd::array_target::start_array(&without_d1)
+    let err = ferraid_engine::datapath::ublk::array_target::start_array(&without_d1)
         .map(|_| ())
         .expect_err("assembly without an ok member must be refused");
     let msg = format!("{err:#}");
@@ -1114,7 +1114,7 @@ fn array_missing_failed_parity_standin() {
         rig.parity_paths[0].clone(),
     ];
     {
-        let handle = ferraidd::array_target::start_array(&without_p1)
+        let handle = ferraid_engine::datapath::ublk::array_target::start_array(&without_p1)
             .expect("assemble with a missing FAILED parity member (stand-in)");
 
         // Status shows p1 failed with no attached device (the stand-in has an
@@ -1189,7 +1189,8 @@ fn array_missing_failed_parity_standin() {
         rig.parity_paths[0].clone(),
         rig.parity_paths[1].parent().unwrap().join("spare_p1.img"),
     ];
-    let handle = ferraidd::array_target::start_array(&full).expect("restart on the full new set");
+    let handle = ferraid_engine::datapath::ublk::array_target::start_array(&full)
+        .expect("restart on the full new set");
     assert!(
         handle.was_clean,
         "a clean-stopped fully-healed array must recover clean"
@@ -1386,12 +1387,14 @@ impl Drop for DaemonChild {
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                    &table,
+                );
+                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
             }
         }
     }
@@ -1455,14 +1458,14 @@ fn ferraid_binary() -> Result<PathBuf> {
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
+        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .context("run cargo build -p ferraidd --bin ferraid")?;
+        .context("run cargo build -p ferraid-cli --bin ferraid")?;
     anyhow::ensure!(
         status.success(),
-        "cargo build -p ferraidd --bin ferraid failed"
+        "cargo build -p ferraid-cli --bin ferraid failed"
     );
     let bin = out.join("debug").join("ferraid");
     anyhow::ensure!(

@@ -9,13 +9,13 @@
 
 use std::rc::Rc;
 
-use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
-use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::meta::{
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
+use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole, MemberState,
     MetadataMode, ParityScheme,
 };
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, SimHostStore, substream};
 use rand::Rng;

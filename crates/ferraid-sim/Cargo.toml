@@ -5,21 +5,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ferraid-common = { workspace = true }
+ferraid-core = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 
 [dev-dependencies]
+ferraid-proto = { workspace = true }
 serde_json = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [features]
-canary-skip-intent = ["ferraid-common/canary-skip-intent"]
-canary-ignore-write-error = ["ferraid-common/canary-ignore-write-error"]
-canary-clear-idle-no-flush = ["ferraid-common/canary-clear-idle-no-flush"]
-canary-rebuilding-parity-clear = ["ferraid-common/canary-rebuilding-parity-clear"]
-canary-config-reuse-seqno = ["ferraid-common/canary-config-reuse-seqno"]
-canary-2pc-skip-prepare = ["ferraid-common/canary-2pc-skip-prepare"]
-canary-offarray-fail-parity-on-intent-eio = ["ferraid-common/canary-offarray-fail-parity-on-intent-eio"]
-canary-stale-parity-epoch = ["ferraid-common/canary-stale-parity-epoch"]
+canary-skip-intent = ["ferraid-core/canary-skip-intent"]
+canary-ignore-write-error = ["ferraid-core/canary-ignore-write-error"]
+canary-clear-idle-no-flush = ["ferraid-core/canary-clear-idle-no-flush"]
+canary-rebuilding-parity-clear = ["ferraid-core/canary-rebuilding-parity-clear"]
+canary-config-reuse-seqno = ["ferraid-core/canary-config-reuse-seqno"]
+canary-2pc-skip-prepare = ["ferraid-core/canary-2pc-skip-prepare"]
+canary-offarray-fail-parity-on-intent-eio = ["ferraid-core/canary-offarray-fail-parity-on-intent-eio"]
+canary-stale-parity-epoch = ["ferraid-core/canary-stale-parity-epoch"]

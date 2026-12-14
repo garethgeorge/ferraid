@@ -42,13 +42,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::OpKind;
-use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo};
-use ferraid_common::status::ArrayState;
+use ferraid_core::array::OpKind;
+use ferraid_engine::control::ipc;
+use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
+use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::ipc;
 
 /// Rig pools are always named "rig" (see `ArrayRig`).
 const POOL: &str = "rig";
@@ -101,14 +101,14 @@ fn ferraid_binary() -> Result<PathBuf> {
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
+        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .context("run cargo build -p ferraidd --bin ferraid")?;
+        .context("run cargo build -p ferraid-cli --bin ferraid")?;
     anyhow::ensure!(
         status.success(),
-        "cargo build -p ferraidd --bin ferraid failed"
+        "cargo build -p ferraid-cli --bin ferraid failed"
     );
     let bin = out.join("debug").join("ferraid");
     anyhow::ensure!(
@@ -168,12 +168,14 @@ fn spawn_start(
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                    &table,
+                );
+                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
             }
         }
     }

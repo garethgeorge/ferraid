@@ -6,11 +6,11 @@
 //! proving our off-array intent resilience tests are genuinely falsifiable.
 #![cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
 
-use ferraid_common::array::{ArrayCore, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy};
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::intent::{IntentLog, IntentParams, device_len_required};
-use ferraid_common::layout::ArrayLayout;
+use ferraid_core::array::{ArrayCore, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy};
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
+use ferraid_core::layout::ArrayLayout;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;

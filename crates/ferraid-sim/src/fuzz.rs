@@ -58,15 +58,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, DiskHealth};
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::intent::{
+use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
 };
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_chacha::ChaCha8Rng;

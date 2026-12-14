@@ -34,20 +34,20 @@
 
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, DiskHealth};
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::config_store::ConfigMirror;
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::intent::{IntentLog, IntentParams};
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta::{
+use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::config_store::ConfigMirror;
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::intent::{IntentLog, IntentParams};
+use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
     MemberRole, MemberState, MetaError, MetadataMode, ParityScheme,
 };
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
-use ferraid_common::parity::ParityCode;
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::parity::ParityCode;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, SimHostStore, substream};
 use rand::Rng;

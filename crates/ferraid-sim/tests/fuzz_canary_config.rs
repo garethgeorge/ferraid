@@ -12,12 +12,12 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use ferraid_common::config_store::{ConfigMirror, ConfigStoreError};
-use ferraid_common::meta::{
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
-use ferraid_common::meta_region::MetaGeometry;
+use ferraid_core::meta_region::MetaGeometry;
 use ferraid_sim::{FaultAction, OpKind, SimDev, substream};
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;

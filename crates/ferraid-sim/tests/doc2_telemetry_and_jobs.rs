@@ -24,19 +24,19 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use ferraid_common::array::{
+use ferraid_core::array::{
     ArrayCore, ArrayError, ArrayStats, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy,
     OpKind, VERIFY_MISMATCH_SAMPLE_CAP,
 };
-use ferraid_common::blockdev::{AlignedBuf, BlockDev, DevError};
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::disk::{DiskMetrics, IntentMeteredDev, IoOpKind};
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::intent::{IntentLog, IntentParams, device_len_required};
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta::{Guid, MemberRole, ReplacementMeta};
-use ferraid_common::telemetry::compute_array_totals;
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::disk::{DiskMetrics, IntentMeteredDev, IoOpKind};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
+use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta::{Guid, MemberRole, ReplacementMeta};
+use ferraid_proto::telemetry::compute_array_totals;
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, parity_dev_len, parity_member, pcover,
     verify_all,

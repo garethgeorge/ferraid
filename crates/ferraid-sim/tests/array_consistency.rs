@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::blockdev::AlignedBuf;
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_sim::testkit::{self, RigParams, SimRig};
 use ferraid_sim::{RunOutcome, SimExecutor, substream};
 use rand::Rng;

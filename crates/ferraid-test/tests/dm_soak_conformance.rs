@@ -150,15 +150,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use ferraid_common::array::OpKind;
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_common::rpc::{RpcRequest, RpcResponse, StatusInfo};
-use ferraid_common::status::ArrayState;
+use ferraid_core::array::OpKind;
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_engine::control::ipc;
+use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
+use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
-use ferraidd::ipc;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -843,11 +843,11 @@ fn rpc(sock: &Path, req: &RpcRequest) -> Result<RpcResponse, String> {
     ipc::request(sock, req).map_err(|e| format!("{req:?} rpc failed: {e:#}"))
 }
 
-fn rpc_plan_exec_ok(sock: &Path, action: ferraid_common::rpc::PlanAction) -> Result<(), String> {
+fn rpc_plan_exec_ok(sock: &Path, action: ferraid_proto::rpc::PlanAction) -> Result<(), String> {
     match ipc::plan_and_execute(
         sock,
         action.clone(),
-        ferraid_common::rpc::ConfirmFlags::default(),
+        ferraid_proto::rpc::ConfirmFlags::default(),
     )
     .map_err(|e| format!("{action:?} plan+exec failed: {e:#}"))?
     {
@@ -914,7 +914,7 @@ fn wait_status(
     }
 }
 
-fn member_health(info: &StatusInfo, name: &str) -> Option<ferraid_common::array::DiskHealth> {
+fn member_health(info: &StatusInfo, name: &str) -> Option<ferraid_core::array::DiskHealth> {
     info.status
         .members
         .iter()
@@ -935,12 +935,14 @@ struct DaemonChild {
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                    &table,
+                );
+                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
             }
         }
     }
@@ -1345,13 +1347,13 @@ fn ferraid_binary() -> Result<PathBuf, String> {
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
+        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .map_err(|e| format!("run cargo build -p ferraidd --bin ferraid: {e}"))?;
+        .map_err(|e| format!("run cargo build -p ferraid-cli --bin ferraid: {e}"))?;
     if !status.success() {
-        return Err("cargo build -p ferraidd --bin ferraid failed".into());
+        return Err("cargo build -p ferraid-cli --bin ferraid failed".into());
     }
     let bin = out.join("debug").join("ferraid");
     if !bin.exists() {
@@ -1595,7 +1597,7 @@ impl Driver<'_> {
     /// then require the recorded rebuild outcome to be a success.
     fn wait_rebuild_settled(&self, name: &str, timeout: Duration) -> Result<(), String> {
         let info = wait_status(&self.socket, &format!("rebuild of {name}"), timeout, |i| {
-            member_health(i, name) == Some(ferraid_common::array::DiskHealth::Healthy)
+            member_health(i, name) == Some(ferraid_core::array::DiskHealth::Healthy)
                 && i.status.op(OpKind::Rebuild).is_none()
         })?;
         if let Some(last) = &info.status.last_rebuild
@@ -1695,7 +1697,7 @@ impl Driver<'_> {
         for attempt in 0..4 {
             match rpc_plan_exec_ok(
                 &self.socket,
-                ferraid_common::rpc::PlanAction::DiskReattach {
+                ferraid_proto::rpc::PlanAction::DiskReattach {
                     disk: name.to_string(),
                 },
             ) {
@@ -1739,7 +1741,7 @@ impl Driver<'_> {
         self.quiesce_member(&name);
         rpc_plan_exec_ok(
             &self.socket,
-            ferraid_common::rpc::PlanAction::DiskFail { disk: name.clone() },
+            ferraid_proto::rpc::PlanAction::DiskFail { disk: name.clone() },
         )?;
         self.tr(format!(
             "admin fail {name} (writes quiesced on it; survivors hammering)"
@@ -1763,7 +1765,7 @@ impl Driver<'_> {
                 .map_err(|e| format!("create spare: {e:#}"))?;
             rpc_plan_exec_ok(
                 &self.socket,
-                ferraid_common::rpc::PlanAction::DiskReplace {
+                ferraid_proto::rpc::PlanAction::DiskReplace {
                     disk: name.clone(),
                     new_dev: spare.to_string_lossy().into_owned(),
                 },
@@ -1798,7 +1800,7 @@ impl Driver<'_> {
             &self.socket,
             "runtime self-fail of p0",
             Duration::from_secs(90),
-            |i| member_health(i, "p0") == Some(ferraid_common::array::DiskHealth::Failed),
+            |i| member_health(i, "p0") == Some(ferraid_core::array::DiskHealth::Failed),
         );
         // Heal the table on EVERY path — leaving it in error state would
         // poison the rest of the walk.
@@ -1990,7 +1992,7 @@ impl Driver<'_> {
             self.quiesce_member("d3");
             rpc_plan_exec_ok(
                 &self.socket,
-                ferraid_common::rpc::PlanAction::DiskFail { disk: "d3".into() },
+                ferraid_proto::rpc::PlanAction::DiskFail { disk: "d3".into() },
             )?;
             self.tr("admin fail d3 (prerequisite for offline remove)".into());
             self.pause_workers()?;

@@ -21,12 +21,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::DiskHealth;
-use ferraid_common::disk_ref::DiskRef;
+use ferraid_core::array::DiskHealth;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_engine::datapath::ublk::array_target::ArrayHandle;
 use ferraid_test::array_rig::ArrayRig;
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::array_target::ArrayHandle;
 
 /// Size for a data disk that must hold a real XFS filesystem (this xfsprogs
 /// refuses to make a filesystem smaller than 300 MB).
@@ -113,7 +113,7 @@ fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> 
         anyhow::ensure!(
             Instant::now() < deadline,
             "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
-            snap.op(ferraid_common::array::OpKind::Rebuild)
+            snap.op(ferraid_core::array::OpKind::Rebuild)
         );
         std::thread::sleep(Duration::from_millis(100));
     }

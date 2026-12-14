@@ -1,5 +1,5 @@
 //! `SimHostStore`: deterministic in-memory implementation of
-//! [`ferraid_common::config_store::HostConfigStore`] for host simulation and
+//! [`ferraid_core::config_store::HostConfigStore`] for host simulation and
 //! 2PC chaos testing.
 //!
 //! Models POSIX crash physics (matching `PosixHostConfigStore` in Design 01
@@ -20,8 +20,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use ferraid_common::blockdev::DevError;
-use ferraid_common::config_store::{ConfigEnvelope, HostConfigStore};
+use ferraid_core::blockdev::DevError;
+use ferraid_core::config_store::{ConfigEnvelope, HostConfigStore};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 

@@ -1,6 +1,6 @@
 //! Deterministic simulation tests for the on-disk mirrored config store
-//! (`ferraid_common::config_store`) and the member anchor page
-//! (`ferraid_common::meta_region`).
+//! (`ferraid_core::config_store`) and the member anchor page
+//! (`ferraid_core::meta_region`).
 //!
 //! These drive the real slot codec / mirror protocol over [`SimDev`]s on the
 //! seeded [`SimExecutor`]. The signature tests are the crash ones: a torn
@@ -13,16 +13,16 @@
 
 use std::rc::Rc;
 
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::config_store::{
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::config_store::{
     CommitPhase, ConfigMirror, ConfigStoreError, SlotDoc, read_best, read_slot, write_next,
 };
-use ferraid_common::format::svp::{PAGE_SIZE, PageRole, seal_page};
-use ferraid_common::meta::{
+use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
-use ferraid_common::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
+use ferraid_core::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 

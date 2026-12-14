@@ -35,15 +35,15 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{DiskHealth, OpKind};
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_common::meta::MemberState;
+use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_core::meta::MemberState;
+use ferraid_engine::datapath::ublk::array_target::{self, ArrayHandle};
+use ferraid_engine::storage::pool_create;
 use ferraid_test::array_rig::{ArrayRig, RIG_REGION_SIZE, data_backing_len, parity_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::array_target::{self, ArrayHandle};
-use ferraidd::pool_create;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 

@@ -1,5 +1,5 @@
 //! Multi-seed adversarial chaos fuzzer for [`ConfigMirror`] and the on-disk
-//! mirrored config store (`ferraid_common::config_store`).
+//! mirrored config store (`ferraid_core::config_store`).
 //!
 //! Exercises:
 //! 1. At least 100 deterministic `ChaCha8Rng` seeds across `3..=7` `SimDev` disks
@@ -21,15 +21,13 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ferraid_common::config_store::{
-    ConfigMirror, ConfigStoreError, read_best, read_best_with_slot,
-};
-use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::meta::{
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, read_best, read_best_with_slot};
+use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
     MemberState, MetadataMode, ParityScheme, ReplacementMeta,
 };
-use ferraid_common::meta_region::MetaGeometry;
+use ferraid_core::meta_region::MetaGeometry;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;

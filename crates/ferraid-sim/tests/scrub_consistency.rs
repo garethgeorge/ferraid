@@ -15,9 +15,9 @@
 //! The old adoption/attribution/unrecoverable tests are gone with the
 //! blocksum store: without content hashes those verdicts no longer exist.
 
-use ferraid_common::array::ArrayCore;
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::disk_ref::DiskRef;
+use ferraid_core::array::ArrayCore;
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
 use ferraid_sim::{SimExecutor, substream};
 use rand::Rng;
@@ -56,7 +56,7 @@ async fn fill_and_settle(core: &ArrayCore<Wdev>, master: u64, data_lens: &[u64])
 async fn scrub_to_completion(
     core: &ArrayCore<Wdev>,
     step: u64,
-) -> ferraid_common::array::ScrubReport {
+) -> ferraid_core::array::ScrubReport {
     loop {
         let rep = core.scrub_step(step).await.expect("scrub step");
         if rep.progress.done {
@@ -223,7 +223,7 @@ fn scrub_small_steps_equal_one_big_pass() {
     let master = 0x5c4b5;
     let lens = lens_2();
 
-    let run = |step: u64| -> (ferraid_common::array::ScrubReport, Vec<Vec<u8>>) {
+    let run = |step: u64| -> (ferraid_core::array::ScrubReport, Vec<Vec<u8>>) {
         let mut exe = SimExecutor::from_seed(master);
         let rig = {
             let l = lens.clone();

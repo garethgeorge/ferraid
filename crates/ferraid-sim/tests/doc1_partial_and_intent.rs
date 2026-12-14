@@ -23,15 +23,15 @@
 
 use std::rc::Rc;
 
-use ferraid_common::array::{
+use ferraid_core::array::{
     ArrayCore, ArrayError, DiskHealth, IntentLocation, OffArrayIntentErrorPolicy,
 };
-use ferraid_common::blockdev::{AlignedBuf, BlockDev, DevError};
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::format::svp::{PAGE_SIZE, PageRole, seal_page};
-use ferraid_common::intent::{IntentError, IntentLog, IntentParams, device_len_required};
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::parity::ParityCode;
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams, device_len_required};
+use ferraid_core::layout::ArrayLayout;
+use ferraid_core::parity::ParityCode;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;

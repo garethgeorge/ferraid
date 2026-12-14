@@ -5,16 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ferraidd = { workspace = true }
-ferraid-common = { workspace = true }
+ferraid-engine = { workspace = true }
+ferraid-core = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
+ferraid-proto = { workspace = true }
+env_logger = { workspace = true }
+serde_json = { workspace = true }
 # O_DIRECT open flags for the soak fuzzer's raw vdev IO (dm_soak_conformance).
 libc = { workspace = true }

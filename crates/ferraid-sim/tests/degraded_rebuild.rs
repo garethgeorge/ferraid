@@ -14,11 +14,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::array::{ArrayCore, DiskHealth};
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::intent::IntentLog;
+use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;

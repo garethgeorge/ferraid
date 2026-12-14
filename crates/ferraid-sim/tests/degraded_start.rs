@@ -14,9 +14,9 @@
 //! the fuzz harness (which never marks a disk Absent), where recovery reads the
 //! disk's frozen bytes — the opposite of the Absent policy pinned here.
 
-use ferraid_common::array::ArrayCore;
-use ferraid_common::blockdev::AlignedBuf;
-use ferraid_common::disk_ref::DiskRef;
+use ferraid_core::array::ArrayCore;
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{RigParams, SimRig, Wdev, drive};
 use ferraid_sim::{FaultAction, OpKind, SimExecutor, substream};
 use rand::Rng;

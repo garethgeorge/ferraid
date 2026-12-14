@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ferraidd::ramdisk::RamdiskConfig;
+use ferraid_engine::datapath::ublk::ramdisk::RamdiskConfig;
 
 use crate::device::{DeviceProvider, RamdiskProvider};
 use crate::fs::{self, FsType};

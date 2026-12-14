@@ -29,40 +29,40 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_common::array::DiskHealth;
-use ferraid_common::blockdev::BlockDev;
-use ferraid_common::config_store::{ConfigMirror, HostConfigStore};
-use ferraid_common::file_dev::FileDev;
-use ferraid_common::layout::{DEFAULT_GRANULE_SIZE, align_up};
-use ferraid_common::meta::{
+use ferraid_core::array::DiskHealth;
+use ferraid_core::blockdev::BlockDev;
+use ferraid_core::config_store::{ConfigMirror, HostConfigStore};
+use ferraid_core::file_dev::FileDev;
+use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, MemberMeta,
     MemberRole, MemberState, MetadataMode, ParityScheme,
 };
-use ferraid_common::meta_region::{
+use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
     FERRAID_PARITY_TYPE_GUID_BYTES, MetaGeometry, PARITY_META_TAIL_BYTES, probe_anchor,
+};
+use ferraid_engine::datapath::coordinator::StartOptions;
+use ferraid_engine::datapath::ublk::array_target::start_array_with_options;
+use ferraid_engine::storage::discovery::{PoolLocality, classify_pool_locality};
+use ferraid_engine::storage::gpt::{
+    LINUX_FILESYSTEM_TYPE_GUID, generate_gpt_uuid, plan_fresh_data_gpt, plan_parity_head_gpt,
+    plan_parity_tail_gpt, read_gpt_at, write_gpt_layout,
+};
+use ferraid_engine::storage::host_config::{
+    CONFIG_FILENAME, PosixHostConfigStore, read_verified_config_file, write_mirrors_conf,
+};
+use ferraid_engine::storage::member_format::{
+    format_parity_intent, generate_guid, intent_params_with_epoch, offarray_intent_path,
+    open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
+};
+use ferraid_engine::storage::preflight::{
+    ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
+    preflight_check_target, probe_fs_signature,
 };
 use ferraid_test::array_rig::{RIG_REGION_SIZE, create_sized_file};
 use ferraid_test::fs::{self as test_fs, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::array_target::start_array_with_options;
-use ferraidd::coordinator::StartOptions;
-use ferraidd::discovery::{PoolLocality, classify_pool_locality};
-use ferraidd::gpt::{
-    LINUX_FILESYSTEM_TYPE_GUID, generate_gpt_uuid, plan_fresh_data_gpt, plan_parity_head_gpt,
-    plan_parity_tail_gpt, read_gpt_at, write_gpt_layout,
-};
-use ferraidd::host_config::{
-    CONFIG_FILENAME, PosixHostConfigStore, read_verified_config_file, write_mirrors_conf,
-};
-use ferraidd::member_format::{
-    format_parity_intent, generate_guid, intent_params_with_epoch, offarray_intent_path,
-    open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
-};
-use ferraidd::preflight::{
-    ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
-    preflight_check_target, probe_fs_signature,
-};
 use sha2::{Digest, Sha256};
 
 /// Minimum whole-disk size (MiB) whose GPT Partition 1 easily fits `mkfs.xfs`
@@ -350,8 +350,8 @@ fn write_and_verify_gpt_file(
     path: &Path,
     dev_len: u64,
     logical_bs: u64,
-    specs: &[ferraidd::gpt::GptPartitionSpec],
-) -> Result<ferraidd::gpt::GptTable> {
+    specs: &[ferraid_engine::storage::gpt::GptPartitionSpec],
+) -> Result<ferraid_engine::storage::gpt::GptTable> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

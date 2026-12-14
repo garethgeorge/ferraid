@@ -14,11 +14,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_common::meta::Guid;
-use ferraid_common::meta_region::{META_RESERVE_BYTES, MetaGeometry, MetaParams};
-use ferraidd::array_target::{self, ArrayHandle};
-use ferraidd::pool_create;
+use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_core::meta::Guid;
+use ferraid_core::meta_region::{META_RESERVE_BYTES, MetaGeometry, MetaParams};
+use ferraid_engine::datapath::ublk::array_target::{self, ArrayHandle};
+use ferraid_engine::storage::pool_create;
 
 /// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB, and
 /// `MetaGeometry` requires a parity disk to keep at least one region of
@@ -136,7 +136,8 @@ impl ArrayRig {
             .tempdir_in("/tmp")
             .context("create short rig run_dir under /tmp")?;
         let run_dir = run_dir_guard.path().to_path_buf();
-        let socket = ferraidd::pool_lock::pool_sock_path(&run_dir, report.array_guid);
+        let socket =
+            ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, report.array_guid);
         Ok(Self {
             _dir: dir,
             _run_dir: run_dir_guard,

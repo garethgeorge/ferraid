@@ -1,9 +1,9 @@
 //! Design 02 §8.3 — Linux VM Conformance Tests for `flock` Exclusivity,
 //! Mount-Aware Phased `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival,
-//! Kernel `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, `ferraid@.service`
-//! `systemd` Lifecycle, and Unprivileged Read-Only `ferraid-web`.
+//! Kernel `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
+//! `systemd` Lifecycle.
 //!
-//! The 6 root VM conformance tests are `#[ignore]` and require Linux root +
+//! The 5 root VM conformance tests are `#[ignore]` and require Linux root +
 //! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance doc2_`):
 //!
 //! 1. [`conformance_flock_exclusivity`]
@@ -11,14 +11,12 @@
 //! 3. [`conformance_ublk_user_recovery`]
 //! 4. [`conformance_so_peercred`]
 //! 5. [`conformance_systemd_unit`]
-//! 6. [`conformance_web_readonly`]
 //!
-//! Three non-root unit tests exercise the HTTP/SSE, OpenMetrics, and short
-//! `run_dir` `SUN_LEN` helpers directly during ordinary `cargo test --workspace`.
+//! Two non-root unit tests exercise the binary locator and short `run_dir`
+//! `SUN_LEN` helpers directly during ordinary `cargo test --workspace`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -29,21 +27,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ferraid_common::rpc::{
+use ferraid_engine::control::peer_auth::{ADMIN_GROUP_NAME, MON_GROUP_NAME, lookup_group_gid};
+use ferraid_engine::storage::pool_lock::{
+    RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
+};
+use ferraid_proto::rpc::{
     PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, StreamFrame, WireRequest,
     WireResponse,
 };
 use ferraid_test::array_rig::create_sized_file;
 use ferraid_test::fs::{self as test_fs, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
-use ferraidd::peer_auth::{ADMIN_GROUP_NAME, MON_GROUP_NAME, lookup_group_gid};
-use ferraidd::pool_lock::{RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table};
 
 /// Disk image size (MiB) large enough for `mkfs.xfs` (>= 300 MiB) plus GPT + metadata.
 const XFS_DISK_BYTES: u64 = 400 << 20;
 /// Fast disk image size (MiB) for non-XFS control-plane conformance tests.
 const SMALL_DISK_BYTES: u64 = 96 << 20;
-/// Unprivileged UID used when dropping privileges in peer-cred / web tests (`nobody`).
+/// Unprivileged UID used when dropping privileges in peer-cred tests (`nobody`).
 const NOBODY_UID: u32 = 65_534;
 const NOBODY_GID: u32 = 65_534;
 
@@ -67,7 +67,7 @@ fn workspace_target_profile_dir_from(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Candidate directories where workspace binaries (`ferraid`, `ferraid-web`)
+/// Candidate directories where workspace binaries (`ferraid`)
 /// may live relative to a test executable `exe`:
 /// 1. `workspace_target_profile_dir_from(exe)` — handles both classic
 ///    `target/<profile>/deps/<exe>` (`target/<profile>`) and Cargo 1.100.1+
@@ -165,11 +165,7 @@ fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf>
 }
 
 fn find_ferraid_binary() -> Result<PathBuf> {
-    find_workspace_binary("FERRAID_BIN", "ferraidd", "ferraid")
-}
-
-fn find_ferraid_web_binary() -> Result<PathBuf> {
-    find_workspace_binary("FERRAID_WEB_BIN", "ferraid-web", "ferraid-web")
+    find_workspace_binary("FERRAID_BIN", "ferraid-cli", "ferraid")
 }
 
 // ---- Process, Loopback & Mount RAII Guards ---------------------------------
@@ -192,26 +188,16 @@ fn run_cmd_ok(cmd: &mut Command) -> Result<String> {
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                    &table,
+                );
+                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
             }
         }
-    }
-}
-
-/// RAII guard that tears down any quiesced `/dev/ublkb*` devices recorded under
-/// `run_dir` if a test exits early or panics while a worker was running.
-struct QuiescedCleanupGuard {
-    run_dir: PathBuf,
-}
-
-impl Drop for QuiescedCleanupGuard {
-    fn drop(&mut self) {
-        cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 }
 
@@ -611,235 +597,7 @@ fn uds_subscribe_first_frame_sync(sock: &Path) -> Result<StreamFrame> {
     serde_json::from_str(line.trim_end()).with_context(|| format!("parse StreamFrame: {line}"))
 }
 
-// ---- Zero-Dependency HTTP/1.1, SSE & OpenMetrics Helpers -------------------
-
-#[derive(Debug, Clone)]
-struct HttpResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
-}
-
-impl HttpResponse {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-fn decode_chunked_body(raw: &str) -> Result<String> {
-    let mut rest = raw;
-    let mut out = String::new();
-    loop {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
-            bail!("malformed chunked encoding: missing CRLF after chunk size");
-        };
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .with_context(|| format!("invalid chunk size '{size_hex}'"))?;
-        if size == 0 {
-            return Ok(out);
-        }
-        ensure!(
-            after_size.len() >= size + 2,
-            "truncated chunked body: need {} bytes, have {}",
-            size + 2,
-            after_size.len()
-        );
-        out.push_str(&after_size[..size]);
-        ensure!(
-            &after_size[size..size + 2] == "\r\n",
-            "missing CRLF after chunk payload"
-        );
-        rest = &after_size[size + 2..];
-    }
-}
-
-fn http_request(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> Result<HttpResponse> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .with_context(|| format!("connect TCP {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(b) = body {
-        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
-    }
-    req.push_str("\r\n");
-    if let Some(b) = body {
-        req.push_str(b);
-    }
-
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let text = String::from_utf8(raw).context("HTTP response is not UTF-8")?;
-    let Some((head, body_raw)) = text.split_once("\r\n\r\n") else {
-        bail!("malformed HTTP response (missing header/body separator): {text}");
-    };
-
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| anyhow!("missing status line"))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow!("missing status code in '{status_line}'"))?
-        .parse()
-        .with_context(|| format!("parse status code in '{status_line}'"))?;
-
-    let mut parsed_headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-
-    let is_chunked = parsed_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    });
-    let body = if is_chunked {
-        decode_chunked_body(body_raw)?
-    } else {
-        body_raw.to_string()
-    };
-
-    Ok(HttpResponse {
-        status,
-        headers: parsed_headers,
-        body,
-    })
-}
-
-fn http_read_first_sse_data(
-    addr: SocketAddr,
-    path: &str,
-    headers: &[(&str, &str)],
-    timeout: Duration,
-) -> Result<(u16, String, String)> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow!("missing SSE status code: {status_line}"))?
-        .parse()?;
-
-    let mut content_type = String::new();
-    let mut is_chunked = false;
-    loop {
-        let mut hline = String::new();
-        reader.read_line(&mut hline)?;
-        let trimmed = hline.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-type") {
-                content_type = v.trim().to_string();
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for SSE data frame"
-        );
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        ensure!(n > 0, "SSE stream closed before emitting a data frame");
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if is_chunked && !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        if let Some(payload) = trimmed.strip_prefix("data:") {
-            let data = payload.trim();
-            if !data.is_empty() {
-                return Ok((status, content_type, data.to_string()));
-            }
-        }
-    }
-}
-
-/// Validate that Prometheus / OpenMetrics text exposition parses cleanly,
-/// contains all expected families, and has monotonic cumulative histogram
-/// buckets ending in `le="+Inf"`.
-fn validate_openmetrics_text(text: &str, required_families: &[&str]) -> Result<()> {
-    for fam in required_families {
-        let type_hdr = format!("# TYPE {fam} ");
-        ensure!(
-            text.contains(&type_hdr),
-            "missing OpenMetrics TYPE header for '{fam}'"
-        );
-    }
-
-    // Track monotonic cumulative histogram bucket values per `(metric, label_prefix)`.
-    let mut prev_bucket: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    for line in text.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((metric_and_labels, val_str)) = line.rsplit_once(' ') {
-            if metric_and_labels.contains("_bucket{") {
-                let count: u64 = val_str
-                    .parse()
-                    .with_context(|| format!("invalid histogram bucket count in line: {line}"))?;
-                let key = strip_le_label(metric_and_labels);
-                if let Some(&prev) = prev_bucket.get(&key) {
-                    ensure!(
-                        count >= prev,
-                        "non-monotonic cumulative histogram bucket for {key}: {count} < {prev}"
-                    );
-                }
-                prev_bucket.insert(key, count);
-            } else {
-                let _: f64 = val_str
-                    .parse()
-                    .with_context(|| format!("invalid metric numeric value in line: {line}"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn strip_le_label(metric_and_labels: &str) -> String {
-    if let Some(idx) = metric_and_labels.find(",le=\"") {
-        metric_and_labels[..idx].to_string()
-    } else {
-        metric_and_labels.to_string()
-    }
-}
+// ---- System Group Helper ---------------------------------------------------
 
 fn ensure_system_group(name: &str) -> Result<u32> {
     if let Some(gid) = lookup_group_gid(name) {
@@ -850,141 +608,9 @@ fn ensure_system_group(name: &str) -> Result<u32> {
         .ok_or_else(|| anyhow!("system group '{name}' does not exist and could not be created"))
 }
 
-fn reserve_free_loopback_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
-}
-
 // ============================================================================
 // Non-Root Unit Tests (executed by `cargo test --workspace`)
 // ============================================================================
-
-#[test]
-fn doc2_http_and_sse_client_helpers_roundtrip() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let server = std::thread::spawn(move || {
-        // 1. Chunked 200 JSON response
-        {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = s1.read(&mut req_buf).unwrap();
-            let chunk_payload = r#"{"live":[],"stopped":[]}"#;
-            let resp1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-                chunk_payload.len(),
-                chunk_payload
-            );
-            s1.write_all(resp1.as_bytes()).unwrap();
-        }
-
-        // 2. 403 Forbidden JSON error
-        {
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = s2.read(&mut req_buf).unwrap();
-            let err_body = r#"{"error":"permission_denied","message":"read-only peer"}"#;
-            let resp2 = format!(
-                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                err_body.len(),
-                err_body
-            );
-            s2.write_all(resp2.as_bytes()).unwrap();
-        }
-
-        // 3. SSE text/event-stream response
-        {
-            let (mut s3, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = s3.read(&mut req_buf).unwrap();
-            let sse = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "\r\n",
-                ": keep-alive\n\n",
-                "data: {\"pool_guid\":\"abcd\",\"frame\":\"lagged\",\"skipped_events\":0}\n\n"
-            );
-            s3.write_all(sse.as_bytes()).unwrap();
-        }
-    });
-
-    let r1 = http_request(
-        addr,
-        "GET",
-        "/api/v1/pools",
-        &[("Authorization", "Bearer tok")],
-        None,
-    )
-    .unwrap();
-    assert_eq!(r1.status, 200);
-    assert_eq!(r1.header("content-type"), Some("application/json"));
-    assert_eq!(r1.body, r#"{"live":[],"stopped":[]}"#);
-
-    let r2 = http_request(
-        addr,
-        "POST",
-        "/api/v1/execute",
-        &[
-            ("Authorization", "Bearer tok"),
-            ("Content-Type", "application/json"),
-        ],
-        Some(r#"{"plan_token":"x"}"#),
-    )
-    .unwrap();
-    assert_eq!(r2.status, 403);
-    assert!(r2.body.contains("permission_denied"));
-
-    let (sse_status, sse_ct, sse_data) = http_read_first_sse_data(
-        addr,
-        "/api/v1/stream",
-        &[("Authorization", "Bearer tok")],
-        Duration::from_secs(3),
-    )
-    .unwrap();
-    assert_eq!(sse_status, 200);
-    assert!(sse_ct.contains("text/event-stream"));
-    let parsed: serde_json::Value = serde_json::from_str(&sse_data).unwrap();
-    assert_eq!(parsed["frame"], "lagged");
-
-    server.join().unwrap();
-}
-
-#[test]
-fn doc2_openmetrics_text_parser_validates_families_and_histogram_monotonicity() {
-    let valid_metrics = concat!(
-        "# HELP ferraid_pool_info Static pool metadata.\n",
-        "# TYPE ferraid_pool_info gauge\n",
-        "ferraid_pool_info{pool=\"tank\",guid=\"aa\",scheme=\"native_xor\",meta_mode=\"parity_meta\"} 1\n",
-        "# TYPE ferraid_disk_health gauge\n",
-        "ferraid_disk_health{pool=\"tank\",disk=\"d0\",role=\"data\",slot=\"\",health=\"healthy\"} 1\n",
-        "# TYPE ferraid_disk_io_latency_microseconds histogram\n",
-        "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"} 1\n",
-        "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"4\"} 3\n",
-        "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"+Inf\"} 5\n",
-        "ferraid_disk_io_latency_microseconds_sum{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\"} 120\n",
-        "ferraid_disk_io_latency_microseconds_count{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\"} 5\n",
-    );
-    validate_openmetrics_text(
-        valid_metrics,
-        &[
-            "ferraid_pool_info",
-            "ferraid_disk_health",
-            "ferraid_disk_io_latency_microseconds",
-        ],
-    )
-    .unwrap();
-
-    // Non-monotonic cumulative buckets must be rejected.
-    let broken_hist = concat!(
-        "# TYPE ferraid_disk_io_latency_microseconds histogram\n",
-        "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"2\"} 4\n",
-        "ferraid_disk_io_latency_microseconds_bucket{pool=\"tank\",disk=\"d0\",class=\"data\",op=\"read\",le=\"4\"} 2\n",
-    );
-    assert!(
-        validate_openmetrics_text(broken_hist, &["ferraid_disk_io_latency_microseconds"]).is_err()
-    );
-}
 
 #[test]
 fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
@@ -1001,7 +627,7 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
     let found = find_workspace_binary_with(
         Some(env_bin.as_os_str()),
         None,
-        "ferraidd",
+        "ferraid-cli",
         "ferraid",
         "FERRAID_BIN",
     )
@@ -1014,9 +640,14 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
     let deps_bin = deps_profile.join("ferraid");
     make_exec(&deps_exe);
     make_exec(&deps_bin);
-    let found =
-        find_workspace_binary_with(None, Some(&deps_exe), "ferraidd", "ferraid", "FERRAID_BIN")
-            .unwrap();
+    let found = find_workspace_binary_with(
+        None,
+        Some(&deps_exe),
+        "ferraid-cli",
+        "ferraid",
+        "FERRAID_BIN",
+    )
+    .unwrap();
     assert_eq!(found, deps_bin);
 
     // 3. Cargo 1.100.1+ `target/debug/build/ferraid-test/<hash>/out/<exe>` with hardlink in `<hash>/`.
@@ -1024,15 +655,15 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
         .path()
         .join("new_hardlink/target/debug/build/ferraid-test/abc123");
     let out_exe = out_hash.join("out/doc2_conformance");
-    let out_bin = out_hash.join("ferraid-web");
+    let out_bin = out_hash.join("ferraid");
     make_exec(&out_exe);
     make_exec(&out_bin);
     let found = find_workspace_binary_with(
         None,
         Some(&out_exe),
-        "ferraid-web",
-        "ferraid-web",
-        "FERRAID_WEB_BIN",
+        "ferraid-cli",
+        "ferraid",
+        "FERRAID_BIN",
     )
     .unwrap();
     assert_eq!(found, out_bin);
@@ -1043,9 +674,14 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
     let walk_bin = walk_profile.join("ferraid");
     make_exec(&walk_exe);
     make_exec(&walk_bin);
-    let found =
-        find_workspace_binary_with(None, Some(&walk_exe), "ferraidd", "ferraid", "FERRAID_BIN")
-            .unwrap();
+    let found = find_workspace_binary_with(
+        None,
+        Some(&walk_exe),
+        "ferraid-cli",
+        "ferraid",
+        "FERRAID_BIN",
+    )
+    .unwrap();
     assert_eq!(found, walk_bin);
 }
 
@@ -1692,169 +1328,5 @@ fn conformance_systemd_unit() -> Result<()> {
     );
 
     run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
-    Ok(())
-}
-
-/// Doc 2 §8.3 #6: `ferraid-web` running as `ferraid-mon` serves `/api/v1/pools`,
-/// `/api/v1/stream`, and `/metrics`, while `POST /api/v1/execute` fails with
-/// HTTP `403` (enforced by kernel `SO_PEERCRED` in the pool worker).
-#[test]
-#[ignore]
-fn conformance_web_readonly() -> Result<()> {
-    let mon_gid = ensure_system_group(MON_GROUP_NAME)?;
-    let web_bin = find_ferraid_web_binary()?;
-
-    let fx = Doc2PoolFixture::create("webro", 2, 1, SMALL_DISK_BYTES)?;
-    let guid = fx.find_pool_guid()?;
-    // Declared before `worker` so on early exit/panic `worker` drops (kills
-    // the daemon) first and then `_quiesced_cleanup` deletes any quiesced
-    // `/dev/ublkb*` devices before `fx` tears down `run_dir`/loops.
-    let _quiesced_cleanup = QuiescedCleanupGuard {
-        run_dir: fx.run_dir.clone(),
-    };
-    let mut worker = fx.spawn_foreground()?;
-    fx.wait_ready(&guid, Duration::from_secs(30))?;
-
-    let port = reserve_free_loopback_port()?;
-    let listen_addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
-    let token = "conformance-readonly-bearer-token";
-
-    // Launch `ferraid-web` strictly unprivileged as `nobody:ferraid-mon` (Ring 1 only).
-    let mut web_cmd = Command::new(&web_bin);
-    web_cmd
-        .args([
-            "--listen",
-            &listen_addr.to_string(),
-            "--run-dir",
-            &fx.run_dir.display().to_string(),
-            "--var-dir",
-            &fx.var_dir.display().to_string(),
-            "--token",
-            token,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // Safety: `pre_exec` calls only async-signal-safe `setgroups`, `setgid`, `setuid`.
-    unsafe {
-        web_cmd.pre_exec(move || {
-            let gids = [mon_gid];
-            if libc::setgroups(gids.len(), gids.as_ptr()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::setgid(mon_gid) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::setuid(NOBODY_UID) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let _web_guard = ChildGuard::new(
-        web_cmd.spawn().context("spawn unprivileged ferraid-web")?,
-        "ferraid-web-ro",
-    );
-
-    let auth_hdr = format!("Bearer {token}");
-    let auth_headers = [("Authorization", auth_hdr.as_str())];
-
-    // 1. Poll `GET /api/v1/pools` until the live pool is connected.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Ok(resp) = http_request(listen_addr, "GET", "/api/v1/pools", &auth_headers, None)
-            && resp.status == 200
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp.body)
-            && val["live"].as_array().is_some_and(|arr| {
-                arr.iter()
-                    .any(|p| p["pool_guid"] == guid && p["connected"] == true)
-            })
-        {
-            break;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for ferraid-web to discover live pool {guid}"
-        );
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    // 2. `GET /api/v1/stream` serves live SSE StreamFrames.
-    let (sse_status, sse_ct, sse_data) = http_read_first_sse_data(
-        listen_addr,
-        &format!("/api/v1/stream?pool={guid}"),
-        &auth_headers,
-        Duration::from_secs(10),
-    )?;
-    ensure!(sse_status == 200, "expected SSE 200, got {sse_status}");
-    ensure!(
-        sse_ct.contains("text/event-stream"),
-        "expected text/event-stream, got {sse_ct}"
-    );
-    let sse_json: serde_json::Value = serde_json::from_str(&sse_data)?;
-    ensure!(
-        sse_json["pool_guid"] == guid,
-        "unexpected SSE payload: {sse_json}"
-    );
-
-    // 3. `GET /metrics` serves valid OpenMetrics covering core pool/disk families.
-    let metrics_resp = http_request(listen_addr, "GET", "/metrics", &auth_headers, None)?;
-    ensure!(metrics_resp.status == 200, "expected /metrics 200");
-    ensure!(
-        metrics_resp
-            .header("content-type")
-            .is_some_and(|ct| ct.contains("text/plain")),
-        "unexpected /metrics Content-Type: {:?}",
-        metrics_resp.header("content-type")
-    );
-    validate_openmetrics_text(
-        &metrics_resp.body,
-        &[
-            "ferraid_pool_info",
-            "ferraid_pool_state",
-            "ferraid_disk_health",
-            "ferraid_disk_io_ops_total",
-            "ferraid_disk_io_latency_microseconds",
-            "ferraid_vdev_guest_latency_microseconds",
-        ],
-    )?;
-
-    // 4. `POST /api/v1/execute` MUST fail with HTTP 403 (`permission_denied`)
-    //    because `ferraid-web` runs as `ferraid-mon` (Ring-1 read-only).
-    let exec_body = serde_json::json!({
-        "target_pool": guid,
-        "plan_token": "0000000000000000000000000000000000000000000000000000000000000000",
-        "confirm": {}
-    })
-    .to_string();
-    let exec_resp = http_request(
-        listen_addr,
-        "POST",
-        "/api/v1/execute",
-        &[
-            ("Authorization", auth_hdr.as_str()),
-            ("Content-Type", "application/json"),
-        ],
-        Some(&exec_body),
-    )?;
-    ensure!(
-        exec_resp.status == 403,
-        "expected HTTP 403 for ferraid-mon POST /api/v1/execute, got {} body={}",
-        exec_resp.status,
-        exec_resp.body
-    );
-    let err_json: serde_json::Value = serde_json::from_str(&exec_resp.body)?;
-    ensure!(
-        err_json["error"] == "permission_denied",
-        "expected kernel SO_PEERCRED permission_denied, got {err_json}"
-    );
-
-    run_cmd_ok(
-        fx.cmd()
-            .args(["down", &fx.pool_name, "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let _ = worker.wait_exit(Duration::from_secs(30))?;
     Ok(())
 }

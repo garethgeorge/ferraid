@@ -1,0 +1,2256 @@
+//! Operator-facing rendering: semantic 16-color ANSI styling with strict
+//! `NO_COLOR` / `--color=never` / `--plain` / non-TTY ASCII fallback, modern
+//! one-shot `status` view, multi-pool `POOLS` table, `ActionPlan` preview,
+//! busy-mount refusal table, event lines, and `--watch --plain` single-line
+//! metrics stream (Design 02 §7.2–§7.4).
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Instant;
+
+use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
+use ferraid_proto::rpc::{
+    ActionPlan, ArrayEvent, EventKind, FailureReason, MetricsTick, PlanImpact, Severity,
+    StatusInfo, VdevMount,
+};
+use ferraid_proto::status::{
+    ArrayState, ArrayStatus, MetadataStatus, OpProgress, PoolWarning, RebuildSummary,
+    RecoverySummary, ScrubSummary, VerifySummary,
+};
+use ferraid_proto::telemetry::DiskLiveRates;
+
+use ferraid_engine::storage::discovery::PoolLocality;
+
+// ---- Color & ASCII fallback discipline (Design 02 §7.3) --------------------
+
+/// CLI `--color` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Resolved terminal rendering capabilities.
+///
+/// Honors `NO_COLOR` (no-color.org), `--color=never`, `--plain`, and automatic
+/// `!isatty(1)`. When color/Unicode are disabled, zero ANSI escape sequences
+/// are emitted and Unicode box/badge glyphs degrade cleanly to ASCII.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderStyle {
+    pub color: bool,
+    pub unicode: bool,
+}
+
+impl RenderStyle {
+    pub const PLAIN: Self = Self {
+        color: false,
+        unicode: false,
+    };
+
+    pub const FANCY: Self = Self {
+        color: true,
+        unicode: true,
+    };
+
+    /// Resolve style from CLI flags and current stdout TTY + `$NO_COLOR`.
+    pub fn resolve(mode: ColorMode, plain: bool) -> Self {
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self::resolve_with(mode, plain, stdout_is_tty(), no_color)
+    }
+
+    /// Pure deterministic resolver for unit tests.
+    pub fn resolve_with(mode: ColorMode, plain: bool, is_tty: bool, no_color: bool) -> Self {
+        if plain {
+            return Self::PLAIN;
+        }
+        let enable = match mode {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => is_tty && !no_color,
+        };
+        Self {
+            color: enable,
+            unicode: enable,
+        }
+    }
+
+    fn wrap(self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub fn green(self, text: &str) -> String {
+        self.wrap("32", text)
+    }
+
+    pub fn amber(self, text: &str) -> String {
+        self.wrap("33", text)
+    }
+
+    pub fn cyan(self, text: &str) -> String {
+        self.wrap("36", text)
+    }
+
+    pub fn red(self, text: &str) -> String {
+        self.wrap("31", text)
+    }
+
+    pub fn bold(self, text: &str) -> String {
+        self.wrap("1", text)
+    }
+
+    pub fn dim(self, text: &str) -> String {
+        self.wrap("2", text)
+    }
+
+    pub fn badge_ok(self) -> String {
+        let g = if self.unicode { "●" } else { "[OK]" };
+        self.green(g)
+    }
+
+    pub fn badge_warn(self) -> String {
+        let g = if self.unicode { "▲" } else { "[WARN]" };
+        self.amber(g)
+    }
+
+    pub fn badge_run(self) -> String {
+        let g = if self.unicode { "↻" } else { "[RUN]" };
+        self.cyan(g)
+    }
+
+    pub fn badge_fail(self) -> String {
+        let g = if self.unicode { "✖" } else { "[FAIL]" };
+        self.red(g)
+    }
+
+    pub fn dash(self) -> &'static str {
+        if self.unicode { "—" } else { "-" }
+    }
+}
+
+pub fn stdout_is_tty() -> bool {
+    // Safety: fd 1 is always valid for the life of the process.
+    unsafe { libc::isatty(1) == 1 }
+}
+
+/// Count visible characters ignoring ANSI CSI SGR escape sequences (`\x1b[...m`).
+pub fn visible_len(s: &str) -> usize {
+    let mut chars = s.chars().peekable();
+    let mut n = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc in chars.by_ref() {
+                if ('@'..='~').contains(&esc) {
+                    break;
+                }
+            }
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Strip ANSI CSI escape sequences from a string (useful in tests & piping).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc in chars.by_ref() {
+                if ('@'..='~').contains(&esc) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+// ---- Enum display helpers --------------------------------------------------
+
+pub fn metadata_mode_str(mode: MetadataMode) -> &'static str {
+    match mode {
+        MetadataMode::TailAll => "tail-all",
+        MetadataMode::ParityMeta => "parity-meta",
+        MetadataMode::OffArray => "off-array",
+    }
+}
+
+pub fn parity_scheme_str(scheme: ParityScheme) -> &'static str {
+    match scheme {
+        ParityScheme::Native => "native",
+        ParityScheme::NonraidPq => "nonraid-pq",
+    }
+}
+
+pub fn scheme_with_parity(scheme: ParityScheme, parity_count: usize) -> &'static str {
+    match scheme {
+        ParityScheme::Native if parity_count >= 2 => "native-rs",
+        ParityScheme::Native => "native-xor",
+        ParityScheme::NonraidPq => "nonraid-pq GF(2^8)",
+    }
+}
+
+pub fn pool_locality_str(locality: PoolLocality) -> &'static str {
+    match locality {
+        PoolLocality::Local => "local",
+        PoolLocality::Foreign => "FOREIGN (not imported)",
+    }
+}
+
+pub fn short_guid_ellipsis(guid: Guid) -> String {
+    let hex = guid.to_hex();
+    if hex.len() >= 8 {
+        format!("{}...{}", &hex[..4], &hex[hex.len() - 4..])
+    } else {
+        hex
+    }
+}
+
+// ---- Humanized units -------------------------------------------------------
+
+/// `1536 → "1.5 KiB"`; whole bytes below 1 KiB.
+pub fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// `4200 → "4.2s"`, scaling through ms/s/min/h/d.
+pub fn human_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let s = ms as f64 / 1000.0;
+    if s < 60.0 {
+        return format!("{s:.1}s");
+    }
+    let m = (s / 60.0) as u64;
+    if m < 60 {
+        return format!("{m}m{:02}s", (s as u64) % 60);
+    }
+    let h = m / 60;
+    if h < 48 {
+        return format!("{h}h{:02}m", m % 60);
+    }
+    format!("{}d{}h", h / 24, h % 24)
+}
+
+/// Throughput over a wall-clock interval, e.g. `"121.9 MiB/s"`.
+pub fn human_rate(bytes: u64, ms: u64) -> String {
+    format!("{}/s", human_bytes(bytes.saturating_mul(1000) / ms.max(1)))
+}
+
+/// Format bytes/sec as decimal MiB/s (`"26.0"`).
+pub fn bps_to_mib_str(bps: u64) -> String {
+    format!("{:.1}", bps as f64 / (1024.0 * 1024.0))
+}
+
+/// Format microseconds as milliseconds (`"1.4"` or `"—"`/`"-"`).
+pub fn opt_us_to_ms(us: Option<u64>, style: RenderStyle) -> String {
+    match us {
+        Some(v) => format!("{:.1}", v as f64 / 1000.0),
+        None => style.dash().to_string(),
+    }
+}
+
+/// Compact counts: `1234 → "1.2K"`, `56_000_000 → "56.0M"`; sub-1000 plain.
+pub fn human_count(n: u64) -> String {
+    const UNITS: [&str; 4] = ["K", "M", "G", "T"];
+    if n < 1000 {
+        return n.to_string();
+    }
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() {
+        v /= 1000.0;
+        u += 1;
+    }
+    format!("{v:.1}{}", UNITS[u - 1])
+}
+
+// ---- ANSI-aware aligned table ----------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Right,
+}
+
+pub struct Table {
+    aligns: Vec<Align>,
+    rows: Vec<Vec<String>>,
+    with_rule: bool,
+    style: RenderStyle,
+}
+
+impl Table {
+    pub fn new(header: &[&str], aligns: &[Align]) -> Self {
+        Self::styled(header, aligns, RenderStyle::PLAIN, false)
+    }
+
+    pub fn styled(header: &[&str], aligns: &[Align], style: RenderStyle, with_rule: bool) -> Self {
+        let mut t = Self {
+            aligns: (0..header.len())
+                .map(|i| aligns.get(i).copied().unwrap_or(Align::Left))
+                .collect(),
+            rows: Vec::new(),
+            with_rule,
+            style,
+        };
+        t.row(header.iter().map(|s| s.to_string()).collect());
+        t
+    }
+
+    pub fn row(&mut self, cells: Vec<String>) {
+        self.rows.push(cells);
+    }
+
+    pub fn write_to(&self, out: &mut String) {
+        let cols = self.aligns.len();
+        let mut widths = vec![0usize; cols];
+        for row in &self.rows {
+            for (i, c) in row.iter().enumerate().take(cols) {
+                widths[i] = widths[i].max(visible_len(c));
+            }
+        }
+
+        for (r_idx, row) in self.rows.iter().enumerate() {
+            let mut line = String::from("  ");
+            for (i, c) in row.iter().enumerate() {
+                let target_w = widths.get(i).copied().unwrap_or(0);
+                let vis = visible_len(c);
+                let pad = target_w.saturating_sub(vis);
+                match self.aligns.get(i) {
+                    Some(Align::Right) => {
+                        for _ in 0..pad {
+                            line.push(' ');
+                        }
+                        line.push_str(c);
+                    }
+                    _ => {
+                        line.push_str(c);
+                        if i + 1 < row.len() {
+                            for _ in 0..pad {
+                                line.push(' ');
+                            }
+                        }
+                    }
+                }
+                if i + 1 < row.len() {
+                    line.push_str("  ");
+                }
+            }
+            let _ = writeln!(out, "{}", line.trim_end());
+
+            if r_idx == 0 && self.with_rule {
+                let ch = if self.style.unicode { '─' } else { '-' };
+                let mut rule = String::from("  ");
+                for (i, &w) in widths.iter().enumerate() {
+                    let seg: String = std::iter::repeat_n(ch, w.max(2)).collect();
+                    rule.push_str(&self.style.dim(&seg));
+                    if i + 1 < widths.len() {
+                        rule.push_str("  ");
+                    }
+                }
+                let _ = writeln!(out, "{}", rule.trim_end());
+            }
+        }
+    }
+}
+
+// ---- Progress bars ---------------------------------------------------------
+
+/// Fixed-width progress bar: fractional Unicode blocks (`████████▓░░░░░`) when
+/// `style.unicode` is true, or plain ASCII `[####....]` otherwise.
+pub fn progress_bar(pct: u8, width: usize, style: RenderStyle) -> String {
+    let pct = pct.min(100) as usize;
+    if style.unicode {
+        let full = (pct * width) / 100;
+        let rem = (pct * width) % 100;
+        let mut s = String::with_capacity(width * 3);
+        for i in 0..width {
+            if i < full {
+                s.push('█');
+            } else if i == full && rem >= 50 {
+                s.push('▓');
+            } else {
+                s.push('░');
+            }
+        }
+        style.cyan(&s)
+    } else {
+        let filled = (pct * width) / 100;
+        let mut s = String::with_capacity(width + 2);
+        s.push('[');
+        for i in 0..width {
+            s.push(if i < filled { '#' } else { '.' });
+        }
+        s.push(']');
+        s
+    }
+}
+
+#[cfg(test)]
+fn bar(pct: u8) -> String {
+    progress_bar(pct, 22, RenderStyle::PLAIN)
+}
+
+/// Smoothed throughput from the last few `(Instant, units)` samples.
+pub(crate) struct RateEstimator {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl RateEstimator {
+    const WINDOW: usize = 8;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, units: u64) {
+        self.samples.push_back((Instant::now(), units));
+        while self.samples.len() > Self::WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    pub(crate) fn per_sec(&self) -> Option<f64> {
+        let (t0, u0) = self.samples.front()?;
+        let (t1, u1) = self.samples.back()?;
+        let dt = t1.duration_since(*t0).as_secs_f64();
+        if dt < 0.5 || u1 <= u0 {
+            return None;
+        }
+        Some((u1 - u0) as f64 / dt)
+    }
+
+    pub(crate) fn eta_ms(&self, remaining_units: u64) -> Option<u64> {
+        let rate = self.per_sec()?;
+        Some(((remaining_units as f64 / rate) * 1000.0) as u64)
+    }
+}
+
+/// One live progress line for a watch loop (`\r` in-place on a TTY, plain
+/// newline-delimited updates when piped).
+pub(crate) struct ProgressReporter {
+    label: &'static str,
+    unit_bytes: u64,
+    tty: bool,
+    rate: RateEstimator,
+    wrote_line: bool,
+}
+
+impl ProgressReporter {
+    pub(crate) fn new(label: &'static str, unit_bytes: u64) -> Self {
+        Self {
+            label,
+            unit_bytes,
+            tty: stdout_is_tty(),
+            rate: RateEstimator::new(),
+            wrote_line: false,
+        }
+    }
+
+    pub(crate) fn update(&mut self, p: Progress) {
+        self.rate.observe(p.cursor);
+        let mut tail = String::new();
+        if let Some(ups) = self.rate.per_sec() {
+            if self.unit_bytes > 0 {
+                tail.push_str(&format!(
+                    "   {}",
+                    human_rate((ups * self.unit_bytes as f64) as u64, 1000)
+                ));
+            } else {
+                tail.push_str(&format!("   {ups:.0}/s"));
+            }
+            if let Some(eta) = self.rate.eta_ms(p.total.saturating_sub(p.cursor)) {
+                tail.push_str(&format!("   ETA {}", human_duration_ms(eta)));
+            }
+        }
+        if self.tty {
+            use std::io::Write;
+            let style = RenderStyle::resolve(ColorMode::Auto, false);
+            print!(
+                "\r\x1b[K{} {:>3}% {} {}/{} {}{}",
+                self.label,
+                p.pct(),
+                progress_bar(p.pct(), 22, style),
+                p.cursor,
+                p.total,
+                p.unit.name(),
+                tail
+            );
+            let _ = std::io::stdout().flush();
+            self.wrote_line = true;
+        } else {
+            println!(
+                "{}: {}/{} {} ({}%){}",
+                self.label,
+                p.cursor,
+                p.total,
+                p.unit.name(),
+                p.pct(),
+                tail
+            );
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if self.tty && self.wrote_line {
+            println!();
+        }
+    }
+}
+
+// ---- Exit-code classification (Design 02 §7.2) -----------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusOutcome {
+    Healthy,
+    NeedsAttention,
+}
+
+impl StatusOutcome {
+    pub fn code(self) -> u8 {
+        match self {
+            StatusOutcome::Healthy => 0,
+            StatusOutcome::NeedsAttention => 2,
+        }
+    }
+}
+
+/// Whether an [`ArrayStatus`] warrants exit code `2` (Design 02 §7.2):
+/// non-healthy state, any config-`failed` member, accumulated IO errors
+/// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
+/// `last_idle_clear.error`, `unrecoverable_granules > 0`, failed last job,
+/// verify mismatches, or any active [`PoolWarning`].
+pub fn needs_attention(st: &ArrayStatus) -> bool {
+    st.state != ArrayState::Healthy
+        || st.intent_degraded
+        || !st.intent_degraded_members.is_empty()
+        || !st.warnings.is_empty()
+        || st.members.iter().any(|m| m.state == MemberState::Failed)
+        || st.stats.read_errors + st.stats.write_errors + st.stats.intent_errors > 0
+        || st.last_rebuild.as_ref().is_some_and(|r| r.error.is_some())
+        || st.last_scrub.as_ref().is_some_and(|s| s.error.is_some())
+        || st
+            .last_verify
+            .as_ref()
+            .is_some_and(|v| v.error.is_some() || v.report.mismatched_granules > 0)
+        || st
+            .last_recovery
+            .as_ref()
+            .is_some_and(|r| r.error.is_some() || r.report.unrecoverable_granules > 0)
+        || st
+            .last_idle_clear
+            .as_ref()
+            .is_some_and(|c| c.error.is_some())
+}
+
+/// Shared exit-code classification honored identically in human and `--json`
+/// `status` modes.
+pub fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
+    if needs_attention(st) {
+        StatusOutcome::NeedsAttention
+    } else {
+        StatusOutcome::Healthy
+    }
+}
+
+// ---- Event formatting ------------------------------------------------------
+
+pub fn format_event_kind(kind: &EventKind) -> String {
+    match kind {
+        EventKind::StateChanged { from, to } => {
+            format!("array state changed: {} -> {}", from.name(), to.name())
+        }
+        EventKind::DiskFailed {
+            disk,
+            reason,
+            error,
+        } => {
+            let reason_str = match reason {
+                FailureReason::IoError => "io_error",
+                FailureReason::AdminFail => "admin_fail",
+                FailureReason::AbsentOnBoot => "absent_on_boot",
+                FailureReason::ConfigFailed => "config_failed",
+            };
+            match error {
+                Some(e) => format!("{disk} failed ({reason_str}): {e}"),
+                None => format!("{disk} failed ({reason_str})"),
+            }
+        }
+        EventKind::FailurePersisted { disk, seqno } => {
+            format!("persisted failure of {disk} to config (seqno {seqno})")
+        }
+        EventKind::JobStarted { op } => format!("{} started", op.name()),
+        EventKind::JobPaused { op } => format!("{} paused", op.name()),
+        EventKind::JobResumed { op } => format!("{} resumed", op.name()),
+        EventKind::JobFinished { op, error, aborted } => match (error, *aborted) {
+            (Some(e), _) => format!("{} failed: {e}", op.name()),
+            (None, true) => format!("{} cancelled", op.name()),
+            (None, false) => format!("{} completed", op.name()),
+        },
+        EventKind::ScrubRepaired { granule } => {
+            format!("scrub repaired parity @ granule {granule}")
+        }
+        EventKind::VerifyMismatch { granule } => format!("verify mismatch @ granule {granule}"),
+        EventKind::IdleClearFailed { error } => format!("idle intent clear failed: {error}"),
+        EventKind::IntentDegraded { disk, detail } => {
+            format!("intent degraded on {disk}: {detail}")
+        }
+        EventKind::ConfigMirrorDegraded { detail } => format!("config mirror degraded: {detail}"),
+        EventKind::MountChanged { vdev, mounts } => {
+            if mounts.is_empty() {
+                format!("vdev {vdev} unmounted")
+            } else {
+                let mpts: Vec<&str> = mounts.iter().map(|m| m.mountpoint.as_str()).collect();
+                format!("vdev {vdev} mounted at {}", mpts.join(", "))
+            }
+        }
+        EventKind::WorkerRecovered { reattached_vdevs } => {
+            format!("worker recovered via UBLK_F_USER_RECOVERY ({reattached_vdevs} vdev(s))")
+        }
+    }
+}
+
+pub fn format_event_line(
+    ev: &ArrayEvent,
+    now_uptime_ms: Option<u64>,
+    style: RenderStyle,
+) -> String {
+    let time_col = match now_uptime_ms {
+        Some(now) if now >= ev.uptime_ms => {
+            format!(
+                "{} ago",
+                human_duration_ms(now.saturating_sub(ev.uptime_ms))
+            )
+        }
+        _ => format!("+{}", human_duration_ms(ev.uptime_ms)),
+    };
+    let sev_raw = match ev.severity {
+        Severity::Info => "[info] ",
+        Severity::Warn => "[warn] ",
+        Severity::Error => "[error]",
+    };
+    let sev = match ev.severity {
+        Severity::Info => style.cyan(sev_raw),
+        Severity::Warn => style.amber(sev_raw),
+        Severity::Error => style.red(sev_raw),
+    };
+    format!(
+        "  #{:<4} {:>10}  {}  {}",
+        ev.seq,
+        style.dim(&time_col),
+        sev,
+        format_event_kind(&ev.kind)
+    )
+}
+
+// ---- Modern one-shot status view (Design 02 §7.3 Mockups 1 & 2) ------------
+
+fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) -> String {
+    if r == 0 && w == 0 && i == 0 {
+        return "0".to_string();
+    }
+    let mut parts = Vec::new();
+    if r > 0 {
+        parts.push(format!("{r}R"));
+    }
+    if w > 0 {
+        parts.push(format!("{w}W"));
+    }
+    if i > 0 {
+        parts.push(format!("{i}I"));
+    }
+    style.red(&parts.join("/"))
+}
+
+fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: RenderStyle) {
+    let st = &info.status;
+    let data_cnt = st
+        .members
+        .iter()
+        .filter(|m| m.role == MemberRole::Data)
+        .count();
+    let parity_cnt = st.members.len().saturating_sub(data_cnt);
+    let scheme_label = scheme_with_parity(st.parity_scheme, parity_cnt);
+
+    let has_failed_member = st
+        .members
+        .iter()
+        .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent));
+    let (state_badge, state_text) = match st.state {
+        ArrayState::Healthy if !st.warnings.is_empty() => {
+            (style.badge_warn(), style.amber("healthy (warnings)"))
+        }
+        ArrayState::Healthy => (style.badge_ok(), style.green("healthy")),
+        ArrayState::Degraded => (style.badge_warn(), style.amber("degraded")),
+        ArrayState::Rebuilding if has_failed_member => {
+            (style.badge_run(), style.cyan("rebuilding (degraded)"))
+        }
+        ArrayState::Rebuilding => (style.badge_run(), style.cyan("rebuilding")),
+        ArrayState::Recovering => (style.badge_run(), style.cyan("recovering")),
+    };
+    let ro_tag = if st.read_only { " [READ-ONLY]" } else { "" };
+
+    let title_left = format!(
+        "POOL {}  {} {}{ro_tag}",
+        style.bold(&st.array_name),
+        state_badge,
+        state_text
+    );
+    let title_right = format!(
+        "{scheme_label} {data_cnt}D+{parity_cnt}P · up {} · seqno {}",
+        human_duration_ms(info.uptime_secs.saturating_mul(1000)),
+        st.config_seqno
+    );
+
+    let meta_desc = match &st.metadata {
+        MetadataStatus::ParityMeta { placement, copies } => {
+            let p_str = match placement.as_str() {
+                "tail_16m" => "tail 16 MiB",
+                "head_960k" => "head 960 KiB",
+                other => other,
+            };
+            format!("parity-meta ({p_str}, {copies} copies)")
+        }
+        MetadataStatus::OffArray {
+            meta_dir,
+            config_copies,
+            ..
+        } => {
+            format!("off-array ({meta_dir}, {config_copies} config copy/copies)")
+        }
+        MetadataStatus::LegacyTailAll { copies } => format!("tail-all ({copies} copies)"),
+    };
+
+    let dirty_bytes = st.dirty_regions.saturating_mul(st.region_size);
+    let intent_note = if st.intent_degraded {
+        format!(
+            " (intent: {} degraded on {})",
+            style.badge_warn(),
+            st.intent_degraded_members.join(", ")
+        )
+    } else {
+        String::new()
+    };
+
+    let line1 = format!(
+        "meta: {meta_desc}  dirty: {} regions ({}){intent_note}  worker: pid {}",
+        st.dirty_regions,
+        human_bytes(dirty_bytes),
+        info.pid
+    );
+
+    let idle_str = match &st.last_idle_clear {
+        Some(c) if c.error.is_some() => format!(
+            "{} err ({})",
+            style.badge_fail(),
+            c.error.as_deref().unwrap_or("")
+        ),
+        Some(c) => format!(
+            "{} ok ({} cleared, {})",
+            style.badge_ok(),
+            c.cleared_regions,
+            human_duration_ms(c.duration_ms)
+        ),
+        None => format!("{} ok", style.badge_ok()),
+    };
+    let verify_part = match &st.last_verify {
+        Some(v) if v.error.is_some() => format!("  verified: {} err", style.badge_fail()),
+        Some(v) if v.report.mismatched_granules > 0 => format!(
+            "  verified: {} {} mismatches",
+            style.badge_warn(),
+            v.report.mismatched_granules
+        ),
+        Some(v) => format!(
+            "  verified: {} ok (0 mismatches, {})",
+            style.badge_ok(),
+            human_duration_ms(v.duration_ms)
+        ),
+        None => String::new(),
+    };
+    let line2 = format!(
+        "idle-clear: {idle_str}{verify_part}  sock: {}",
+        style.dim(&socket.display().to_string())
+    );
+
+    let min_inner = 90usize;
+    let inner_w = min_inner
+        .max(visible_len(&title_left) + visible_len(&title_right) + 6)
+        .max(visible_len(&line1) + 2)
+        .max(visible_len(&line2) + 2);
+
+    if style.unicode {
+        let fill = inner_w.saturating_sub(visible_len(&title_left) + visible_len(&title_right) + 4);
+        let dashes: String = std::iter::repeat_n('─', fill.max(1)).collect();
+        let _ = writeln!(
+            out,
+            "╭─ {title_left} {} {title_right} ─╮",
+            style.dim(&dashes)
+        );
+        for body in [&line1, &line2] {
+            let pad = inner_w.saturating_sub(visible_len(body) + 1);
+            let _ = writeln!(out, "│ {body}{}│", " ".repeat(pad));
+        }
+        let bottom: String = std::iter::repeat_n('─', inner_w + 1).collect();
+        let _ = writeln!(out, "╰{bottom}╯");
+    } else {
+        let _ = writeln!(
+            out,
+            "POOL {}  {} {}{ro_tag}  |  {title_right}",
+            st.array_name,
+            if st.state == ArrayState::Healthy && st.warnings.is_empty() {
+                "[OK]"
+            } else if st.state == ArrayState::Degraded || !st.warnings.is_empty() {
+                "[WARN]"
+            } else {
+                "[RUN]"
+            },
+            st.state.name()
+        );
+        let _ = writeln!(
+            out,
+            "  guid: {}  {line1}",
+            crate::cli::guid_short(&st.array_guid.to_hex())
+        );
+        let _ = writeln!(out, "  {line2}");
+    }
+}
+
+fn write_op(
+    out: &mut String,
+    op: &OpProgress,
+    granule_size: u64,
+    region_size: u64,
+    style: RenderStyle,
+) {
+    let p = op.progress();
+    let unit_bytes = match p.unit {
+        OpUnit::Granules => granule_size,
+        OpUnit::Regions => region_size,
+    };
+    let done_b = p.cursor.saturating_mul(unit_bytes);
+    let total_b = p.total.saturating_mul(unit_bytes);
+    let mut tail = String::new();
+    if op.paused {
+        tail.push_str(&format!("  {}", style.amber("[PAUSED]")));
+    } else if op.rate.bytes_per_sec > 0 {
+        tail.push_str(&format!("  {}/s", human_bytes(op.rate.bytes_per_sec)));
+        if let Some(eta_ms) = op.rate.eta_ms {
+            tail.push_str(&format!("  ETA {}", human_duration_ms(eta_ms)));
+        }
+    } else if op.elapsed_ms > 500 && p.cursor > 0 {
+        tail.push_str(&format!("  {}", human_rate(done_b, op.elapsed_ms)));
+        let remaining = total_b.saturating_sub(done_b);
+        let eta_ms = (remaining as f64 / (done_b as f64 / op.elapsed_ms as f64)) as u64;
+        tail.push_str(&format!("  ETA {}", human_duration_ms(eta_ms)));
+    }
+    if let Some(repaired) = op.repaired_parity()
+        && repaired > 0
+    {
+        tail.push_str(&format!("  ({repaired} parity repaired)"));
+    }
+    if let Some(errs) = op.read_errors() {
+        tail.push_str(&format!("  ({errs} read errs)"));
+    }
+    if let Some(mm) = op.mismatched_granules()
+        && mm > 0
+    {
+        tail.push_str(&format!("  ({mm} mismatches)"));
+    }
+    let _ = writeln!(
+        out,
+        "  {} {:<8} {}  {:>3}%  {} / {}  elapsed {}{}",
+        style.badge_run(),
+        p.kind.name(),
+        progress_bar(p.pct(), 22, style),
+        p.pct(),
+        human_bytes(done_b),
+        human_bytes(total_b),
+        human_duration_ms(op.elapsed_ms),
+        tail
+    );
+}
+
+fn write_recovery_summary(out: &mut String, prefix: &str, r: &RecoverySummary) {
+    if let Some(e) = &r.error {
+        let _ = writeln!(
+            out,
+            "{prefix}recovery  FAILED after {} ({} of {} regions): {e}",
+            human_duration_ms(r.duration_ms),
+            r.report.progress.cursor,
+            r.report.progress.total
+        );
+    } else if r.report.was_clean {
+        let _ = writeln!(
+            out,
+            "{prefix}recovery  clean shutdown, nothing to sync (checked in {})",
+            human_duration_ms(r.duration_ms)
+        );
+    } else {
+        let unrec = if r.report.unrecoverable_granules > 0 {
+            format!(
+                ", {} UNRECOVERABLE granule(s)",
+                r.report.unrecoverable_granules
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{prefix}recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {}",
+            r.report.progress.cursor,
+            r.report.granules_rewritten,
+            human_duration_ms(r.duration_ms)
+        );
+    }
+}
+
+fn write_scrub_recent(out: &mut String, prefix: &str, s: &ScrubSummary) {
+    let p = s.report.progress;
+    if let Some(e) = &s.error {
+        let _ = writeln!(
+            out,
+            "{prefix}scrub     FAILED after {} ({} of {} granules checked): {e}",
+            human_duration_ms(s.duration_ms),
+            p.cursor,
+            p.total
+        );
+    } else {
+        let aborted = if s.report.aborted { " (aborted)" } else { "" };
+        let _ = writeln!(
+            out,
+            "{prefix}scrub     {} granules checked, {} parity repaired{aborted}, in {}",
+            human_count(p.total),
+            s.report.repaired_parity,
+            human_duration_ms(s.duration_ms)
+        );
+    }
+    write_scrub_repairs(out, &format!("{prefix}          "), s);
+}
+
+fn write_verify_recent(out: &mut String, prefix: &str, v: &VerifySummary) {
+    let p = v.report.progress;
+    if let Some(e) = &v.error {
+        let _ = writeln!(
+            out,
+            "{prefix}verify    FAILED after {} ({} of {} granules checked): {e}",
+            human_duration_ms(v.duration_ms),
+            p.cursor,
+            p.total
+        );
+    } else {
+        let aborted = if v.report.aborted { " (aborted)" } else { "" };
+        let _ = writeln!(
+            out,
+            "{prefix}verify    {} granules checked, {} clean, {} mismatches{aborted}, in {}",
+            human_count(p.total),
+            v.report.clean_granules,
+            v.report.mismatched_granules,
+            human_duration_ms(v.duration_ms)
+        );
+    }
+}
+
+fn write_scrub_repairs(out: &mut String, indent: &str, s: &ScrubSummary) {
+    if s.report.repairs.items.is_empty() {
+        return;
+    }
+    let idx: Vec<String> = s
+        .report
+        .repairs
+        .items
+        .iter()
+        .map(|g| g.to_string())
+        .collect();
+    let more = if s.report.repairs.dropped > 0 {
+        format!(" ... and {} more", s.report.repairs.dropped)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "{indent}repaired parity at granule(s) {}{more}",
+        idx.join(", ")
+    );
+}
+
+pub(crate) fn print_scrub_repairs(indent: &str, s: &ScrubSummary) {
+    let mut out = String::new();
+    write_scrub_repairs(&mut out, indent, s);
+    print!("{out}");
+}
+
+fn write_rebuild_recent(out: &mut String, prefix: &str, r: &RebuildSummary, granule_size: u64) {
+    let p = r.report.progress;
+    let bytes = r.bytes_rebuilt(granule_size);
+    match &r.error {
+        Some(e) => {
+            let _ = writeln!(
+                out,
+                "{prefix}rebuild   {} onto {} -- FAILED after {} ({} of {} granules): {e}",
+                r.disk,
+                r.dev_path,
+                human_duration_ms(r.duration_ms),
+                p.cursor,
+                p.total
+            );
+            let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
+        }
+        None => {
+            let errs = if r.report.read_errors > 0 {
+                format!(
+                    " ({} read errors reconstructed around)",
+                    r.report.read_errors
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "{prefix}rebuild   {} onto {} -- ok: {} in {} ({}){errs}",
+                r.disk,
+                r.dev_path,
+                human_bytes(bytes),
+                human_duration_ms(r.duration_ms),
+                human_rate(bytes, r.duration_ms)
+            );
+        }
+    }
+}
+
+/// Render the full Doc 2 §7.3 one-shot `status` view with explicit [`RenderStyle`].
+pub fn format_status_styled(
+    info: &StatusInfo,
+    socket: &Path,
+    style: RenderStyle,
+) -> (String, StatusOutcome) {
+    let mut out = String::new();
+    let st = &info.status;
+    let outcome = status_outcome(st);
+
+    // 1. POOL box header
+    format_pool_box(&mut out, info, socket, style);
+
+    // 2. WARNINGS section
+    if !st.warnings.is_empty() || st.config_redundancy_warning.is_some() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            style.amber(&format!("WARNINGS (exit code {})", outcome.code()))
+        );
+        for w in &st.warnings {
+            match w {
+                PoolWarning::SingleConfigCopy { parity_count } => {
+                    let _ = writeln!(
+                        out,
+                        "  {} single config copy: off-array metadata with P={parity_count} parity has only 1 config.json copy",
+                        style.badge_warn()
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    hint: configure backup mirror paths via --config-backup"
+                    );
+                }
+                PoolWarning::IntentDegraded { disk, detail } => {
+                    let _ = writeln!(
+                        out,
+                        "  {} intent degraded on {disk}: {detail}",
+                        style.badge_warn()
+                    );
+                }
+                PoolWarning::UnverifiedNonraidPool => {
+                    let _ = writeln!(
+                        out,
+                        "  {} unverified nonraid pool: run `ferraid nonraid verify {}` before R/W mount",
+                        style.badge_warn(),
+                        st.array_name
+                    );
+                }
+                PoolWarning::UserRecoveryUnavailable => {
+                    let _ = writeln!(
+                        out,
+                        "  {} UBLK_F_USER_RECOVERY unavailable on this kernel; worker crashes will drop mounted vdevs",
+                        style.badge_warn()
+                    );
+                }
+                PoolWarning::LegacyMetadataFormat => {
+                    let _ = writeln!(
+                        out,
+                        "  {} legacy tail-all v1 metadata layout (consider migrating to parity-meta)",
+                        style.badge_warn()
+                    );
+                }
+            }
+        }
+        if st.warnings.is_empty()
+            && let Some(ref warn) = st.config_redundancy_warning
+        {
+            let _ = writeln!(out, "  {} {warn}", style.badge_warn());
+        }
+    }
+
+    // 3. ARRAY IO (1s live)
+    let t = &info.array_totals;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", style.bold("ARRAY IO (1s live)"));
+    let _ = writeln!(
+        out,
+        "  guest     {:>5} R / {:>4} W IOPS   {:>6} R / {:>5} W MiB/s   lat p50/p99: {} / {} ms",
+        t.guest_read_iops,
+        t.guest_write_iops,
+        bps_to_mib_str(t.guest_read_bps),
+        bps_to_mib_str(t.guest_write_bps),
+        opt_us_to_ms(t.guest_p50_us, style),
+        opt_us_to_ms(t.guest_p99_us, style),
+    );
+    let amp_str = match t.write_amp_x100 {
+        Some(x100) => format!("   amp: {:.2}x", x100 as f64 / 100.0),
+        None => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "  physical  {:>5} R / {:>4} W IOPS   {:>6} R / {:>5} W MiB/s   lat p50/p99: {} / {} ms{amp_str}",
+        t.dev_read_iops,
+        t.dev_write_iops,
+        bps_to_mib_str(t.dev_read_bps),
+        bps_to_mib_str(t.dev_write_bps),
+        opt_us_to_ms(t.dev_p50_us, style),
+        opt_us_to_ms(t.dev_p99_us, style),
+    );
+    let _ = writeln!(
+        out,
+        "  intent    {:>5} W ops/s ({}/s)   errors: {} R / {} W / {} I",
+        t.intent_writes_per_sec,
+        human_bytes(t.intent_bps),
+        st.stats.read_errors,
+        st.stats.write_errors,
+        st.stats.intent_errors,
+    );
+
+    // 4. DISKS table (with SLOT + OFFSET for NonraidPq per Mockup 2)
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", style.bold("DISKS"));
+    let is_nonraid = st.parity_scheme == ParityScheme::NonraidPq;
+    let mut disk_table = if is_nonraid {
+        Table::styled(
+            &[
+                "SLOT",
+                "NAME",
+                "ROLE",
+                "HEALTH",
+                "OFFSET",
+                "SIZE",
+                "IOPS(R/W)",
+                "BW(R/W MiB/s)",
+                "p50/p99(ms)",
+                "INTENT",
+                "ERRS",
+                "DEVICE",
+            ],
+            &[
+                Align::Right,
+                Align::Left,
+                Align::Left,
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Left,
+            ],
+            style,
+            true,
+        )
+    } else {
+        Table::styled(
+            &[
+                "NAME",
+                "ROLE",
+                "HEALTH",
+                "SIZE",
+                "IOPS(R/W)",
+                "BW(R/W MiB/s)",
+                "p50/p99(ms)",
+                "INTENT",
+                "ERRS",
+                "DEVICE",
+            ],
+            &[
+                Align::Left,
+                Align::Left,
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Left,
+            ],
+            style,
+            true,
+        )
+    };
+
+    let mut error_notes: Vec<String> = Vec::new();
+    for (idx, m) in st.members.iter().enumerate() {
+        let os_snap = info.disk_os.get(idx);
+        let rates: DiskLiveRates = os_snap.map(|s| s.rates).unwrap_or_default();
+
+        let role_label = if is_nonraid && m.role == MemberRole::Parity {
+            match m.slot {
+                Some(0) => "parity-P",
+                Some(29) => "parity-Q",
+                _ => "parity",
+            }
+        } else {
+            crate::cli::role_str(m.role)
+        };
+
+        let mut health = match m.health {
+            DiskHealth::Healthy => format!("{} healthy", style.badge_ok()),
+            DiskHealth::Rebuilding => {
+                let pct = st
+                    .op(OpKind::Rebuild)
+                    .map(|op| format!(" {}%", op.progress().pct()))
+                    .unwrap_or_default();
+                format!(
+                    "{} {}",
+                    style.badge_run(),
+                    style.cyan(&format!("rebuilding{pct}"))
+                )
+            }
+            DiskHealth::Failed => {
+                let why = match m.failure_reason {
+                    Some(FailureReason::IoError) => " (eio)",
+                    Some(FailureReason::AdminFail) => " (admin)",
+                    Some(FailureReason::AbsentOnBoot) => " (absent)",
+                    Some(FailureReason::ConfigFailed) => " (cfg)",
+                    None => "",
+                };
+                format!(
+                    "{} {}",
+                    style.badge_fail(),
+                    style.red(&format!("failed{why}"))
+                )
+            }
+            DiskHealth::Absent => format!("{} {}", style.badge_fail(), style.red("absent")),
+        };
+        if m.state == MemberState::Failed
+            && !matches!(m.health, DiskHealth::Failed | DiskHealth::Absent)
+        {
+            health.push_str(" [config: failed]");
+        }
+
+        let size_col = if m.size_bytes == 0 {
+            style.dash().to_string()
+        } else {
+            human_bytes(m.size_bytes)
+        };
+        let iops_col = format!("{:>3} / {:>3}", rates.read_iops, rates.write_iops);
+        let bw_col = format!(
+            "{} / {}",
+            bps_to_mib_str(rates.read_bps),
+            bps_to_mib_str(rates.write_bps)
+        );
+        let p50 = rates.read_p50_us.or(rates.write_p50_us);
+        let p99 = match (rates.read_p99_us, rates.write_p99_us) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let lat_col = format!(
+            "{} / {}",
+            opt_us_to_ms(p50, style),
+            opt_us_to_ms(p99, style)
+        );
+        let intent_col = if m.role == MemberRole::Parity {
+            if st.intent_degraded_members.contains(&m.name) {
+                format!("{} err", style.badge_warn())
+            } else {
+                let iw = os_snap.map(|s| s.intent_writes_per_sec).unwrap_or(0);
+                format!("{iw}/s")
+            }
+        } else {
+            style.dash().to_string()
+        };
+        let errs_col = format_errs_compact(
+            m.metrics.read_errors,
+            m.metrics.write_errors,
+            m.metrics.intent_errors,
+            style,
+        );
+        let device = if m.dev_path.is_empty() {
+            "(no device)".to_string()
+        } else {
+            style.dim(&m.dev_path)
+        };
+
+        if is_nonraid {
+            let slot_str = m
+                .slot
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| style.dash().to_string());
+            let off_str = if m.io_offset == 0 {
+                "0".to_string()
+            } else {
+                human_bytes(m.io_offset)
+            };
+            disk_table.row(vec![
+                slot_str,
+                m.name.clone(),
+                role_label.to_string(),
+                health,
+                off_str,
+                size_col,
+                iops_col,
+                bw_col,
+                lat_col,
+                intent_col,
+                errs_col,
+                device,
+            ]);
+        } else {
+            disk_table.row(vec![
+                m.name.clone(),
+                role_label.to_string(),
+                health,
+                size_col,
+                iops_col,
+                bw_col,
+                lat_col,
+                intent_col,
+                errs_col,
+                device,
+            ]);
+        }
+
+        if let Some(err) = m.metrics.last_error {
+            let age = os_snap
+                .and_then(|s| s.last_error_age_ms)
+                .map(|ms| format!(", {} ago", human_duration_ms(ms)))
+                .unwrap_or_default();
+            let errno_s = err
+                .errno
+                .map(|e| format!("errno {e}"))
+                .unwrap_or_else(|| "dev error".into());
+            let branch = if style.unicode { "└─" } else { "`-" };
+            error_notes.push(format!(
+                "    {branch} {}: last error {:?} @ {} ({errno_s}{age})",
+                m.name,
+                err.op,
+                human_bytes(err.offset)
+            ));
+        }
+    }
+    disk_table.write_to(&mut out);
+    for note in error_notes {
+        let _ = writeln!(out, "{}", style.dim(&note));
+    }
+
+    // 5. VOLUMES table
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", style.bold("VOLUMES"));
+    if info.vdevs.is_empty() {
+        let _ = writeln!(out, "  (none published -- the array is still recovering)");
+    } else {
+        let mut vt = Table::styled(
+            &[
+                "NAME",
+                "UBLK",
+                "SYMLINK",
+                "GUEST p50/p99",
+                "MOUNT",
+                "FS",
+                "MODE",
+            ],
+            &[
+                Align::Left,
+                Align::Left,
+                Align::Left,
+                Align::Right,
+                Align::Left,
+                Align::Left,
+                Align::Left,
+            ],
+            style,
+            true,
+        );
+        for v in &info.vdevs {
+            let gp50 = v.guest_rates.read_p50_us.or(v.guest_rates.write_p50_us);
+            let gp99 = match (v.guest_rates.read_p99_us, v.guest_rates.write_p99_us) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let glat = format!(
+                "{} / {} ms",
+                opt_us_to_ms(gp50, style),
+                opt_us_to_ms(gp99, style)
+            );
+            let sym = v
+                .symlink_path
+                .clone()
+                .unwrap_or_else(|| style.dash().to_string());
+            if v.mounts.is_empty() {
+                vt.row(vec![
+                    v.name.clone(),
+                    v.bdev_path.clone(),
+                    sym,
+                    glat,
+                    "(not mounted)".into(),
+                    style.dash().into(),
+                    style.dash().into(),
+                ]);
+            } else {
+                for (mi, mnt) in v.mounts.iter().enumerate() {
+                    vt.row(vec![
+                        if mi == 0 {
+                            v.name.clone()
+                        } else {
+                            String::new()
+                        },
+                        if mi == 0 {
+                            v.bdev_path.clone()
+                        } else {
+                            String::new()
+                        },
+                        if mi == 0 { sym.clone() } else { String::new() },
+                        if mi == 0 { glat.clone() } else { String::new() },
+                        mnt.mountpoint.clone(),
+                        mnt.fstype.clone(),
+                        if mnt.read_only {
+                            "ro".into()
+                        } else {
+                            "rw".into()
+                        },
+                    ]);
+                }
+            }
+        }
+        vt.write_to(&mut out);
+    }
+
+    // 6. ACTIVE JOBS
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", style.bold("ACTIVE JOBS"));
+    if st.ops.is_empty() {
+        let _ = writeln!(out, "  idle");
+    } else {
+        for op in &st.ops {
+            write_op(&mut out, op, st.granule_size, st.region_size, style);
+        }
+    }
+
+    // 7. RECENT OPS & RECENT EVENTS
+    let idle_clear_err = st.last_idle_clear.as_ref().filter(|c| c.error.is_some());
+    if st.last_recovery.is_some()
+        || st.last_scrub.is_some()
+        || st.last_verify.is_some()
+        || st.last_rebuild.is_some()
+        || idle_clear_err.is_some()
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", style.bold("RECENT OPS"));
+        if let Some(r) = &st.last_recovery {
+            write_recovery_summary(&mut out, "  ", r);
+        }
+        if let Some(s) = &st.last_scrub {
+            write_scrub_recent(&mut out, "  ", s);
+        }
+        if let Some(v) = &st.last_verify {
+            write_verify_recent(&mut out, "  ", v);
+        }
+        if let Some(r) = &st.last_rebuild {
+            write_rebuild_recent(&mut out, "  ", r, st.granule_size);
+        }
+        if let Some(c) = idle_clear_err
+            && let Some(e) = &c.error
+        {
+            let _ = writeln!(
+                out,
+                "  idle-clr  FAILED after {}: {e}",
+                human_duration_ms(c.duration_ms)
+            );
+        }
+    }
+
+    if !info.recent_events.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            style.bold(&format!(
+                "RECENT EVENTS (last {})",
+                info.recent_events.len()
+            ))
+        );
+        let now_ms = info.uptime_secs.saturating_mul(1000);
+        for ev in &info.recent_events {
+            let _ = writeln!(out, "{}", format_event_line(ev, Some(now_ms), style));
+        }
+    }
+
+    (out, outcome)
+}
+
+/// Render online status with plain ASCII style (compatibility helper).
+pub fn format_status(info: &StatusInfo, socket: &Path) -> (String, StatusOutcome) {
+    format_status_styled(info, socket, RenderStyle::PLAIN)
+}
+
+/// Print the online `status <pool>` view and return its [`StatusOutcome`].
+pub fn render_status(info: &StatusInfo, socket: &Path, style: RenderStyle) -> StatusOutcome {
+    let (rendered, outcome) = format_status_styled(info, socket, style);
+    print!("{rendered}");
+    outcome
+}
+
+// ---- Multi-pool POOLS table (Design 02 §7.3 Mockup 3) ----------------------
+
+/// One row of the `ferraid status --all` / `ferraid pool list` `POOLS` table.
+#[derive(Debug, Clone)]
+pub struct PoolTableRow {
+    pub name: String,
+    pub guid: Guid,
+    pub status: String,
+    pub health_kind: PoolHealthBadge,
+    pub health_text: String,
+    pub scheme: String,
+    pub meta_mode: String,
+    pub disks: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolHealthBadge {
+    Ok,
+    Run,
+    Warn,
+    Fail,
+}
+
+pub fn format_pools_table(rows: &[PoolTableRow], style: RenderStyle) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", style.bold("POOLS"));
+    if rows.is_empty() {
+        let _ = writeln!(out, "  (no ferraid pools found)");
+        return out;
+    }
+    let mut t = Table::styled(
+        &[
+            "NAME",
+            "GUID",
+            "STATUS",
+            "HEALTH",
+            "SCHEME",
+            "META",
+            "DISKS",
+            "ACTION / NOTE",
+        ],
+        &[
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+        ],
+        style,
+        true,
+    );
+    for r in rows {
+        let health_cell = match r.health_kind {
+            PoolHealthBadge::Ok => format!("{} {}", style.badge_ok(), style.green(&r.health_text)),
+            PoolHealthBadge::Run => format!("{} {}", style.badge_run(), style.cyan(&r.health_text)),
+            PoolHealthBadge::Warn => {
+                format!("{} {}", style.badge_warn(), style.amber(&r.health_text))
+            }
+            PoolHealthBadge::Fail => {
+                format!("{} {}", style.badge_fail(), style.red(&r.health_text))
+            }
+        };
+        t.row(vec![
+            style.bold(&r.name),
+            short_guid_ellipsis(r.guid),
+            r.status.clone(),
+            health_cell,
+            r.scheme.clone(),
+            r.meta_mode.clone(),
+            r.disks.clone(),
+            r.note.clone(),
+        ]);
+    }
+    t.write_to(&mut out);
+    out
+}
+
+// ---- ActionPlan & Busy-Mount Refusal (Design 02 §7.3 Mockup 4) -------------
+
+pub fn format_action_plan(plan: &ActionPlan, seqno: Option<u64>, style: RenderStyle) -> String {
+    let mut out = String::new();
+    let tok = plan
+        .plan_token
+        .get(..12)
+        .unwrap_or(plan.plan_token.as_str());
+    let seq_str = seqno.map(|s| format!("seqno {s}, ")).unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "{}  {} ({seq_str}token {tok}...)",
+        style.bold("PLAN"),
+        plan.summary
+    );
+    if !plan.impacts.is_empty() {
+        let _ = writeln!(out, "  {}", style.bold("IMPACTS"));
+        for imp in &plan.impacts {
+            let bullet = if style.unicode { "•" } else { "*" };
+            match imp {
+                PlanImpact::DestroysData { device, detail } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: {device} -- {detail}",
+                        style.red(bullet),
+                        style.red("DestroysData")
+                    );
+                }
+                PlanImpact::ForeignSignature { device, signature } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: {device} carries {signature}",
+                        style.amber(bullet),
+                        style.amber("ForeignSignature")
+                    );
+                }
+                PlanImpact::AdoptsExistingData { device, fstype } => {
+                    let fs = fstype.as_deref().unwrap_or("existing data");
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: {device} ({fs}, read-only adoption)",
+                        style.cyan(bullet),
+                        style.cyan("AdoptsExistingData")
+                    );
+                }
+                PlanImpact::MountedVdev { vdev, mounts } => {
+                    let mpts: Vec<&str> = mounts.iter().map(|m| m.mountpoint.as_str()).collect();
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: {vdev} mounted at {}",
+                        style.red(bullet),
+                        style.red("MountedVdev"),
+                        mpts.join(", ")
+                    );
+                }
+                PlanImpact::FullParityResync { bytes } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} FullParityResync: marks all regions dirty ({} resync on next `ferraid up`)",
+                        style.amber(bullet),
+                        human_bytes(*bytes)
+                    );
+                }
+                PlanImpact::DegradesRedundancy {
+                    remaining_fault_tolerance,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} DegradesRedundancy: remaining fault tolerance = {remaining_fault_tolerance}",
+                        style.amber(bullet)
+                    );
+                }
+                PlanImpact::SingleConfigCopyWarning { parity_count } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} SingleConfigCopyWarning: off-array pool with P={parity_count} has only 1 config copy",
+                        style.amber(bullet)
+                    );
+                }
+                PlanImpact::OneWayConversion { from, to } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} OneWayConversion: {} -> {} (irreversible)",
+                        style.red(bullet),
+                        parity_scheme_str(*from),
+                        parity_scheme_str(*to)
+                    );
+                }
+            }
+        }
+    }
+
+    let req = &plan.required_confirmations;
+    let mut flags = Vec::new();
+    if req.adopt {
+        flags.push("--adopt".to_string());
+    }
+    if req.force {
+        flags.push("--force".to_string());
+    }
+    if let Some(ref cp) = req.confirm_pool {
+        flags.push(format!("--confirm-pool {cp}"));
+    }
+    if !flags.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            style.amber("REQUIRED FLAGS:"),
+            flags.join(" ")
+        );
+    }
+    out
+}
+
+/// Format the busy-mount refusal table for `ferraid down <pool>` (exit `3`,
+/// Design 02 §7.3 Mockup 4).
+pub fn format_mounted_vdevs_refusal(
+    pool: &str,
+    vdevs: &[(String, Vec<VdevMount>)],
+    style: RenderStyle,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        style.red(&format!(
+            "error: pool '{pool}' has mounted volumes (exit 3)"
+        ))
+    );
+    let mut t = Table::styled(
+        &["VOLUME", "SOURCE", "MOUNT", "FS", "MODE"],
+        &[
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+        ],
+        style,
+        false,
+    );
+    for (vdev_name, mounts) in vdevs {
+        for m in mounts {
+            t.row(vec![
+                vdev_name.clone(),
+                m.source.clone(),
+                m.mountpoint.clone(),
+                m.fstype.clone(),
+                if m.read_only { "ro" } else { "rw" }.into(),
+            ]);
+        }
+    }
+    t.write_to(&mut out);
+    let _ = writeln!(
+        out,
+        "hint: unmount volumes first, or re-run with --force to tear down anyway"
+    );
+    out
+}
+
+// ---- Plain-TTY `--watch --plain` single-line stream (Design 02 §7.4) -------
+
+pub fn format_watch_plain_line(ts_unix: u64, state: ArrayState, tick: &MetricsTick) -> String {
+    let t = &tick.array_totals;
+    let amp = match t.write_amp_x100 {
+        Some(x) => format!("{:.2}x", x as f64 / 100.0),
+        None => "-".into(),
+    };
+    let gp99 = opt_us_to_ms(t.guest_p99_us, RenderStyle::PLAIN);
+    let dp99 = opt_us_to_ms(t.dev_p99_us, RenderStyle::PLAIN);
+    let (job_pct, eta) = match tick.ops.first() {
+        Some(op) => {
+            let p = op.progress();
+            let eta_s = op
+                .rate
+                .eta_ms
+                .map(human_duration_ms)
+                .unwrap_or_else(|| "-".into());
+            (format!("{}:{}%", p.kind.name(), p.pct()), eta_s)
+        }
+        None => ("idle".into(), "-".into()),
+    };
+    format!(
+        "ts={ts_unix} state={} guest_rw_mib_s={}/{} phys_rw_mib_s={}/{} amp={amp} guest_p99_ms={gp99} disk_p99_ms={dp99} dirty={} job={job_pct} eta={eta}",
+        state.name(),
+        bps_to_mib_str(t.guest_read_bps),
+        bps_to_mib_str(t.guest_write_bps),
+        bps_to_mib_str(t.dev_read_bps),
+        bps_to_mib_str(t.dev_write_bps),
+        tick.dirty_regions,
+    )
+}
+
+// ---- Detailed offline pool view --------------------------------------------
+
+pub(crate) struct OfflinePoolView<'a> {
+    pub(crate) array_guid: Guid,
+    pub(crate) meta: &'a ArrayMeta,
+    pub(crate) seqno: u64,
+    pub(crate) locality: PoolLocality,
+    pub(crate) daemon: &'a str,
+    pub(crate) config_redundancy_warning: Option<&'a str>,
+    pub(crate) member_paths: &'a std::collections::BTreeMap<Guid, String>,
+}
+
+pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
+    let mut out = String::new();
+    let meta = view.meta;
+    let _ = writeln!(
+        out,
+        "pool {} (guid {}, config seqno {})",
+        meta.array_name,
+        crate::cli::guid_short(&view.array_guid.to_hex()),
+        view.seqno
+    );
+    let _ = writeln!(
+        out,
+        "  mode: {}   scheme: {}   locality: {}",
+        metadata_mode_str(meta.metadata_mode),
+        parity_scheme_str(meta.parity_scheme),
+        pool_locality_str(view.locality)
+    );
+    if view.locality == PoolLocality::Foreign && meta.metadata_mode != MetadataMode::TailAll {
+        let _ = writeln!(
+            out,
+            "  hint: foreign pool not registered locally -- run `ferraid pool import {}` to import it",
+            meta.array_name
+        );
+    }
+    let _ = writeln!(out, "  daemon: {}", view.daemon);
+    if let Some(warn) = view.config_redundancy_warning {
+        let _ = writeln!(out, "  WARNING: {warn}");
+    }
+    for m in &meta.members {
+        let found = view.member_paths.get(&m.guid).cloned().unwrap_or_else(|| {
+            if meta.metadata_mode == MetadataMode::TailAll || m.role == MemberRole::Parity {
+                "(device not found)".to_string()
+            } else {
+                "(zero-touch identity)".to_string()
+            }
+        });
+        let epoch_tag = if m.role == MemberRole::Parity {
+            format!(" epoch={}", m.parity_epoch)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  {} [{}] {}{epoch_tag} guid {}  {found}",
+            m.name,
+            crate::cli::role_str(m.role),
+            crate::cli::state_str(m.state),
+            crate::cli::guid_short(&m.guid.to_hex()),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::array::ArrayStats;
+    use ferraid_core::disk::DiskMetrics;
+    use ferraid_core::disk_ref::DiskRef;
+    use ferraid_core::meta::{ARRAY_META_FORMAT_V2, MemberMeta};
+    use ferraid_proto::rpc::{ArrayLiveTotals, ConfirmFlags, MemberStatus, VdevStatus};
+    use ferraid_proto::telemetry::LatencyHist;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn units_render() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_count(999), "999");
+        assert_eq!(human_count(1_200), "1.2K");
+        assert_eq!(human_count(56_000_000), "56.0M");
+        assert_eq!(human_duration_ms(4_200), "4.2s");
+        assert_eq!(human_duration_ms(3_660_000), "1h01m");
+    }
+
+    #[test]
+    fn bar_is_fixed_width() {
+        assert_eq!(bar(0).len(), 24);
+        assert_eq!(bar(100).len(), 24);
+        assert!(bar(50).starts_with("[###########"));
+        assert!(!bar(50).contains('\x1b'));
+    }
+
+    #[test]
+    fn style_resolution_honors_no_color_plain_and_non_tty() {
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Auto, false, true, false),
+            RenderStyle::FANCY
+        );
+        // NO_COLOR disables ANSI & Unicode.
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Auto, false, true, true),
+            RenderStyle::PLAIN
+        );
+        // Non-TTY disables ANSI & Unicode under Auto.
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Auto, false, false, false),
+            RenderStyle::PLAIN
+        );
+        // --plain always forces PLAIN even with --color=always.
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Always, true, true, false),
+            RenderStyle::PLAIN
+        );
+        // --color=always enables ANSI even on non-TTY when not --plain.
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Always, false, false, true),
+            RenderStyle::FANCY
+        );
+        // --color=never disables ANSI.
+        assert_eq!(
+            RenderStyle::resolve_with(ColorMode::Never, false, true, false),
+            RenderStyle::PLAIN
+        );
+    }
+
+    fn base_status() -> ArrayStatus {
+        ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid([0x8f; 32]),
+            config_seqno: 17,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: vec![
+                MemberStatus {
+                    name: "d0".into(),
+                    guid: Guid([1; 32]),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    dref: DiskRef::Data(0),
+                    dev_path: "/dev/sda1".into(),
+                    health: DiskHealth::Healthy,
+                    size_bytes: 4 << 30,
+                    metrics: DiskMetrics::default(),
+                    slot: None,
+                    io_offset: 0,
+                    failure_reason: None,
+                },
+                MemberStatus {
+                    name: "p0".into(),
+                    guid: Guid([2; 32]),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    dref: DiskRef::Parity(0),
+                    dev_path: "/dev/sdb1".into(),
+                    health: DiskHealth::Healthy,
+                    size_bytes: 4 << 30,
+                    metrics: DiskMetrics::default(),
+                    slot: None,
+                    io_offset: 0,
+                    failure_reason: None,
+                },
+            ],
+            ops: Vec::new(),
+            last_rebuild: None,
+            last_scrub: None,
+            last_verify: None,
+            last_recovery: None,
+            last_idle_clear: None,
+            granule_size: 4096,
+            region_size: 1 << 30,
+            parity_cover: 4 << 30,
+            metadata_mode: MetadataMode::ParityMeta,
+            metadata: MetadataStatus::ParityMeta {
+                placement: "tail_16m".into(),
+                copies: 2,
+            },
+            parity_scheme: ParityScheme::Native,
+            read_only: false,
+            intent_degraded: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+            config_redundancy_warning: None,
+        }
+    }
+
+    fn wrap_info(status: ArrayStatus) -> StatusInfo {
+        StatusInfo {
+            version: "0.1.0".into(),
+            pid: 4120,
+            boot_id: 1,
+            uptime_secs: 42,
+            status,
+            array_totals: ArrayLiveTotals {
+                guest_read_iops: 65,
+                guest_write_iops: 42,
+                guest_read_bps: 26 << 20,
+                guest_write_bps: 12 << 20,
+                dev_read_iops: 587,
+                dev_write_iops: 204,
+                dev_read_bps: 230 << 20,
+                dev_write_bps: 73 << 20,
+                intent_writes_per_sec: 18,
+                intent_bps: 72 << 10,
+                write_amp_x100: Some(581),
+                guest_p50_us: Some(1400),
+                guest_p99_us: Some(9800),
+                dev_p50_us: Some(1100),
+                dev_p99_us: Some(6200),
+            },
+            disk_os: Vec::new(),
+            vdevs: vec![VdevStatus {
+                name: "d0".into(),
+                dev_id: 0,
+                bdev_path: "/dev/ublkb0".into(),
+                symlink_path: Some("/dev/disk/by-ferraid/tank/d0".into()),
+                size_bytes: 4 << 30,
+                mounts: vec![VdevMount {
+                    mountpoint: "/mnt/d0".into(),
+                    fstype: "xfs".into(),
+                    read_only: false,
+                    source: "/dev/ublkb0".into(),
+                }],
+                guest_lat: LatencyHist::default(),
+                guest_rates: DiskLiveRates::default(),
+            }],
+            recent_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plain_vs_fancy_status_snapshots_and_exit_codes() {
+        let info = wrap_info(base_status());
+        let sock = Path::new("/run/ferraid/pools/8f8f/pool.sock");
+
+        let (plain, out_plain) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+        assert_eq!(out_plain, StatusOutcome::Healthy);
+        assert_eq!(out_plain.code(), 0);
+        assert!(
+            !plain.contains('\x1b'),
+            "plain must have zero ANSI escapes:\n{plain}"
+        );
+        assert!(
+            !plain.contains('╭'),
+            "plain must have zero Unicode box glyphs:\n{plain}"
+        );
+        assert!(
+            plain.contains("[OK]"),
+            "plain must use ASCII badge:\n{plain}"
+        );
+        assert!(plain.contains("ARRAY IO (1s live)"), "got:\n{plain}");
+        assert!(plain.contains("amp: 5.81x"), "got:\n{plain}");
+        assert!(
+            plain.contains("/dev/disk/by-ferraid/tank/d0"),
+            "got:\n{plain}"
+        );
+
+        let (fancy, out_fancy) = format_status_styled(&info, sock, RenderStyle::FANCY);
+        assert_eq!(out_fancy, StatusOutcome::Healthy);
+        assert!(
+            fancy.contains('\x1b'),
+            "fancy must contain ANSI escapes:\n{fancy}"
+        );
+        assert!(
+            fancy.contains("╭─"),
+            "fancy must render rounded box:\n{fancy}"
+        );
+        assert!(
+            fancy.contains('●'),
+            "fancy must use semantic dot badge:\n{fancy}"
+        );
+        assert_eq!(
+            visible_len(&strip_ansi(&fancy)),
+            strip_ansi(&fancy).chars().count()
+        );
+    }
+
+    #[test]
+    fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
+        let ok = base_status();
+        assert_eq!(status_outcome(&ok).code(), 0);
+
+        let mut with_warn = base_status();
+        with_warn
+            .warnings
+            .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
+        assert_eq!(status_outcome(&with_warn).code(), 2);
+
+        let mut with_unverified = base_status();
+        with_unverified
+            .warnings
+            .push(PoolWarning::UnverifiedNonraidPool);
+        assert_eq!(status_outcome(&with_unverified).code(), 2);
+
+        let mut with_idle_err = base_status();
+        with_idle_err.last_idle_clear = Some(ferraid_proto::status::IdleClearSummary {
+            cleared_regions: 0,
+            duration_ms: 12,
+            error: Some("transient write error".into()),
+        });
+        assert_eq!(status_outcome(&with_idle_err).code(), 2);
+
+        let mut with_unrec = base_status();
+        with_unrec.last_recovery = Some(RecoverySummary {
+            report: ferraid_core::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 1,
+                    total: 1,
+                    done: true,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 3,
+                was_clean: false,
+            },
+            duration_ms: 5,
+            error: None,
+        });
+        assert_eq!(status_outcome(&with_unrec).code(), 2);
+    }
+
+    #[test]
+    fn nonraid_status_renders_slot_offset_and_warnings() {
+        let mut st = base_status();
+        st.metadata_mode = MetadataMode::OffArray;
+        st.parity_scheme = ParityScheme::NonraidPq;
+        st.members[0].slot = Some(1);
+        st.members[1].slot = Some(0);
+        st.warnings
+            .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
+        st.warnings.push(PoolWarning::IntentDegraded {
+            disk: "p0".into(),
+            detail: "EIO".into(),
+        });
+        st.intent_degraded = true;
+        st.intent_degraded_members = vec!["p0".into()];
+
+        let (text, outcome) = format_status_styled(
+            &wrap_info(st),
+            Path::new("/run/ferraid/s"),
+            RenderStyle::PLAIN,
+        );
+        assert_eq!(outcome.code(), 2);
+        assert!(text.contains("SLOT"), "expected SLOT column:\n{text}");
+        assert!(text.contains("OFFSET"), "expected OFFSET column:\n{text}");
+        assert!(text.contains("parity-P"), "expected parity-P role:\n{text}");
+        assert!(text.contains("WARNINGS (exit code 2)"), "got:\n{text}");
+    }
+
+    #[test]
+    fn action_plan_and_mounted_refusal_render_cleanly() {
+        let plan = ActionPlan {
+            plan_token: "7a9f2c11aabbccddeeff001122334455".into(),
+            ttl_secs: 120,
+            summary: "add 1 data disk to stopped pool 'backup'".into(),
+            target_fingerprint: "deadbeef".into(),
+            impacts: vec![PlanImpact::FullParityResync { bytes: 4 << 30 }],
+            required_confirmations: ConfirmFlags {
+                adopt: true,
+                force: false,
+                confirm_pool: None,
+            },
+        };
+        let txt = format_action_plan(&plan, Some(9), RenderStyle::PLAIN);
+        assert!(txt.contains("PLAN  add 1 data disk"));
+        assert!(txt.contains("FullParityResync"));
+        assert!(txt.contains("--adopt"));
+
+        let ref_txt = format_mounted_vdevs_refusal(
+            "tank",
+            &[(
+                "d0".into(),
+                vec![VdevMount {
+                    mountpoint: "/mnt/d0".into(),
+                    fstype: "xfs".into(),
+                    read_only: false,
+                    source: "/dev/ublkb0".into(),
+                }],
+            )],
+            RenderStyle::PLAIN,
+        );
+        assert!(ref_txt.contains("has mounted volumes (exit 3)"));
+        assert!(ref_txt.contains("/mnt/d0"));
+        assert!(ref_txt.contains("--force"));
+    }
+
+    #[test]
+    fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_V2,
+            metadata_mode: MetadataMode::ParityMeta,
+            parity_scheme: ParityScheme::Native,
+            array_guid: Guid([0xAA; 32]),
+            array_name: "nomad".into(),
+            granule_size: 4096,
+            region_size: 65536,
+            members: vec![
+                MemberMeta {
+                    guid: Guid([1; 32]),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: None,
+                },
+                MemberMeta {
+                    guid: Guid([2; 32]),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 3,
+                    tail_geom: None,
+                    identity: None,
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        let mut paths = BTreeMap::new();
+        paths.insert(Guid([2; 32]), "/dev/sdb2".to_string());
+
+        let text = format_offline_pool(&OfflinePoolView {
+            array_guid: meta.array_guid,
+            meta: &meta,
+            seqno: 7,
+            locality: PoolLocality::Foreign,
+            daemon: "not running",
+            config_redundancy_warning: Some("SingleOffArrayCopy: no backup mirror"),
+            member_paths: &paths,
+        });
+        assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));
+        assert!(text.contains("ferraid pool import nomad"));
+        assert!(text.contains("p0 [parity] ok epoch=3"));
+    }
+}

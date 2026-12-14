@@ -18,15 +18,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_common::array::{OpKind, OpUnit};
-use ferraid_common::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_common::meta::MemberRole;
-use ferraid_common::rpc::{RpcRequest, RpcResponse};
-use ferraid_common::status::ArrayState;
+use ferraid_core::array::{OpKind, OpUnit};
+use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
+use ferraid_core::meta::MemberRole;
+use ferraid_engine::control::ipc;
+use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
-use ferraidd::ipc;
 
 const POOL: &str = "clipool";
 /// Usable bytes per data disk (small keeps the two full parity syncs quick).
@@ -269,7 +269,7 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(jcode, code, "JSON and human exit codes must match");
-        let parsed: ferraid_common::rpc::StatusInfo =
+        let parsed: ferraid_proto::rpc::StatusInfo =
             serde_json::from_str(jout.trim()).expect("status --json must parse as StatusInfo");
         assert_eq!(parsed.status.state, ArrayState::Healthy);
         assert_eq!(parsed.status.members.len(), 3);
@@ -486,7 +486,7 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(code, Some(2), "degraded status must exit 2:\n{jout}");
-        let st_info: ferraid_common::rpc::StatusInfo =
+        let st_info: ferraid_proto::rpc::StatusInfo =
             serde_json::from_str(jout.trim()).expect("parse status json");
         assert_eq!(st_info.status.state, ArrayState::Degraded);
         let d1_prefix = st_info
@@ -1352,12 +1352,16 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Ok(entries) = ferraidd::pool_lock::scan_runtime_pools(&self.run_dir) {
+        if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(&self.run_dir) {
             for (dir, _) in entries {
-                let upath = dir.join(ferraidd::pool_lock::UBLK_JSON_FILENAME);
-                if let Ok(Some(table)) = ferraidd::pool_lock::read_ublk_table(&upath) {
-                    let _ = ferraidd::array_target::force_delete_quiesced_vdevs(&table);
-                    let _ = ferraidd::pool_lock::remove_ublk_table(&upath);
+                let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
+                if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath)
+                {
+                    let _ =
+                        ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                            &table,
+                        );
+                    let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
                 }
             }
         }
@@ -1386,14 +1390,14 @@ fn ferraid_binary() -> Result<PathBuf> {
         out.display()
     );
     let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraidd", "--bin", "ferraid"])
+        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
         .env("CARGO_TARGET_DIR", &out)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
-        .context("run cargo build -p ferraidd --bin ferraid")?;
+        .context("run cargo build -p ferraid-cli --bin ferraid")?;
     anyhow::ensure!(
         status.success(),
-        "cargo build -p ferraidd --bin ferraid failed"
+        "cargo build -p ferraid-cli --bin ferraid failed"
     );
     let bin = out.join("debug").join("ferraid");
     anyhow::ensure!(
@@ -1407,7 +1411,7 @@ fn ferraid_binary() -> Result<PathBuf> {
 fn wait_for_status(
     sock: &Path,
     timeout: Duration,
-    pred: impl Fn(&ferraid_common::rpc::StatusInfo) -> bool,
+    pred: impl Fn(&ferraid_proto::rpc::StatusInfo) -> bool,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {

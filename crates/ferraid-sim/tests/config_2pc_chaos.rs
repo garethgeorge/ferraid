@@ -21,17 +21,17 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::config_store::{
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::config_store::{
     AssembleReport, CommitPhase, ConfigEnvelope, ConfigMirror, ConfigStoreError,
     canonical_meta_hash, read_best, read_both_slots, write_slot_with_phase,
 };
-use ferraid_common::format::svp::PAGE_SIZE;
-use ferraid_common::meta::{
+use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V2, ArrayMeta, DataDiskIdentity, FsKind, FsSignature, Guid, Hash128,
     MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberState, MetadataMode, ParityScheme,
 };
-use ferraid_common::meta_region::{
+use ferraid_core::meta_region::{
     ANCHOR_FLAG_DEDICATED_PARTITION, META_FORMAT_VERSION_V2, MetaGeometry, MetaParams, probe_anchor,
 };
 use ferraid_sim::testkit::drive;

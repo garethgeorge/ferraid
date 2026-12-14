@@ -9,10 +9,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_common::blockdev::BlockDev;
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::blockdev::BlockDev;
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 

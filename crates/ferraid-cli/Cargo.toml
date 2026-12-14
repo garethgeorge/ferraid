@@ -1,0 +1,27 @@
+[package]
+name = "ferraid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferraid"
+path = "src/main.rs"
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[dependencies]
+ferraid-core = { workspace = true }
+ferraid-proto = { workspace = true }
+ferraid-engine = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }

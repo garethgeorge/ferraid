@@ -14,31 +14,31 @@
 //! 6. `config_store::{read_slot, read_best, ConfigMirror::read_agree}` (torn windows,
 //!    valid-SVP hostile headers, and valid-SVP + valid-XXH3-128 hostile JSON blobs)
 
-use ferraid_common::array::{ArrayStats, DiskHealth};
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::config_store::{
+use ferraid_core::array::{ArrayStats, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, read_best, read_slot, write_slot,
 };
-use ferraid_common::disk::DiskMetrics;
-use ferraid_common::disk_ref::DiskRef;
-use ferraid_common::format::svp::{
+use ferraid_core::disk::DiskMetrics;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::format::svp::{
     HEADER_LEN, PAGE_SIZE, PAYLOAD_CAPACITY, PageRole, SVP_MAGIC, SVP_VERSION, SvpError,
     TRAILER_LEN, open_page, read_page, seal_page,
 };
-use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_common::meta::{
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
+use ferraid_core::meta::{
     ARRAY_META_FORMAT_V1, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
 };
-use ferraid_common::meta_region::{
+use ferraid_core::meta_region::{
     Anchor, META_FORMAT_VERSION, META_FORMAT_VERSION_V2, MetaGeometry, probe_anchor,
 };
-use ferraid_common::rpc::{
+use ferraid_proto::rpc::{
     ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist, MemberStatus,
     MetadataStatus, PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
     VdevStatus, WireRequest, WireResponse,
 };
-use ferraid_common::status::ArrayStatus;
+use ferraid_proto::status::ArrayStatus;
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -926,7 +926,7 @@ fn fuzz_rpc_json_deserialization() {
         RpcRequest::Scrub { verify_only: false },
         RpcRequest::Scrub { verify_only: true },
         RpcRequest::JobControl {
-            op: ferraid_common::array::OpKind::Scrub,
+            op: ferraid_core::array::OpKind::Scrub,
             action: JobAction::Pause,
         },
     ]
@@ -997,7 +997,7 @@ fn fuzz_rpc_json_deserialization() {
         RpcResponse::Pong,
         RpcResponse::Status(status_sample),
         RpcResponse::Accepted {
-            job: Some(ferraid_common::array::OpKind::Scrub),
+            job: Some(ferraid_core::array::OpKind::Scrub),
         },
         RpcResponse::Ok,
         RpcResponse::Error {

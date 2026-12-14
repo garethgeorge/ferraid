@@ -27,13 +27,13 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
-use ferraid_common::array::ArrayCore;
-use ferraid_common::blockdev::{AlignedBuf, BlockDev};
-use ferraid_common::dev_adapters::WindowedDev;
-use ferraid_common::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_common::layout::ArrayLayout;
-use ferraid_common::meta_region::{MetaGeometry, MetaParams};
-use ferraid_common::parity::ParityCode;
+use ferraid_core::array::ArrayCore;
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
+use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::parity::ParityCode;
 
 use crate::{RunOutcome, SimDev, SimExecutor, substream};
 
@@ -336,10 +336,10 @@ pub fn check_parity(
         .chain(parity.iter())
         .map(|d| d.io_align() as u64)
         .max()
-        .unwrap_or(ferraid_common::blockdev::BLOCK_ALIGN as u64)
+        .unwrap_or(ferraid_core::blockdev::BLOCK_ALIGN as u64)
         .max(2);
     let max_data = data_lens.iter().copied().max().unwrap_or(0);
-    let pc = ferraid_common::layout::align_up(max_data, io_align) as usize;
+    let pc = ferraid_core::layout::align_up(max_data, io_align) as usize;
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);

@@ -1,14 +1,15 @@
 [workspace]
 members = [
-    "crates/ferraidd",
-    "crates/ferraid-common",
+    "crates/ferraid-core",
+    "crates/ferraid-proto",
+    "crates/ferraid-engine",
+    "crates/ferraid-cli",
     "crates/ferraid-sim",
     "crates/ferraid-test",
-    "crates/ferraid-web",
 ]
 # Host-buildable crates: bare `cargo build/test` on macOS covers these;
 # VM recipes use --workspace for the Linux-only crates.
-default-members = ["crates/ferraid-common", "crates/ferraid-sim"]
+default-members = ["crates/ferraid-core", "crates/ferraid-proto", "crates/ferraid-sim"]
 resolver = "3"
 
 [workspace.package]
@@ -17,9 +18,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-ferraid-common = { path = "crates/ferraid-common" }
-ferraid-sim = { path = "crates/ferraid-sim" }
-ferraidd = { path = "crates/ferraidd" }
+ferraid-core = { path = "crates/ferraid-core" }
+ferraid-proto = { path = "crates/ferraid-proto" }
+ferraid-engine = { path = "crates/ferraid-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
