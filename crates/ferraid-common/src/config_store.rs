@@ -533,6 +533,10 @@ async fn write_slot_raw<D: BlockDev>(
 
 /// Phase-2 optimization: overwrite ONLY page 0 (`ConfigHeader`) of a slot
 /// whose blob pages `1..` were already durably flushed in Phase 1, then flush.
+///
+/// Returns `(header_written, result)` where `header_written` becomes `true` as
+/// soon as `win.write_at(0, &buf)` succeeds (even if the subsequent `flush()`
+/// fails, since the `Committed` header may already have reached the device).
 #[cfg(not(feature = "canary-2pc-skip-prepare"))]
 #[allow(clippy::too_many_arguments)]
 async fn write_slot_header_only<D: BlockDev>(
@@ -544,7 +548,7 @@ async fn write_slot_header_only<D: BlockDev>(
     blob_len: u64,
     blob_hash: Hash128,
     parent_hash: Hash128,
-) -> Result<(), ConfigStoreError> {
+) -> (bool, Result<(), ConfigStoreError>) {
     let mut buf = AlignedBuf::new(PAGE_SIZE);
     seal_page(
         PageRole::ConfigHeader,
@@ -554,9 +558,36 @@ async fn write_slot_header_only<D: BlockDev>(
         buf.as_mut_slice(),
     )
     .expect("header payload fits");
-    win.write_at(0, &buf).await?;
-    win.flush().await?;
-    Ok(())
+    if let Err(e) = win.write_at(0, &buf).await {
+        return (false, Err(ConfigStoreError::Dev(e)));
+    }
+    if let Err(e) = win.flush().await {
+        return (true, Err(ConfigStoreError::Dev(e)));
+    }
+    (true, Ok(()))
+}
+
+/// Record the most actionable Phase-2 error across replicas: prefer a fatal
+/// disk error (so callers like `ConfigManager` can drop the dead peer
+/// immediately and retry), otherwise preserve the first error encountered.
+#[cfg(not(feature = "canary-2pc-skip-prepare"))]
+fn record_phase2_error(
+    slot: &mut Option<(Option<usize>, ConfigStoreError)>,
+    idx: Option<usize>,
+    err: ConfigStoreError,
+) {
+    let is_fatal_disk = idx.is_some() && matches!(&err, ConfigStoreError::Dev(de) if de.is_fatal());
+    let replace = match slot {
+        None => true,
+        Some((prev_idx, prev_err)) => {
+            let prev_fatal_disk = prev_idx.is_some()
+                && matches!(prev_err, ConfigStoreError::Dev(de) if de.is_fatal());
+            !prev_fatal_disk && is_fatal_disk
+        }
+    };
+    if replace {
+        *slot = Some((idx, err));
+    }
 }
 
 /// Write `meta` at `seqno` (`Committed`, `parent_hash = ZERO`) into one slot:
@@ -1604,58 +1635,121 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             }
 
             // ---- Phase 2: Commit (`Committed`) — page-0 flip + flush on disks, then host ----
+            // Once Phase 1 has durably prepared every active replica, complete
+            // Phase 2 across ALL remaining non-failed replicas instead of
+            // stopping at the first error so healthy peers and the host are not
+            // left at `Tentative`. If ANY replica wrote `Committed` (even if
+            // another replica failed or `flush()` errored after `write_at(0)`),
+            // advance RAM state (`seqno`, `committed_hash`, `parent_hash`,
+            // `current`) before returning the error so retries / follow-up
+            // updates descend from `(seqno, blob_hash)` without causing
+            // `LineageDiverged`.
+            let mut any_committed = false;
+            let mut phase2_err: Option<(Option<usize>, ConfigStoreError)> = None;
+
             for (i, (dev, geom)) in self.disks.iter().enumerate() {
                 let target_slot = target_slots[i];
                 let epoch = {
                     let mut e = self.next_epoch.borrow_mut();
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    next_e
+                    match e.checked_add(1) {
+                        Some(next_e) => {
+                            *e = next_e;
+                            next_e
+                        }
+                        None => {
+                            record_phase2_error(
+                                &mut phase2_err,
+                                None,
+                                ConfigStoreError::CounterOverflow,
+                            );
+                            break;
+                        }
+                    }
                 };
-                let win = geom
-                    .config_slot(dev, target_slot)
-                    .map_err(|e| (Some(i), ConfigStoreError::Dev(e)))?;
-                write_slot_header_only(
-                    &win,
-                    &next.array_guid,
-                    seqno,
-                    epoch,
-                    CommitPhase::Committed,
-                    blob.len() as u64,
-                    blob_hash,
-                    parent_hash,
-                )
-                .await
-                .map_err(|e| (Some(i), e))?;
-                self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
-                    committed_seqno: seqno,
-                    committed_slot: target_slot,
-                    needs_repropagate: false,
-                });
+                match geom.config_slot(dev, target_slot) {
+                    Ok(win) => {
+                        let (header_written, res) = write_slot_header_only(
+                            &win,
+                            &next.array_guid,
+                            seqno,
+                            epoch,
+                            CommitPhase::Committed,
+                            blob.len() as u64,
+                            blob_hash,
+                            parent_hash,
+                        )
+                        .await;
+                        if header_written {
+                            any_committed = true;
+                        }
+                        match res {
+                            Ok(()) => {
+                                self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
+                                    committed_seqno: seqno,
+                                    committed_slot: target_slot,
+                                    needs_repropagate: false,
+                                });
+                            }
+                            Err(e) => {
+                                record_phase2_error(&mut phase2_err, Some(i), e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        record_phase2_error(&mut phase2_err, Some(i), ConfigStoreError::Dev(e));
+                    }
+                }
             }
             if self.host.is_enabled() {
-                let epoch = {
+                let epoch_opt = {
                     let mut e = self.next_epoch.borrow_mut();
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    next_e
+                    e.checked_add(1).inspect(|&next_e| {
+                        *e = next_e;
+                    })
                 };
-                let committed_env = ConfigEnvelope::new_with_hash(
-                    seqno,
-                    epoch,
-                    CommitPhase::Committed,
-                    parent_hash,
-                    blob_hash,
-                    next.clone(),
-                );
-                self.host
-                    .commit(&committed_env)
-                    .await
-                    .map_err(|e| (None, ConfigStoreError::Dev(e)))?;
+                match epoch_opt {
+                    Some(epoch) => {
+                        let committed_env = ConfigEnvelope::new_with_hash(
+                            seqno,
+                            epoch,
+                            CommitPhase::Committed,
+                            parent_hash,
+                            blob_hash,
+                            next.clone(),
+                        );
+                        match self.host.commit(&committed_env).await {
+                            Ok(()) => {
+                                any_committed = true;
+                            }
+                            Err(e) => {
+                                record_phase2_error(
+                                    &mut phase2_err,
+                                    None,
+                                    ConfigStoreError::Dev(e),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        record_phase2_error(
+                            &mut phase2_err,
+                            None,
+                            ConfigStoreError::CounterOverflow,
+                        );
+                    }
+                }
+            }
+
+            if any_committed || phase2_err.is_none() {
+                // ---- Commit in RAM ----
+                *self.seqno.borrow_mut() = seqno;
+                *self.committed_hash.borrow_mut() = blob_hash;
+                *self.parent_hash.borrow_mut() = parent_hash;
+                *self.current.borrow_mut() = next;
+            }
+            match phase2_err {
+                Some(err) => Err(err),
+                None => Ok(seqno),
             }
         }
 
@@ -1718,14 +1812,14 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                     .await
                     .map_err(|e| (None, ConfigStoreError::Dev(e)))?;
             }
-        }
 
-        // ---- Commit in RAM ----
-        *self.seqno.borrow_mut() = seqno;
-        *self.committed_hash.borrow_mut() = blob_hash;
-        *self.parent_hash.borrow_mut() = parent_hash;
-        *self.current.borrow_mut() = next;
-        Ok(seqno)
+            // ---- Commit in RAM ----
+            *self.seqno.borrow_mut() = seqno;
+            *self.committed_hash.borrow_mut() = blob_hash;
+            *self.parent_hash.borrow_mut() = parent_hash;
+            *self.current.borrow_mut() = next;
+            Ok(seqno)
+        }
     }
 }
 

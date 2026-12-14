@@ -485,11 +485,15 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
     .expect("format");
 
     // Let Phase 1 complete on p0, p1, host, and let Phase 2 commit on p0, then
-    // fail p1's Phase-2 commit write! In Phase 1, p1 gets 1 blob write + 1 header
-    // write (2 writes total), so delay/pass 2 writes and fail the 3rd!
+    // simulate a Phase-2 crash before p1 and host flip: fail p1's Phase-2 commit
+    // write (3rd write after Phase-1 blob + header) AND host.commit().
     p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+    host.push_fault(
+        HostOpKind::Commit,
+        HostFaultAction::ErrIo { transient: false },
+    );
 
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
@@ -503,6 +507,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
     );
     drop(m_rc);
     p_devs[1].clear_faults();
+    host.clear_faults();
 
     // Confirm state: p0 has Committed(2), p1 has Tentative(2) + Committed(1),
     // host has Tentative(2) + Committed(1).
@@ -557,10 +562,14 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     )
     .expect("format");
 
-    // p0 flips to Committed(2, "p2-vanish"), p1 fails on Phase-2 write.
+    // p0 flips to Committed(2, "p2-vanish"), crash stops before p1 and host flip.
     p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+    host.push_fault(
+        HostOpKind::Commit,
+        HostFaultAction::ErrIo { transient: false },
+    );
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
     assert!(
@@ -571,6 +580,7 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     );
     drop(m_rc);
     p_devs[1].clear_faults();
+    host.clear_faults();
 
     // p0 VANISHES! Only {p1, host} assemble.
     let (assembled, report) = assemble_host(
@@ -1731,4 +1741,494 @@ fn canonical_hash_identical_between_binary_slot_and_host_json() {
     assert_eq!(slot_doc.blob_hash, expected_hash);
     assert_eq!(parsed.blob_hash, expected_hash);
     assert_eq!(slot_doc.blob_hash, parsed.blob_hash);
+}
+
+// ============================================================================
+// 6. Phase-2 Partial Failure + Dropped-Disk Retry Lineage Regressions
+// ============================================================================
+
+/// Phase-2 partial failure on middle disk `p1` (P=3 + host):
+/// - Phase 2 MUST NOT stop early: `p0`, `p2`, and `host` all commit `Committed(2)`.
+/// - Mirror RAM state (`seqno`, `current`, `committed_hash`, `parent_hash`) MUST
+///   advance to seqno 2 before returning `Err((Some(1), fatal))`.
+/// - Dropping `p1` (via `set_disks`, matching `ConfigManager::commit`) and running
+///   a retry / subsequent update MUST descend from `(2, H2)` (recording both
+///   `(1, H1)` and `(2, H2)` in `lineage`) and preserve v2's edit.
+/// - Even if `p0` later stops at `Committed(2)` while `p2 + host` advance to
+///   `Committed(4)`, full reload across `[p0, p1, p2] + host` MUST succeed
+///   without `LineageDiverged`.
+#[test]
+fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_diverged() {
+    let seed = 0x20F2_0001u64;
+    let mut ex = SimExecutor::from_seed(seed);
+    let p_devs = make_part2_devs(seed, 3);
+    let host = SimHostStore::new(substream(seed, "host"));
+    let meta = parity_meta_doc(seed, 2, 3);
+    let array_guid = meta.array_guid;
+    let p1_guid = meta.members[3].guid;
+
+    let mirror = drive(
+        &mut ex,
+        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+    )
+    .expect("format P=3");
+    let h1 = mirror.committed_hash();
+
+    // Fail `p1` on its 3rd write (Phase-2 header commit) while `p0`, `p2`, `host` are healthy.
+    p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+    p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+    p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+    let m_rc = Rc::new(mirror);
+    let r = m_rc.clone();
+    let res = drive(&mut ex, async move {
+        r.update_reporting_failed(|m| m.array_name = "p2-partial-v2".into())
+            .await
+    });
+    let mut mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+    match res {
+        Err((Some(1), ConfigStoreError::Dev(e))) => assert!(e.is_fatal()),
+        other => panic!("expected fatal Dev error on disk 1, got {other:?}"),
+    }
+    p_devs[1].clear_faults();
+
+    // Healthy replicas BEFORE (`p0`), AFTER (`p2`), and `host` MUST all have Committed(2)!
+    let p0_best = drive(&mut ex, {
+        let d = p_devs[0].clone();
+        let g = part2_geom();
+        async move { read_best(&d, &g, Some(&array_guid)).await }
+    })
+    .unwrap()
+    .unwrap();
+    let p1_best = drive(&mut ex, {
+        let d = p_devs[1].clone();
+        let g = part2_geom();
+        async move { read_best(&d, &g, Some(&array_guid)).await }
+    })
+    .unwrap()
+    .unwrap();
+    let p2_best = drive(&mut ex, {
+        let d = p_devs[2].clone();
+        let g = part2_geom();
+        async move { read_best(&d, &g, Some(&array_guid)).await }
+    })
+    .unwrap()
+    .unwrap();
+
+    assert_eq!((p0_best.phase, p0_best.seqno), (CommitPhase::Committed, 2));
+    assert_eq!(p0_best.meta.array_name, "p2-partial-v2");
+    assert_eq!((p1_best.phase, p1_best.seqno), (CommitPhase::Committed, 1));
+    assert_eq!(
+        (p2_best.phase, p2_best.seqno),
+        (CommitPhase::Committed, 2),
+        "Phase 2 must not stop early and leave healthy p2 at Tentative"
+    );
+    assert_eq!(p2_best.meta.array_name, "p2-partial-v2");
+    assert_eq!(host.durable_committed().unwrap().seqno, 2);
+    assert_eq!(
+        host.durable_committed().unwrap().meta.array_name,
+        "p2-partial-v2"
+    );
+    assert!(host.durable_tentative().is_none());
+
+    // Mirror RAM state MUST match Committed(2) so retries descend from (2, H2).
+    let h2 = p0_best.blob_hash;
+    assert_eq!(mirror.seqno(), 2);
+    assert_eq!(mirror.next_seqno(), 3);
+    assert_eq!(mirror.committed_hash(), h2);
+    assert_eq!(mirror.current().array_name, "p2-partial-v2");
+
+    // Drop `p1` via `set_disks` (matching `ConfigManager::commit` retry path),
+    // then simulate `p0` failing during Phase 1 of the next update so `p0` stays
+    // frozen at Committed(2, H2) while `p2 + host` advance to Committed(4)!
+    mirror.set_disks(vec![
+        (p_devs[0].clone(), part2_geom()),
+        (p_devs[2].clone(), part2_geom()),
+    ]);
+    p_devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+    let m_rc = Rc::new(mirror);
+    let r = m_rc.clone();
+    let res3 = drive(&mut ex, async move {
+        r.update_reporting_failed(|m| {
+            // Only mark `p1` Failed without touching `array_name` — v2's name MUST survive!
+            if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == p1_guid) {
+                mm.state = MemberState::Failed;
+            }
+        })
+        .await
+    });
+    let mut mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+    assert!(matches!(res3, Err((Some(0), ConfigStoreError::Dev(_)))));
+    p_devs[0].clear_faults();
+
+    // Drop `p0` too; retry on `[p2] + host` -> commits seqno 4 with lineage [(1, H1), (2, H2)].
+    mirror.retain_disks(|i| i != 0);
+    let m_rc = Rc::new(mirror);
+    let r = m_rc.clone();
+    let seq4 = drive(&mut ex, async move {
+        r.update_reporting_failed(|m| {
+            if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == p1_guid) {
+                mm.state = MemberState::Failed;
+            }
+        })
+        .await
+    })
+    .expect("retry after dropping p1 & p0 succeeds");
+    assert_eq!(seq4, 4);
+    assert_eq!(m_rc.current().array_name, "p2-partial-v2");
+    assert_eq!(
+        m_rc.current().member(p1_guid).unwrap().state,
+        MemberState::Failed
+    );
+    assert!(
+        m_rc.current()
+            .lineage
+            .iter()
+            .any(|e| e.seqno == 1 && e.blob_hash == h1)
+    );
+    assert!(
+        m_rc.current()
+            .lineage
+            .iter()
+            .any(|e| e.seqno == 2 && e.blob_hash == h2)
+    );
+    drop(m_rc);
+
+    // Full reload with ALL disks (`p0` at Committed(2), `p1` at Committed(1)+Tentative(2),
+    // `p2` & `host` at Committed(4)) MUST succeed with ZERO `LineageDiverged`!
+    let (reloaded, report) =
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+            .expect("full reload after Phase-2 partial failure + dropped-disk retries");
+    assert_eq!(report.adopted_seqno, 4);
+    assert_eq!(report.repropagated, vec![0, 1]);
+    assert!(!report.host_repropagated);
+    assert_eq!(reloaded.current().array_name, "p2-partial-v2");
+    assert_eq!(
+        reloaded.current().member(p1_guid).unwrap().state,
+        MemberState::Failed
+    );
+}
+
+/// Additional Phase-2 partial failure edge cases:
+/// - Subtest A: First disk (`p0`) fails Phase-2 `write_at`; `p1` & `host` commit;
+///   drop `p0`, update, full reload.
+/// - Subtest B: `p0` fails Phase-2 `flush()` AFTER `write_at(0)` already landed
+///   `Committed(2)` while `p1` fails Phase-2 `write_at(0)` (disk-only `NoHostStore`);
+///   dropping `p0` + updating `p1` + full reload succeeds both with and without `power_cut()`.
+/// - Subtest C: `host.commit()` fails in Phase 2 after parity disks committed;
+///   RAM advances to 2 so next update preserves v2 and full reload never diverges.
+/// - Subtest D: ALL replicas fail before writing `Committed` in Phase 2 -> RAM
+///   does NOT advance (`seqno == 1`), `next_seqno == 3`, and next update succeeds.
+/// - Subtest E: Mixed Phase-2 errors (transient on `p0`, fatal on `p1`, `p2 + host`
+///   succeed) -> reports fatal `Some(1)` so coordinator drops the dead disk immediately.
+#[test]
+fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority() {
+    // --- Subtest A: First disk `p0` fails Phase-2 write_at; `p1` + `host` commit ---
+    {
+        let seed = 0x20F2_000A;
+        let mut ex = SimExecutor::from_seed(seed);
+        let p_devs = make_part2_devs(seed, 2);
+        let host = SimHostStore::new(substream(seed, "host-a"));
+        let meta = parity_meta_doc(seed, 2, 2);
+        let array_guid = meta.array_guid;
+        let p0_guid = meta.members[2].guid;
+
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        )
+        .unwrap();
+
+        p_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let res = drive(&mut ex, async move {
+            r.update_reporting_failed(|m| m.array_name = "first-disk-p2-fail".into())
+                .await
+        });
+        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        assert!(matches!(res, Err((Some(0), ConfigStoreError::Dev(_)))));
+        p_devs[0].clear_faults();
+
+        // `p1` and `host` committed seqno 2 and mirror RAM advanced.
+        assert_eq!(mirror.seqno(), 2);
+        assert_eq!(mirror.current().array_name, "first-disk-p2-fail");
+        assert_eq!(host.durable_committed().unwrap().seqno, 2);
+
+        mirror.retain_disks(|i| i != 0);
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let seq3 = drive(&mut ex, async move {
+            r.update(|m| {
+                m.members
+                    .iter_mut()
+                    .find(|mm| mm.guid == p0_guid)
+                    .unwrap()
+                    .state = MemberState::Failed;
+            })
+            .await
+        })
+        .expect("follow-up update on surviving p1 + host");
+        assert_eq!(seq3, 3);
+        drop(m_rc);
+
+        let (reloaded, rep) =
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                .expect("full reload after p0 Phase-2 fail");
+        assert_eq!(rep.adopted_seqno, 3);
+        assert_eq!(rep.repropagated, vec![0]);
+        assert_eq!(reloaded.current().array_name, "first-disk-p2-fail");
+        assert_eq!(
+            reloaded.current().member(p0_guid).unwrap().state,
+            MemberState::Failed
+        );
+    }
+
+    // --- Subtest B: `p0` fails Phase-2 `flush()` after `write_at(0)`, `p1` fails `write_at(0)` ---
+    for power_cut_p0 in [false, true] {
+        let seed = 0x20F2_00B0 + u64::from(power_cut_p0);
+        let mut ex = SimExecutor::from_seed(seed);
+        let p_devs = make_part2_devs(seed, 2);
+        let meta = parity_meta_doc(seed, 2, 2);
+        let array_guid = meta.array_guid;
+
+        let mirror = drive(&mut ex, ConfigMirror::format(pairs(&p_devs), meta)).unwrap();
+
+        // Phase 1 issues 1 flush per disk; fail `p0`'s 2nd flush (Phase 2) AFTER `write_at(0)`!
+        p_devs[0].push_fault(OpKind::Flush, FaultAction::DelaySteps(0));
+        p_devs[0].push_fault(OpKind::Flush, FaultAction::ErrIo { transient: false });
+        // Fail `p1`'s 3rd write (Phase-2 `write_at(0)`) transiently.
+        p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let res = drive(&mut ex, async move {
+            r.update_reporting_failed(|m| m.array_name = "flush-after-write".into())
+                .await
+        });
+        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        assert!(matches!(res, Err((Some(0), ConfigStoreError::Dev(e))) if e.is_fatal()));
+        p_devs[0].clear_faults();
+        p_devs[1].clear_faults();
+
+        // Because `p0`'s Phase-2 `write_at(0)` succeeded, RAM MUST advance to seqno 2!
+        assert_eq!(mirror.seqno(), 2);
+        assert_eq!(mirror.current().array_name, "flush-after-write");
+
+        // Drop dead `p0` and commit seqno 3 on `p1`.
+        mirror.retain_disks(|i| i != 0);
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let seq3 = drive(&mut ex, async move {
+            r.update(|m| m.array_name = "after-flush-fail-v3".into())
+                .await
+        })
+        .expect("p1 commits seqno 3");
+        assert_eq!(seq3, 3);
+        drop(m_rc);
+
+        if power_cut_p0 {
+            p_devs[0].power_cut();
+        }
+        // Full reload across `[p0, p1]`: whether `p0` kept Committed(2) (no power cut)
+        // or dropped back to Committed(1) (power cut), BOTH are in seqno 3's lineage!
+        let (reloaded, rep) = drive(&mut ex, {
+            let disks = pairs(&p_devs);
+            async move { ConfigMirror::assemble(disks, Some(&array_guid)).await }
+        })
+        .expect("full reload after flush-after-write Phase-2 failure");
+        assert_eq!(rep.adopted_seqno, 3);
+        assert_eq!(rep.repropagated, vec![0]);
+        assert_eq!(reloaded.current().array_name, "after-flush-fail-v3");
+    }
+
+    // --- Subtest C: `host.commit()` fails in Phase 2 after parity disks committed ---
+    {
+        let seed = 0x20F2_000C;
+        let mut ex = SimExecutor::from_seed(seed);
+        let p_devs = make_part2_devs(seed, 2);
+        let host = SimHostStore::new(substream(seed, "host-c"));
+        let meta = parity_meta_doc(seed, 2, 2);
+        let array_guid = meta.array_guid;
+        let d0_guid = meta.members[0].guid;
+
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        )
+        .unwrap();
+
+        host.push_fault(
+            HostOpKind::Commit,
+            HostFaultAction::ErrIo { transient: true },
+        );
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let res = drive(&mut ex, async move {
+            r.update_reporting_failed(|m| m.array_name = "host-commit-fail-v2".into())
+                .await
+        });
+        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        assert!(matches!(res, Err((None, ConfigStoreError::Dev(_)))));
+        host.clear_faults();
+
+        // Both parity disks committed seqno 2 -> RAM MUST advance to 2.
+        assert_eq!(mirror.seqno(), 2);
+        assert_eq!(mirror.current().array_name, "host-commit-fail-v2");
+        assert_eq!(host.durable_committed().unwrap().seqno, 1);
+
+        // Drop `p0` (leaving `p0` at Committed(2)) and commit a follow-up edit on `p1 + host`.
+        mirror.retain_disks(|i| i != 0);
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let seq3 = drive(&mut ex, async move {
+            r.update(|m| {
+                m.members
+                    .iter_mut()
+                    .find(|mm| mm.guid == d0_guid)
+                    .unwrap()
+                    .name = "d0-renamed".into();
+            })
+            .await
+        })
+        .expect("follow-up update succeeds");
+        assert_eq!(seq3, 3);
+        drop(m_rc);
+
+        let (reloaded, rep) =
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                .expect("full reload after host.commit() Phase-2 fail");
+        assert_eq!(rep.adopted_seqno, 3);
+        assert_eq!(rep.repropagated, vec![0]);
+        assert_eq!(reloaded.current().array_name, "host-commit-fail-v2");
+        assert_eq!(
+            reloaded.current().member(d0_guid).unwrap().name,
+            "d0-renamed"
+        );
+    }
+
+    // --- Subtest D: ALL replicas fail BEFORE writing Committed in Phase 2 ---
+    {
+        let seed = 0x20F2_000D;
+        let mut ex = SimExecutor::from_seed(seed);
+        let p_devs = make_part2_devs(seed, 2);
+        let host = SimHostStore::new(substream(seed, "host-d"));
+        let meta = parity_meta_doc(seed, 2, 2);
+        let array_guid = meta.array_guid;
+        let init_name = meta.array_name.clone();
+
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        )
+        .unwrap();
+
+        for d in &p_devs {
+            d.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+            d.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+            d.push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+        }
+        host.push_fault(
+            HostOpKind::Commit,
+            HostFaultAction::ErrIo { transient: true },
+        );
+
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let res = drive(&mut ex, async move {
+            r.update_reporting_failed(|m| m.array_name = "all-p2-failed".into())
+                .await
+        });
+        let mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        assert!(matches!(res, Err((Some(0), ConfigStoreError::Dev(_)))));
+        for d in &p_devs {
+            d.clear_faults();
+        }
+        host.clear_faults();
+
+        // ZERO replicas wrote Committed(2) -> RAM MUST stay at seqno 1!
+        assert_eq!(mirror.seqno(), 1);
+        assert_eq!(mirror.next_seqno(), 3);
+        assert_eq!(mirror.current().array_name, init_name);
+
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let seq3 = drive(&mut ex, async move {
+            r.update(|m| m.array_name = "clean-after-all-fail".into())
+                .await
+        })
+        .expect("subsequent update succeeds at seqno 3");
+        assert_eq!(seq3, 3);
+        drop(m_rc);
+
+        let (reloaded, rep) =
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).unwrap();
+        assert_eq!(rep.adopted_seqno, 3);
+        assert_eq!(reloaded.current().array_name, "clean-after-all-fail");
+    }
+
+    // --- Subtest E: Phase-2 transient error on p0 + fatal error on p1 prefers fatal Some(1) ---
+    {
+        let seed = 0x20F2_000E;
+        let mut ex = SimExecutor::from_seed(seed);
+        let p_devs = make_part2_devs(seed, 3);
+        let host = SimHostStore::new(substream(seed, "host-e"));
+        let meta = parity_meta_doc(seed, 2, 3);
+        let array_guid = meta.array_guid;
+
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        )
+        .unwrap();
+
+        p_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
+
+        p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+        p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let res = drive(&mut ex, async move {
+            r.update_reporting_failed(|m| m.array_name = "mixed-p2-err".into())
+                .await
+        });
+        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        match res {
+            Err((Some(1), ConfigStoreError::Dev(e))) => assert!(e.is_fatal()),
+            other => {
+                panic!("expected fatal disk 1 error preferred over transient disk 0, got {other:?}")
+            }
+        }
+        p_devs[0].clear_faults();
+        p_devs[1].clear_faults();
+
+        assert_eq!(mirror.seqno(), 2);
+        assert_eq!(host.durable_committed().unwrap().seqno, 2);
+
+        mirror.retain_disks(|i| i != 1);
+        let m_rc = Rc::new(mirror);
+        let r = m_rc.clone();
+        let seq3 = drive(&mut ex, async move {
+            r.update(|m| m.array_name = "after-mixed-drop".into()).await
+        })
+        .expect("follow-up update on [p0, p2] + host");
+        assert_eq!(seq3, 3);
+        drop(m_rc);
+
+        let (reloaded, rep) =
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).unwrap();
+        assert_eq!(rep.adopted_seqno, 3);
+        assert_eq!(rep.repropagated, vec![1]);
+        assert_eq!(reloaded.current().array_name, "after-mixed-drop");
+    }
 }

@@ -440,8 +440,8 @@ pub enum MetaError {
     DuplicateGuid(Guid),
     /// Two members share a name.
     DuplicateName(String),
-    /// A replacement references a GUID that is not a member (`old`) or that
-    /// is already a member (`new`).
+    /// A replacement references an unknown/duplicate `old` member, an already
+    /// in-use `new` GUID, or a `role` that disagrees with `old`'s member role.
     BadReplacement,
     /// A member's recorded tail/dedicated metadata geometry is missing,
     /// forbidden in this mode, or malformed.
@@ -487,7 +487,9 @@ impl std::fmt::Display for MetaError {
             MetaError::NoParityMembers => f.write_str("config declares no parity members"),
             MetaError::DuplicateGuid(g) => write!(f, "duplicate guid: {g}"),
             MetaError::DuplicateName(n) => write!(f, "duplicate member name: {n}"),
-            MetaError::BadReplacement => f.write_str("replacement references an invalid guid"),
+            MetaError::BadReplacement => {
+                f.write_str("replacement has invalid guid, role mismatch, or duplicate target")
+            }
             MetaError::BadMemberGeometry(g) => write!(f, "member {g} has invalid tail geometry"),
             MetaError::BadMemberUsable(g) => {
                 write!(f, "member {g} has invalid usable_bytes/io_offset")
@@ -567,11 +569,11 @@ impl ArrayMeta {
             ParityScheme::NonraidPq => 512,
         };
 
-        let mut guids = std::collections::BTreeSet::new();
+        let mut member_roles = std::collections::BTreeMap::new();
         let mut names = std::collections::BTreeSet::new();
         let mut seen_slots = std::collections::BTreeSet::new();
         for (m, dref) in self.members_with_refs() {
-            if !guids.insert(m.guid) {
+            if member_roles.insert(m.guid, m.role).is_some() {
                 return Err(MetaError::DuplicateGuid(m.guid));
             }
             if !names.insert(m.name.as_str()) {
@@ -673,14 +675,22 @@ impl ArrayMeta {
                 }
             }
         }
+        let mut seen_old = std::collections::BTreeSet::new();
+        let mut seen_new = std::collections::BTreeSet::new();
         for r in &self.replacements {
-            // `old` must be a member; `new` must NOT already be one (it takes
-            // over old's slot only when the completing update swaps it in).
-            if !guids.contains(&r.old) || guids.contains(&r.new) {
+            // `old` must be an existing member with matching role, targeted by
+            // at most one replacement; `new` must NOT already be a member (it
+            // takes over `old`'s slot only when the completing update swaps it
+            // in) or claimed by another replacement.
+            let Some(&old_role) = member_roles.get(&r.old) else {
                 return Err(MetaError::BadReplacement);
-            }
-            if !guids.insert(r.new) {
-                return Err(MetaError::DuplicateGuid(r.new));
+            };
+            if r.role != old_role
+                || !seen_old.insert(r.old)
+                || member_roles.contains_key(&r.new)
+                || !seen_new.insert(r.new)
+            {
+                return Err(MetaError::BadReplacement);
             }
         }
         self.to_layout()?;
@@ -989,6 +999,86 @@ mod tests {
             cursor_granule: 0,
         });
         assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // role mismatch: Data member targeted as Parity.
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(7),
+            role: MemberRole::Parity,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // role mismatch: Parity member targeted as Data.
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(3),
+            new: guid(7),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // duplicate `old`: two replacements targeting the same existing member
+        // with distinct fresh spares must be rejected.
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(7),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(8),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // chained replacement (`r2.old == r1.new`): `guid(7)` is not a member.
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(7),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        m.replacements.push(ReplacementMeta {
+            old: guid(7),
+            new: guid(8),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // self-replacement (`old == new`).
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(1),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Err(MetaError::BadReplacement));
+
+        // two distinct valid simultaneous replacements (distinct old, distinct
+        // fresh spares, matching roles) are accepted.
+        let mut m = base();
+        m.replacements.push(ReplacementMeta {
+            old: guid(1),
+            new: guid(7),
+            role: MemberRole::Data,
+            cursor_granule: 0,
+        });
+        m.replacements.push(ReplacementMeta {
+            old: guid(3),
+            new: guid(8),
+            role: MemberRole::Parity,
+            cursor_granule: 0,
+        });
+        assert_eq!(m.validate(), Ok(()));
     }
 
     #[test]
