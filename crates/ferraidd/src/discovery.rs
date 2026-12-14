@@ -897,6 +897,9 @@ fn inspect_devices_readonly(
     devices: &[PathBuf],
     opts: &AssembleOptions,
 ) -> Result<(Vec<CandidateSource>, Vec<AnchoredReplica>)> {
+    let auto_scanned = devices.is_empty();
+    let skip_unreadable = opts.allow_degraded || auto_scanned;
+
     // Optionally collect udev metadata from `scan_dirs` (explicitly requested,
     // or default udev dirs when `devices` is empty or contains block devices).
     let has_block = devices.iter().any(|p| {
@@ -905,7 +908,7 @@ fn inspect_devices_readonly(
     });
     let udev_map: BTreeMap<DeviceKey, CandidateAcc> = if let Some(ref dirs) = opts.scan_dirs {
         collect_udev_metadata(dirs)
-    } else if devices.is_empty() || has_block {
+    } else if auto_scanned || has_block {
         collect_udev_metadata(&ScanDirs::default())
     } else {
         BTreeMap::new()
@@ -915,7 +918,7 @@ fn inspect_devices_readonly(
     let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
     let mut input_paths: Vec<PathBuf> = Vec::new();
-    if devices.is_empty() {
+    if auto_scanned {
         for acc in udev_map.values() {
             if seen_keys.insert(
                 std::fs::metadata(&acc.path)
@@ -960,34 +963,54 @@ fn inspect_devices_readonly(
     let mut sources: Vec<CandidateSource> = Vec::new();
     let mut anchored: Vec<AnchoredReplica> = Vec::new();
 
+    let log_skip = |msg: std::fmt::Arguments<'_>| {
+        if auto_scanned {
+            log::debug!("auto-scan: {msg}");
+        } else {
+            log::warn!("degraded probe: {msg}");
+        }
+    };
+
     for path in &input_paths {
         let canon = match std::fs::canonicalize(path) {
             Ok(c) => c,
-            Err(e) if opts.allow_degraded => {
-                log::warn!(
-                    "degraded probe: skipping unreadable path {}: {e}",
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!(
+                    "skipping unreadable path {}: {e}",
                     path.display()
-                );
+                ));
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
         };
         let file = match std::fs::File::open(&canon) {
             Ok(f) => f,
-            Err(e) if opts.allow_degraded => {
-                log::warn!(
-                    "degraded probe: skipping unreadable device {}: {e}",
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!(
+                    "skipping unreadable device {}: {e}",
                     canon.display()
-                );
+                ));
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", canon.display())),
         };
-        let md = file
-            .metadata()
-            .with_context(|| format!("stat {}", canon.display()))?;
+        let md = match file.metadata() {
+            Ok(md) => md,
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!(
+                    "skipping unstatable device {}: {e}",
+                    canon.display()
+                ));
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", canon.display())),
+        };
         let Some((key, dev_num, is_block)) = device_key_for(&md) else {
-            if opts.allow_degraded {
+            if skip_unreadable {
+                log_skip(format_args!(
+                    "skipping unsupported device type {}",
+                    canon.display()
+                ));
                 continue;
             }
             bail!(
@@ -997,15 +1020,22 @@ fn inspect_devices_readonly(
         };
         let geo = match backing_geometry(&file) {
             Ok(g) => g,
-            Err(e) if opts.allow_degraded => {
-                log::warn!(
-                    "degraded probe: skipping {} geometry error: {e:#}",
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!(
+                    "skipping {} geometry error: {e:#}",
                     canon.display()
-                );
+                ));
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("geometry {}", canon.display())),
         };
+        if geo.size_bytes == 0 && skip_unreadable {
+            log_skip(format_args!(
+                "skipping zero-size device {}",
+                canon.display()
+            ));
+            continue;
+        }
         let dev_len = geo.size_bytes;
         let logical_bs = 1u64 << geo.logical_bs_shift;
         let parent_dev_num = if is_block {
@@ -1038,8 +1068,8 @@ fn inspect_devices_readonly(
 
         let fdev = match FileDev::open(&canon, false) {
             Ok(d) => d,
-            Err(e) if opts.allow_degraded => {
-                log::warn!("degraded probe: skipping {}: {e}", canon.display());
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!("skipping {}: {e}", canon.display()));
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", canon.display())),
@@ -1048,11 +1078,11 @@ fn inspect_devices_readonly(
         // 1. Direct tail anchor check (v1 TailAll OR v2 kernel Partition 2).
         let direct_anchor = match smol::block_on(probe_anchor(&fdev)) {
             Ok(a) => a,
-            Err(e) if opts.allow_degraded => {
-                log::warn!(
-                    "degraded probe: skipping {} after anchor IO error: {e}",
+            Err(e) if skip_unreadable => {
+                log_skip(format_args!(
+                    "skipping {} after anchor IO error: {e}",
                     canon.display()
-                );
+                ));
                 continue;
             }
             Err(e) => bail!("probe {}: {e}", canon.display()),
@@ -3416,5 +3446,155 @@ mod tests {
         assert_eq!(parse_sysfs_dev_num("259:12"), Some((259, 12)));
         assert_eq!(parse_sysfs_dev_num("bad"), None);
         assert_eq!(parse_sysfs_dev_num("8:"), None);
+    }
+
+    #[test]
+    fn inspect_devices_readonly_auto_scan_skips_bad_candidates() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = TmpDir::new("auto_scan_skip");
+        let backing = root.join("backing");
+        let by_id = root.join("by-id");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&by_id).unwrap();
+
+        // Valid non-empty candidate.
+        let good = backing.join("good.img");
+        let f = std::fs::File::create(&good).unwrap();
+        f.set_len(1 << 20).unwrap();
+        drop(f);
+        symlink(&good, by_id.join("ata-GOOD")).unwrap();
+
+        // Zero-size regular file (e.g. empty media / unattached device).
+        let empty = backing.join("empty.img");
+        std::fs::File::create(&empty).unwrap();
+        symlink(&empty, by_id.join("ata-EMPTY")).unwrap();
+
+        // Dangling symlink.
+        symlink(backing.join("missing.img"), by_id.join("ata-DANGLING")).unwrap();
+
+        // FIFO (non-regular, non-block file).
+        let fifo = backing.join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        symlink(&fifo, by_id.join("ata-FIFO")).unwrap();
+
+        // Permission-denied regular file (hits File::open error on non-root,
+        // mirroring ENOMEDIUM on /dev/sr0).
+        let unreadable = backing.join("unreadable.img");
+        let f = std::fs::File::create(&unreadable).unwrap();
+        f.set_len(1 << 20).unwrap();
+        drop(f);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(&unreadable, by_id.join("ata-UNREADABLE")).unwrap();
+
+        let opts = AssembleOptions {
+            scan_dirs: Some(ScanDirs {
+                by_id: Some(by_id),
+                by_partuuid: None,
+                by_parttypeuuid: None,
+            }),
+            ..AssembleOptions::default()
+        };
+        let (sources, anchored) = inspect_devices_readonly(&[], &opts)
+            .expect("auto-scan must skip unopenable, unsupported, and zero-size entries");
+
+        // Restore permissions before cleanup regardless of assertions below.
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
+
+        let good_canon = std::fs::canonicalize(&good).unwrap();
+        let empty_canon = std::fs::canonicalize(&empty).unwrap();
+        assert!(anchored.is_empty());
+        assert!(
+            sources.iter().any(|s| s.cand.path == good_canon),
+            "valid candidate must be returned"
+        );
+        assert!(
+            !sources.iter().any(|s| s.cand.path == empty_canon),
+            "zero-size candidate must be skipped during auto-scan"
+        );
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            assert_eq!(
+                sources.len(),
+                1,
+                "only the readable non-empty candidate should survive auto-scan"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_devices_readonly_explicit_devices_fails_without_allow_degraded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TmpDir::new("explicit_strict");
+        let good = root.join("good.img");
+        let f = std::fs::File::create(&good).unwrap();
+        f.set_len(1 << 20).unwrap();
+        drop(f);
+
+        let missing = root.join("does_not_exist.img");
+        let unsupported = root.join("dir_not_a_blockdev");
+        std::fs::create_dir_all(&unsupported).unwrap();
+
+        let empty = root.join("empty.img");
+        std::fs::File::create(&empty).unwrap();
+
+        let unreadable = root.join("unreadable.img");
+        let f = std::fs::File::create(&unreadable).unwrap();
+        f.set_len(1 << 20).unwrap();
+        drop(f);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let strict = AssembleOptions::default();
+        assert!(
+            inspect_devices_readonly(std::slice::from_ref(&missing), &strict).is_err(),
+            "explicit nonexistent device must error when allow_degraded is false"
+        );
+        assert!(
+            inspect_devices_readonly(std::slice::from_ref(&unsupported), &strict).is_err(),
+            "explicit unsupported device type must error when allow_degraded is false"
+        );
+        assert!(
+            inspect_devices_readonly(&[good.clone(), missing.clone()], &strict).is_err(),
+            "explicit device list with a missing entry must error when allow_degraded is false"
+        );
+
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            assert!(
+                inspect_devices_readonly(std::slice::from_ref(&unreadable), &strict).is_err(),
+                "explicit unreadable device must error when allow_degraded is false"
+            );
+        }
+
+        // Contrast: allow_degraded skips unreadable/missing/unsupported/zero-size explicit entries.
+        let degraded = AssembleOptions {
+            allow_degraded: true,
+            ..AssembleOptions::default()
+        };
+        let (sources, anchored) = inspect_devices_readonly(
+            &[
+                good.clone(),
+                missing,
+                unsupported,
+                empty,
+                unreadable.clone(),
+            ],
+            &degraded,
+        )
+        .expect("allow_degraded must skip bad explicit devices");
+
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
+
+        let good_canon = std::fs::canonicalize(&good).unwrap();
+        assert!(anchored.is_empty());
+        assert!(sources.iter().any(|s| s.cand.path == good_canon));
+        if !is_root {
+            assert_eq!(sources.len(), 1);
+        }
     }
 }
