@@ -58,7 +58,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
@@ -256,6 +256,23 @@ pub struct FuzzSummary {
     pub shape_extreme_ragged: u32,
     /// Runs configured with sub-region (1–2 granule) tiny disks.
     pub shape_tiny_subregion: u32,
+    // --- verify, cooperative cancel, and checkpointed rebuild resume counters ---
+    /// Read-only `verify_step` sweeps completed (clean concurrent and post-corruption).
+    pub verify_runs: u32,
+    /// Read-only `verify_step` sweeps after silent parity corruption confirming
+    /// `mismatched_granules > 0` and zero writes to any disk.
+    pub verify_corrupt_runs: u32,
+    /// Cooperative mid-sweep cancellations (`cancel_verify`, `cancel_scrub`,
+    /// `cancel_rebuild`) verified free of `RangeLockTable` stripe-lock leaks.
+    pub cancelled_jobs: u32,
+    /// Mid-sweep `cancel_verify` runs alongside active writers.
+    pub cancel_verify_runs: u32,
+    /// Mid-sweep `cancel_scrub` runs alongside active writers.
+    pub cancel_scrub_runs: u32,
+    /// Mid-sweep `cancel_rebuild` runs alongside active writers.
+    pub cancel_rebuild_runs: u32,
+    /// Multi-crash `cursor_granule` checkpointed rebuild resumes (`replace_disk_at_cursor`).
+    pub multi_crash_checkpoint_resumes: u32,
 }
 
 impl std::ops::AddAssign for FuzzSummary {
@@ -305,6 +322,13 @@ impl std::ops::AddAssign for FuzzSummary {
         self.shape_quad_parity += rhs.shape_quad_parity;
         self.shape_extreme_ragged += rhs.shape_extreme_ragged;
         self.shape_tiny_subregion += rhs.shape_tiny_subregion;
+        self.verify_runs += rhs.verify_runs;
+        self.verify_corrupt_runs += rhs.verify_corrupt_runs;
+        self.cancelled_jobs += rhs.cancelled_jobs;
+        self.cancel_verify_runs += rhs.cancel_verify_runs;
+        self.cancel_scrub_runs += rhs.cancel_scrub_runs;
+        self.cancel_rebuild_runs += rhs.cancel_rebuild_runs;
+        self.multi_crash_checkpoint_resumes += rhs.multi_crash_checkpoint_resumes;
     }
 }
 
@@ -1060,31 +1084,113 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
     Ok(h.summary)
 }
 
+/// Shared async task completion slot used by concurrent fuzz scenarios.
+type TaskSlot<T> = Rc<RefCell<Option<Result<T, String>>>>;
+
+/// Helper: read `dev_writes` for `target` from `ArrayCore::disk_metrics()`.
+fn disk_dev_writes(core: &ArrayCore<Wdev>, target: DiskRef) -> u64 {
+    core.disk_metrics()
+        .into_iter()
+        .find(|(d, _)| *d == target)
+        .map(|(_, m)| m.dev_writes)
+        .unwrap_or(0)
+}
+
+/// Probe `RangeLockTable` liveness at specific granule indices right after a
+/// cooperative mid-sweep cancel (`cancel_verify` / `cancel_scrub` /
+/// `cancel_rebuild`): writes to a healthy covering vdev (or issues a locked
+/// degraded read on `exclude_vdev` when no other disk covers that granule, e.g.
+/// `N = 1` or a ragged deep disk). Any leaked stripe lock stalls `h.drive`.
+fn probe_granule_locks(
+    h: &mut Harness,
+    granules: &[u64],
+    exclude_vdev: Option<usize>,
+    rng: &mut ChaCha8Rng,
+    what: &str,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let total_granules = h.rig.core.parity_cover().div_ceil(h.geo.granule);
+    let mut seen: Vec<u64> = Vec::with_capacity(granules.len());
+    for &g_idx in granules {
+        if g_idx >= total_granules || seen.contains(&g_idx) {
+            continue;
+        }
+        seen.push(g_idx);
+        let off = g_idx * h.geo.granule;
+        let healthy_v = (0..h.geo.data_lens.len()).find(|&v| {
+            exclude_vdev != Some(v)
+                && h.geo.data_lens[v] > off
+                && h.rig.core.data_health(v) == Some(DiskHealth::Healthy)
+        });
+        if let Some(v) = healthy_v {
+            let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+            let len = align.min(h.geo.data_lens[v] - off) as usize;
+            let pay: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let core = h.rig.core.clone();
+            let p = pay.clone();
+            h.drive(
+                async move {
+                    let mut buf = AlignedBuf::new(p.len());
+                    buf.as_mut_slice().copy_from_slice(&p);
+                    core.write(v, off, &buf).await.map_err(|e| e.to_string())
+                },
+                what,
+            )?
+            .map_err(|context| Failure { seed, context })?;
+            h.shadow[v][off as usize..off as usize + len].copy_from_slice(&pay);
+        } else if let Some(v) = exclude_vdev
+            && h.geo.data_lens[v] > off
+        {
+            // Degraded read acquires `self.locks.lock(g_idx..g_idx + 1)` too.
+            let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+            let len = align.min(h.geo.data_lens[v] - off) as usize;
+            let expected = h.shadow[v][off as usize..off as usize + len].to_vec();
+            let core = h.rig.core.clone();
+            let got = h
+                .drive(
+                    async move {
+                        let mut buf = AlignedBuf::new(len);
+                        core.read(v, off, &mut buf)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(buf.as_slice().to_vec())
+                    },
+                    what,
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            ensure!(
+                h,
+                got == expected,
+                "{what}: degraded lock-probe read of vdev {v} granule {g_idx} mismatched shadow"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Plain writes + flushes, then settle (commits everything). A seeded ~25%
 /// of these phases additionally run a full scrub CONCURRENTLY with the
-/// writer lanes (the scrub-vs-live-RMW stripe-lock interaction).
+/// writer lanes (the scrub-vs-live-RMW stripe-lock interaction). On the
+/// remaining phases, a dedicated substream (`wl-verify-cancel-{epoch}`)
+/// additionally exercises concurrent read-only `verify_step` (asserting
+/// `mismatched_granules == 0`) and mid-sweep cooperative `cancel_verify` /
+/// `cancel_scrub` alongside active disjoint-lane writers with lock-leak
+/// probes at the exact cancelled granules.
 ///
-/// Why the existing oracles stay valid with the scrub in the mix: every
+/// Why the existing oracles stay valid with the scrub/verify in the mix: every
 /// phase exits through a settle (or scrub-done flush) + `audit_durable`, so
 /// a workload phase always *starts* with the live view a consistent codeword
 /// everywhere, and each `ArrayCore::write` preserves live consistency under
-/// its stripe lock. `scrub_step` inspects each granule under that same lock,
-/// so it can only ever observe a consistent live codeword — it repairs
-/// nothing and writes nothing, leaving the shadow, the durable data images,
-/// and `audit_durable`'s expectations untouched. A `repaired_parity > 0`
-/// here would mean a live write hole visible under the stripe lock — a real
-/// core bug — so it is asserted `== 0` rather than tolerated. The scrub is
-/// also driven to DONE within the phase: `ArrayCore` keeps the scrub cursor
-/// between steps, and a leftover mid-array cursor would make `corrupt_phase`
-/// resume past its corrupted granule and fail falsely (done resets the
-/// cursor and flushes parity). The array is always all-healthy at workload
-/// entry (fail/rebuild completes its rebuild; crash/fault phases reopen a
-/// fresh core), so scrub's healthy-array gate cannot trip.
+/// its stripe lock. `scrub_step` and `verify_step` inspect each granule under
+/// that same lock, so they can only ever observe a consistent live codeword —
+/// `scrub_step` repairs nothing and `verify_step` reports zero mismatches,
+/// leaving the shadow, the durable data images, and `audit_durable`'s
+/// expectations untouched. Cooperative `cancel_verify` / `cancel_scrub` resets
+/// the cursor cleanly so no stale cursor leaks into later phases.
 ///
-/// Determinism note: the sub-branch draw comes from a dedicated substream
-/// (`wl-scrub-{epoch}`), NOT `phase_rng`, so every existing consumer's draw
-/// sequence is unperturbed (substream non-perturbation, seed.rs); only runs
-/// where the branch fires explore a different executor schedule.
+/// Determinism note: the sub-branch draws come from dedicated substreams
+/// (`wl-scrub-{epoch}` and `wl-verify-cancel-{epoch}`), NOT `phase_rng`, so
+/// every existing consumer's draw sequence is unperturbed.
 fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
     h.summary.workloads += 1;
     h.epoch += 1;
@@ -1171,25 +1277,354 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
             seed: h.seed,
             context,
         })?;
-    } else {
-        let res = h.drive(
-            async move {
-                for (vdev, off, pay) in &payloads {
+        for l in &lanes {
+            h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
+                .copy_from_slice(&l.payload);
+        }
+        return h.audit_durable("workload settle audit");
+    }
+
+    let mut vrng = substream(h.seed, &format!("wl-verify-cancel-{}", h.epoch));
+    let trigger_prob = if cfg.adversarial { 0.85 } else { 0.35 };
+    if vrng.random_bool(trigger_prob) {
+        let total_granules = h.rig.core.parity_cover().div_ceil(h.geo.granule);
+        let mode = if total_granules >= 2 {
+            vrng.random_range(0..3u32)
+        } else {
+            0
+        };
+        let payloads = Rc::new(payloads);
+        let wres0: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        let wres1: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        for (t, slot) in [(0usize, wres0.clone()), (1usize, wres1.clone())] {
+            let core = core.clone();
+            let payloads = payloads.clone();
+            h.exe.spawn(async move {
+                let mut out = Ok(());
+                let mut k = t;
+                while k < payloads.len() {
+                    let (vdev, off, ref pay) = payloads[k];
                     let mut buf = AlignedBuf::new(pay.len());
                     buf.as_mut_slice().copy_from_slice(pay);
-                    core.write(*vdev, *off, &buf)
-                        .await
-                        .map_err(|e| format!("write: {e}"))?;
+                    if let Err(e) = core.write(vdev, off, &buf).await {
+                        out = Err(format!("concurrent writer {t}: {e}"));
+                        break;
+                    }
+                    k += 2;
                 }
-                core.settle().await.map_err(|e| format!("settle: {e}"))
-            },
-            "workload phase",
-        )?;
-        res.map_err(|context| Failure {
+                *slot.borrow_mut() = Some(out);
+            });
+        }
+
+        match mode {
+            0 => {
+                // Concurrent clean `verify_step` racing active disjoint-lane writers.
+                let batch = vrng.random_range(1..=4u64);
+                let vres: TaskSlot<(u64, u64, u64)> = Rc::new(RefCell::new(None));
+                {
+                    let core = core.clone();
+                    let vres = vres.clone();
+                    h.exe.spawn(async move {
+                        let out = loop {
+                            match core.verify_step(batch).await {
+                                Ok(r) if r.progress.done => {
+                                    if r.aborted {
+                                        break Err("completed verify reported aborted=true".into());
+                                    }
+                                    break Ok((
+                                        r.clean_granules,
+                                        r.mismatched_granules,
+                                        r.progress.total,
+                                    ));
+                                }
+                                Ok(_) => yield_now().await,
+                                Err(e) => break Err(format!("concurrent verify: {e}")),
+                            }
+                        };
+                        *vres.borrow_mut() = Some(out);
+                    });
+                }
+                let (w0, w1, v2) = (wres0.clone(), wres1.clone(), vres.clone());
+                let out = h.exe.run_until(
+                    move || w0.borrow().is_some() && w1.borrow().is_some() && v2.borrow().is_some(),
+                    10_000_000,
+                );
+                ensure!(
+                    h,
+                    matches!(out, RunOutcome::PredicateMet),
+                    "workload+verify phase: executor stalled/budget ({out:?})"
+                );
+                wres0
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                wres1
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                let (clean, mismatched, total) =
+                    vres.borrow_mut()
+                        .take()
+                        .unwrap()
+                        .map_err(|context| Failure {
+                            seed: h.seed,
+                            context,
+                        })?;
+                ensure!(
+                    h,
+                    mismatched == 0 && clean == total,
+                    "concurrent clean verify saw mismatched={mismatched}, clean={clean}, total={total}"
+                );
+                ensure!(
+                    h,
+                    h.rig.core.verify_report().is_none(),
+                    "completed verify left verify_report() populated"
+                );
+                h.summary.verify_runs += 1;
+                for l in &lanes {
+                    h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
+                        .copy_from_slice(&l.payload);
+                }
+            }
+            1 => {
+                // Cooperative mid-sweep `cancel_verify` between step batches alongside writers.
+                let b1 = vrng.random_range(1..=(total_granules / 2).max(1));
+                let second_step = vrng.random_bool(0.5);
+                let pre_cancel_yield = vrng.random_bool(0.5);
+                let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
+                {
+                    let core = core.clone();
+                    let cres = cres.clone();
+                    h.exe.spawn(async move {
+                        let out = async {
+                            let r1 = core
+                                .verify_step(b1)
+                                .await
+                                .map_err(|e| format!("cancel_verify step1: {e}"))?;
+                            if r1.progress.done || r1.aborted || r1.mismatched_granules != 0 {
+                                return Err(format!("unexpected verify step1 report: {r1:?}"));
+                            }
+                            let mut expected_cursor = r1.progress.cursor;
+                            if second_step && expected_cursor + 1 < total_granules {
+                                yield_now().await;
+                                let r2 = core
+                                    .verify_step(1)
+                                    .await
+                                    .map_err(|e| format!("cancel_verify step2: {e}"))?;
+                                if r2.progress.done || r2.aborted || r2.mismatched_granules != 0 {
+                                    return Err(format!("unexpected verify step2 report: {r2:?}"));
+                                }
+                                expected_cursor = r2.progress.cursor;
+                            }
+                            if pre_cancel_yield {
+                                yield_now().await;
+                            }
+                            let cancelled = core
+                                .cancel_verify()
+                                .ok_or_else(|| "cancel_verify returned None".to_string())?;
+                            if !cancelled.aborted
+                                || cancelled.progress.done
+                                || cancelled.progress.cursor != expected_cursor
+                                || cancelled.mismatched_granules != 0
+                            {
+                                return Err(format!("bad cancel_verify report: {cancelled:?}"));
+                            }
+                            if core.verify_report().is_some() || core.cancel_verify().is_some() {
+                                return Err("verify state lingered after cancel_verify".into());
+                            }
+                            Ok::<u64, String>(cancelled.progress.cursor)
+                        }
+                        .await;
+                        *cres.borrow_mut() = Some(out);
+                    });
+                }
+                let (w0, w1, c2) = (wres0.clone(), wres1.clone(), cres.clone());
+                let out = h.exe.run_until(
+                    move || w0.borrow().is_some() && w1.borrow().is_some() && c2.borrow().is_some(),
+                    10_000_000,
+                );
+                ensure!(
+                    h,
+                    matches!(out, RunOutcome::PredicateMet),
+                    "workload+cancel_verify phase: executor stalled/budget ({out:?})"
+                );
+                wres0
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                wres1
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                let cursor = cres
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                for l in &lanes {
+                    h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
+                        .copy_from_slice(&l.payload);
+                }
+                probe_granule_locks(
+                    h,
+                    &[cursor.saturating_sub(1), cursor],
+                    None,
+                    &mut vrng,
+                    "post-cancel_verify lock probe",
+                )?;
+                h.summary.cancelled_jobs += 1;
+                h.summary.cancel_verify_runs += 1;
+            }
+            _ => {
+                // Cooperative mid-sweep `cancel_scrub` between step batches alongside writers.
+                let b1 = vrng.random_range(1..=(total_granules / 2).max(1));
+                let second_step = vrng.random_bool(0.5);
+                let pre_cancel_yield = vrng.random_bool(0.5);
+                let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
+                {
+                    let core = core.clone();
+                    let cres = cres.clone();
+                    h.exe.spawn(async move {
+                        let out = async {
+                            let r1 = core
+                                .scrub_step(b1)
+                                .await
+                                .map_err(|e| format!("cancel_scrub step1: {e}"))?;
+                            if r1.progress.done || r1.aborted || r1.repaired_parity != 0 {
+                                return Err(format!("unexpected scrub step1 report: {r1:?}"));
+                            }
+                            let mut expected_cursor = r1.progress.cursor;
+                            if second_step && expected_cursor + 1 < total_granules {
+                                yield_now().await;
+                                let r2 = core
+                                    .scrub_step(1)
+                                    .await
+                                    .map_err(|e| format!("cancel_scrub step2: {e}"))?;
+                                if r2.progress.done || r2.aborted || r2.repaired_parity != 0 {
+                                    return Err(format!("unexpected scrub step2 report: {r2:?}"));
+                                }
+                                expected_cursor = r2.progress.cursor;
+                            }
+                            if pre_cancel_yield {
+                                yield_now().await;
+                            }
+                            let cancelled = core
+                                .cancel_scrub()
+                                .ok_or_else(|| "cancel_scrub returned None".to_string())?;
+                            if !cancelled.aborted
+                                || cancelled.progress.done
+                                || cancelled.progress.cursor != expected_cursor
+                                || cancelled.repaired_parity != 0
+                            {
+                                return Err(format!("bad cancel_scrub report: {cancelled:?}"));
+                            }
+                            if core.scrub_report().is_some() || core.cancel_scrub().is_some() {
+                                return Err("scrub state lingered after cancel_scrub".into());
+                            }
+                            Ok::<u64, String>(cancelled.progress.cursor)
+                        }
+                        .await;
+                        *cres.borrow_mut() = Some(out);
+                    });
+                }
+                let (w0, w1, c2) = (wres0.clone(), wres1.clone(), cres.clone());
+                let out = h.exe.run_until(
+                    move || w0.borrow().is_some() && w1.borrow().is_some() && c2.borrow().is_some(),
+                    10_000_000,
+                );
+                ensure!(
+                    h,
+                    matches!(out, RunOutcome::PredicateMet),
+                    "workload+cancel_scrub phase: executor stalled/budget ({out:?})"
+                );
+                wres0
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                wres1
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                let cursor = cres
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                for l in &lanes {
+                    h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
+                        .copy_from_slice(&l.payload);
+                }
+                probe_granule_locks(
+                    h,
+                    &[cursor.saturating_sub(1), cursor],
+                    None,
+                    &mut vrng,
+                    "post-cancel_scrub lock probe",
+                )?;
+                h.summary.cancelled_jobs += 1;
+                h.summary.cancel_scrub_runs += 1;
+            }
+        }
+
+        let core = h.rig.core.clone();
+        h.drive(
+            async move { core.settle().await.map_err(|e| format!("settle: {e}")) },
+            "workload+verify/cancel settle",
+        )?
+        .map_err(|context| Failure {
             seed: h.seed,
             context,
         })?;
+        return h.audit_durable("workload settle audit");
     }
+
+    let res = h.drive(
+        async move {
+            for (vdev, off, pay) in &payloads {
+                let mut buf = AlignedBuf::new(pay.len());
+                buf.as_mut_slice().copy_from_slice(pay);
+                core.write(*vdev, *off, &buf)
+                    .await
+                    .map_err(|e| format!("write: {e}"))?;
+            }
+            core.settle().await.map_err(|e| format!("settle: {e}"))
+        },
+        "workload phase",
+    )?;
+    res.map_err(|context| Failure {
+        seed: h.seed,
+        context,
+    })?;
     for l in &lanes {
         h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
             .copy_from_slice(&l.payload);
@@ -1665,6 +2100,262 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
     let mut crng = substream(h.seed, &format!("corrupt-{}", h.summary.corruptions));
     dev.corrupt_durable(off, len, &mut crng);
 
+    // Read-only `verify_step` check right after silent parity corruption (from
+    // dedicated substream `corrupt-verify-{n}`): must detect the corrupted
+    // granule (`mismatched_granules == 1`) while performing ZERO writes or
+    // flushes to any data or parity disk.
+    {
+        let mut vrng = substream(h.seed, &format!("corrupt-verify-{}", h.summary.corruptions));
+        let total_granules = pc.div_ceil(h.geo.granule);
+        let stats_before = h.rig.core.stats();
+        let data_snap_before: Vec<Vec<u8>> =
+            h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
+        let parity_snap_before: Vec<Vec<u8>> =
+            h.rig.parity.iter().map(|p| p.durable_snapshot()).collect();
+        for (i, d) in h.rig.data.iter().enumerate() {
+            ensure!(
+                h,
+                d.volatile_sector_count() == 0,
+                "pre-verify data[{i}] had non-empty volatile cache after settle"
+            );
+        }
+        for (p_idx, p) in h.rig.parity.iter().enumerate() {
+            ensure!(
+                h,
+                p.volatile_sector_count() == 0,
+                "pre-verify parity[{p_idx}] had non-empty volatile cache after settle"
+            );
+        }
+
+        // Occasionally cancel a corrupted verify mid-sweep and restart cleanly.
+        if total_granules >= 2 && vrng.random_bool(0.35) {
+            let b1 = vrng.random_range(1..total_granules);
+            let core = h.rig.core.clone();
+            let part = h
+                .drive(
+                    async move { core.verify_step(b1).await.map_err(|e| e.to_string()) },
+                    "corrupt verify partial before cancel",
+                )?
+                .map_err(|context| Failure {
+                    seed: h.seed,
+                    context,
+                })?;
+            ensure!(
+                h,
+                !part.progress.done && !part.aborted && part.progress.cursor == b1,
+                "unexpected partial verify report before cancel: {part:?}"
+            );
+            let cancelled = h.rig.core.cancel_verify();
+            ensure!(
+                h,
+                cancelled
+                    .as_ref()
+                    .is_some_and(|r| r.aborted && !r.progress.done && r.progress.cursor == b1),
+                "cancel_verify on corrupted array returned unexpected report: {cancelled:?}"
+            );
+            ensure!(
+                h,
+                h.rig.core.verify_report().is_none() && h.rig.core.cancel_verify().is_none(),
+                "verify state lingered after cancel_verify"
+            );
+            h.summary.cancelled_jobs += 1;
+            h.summary.cancel_verify_runs += 1;
+        }
+
+        let batch = vrng.random_range(1..=4u64);
+        let core = h.rig.core.clone();
+        let vrep = h
+            .drive(
+                async move {
+                    loop {
+                        let r = core.verify_step(batch).await.map_err(|e| e.to_string())?;
+                        if r.progress.done {
+                            return Ok::<_, String>(r);
+                        }
+                    }
+                },
+                "corrupt read-only verify",
+            )?
+            .map_err(|context| Failure {
+                seed: h.seed,
+                context,
+            })?;
+        ensure!(
+            h,
+            vrep.progress.done
+                && !vrep.aborted
+                && vrep.mismatched_granules == 1
+                && vrep.mismatches.items == vec![granule]
+                && vrep.clean_granules + vrep.mismatched_granules == vrep.progress.total,
+            "corrupt verify report mismatch (expected granule {granule}): {vrep:?}"
+        );
+        ensure!(
+            h,
+            h.rig.core.verify_report().is_none(),
+            "completed corrupt verify left verify_report() populated"
+        );
+
+        let stats_after = h.rig.core.stats();
+        ensure!(
+            h,
+            stats_after.dev_writes == stats_before.dev_writes
+                && stats_after.dev_write_bytes == stats_before.dev_write_bytes
+                && stats_after.dev_flushes == stats_before.dev_flushes
+                && stats_after.intent_writes == stats_before.intent_writes
+                && stats_after.intent_flushes == stats_before.intent_flushes,
+            "verify_step performed disk/intent write or flush IO! before={stats_before:?} after={stats_after:?}"
+        );
+        for (i, (d, before)) in h.rig.data.iter().zip(&data_snap_before).enumerate() {
+            ensure!(
+                h,
+                d.volatile_sector_count() == 0 && d.durable_snapshot() == *before,
+                "verify_step mutated data[{i}]"
+            );
+        }
+        for (p_idx, (p, before)) in h.rig.parity.iter().zip(&parity_snap_before).enumerate() {
+            ensure!(
+                h,
+                p.volatile_sector_count() == 0 && p.durable_snapshot() == *before,
+                "verify_step mutated parity[{p_idx}]"
+            );
+        }
+        h.summary.verify_runs += 1;
+        h.summary.verify_corrupt_runs += 1;
+
+        // Half the time when multiple granules exist, ALSO race `verify_step`
+        // against active disjoint-lane writers on non-corrupted granules,
+        // confirming `mismatched_granules == 1` and that the corrupted parity
+        // granule stays byte-identical (zero repair writes by `verify_step`).
+        if total_granules >= 2 && vrng.random_bool(0.5) {
+            let mut candidates: Vec<(usize, u64, usize)> = Vec::new();
+            for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+                let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+                for g_idx in 0..vlen.div_ceil(h.geo.granule) {
+                    if g_idx == granule {
+                        continue;
+                    }
+                    let lo = g_idx * h.geo.granule;
+                    let len = align.min(vlen - lo) as usize;
+                    candidates.push((v, lo, len));
+                }
+            }
+            candidates.shuffle(&mut vrng);
+            let race_lanes: Vec<(usize, u64, Vec<u8>)> = candidates
+                .into_iter()
+                .take(4)
+                .map(|(v, lo, len)| {
+                    let pay: Vec<u8> = (0..len).map(|_| vrng.random()).collect();
+                    (v, lo, pay)
+                })
+                .collect();
+            if !race_lanes.is_empty() {
+                let corrupt_slice_before =
+                    parity_snap_before[j][gstart as usize..(gstart + span) as usize].to_vec();
+                let race_lanes = Rc::new(race_lanes);
+                let wres0: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+                let wres1: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+                for (t, slot) in [(0usize, wres0.clone()), (1usize, wres1.clone())] {
+                    let core = h.rig.core.clone();
+                    let rl = race_lanes.clone();
+                    h.exe.spawn(async move {
+                        let mut out = Ok(());
+                        let mut k = t;
+                        while k < rl.len() {
+                            let (v, lo, ref pay) = rl[k];
+                            let mut buf = AlignedBuf::new(pay.len());
+                            buf.as_mut_slice().copy_from_slice(pay);
+                            if let Err(e) = core.write(v, lo, &buf).await {
+                                out = Err(format!("corrupt-verify race writer {t}: {e}"));
+                                break;
+                            }
+                            k += 2;
+                        }
+                        *slot.borrow_mut() = Some(out);
+                    });
+                }
+                let race_batch = vrng.random_range(1..=3u64);
+                let vres: TaskSlot<(u64, Vec<u64>)> = Rc::new(RefCell::new(None));
+                {
+                    let core = h.rig.core.clone();
+                    let vres = vres.clone();
+                    h.exe.spawn(async move {
+                        let out = loop {
+                            match core.verify_step(race_batch).await {
+                                Ok(r) if r.progress.done => {
+                                    break Ok((r.mismatched_granules, r.mismatches.items));
+                                }
+                                Ok(_) => yield_now().await,
+                                Err(e) => break Err(format!("corrupt race verify: {e}")),
+                            }
+                        };
+                        *vres.borrow_mut() = Some(out);
+                    });
+                }
+                let (w0, w1, v2) = (wres0.clone(), wres1.clone(), vres.clone());
+                let out = h.exe.run_until(
+                    move || w0.borrow().is_some() && w1.borrow().is_some() && v2.borrow().is_some(),
+                    10_000_000,
+                );
+                ensure!(
+                    h,
+                    matches!(out, RunOutcome::PredicateMet),
+                    "corrupt+verify+writers race stalled/budget ({out:?})"
+                );
+                wres0
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                wres1
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .map_err(|context| Failure {
+                        seed: h.seed,
+                        context,
+                    })?;
+                let (mismatched, items) =
+                    vres.borrow_mut()
+                        .take()
+                        .unwrap()
+                        .map_err(|context| Failure {
+                            seed: h.seed,
+                            context,
+                        })?;
+                ensure!(
+                    h,
+                    mismatched == 1 && items == vec![granule],
+                    "corrupt+writers racing verify missed granule {granule}: mismatched={mismatched} items={items:?}"
+                );
+                for (v, lo, pay) in race_lanes.iter() {
+                    h.shadow[*v][*lo as usize..*lo as usize + pay.len()].copy_from_slice(pay);
+                }
+                let core = h.rig.core.clone();
+                h.drive(
+                    async move { core.settle().await.map_err(|e| e.to_string()) },
+                    "post-corrupt-verify-race settle",
+                )?
+                .map_err(|context| Failure {
+                    seed: h.seed,
+                    context,
+                })?;
+                let corrupt_slice_after = h.rig.parity[j].durable_snapshot()
+                    [gstart as usize..(gstart + span) as usize]
+                    .to_vec();
+                ensure!(
+                    h,
+                    corrupt_slice_after == corrupt_slice_before,
+                    "racing verify_step modified corrupted parity[{j}] granule {granule}"
+                );
+                h.summary.verify_runs += 1;
+                h.summary.verify_corrupt_runs += 1;
+            }
+        }
+    }
+
     // Data disks must come through the scrub byte-identical.
     let data_before: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
 
@@ -1703,6 +2394,712 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
         data_before == data_after,
         "scrub modified a data disk (must only rewrite parity)"
     );
+    Ok(())
+}
+
+/// Cooperative mid-sweep `cancel_rebuild` alongside active writers (or
+/// degraded reads when `N == 1` and the sole data disk is rebuilding).
+/// Verifies `cancel_rebuild` resets target health back to `Failed` without
+/// double-counting `disks_failed`, frees `RangeLockTable` stripe locks at the
+/// cancelled granules, and allows subsequent writers + `settle()` to complete.
+fn cancel_rebuild_with_writers(
+    h: &mut Harness,
+    target: DiskRef,
+    spare_len: u64,
+    spare_au: u32,
+    total_granules: u64,
+    rb_rng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let failed_before = h.rig.core.stats().disks_failed;
+    let spare = SimDev::with_atomic_unit(
+        spare_len,
+        spare_au,
+        substream(
+            seed,
+            &format!("fr-cancel-spare-{}", h.summary.fail_rebuilds),
+        ),
+    );
+    match target {
+        DiskRef::Data(_) => {
+            let member =
+                WindowedDev::new(spare.clone(), 0, spare.len_bytes()).map_err(|e| Failure {
+                    seed,
+                    context: format!("cancel-rebuild spare window: {e}"),
+                })?;
+            h.rig
+                .core
+                .replace_disk(target, member, None)
+                .map_err(|e| Failure {
+                    seed,
+                    context: format!("cancel-rebuild replace: {e}"),
+                })?;
+        }
+        DiskRef::Parity(_) => {
+            let (g, pcover) = (h.geo.clone(), h.pcover());
+            let sp = spare.clone();
+            let log = h
+                .drive(
+                    async move { g.create_intent(&sp, pcover, true).await },
+                    "cancel-rebuild spare intent",
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            let member = h
+                .geo
+                .parity_member(&spare)
+                .map_err(|context| Failure { seed, context })?;
+            h.rig
+                .core
+                .replace_disk(target, member, Some(log))
+                .map_err(|e| Failure {
+                    seed,
+                    context: format!("cancel-rebuild replace: {e}"),
+                })?;
+        }
+    }
+
+    let exclude_vdev = match target {
+        DiskRef::Data(i) => Some(i as usize),
+        DiskRef::Parity(_) => None,
+    };
+    let mut candidates: Vec<(usize, u64, usize)> = Vec::new();
+    for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+        if exclude_vdev == Some(v) {
+            continue;
+        }
+        let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+        for g_idx in 0..vlen.div_ceil(h.geo.granule) {
+            let lo = g_idx * h.geo.granule;
+            let len = align.min(vlen - lo) as usize;
+            candidates.push((v, lo, len));
+        }
+    }
+    candidates.shuffle(rb_rng);
+    let active_lanes: Vec<(usize, u64, Vec<u8>)> = candidates
+        .into_iter()
+        .take(6)
+        .map(|(v, lo, len)| {
+            let pay: Vec<u8> = (0..len).map(|_| rb_rng.random()).collect();
+            (v, lo, pay)
+        })
+        .collect();
+
+    let wres0: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let wres1: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let active_lanes = Rc::new(active_lanes);
+    if !active_lanes.is_empty() {
+        for (t, slot) in [(0usize, wres0.clone()), (1usize, wres1.clone())] {
+            let core = h.rig.core.clone();
+            let al = active_lanes.clone();
+            h.exe.spawn(async move {
+                let mut out = Ok(());
+                let mut k = t;
+                while k < al.len() {
+                    let (v, lo, ref pay) = al[k];
+                    let mut buf = AlignedBuf::new(pay.len());
+                    buf.as_mut_slice().copy_from_slice(pay);
+                    if let Err(e) = core.write(v, lo, &buf).await {
+                        out = Err(format!("cancel-rebuild writer {t}: {e}"));
+                        break;
+                    }
+                    k += 2;
+                }
+                *slot.borrow_mut() = Some(out);
+            });
+        }
+    } else if let DiskRef::Data(i) = target {
+        // N = 1 rebuilding Data(0): race degraded reads instead of writes.
+        let v = i as usize;
+        let vlen = h.geo.data_lens[v];
+        let granule = h.geo.granule;
+        let sh = h.shadow[v].clone();
+        let core = h.rig.core.clone();
+        let slot = wres0.clone();
+        h.exe.spawn(async move {
+            let mut out = Ok(());
+            for g_idx in 0..total_granules.min(4) {
+                let off = g_idx * granule;
+                let len = granule.min(vlen - off) as usize;
+                let mut buf = AlignedBuf::new(len);
+                match core.read(v, off, &mut buf).await {
+                    Ok(()) if buf.as_slice() == &sh[off as usize..off as usize + len] => {}
+                    Ok(()) => {
+                        out = Err(format!("cancel-rebuild degraded read mismatch at {off}"));
+                        break;
+                    }
+                    Err(e) => {
+                        out = Err(format!("cancel-rebuild degraded read: {e}"));
+                        break;
+                    }
+                }
+            }
+            *slot.borrow_mut() = Some(out);
+        });
+        *wres1.borrow_mut() = Some(Ok(()));
+    } else {
+        *wres0.borrow_mut() = Some(Ok(()));
+        *wres1.borrow_mut() = Some(Ok(()));
+    }
+
+    let b1 = rb_rng.random_range(1..=(total_granules / 2).max(1));
+    let second_step = rb_rng.random_bool(0.5);
+    let pre_cancel_yield = rb_rng.random_bool(0.5);
+    let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
+    {
+        let core = h.rig.core.clone();
+        let cres = cres.clone();
+        h.exe.spawn(async move {
+            let out = async {
+                let r1 = core
+                    .rebuild_step(b1)
+                    .await
+                    .map_err(|e| format!("cancel_rebuild step1: {e}"))?;
+                if r1.progress.done || r1.target != target || r1.progress.cursor != b1 {
+                    return Err(format!("unexpected rebuild step1 report: {r1:?}"));
+                }
+                let mut expected_cursor = r1.progress.cursor;
+                if second_step && expected_cursor + 1 < total_granules {
+                    yield_now().await;
+                    let r2 = core
+                        .rebuild_step(1)
+                        .await
+                        .map_err(|e| format!("cancel_rebuild step2: {e}"))?;
+                    if r2.progress.done || r2.target != target {
+                        return Err(format!("unexpected rebuild step2 report: {r2:?}"));
+                    }
+                    expected_cursor = r2.progress.cursor;
+                }
+                if pre_cancel_yield {
+                    yield_now().await;
+                }
+                let cancelled = core
+                    .cancel_rebuild()
+                    .ok_or_else(|| "cancel_rebuild returned None".to_string())?;
+                if cancelled.target != target
+                    || cancelled.progress.done
+                    || cancelled.progress.cursor != expected_cursor
+                {
+                    return Err(format!("bad cancel_rebuild report: {cancelled:?}"));
+                }
+                if core.rebuild_report().is_some() || core.cancel_rebuild().is_some() {
+                    return Err("rebuild state lingered after cancel_rebuild".into());
+                }
+                Ok::<u64, String>(cancelled.progress.cursor)
+            }
+            .await;
+            *cres.borrow_mut() = Some(out);
+        });
+    }
+
+    let (w0, w1, c2) = (wres0.clone(), wres1.clone(), cres.clone());
+    let out = h.exe.run_until(
+        move || w0.borrow().is_some() && w1.borrow().is_some() && c2.borrow().is_some(),
+        10_000_000,
+    );
+    ensure!(
+        h,
+        matches!(out, RunOutcome::PredicateMet),
+        "cancel_rebuild+writers stalled/budget ({out:?})"
+    );
+    wres0
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .map_err(|context| Failure { seed, context })?;
+    wres1
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .map_err(|context| Failure { seed, context })?;
+    let cursor = cres
+        .borrow_mut()
+        .take()
+        .unwrap()
+        .map_err(|context| Failure { seed, context })?;
+
+    ensure!(
+        h,
+        h.rig.core.health().contains(&(target, DiskHealth::Failed)),
+        "cancel_rebuild did not return {target:?} to Failed"
+    );
+    ensure!(
+        h,
+        h.rig.core.stats().disks_failed == failed_before,
+        "cancel_rebuild inflated disks_failed (before={failed_before}, after={})",
+        h.rig.core.stats().disks_failed
+    );
+
+    for (v, lo, pay) in active_lanes.iter() {
+        h.shadow[*v][*lo as usize..*lo as usize + pay.len()].copy_from_slice(pay);
+    }
+    probe_granule_locks(
+        h,
+        &[cursor.saturating_sub(1), cursor],
+        exclude_vdev,
+        rb_rng,
+        "post-cancel_rebuild lock probe",
+    )?;
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "post-cancel_rebuild settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.verify_shadow("post-cancel_rebuild shadow")?;
+    h.summary.cancelled_jobs += 1;
+    h.summary.cancel_rebuild_runs += 1;
+    Ok(())
+}
+
+/// Issue one aligned live write + flush on a surviving data disk (if any)
+/// during a checkpointed rebuild leg so `recover()` on reopen exercises
+/// non-trivial dirty recovery alongside `cursor_granule` resume.
+fn live_flushed_write_surviving(
+    h: &mut Harness,
+    target: DiskRef,
+    rng: &mut ChaCha8Rng,
+    what: &str,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let exclude = match target {
+        DiskRef::Data(i) => Some(i as usize),
+        DiskRef::Parity(_) => None,
+    };
+    let eligible: Vec<usize> = (0..h.geo.data_lens.len())
+        .filter(|&v| exclude != Some(v))
+        .collect();
+    let Some(&v) = eligible.choose(rng) else {
+        return Ok(());
+    };
+    let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+    let n_slots = h.geo.data_lens[v] / align;
+    let off = rng.random_range(0..n_slots) * align;
+    let pay: Vec<u8> = (0..align as usize).map(|_| rng.random()).collect();
+    let core = h.rig.core.clone();
+    let p = pay.clone();
+    h.drive(
+        async move {
+            let mut buf = AlignedBuf::new(p.len());
+            buf.as_mut_slice().copy_from_slice(&p);
+            core.write(v, off, &buf).await.map_err(|e| e.to_string())?;
+            core.flush(v).await.map_err(|e| e.to_string())
+        },
+        what,
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.shadow[v][off as usize..off as usize + pay.len()].copy_from_slice(&pay);
+    Ok(())
+}
+
+/// Reopen after a mid-rebuild power cut, run `recover()`, verify out-of-bounds
+/// `start_granule` rejection (when `check_oob` is set), and resume rebuilding
+/// `target` onto `spare` from `cursor` via `replace_disk_at_cursor`.
+fn reopen_recover_resume_at_cursor(
+    h: &mut Harness,
+    target: DiskRef,
+    spare: &SimDev,
+    cursor: u64,
+    total: u64,
+    check_oob: bool,
+    what: &str,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let g = h.geo.clone();
+    match target {
+        DiskRef::Data(i) => {
+            let rig = h
+                .drive(async move { reopen_rig(&g, data, parity).await }, what)?
+                .map_err(|context| Failure { seed, context })?;
+            h.rig = rig;
+            h.rig.core.mark_absent(target);
+            let core = h.rig.core.clone();
+            let rec = h
+                .drive(
+                    async move { core.recover().await.map_err(|e| e.to_string()) },
+                    what,
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            ensure!(
+                h,
+                rec.unrecoverable_granules == 0,
+                "{what}: degraded recovery reported unrecoverable granules: {rec:?}"
+            );
+            ensure!(
+                h,
+                spare.volatile_sector_count() == 0,
+                "{what}: Absent data spare was written during recovery"
+            );
+            let win_len = h.geo.data_lens[i as usize];
+            if check_oob {
+                let bad_win = WindowedDev::new(spare.clone(), 0, win_len).map_err(|e| Failure {
+                    seed,
+                    context: format!("{what} oob window: {e}"),
+                })?;
+                let err = h
+                    .rig
+                    .core
+                    .replace_disk_at_cursor(target, bad_win, None, total + 1);
+                ensure!(
+                    h,
+                    matches!(err, Err(ArrayError::Geometry(_)))
+                        && h.rig.core.health().contains(&(target, DiskHealth::Absent)),
+                    "{what}: out-of-bounds start_granule was not cleanly rejected: {err:?}"
+                );
+            }
+            let win = WindowedDev::new(spare.clone(), 0, win_len).map_err(|e| Failure {
+                seed,
+                context: format!("{what} resume window: {e}"),
+            })?;
+            h.rig
+                .core
+                .replace_disk_at_cursor(target, win, None, cursor)
+                .map_err(|e| Failure {
+                    seed,
+                    context: format!("{what} replace_disk_at_cursor({cursor}): {e}"),
+                })?;
+        }
+        DiskRef::Parity(j) => {
+            let fp = vec![j as usize];
+            let rig = h
+                .drive(
+                    async move { reopen_rig_degraded(&g, data, parity, &fp).await },
+                    what,
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            h.rig = rig;
+            let core = h.rig.core.clone();
+            let rec = h
+                .drive(
+                    async move { core.recover().await.map_err(|e| e.to_string()) },
+                    what,
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            ensure!(
+                h,
+                rec.unrecoverable_granules == 0,
+                "{what}: parity-degraded recovery reported unrecoverable granules: {rec:?}"
+            );
+            ensure!(
+                h,
+                spare.volatile_sector_count() == 0,
+                "{what}: Failed parity spare was written during recovery"
+            );
+            if check_oob {
+                let bad_mem = h
+                    .geo
+                    .parity_member(spare)
+                    .map_err(|context| Failure { seed, context })?;
+                let err = h
+                    .rig
+                    .core
+                    .replace_disk_at_cursor(target, bad_mem, None, total + 1);
+                ensure!(
+                    h,
+                    matches!(err, Err(ArrayError::Geometry(_)))
+                        && h.rig.core.health().contains(&(target, DiskHealth::Failed)),
+                    "{what}: out-of-bounds parity start_granule was not cleanly rejected: {err:?}"
+                );
+            }
+            // Format fresh all-dirty intent log on Partition 2 tail only;
+            // Partition 1 [0..pcover) retains flushed granules 0..cursor.
+            let (g2, pcover) = (h.geo.clone(), h.pcover());
+            let sp = spare.clone();
+            let ilog = h
+                .drive(
+                    async move { g2.create_intent(&sp, pcover, true).await },
+                    what,
+                )?
+                .map_err(|context| Failure { seed, context })?;
+            let pmem = h
+                .geo
+                .parity_member(spare)
+                .map_err(|context| Failure { seed, context })?;
+            h.rig
+                .core
+                .replace_disk_at_cursor(target, pmem, Some(ilog), cursor)
+                .map_err(|e| Failure {
+                    seed,
+                    context: format!("{what} parity replace_disk_at_cursor({cursor}): {e}"),
+                })?;
+        }
+    }
+    let snap = h.rig.core.rebuild_report();
+    ensure!(
+        h,
+        snap.is_some_and(|r| {
+            r.target == target
+                && r.progress.cursor == cursor
+                && r.progress.total == total
+                && !r.progress.done
+        }),
+        "{what}: unexpected rebuild_report after resume at cursor {cursor}: {snap:?}"
+    );
+    Ok(())
+}
+
+/// Multi-crash `cursor_granule` checkpointed rebuild resume
+/// (`replace_disk_at_cursor`):
+/// 1. Leg 1: rebuild partial batch (`cursor_1 > 0 && !done`), flush spare +
+///    record `cursor_1`, optionally write an unflushed granule past `cursor_1`,
+///    then **power cut #1** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_1)`.
+/// 2. Leg 2: rebuild more batches (`cursor_2 > cursor_1 && !done`), flush spare
+///    and record `cursor_2`, optionally write an unflushed granule past `cursor_2`,
+///    then **power cut #2** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_2)`.
+/// 3. Leg 3: finish rebuild to completion (verifying exact remaining write count
+///    `total - cursor_2`), settle, `verify_shadow`, and `audit_durable`.
+fn multi_crash_checkpoint_rebuild(
+    h: &mut Harness,
+    cfg: &FuzzConfig,
+    target: DiskRef,
+    cursor_1_already: Option<u64>,
+    ckpt_rng: &mut ChaCha8Rng,
+) -> Result<(), Failure> {
+    let seed = h.seed;
+    let total = match target {
+        DiskRef::Data(i) => h.granules(h.geo.data_lens[i as usize]),
+        DiskRef::Parity(_) => h.granules(h.rig.core.parity_cover()),
+    };
+    let spare = match target {
+        DiskRef::Data(i) => h.rig.data[i as usize].clone(),
+        DiskRef::Parity(j) => h.rig.parity[j as usize].clone(),
+    };
+
+    // --- Leg 1: 0 .. cursor_1 ---
+    let cursor_1 = if let Some(c1) = cursor_1_already {
+        c1
+    } else {
+        let max_s1 = (total / 2).max(1).min(total - 2);
+        let step1 = ckpt_rng.random_range(1..=max_s1);
+        let core = h.rig.core.clone();
+        let rep1 = h
+            .drive(
+                async move { core.rebuild_step(step1).await.map_err(|e| e.to_string()) },
+                "ckpt rebuild leg1",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        ensure!(
+            h,
+            rep1.progress.cursor == step1 && rep1.progress.cursor > 0 && !rep1.progress.done,
+            "ckpt rebuild leg1 unexpected report: {rep1:?}"
+        );
+        rep1.progress.cursor
+    };
+
+    if ckpt_rng.random_bool(0.75) {
+        live_flushed_write_surviving(h, target, ckpt_rng, "ckpt rebuild leg1 live write")?;
+    }
+    {
+        let sp = spare.clone();
+        h.drive(
+            async move { sp.flush().await.map_err(|e| e.to_string()) },
+            "ckpt rebuild leg1 spare flush",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    ensure!(
+        h,
+        spare.volatile_sector_count() == 0,
+        "ckpt rebuild leg1 spare volatile cache non-empty after flush"
+    );
+
+    // Optional unflushed granule past cursor_1 to test torn writes past checkpoint.
+    if cursor_1 + 1 < total && ckpt_rng.random_bool(0.75) {
+        let core = h.rig.core.clone();
+        let extra = h
+            .drive(
+                async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+                "ckpt rebuild leg1 unflushed step",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        ensure!(
+            h,
+            !extra.progress.done,
+            "ckpt rebuild leg1 unflushed step unexpectedly completed: {extra:?}"
+        );
+    }
+
+    // --- Power Cut #1 -> Reopen #1 -> Recover #1 -> Resume at cursor_1 ---
+    testkit::power_cut_all(&h.rig);
+    h.exe.clear_tasks();
+    reopen_recover_resume_at_cursor(h, target, &spare, cursor_1, total, true, "ckpt crash1")?;
+
+    // --- Leg 2: cursor_1 .. cursor_2 ---
+    let rem1 = total - cursor_1;
+    let step2 = ckpt_rng.random_range(1..=(rem1 - 1));
+    let cursor_2 = {
+        let core = h.rig.core.clone();
+        let rep2 = h
+            .drive(
+                async move { core.rebuild_step(step2).await.map_err(|e| e.to_string()) },
+                "ckpt rebuild leg2",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        ensure!(
+            h,
+            rep2.progress.cursor == cursor_1 + step2
+                && rep2.progress.cursor > cursor_1
+                && !rep2.progress.done,
+            "ckpt rebuild leg2 unexpected report (cursor_1={cursor_1}, step2={step2}): {rep2:?}"
+        );
+        rep2.progress.cursor
+    };
+
+    if ckpt_rng.random_bool(0.75) {
+        live_flushed_write_surviving(h, target, ckpt_rng, "ckpt rebuild leg2 live write")?;
+    }
+    {
+        let sp = spare.clone();
+        h.drive(
+            async move { sp.flush().await.map_err(|e| e.to_string()) },
+            "ckpt rebuild leg2 spare flush",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+    ensure!(
+        h,
+        spare.volatile_sector_count() == 0,
+        "ckpt rebuild leg2 spare volatile cache non-empty after flush"
+    );
+
+    if cursor_2 + 1 < total && ckpt_rng.random_bool(0.75) {
+        let core = h.rig.core.clone();
+        let extra2 = h
+            .drive(
+                async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+                "ckpt rebuild leg2 unflushed step",
+            )?
+            .map_err(|context| Failure { seed, context })?;
+        ensure!(
+            h,
+            !extra2.progress.done,
+            "ckpt rebuild leg2 unflushed step unexpectedly completed: {extra2:?}"
+        );
+    }
+
+    // --- Power Cut #2 -> Reopen #2 -> Recover #2 -> Resume at cursor_2 ---
+    if cfg.chaos && ckpt_rng.random_bool(0.5) {
+        for d in h.rig.data.iter().chain(&h.rig.parity) {
+            d.power_cut_reordered(ckpt_rng);
+        }
+    } else {
+        testkit::power_cut_all(&h.rig);
+    }
+    h.exe.clear_tasks();
+    reopen_recover_resume_at_cursor(h, target, &spare, cursor_2, total, false, "ckpt crash2")?;
+
+    // --- Leg 3: cursor_2 .. total to completion ---
+    let writes_before = disk_dev_writes(&h.rig.core, target);
+    let batch3 = ckpt_rng.random_range(1..=4u64);
+
+    // For a Data target with surviving peers, race a live writer concurrently
+    // with the final resume leg; `Data(i)` rejects guest writes while
+    // rebuilding, so its `dev_writes` delta is still strictly `total - cursor_2`.
+    let race_lane: Option<(usize, u64, Vec<u8>)> = if let DiskRef::Data(di) = target {
+        let surv: Vec<usize> = (0..h.geo.data_lens.len())
+            .filter(|&v| v != di as usize)
+            .collect();
+        surv.choose(ckpt_rng).map(|&v| {
+            let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
+            let n_slots = h.geo.data_lens[v] / align;
+            let off = ckpt_rng.random_range(0..n_slots) * align;
+            let pay: Vec<u8> = (0..align as usize).map(|_| ckpt_rng.random()).collect();
+            (v, off, pay)
+        })
+    } else {
+        None
+    };
+
+    if let Some((rv, roff, rpay)) = race_lane {
+        let wres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        {
+            let core = h.rig.core.clone();
+            let wres = wres.clone();
+            let p = rpay.clone();
+            h.exe.spawn(async move {
+                let mut buf = AlignedBuf::new(p.len());
+                buf.as_mut_slice().copy_from_slice(&p);
+                let out = core
+                    .write(rv, roff, &buf)
+                    .await
+                    .map_err(|e| format!("ckpt leg3 writer: {e}"));
+                *wres.borrow_mut() = Some(out);
+            });
+        }
+        let rres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        {
+            let core = h.rig.core.clone();
+            let rres = rres.clone();
+            h.exe.spawn(async move {
+                let out = loop {
+                    match core.rebuild_step(batch3).await {
+                        Ok(p) if p.progress.done => break Ok(()),
+                        Ok(_) => yield_now().await,
+                        Err(e) => break Err(format!("ckpt leg3 rebuild: {e}")),
+                    }
+                };
+                *rres.borrow_mut() = Some(out);
+            });
+        }
+        let (w2, r2) = (wres.clone(), rres.clone());
+        let out = h.exe.run_until(
+            move || w2.borrow().is_some() && r2.borrow().is_some(),
+            10_000_000,
+        );
+        ensure!(
+            h,
+            matches!(out, RunOutcome::PredicateMet),
+            "ckpt rebuild leg3+writer stalled/budget ({out:?})"
+        );
+        wres.borrow_mut()
+            .take()
+            .unwrap()
+            .map_err(|context| Failure { seed, context })?;
+        rres.borrow_mut()
+            .take()
+            .unwrap()
+            .map_err(|context| Failure { seed, context })?;
+        h.shadow[rv][roff as usize..roff as usize + rpay.len()].copy_from_slice(&rpay);
+    } else {
+        let core = h.rig.core.clone();
+        h.drive(
+            async move {
+                loop {
+                    let p = core.rebuild_step(batch3).await.map_err(|e| e.to_string())?;
+                    if p.progress.done {
+                        return Ok::<_, String>(());
+                    }
+                }
+            },
+            "ckpt rebuild leg3",
+        )?
+        .map_err(|context| Failure { seed, context })?;
+    }
+
+    let writes_after = disk_dev_writes(&h.rig.core, target);
+    ensure!(
+        h,
+        writes_after - writes_before == total - cursor_2,
+        "ckpt leg3 wrote {} granules instead of remaining {} (cursor_2={cursor_2}, total={total})",
+        writes_after - writes_before,
+        total - cursor_2
+    );
+    ensure!(
+        h,
+        h.rig.core.health().contains(&(target, DiskHealth::Healthy))
+            && h.rig.core.rebuild_report().is_none(),
+        "ckpt rebuild did not promote {target:?} to Healthy cleanly"
+    );
+
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.settle().await.map_err(|e| e.to_string()) },
+        "ckpt rebuild final settle",
+    )?
+    .map_err(|context| Failure { seed, context })?;
+    h.verify_shadow("ckpt rebuild final read-back")?;
+    h.audit_durable("ckpt rebuild final audit")?;
+    h.summary.multi_crash_checkpoint_resumes += 1;
     Ok(())
 }
 
@@ -1749,6 +3146,30 @@ fn fail_rebuild_phase(
 
     // Degraded correctness before the rebuild.
     h.verify_shadow("degraded read-back")?;
+
+    let mut rb_rng = substream(
+        h.seed,
+        &format!("fr-cancel-ckpt-{}", h.summary.fail_rebuilds),
+    );
+    let target_total_granules = match target {
+        DiskRef::Data(i) => h.granules(h.geo.data_lens[i as usize]),
+        DiskRef::Parity(_) => h.granules(h.rig.core.parity_cover()),
+    };
+
+    // Periodically exercise cooperative mid-sweep `cancel_rebuild` alongside
+    // active writers before installing the final spare (leaves `target` back
+    // in `Failed` so the full replace + rebuild flow below runs unchanged).
+    let cancel_prob = if cfg.adversarial { 0.45 } else { 0.25 };
+    if target_total_granules >= 2 && rb_rng.random_bool(cancel_prob) {
+        cancel_rebuild_with_writers(
+            h,
+            target,
+            spare_len,
+            spare_au,
+            target_total_granules,
+            &mut rb_rng,
+        )?;
+    }
 
     let spare = SimDev::with_atomic_unit(
         spare_len,
@@ -1803,16 +3224,23 @@ fn fail_rebuild_phase(
     // For a parity spare, interleave `clear_idle` mid-rebuild (from a fresh
     // substream `fr-clear-idle-{n}`) and occasionally cut power mid-rebuild to
     // verify `clear_idle` never clears a rebuilding parity spare's un-rebuilt
-    // regions (#8.1B).
+    // regions (#8.1B). When the single-cut arm does not fire and at least 2
+    // granules remain, optionally run the 2-crash `replace_disk_at_cursor`
+    // checkpoint resume flow.
     if matches!(target, DiskRef::Parity(_)) {
         let mut fr_rng = substream(
             h.seed,
             &format!("fr-clear-idle-{}", h.summary.fail_rebuilds),
         );
+        let step_n = if target_total_granules >= 3 {
+            4u64.min(target_total_granules - 2)
+        } else {
+            1
+        };
         let core = h.rig.core.clone();
         let first = h
             .drive(
-                async move { core.rebuild_step(4).await.map_err(|e| e.to_string()) },
+                async move { core.rebuild_step(step_n).await.map_err(|e| e.to_string()) },
                 "parity rebuild first step",
             )?
             .map_err(|context| Failure {
@@ -1871,6 +3299,24 @@ fn fail_rebuild_phase(
                 .map_err(|context| Failure { seed, context })?;
                 return h.audit_durable("mid-parity-rebuild crash recovery audit");
             }
+            let ckpt_prob = if cfg.adversarial { 0.70 } else { 0.35 };
+            if target_total_granules >= 3
+                && first.progress.cursor + 1 < target_total_granules
+                && rb_rng.random_bool(ckpt_prob)
+            {
+                return multi_crash_checkpoint_rebuild(
+                    h,
+                    cfg,
+                    target,
+                    Some(first.progress.cursor),
+                    &mut rb_rng,
+                );
+            }
+        }
+    } else {
+        let ckpt_prob = if cfg.adversarial { 0.65 } else { 0.35 };
+        if target_total_granules >= 3 && rb_rng.random_bool(ckpt_prob) {
+            return multi_crash_checkpoint_rebuild(h, cfg, target, None, &mut rb_rng);
         }
     }
 
