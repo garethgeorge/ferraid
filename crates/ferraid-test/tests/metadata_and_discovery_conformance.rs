@@ -1,10 +1,11 @@
-//! Linux VM Conformance Tests for Symmetric GPT Metadata, Zero-Touch Adoption,
-//! Pre-Flight Safety Guards, Foreign Import, Degraded Stale-Parity Epoch
-//! Fencing vs `--read-only`, and External Secondary Backup Recovery.
+//! Metadata & Discovery Linux VM Conformance Tests: Symmetric GPT Metadata,
+//! Zero-Touch Adoption, Pre-Flight Safety Guards, Foreign Import, Degraded
+//! Stale-Parity Epoch Fencing vs `--read-only`, and External Secondary Backup
+//! Recovery.
 //!
 //! The 6 root VM conformance tests are `#[ignore]` and require Linux root +
 //! `ublk_drv` + `losetup` + `sfdisk` + `mkfs.xfs` + `dmsetup` (run in the VM
-//! via `just conformance doc1_`):
+//! via `just conformance`):
 //!
 //! 1. [`doc1_gpt_symmetric_partition_verification`]
 //! 2. [`doc1_zero_touch_xfs_adopt_conformance`]

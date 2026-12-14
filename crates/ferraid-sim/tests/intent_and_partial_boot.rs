@@ -1,4 +1,5 @@
-//! Partial-granule, epoch-bound intent log, and external-intent integration tests:
+//! Deterministic simulator tests for partial-granule geometry, epoch-bound
+//! intent logs, and external-intent degradation & boot recovery:
 //!
 //! 1. Partial final granule clamping across RMW writes, degraded reads, crash +
 //!    `recover`, `rebuild` (both data and parity targets), and `scrub` repair:

@@ -1,4 +1,5 @@
-//! Deterministic simulator tests for telemetry, error accounting, verify, and rebuild checkpoints:
+//! Deterministic simulator tests for telemetry, error accounting, read-only
+//! verify, cooperative job control, and rebuild checkpoints:
 //! 1. Exact `guest_*`, `dev_*`, and `intent_*` counter & byte ratios under RMW
 //!    writes (clean vs steady-state dirty), guest flushes, healthy reads,
 //!    degraded reads, rebuild, scrub, and read-only verify.

@@ -1,10 +1,10 @@
-//! Linux VM Conformance Tests for `flock` Exclusivity, Mount-Aware Phased
-//! `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival, Kernel
+//! Control-Plane Linux VM Conformance Tests: `flock` Exclusivity, Mount-Aware
+//! Phased `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival, Kernel
 //! `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
 //! The 5 root VM conformance tests are `#[ignore]` and require Linux root +
-//! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance doc2_`):
+//! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance`):
 //!
 //! 1. [`conformance_flock_exclusivity`]
 //! 2. [`conformance_mount_aware_down`]
@@ -635,7 +635,7 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
 
     // 2. Classic `target/debug/deps/<test-exe>` layout.
     let deps_profile = tmp.path().join("classic/target/debug");
-    let deps_exe = deps_profile.join("deps/doc2_conformance-deadbeef");
+    let deps_exe = deps_profile.join("deps/control_plane_conformance-deadbeef");
     let deps_bin = deps_profile.join("ferraid");
     make_exec(&deps_exe);
     make_exec(&deps_bin);
@@ -653,7 +653,7 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
     let out_hash = tmp
         .path()
         .join("new_hardlink/target/debug/build/ferraid-test/abc123");
-    let out_exe = out_hash.join("out/doc2_conformance");
+    let out_exe = out_hash.join("out/control_plane_conformance");
     let out_bin = out_hash.join("ferraid");
     make_exec(&out_exe);
     make_exec(&out_bin);
@@ -669,7 +669,7 @@ fn doc2_binary_locator_handles_env_deps_and_cargo_out_layouts() {
 
     // 4. Cargo 1.100.1+ `.../out/<exe>` without hardlink — walks ancestor to `target/debug/`.
     let walk_profile = tmp.path().join("new_walk/target/debug");
-    let walk_exe = walk_profile.join("build/ferraid-test/def456/out/doc2_conformance");
+    let walk_exe = walk_profile.join("build/ferraid-test/def456/out/control_plane_conformance");
     let walk_bin = walk_profile.join("ferraid");
     make_exec(&walk_exe);
     make_exec(&walk_bin);
