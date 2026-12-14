@@ -13,15 +13,15 @@ use ferraid_core::disk::DiskMetrics;
 
 // ---- LatencyHist & IoClass -------------------------------------------------
 
-/// 16-bucket log2-microsecond latency histogram.
+/// 24-bucket log2-microsecond latency histogram.
 ///
-/// Bucket index formula: `idx = (63 - us.max(1).leading_zeros()).min(15)`:
-///   - bucket 0:         `< 2 us` (i.e. `[0, 2)` us)
-///   - bucket i (`1..15`): `[2^i, 2^(i+1))` us (e.g. 9: `512..1024` us, 10: `1024..2048` us)
-///   - bucket 15:        `>= 32_768 us` (`>= 32.768 ms`)
+/// Bucket index formula: `idx = (63 - us.max(1).leading_zeros()).min(23)`:
+///   - bucket 0:          `< 2 us` (i.e. `[0, 2)` us)
+///   - bucket i (`1..23`): `[2^i, 2^(i+1))` us (e.g. 9: `512..1024` us, 15: `32_768..65_536` us, 22: `4_194_304..8_388_608` us)
+///   - bucket 23:         `>= 8_388_608 us` (`>= 8.39 s`)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyHist {
-    pub buckets: [u64; 16],
+    pub buckets: [u64; 24],
     pub count: u64,
     pub sum_us: u64,
     pub max_us: u64,
@@ -29,30 +29,30 @@ pub struct LatencyHist {
 
 impl LatencyHist {
     /// Total number of histogram buckets.
-    pub const NUM_BUCKETS: usize = 16;
+    pub const NUM_BUCKETS: usize = 24;
 
-    /// Map a microsecond sample to its bucket index in `0..16`.
+    /// Map a microsecond sample to its bucket index in `0..24`.
     pub const fn bucket_index(us: u64) -> usize {
         let clamped = if us == 0 { 1 } else { us };
         let idx = 63 - clamped.leading_zeros();
-        if idx > 15 { 15 } else { idx as usize }
+        if idx > 23 { 23 } else { idx as usize }
     }
 
     /// Inclusive lower bound and exclusive upper bound (in microseconds) for
-    /// bucket `idx`. Bucket 15 is open-ended (`None` upper bound).
+    /// bucket `idx`. Bucket 23 is open-ended (`None` upper bound).
     pub const fn bucket_bounds_us(idx: usize) -> (u64, Option<u64>) {
         match idx {
             0 => (0, Some(2)),
-            1..=14 => (1u64 << idx, Some(1u64 << (idx + 1))),
-            _ => (1u64 << 15, None),
+            1..=22 => (1u64 << idx, Some(1u64 << (idx + 1))),
+            _ => (1u64 << 23, None),
         }
     }
 
     /// Exclusive upper bound in microseconds for Prometheus `le` exposition
-    /// (`Some(2), Some(4), ..., Some(32_768)` for buckets `0..15`; `None` for
-    /// the `+Inf` overflow bucket 15).
+    /// (`Some(2), Some(4), ..., Some(8_388_608)` for buckets `0..23`; `None` for
+    /// the `+Inf` overflow bucket 23).
     pub const fn bucket_upper_bound_us(idx: usize) -> Option<u64> {
-        if idx < 15 {
+        if idx < 23 {
             Some(1u64 << (idx + 1))
         } else {
             None
@@ -835,16 +835,30 @@ mod tests {
         assert_eq!(LatencyHist::bucket_index(16_384), 14);
         assert_eq!(LatencyHist::bucket_index(32_767), 14);
         assert_eq!(LatencyHist::bucket_index(32_768), 15);
-        assert_eq!(LatencyHist::bucket_index(1_000_000), 15);
-        assert_eq!(LatencyHist::bucket_index(u64::MAX), 15);
+        assert_eq!(LatencyHist::bucket_index(65_535), 15);
+        assert_eq!(LatencyHist::bucket_index(65_536), 16);
+        assert_eq!(LatencyHist::bucket_index(1_000_000), 19);
+        assert_eq!(LatencyHist::bucket_index(4_194_303), 21);
+        assert_eq!(LatencyHist::bucket_index(4_194_304), 22);
+        assert_eq!(LatencyHist::bucket_index(8_388_607), 22);
+        assert_eq!(LatencyHist::bucket_index(8_388_608), 23);
+        assert_eq!(LatencyHist::bucket_index(10_000_000), 23);
+        assert_eq!(LatencyHist::bucket_index(u64::MAX), 23);
 
         assert_eq!(LatencyHist::bucket_bounds_us(0), (0, Some(2)));
         assert_eq!(LatencyHist::bucket_bounds_us(9), (512, Some(1024)));
         assert_eq!(LatencyHist::bucket_bounds_us(14), (16_384, Some(32_768)));
-        assert_eq!(LatencyHist::bucket_bounds_us(15), (32_768, None));
+        assert_eq!(LatencyHist::bucket_bounds_us(15), (32_768, Some(65_536)));
+        assert_eq!(
+            LatencyHist::bucket_bounds_us(22),
+            (4_194_304, Some(8_388_608))
+        );
+        assert_eq!(LatencyHist::bucket_bounds_us(23), (8_388_608, None));
         assert_eq!(LatencyHist::bucket_upper_bound_us(0), Some(2));
         assert_eq!(LatencyHist::bucket_upper_bound_us(14), Some(32_768));
-        assert_eq!(LatencyHist::bucket_upper_bound_us(15), None);
+        assert_eq!(LatencyHist::bucket_upper_bound_us(15), Some(65_536));
+        assert_eq!(LatencyHist::bucket_upper_bound_us(22), Some(8_388_608));
+        assert_eq!(LatencyHist::bucket_upper_bound_us(23), None);
     }
 
     #[test]
@@ -873,14 +887,32 @@ mod tests {
     }
 
     #[test]
-    fn latency_hist_overflow_bucket_interpolation() {
+    fn latency_hist_hdd_seeks_and_overflow_bucket_interpolation() {
+        // Multi-millisecond HDD seeks (32.7 ms..200 ms) land in finite buckets 15..22
+        // without overflowing bucket 23.
+        let mut hdd = LatencyHist::default();
+        hdd.record_us(32_768);
+        hdd.record_us(100_000);
+        hdd.record_us(200_000);
+        assert_eq!(hdd.buckets[15], 1);
+        assert_eq!(hdd.buckets[16], 1);
+        assert_eq!(hdd.buckets[17], 1);
+        assert_eq!(hdd.buckets[23], 0);
+        let hdd_p50 = hdd.p50_us().unwrap();
+        let hdd_p99 = hdd.p99_us().unwrap();
+        assert!((65_536..=131_072).contains(&hdd_p50));
+        assert!((131_072..=200_000).contains(&hdd_p99));
+
+        // Samples >= 8_388_608 us (>= 8.39 s) land in overflow bucket 23 and
+        // interpolate cleanly between 2^23 and max_us.
         let mut h = LatencyHist::default();
-        h.record_us(100_000);
-        h.record_us(200_000);
+        h.record_us(10_000_000);
+        h.record_us(20_000_000);
+        assert_eq!(h.buckets[23], 2);
         let p50 = h.p50_us().unwrap();
         let p99 = h.p99_us().unwrap();
-        assert!((32_768..=200_000).contains(&p50));
-        assert!((p50..=200_000).contains(&p99));
+        assert!((8_388_608..=20_000_000).contains(&p50));
+        assert!((p50..=20_000_000).contains(&p99));
     }
 
     #[test]
@@ -1083,8 +1115,8 @@ mod tests {
     proptest! {
         #[test]
         fn prop_latency_hist_invariants_and_monotonic_quantiles(
-            a in prop::collection::vec(0u64..1_000_000, 0..64),
-            b in prop::collection::vec(0u64..1_000_000, 0..64),
+            a in prop::collection::vec(0u64..20_000_000, 0..64),
+            b in prop::collection::vec(0u64..20_000_000, 0..64),
             q1 in 0u64..=1000,
             q2 in 0u64..=1000,
         ) {

@@ -36,7 +36,7 @@ use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{Guid, MemberRole, ReplacementMeta};
-use ferraid_proto::telemetry::compute_array_totals;
+use ferraid_proto::telemetry::{LatencyHist, compute_array_totals, compute_disk_rates};
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, parity_dev_len, parity_member, pcover,
     verify_all,
@@ -1220,4 +1220,53 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         );
         assert_eq!(health_for(&reopened_core, target), DiskHealth::Healthy);
     }
+}
+
+// ============================================================================
+// 7. 24-bucket LatencyHist covers HDD seeks without overflow at 32.7 ms
+// ============================================================================
+
+#[test]
+fn latency_hist_24_buckets_cover_hdd_seeks_and_overflow() {
+    assert_eq!(LatencyHist::NUM_BUCKETS, 24);
+    let mut read_hist = LatencyHist::default();
+    let mut write_hist = LatencyHist::default();
+
+    // Realistic HDD seeks (32.7 ms..2 s) must land in finite buckets 15..22, never bucket 23.
+    for &us in &[32_768u64, 50_000, 120_000, 500_000, 2_000_000] {
+        read_hist.record_us(us);
+        assert!(
+            LatencyHist::bucket_index(us) < 23,
+            "HDD seek {us} us must not overflow into bucket 23"
+        );
+    }
+    assert_eq!(read_hist.buckets[23], 0);
+
+    // Extreme stall (>= 8.39 s) lands in bucket 23 with open upper bound.
+    write_hist.record_us(9_000_000);
+    assert_eq!(write_hist.buckets[23], 1);
+    assert_eq!(LatencyHist::bucket_upper_bound_us(22), Some(8_388_608));
+    assert_eq!(LatencyHist::bucket_upper_bound_us(23), None);
+
+    let rates = compute_disk_rates(
+        &DiskMetrics::default(),
+        &DiskMetrics {
+            dev_reads: 5,
+            dev_writes: 1,
+            dev_read_bytes: 5 * 4096,
+            dev_write_bytes: 4096,
+            ..Default::default()
+        },
+        &LatencyHist::default(),
+        &read_hist,
+        &LatencyHist::default(),
+        &write_hist,
+        1000,
+    );
+    let r_p50 = rates.read_p50_us.unwrap();
+    let r_p99 = rates.read_p99_us.unwrap();
+    assert!((65_536..=262_144).contains(&r_p50), "r_p50={r_p50}");
+    assert!((1_048_576..=2_000_000).contains(&r_p99), "r_p99={r_p99}");
+    assert!(r_p50 <= r_p99);
+    assert!((8_388_608..=9_000_000).contains(&rates.write_p99_us.unwrap()));
 }

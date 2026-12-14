@@ -5,6 +5,7 @@
 //! generic over `BlockDev` — no trait objects.
 
 use std::alloc::{self, Layout};
+use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -255,6 +256,82 @@ impl ScratchPool {
             self.free.push(buf);
         }
     }
+
+    /// Check out an RAII [`PooledBuf`] with `len() == len` (contents undefined)
+    /// from a `RefCell`-wrapped `ScratchPool`. The buffer returns to the pool
+    /// automatically when dropped — even on early `?` returns or cancelled
+    /// futures — unless detached via [`PooledBuf::into_inner`].
+    pub fn take_pooled<'a>(pool: &'a RefCell<Self>, len: usize) -> PooledBuf<'a> {
+        PooledBuf::take(pool, len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_len(&self) -> usize {
+        self.free.len()
+    }
+}
+
+/// Single-threaded RAII guard owning an [`AlignedBuf`] checked out from a
+/// [`ScratchPool`].
+///
+/// Implements [`Deref`] / [`DerefMut`] to [`AlignedBuf`] and automatically
+/// returns the buffer to the pool on [`Drop`] (even across early error returns
+/// or dropped futures), unless ownership is moved out with
+/// [`Self::into_inner`].
+pub struct PooledBuf<'a> {
+    buf: Option<AlignedBuf>,
+    pool: &'a RefCell<ScratchPool>,
+}
+
+impl<'a> PooledBuf<'a> {
+    /// Check out a buffer of length `len` (contents undefined) from `pool`.
+    pub fn take(pool: &'a RefCell<ScratchPool>, len: usize) -> Self {
+        let buf = pool.borrow_mut().get(len);
+        Self {
+            buf: Some(buf),
+            pool,
+        }
+    }
+
+    /// Detach and return the underlying [`AlignedBuf`] without returning it to
+    /// the pool (e.g. to transfer ownership across threads).
+    pub fn into_inner(mut self) -> AlignedBuf {
+        self.buf.take().expect("PooledBuf already taken")
+    }
+}
+
+impl Deref for PooledBuf<'_> {
+    type Target = AlignedBuf;
+
+    fn deref(&self) -> &AlignedBuf {
+        self.buf
+            .as_ref()
+            .expect("PooledBuf accessed after into_inner")
+    }
+}
+
+impl DerefMut for PooledBuf<'_> {
+    fn deref_mut(&mut self) -> &mut AlignedBuf {
+        self.buf
+            .as_mut()
+            .expect("PooledBuf accessed after into_inner")
+    }
+}
+
+impl Drop for PooledBuf<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && let Ok(mut pool) = self.pool.try_borrow_mut()
+        {
+            pool.put(buf);
+        }
+    }
+}
+
+impl fmt::Debug for PooledBuf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PooledBuf").field("buf", &self.buf).finish()
+    }
 }
 
 #[cfg(test)]
@@ -291,5 +368,64 @@ mod tests {
         pool.put(b);
         pool.put(c);
         assert_eq!(pool.get().len(), 4096);
+    }
+
+    #[test]
+    fn pooled_buf_returns_on_drop_and_reuses_allocation() {
+        let pool = RefCell::new(ScratchPool::new(4));
+
+        // Simulate an early `?` error exit while holding a checked-out buffer.
+        let mut first_ptr = std::ptr::null();
+        let mut early_err = || -> Result<(), &'static str> {
+            let mut buf = ScratchPool::take_pooled(&pool, 8192);
+            assert_eq!(buf.len(), 8192);
+            assert_eq!(buf.capacity(), 8192);
+            buf.as_mut_slice()[0] = 0x5A;
+            first_ptr = buf.as_ptr();
+            assert_eq!(pool.borrow().free.len(), 0);
+            Err("boom")
+        };
+        assert_eq!(early_err(), Err("boom"));
+        assert_eq!(
+            pool.borrow().free.len(),
+            1,
+            "buffer must return to pool on early error drop"
+        );
+
+        // Next checkout of a smaller/equal size reuses the exact same backing allocation.
+        {
+            let reused = ScratchPool::take_pooled(&pool, 4096);
+            assert_eq!(reused.as_ptr(), first_ptr);
+            assert_eq!(reused.len(), 4096);
+            assert_eq!(reused.capacity(), 8192);
+            assert_eq!(pool.borrow().free.len(), 0);
+        }
+        assert_eq!(pool.borrow().free.len(), 1);
+    }
+
+    #[test]
+    fn pooled_buf_into_inner_detaches_without_returning() {
+        let pool = RefCell::new(ScratchPool::new(4));
+        let raw = {
+            let mut pooled = ScratchPool::take_pooled(&pool, 4096);
+            pooled.as_mut_slice()[7] = 0xCC;
+            pooled.into_inner()
+        };
+        assert_eq!(pool.borrow().free.len(), 0);
+        assert_eq!(raw.len(), 4096);
+        assert_eq!(raw.as_slice()[7], 0xCC);
+        drop(raw);
+        assert_eq!(pool.borrow().free.len(), 0);
+    }
+
+    #[test]
+    fn pooled_buf_drop_respects_max_held_cap() {
+        let pool = RefCell::new(ScratchPool::new(1));
+        {
+            let _a = ScratchPool::take_pooled(&pool, 4096);
+            let _b = ScratchPool::take_pooled(&pool, 4096);
+            assert_eq!(pool.borrow().free.len(), 0);
+        }
+        assert_eq!(pool.borrow().free.len(), 1);
     }
 }

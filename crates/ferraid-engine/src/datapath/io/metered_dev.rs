@@ -206,7 +206,7 @@ impl BlockDev for MeteredUringDev {
     }
 }
 
-/// Lock-free 16-bucket log2-microsecond latency histogram for ublk queue
+/// Lock-free 24-bucket log2-microsecond latency histogram for ublk queue
 /// threads (`Send + Sync`, zero locks).
 pub struct AtomicLatencyHist {
     buckets: [AtomicU64; LatencyHist::NUM_BUCKETS],
@@ -233,24 +233,7 @@ impl AtomicLatencyHist {
     /// Construct an empty lock-free latency histogram.
     pub const fn new() -> Self {
         Self {
-            buckets: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
+            buckets: [const { AtomicU64::new(0) }; LatencyHist::NUM_BUCKETS],
             count: AtomicU64::new(0),
             sum_us: AtomicU64::new(0),
             max_us: AtomicU64::new(0),

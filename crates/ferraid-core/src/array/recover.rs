@@ -12,6 +12,22 @@ use crate::disk_ref::DiskRef;
 use super::status::{OpKind, OpReport, OpUnit, Progress};
 use super::{ArrayCore, ArrayError};
 
+/// Reusable `N + P` granule buffers retained inside [`RecoverState`] across
+/// `recover_step` calls and released once recovery finishes.
+pub(super) struct RecoverBufs {
+    shards: Vec<AlignedBuf>,
+    parity_out: Vec<AlignedBuf>,
+}
+
+impl RecoverBufs {
+    fn new(n_data: usize, n_parity: usize, gsize: usize) -> Self {
+        Self {
+            shards: (0..n_data).map(|_| AlignedBuf::new(gsize)).collect(),
+            parity_out: (0..n_parity).map(|_| AlignedBuf::new(gsize)).collect(),
+        }
+    }
+}
+
 /// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`]). The
 /// embedded report is the single progress record — steps mutate it in place;
 /// the getter and each step's return value are clones of it.
@@ -25,6 +41,23 @@ pub(super) struct RecoverState {
     /// INDEX, unlike the report's cursor which counts regions done).
     next_region: u64,
     report: RecoveryReport,
+    /// Retained sweep buffers temporarily taken out during each step so no
+    /// `RefCell` borrow spans an `.await`.
+    bufs: Option<RecoverBufs>,
+}
+
+#[cfg(test)]
+impl RecoverState {
+    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
+        let Some(b) = self.bufs.as_ref() else {
+            return Vec::new();
+        };
+        b.shards
+            .iter()
+            .chain(b.parity_out.iter())
+            .map(AlignedBuf::as_ptr)
+            .collect()
+    }
 }
 
 /// Progress + counters of a recovery, returned by every
@@ -127,87 +160,107 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     unrecoverable_granules: 0,
                     was_clean: false,
                 },
+                bufs: None,
             });
         }
 
+        let g = self.layout.granule_size();
+        let gsize = g as usize;
+        let n_data = self.data.len();
+        let n_parity = self.parity.len();
+
         // This step's batch: the next `max_regions` set bits at/after the
         // scan cursor (a bounded, step-sized materialization only).
-        let (batch, mut report) = {
-            let st = self.recover_state.borrow();
-            let st = st.as_ref().expect("state initialized above");
+        let (batch, mut report, bufs) = {
+            let mut slot = self.recover_state.borrow_mut();
+            let st = slot.as_mut().expect("state initialized above");
             let batch: Vec<u64> = st
                 .work
                 .ones()
                 .filter(|&r| r >= st.next_region)
                 .take(max_regions as usize)
                 .collect();
-            (batch, st.report)
+            let bufs = st
+                .bufs
+                .take()
+                .or_else(|| (!batch.is_empty()).then(|| RecoverBufs::new(n_data, n_parity, gsize)));
+            (batch, st.report, bufs)
         };
 
-        let g = self.layout.granule_size();
-        let gsize = g as usize;
-        let n_data = self.data.len();
-        let mut shards: Vec<AlignedBuf> = (0..n_data).map(|_| AlignedBuf::new(gsize)).collect();
-        let mut parity_out: Vec<AlignedBuf> = (0..self.parity.len())
-            .map(|_| AlignedBuf::new(gsize))
-            .collect();
-
-        for &region in &batch {
-            let rstart = region * self.layout.region_size();
-            let rend = (rstart + self.layout.region_size()).min(self.parity_cover);
-            let mut gstart = rstart;
-            let mut region_unrecoverable = false;
-            while gstart < rend {
-                // Rebuild the codeword at this granule position from data.
-                // Healthy all-data path reads every data disk directly; a
-                // fatal DATA-disk read error aborts recovery (the disk marked
-                // itself Failed): data is ground truth and parity cannot be
-                // recomputed without it. Degraded start (an Absent or
-                // unreadable Failed data member) reconstructs the missing
-                // shard from the survivors + parity instead — a granule the
-                // survivors cannot cover (more members missing than parity can
-                // absorb) is skipped, not aborted, so the array still comes
-                // online for the reachable data.
-                let granule = self.layout.granule_index(gstart);
-                let span = (self.parity_cover - gstart).min(g) as usize;
-                for s in &mut shards {
-                    s.set_len(span);
-                }
-                for p in &mut parity_out {
-                    p.set_len(span);
-                }
-                if self
-                    .recover_gather_codeword(granule, gstart, &mut shards)
-                    .await?
+        struct RestoreRecoverBufs<'a, D: BlockDev, M: BlockDev> {
+            core: &'a ArrayCore<D, M>,
+            bufs: Option<RecoverBufs>,
+        }
+        impl<D: BlockDev, M: BlockDev> Drop for RestoreRecoverBufs<'_, D, M> {
+            fn drop(&mut self) {
+                if let Some(bufs) = self.bufs.take()
+                    && let Ok(mut slot) = self.core.recover_state.try_borrow_mut()
+                    && let Some(st) = slot.as_mut()
                 {
-                    self.encode_parity(&shards, &mut parity_out)?;
-                    // PARITY failure policy: degrade-and-continue. A fatal
-                    // write error marks that member Failed (self-marked) and
-                    // recovery keeps going on the survivors — the failed member
-                    // is skipped at every later granule and at the settle below.
-                    // Wedging array start on one flaky parity disk would be
-                    // unacceptable when the guest write path deliberately
-                    // survives parity loss the same way.
-                    self.for_each_writable_parity(async |j, p| {
-                        p.write_at(gstart, &parity_out[j]).await
-                    })
-                    .await?;
-                    report.granules_rewritten += 1;
-                } else {
-                    report.unrecoverable_granules += 1;
-                    region_unrecoverable = true;
+                    st.bufs = Some(bufs);
                 }
-                gstart += span as u64;
             }
-            if !region_unrecoverable {
-                self.parity_unsettled.borrow_mut().remove(&region);
-            }
-            report.progress.cursor += 1;
-            // Persist progress after every region so an error retry (or a
-            // status snapshot) sees the true cursor.
-            if let Some(st) = self.recover_state.borrow_mut().as_mut() {
-                st.next_region = region + 1;
-                st.report = report;
+        }
+        let mut buf_guard = RestoreRecoverBufs { core: self, bufs };
+
+        if let Some(bufs) = buf_guard.bufs.as_mut() {
+            for &region in &batch {
+                let rstart = region * self.layout.region_size();
+                let rend = (rstart + self.layout.region_size()).min(self.parity_cover);
+                let mut gstart = rstart;
+                let mut region_unrecoverable = false;
+                while gstart < rend {
+                    // Rebuild the codeword at this granule position from data.
+                    // Healthy all-data path reads every data disk directly; a
+                    // fatal DATA-disk read error aborts recovery (the disk marked
+                    // itself Failed): data is ground truth and parity cannot be
+                    // recomputed without it. Degraded start (an Absent or
+                    // unreadable Failed data member) reconstructs the missing
+                    // shard from the survivors + parity instead — a granule the
+                    // survivors cannot cover (more members missing than parity can
+                    // absorb) is skipped, not aborted, so the array still comes
+                    // online for the reachable data.
+                    let granule = self.layout.granule_index(gstart);
+                    let span = (self.parity_cover - gstart).min(g) as usize;
+                    for s in &mut bufs.shards {
+                        s.set_len(span);
+                    }
+                    for p in &mut bufs.parity_out {
+                        p.set_len(span);
+                    }
+                    if self
+                        .recover_gather_codeword(granule, gstart, &mut bufs.shards)
+                        .await?
+                    {
+                        self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
+                        // PARITY failure policy: degrade-and-continue. A fatal
+                        // write error marks that member Failed (self-marked) and
+                        // recovery keeps going on the survivors — the failed member
+                        // is skipped at every later granule and at the settle below.
+                        // Wedging array start on one flaky parity disk would be
+                        // unacceptable when the guest write path deliberately
+                        // survives parity loss the same way.
+                        self.for_each_writable_parity(async |j, p| {
+                            p.write_at(gstart, &bufs.parity_out[j]).await
+                        })
+                        .await?;
+                        report.granules_rewritten += 1;
+                    } else {
+                        report.unrecoverable_granules += 1;
+                        region_unrecoverable = true;
+                    }
+                    gstart += span as u64;
+                }
+                if !region_unrecoverable {
+                    self.parity_unsettled.borrow_mut().remove(&region);
+                }
+                report.progress.cursor += 1;
+                // Persist progress after every region so an error retry (or a
+                // status snapshot) sees the true cursor.
+                if let Some(st) = self.recover_state.borrow_mut().as_mut() {
+                    st.next_region = region + 1;
+                    st.report = report;
+                }
             }
         }
 
@@ -307,7 +360,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 shards[i].as_mut_slice().copy_from_slice(content.as_slice());
             }
         }
-        self.recycle_reconstructed(rebuilt);
         Ok(true)
     }
 

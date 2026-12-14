@@ -51,7 +51,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::layout::ArrayLayout;
@@ -206,6 +206,8 @@ pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
 use rebuild::RebuildState;
 use recover::RecoverState;
+use scrub::ScrubState;
+use verify::VerifyState;
 
 pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     layout: ArrayLayout,
@@ -217,10 +219,10 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
     rebuild: RefCell<Option<RebuildState>>,
-    /// In-flight scrub state: the report itself (see `scrub_step`).
-    scrub: RefCell<Option<ScrubReport>>,
-    /// In-flight read-only verify state: the report itself (see `verify_step`).
-    verify: RefCell<Option<VerifyReport>>,
+    /// In-flight scrub state: report plus retained `N + 2P` sweep buffers.
+    scrub: RefCell<Option<ScrubState>>,
+    /// In-flight read-only verify state: report plus retained `N + P` sweep buffers.
+    verify: RefCell<Option<VerifyState>>,
     recover_state: RefCell<Option<RecoverState>>,
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
@@ -252,12 +254,12 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     /// Per-op scratch buffers (RMW old data/parity/deltas, reconstruction
     /// shards), recycled instead of freshly allocated on every request. The
     /// whole core is single-threaded cooperative async, so a plain RefCell
-    /// free-list suffices — ops take OWNED buffers out (borrow released
-    /// immediately, never held across an await) and return them on their
-    /// success path; error paths just drop, which is only a lost recycle.
-    /// Every consumer fully overwrites reused contents (see
-    /// [`crate::blockdev::ScratchPool`]).
-    scratch: RefCell<crate::blockdev::ScratchPool>,
+    /// free-list suffices — ops check out RAII [`PooledBuf`] handles (borrow
+    /// released immediately, never held across an await) that return buffers
+    /// automatically on drop, including early error returns and cancelled
+    /// futures. Every consumer fully overwrites reused contents (see
+    /// [`ScratchPool`]).
+    scratch: RefCell<ScratchPool>,
 }
 
 impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
@@ -359,7 +361,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             // (queue-depth writes at 3-ish buffers each is bounded by the
             // ublk queue depth upstream); beyond that, get() falls back to
             // plain allocation.
-            scratch: RefCell::new(crate::blockdev::ScratchPool::new(32)),
+            scratch: RefCell::new(ScratchPool::new(32)),
         }))
     }
 
@@ -679,19 +681,18 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // Old data over the exact write range (the request never extends
         // past the vdev, so no zero-extension is needed here). Any error
         // fails the request; a fatal one also failed the disk (self-marked).
-        // Scratch buffers come from the recycle pool; the full read_at
-        // overwrites any reused contents.
-        let mut old_data = self.scratch.borrow_mut().get(len);
+        // Scratch buffers come from the recycle pool via RAII `PooledBuf`;
+        // the full read_at overwrites any reused contents.
+        let mut old_data = ScratchPool::take_pooled(&self.scratch, len);
         disk.read_at(off, &mut old_data).await?;
 
         // Old parity over the exact range, per healthy parity device. A
         // failed parity member's buffer is never read or written below, but
         // a REUSED buffer holds stale garbage where a fresh one held zeros —
         // so zero the skipped ones to keep the contents-invariant identical.
-        let mut old_parity: Vec<AlignedBuf> = {
-            let mut pool = self.scratch.borrow_mut();
-            (0..self.parity.len()).map(|_| pool.get(len)).collect()
-        };
+        let mut old_parity: Vec<PooledBuf<'_>> = (0..self.parity.len())
+            .map(|_| ScratchPool::take_pooled(&self.scratch, len))
+            .collect();
         for (j, p) in self.parity.iter().enumerate() {
             if !p.accepts_writes() {
                 old_parity[j].zero();
@@ -719,10 +720,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         } else {
             // RS: per-parity deltas (linear RS on the sparse delta). Pool
             // scratch is safe: encode_delta overwrites every output shard.
-            let mut pdeltas: Vec<AlignedBuf> = {
-                let mut pool = self.scratch.borrow_mut();
-                (0..self.parity.len()).map(|_| pool.get(len)).collect()
-            };
+            let mut pdeltas: Vec<PooledBuf<'_>> = (0..self.parity.len())
+                .map(|_| ScratchPool::take_pooled(&self.scratch, len))
+                .collect();
             {
                 let mut code = self.code.borrow_mut();
                 let mut outs: Vec<&mut [u8]> =
@@ -732,13 +732,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             for (j, pd) in pdeltas.iter().enumerate() {
                 crate::parity::xor_into(old_parity[j].as_mut_slice(), pd.as_slice());
             }
-            let mut pool = self.scratch.borrow_mut();
-            for pd in pdeltas {
-                pool.put(pd);
-            }
+            // `pdeltas` return to `self.scratch` automatically on scope exit.
         }
-        // The delta's last read was the parity patch above.
-        self.scratch.borrow_mut().put(delta);
+        // The delta's last read was the parity patch above; return it early.
+        drop(delta);
 
         // Stamp regions BEFORE issuing `disk.write_at` and again on every exit
         // path (via `_stamp_guard`, which drops BEFORE `_guard` releases the
@@ -787,12 +784,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             self.parity_unsettled.borrow_mut().extend(regions);
             return Err(e);
         }
-        {
-            let mut pool = self.scratch.borrow_mut();
-            for b in old_parity {
-                pool.put(b);
-            }
-        }
+        // `old_parity` returns to `self.scratch` automatically via `PooledBuf::drop`.
 
         Ok(())
     }
@@ -1034,6 +1026,120 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     /// Reconstruct the codeword contents (exact `span = (parity_cover -
     /// gstart).min(granule_size)` bytes) of every non-healthy member at
+    /// `granule` into caller-supplied reusable per-member buffers (`0..N` data,
+    /// `N..N+P` parity).
+    ///
+    /// On success, `is_present[idx]` is `true` for surviving (or ragged
+    /// zero-extended) members and `false` for reconstructed members; every
+    /// reconstructed member's shard is stored in `member_bufs[idx]` with
+    /// `len() == span`. Returns the number of missing members reconstructed.
+    pub(super) async fn reconstruct_missing_into(
+        &self,
+        granule: u64,
+        member_bufs: &mut [AlignedBuf],
+        is_present: &mut [bool],
+    ) -> Result<usize, ArrayError> {
+        let gstart = self.layout.granule_start(granule);
+        let span = self.granule_span(granule);
+        if span == 0 {
+            return Err(ArrayError::InvalidRequest);
+        }
+        let n = self.data.len();
+        let total = n + self.parity.len();
+        debug_assert_eq!(member_bufs.len(), total);
+        debug_assert_eq!(is_present.len(), total);
+
+        let mut present_count = 0usize;
+        'retry: for _ in 0..=total {
+            is_present.fill(false);
+            present_count = 0;
+
+            for (i, m) in self.data.iter().enumerate() {
+                if gstart >= m.len() {
+                    member_bufs[i].set_len(span);
+                    member_bufs[i].zero();
+                    is_present[i] = true;
+                    present_count += 1;
+                } else if m.healthy() {
+                    member_bufs[i].set_len(span);
+                    if let Err(e) = m.read_zero_extended(gstart, &mut member_bufs[i]).await {
+                        if e.is_fatal() {
+                            continue 'retry;
+                        }
+                        return Err(e.into());
+                    }
+                    is_present[i] = true;
+                    present_count += 1;
+                }
+            }
+            for (j, m) in self.parity.iter().enumerate() {
+                let idx = n + j;
+                if m.healthy() {
+                    member_bufs[idx].set_len(span);
+                    if let Err(e) = m.read_at(gstart, &mut member_bufs[idx]).await {
+                        if e.is_fatal() {
+                            continue 'retry;
+                        }
+                        return Err(e.into());
+                    }
+                    is_present[idx] = true;
+                    present_count += 1;
+                }
+            }
+            break;
+        }
+
+        if present_count < n {
+            // More failures than parity can absorb.
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+
+        let missing_count = total - present_count;
+        if missing_count == 0 {
+            return Ok(0);
+        }
+
+        for (idx, buf) in member_bufs.iter_mut().enumerate() {
+            if !is_present[idx] {
+                buf.set_len(span);
+            }
+        }
+        {
+            let mut present: Vec<(crate::parity::ShardId, &[u8])> =
+                Vec::with_capacity(present_count);
+            let mut missing: Vec<(crate::parity::ShardId, &mut [u8])> =
+                Vec::with_capacity(missing_count);
+            for (idx, buf) in member_bufs.iter_mut().enumerate() {
+                let sid = if idx < n {
+                    crate::parity::ShardId::Data(idx)
+                } else {
+                    crate::parity::ShardId::Parity(idx - n)
+                };
+                if is_present[idx] {
+                    present.push((sid, buf.as_slice()));
+                } else {
+                    missing.push((sid, buf.as_mut_slice()));
+                }
+            }
+            let mut code = self.code.borrow_mut();
+            code.reconstruct(span, &present, &mut missing)?;
+        }
+
+        for (idx, &present) in is_present.iter().enumerate() {
+            if !present {
+                let d = if idx < n {
+                    DiskRef::Data(idx as u32)
+                } else {
+                    DiskRef::Parity((idx - n) as u32)
+                };
+                self.member(d).note_reconstructed();
+            }
+        }
+        Ok(missing_count)
+    }
+
+    /// Reconstruct the codeword contents (exact `span = (parity_cover -
+    /// gstart).min(granule_size)` bytes) of every non-healthy member at
     /// `granule` from the healthy survivors. Exact when the survivors are
     /// intact (erasure repair of known-missing members); with no content
     /// hashes there is no way to detect a silently-corrupt survivor. Fails
@@ -1041,7 +1147,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     async fn reconstruct_missing(
         &self,
         granule: u64,
-    ) -> Result<Vec<(DiskRef, AlignedBuf)>, ArrayError> {
+    ) -> Result<Vec<(DiskRef, PooledBuf<'_>)>, ArrayError> {
         let gstart = self.layout.granule_start(granule);
         let span = self.granule_span(granule);
         if span == 0 {
@@ -1053,16 +1159,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // Gather survivor shards, retrying if a nominally-healthy member
         // turns out dead mid-gather (it gets marked failed and the next
         // attempt reconstructs without it).
-        let mut present_bufs: Vec<(DiskRef, AlignedBuf)> = Vec::new();
+        let mut present_bufs: Vec<(DiskRef, PooledBuf<'_>)> = Vec::new();
         let mut missing_ids: Vec<DiskRef> = Vec::new();
         'retry: for _ in 0..=total {
-            {
-                // Recycle any survivors gathered by a failed attempt.
-                let mut pool = self.scratch.borrow_mut();
-                for (_, b) in present_bufs.drain(..) {
-                    pool.put(b);
-                }
-            }
+            // Clearing recycles any survivors gathered by a failed attempt.
+            present_bufs.clear();
             missing_ids.clear();
 
             // Per-disk policy differs from the sweeps: a fatal error on a
@@ -1075,13 +1176,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     // its shard is identically zero regardless of health, so
                     // treat it as present zeros rather than wasting a parity
                     // shard or reconstructing against stale parity.
-                    let mut buf = self.scratch.borrow_mut().get(span);
+                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
                     buf.zero();
                     present_bufs.push((id, buf));
                 } else if m.healthy() {
                     // Pool scratch: read_zero_extended fully overwrites
                     // (zero-filling its own tail past the device end).
-                    let mut buf = self.scratch.borrow_mut().get(span);
+                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
                     if let Err(e) = m.read_zero_extended(gstart, &mut buf).await {
                         if e.is_fatal() {
                             continue 'retry;
@@ -1096,7 +1197,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             for (j, m) in self.parity.iter().enumerate() {
                 let id = DiskRef::Parity(j as u32);
                 if m.healthy() {
-                    let mut buf = self.scratch.borrow_mut().get(span);
+                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
                     if let Err(e) = m.read_at(gstart, &mut buf).await {
                         if e.is_fatal() {
                             continue 'retry;
@@ -1117,19 +1218,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
 
         if missing_ids.is_empty() {
-            let mut pool = self.scratch.borrow_mut();
-            for (_, b) in present_bufs.drain(..) {
-                pool.put(b);
-            }
             return Ok(Vec::new());
         }
 
         // Pool scratch is safe: both codec paths overwrite every missing
         // shard in full (XOR copies-then-xors; RS decode copy_from_slices).
-        let mut missing_bufs: Vec<AlignedBuf> = {
-            let mut pool = self.scratch.borrow_mut();
-            (0..missing_ids.len()).map(|_| pool.get(span)).collect()
-        };
+        let mut missing_bufs: Vec<PooledBuf<'_>> = (0..missing_ids.len())
+            .map(|_| ScratchPool::take_pooled(&self.scratch, span))
+            .collect();
         {
             let to_shard = |d: DiskRef| match d {
                 DiskRef::Data(i) => crate::parity::ShardId::Data(i as usize),
@@ -1148,35 +1244,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             code.reconstruct(span, &present, &mut missing)?;
         }
 
-        // Survivor shards are done; recycle them. The reconstructed buffers
-        // go to the caller, who returns them via `recycle_reconstructed`.
-        {
-            let mut pool = self.scratch.borrow_mut();
-            for (_, b) in present_bufs.drain(..) {
-                pool.put(b);
-            }
-        }
+        // Survivor shards are done; recycle them immediately via RAII drop.
+        drop(present_bufs);
 
-        let out: Vec<(DiskRef, AlignedBuf)> = missing_ids.into_iter().zip(missing_bufs).collect();
+        let out: Vec<(DiskRef, PooledBuf<'_>)> =
+            missing_ids.into_iter().zip(missing_bufs).collect();
         for (d, _) in &out {
             self.member(*d).note_reconstructed();
         }
         Ok(out)
-    }
-
-    /// Return [`Self::reconstruct_missing`] output buffers to the scratch
-    /// pool once the caller is done with their contents.
-    pub(super) fn recycle_reconstructed(&self, bufs: Vec<(DiskRef, AlignedBuf)>) {
-        let mut pool = self.scratch.borrow_mut();
-        for (_, b) in bufs {
-            pool.put(b);
-        }
-    }
-
-    /// Return a single scratch buffer (e.g. one taken out of a
-    /// reconstruction result) to the pool.
-    pub(super) fn recycle_scratch(&self, buf: AlignedBuf) {
-        self.scratch.borrow_mut().put(buf);
     }
 
     /// Serve a read on an unhealthy vdev by reconstruction. Takes the stripe
@@ -1217,8 +1293,175 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             buf.as_mut_slice()[(from - off) as usize..(to - off) as usize].copy_from_slice(
                 &content.as_slice()[(from - gstart) as usize..(to - gstart) as usize],
             );
-            self.recycle_reconstructed(rebuilt);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intent::IntentParams;
+
+    struct MemDev {
+        data: RefCell<Vec<u8>>,
+        fail_writes: Rc<Cell<bool>>,
+    }
+
+    impl MemDev {
+        fn new(len: usize) -> Self {
+            Self {
+                data: RefCell::new(vec![0u8; len]),
+                fail_writes: Rc::new(Cell::new(false)),
+            }
+        }
+
+        fn with_fail_flag(len: usize, fail_writes: Rc<Cell<bool>>) -> Self {
+            Self {
+                data: RefCell::new(vec![0u8; len]),
+                fail_writes,
+            }
+        }
+    }
+
+    impl BlockDev for MemDev {
+        fn len_bytes(&self) -> u64 {
+            self.data.borrow().len() as u64
+        }
+        fn io_align(&self) -> u32 {
+            4096
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            let d = self.data.borrow();
+            let off = off as usize;
+            let len = buf.len();
+            buf.as_mut_slice().copy_from_slice(&d[off..off + len]);
+            Ok(())
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            if self.fail_writes.get() {
+                return Err(DevError::Io {
+                    errno: 11,
+                    transient: true,
+                });
+            }
+            let mut d = self.data.borrow_mut();
+            let off = off as usize;
+            d[off..off + buf.len()].copy_from_slice(buf.as_slice());
+            Ok(())
+        }
+        async fn flush(&self) -> DevResult<()> {
+            Ok(())
+        }
+    }
+
+    fn make_array(
+        n_data: usize,
+        n_parity: usize,
+    ) -> (Rc<ArrayCore<MemDev, MemDev>>, Rc<Cell<bool>>) {
+        let granule = 4096u64;
+        let region = 8192u64;
+        let disk_len = 32 * 1024u64; // 8 granules, 4 regions
+        let region_count = disk_len / region;
+        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let d0_fail = Rc::new(Cell::new(false));
+        let data_devs: Vec<MemDev> = (0..n_data)
+            .map(|i| {
+                if i == 0 {
+                    MemDev::with_fail_flag(disk_len as usize, Rc::clone(&d0_fail))
+                } else {
+                    MemDev::new(disk_len as usize)
+                }
+            })
+            .collect();
+        let parity_devs: Vec<MemDev> = (0..n_parity)
+            .map(|_| MemDev::new(disk_len as usize))
+            .collect();
+        let params = IntentParams::new([0x42; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+        let intents: Vec<IntentLog<MemDev>> = (0..n_parity)
+            .map(|_| smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap())
+            .collect();
+        (
+            ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap(),
+            d0_fail,
+        )
+    }
+
+    #[test]
+    fn sweep_states_retain_and_release_buffers_across_steps() {
+        let (core, d0_fail) = make_array(3, 2); // N=3, P=2 => N+2P=7, N+P=5
+
+        // 1. Scrub retains N+2P buffers across steps, releases on cancel & completion.
+        smol::block_on(core.scrub_step(1)).unwrap();
+        let scrub_ptrs1 = core.scrub.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(scrub_ptrs1.len(), 7);
+        smol::block_on(core.scrub_step(2)).unwrap();
+        let scrub_ptrs2 = core.scrub.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(scrub_ptrs1, scrub_ptrs2);
+        assert!(core.cancel_scrub().is_some());
+        assert!(core.scrub.borrow().is_none());
+
+        smol::block_on(core.scrub_step(100)).unwrap();
+        assert!(core.scrub.borrow().is_none());
+
+        // 2. Verify retains N+P buffers across steps, releases on cancel & completion.
+        smol::block_on(core.verify_step(1)).unwrap();
+        let ver_ptrs1 = core.verify.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(ver_ptrs1.len(), 5);
+        smol::block_on(core.verify_step(2)).unwrap();
+        let ver_ptrs2 = core.verify.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(ver_ptrs1, ver_ptrs2);
+        assert!(core.cancel_verify().is_some());
+        assert!(core.verify.borrow().is_none());
+
+        smol::block_on(core.verify_step(100)).unwrap();
+        assert!(core.verify.borrow().is_none());
+
+        // 3. Recover retains N+P buffers across dirty-region steps, releases on completion.
+        let mut wbuf = AlignedBuf::new(4096);
+        wbuf.as_mut_slice().fill(0xAB);
+        for r in 0..3u64 {
+            smol::block_on(core.write(0, r * 8192, &wbuf)).unwrap();
+        }
+        let rep1 = smol::block_on(core.recover_step(1)).unwrap();
+        assert!(!rep1.progress.done);
+        let rec_ptrs1 = core.recover_state.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(rec_ptrs1.len(), 5);
+        let rep2 = smol::block_on(core.recover_step(1)).unwrap();
+        assert!(!rep2.progress.done);
+        let rec_ptrs2 = core.recover_state.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(rec_ptrs1, rec_ptrs2);
+        let rep3 = smol::block_on(core.recover_step(10)).unwrap();
+        assert!(rep3.progress.done);
+        assert!(core.recover_state.borrow().is_none());
+
+        // 4. Rebuild retains N+P buffers across steps, releases on cancel & completion.
+        core.fail_disk(DiskRef::Data(1));
+        core.replace_disk(DiskRef::Data(1), MemDev::new(32 * 1024), None)
+            .unwrap();
+        let rb_ptrs0 = core.rebuild.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(rb_ptrs0.len(), 5);
+        smol::block_on(core.rebuild_step(2)).unwrap();
+        let rb_ptrs1 = core.rebuild.borrow().as_ref().unwrap().buf_ptrs();
+        assert_eq!(rb_ptrs0, rb_ptrs1);
+        assert!(core.cancel_rebuild().is_some());
+        assert!(core.rebuild.borrow().is_none());
+
+        core.replace_disk(DiskRef::Data(1), MemDev::new(32 * 1024), None)
+            .unwrap();
+        let rb_done = smol::block_on(core.rebuild_step(100)).unwrap();
+        assert!(rb_done.progress.done);
+        assert!(core.rebuild.borrow().is_none());
+
+        // 5. Write error path still returns RAII PooledBufs to ScratchPool.
+        let free_before = core.scratch.borrow().free_len();
+        d0_fail.set(true);
+        assert!(smol::block_on(core.write(0, 0, &wbuf)).is_err());
+        d0_fail.set(false);
+        assert!(
+            core.scratch.borrow().free_len() >= free_before.max(3),
+            "RAII PooledBufs must return to scratch pool on write error"
+        );
     }
 }

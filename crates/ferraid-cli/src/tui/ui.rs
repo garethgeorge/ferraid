@@ -51,9 +51,9 @@ fn render_hist_bars(hist: &LatencyHist) -> String {
     const LABELS: [&str; 8] = [
         "<64µs", "<256µs", "<1ms", "<2ms", "<4ms", "<8ms", "<16ms", ">=16ms",
     ];
-    // Group 16 log2-us buckets into 8 compact display bins:
+    // Group 24 log2-us buckets into 8 compact display bins:
     // 0..=5 (<64us), 6..=7 (<256us), 8..=9 (<1ms), 10 (<2ms), 11 (<4ms),
-    // 12 (<8ms), 13 (<16ms), 14..=15 (>=16ms).
+    // 12 (<8ms), 13 (<16ms), 14.. (>=16ms).
     let bins: [u64; 8] = [
         hist.buckets[0..=5].iter().sum(),
         hist.buckets[6..=7].iter().sum(),
@@ -62,7 +62,7 @@ fn render_hist_bars(hist: &LatencyHist) -> String {
         hist.buckets[11],
         hist.buckets[12],
         hist.buckets[13],
-        hist.buckets[14] + hist.buckets[15],
+        hist.buckets[14..].iter().sum(),
     ];
     let peak = bins.iter().copied().max().unwrap_or(0);
     if peak == 0 {
@@ -603,20 +603,16 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
         return;
     };
     let os = snap.disk_os.get(state.selected_disk);
-    let mut combined = LatencyHist::default();
-    if let Some(o) = os {
-        let hist_ref = if member.role == MemberRole::Parity {
-            &o.lat.parity
-        } else {
-            &o.lat.data
-        };
-        for i in 0..16 {
-            combined.buckets[i] = hist_ref.read.buckets[i] + hist_ref.write.buckets[i];
-        }
-        combined.count = hist_ref.read.count + hist_ref.write.count;
-        combined.sum_us = hist_ref.read.sum_us + hist_ref.write.sum_us;
-        combined.max_us = hist_ref.read.max_us.max(hist_ref.write.max_us);
-    }
+    let combined = os
+        .map(|o| {
+            let hist_ref = if member.role == MemberRole::Parity {
+                &o.lat.parity
+            } else {
+                &o.lat.data
+            };
+            hist_ref.read.merge(&hist_ref.write)
+        })
+        .unwrap_or_default();
 
     let vdev_note = snap
         .vdevs
@@ -748,4 +744,25 @@ fn render_confirm_modal(prompt: &str, area: Rect, buf: &mut Buffer) {
             .border_style(Style::default().fg(Color::Yellow)),
     )
     .render(modal_rect, buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_hist_bars_includes_high_latency_buckets_16_to_23() {
+        let mut hist = LatencyHist::default();
+        // Samples in buckets 16 (100 ms), 19 (1 s), and 23 (10 s overflow).
+        hist.record_us(100_000);
+        hist.record_us(1_000_000);
+        hist.record_us(10_000_000);
+        assert_eq!(hist.buckets[14], 0);
+        assert_eq!(hist.buckets[15], 0);
+        let rendered = render_hist_bars(&hist);
+        assert!(
+            rendered.contains(">=16ms"),
+            "expected high-latency samples in buckets 16..23 to render under >=16ms, got: {rendered}"
+        );
+    }
 }

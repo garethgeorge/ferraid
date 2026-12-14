@@ -1,4 +1,4 @@
-//! Allocation accounting for the ferraid-common hot paths.
+//! Allocation accounting for the ferraid-core hot paths.
 //!
 //! A counting global allocator wraps the system allocator with atomic counters.
 //! Each case runs in a plain counted loop (NOT under criterion, whose own
@@ -210,6 +210,17 @@ fn main() {
             noop,
             || {
                 block_on(array.scrub_step(1)).unwrap();
+            },
+        ));
+    }
+    for &(nd, np, tag) in GEOMS {
+        let array = build_array(nd, np, DISK_LEN);
+        rows.push(bench(
+            format!("sweep_step/verify_step_1granule/{tag}"),
+            n,
+            noop,
+            || {
+                block_on(array.verify_step(1)).unwrap();
             },
         ));
     }
