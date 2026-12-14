@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use ferraid_cli::cli::{Cli, dispatch};
-use ferraid_engine::control::pool_service::classify_error_exit;
+use ferraid_control::control::pool_service::classify_error_exit;
 
 fn main() -> ExitCode {
     env_logger::builder()

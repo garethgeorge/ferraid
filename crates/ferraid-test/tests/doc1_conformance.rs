@@ -30,6 +30,8 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
+use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, HostConfigStore, read_best};
@@ -44,27 +46,25 @@ use ferraid_core::meta_region::{
     FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
     FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES, MetaGeometry, probe_anchor,
 };
-use ferraid_engine::control::pool_service::discover_all_pools;
-use ferraid_engine::datapath::coordinator::StartOptions;
-use ferraid_engine::datapath::ublk::array_target::start_array_with_options;
-use ferraid_engine::storage::discovery::{PoolLocality, classify_pool_locality, scan_groups};
-use ferraid_engine::storage::gpt::{
+use ferraid_datapath::coordinator::StartOptions;
+use ferraid_datapath::disk::discovery::{PoolLocality, classify_pool_locality, scan_groups};
+use ferraid_datapath::disk::gpt::{
     GptPartitionSpec, LINUX_FILESYSTEM_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
     generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, read_gpt_at, write_gpt_layout,
 };
-use ferraid_engine::storage::host_config::{
+use ferraid_datapath::disk::host_config::{
     CONFIG_FILENAME, PosixHostConfigStore, read_verified_config_file,
 };
-use ferraid_engine::storage::member_format::{
+use ferraid_datapath::disk::member_format::{
     data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
     geometry_from_anchor, intent_params_with_epoch, open_parity_intent, parity_meta_geometry,
     write_member_anchor_v2,
 };
-use ferraid_engine::storage::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
-use ferraid_engine::storage::preflight::{
+use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
     preflight_check_target,
 };
+use ferraid_datapath::ublk::array_target::start_array_with_options;
 use ferraid_test::array_rig::{RIG_REGION_SIZE, create_sized_file};
 use ferraid_test::fs::{self as test_fs, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
@@ -358,8 +358,8 @@ fn write_and_verify_gpt_file(
     path: &Path,
     dev_len: u64,
     logical_bs: u64,
-    specs: &[ferraid_engine::storage::gpt::GptPartitionSpec],
-) -> Result<ferraid_engine::storage::gpt::GptTable> {
+    specs: &[ferraid_datapath::disk::gpt::GptPartitionSpec],
+) -> Result<ferraid_datapath::disk::gpt::GptTable> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

@@ -15,7 +15,8 @@ tui = ["dep:ratatui", "dep:crossterm"]
 [dependencies]
 ferraid-core = { workspace = true }
 ferraid-proto = { workspace = true }
-ferraid-engine = { workspace = true }
+ferraid-datapath = { workspace = true }
+ferraid-control = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

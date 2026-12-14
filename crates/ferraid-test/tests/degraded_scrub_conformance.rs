@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_engine::datapath::ublk::array_target::ArrayHandle;
+use ferraid_datapath::ublk::array_target::ArrayHandle;
 use ferraid_test::array_rig::{ArrayRig, GPT_PAYLOAD_OFFSET};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};

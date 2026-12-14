@@ -1,5 +1,5 @@
 //! Thin CLI adapter bridging `ferraid serve` and `ferraid up` to
-//! [`ferraid_engine::control::pool_service::PoolService`].
+//! [`ferraid_control::control::pool_service::PoolService`].
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 use ferraid_core::array::ExternalIntentErrorPolicy;
 
-use ferraid_engine::control::pool_service::{
+use ferraid_control::control::pool_service::{
     self, PoolService, PoolServiceConfig, RecoveryProgressTick,
 };
 

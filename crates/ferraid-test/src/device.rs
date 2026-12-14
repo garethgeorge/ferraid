@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use ferraid_engine::datapath::ublk::passthrough::{PassthroughConfig, PassthroughDevice};
-use ferraid_engine::datapath::ublk::ramdisk::{RamdiskConfig, RamdiskDevice};
+use ferraid_datapath::ublk::passthrough::{PassthroughConfig, PassthroughDevice};
+use ferraid_datapath::ublk::ramdisk::{RamdiskConfig, RamdiskDevice};
 use std::path::PathBuf;
 
 /// A block device that is live and ready for I/O.

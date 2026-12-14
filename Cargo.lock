@@ -728,14 +728,32 @@ dependencies = [
  "clap",
  "crossterm",
  "env_logger",
+ "ferraid-control",
  "ferraid-core",
- "ferraid-engine",
+ "ferraid-datapath",
  "ferraid-proto",
  "libc",
  "log",
  "ratatui",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ferraid-control"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ferraid-core",
+ "ferraid-datapath",
+ "ferraid-proto",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smol",
+ "tempfile",
 ]
 
 [[package]]
@@ -755,7 +773,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferraid-engine"
+name = "ferraid-datapath"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -769,6 +787,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smol",
+ "tempfile",
 ]
 
 [[package]]
@@ -800,8 +819,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "env_logger",
+ "ferraid-control",
  "ferraid-core",
- "ferraid-engine",
+ "ferraid-datapath",
  "ferraid-proto",
  "libc",
  "log",

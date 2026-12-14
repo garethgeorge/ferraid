@@ -35,12 +35,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use ferraid_control::admin::pool_create;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberState;
-use ferraid_engine::datapath::ublk::array_target::{self, ArrayHandle};
-use ferraid_engine::storage::pool_create;
+use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_test::array_rig::{
     ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, data_backing_len, parity_backing_len,
 };
@@ -117,7 +117,7 @@ fn dm_flakey_transient_eio() {
     // the identity anchors + mirrored config land through the linear table.
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+    let start_opts = ferraid_datapath::coordinator::StartOptions {
         host_config_dir: Some(pools_dir.clone()),
         ..Default::default()
     };
@@ -261,7 +261,7 @@ fn dm_dust_silent_bad_sectors() {
 
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+    let start_opts = ferraid_datapath::coordinator::StartOptions {
         host_config_dir: Some(pools_dir.clone()),
         ..Default::default()
     };
@@ -519,7 +519,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
 
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_engine::datapath::coordinator::StartOptions {
+    let start_opts = ferraid_datapath::coordinator::StartOptions {
         host_config_dir: Some(pools_dir.clone()),
         ..Default::default()
     };
@@ -758,7 +758,7 @@ fn flush_bufs(dev: &Path) -> Result<()> {
 /// devices, so a transient down-window EIO can fail an individual attempt.
 fn start_with_retry(
     devices: &[PathBuf],
-    opts: &ferraid_engine::datapath::coordinator::StartOptions,
+    opts: &ferraid_datapath::coordinator::StartOptions,
     attempts: u32,
 ) -> Result<ArrayHandle> {
     let mut last = None;

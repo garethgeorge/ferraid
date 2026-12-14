@@ -21,14 +21,14 @@ use crate::render::{
     self, ColorMode, PoolHealthBadge, PoolTableRow, ProgressReporter, RenderStyle, human_bytes,
     human_duration_ms, human_rate, metadata_mode_str, scheme_with_parity, stdout_is_tty,
 };
-use ferraid_engine::control::ipc::{self, IpcClient};
-use ferraid_engine::control::pool_service::{
+use ferraid_control::control::ipc::{self, IpcClient};
+use ferraid_control::control::pool_service::{
     CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_CONFLICT, EXIT_ERR, EXIT_OK, KnownPool,
     MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, match_pool_in_list,
     resolve_live_pool, resolve_local_pool,
 };
-use ferraid_engine::storage::discovery::PoolLocality;
-use ferraid_engine::storage::pool_lock::resolve_run_dir;
+use ferraid_datapath::disk::discovery::PoolLocality;
+use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
@@ -706,7 +706,7 @@ pub fn cmd_scrub(
         }
     }
 
-    let res = ferraid_engine::datapath::ublk::array_target::poll_scrub_to_completion(
+    let res = ferraid_datapath::ublk::array_target::poll_scrub_to_completion(
         poll_interval(),
         || {
             let info = fetch_status_watch(socket)?;
@@ -809,7 +809,7 @@ fn wait_for_rebuild_completion(
 ) -> Result<(ferraid_proto::status::RebuildSummary, u64)> {
     let granule_size = fetch_status_watch(socket)?.status.granule_size;
     let mut reporter = emit_progress.then(|| ProgressReporter::new("rebuild", granule_size));
-    let res = ferraid_engine::datapath::ublk::array_target::poll_rebuild_to_completion(
+    let res = ferraid_datapath::ublk::array_target::poll_rebuild_to_completion(
         poll_interval(),
         || {
             let info = fetch_status_watch(socket)?;
@@ -1252,10 +1252,10 @@ pub(crate) fn render_status_offline_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::meta::ParityScheme;
-    use ferraid_engine::storage::pool_create::{
+    use ferraid_control::admin::pool_create::{
         CreateOptions, DataInitMode, format_pool_with_options,
     };
+    use ferraid_core::meta::ParityScheme;
     use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1385,11 +1385,11 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x77; 32]);
-        let sock = ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, guid);
-        let meta_path = ferraid_engine::storage::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_engine::storage::pool_lock::write_runtime_meta(
+        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
+        ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
-            &ferraid_engine::storage::pool_lock::RuntimeMeta {
+            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
                 pool_guid: guid.to_hex(),
                 pool_name: "mockpool".into(),
                 pid: std::process::id(),
@@ -1402,7 +1402,7 @@ mod tests {
 
         let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
         let state_bg = Arc::clone(&state_slot);
-        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
             libc::geteuid()
         });
         let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
@@ -1514,7 +1514,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            ferraid_engine::control::pool_service::classify_error_exit(&down_err).0,
+            ferraid_control::control::pool_service::classify_error_exit(&down_err).0,
             3
         );
 
@@ -1533,11 +1533,11 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x88; 32]);
-        let sock = ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, guid);
-        let meta_path = ferraid_engine::storage::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_engine::storage::pool_lock::write_runtime_meta(
+        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
+        ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
-            &ferraid_engine::storage::pool_lock::RuntimeMeta {
+            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
                 pool_guid: guid.to_hex(),
                 pool_name: "jsonpool".into(),
                 pid: std::process::id(),
@@ -1548,7 +1548,7 @@ mod tests {
         )
         .unwrap();
 
-        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
             libc::geteuid()
         });
         let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
@@ -1660,11 +1660,11 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x99; 32]);
-        let sock = ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, guid);
-        let meta_path = ferraid_engine::storage::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_engine::storage::pool_lock::write_runtime_meta(
+        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
+        ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
-            &ferraid_engine::storage::pool_lock::RuntimeMeta {
+            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
                 pool_guid: guid.to_hex(),
                 pool_name: "vpool".into(),
                 pid: std::process::id(),
@@ -1675,7 +1675,7 @@ mod tests {
         )
         .unwrap();
 
-        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
             libc::geteuid()
         });
         let server = ipc::serve_with_policy(&sock, policy, move |req| match req {

@@ -608,7 +608,7 @@ pub enum RpcRequest {
         #[serde(default)]
         since_event_seq: Option<u64>,
         /// Compact high-frequency telemetry tick cadence in ms (recommended
-        /// 500..=1000 ms; clamped to >= 250 ms). `None` disables ticks.
+        /// 500..=1000 ms; clamped to >= 1000 ms). `None` disables ticks.
         #[serde(default)]
         metrics_interval_ms: Option<u64>,
         /// Full `StatusInfo` resync cadence in ms (e.g. 5000..=10000 ms).

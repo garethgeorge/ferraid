@@ -23,10 +23,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use ferraid_control::control::ipc;
 use ferraid_core::array::{OpKind, OpUnit};
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberRole;
-use ferraid_engine::control::ipc;
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
@@ -1940,7 +1940,7 @@ fn gpt_intent_log_dir_no_intent_bitmap_and_job_control_json() {
         );
         assert!(
             intent_dir_nb
-                .join(ferraid_engine::storage::host_config::CLEAN_STATE_FILENAME)
+                .join(ferraid_datapath::disk::host_config::CLEAN_STATE_FILENAME)
                 .is_file(),
             "`--no-intent-bitmap` boot must track state in clean_state.json"
         );
@@ -1986,7 +1986,7 @@ fn gpt_intent_log_dir_no_intent_bitmap_and_job_control_json() {
         !intent_dir_nb.join("intent_p0.img").exists(),
         "`--no-intent-bitmap` must still have no intent_p0.img after clean shutdown"
     );
-    let clean_st = ferraid_engine::storage::host_config::read_clean_state(&intent_dir_nb)
+    let clean_st = ferraid_datapath::disk::host_config::read_clean_state(&intent_dir_nb)
         .expect("read clean_state.json")
         .expect("clean_state.json present");
     assert!(
@@ -2156,16 +2156,14 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(&self.run_dir) {
+        if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(&self.run_dir) {
             for (dir, _) in entries {
-                let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
-                if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath)
+                let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
+                if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath)
                 {
                     let _ =
-                        ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
-                            &table,
-                        );
-                    let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
+                        ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
+                    let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
                 }
             }
         }

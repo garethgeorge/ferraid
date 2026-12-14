@@ -4,8 +4,8 @@
 use anyhow::Result;
 
 use crate::cli::{TestPassthroughAction, TestRamdiskAction};
-use ferraid_engine::datapath::ublk::passthrough::{PassthroughConfig, PassthroughDevice};
-use ferraid_engine::datapath::ublk::ramdisk::{RamdiskConfig, RamdiskDevice};
+use ferraid_datapath::ublk::passthrough::{PassthroughConfig, PassthroughDevice};
+use ferraid_datapath::ublk::ramdisk::{RamdiskConfig, RamdiskDevice};
 
 fn wait_for_stdin_then<F: FnOnce() -> Result<()>>(shutdown: F) -> Result<()> {
     eprintln!("press enter to shut down...");

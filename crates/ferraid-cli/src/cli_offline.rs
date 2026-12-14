@@ -4,7 +4,7 @@
 //! `nonraid import|verify|convert`.
 //!
 //! Every mutating verb runs a stateless anti-TOCTOU sequence via
-//! [`ferraid_engine::storage::planner`]: probe -> render `ActionPlan` ->
+//! [`ferraid_datapath::disk::planner`]: probe -> render `ActionPlan` ->
 //! `--dry-run` or confirmation prompt -> acquire `PoolLockGuard` -> re-probe
 //! & compare fingerprint/seqno under lock -> execute.
 
@@ -19,19 +19,19 @@ use ferraid_proto::rpc::{
 use crate::cli::{PlanConfirmArgs, confirm_action_plan, guid_short, locate_pool_devices, role_str};
 use crate::cli_control;
 use crate::render::{RenderStyle, metadata_mode_str};
-use ferraid_engine::control::pool_service::{
+use ferraid_control::admin::{pool_admin, pool_create};
+use ferraid_control::control::pool_service::{
     CliExitError, EXIT_OK, discover_local_pools, match_pool_in_list,
 };
-use ferraid_engine::storage::host_config::{
+use ferraid_datapath::disk::host_config::{
     host_pools_dir, matches_pool_selector, scan_host_configs,
 };
-use ferraid_engine::storage::planner::{
+use ferraid_datapath::disk::planner::{
     PlanVerifyError, derive_offline_plan, verify_stateless_plan,
 };
-use ferraid_engine::storage::pool_lock::{
+use ferraid_datapath::disk::pool_lock::{
     PoolLockGuard, PoolLockedError, pool_lock_path, resolve_run_dir,
 };
-use ferraid_engine::storage::{pool_admin, pool_create};
 
 /// Refuse an offline mutation with exit code `3` when a worker already serves
 /// `pool` (matched by socket name, pool name, or GUID prefix).
@@ -1088,9 +1088,9 @@ mod tests {
 
     #[test]
     fn pool_rename_refuses_when_daemon_is_running() {
-        use ferraid_engine::control::ipc;
-        use ferraid_engine::control::peer_auth::GroupPolicy;
-        use ferraid_engine::storage::pool_lock::{
+        use ferraid_control::control::ipc;
+        use ferraid_control::control::peer_auth::GroupPolicy;
+        use ferraid_datapath::disk::pool_lock::{
             RuntimeMeta, meta_json_path, pool_sock_path, write_runtime_meta,
         };
         use ferraid_proto::rpc::{PROTOCOL_VERSION, RpcRequest, RpcResponse};
@@ -1138,8 +1138,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            ferraid_engine::control::pool_service::classify_error_exit(&err).0,
-            ferraid_engine::control::pool_service::EXIT_CONFLICT
+            ferraid_control::control::pool_service::classify_error_exit(&err).0,
+            ferraid_control::control::pool_service::EXIT_CONFLICT
         );
         assert!(format!("{err:#}").contains("ferraid down livepool"));
 
@@ -1160,8 +1160,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            ferraid_engine::control::pool_service::classify_error_exit(&disk_err).0,
-            ferraid_engine::control::pool_service::EXIT_CONFLICT
+            ferraid_control::control::pool_service::classify_error_exit(&disk_err).0,
+            ferraid_control::control::pool_service::EXIT_CONFLICT
         );
         assert!(format!("{disk_err:#}").contains("ferraid down livepool"));
 

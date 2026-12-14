@@ -2,7 +2,8 @@
 members = [
     "crates/ferraid-core",
     "crates/ferraid-proto",
-    "crates/ferraid-engine",
+    "crates/ferraid-datapath",
+    "crates/ferraid-control",
     "crates/ferraid-cli",
     "crates/ferraid-sim",
     "crates/ferraid-test",
@@ -20,7 +21,8 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 ferraid-core = { path = "crates/ferraid-core" }
 ferraid-proto = { path = "crates/ferraid-proto" }
-ferraid-engine = { path = "crates/ferraid-engine" }
+ferraid-datapath = { path = "crates/ferraid-datapath" }
+ferraid-control = { path = "crates/ferraid-control" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

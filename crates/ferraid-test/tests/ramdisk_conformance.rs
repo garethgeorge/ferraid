@@ -1,4 +1,4 @@
-use ferraid_engine::datapath::ublk::ramdisk::RamdiskConfig;
+use ferraid_datapath::ublk::ramdisk::RamdiskConfig;
 use ferraid_test::conformance::{ConformanceTestConfig, run_conformance_test};
 use ferraid_test::fs::FsType;
 use ferraid_test::workload::WorkloadConfig;

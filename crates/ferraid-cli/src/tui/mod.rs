@@ -21,8 +21,8 @@ use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse, StreamFrame};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use ferraid_engine::control::ipc::{self, IpcClient};
-use ferraid_engine::control::pool_service::KnownPool;
+use ferraid_control::control::ipc::{self, IpcClient};
+use ferraid_control::control::pool_service::KnownPool;
 
 pub use state::{AppState, ConfirmModal, PoolSession, READ_ONLY_NOTICE, TimeWindow, TuiAction};
 pub use ui::{draw, render_dashboard};

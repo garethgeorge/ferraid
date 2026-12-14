@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ferraid_engine::control::peer_auth::{MON_GROUP_NAME, lookup_group_gid};
-use ferraid_engine::storage::pool_lock::{
+use ferraid_control::control::peer_auth::{MON_GROUP_NAME, lookup_group_gid};
+use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
 };
 use ferraid_proto::rpc::{
@@ -188,14 +188,12 @@ fn run_cmd_ok(cmd: &mut Command) -> Result<String> {
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
-                    &table,
-                );
-                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
             }
         }
     }

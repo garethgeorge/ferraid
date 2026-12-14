@@ -20,7 +20,7 @@ use ferraid_proto::status::{
 };
 use ferraid_proto::telemetry::DiskLiveRates;
 
-use ferraid_engine::storage::discovery::PoolLocality;
+use ferraid_datapath::disk::discovery::PoolLocality;
 
 // ---- Color & ASCII fallback discipline -------------------------------------
 

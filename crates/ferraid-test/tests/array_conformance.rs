@@ -28,11 +28,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use ferraid_control::control::ipc;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberRole, MemberState};
-use ferraid_engine::control::ipc;
-use ferraid_engine::datapath::ublk::array_target::ArrayHandle;
+use ferraid_datapath::ublk::array_target::ArrayHandle;
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
@@ -205,7 +205,7 @@ fn array_eject_readable() {
     let (p1_off, p1_len) = {
         let f = File::open(&backing).expect("open ejected backing");
         let len = f.metadata().expect("stat backing").len();
-        let gpt = ferraid_engine::storage::gpt::read_gpt_at(&f, len, 512, 1)
+        let gpt = ferraid_datapath::disk::gpt::read_gpt_at(&f, len, 512, 1)
             .expect("read GPT")
             .expect("GPT table on ejected data disk");
         let p1 = gpt.partition(1).expect("Partition 1 on ejected data disk");
@@ -1023,7 +1023,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     // the same highest-seqno mirror merge discovery does — a plain per-disk
     // scan is unreliable here, since d1 was dropped from the config fan-out
     // before the fail/replace commits and still holds a stale doc.
-    let lp = ferraid_engine::storage::pool_admin::open_pool_in(
+    let lp = ferraid_control::admin::pool_admin::open_pool_in(
         "rig",
         &rig.device_paths(),
         Some(&rig.host_config_dir),
@@ -1407,14 +1407,12 @@ impl Drop for DaemonChild {
 }
 
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_engine::storage::pool_lock::scan_runtime_pools(run_dir) {
+    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
-            let upath = dir.join(ferraid_engine::storage::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_engine::storage::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_engine::datapath::ublk::array_target::force_delete_quiesced_vdevs(
-                    &table,
-                );
-                let _ = ferraid_engine::storage::pool_lock::remove_ublk_table(&upath);
+            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
+            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
+                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
+                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
             }
         }
     }

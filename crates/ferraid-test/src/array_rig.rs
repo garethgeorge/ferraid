@@ -14,12 +14,12 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use ferraid_control::admin::pool_create::{self, CreateOptions, DataInitMode};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{Guid, MetadataMode};
 use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
-use ferraid_engine::datapath::coordinator::StartOptions;
-use ferraid_engine::datapath::ublk::array_target::{self, ArrayHandle};
-use ferraid_engine::storage::pool_create::{self, CreateOptions, DataInitMode};
+use ferraid_datapath::coordinator::StartOptions;
+use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 
 /// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB; 64 MiB keeps
 /// rig arrays small while still exercising multi-region intent tracking.
@@ -147,8 +147,7 @@ impl ArrayRig {
             .tempdir_in("/tmp")
             .context("create short rig run_dir under /tmp")?;
         let run_dir = run_dir_guard.path().to_path_buf();
-        let socket =
-            ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, report.array_guid);
+        let socket = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, report.array_guid);
         Ok(Self {
             _dir: dir,
             _run_dir: run_dir_guard,

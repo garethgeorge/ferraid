@@ -15,9 +15,9 @@ use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction, NonraidImportSpec};
 
 use crate::render::{self, ColorMode, RenderStyle};
-use ferraid_engine::control::pool_service::{self, EXIT_OK};
-use ferraid_engine::storage::planner::check_confirmations;
-use ferraid_engine::storage::pool_create::DataInitMode;
+use ferraid_control::admin::pool_create::DataInitMode;
+use ferraid_control::control::pool_service::{self, EXIT_OK};
+use ferraid_datapath::disk::planner::check_confirmations;
 
 // ---- Value enums -----------------------------------------------------------
 
@@ -1225,7 +1225,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 } else {
                     DataInitMode::Fresh
                 };
-                let opts = ferraid_engine::storage::pool_create::CreateOptions {
+                let opts = ferraid_control::admin::pool_create::CreateOptions {
                     metadata_mode: mode.into(),
                     data_init,
                     force,
@@ -1413,7 +1413,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 } else {
                     DataInitMode::Fresh
                 };
-                let opts = ferraid_engine::storage::pool_admin::AddOptions {
+                let opts = ferraid_control::admin::pool_admin::AddOptions {
                     data_init,
                     force,
                     host_config_dir,
@@ -1450,7 +1450,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 plain,
                 color,
             } => {
-                let opts = ferraid_engine::storage::pool_admin::RemoveOptions {
+                let opts = ferraid_control::admin::pool_admin::RemoveOptions {
                     host_config_dir,
                     meta_dir: intent_log_dir,
                 };
@@ -1643,8 +1643,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
 
 // ---- Legacy socket fallback & device location helpers ----------------------
 
-pub use ferraid_engine::storage::discovery::{locate_pool_devices, scan_dir_or_default};
-pub use ferraid_engine::storage::pool_lock::candidate_sockets;
+pub use ferraid_datapath::disk::discovery::{locate_pool_devices, scan_dir_or_default};
+pub use ferraid_datapath::disk::pool_lock::candidate_sockets;
 
 // ---- Shared printing helpers -----------------------------------------------
 
