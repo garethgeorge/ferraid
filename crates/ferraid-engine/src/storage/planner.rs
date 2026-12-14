@@ -523,10 +523,7 @@ pub fn derive_offline_plan(
             if spec.config_backups.is_empty() {
                 impacts.push(PlanImpact::SingleConfigCopyWarning { parity_count: 2 });
             }
-            format!(
-                "import nonraid pool '{}' (off-array, unverified)",
-                spec.pool
-            )
+            format!("import nonraid pool '{}' (external, unverified)", spec.pool)
         }
         PlanAction::NonraidConvert { pool } => {
             impacts.push(PlanImpact::OneWayConversion {
@@ -580,8 +577,11 @@ impl std::error::Error for PlanVerifyError {}
 /// Verify that caller-supplied `provided` [`ConfirmFlags`] satisfy every bit
 /// demanded by `required`.
 pub fn check_confirmations(required: &ConfirmFlags, provided: &ConfirmFlags) -> Result<(), String> {
-    if required.adopt && !provided.adopt {
-        return Err("confirmation required: pass --adopt to adopt populated data disk(s)".into());
+    if required.adopt && !(provided.adopt || provided.force) {
+        return Err(
+            "confirmation required: pass --keep-existing-data to adopt populated data disk(s) (or --force to overwrite)"
+                .into(),
+        );
     }
     if required.force && !provided.force {
         return Err(
@@ -814,6 +814,35 @@ mod tests {
         assert!(off.plan.summary.contains("vault"));
 
         // 3. Adopt + confirm_pool direct check_confirmations checks.
+        let adopt_only = ConfirmFlags {
+            adopt: true,
+            ..Default::default()
+        };
+        let err_adopt = check_confirmations(&adopt_only, &ConfirmFlags::default()).unwrap_err();
+        assert!(err_adopt.contains("--keep-existing-data"));
+        assert!(err_adopt.contains("--force"));
+        assert!(
+            check_confirmations(
+                &adopt_only,
+                &ConfirmFlags {
+                    adopt: true,
+                    ..Default::default()
+                }
+            )
+            .is_ok()
+        );
+        // `--force` also satisfies `required.adopt` (overwrite populated data disk).
+        assert!(
+            check_confirmations(
+                &adopt_only,
+                &ConfirmFlags {
+                    force: true,
+                    ..Default::default()
+                }
+            )
+            .is_ok()
+        );
+
         let req = ConfirmFlags {
             adopt: true,
             force: true,

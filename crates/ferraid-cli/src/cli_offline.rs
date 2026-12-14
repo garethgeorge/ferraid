@@ -18,7 +18,7 @@ use ferraid_proto::rpc::{
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan, guid_short, locate_pool_devices, role_str};
 use crate::cli_control;
-use crate::render::metadata_mode_str;
+use crate::render::{RenderStyle, metadata_mode_str};
 use ferraid_engine::control::pool_service::{
     CliExitError, EXIT_OK, discover_local_pools, match_pool_in_list,
 };
@@ -292,7 +292,7 @@ pub fn cmd_pool_import(
     pool: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
-    assume_clean: bool,
+    trust_existing_parity: bool,
     host_config_dir: Option<&Path>,
     config_mirrors: &[PathBuf],
     run_dir: Option<&Path>,
@@ -304,7 +304,7 @@ pub fn cmd_pool_import(
     if plan_confirm_and_lock_offline(
         &PlanAction::PoolImport {
             pool_or_guid: pool.to_string(),
-            assume_clean,
+            assume_clean: trust_existing_parity,
         },
         devices,
         None,
@@ -335,7 +335,7 @@ pub fn cmd_pool_import(
     let rep = pool_admin::import_pool(
         pool,
         &effective_devices,
-        assume_clean,
+        trust_existing_parity,
         host_config_dir,
         config_mirrors,
     )?;
@@ -372,7 +372,7 @@ pub fn cmd_pool_import(
     );
     if rep.assumed_clean {
         println!(
-            "  parity epoch: preserved (--assume-clean); run `ferraid scrub {}` after \
+            "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
              starting to verify parity consistency",
             rep.array_name
         );
@@ -501,7 +501,7 @@ pub fn cmd_disk_add(
     data: &[PathBuf],
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
-    zeroed: bool,
+    pre_zeroed: bool,
     slot: Option<u32>,
     run_dir: Option<&Path>,
     opts: &pool_admin::AddOptions,
@@ -509,13 +509,13 @@ pub fn cmd_disk_add(
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
     refuse_if_running(pool, &run_dir, opts.host_config_dir.as_deref())?;
-    if zeroed && slot.is_none() {
-        bail!("--zeroed requires --slot <K> on sparse nonraid-compat pools");
+    if pre_zeroed && slot.is_none() {
+        bail!("--pre-zeroed requires --slot <K> on sparse nonraid-compat pools");
     }
-    if slot.is_some() && !zeroed {
-        bail!("--slot requires --zeroed on sparse nonraid-compat pools");
+    if slot.is_some() && !pre_zeroed {
+        bail!("--slot requires --pre-zeroed on sparse nonraid-compat pools");
     }
-    let zeroed_slot = if zeroed { slot } else { None };
+    let zeroed_slot = if pre_zeroed { slot } else { None };
     let confirm = ConfirmFlags {
         adopt: opts.data_init == pool_create::DataInitMode::Adopt,
         force: opts.force,
@@ -540,7 +540,7 @@ pub fn cmd_disk_add(
     };
 
     if zeroed_slot.is_some() {
-        bail!("nonraid-compat --zeroed --slot sparse slot insertion is not yet implemented");
+        bail!("nonraid-compat --pre-zeroed --slot sparse slot insertion is not yet implemented");
     }
 
     let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
@@ -943,10 +943,13 @@ pub fn cmd_nonraid_import(spec: NonraidImportSpec, plan_args: PlanConfirmArgs) -
     bail!("nonraid-compat runtime import is not yet implemented")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_nonraid_verify(
     pool: &str,
     _sample: Option<u64>,
     no_wait: bool,
+    json: bool,
+    style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<u8> {
@@ -955,7 +958,15 @@ pub fn cmd_nonraid_verify(
     if let Ok(target) = match_pool_in_list(&locals, Some(pool), false)
         && target.is_live
     {
-        return cli_control::cmd_scrub(Some(pool), true, no_wait, Some(&run_dir), host_config_dir);
+        return cli_control::cmd_scrub(
+            Some(pool),
+            true,
+            no_wait,
+            json,
+            style,
+            Some(&run_dir),
+            host_config_dir,
+        );
     }
     bail!(
         "offline nonraid-compat verify is not yet implemented \

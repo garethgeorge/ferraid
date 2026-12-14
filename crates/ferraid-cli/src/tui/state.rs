@@ -1,5 +1,5 @@
 //! Pure client-side state machine for the interactive `ferraid top` /
-//! `ferraid status -w` TUI dashboard (Design 02 §7.4).
+//! `ferraid status -w` TUI dashboard.
 //!
 //! Strictly pure (zero TTY / terminal IO) so every keybinding, rolling ring,
 //! drill-down toggle, reconnect continuity transition, and read-only hotkey
@@ -13,7 +13,7 @@ use ferraid_core::array::OpKind;
 use ferraid_core::meta::Guid;
 use ferraid_proto::rpc::{ArrayEvent, JobAction, MetricsTick, Severity, StatusInfo, StreamFrame};
 
-/// Client-side rolling `MetricsTick` ring capacity (up to 120 s at 500 ms).
+/// Client-side rolling `MetricsTick` ring capacity (up to 240 s at 1 s).
 pub const MAX_RING_SAMPLES: usize = 240;
 /// Maximum events retained in the TUI live-event panel.
 pub const MAX_EVENT_LOG: usize = 256;
@@ -46,12 +46,12 @@ impl TimeWindow {
     /// Number of samples at `interval_ms` needed to cover this window (capped at
     /// `MAX_RING_SAMPLES`).
     pub fn sample_count(self, interval_ms: u64) -> usize {
-        let iv = interval_ms.max(250);
+        let iv = interval_ms.max(1_000);
         ((self.secs() * 1000) / iv).clamp(1, MAX_RING_SAMPLES as u64) as usize
     }
 }
 
-/// Inline confirmation modal opened before sending Ring-2 mutating RPCs.
+/// Inline confirmation modal opened before sending admin mutating RPCs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmModal {
     PauseOrResume { op: OpKind, paused: bool },
@@ -81,7 +81,7 @@ impl ConfirmModal {
     }
 }
 
-/// Outbound Ring-2 RPC action requested by a confirmed TUI hotkey.
+/// Outbound admin RPC action requested by a confirmed TUI hotkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
     JobControl {
@@ -217,7 +217,7 @@ impl PoolSession {
         let max_n = window.sample_count(interval_ms);
         let skip = self.ticks.len().saturating_sub(max_n);
         let slice_len = self.ticks.len().saturating_sub(skip);
-        let dt_s = interval_ms.max(250) as f64 / 1000.0;
+        let dt_s = interval_ms.max(1_000) as f64 / 1000.0;
         let to_mib = |bps: u64| bps as f64 / (1024.0 * 1024.0);
         self.ticks
             .iter()
@@ -280,6 +280,7 @@ pub struct AppState {
     pub pools: Vec<PoolSession>,
     pub active_pool: usize,
     pub interval_ms: u64,
+    pub use_color: bool,
     pub window: TimeWindow,
     pub selected_disk: usize,
     pub drill_down_open: bool,
@@ -301,7 +302,8 @@ impl AppState {
         Self {
             pools,
             active_pool,
-            interval_ms: interval_ms.clamp(250, 5000),
+            interval_ms: interval_ms.clamp(1_000, 60_000),
+            use_color: true,
             window: TimeWindow::Sec60,
             selected_disk: 0,
             drill_down_open: false,
@@ -310,6 +312,11 @@ impl AppState {
             footer_notice: None,
             should_quit: false,
         }
+    }
+
+    pub fn with_color(mut self, use_color: bool) -> Self {
+        self.use_color = use_color;
+        self
     }
 
     pub fn current_pool(&self) -> Option<&PoolSession> {
@@ -355,7 +362,7 @@ impl AppState {
         }
     }
 
-    /// Handle one keyboard event, returning an optional Ring-2 [`TuiAction`]
+    /// Handle one keyboard event, returning an optional admin [`TuiAction`]
     /// to dispatch over `pool.sock`.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         // Ctrl+C always exits cleanly.

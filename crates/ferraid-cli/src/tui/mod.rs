@@ -1,5 +1,5 @@
 //! Interactive `ratatui` + `crossterm` live dashboard powering `ferraid top`
-//! and `ferraid status --watch` (Design 02 §7.4).
+//! and `ferraid status --watch`.
 
 pub mod state;
 pub mod ui;
@@ -182,14 +182,19 @@ fn execute_tui_action(state: &mut AppState, action: TuiAction) {
 
 /// Launch the full-screen interactive `ferraid top` / `ferraid status -w`
 /// dashboard against one or more live pools.
-pub fn run_tui(pools: &[KnownPool], initial_pool: usize, interval_ms: u64) -> Result<()> {
+pub fn run_tui(
+    pools: &[KnownPool],
+    initial_pool: usize,
+    interval_ms: u64,
+    use_color: bool,
+) -> Result<()> {
     anyhow::ensure!(!pools.is_empty(), "no live pools available for TUI");
-    let interval_ms = interval_ms.clamp(250, 5000);
+    let interval_ms = interval_ms.clamp(1_000, 60_000);
     let sessions: Vec<PoolSession> = pools
         .iter()
         .map(|p| PoolSession::new(p.pool_name.clone(), p.pool_guid, p.pool_sock.clone()))
         .collect();
-    let mut state = AppState::new(sessions, initial_pool, interval_ms);
+    let mut state = AppState::new(sessions, initial_pool, interval_ms).with_color(use_color);
 
     let (tx, rx) = mpsc::channel::<StreamMsg>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -468,6 +473,7 @@ mod tests {
             PathBuf::from("/tmp/b.sock"),
         );
         let mut state = AppState::new(vec![s1, s2], 0, 500);
+        assert_eq!(state.interval_ms, 1_000, "interval_ms floor must be 1000ms");
 
         state.apply_frame(
             0,
@@ -705,5 +711,30 @@ mod tests {
             &mut last_event_seq,
         );
         assert_eq!(last_event_seq, Some(1));
+    }
+
+    #[test]
+    fn tui_color_never_emits_zero_color_attributes_and_clamps_interval() {
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 32]),
+            PathBuf::from("/tmp/a.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 120_000).with_color(false);
+        assert_eq!(state.interval_ms, 60_000);
+        state.apply_frame(
+            0,
+            StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 1, true))),
+        );
+        state.mark_disconnected(0);
+
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &state)).unwrap();
+        let buf = term.backend().buffer();
+        for cell in buf.content() {
+            assert_eq!(cell.fg, ratatui::style::Color::Reset);
+            assert_eq!(cell.bg, ratatui::style::Color::Reset);
+        }
     }
 }

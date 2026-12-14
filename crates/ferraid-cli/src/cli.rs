@@ -21,7 +21,7 @@ use ferraid_engine::storage::pool_create::DataInitMode;
 
 // ---- Value enums -----------------------------------------------------------
 
-/// CLI value enum for `pool create --meta-mode`.
+/// CLI value enum for `pool create --mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMetadataMode {
     /// Symmetric 2-partition GPT on every member disk (default).
@@ -78,24 +78,24 @@ impl From<CliJobKind> for OpKind {
     }
 }
 
-/// CLI value enum for `up|serve --offarray-intent-policy`.
+/// CLI value enum for `up|serve --intent-error-policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliOffArrayIntentPolicy {
-    /// Latch `intent_degraded` on off-array intent IO errors and continue
+pub enum CliIntentErrorPolicy {
+    /// Latch `intent_degraded` on external intent IO errors and continue
     /// serving writes (default; crash triggers full parity resync).
-    #[value(name = "degrade")]
-    Degrade,
+    #[value(name = "degrade-log")]
+    DegradeLog,
     /// Fail writes whose region is not yet durable-dirty in `intent_p*.img`
     /// while keeping the healthy parity HDD online (`FailClosed`).
-    #[value(name = "fail-parity")]
-    FailParity,
+    #[value(name = "fail-writes")]
+    FailWrites,
 }
 
-impl From<CliOffArrayIntentPolicy> for ExternalIntentErrorPolicy {
-    fn from(p: CliOffArrayIntentPolicy) -> Self {
+impl From<CliIntentErrorPolicy> for ExternalIntentErrorPolicy {
+    fn from(p: CliIntentErrorPolicy) -> Self {
         match p {
-            CliOffArrayIntentPolicy::Degrade => ExternalIntentErrorPolicy::DegradeIntent,
-            CliOffArrayIntentPolicy::FailParity => ExternalIntentErrorPolicy::FailClosed,
+            CliIntentErrorPolicy::DegradeLog => ExternalIntentErrorPolicy::DegradeIntent,
+            CliIntentErrorPolicy::FailWrites => ExternalIntentErrorPolicy::FailClosed,
         }
     }
 }
@@ -133,9 +133,12 @@ pub enum Command {
         /// single-line metrics when piped / `--plain`).
         #[arg(short = 'w', long)]
         watch: bool,
-        /// Show all live, stopped, and discovered foreign pools in a summary table.
+        /// Show all known pools in a summary table.
         #[arg(long)]
         all: bool,
+        /// Probe `/dev/disk/by-id` block devices for foreign/unregistered pools (requires root).
+        #[arg(long)]
+        scan_disks: bool,
         /// Plain ASCII output with zero ANSI escape sequences or Unicode glyphs.
         #[arg(long)]
         plain: bool,
@@ -145,8 +148,8 @@ pub enum Command {
         /// Emit machine-readable JSON (honoring uniform exit codes 0/1/2/3).
         #[arg(long)]
         json: bool,
-        /// Telemetry tick cadence in milliseconds for `--watch` (250..=5000).
-        #[arg(long, default_value_t = 500)]
+        /// Telemetry tick cadence in seconds for `--watch` (1..=60, default 1).
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval: u64,
         /// Optional device directory to scan for foreign/unregistered pools.
         #[arg(long)]
@@ -157,12 +160,15 @@ pub enum Command {
     Top {
         /// Pool name or unique >=4-char hex GUID prefix (auto-selects sole pool when omitted).
         pool: Option<String>,
-        /// Telemetry tick cadence in milliseconds (250..=5000, default 500).
-        #[arg(long, default_value_t = 500)]
+        /// Telemetry tick cadence in seconds (1..=60, default 1).
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval: u64,
         /// Force plain single-line metrics stream instead of full-screen TUI.
         #[arg(long)]
         plain: bool,
+        /// ANSI color mode (`auto`, `always`, `never`).
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
         /// Stream raw NDJSON `StreamFrame` lines.
         #[arg(long)]
         json: bool,
@@ -205,36 +211,39 @@ pub enum Command {
         /// Run `PoolService` in-process without systemd (dev, containers, tests).
         #[arg(long)]
         foreground: bool,
+        /// Emit machine-readable JSON (non-foreground mode).
+        #[arg(long)]
+        json: bool,
         /// Explicit member device paths (repeatable; skips scanning).
         #[arg(long)]
         device: Vec<PathBuf>,
         /// Directory to scan for member devices (default: /dev/disk/by-id).
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        /// Override metadata directory for OffArray intent_p*.img / clean_state.json.
+        /// Override directory for external write-intent logs (`intent_p*.img` / `clean_state.json`).
         #[arg(long)]
-        meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         /// Override base directory for `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
         #[arg(long)]
         by_ferraid_dir: Option<PathBuf>,
         /// Permit binding a zero-touch member device larger than recorded.
         #[arg(long)]
-        allow_grown: bool,
+        allow_grown_disk: bool,
         /// Permit Tier 2b binding when a uniquely matched disk's FS signature changed.
         #[arg(long)]
         accept_fs_change: bool,
         /// Permit Tier 4 binding of a suspected cloned disk.
         #[arg(long)]
         allow_cloned_disk: bool,
-        /// Omit OffArray intent_p*.img bitmaps and track clean shutdown via clean_state.json.
+        /// Omit write-intent bitmaps and track clean shutdown via `clean_state.json`.
         #[arg(long)]
-        clean_flag_only: bool,
-        /// Opt-in secondary config mirror target on a mounted data filesystem.
-        #[arg(long)]
-        config_mirror_on_data: Option<PathBuf>,
-        /// Write-path error policy when an OffArray intent_p*.img hits EIO/ENOSPC.
-        #[arg(long, value_enum, default_value_t = CliOffArrayIntentPolicy::Degrade)]
-        offarray_intent_policy: CliOffArrayIntentPolicy,
+        no_intent_bitmap: bool,
+        /// Secondary atomic config backup/mirror path (repeatable; file `.json` or directory).
+        #[arg(long = "config-backup")]
+        config_backup: Vec<PathBuf>,
+        /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
+        #[arg(long, value_enum, default_value_t = CliIntentErrorPolicy::DegradeLog)]
+        intent_error_policy: CliIntentErrorPolicy,
     },
 
     /// Mount-aware phased stop of a running pool (exits 3 if volumes are mounted unless `--force`).
@@ -271,6 +280,15 @@ pub enum Command {
         /// Return immediately after starting the job.
         #[arg(long)]
         no_wait: bool,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Plain ASCII output.
+        #[arg(long)]
+        plain: bool,
+        /// ANSI color mode.
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
     },
 
     /// Cooperatively cancel a running background job (`scrub`, `verify`, or `rebuild`).
@@ -280,6 +298,15 @@ pub enum Command {
         /// Background job to cancel.
         #[arg(value_enum)]
         job: CliJobKind,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Plain ASCII output.
+        #[arg(long)]
+        plain: bool,
+        /// ANSI color mode.
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
     },
 
     /// Cooperatively pause a running background job (`scrub`, `verify`, or `rebuild`).
@@ -289,6 +316,15 @@ pub enum Command {
         /// Background job to pause.
         #[arg(value_enum)]
         job: CliJobKind,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Plain ASCII output.
+        #[arg(long)]
+        plain: bool,
+        /// ANSI color mode.
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
     },
 
     /// Resume a paused background job (`scrub`, `verify`, or `rebuild`).
@@ -298,6 +334,15 @@ pub enum Command {
         /// Background job to resume.
         #[arg(value_enum)]
         job: CliJobKind,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Plain ASCII output.
+        #[arg(long)]
+        plain: bool,
+        /// ANSI color mode.
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
     },
 
     /// Systemd template unit (`ferraid@.service`) worker entrypoint.
@@ -316,24 +361,30 @@ pub enum Command {
         /// Directory to scan for member devices.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        /// Override OffArray metadata directory.
+        /// Override directory for external write-intent logs (`intent_p*.img` / `clean_state.json`).
         #[arg(long)]
-        meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         /// Override base directory for `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
         #[arg(long)]
         by_ferraid_dir: Option<PathBuf>,
+        /// Permit binding a zero-touch member device larger than recorded.
         #[arg(long)]
-        allow_grown: bool,
+        allow_grown_disk: bool,
+        /// Permit Tier 2b binding when a uniquely matched disk's FS signature changed.
         #[arg(long)]
         accept_fs_change: bool,
+        /// Permit Tier 4 binding of a suspected cloned disk.
         #[arg(long)]
         allow_cloned_disk: bool,
+        /// Omit write-intent bitmaps and track clean shutdown via `clean_state.json`.
         #[arg(long)]
-        clean_flag_only: bool,
-        #[arg(long)]
-        config_mirror_on_data: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliOffArrayIntentPolicy::Degrade)]
-        offarray_intent_policy: CliOffArrayIntentPolicy,
+        no_intent_bitmap: bool,
+        /// Secondary atomic config backup/mirror path (repeatable; file `.json` or directory).
+        #[arg(long = "config-backup")]
+        config_backup: Vec<PathBuf>,
+        /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
+        #[arg(long, value_enum, default_value_t = CliIntentErrorPolicy::DegradeLog)]
+        intent_error_policy: CliIntentErrorPolicy,
     },
 
     /// Pool-level administration (`list`, `create`, `import`, `rename`, `recover`).
@@ -378,14 +429,14 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum PoolCommand {
-    /// List local live/stopped pools and discovered foreign pools.
+    /// List local live/stopped pools (and foreign pools when `--scan-disks` or `--scan-dir`).
     List {
         /// Optional device directory to scan for foreign pools.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        /// Include foreign/unregistered on-disk pools (default when root or `--scan-dir`).
+        /// Probe `/dev/disk/by-id` block devices for foreign/unregistered pools (requires root).
         #[arg(long)]
-        all: bool,
+        scan_disks: bool,
         /// Emit JSON output.
         #[arg(long)]
         json: bool,
@@ -397,7 +448,7 @@ pub enum PoolCommand {
         color: CliColorMode,
     },
 
-    /// Initialize a new pool (defaults to zero-touch `--meta-mode parity-meta`).
+    /// Initialize a new pool (defaults to symmetric `--mode gpt`).
     Create {
         /// Pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
         pool: String,
@@ -407,30 +458,30 @@ pub enum PoolCommand {
         /// Parity disk device path (repeatable; order defines p0, p1, ...).
         #[arg(long, required = true)]
         parity: Vec<PathBuf>,
-        /// Metadata persistence mode (default: `gpt`).
+        /// Metadata persistence mode (`gpt` or `external`; default: `gpt`).
         #[arg(long, value_enum, default_value_t = CliMetadataMode::Gpt)]
-        meta_mode: CliMetadataMode,
-        /// Override directory for external `intent_p*.img` / `clean_state.json`.
+        mode: CliMetadataMode,
+        /// Directory for external write-intent logs (`intent_p*.img` / `clean_state.json`),
+        /// supported in both `--mode gpt` and `--mode external`.
         #[arg(long)]
-        meta_dir: Option<PathBuf>,
-        /// Secondary atomic config backup/mirror path (repeatable).
+        intent_log_dir: Option<PathBuf>,
+        /// Omit write-intent bitmaps and track clean shutdown via `clean_state.json`
+        /// (supported in both `gpt` and `external`).
+        #[arg(long)]
+        no_intent_bitmap: bool,
+        /// Secondary atomic config backup/mirror path (repeatable; explicit `.json` file
+        /// or directory resolving to `<dir>/.ferraid-<guid>.config.json`).
         #[arg(long = "config-backup")]
         config_backup: Vec<PathBuf>,
-        /// Opt-in secondary config mirror on a mounted data filesystem.
-        #[arg(long)]
-        config_mirror_on_data: Option<PathBuf>,
         /// Stripe-lock / background-step granule size in bytes.
         #[arg(long, default_value_t = DEFAULT_GRANULE_SIZE)]
         granule_size: u64,
         /// Write-intent dirty-region size in bytes.
         #[arg(long, default_value_t = DEFAULT_REGION_SIZE)]
         region_size: u64,
-        /// Unpartitioned escape hatch: bind raw disks without writing a GPT.
-        #[arg(long)]
-        raw: bool,
         /// Keep existing data on pre-populated data disks.
         #[arg(long)]
-        adopt: bool,
+        keep_existing_data: bool,
         /// Preview the ActionPlan without modifying disks.
         #[arg(long)]
         dry_run: bool,
@@ -463,7 +514,7 @@ pub enum PoolCommand {
         scan_dir: Option<PathBuf>,
         /// Preserve existing parity epochs instead of forcing full parity resync.
         #[arg(long)]
-        assume_clean: bool,
+        trust_existing_parity: bool,
         /// Secondary atomic config backup/mirror path (repeatable).
         #[arg(long = "config-backup")]
         config_backup: Vec<PathBuf>,
@@ -608,19 +659,16 @@ pub enum DiskCommand {
         scan_dir: Option<PathBuf>,
         /// Assert the added disk is pre-zeroed (skips full resync on sparse nonraid pools).
         #[arg(long)]
-        zeroed: bool,
-        /// Explicit sparse slot index `K` (requires `--zeroed`).
+        pre_zeroed: bool,
+        /// Explicit sparse slot index `K` (requires `--pre-zeroed`).
         #[arg(long)]
         slot: Option<u32>,
-        /// Zero-touch adoption of pre-populated new data disks.
+        /// Keep existing data on pre-populated new data disks.
         #[arg(long)]
-        adopt: bool,
-        /// Bind raw unpartitioned new data disks without writing a GPT.
+        keep_existing_data: bool,
+        /// Override directory for external write-intent logs.
         #[arg(long)]
-        raw: bool,
-        /// Override OffArray metadata directory.
-        #[arg(long)]
-        meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -648,10 +696,10 @@ pub enum DiskCommand {
         scan_dir: Option<PathBuf>,
         /// Erase ferraid metadata on the removed disk after config commit.
         #[arg(long)]
-        wipe: bool,
-        /// Override OffArray metadata directory.
+        wipe_metadata: bool,
+        /// Override directory for external write-intent logs.
         #[arg(long)]
-        meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -715,14 +763,14 @@ pub enum DiskCommand {
         color: CliColorMode,
     },
 
-    /// Offline: rebind a `--raw` or HBA-swapped member identity in a stopped pool.
+    /// Offline: rebind an external or HBA-swapped member identity in a stopped pool.
     Rebind {
         pool: String,
         /// Member name or GUID prefix.
         disk: String,
         /// New device path to bind.
         dev: PathBuf,
-        /// Optional existing member/parity device paths (for ParityMeta P2 commit).
+        /// Optional existing member/parity device paths (for GPT Partition 2 commit).
         #[arg(long)]
         device: Vec<PathBuf>,
         #[arg(long)]
@@ -742,7 +790,7 @@ pub enum DiskCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum NonraidCommand {
-    /// Zero-touch OffArray import of a NonRAID / Unraid pool into unverified state.
+    /// Zero-touch external import of a NonRAID / Unraid pool into unverified state.
     Import {
         pool: String,
         /// Path to a NonRAID superblock file (`super.dat`).
@@ -754,9 +802,9 @@ pub enum NonraidCommand {
         /// Explicit slot mapping `K=DEV` (repeatable: `0=/dev/...`, `1=/dev/...`, `29=/dev/...`).
         #[arg(long = "slot", value_name = "K=DEV")]
         slots: Vec<String>,
-        /// Override OffArray metadata directory.
+        /// Override directory for external write-intent logs.
         #[arg(long)]
-        meta_dir: Option<PathBuf>,
+        intent_log_dir: Option<PathBuf>,
         /// Secondary atomic config backup/mirror path (repeatable).
         #[arg(long = "config-backup")]
         config_backup: Vec<PathBuf>,
@@ -781,12 +829,21 @@ pub enum NonraidCommand {
         /// Return immediately after starting verification.
         #[arg(long)]
         no_wait: bool,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Plain ASCII output.
+        #[arg(long)]
+        plain: bool,
+        /// ANSI color mode.
+        #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
+        color: CliColorMode,
     },
 
-    /// Explicit one-way migration from `NonraidPq` / `OffArray` to native `ParityMeta`.
+    /// Explicit one-way migration from `NonraidPq` / `External` to native `Gpt`.
     Convert {
         pool: String,
-        /// Confirm one-way conversion to native `ParityMeta`.
+        /// Confirm one-way conversion to native `Gpt`.
         #[arg(long)]
         to_native: bool,
         #[arg(long)]
@@ -849,7 +906,7 @@ pub struct PlanConfirmArgs {
 
 /// Evaluate [`ActionPlan`] confirmation rules:
 /// - `--dry-run`: render the plan (human or JSON) and return `Ok(false)`.
-/// - Validate all required [`ConfirmFlags`] (`--adopt`/`--force`/`--confirm-pool`).
+/// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`).
 /// - `--yes`: return `Ok(true)` immediately.
 /// - Interactive TTY: render plan + prompt `Proceed? [y/N]: `.
 /// - Non-TTY without `--yes`: refuse cleanly with exit `1`.
@@ -918,19 +975,6 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
 
 // ---- Parsing helpers -------------------------------------------------------
 
-pub(crate) fn resolve_data_init_mode(adopt: bool, raw: bool) -> Result<DataInitMode> {
-    if adopt && raw {
-        bail!("--adopt and --raw are mutually exclusive");
-    }
-    Ok(if adopt {
-        DataInitMode::Adopt
-    } else if raw {
-        DataInitMode::Raw
-    } else {
-        DataInitMode::Fresh
-    })
-}
-
 pub(crate) fn parse_slot_spec(spec: &str) -> Result<(u32, String)> {
     let Some((k, dev)) = spec.split_once('=') else {
         bail!("invalid --slot '{spec}': expected K=DEV (e.g. 1=/dev/sdb1)");
@@ -957,6 +1001,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             pool,
             watch,
             all,
+            scan_disks,
             plain,
             color,
             json,
@@ -966,10 +1011,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             pool.as_deref(),
             watch,
             all,
+            scan_disks,
             plain,
             color.into(),
             json,
-            interval,
+            interval.saturating_mul(1_000),
             scan_dir.as_deref(),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
@@ -978,11 +1024,13 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             pool,
             interval,
             plain,
+            color,
             json,
         } => crate::cli_control::cmd_top(
             pool.as_deref(),
-            interval,
+            interval.saturating_mul(1_000),
             plain,
+            color.into(),
             json,
             run_dir.as_deref(),
             host_config_dir.as_deref(),
@@ -1010,16 +1058,17 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             allow_degraded,
             read_only,
             foreground,
+            json,
             device,
             scan_dir,
-            meta_dir,
+            intent_log_dir,
             by_ferraid_dir,
-            allow_grown,
+            allow_grown_disk,
             accept_fs_change,
             allow_cloned_disk,
-            clean_flag_only,
-            config_mirror_on_data,
-            offarray_intent_policy,
+            no_intent_bitmap,
+            config_backup,
+            intent_error_policy,
         } => {
             crate::cli_daemon::cmd_up(
                 crate::cli_daemon::ServeCmdArgs {
@@ -1029,17 +1078,18 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     by_ferraid_dir,
                     devices: device,
                     scan_dir,
-                    meta_dir,
+                    intent_log_dir,
                     allow_degraded,
                     read_only,
-                    allow_grown,
+                    allow_grown_disk,
                     accept_fs_change,
                     allow_cloned_disk,
-                    clean_flag_only,
-                    config_mirror_on_data,
-                    external_intent_policy: offarray_intent_policy.into(),
+                    no_intent_bitmap,
+                    config_backups: config_backup,
+                    external_intent_policy: intent_error_policy.into(),
                 },
                 foreground,
+                json,
             )?;
             Ok(EXIT_OK)
         }
@@ -1065,31 +1115,60 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             pool,
             verify_only,
             no_wait,
+            json,
+            plain,
+            color,
         } => crate::cli_control::cmd_scrub(
             pool.as_deref(),
             verify_only,
             no_wait,
+            json,
+            RenderStyle::resolve(color.into(), plain),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
         ),
-        Command::Cancel { pool, job } => crate::cli_control::cmd_job_control(
+        Command::Cancel {
+            pool,
+            job,
+            json,
+            plain,
+            color,
+        } => crate::cli_control::cmd_job_control(
             &pool,
             job.into(),
             JobAction::Cancel,
+            json,
+            RenderStyle::resolve(color.into(), plain),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
         ),
-        Command::Pause { pool, job } => crate::cli_control::cmd_job_control(
+        Command::Pause {
+            pool,
+            job,
+            json,
+            plain,
+            color,
+        } => crate::cli_control::cmd_job_control(
             &pool,
             job.into(),
             JobAction::Pause,
+            json,
+            RenderStyle::resolve(color.into(), plain),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
         ),
-        Command::Resume { pool, job } => crate::cli_control::cmd_job_control(
+        Command::Resume {
+            pool,
+            job,
+            json,
+            plain,
+            color,
+        } => crate::cli_control::cmd_job_control(
             &pool,
             job.into(),
             JobAction::Resume,
+            json,
+            RenderStyle::resolve(color.into(), plain),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
         ),
@@ -1099,14 +1178,14 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             read_only,
             device,
             scan_dir,
-            meta_dir,
+            intent_log_dir,
             by_ferraid_dir,
-            allow_grown,
+            allow_grown_disk,
             accept_fs_change,
             allow_cloned_disk,
-            clean_flag_only,
-            config_mirror_on_data,
-            offarray_intent_policy,
+            no_intent_bitmap,
+            config_backup,
+            intent_error_policy,
         } => {
             crate::cli_daemon::cmd_serve(crate::cli_daemon::ServeCmdArgs {
                 pool,
@@ -1115,22 +1194,22 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 by_ferraid_dir,
                 devices: device,
                 scan_dir,
-                meta_dir,
+                intent_log_dir,
                 allow_degraded,
                 read_only,
-                allow_grown,
+                allow_grown_disk,
                 accept_fs_change,
                 allow_cloned_disk,
-                clean_flag_only,
-                config_mirror_on_data,
-                external_intent_policy: offarray_intent_policy.into(),
+                no_intent_bitmap,
+                config_backups: config_backup,
+                external_intent_policy: intent_error_policy.into(),
             })?;
             Ok(EXIT_OK)
         }
         Command::Pool { action } => match action {
             PoolCommand::List {
                 scan_dir,
-                all,
+                scan_disks,
                 json,
                 plain,
                 color,
@@ -1138,7 +1217,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 scan_dir.as_deref(),
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
-                all || scan_dir.is_some() || unsafe { libc::geteuid() == 0 },
+                scan_disks,
                 json,
                 RenderStyle::resolve(color.into(), plain),
             ),
@@ -1146,14 +1225,13 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 pool,
                 data,
                 parity,
-                meta_mode,
-                meta_dir,
+                mode,
+                intent_log_dir,
+                no_intent_bitmap,
                 config_backup,
-                config_mirror_on_data,
                 granule_size,
                 region_size,
-                raw,
-                adopt,
+                keep_existing_data,
                 dry_run,
                 force,
                 yes,
@@ -1161,15 +1239,19 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 plain,
                 color,
             } => {
-                let data_init = resolve_data_init_mode(adopt, raw)?;
+                let data_init = if keep_existing_data {
+                    DataInitMode::Adopt
+                } else {
+                    DataInitMode::Fresh
+                };
                 let opts = ferraid_engine::storage::pool_create::CreateOptions {
-                    metadata_mode: meta_mode.into(),
+                    metadata_mode: mode.into(),
                     data_init,
                     force,
+                    clean_flag_only: no_intent_bitmap,
                     host_config_dir,
-                    meta_dir,
+                    meta_dir: intent_log_dir,
                     config_mirrors: config_backup,
-                    config_mirror_on_data,
                     ..Default::default()
                 };
                 crate::cli_offline::cmd_pool_create(
@@ -1191,7 +1273,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 pool_or_guid,
                 device,
                 scan_dir,
-                assume_clean,
+                trust_existing_parity,
                 config_backup,
                 dry_run,
                 yes,
@@ -1202,7 +1284,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &pool_or_guid,
                 &device,
                 scan_dir,
-                assume_clean,
+                trust_existing_parity,
                 host_config_dir.as_deref(),
                 &config_backup,
                 run_dir.as_deref(),
@@ -1334,11 +1416,10 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 data,
                 device,
                 scan_dir,
-                zeroed,
+                pre_zeroed,
                 slot,
-                adopt,
-                raw,
-                meta_dir,
+                keep_existing_data,
+                intent_log_dir,
                 dry_run,
                 force,
                 yes,
@@ -1346,19 +1427,23 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 plain,
                 color,
             } => {
-                let data_init = resolve_data_init_mode(adopt, raw)?;
+                let data_init = if keep_existing_data {
+                    DataInitMode::Adopt
+                } else {
+                    DataInitMode::Fresh
+                };
                 let opts = ferraid_engine::storage::pool_admin::AddOptions {
                     data_init,
                     force,
                     host_config_dir,
-                    meta_dir,
+                    meta_dir: intent_log_dir,
                 };
                 crate::cli_offline::cmd_disk_add(
                     &pool,
                     &data,
                     &device,
                     scan_dir,
-                    zeroed,
+                    pre_zeroed,
                     slot,
                     run_dir.as_deref(),
                     &opts,
@@ -1375,8 +1460,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 disk,
                 device,
                 scan_dir,
-                wipe,
-                meta_dir,
+                wipe_metadata,
+                intent_log_dir,
                 dry_run,
                 force,
                 yes,
@@ -1386,14 +1471,14 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             } => {
                 let opts = ferraid_engine::storage::pool_admin::RemoveOptions {
                     host_config_dir,
-                    meta_dir,
+                    meta_dir: intent_log_dir,
                 };
                 crate::cli_offline::cmd_disk_remove(
                     &pool,
                     &disk,
                     &device,
                     scan_dir,
-                    wipe,
+                    wipe_metadata,
                     force,
                     run_dir.as_deref(),
                     &opts,
@@ -1486,7 +1571,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 super_path,
                 from_nmdctl,
                 slots,
-                meta_dir,
+                intent_log_dir,
                 config_backup,
                 dry_run,
                 yes,
@@ -1503,7 +1588,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     super_path: super_path.map(|p| p.display().to_string()),
                     from_nmdctl,
                     slots: parsed_slots,
-                    meta_dir: meta_dir.map(|p| p.display().to_string()),
+                    meta_dir: intent_log_dir.map(|p| p.display().to_string()),
                     config_backups: config_backup
                         .into_iter()
                         .map(|p| p.display().to_string())
@@ -1523,10 +1608,15 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 pool,
                 sample,
                 no_wait,
+                json,
+                plain,
+                color,
             } => crate::cli_offline::cmd_nonraid_verify(
                 &pool,
                 sample,
                 no_wait,
+                json,
+                RenderStyle::resolve(color.into(), plain),
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
             ),
@@ -1605,7 +1695,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn parse_hybrid_pool_create_defaults_to_parity_meta() {
+    fn parse_pool_create_defaults_to_gpt_and_supports_locked_flags() {
         let cli = Cli::try_parse_from([
             "ferraid",
             "pool",
@@ -1617,7 +1707,12 @@ mod tests {
             "/dev/sdb",
             "--config-backup",
             "/mnt/usb/cfg.json",
-            "--adopt",
+            "--config-backup",
+            "/mnt/nas",
+            "--keep-existing-data",
+            "--intent-log-dir",
+            "/mnt/nvme/intents",
+            "--no-intent-bitmap",
             "--dry-run",
             "--yes",
         ])
@@ -1627,8 +1722,10 @@ mod tests {
                 action:
                     PoolCommand::Create {
                         pool,
-                        meta_mode,
-                        adopt,
+                        mode,
+                        keep_existing_data,
+                        intent_log_dir,
+                        no_intent_bitmap,
                         dry_run,
                         yes,
                         config_backup,
@@ -1636,11 +1733,96 @@ mod tests {
                     },
             } => {
                 assert_eq!(pool, "tank");
-                assert_eq!(meta_mode, CliMetadataMode::Gpt);
-                assert!(adopt && dry_run && yes);
-                assert_eq!(config_backup, vec![PathBuf::from("/mnt/usb/cfg.json")]);
+                assert_eq!(mode, CliMetadataMode::Gpt);
+                assert!(keep_existing_data && no_intent_bitmap && dry_run && yes);
+                assert_eq!(intent_log_dir, Some(PathBuf::from("/mnt/nvme/intents")));
+                assert_eq!(
+                    config_backup,
+                    vec![
+                        PathBuf::from("/mnt/usb/cfg.json"),
+                        PathBuf::from("/mnt/nas")
+                    ]
+                );
             }
             other => panic!("unexpected: {other:?}"),
+        }
+
+        // `--mode external` parses cleanly.
+        let ext = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "create",
+            "extpool",
+            "--mode",
+            "external",
+            "--data",
+            "/dev/sda",
+            "--parity",
+            "/dev/sdb",
+            "--intent-log-dir",
+            "/var/lib/intents",
+            "--no-intent-bitmap",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ext.command,
+            Command::Pool {
+                action: PoolCommand::Create {
+                    mode: CliMetadataMode::External,
+                    no_intent_bitmap: true,
+                    ..
+                }
+            }
+        ));
+
+        // Legacy flags are rejected cleanly.
+        for bad in [
+            vec![
+                "ferraid",
+                "pool",
+                "create",
+                "t",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+                "--meta-mode",
+                "gpt",
+            ],
+            vec![
+                "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
+                "--adopt",
+            ],
+            vec![
+                "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
+                "--raw",
+            ],
+            vec![
+                "ferraid",
+                "pool",
+                "create",
+                "t",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+                "--meta-dir",
+                "/tmp/m",
+            ],
+            vec![
+                "ferraid",
+                "pool",
+                "create",
+                "t",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+                "--config-mirror-on-data",
+                "/mnt/d0",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&bad).is_err(), "should reject {bad:?}");
         }
     }
 
@@ -1649,9 +1831,34 @@ mod tests {
         // Read-only / safe verbs allow omitting <pool>.
         assert!(Cli::try_parse_from(["ferraid", "st", "-w", "--plain"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "status", "--all", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "250"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "status", "--scan-disks"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--scan-disks"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--all"]).is_err());
+
+        // Interval is in seconds (1..=60); 0 and >60 are rejected.
+        assert!(
+            Cli::try_parse_from(["ferraid", "top", "--interval", "1", "--color", "never"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "60"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "61"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "status", "-w", "--interval", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "status", "-w", "--interval", "5"]).is_ok());
+
         assert!(Cli::try_parse_from(["ferraid", "events", "-f", "--since", "10"]).is_ok());
-        assert!(Cli::try_parse_from(["ferraid", "scrub", "--verify-only", "--no-wait"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "scrub",
+                "--verify-only",
+                "--no-wait",
+                "--json",
+                "--plain",
+                "--color",
+                "never"
+            ])
+            .is_ok()
+        );
 
         // Lifecycle / destructive verbs REQUIRE <pool> (no auto-selection).
         assert!(Cli::try_parse_from(["ferraid", "up"]).is_err());
@@ -1659,28 +1866,102 @@ mod tests {
         assert!(Cli::try_parse_from(["ferraid", "cancel", "scrub"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "serve"]).is_err());
 
-        // Valid lifecycle & job control commands parse cleanly.
+        // Valid lifecycle & job control commands parse cleanly with 1:1 `up`/`serve` flags.
+        let up_cli = Cli::try_parse_from([
+            "ferraid",
+            "up",
+            "tank",
+            "--foreground",
+            "--json",
+            "--intent-log-dir",
+            "/mnt/nvme",
+            "--no-intent-bitmap",
+            "--intent-error-policy",
+            "fail-writes",
+            "--config-backup",
+            "/mnt/usb/a.json",
+            "--config-backup",
+            "/mnt/nas",
+            "--allow-grown-disk",
+            "--run-dir",
+            "/tmp/r",
+        ])
+        .unwrap();
+        assert!(matches!(
+            up_cli.command,
+            Command::Up {
+                json: true,
+                no_intent_bitmap: true,
+                allow_grown_disk: true,
+                intent_error_policy: CliIntentErrorPolicy::FailWrites,
+                ..
+            }
+        ));
+        let serve_cli = Cli::try_parse_from([
+            "ferraid",
+            "serve",
+            "tank",
+            "--intent-log-dir",
+            "/mnt/nvme",
+            "--no-intent-bitmap",
+            "--intent-error-policy",
+            "degrade-log",
+            "--config-backup",
+            "/mnt/usb/a.json",
+            "--allow-grown-disk",
+        ])
+        .unwrap();
+        assert!(matches!(
+            serve_cli.command,
+            Command::Serve {
+                no_intent_bitmap: true,
+                allow_grown_disk: true,
+                intent_error_policy: CliIntentErrorPolicy::DegradeLog,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--clean-flag-only"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "ferraid",
                 "up",
                 "tank",
-                "--foreground",
-                "--run-dir",
-                "/tmp/r"
+                "--offarray-intent-policy",
+                "degrade"
             ])
-            .is_ok()
+            .is_err()
         );
+        assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-grown"]).is_err());
         assert!(
             Cli::try_parse_from(["ferraid", "down", "tank", "--force", "--timeout", "60"]).is_ok()
         );
-        assert!(Cli::try_parse_from(["ferraid", "pause", "tank", "rebuild"]).is_ok());
-        assert!(Cli::try_parse_from(["ferraid", "resume", "tank", "scrub"]).is_ok());
-        assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "verify"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["ferraid", "pause", "tank", "rebuild", "--json", "--plain"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["ferraid", "resume", "tank", "scrub", "--color", "always"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "verify", "--json"]).is_ok());
     }
 
     #[test]
     fn parse_disk_nonraid_and_internal_namespaces() {
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "pool",
+                "import",
+                "tank",
+                "--trust-existing-parity",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["ferraid", "pool", "import", "tank", "--assume-clean"]).is_err()
+        );
         assert!(Cli::try_parse_from(["ferraid", "disk", "fail", "tank", "d0", "--yes"]).is_ok());
         assert!(
             Cli::try_parse_from([
@@ -1697,9 +1978,42 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from([
-                "ferraid", "disk", "add", "tank", "--data", "/dev/sdf", "--zeroed", "--slot", "4"
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sdf",
+                "--pre-zeroed",
+                "--slot",
+                "4",
+                "--keep-existing-data",
+                "--intent-log-dir",
+                "/mnt/nvme",
             ])
             .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid", "disk", "add", "tank", "--data", "/dev/sdf", "--zeroed"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "disk",
+                "remove",
+                "tank",
+                "p1",
+                "--wipe-metadata",
+                "--intent-log-dir",
+                "/mnt/nvme"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["ferraid", "disk", "remove", "tank", "p1", "--wipe"]).is_err()
         );
         let wipe_default = Cli::try_parse_from([
             "ferraid",
@@ -1755,13 +2069,18 @@ mod tests {
                 "0=/dev/sda1",
                 "--slot",
                 "1=/dev/sdb1",
+                "--intent-log-dir",
+                "/mnt/nvme",
                 "--dry-run"
             ])
             .is_ok()
         );
         assert!(
-            Cli::try_parse_from(["ferraid", "nonraid", "verify", "media", "--sample", "100"])
-                .is_ok()
+            Cli::try_parse_from([
+                "ferraid", "nonraid", "verify", "media", "--sample", "100", "--json", "--plain",
+                "--color", "never",
+            ])
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from([
@@ -1800,7 +2119,7 @@ mod tests {
             },
         };
 
-        // 1. --dry-run renders plan and returns Ok(false) even without --adopt/--yes.
+        // 1. --dry-run renders plan and returns Ok(false) even without --keep-existing-data/--yes.
         let mut out = Vec::new();
         let mut input = Cursor::new(b"" as &[u8]);
         let go = confirm_action_plan_with_io(
@@ -1820,9 +2139,9 @@ mod tests {
         assert!(!go);
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("PLAN  create pool 'tank'"));
-        assert!(txt.contains("--adopt"));
+        assert!(txt.contains("--keep-existing-data"));
 
-        // 2. Missing required --adopt flag fails even with --yes.
+        // 2. Missing required --keep-existing-data (and --force) fails even with --yes.
         let mut out2 = Vec::new();
         let err = confirm_action_plan_with_io(
             &plan,
@@ -1838,7 +2157,29 @@ mod tests {
             &mut out2,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("--adopt"));
+        assert!(format!("{err:#}").contains("--keep-existing-data"));
+
+        // 2b. Explicit `--force` satisfies populated-disk confirmation for overwrite.
+        let mut out_force = Vec::new();
+        assert!(
+            confirm_action_plan_with_io(
+                &plan,
+                &ConfirmFlags {
+                    force: true,
+                    ..Default::default()
+                },
+                PlanConfirmArgs {
+                    dry_run: false,
+                    yes: true,
+                    json: false,
+                    style: RenderStyle::PLAIN,
+                },
+                false,
+                &mut input,
+                &mut out_force,
+            )
+            .unwrap()
+        );
 
         // 3. Non-TTY without --yes refuses cleanly.
         let adopt_ok = ConfirmFlags {

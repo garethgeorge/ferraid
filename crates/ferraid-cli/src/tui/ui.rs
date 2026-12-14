@@ -1,5 +1,5 @@
 //! Pure `ratatui` widget rendering for the interactive `ferraid top` /
-//! `ferraid status -w` dashboard (Design 02 §7.4).
+//! `ferraid status -w` dashboard.
 //!
 //! Exposes [`render_dashboard`] directly against `(area: Rect, buf: &mut Buffer)`
 //! so `ratatui::backend::TestBackend` unit tests can inspect every widget
@@ -28,6 +28,25 @@ use crate::render::{
 use super::state::{AppState, PoolSession};
 
 const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn fg_style(use_color: bool, color: Color) -> Style {
+    if use_color {
+        Style::default().fg(color)
+    } else {
+        Style::default()
+    }
+}
+
+fn banner_style(use_color: bool, bg: Color) -> Style {
+    if use_color {
+        Style::default()
+            .fg(Color::Black)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    }
+}
 
 fn render_spark_str(values: &[u64], width: usize) -> String {
     if values.is_empty() {
@@ -131,14 +150,14 @@ pub fn render_dashboard(state: &AppState, area: Rect, buf: &mut Buffer) {
     idx += 1;
 
     if has_reconnect {
-        render_reconnect_banner(pool, chunks[idx], buf);
+        render_reconnect_banner(state, pool, chunks[idx], buf);
     }
     idx += 1;
 
     render_top_metrics(state, pool, chunks[idx], buf);
     idx += 1;
 
-    render_active_op(pool, chunks[idx], buf);
+    render_active_op(state, pool, chunks[idx], buf);
     idx += 1;
 
     render_disks_table(state, pool, chunks[idx], buf);
@@ -155,11 +174,12 @@ pub fn render_dashboard(state: &AppState, area: Rect, buf: &mut Buffer) {
     render_footer(state, pool, chunks[idx], buf);
 
     if let Some(ref modal) = state.modal {
-        render_confirm_modal(&modal.prompt_text(), area, buf);
+        render_confirm_modal(state.use_color, &modal.prompt_text(), area, buf);
     }
 }
 
 fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
+    let uc = state.use_color;
     let line = if let Some(ref snap) = pool.snapshot {
         let st = &snap.status;
         let data_cnt = st
@@ -180,13 +200,7 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             String::new()
         };
         Line::from(vec![
-            Span::styled(
-                " ferraid top ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(" ferraid top ", banner_style(uc, Color::Cyan)),
             Span::raw("  POOL: "),
             Span::styled(
                 format!("{}{pool_switch}", st.array_name),
@@ -195,9 +209,7 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             Span::raw(" ["),
             Span::styled(
                 format!("{badge} {}", st.state.name()),
-                Style::default()
-                    .fg(state_color)
-                    .add_modifier(Modifier::BOLD),
+                fg_style(uc, state_color).add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
                 "]  {scheme} {data_cnt}D+{parity_cnt}P · seqno {} · dirty {} ({}) · {}ms",
@@ -209,20 +221,14 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
         ])
     } else {
         Line::from(vec![
-            Span::styled(
-                " ferraid top ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(" ferraid top ", banner_style(uc, Color::Cyan)),
             Span::raw(format!("  POOL: {} (connecting...)", pool.pool_name)),
         ])
     };
     Paragraph::new(line).render(area, buf);
 }
 
-fn render_reconnect_banner(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
+fn render_reconnect_banner(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
     let msg = format!(
         " ▲ reconnecting to worker for pool '{}' (preserving {} samples)...",
         pool.pool_name,
@@ -230,10 +236,7 @@ fn render_reconnect_banner(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
     );
     Paragraph::new(Span::styled(
         msg,
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
+        banner_style(state.use_color, Color::Yellow),
     ))
     .render(area, buf);
 }
@@ -256,24 +259,25 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         .ceil();
     let x_min = -(state.window.secs() as f64);
 
+    let uc = state.use_color;
     let datasets = vec![
         Dataset::default()
             .name("Phys R")
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
-            .style(Style::default().fg(Color::Cyan))
+            .style(fg_style(uc, Color::Cyan))
             .data(&phys_r),
         Dataset::default()
             .name("Phys W")
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
-            .style(Style::default().fg(Color::Yellow))
+            .style(fg_style(uc, Color::Yellow))
             .data(&phys_w),
         Dataset::default()
             .name("Guest R/W")
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
-            .style(Style::default().fg(Color::Green))
+            .style(fg_style(uc, Color::Green))
             .data(&guest_rw),
     ];
 
@@ -333,7 +337,7 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             Span::raw("Guest p99: "),
             Span::styled(
                 render_spark_str(&guest_hist, 12),
-                Style::default().fg(Color::Green),
+                fg_style(uc, Color::Green),
             ),
             Span::raw(format!(
                 " {} ms (p50 {})",
@@ -343,10 +347,7 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         ]));
         lines.push(Line::from(vec![
             Span::raw("Disk  p99: "),
-            Span::styled(
-                render_spark_str(&disk_hist, 12),
-                Style::default().fg(Color::Cyan),
-            ),
+            Span::styled(render_spark_str(&disk_hist, 12), fg_style(uc, Color::Cyan)),
             Span::raw(format!(
                 " {} ms (p50 {})",
                 opt_us_to_ms(t.dev_p99_us, plain),
@@ -365,7 +366,8 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         .render(cols[1], buf);
 }
 
-fn render_active_op(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
+fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
+    let uc = state.use_color;
     let Some(ref snap) = pool.snapshot else {
         Paragraph::new("idle")
             .block(
@@ -429,7 +431,7 @@ fn render_active_op(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
         }
         let lines = vec![
             Line::from(vec![
-                Span::styled(bar_str, Style::default().fg(Color::Cyan)),
+                Span::styled(bar_str, fg_style(uc, Color::Cyan)),
                 Span::raw(format!(
                     "  {:>3}%  {} / {}   {}   ETA {}",
                     p.pct(),
@@ -439,7 +441,7 @@ fn render_active_op(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
                     eta_str
                 )),
             ]),
-            Line::from(Span::styled(extras, Style::default().fg(Color::Gray))),
+            Line::from(Span::styled(extras, fg_style(uc, Color::Gray))),
         ];
         Paragraph::new(lines)
             .block(Block::default().borders(Borders::ALL).title(title))
@@ -449,7 +451,7 @@ fn render_active_op(pool: &PoolSession, area: Rect, buf: &mut Buffer) {
             Line::from("No active background job (idle)"),
             Line::from(Span::styled(
                 "Press [s] to start scrub or [v] for read-only parity verification",
-                Style::default().fg(Color::DarkGray),
+                fg_style(uc, Color::DarkGray),
             )),
         ];
         Paragraph::new(lines)
@@ -545,7 +547,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 Cell::from(if selected { ">" } else { " " }),
                 Cell::from(m.name.clone()),
                 Cell::from(role),
-                Cell::from(health_str).style(Style::default().fg(health_color)),
+                Cell::from(health_str).style(fg_style(state.use_color, health_color)),
                 Cell::from(format!("{:>3}/{:>3}", rates.read_iops, rates.write_iops)),
                 Cell::from(format!(
                     "{}/{}",
@@ -560,7 +562,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 Cell::from(intent),
                 Cell::from(m.metrics.inflight.to_string()),
                 Cell::from(errs.to_string()).style(if errs > 0 {
-                    Style::default().fg(Color::Red)
+                    fg_style(state.use_color, Color::Red)
                 } else {
                     Style::default()
                 }),
@@ -670,10 +672,11 @@ fn render_events_panel(state: &AppState, pool: &PoolSession, area: Rect, buf: &m
     };
     let title = format!(" LIVE EVENTS (cap 256 · [e] filter: {filter_tag}) ");
     let evs = pool.filtered_events(state.errors_warns_only);
+    let uc = state.use_color;
     let lines: Vec<Line<'_>> = if evs.is_empty() {
         vec![Line::from(Span::styled(
             "  (no matching events)",
-            Style::default().fg(Color::DarkGray),
+            fg_style(uc, Color::DarkGray),
         ))]
     } else {
         evs.into_iter()
@@ -685,11 +688,8 @@ fn render_events_panel(state: &AppState, pool: &PoolSession, area: Rect, buf: &m
                     Severity::Error => ("[error]", Color::Red),
                 };
                 Line::from(vec![
-                    Span::styled(
-                        format!(" #{:<4} ", ev.seq),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(format!("{sev_str} "), Style::default().fg(color)),
+                    Span::styled(format!(" #{:<4} ", ev.seq), fg_style(uc, Color::DarkGray)),
+                    Span::styled(format!("{sev_str} "), fg_style(uc, color)),
                     Span::raw(format_event_kind(&ev.kind)),
                 ])
             })
@@ -714,14 +714,14 @@ fn render_footer(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             .as_deref()
             .is_some_and(|n| n.contains("read-only"))
     {
-        Style::default().fg(Color::Yellow)
+        fg_style(state.use_color, Color::Yellow)
     } else {
-        Style::default().fg(Color::DarkGray)
+        fg_style(state.use_color, Color::DarkGray)
     };
     Paragraph::new(Span::styled(text, style)).render(area, buf);
 }
 
-fn render_confirm_modal(prompt: &str, area: Rect, buf: &mut Buffer) {
+fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buffer) {
     let w = (prompt.len() as u16 + 8).clamp(36, area.width.saturating_sub(4));
     let h = 5u16;
     let x = area.x + area.width.saturating_sub(w) / 2;
@@ -732,16 +732,14 @@ fn render_confirm_modal(prompt: &str, area: Rect, buf: &mut Buffer) {
         Line::from(""),
         Line::from(Span::styled(
             format!("  {prompt}"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            fg_style(use_color, Color::Yellow).add_modifier(Modifier::BOLD),
         )),
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Confirm Action ")
-            .border_style(Style::default().fg(Color::Yellow)),
+            .border_style(fg_style(use_color, Color::Yellow)),
     )
     .render(modal_rect, buf);
 }

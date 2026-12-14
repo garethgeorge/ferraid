@@ -19,14 +19,14 @@ pub struct ServeCmdArgs {
     pub by_ferraid_dir: Option<PathBuf>,
     pub devices: Vec<PathBuf>,
     pub scan_dir: Option<PathBuf>,
-    pub meta_dir: Option<PathBuf>,
+    pub intent_log_dir: Option<PathBuf>,
     pub allow_degraded: bool,
     pub read_only: bool,
-    pub allow_grown: bool,
+    pub allow_grown_disk: bool,
     pub accept_fs_change: bool,
     pub allow_cloned_disk: bool,
-    pub clean_flag_only: bool,
-    pub config_mirror_on_data: Option<PathBuf>,
+    pub no_intent_bitmap: bool,
+    pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
@@ -39,14 +39,14 @@ impl From<ServeCmdArgs> for PoolServiceConfig {
             by_ferraid_dir: a.by_ferraid_dir,
             devices: a.devices,
             scan_dir: a.scan_dir,
-            meta_dir: a.meta_dir,
+            intent_log_dir: a.intent_log_dir,
             allow_degraded: a.allow_degraded,
             read_only: a.read_only,
-            allow_grown: a.allow_grown,
+            allow_grown_disk: a.allow_grown_disk,
             accept_fs_change: a.accept_fs_change,
             allow_cloned_disk: a.allow_cloned_disk,
-            clean_flag_only: a.clean_flag_only,
-            config_mirror_on_data: a.config_mirror_on_data,
+            no_intent_bitmap: a.no_intent_bitmap,
+            config_backups: a.config_backups,
             external_intent_policy: a.external_intent_policy,
         }
     }
@@ -85,10 +85,27 @@ pub fn cmd_serve(args: ServeCmdArgs) -> Result<()> {
 
 /// `ferraid up <pool>`: starts `ferraid@<guid>.service` or runs in-process with
 /// `--foreground`.
-pub fn cmd_up(args: ServeCmdArgs, foreground: bool) -> Result<()> {
+pub fn cmd_up(args: ServeCmdArgs, foreground: bool, json: bool) -> Result<()> {
     if foreground {
-        run_pool_service_with_tty_progress(args.into())
-    } else {
-        pool_service::cmd_up(args.into(), false)
+        return run_pool_service_with_tty_progress(args.into());
     }
+    let outcome = pool_service::cmd_up_with_outcome(args.into(), |unit, pool| {
+        if !json {
+            println!("starting systemd unit {unit} for pool '{pool}'...");
+        }
+    })?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "pool": outcome.pool,
+                "array_guid": outcome.array_guid.to_hex(),
+                "unit": outcome.unit,
+            }))?
+        );
+    } else {
+        println!("pool '{}' is online ({})", outcome.pool, outcome.unit);
+    }
+    Ok(())
 }

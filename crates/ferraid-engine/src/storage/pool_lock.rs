@@ -10,11 +10,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
+use ferraid_core::array::ExternalIntentErrorPolicy;
 use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
+
+/// Process-local lock serializing atomic read-modify-write updates to
+/// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
+/// mutations (such as online disk renames).
+pub static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Default runtime base directory for pool sockets, locks, and metadata.
 pub const DEFAULT_RUN_DIR: &str = "/run/ferraid";
@@ -38,7 +45,7 @@ pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 pub const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
-/// Per-pool one-shot systemd boot hint filename (`allow_degraded`, `read_only`).
+/// Per-pool one-shot systemd boot hint filename (forwarded `up -> serve` options).
 pub const START_OPTS_JSON_FILENAME: &str = "start_opts.json";
 
 /// Current schema version for [`UblkRecoveryTable`].
@@ -237,16 +244,80 @@ pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_and_fsync_parent(path)
 }
 
+/// Serialized external write-intent error policy stored in `start_opts.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootIntentErrorPolicy {
+    DegradeLog,
+    FailWrites,
+}
+
+impl From<BootIntentErrorPolicy> for ExternalIntentErrorPolicy {
+    fn from(p: BootIntentErrorPolicy) -> Self {
+        match p {
+            BootIntentErrorPolicy::DegradeLog => ExternalIntentErrorPolicy::DegradeIntent,
+            BootIntentErrorPolicy::FailWrites => ExternalIntentErrorPolicy::FailClosed,
+        }
+    }
+}
+
+impl From<ExternalIntentErrorPolicy> for BootIntentErrorPolicy {
+    fn from(p: ExternalIntentErrorPolicy) -> Self {
+        match p {
+            ExternalIntentErrorPolicy::DegradeIntent => BootIntentErrorPolicy::DegradeLog,
+            ExternalIntentErrorPolicy::FailClosed => BootIntentErrorPolicy::FailWrites,
+        }
+    }
+}
+
 /// One-shot boot start hints written to
 /// `<run_dir>/pools/<pool_guid>/start_opts.json` (`0600`) before starting
 /// `ferraid@<guid>.service`, and consumed (read + unlinked) by
 /// [`crate::control::pool_service::PoolService::run`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootStartHints {
     #[serde(default)]
     pub allow_degraded: bool,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub devices: Vec<PathBuf>,
+    #[serde(default)]
+    pub scan_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub intent_log_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub no_intent_bitmap: bool,
+    #[serde(default)]
+    pub intent_error_policy: Option<BootIntentErrorPolicy>,
+    #[serde(default)]
+    pub config_backups: Vec<PathBuf>,
+    #[serde(default)]
+    pub by_ferraid_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_grown_disk: bool,
+    #[serde(default)]
+    pub accept_fs_change: bool,
+    #[serde(default)]
+    pub allow_cloned_disk: bool,
+}
+
+impl BootStartHints {
+    /// True when every forwarded start option is at its default value.
+    pub fn is_default(&self) -> bool {
+        !self.allow_degraded
+            && !self.read_only
+            && self.devices.is_empty()
+            && self.scan_dir.is_none()
+            && self.intent_log_dir.is_none()
+            && !self.no_intent_bitmap
+            && self.intent_error_policy.is_none()
+            && self.config_backups.is_empty()
+            && self.by_ferraid_dir.is_none()
+            && !self.allow_grown_disk
+            && !self.accept_fs_change
+            && !self.allow_cloned_disk
+    }
 }
 
 /// Atomically write `start_opts.json` (`0600`) via
@@ -1144,7 +1215,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixDatagram;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1607,15 +1677,38 @@ mod tests {
         let hints = BootStartHints {
             allow_degraded: true,
             read_only: true,
+            devices: vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")],
+            scan_dir: Some(PathBuf::from("/tmp/devs")),
+            intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
+            no_intent_bitmap: true,
+            intent_error_policy: Some(BootIntentErrorPolicy::FailWrites),
+            config_backups: vec![PathBuf::from("/mnt/usb/backup.json")],
+            by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
+            allow_grown_disk: true,
+            accept_fs_change: true,
+            allow_cloned_disk: true,
         };
+        assert!(!hints.is_default());
+        assert!(BootStartHints::default().is_default());
         write_boot_start_hints(&p, &hints).unwrap();
         let mode = fs::metadata(&p).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
         // Consuming returns hints once and removes the file atomically.
-        assert_eq!(consume_boot_start_hints(&p).unwrap(), Some(hints));
+        assert_eq!(consume_boot_start_hints(&p).unwrap(), Some(hints.clone()));
         assert!(!p.exists());
         assert_eq!(consume_boot_start_hints(&p).unwrap(), None);
+
+        // Forward-compatible partial JSON deserializes missing fields as default.
+        let legacy_json = br#"{"allow_degraded":true}"#;
+        fs::write(&p, legacy_json).unwrap();
+        assert_eq!(
+            consume_boot_start_hints(&p).unwrap(),
+            Some(BootStartHints {
+                allow_degraded: true,
+                ..Default::default()
+            })
+        );
 
         // Write + explicit remove_boot_start_hints is idempotent.
         write_boot_start_hints(&p, &hints).unwrap();

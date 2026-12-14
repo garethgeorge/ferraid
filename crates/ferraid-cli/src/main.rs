@@ -1,4 +1,4 @@
-//! `ferraid` unified binary entry point (Design 02 §2.1, §7.1–§7.2).
+//! `ferraid` unified binary entry point.
 //!
 //! Uniform exit codes honored identically in human and `--json` output modes:
 //! - `0`: OK / Healthy

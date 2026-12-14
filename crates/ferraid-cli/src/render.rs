@@ -458,16 +458,26 @@ pub(crate) struct ProgressReporter {
     label: &'static str,
     unit_bytes: u64,
     tty: bool,
+    style: RenderStyle,
     rate: RateEstimator,
     wrote_line: bool,
 }
 
 impl ProgressReporter {
     pub(crate) fn new(label: &'static str, unit_bytes: u64) -> Self {
+        Self::with_style(
+            label,
+            unit_bytes,
+            RenderStyle::resolve(ColorMode::Auto, false),
+        )
+    }
+
+    pub(crate) fn with_style(label: &'static str, unit_bytes: u64, style: RenderStyle) -> Self {
         Self {
             label,
             unit_bytes,
-            tty: stdout_is_tty(),
+            tty: stdout_is_tty() && style.unicode,
+            style,
             rate: RateEstimator::new(),
             wrote_line: false,
         }
@@ -491,12 +501,11 @@ impl ProgressReporter {
         }
         if self.tty {
             use std::io::Write;
-            let style = RenderStyle::resolve(ColorMode::Auto, false);
             print!(
                 "\r\x1b[K{} {:>3}% {} {}/{} {}{}",
                 self.label,
                 p.pct(),
-                progress_bar(p.pct(), 22, style),
+                progress_bar(p.pct(), 22, self.style),
                 p.cursor,
                 p.total,
                 p.unit.name(),
@@ -1064,7 +1073,7 @@ pub fn format_status_styled(
                 PoolWarning::SingleConfigCopy { parity_count } => {
                     let _ = writeln!(
                         out,
-                        "  {} single config copy: off-array metadata with P={parity_count} parity has only 1 config.json copy",
+                        "  {} single config copy: external metadata with P={parity_count} parity has only 1 config.json copy",
                         style.badge_warn()
                     );
                     let _ = writeln!(
@@ -1141,7 +1150,7 @@ pub fn format_status_styled(
         st.stats.intent_errors,
     );
 
-    // 4. DISKS table (with SLOT + OFFSET for NonraidPq per Mockup 2)
+    // 4. DISKS table (with SLOT + OFFSET for NonraidPq)
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", style.bold("DISKS"));
     let is_nonraid = st.parity_scheme == ParityScheme::NonraidPq;
@@ -1677,7 +1686,7 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                 PlanImpact::SingleConfigCopyWarning { parity_count } => {
                     let _ = writeln!(
                         out,
-                        "    {} SingleConfigCopyWarning: off-array pool with P={parity_count} has only 1 config copy",
+                        "    {} SingleConfigCopyWarning: external pool with P={parity_count} has only 1 config copy",
                         style.amber(bullet)
                     );
                 }
@@ -1697,7 +1706,7 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
     let req = &plan.required_confirmations;
     let mut flags = Vec::new();
     if req.adopt {
-        flags.push("--adopt".to_string());
+        flags.push("--keep-existing-data".to_string());
     }
     if req.force {
         flags.push("--force".to_string());
@@ -1804,24 +1813,30 @@ pub(crate) struct OfflinePoolView<'a> {
     pub(crate) daemon: &'a str,
     pub(crate) config_redundancy_warning: Option<&'a str>,
     pub(crate) member_paths: &'a std::collections::BTreeMap<Guid, String>,
+    pub(crate) style: RenderStyle,
 }
 
 pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     let mut out = String::new();
     let meta = view.meta;
+    let style = view.style;
     let _ = writeln!(
         out,
         "pool {} (guid {}, config seqno {})",
-        meta.array_name,
+        style.bold(&meta.array_name),
         crate::cli::guid_short(&view.array_guid.to_hex()),
         view.seqno
     );
+    let locality_str = match view.locality {
+        PoolLocality::Foreign => style.amber(pool_locality_str(view.locality)),
+        PoolLocality::Local => pool_locality_str(view.locality).to_string(),
+    };
     let _ = writeln!(
         out,
         "  mode: {}   scheme: {}   locality: {}",
         metadata_mode_str(meta.metadata_mode),
         parity_scheme_str(meta.parity_scheme),
-        pool_locality_str(view.locality)
+        locality_str
     );
     if view.locality == PoolLocality::Foreign {
         let _ = writeln!(
@@ -1832,7 +1847,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     }
     let _ = writeln!(out, "  daemon: {}", view.daemon);
     if let Some(warn) = view.config_redundancy_warning {
-        let _ = writeln!(out, "  WARNING: {warn}");
+        let _ = writeln!(out, "  {} {warn}", style.amber("WARNING:"));
     }
     for m in &meta.members {
         let found = view.member_paths.get(&m.guid).cloned().unwrap_or_else(|| {
@@ -1842,6 +1857,10 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
                 "(external identity)".to_string()
             }
         });
+        let state_str = match m.state {
+            MemberState::Ok => style.green(crate::cli::state_str(m.state)),
+            MemberState::Failed => style.red(crate::cli::state_str(m.state)),
+        };
         let epoch_tag = if m.role == MemberRole::Parity {
             format!(" epoch={}", m.parity_epoch)
         } else {
@@ -1849,11 +1868,12 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         };
         let _ = writeln!(
             out,
-            "  {} [{}] {}{epoch_tag} guid {}  {found}",
+            "  {} [{}] {}{epoch_tag} guid {}  {}",
             m.name,
             crate::cli::role_str(m.role),
-            crate::cli::state_str(m.state),
+            state_str,
             crate::cli::guid_short(&m.guid.to_hex()),
+            style.dim(&found),
         );
     }
     out
@@ -2153,7 +2173,10 @@ mod tests {
             summary: "add 1 data disk to stopped pool 'backup'".into(),
             config_seqno: 9,
             target_fingerprint: "7a9f2c11aabbccddeeff001122334455".into(),
-            impacts: vec![PlanImpact::FullParityResync { bytes: 4 << 30 }],
+            impacts: vec![
+                PlanImpact::FullParityResync { bytes: 4 << 30 },
+                PlanImpact::SingleConfigCopyWarning { parity_count: 2 },
+            ],
             required_confirmations: ConfirmFlags {
                 adopt: true,
                 force: false,
@@ -2164,7 +2187,8 @@ mod tests {
         assert!(txt.contains("PLAN  add 1 data disk"));
         assert!(txt.contains("seqno 9, fp 7a9f2c11aabb..."));
         assert!(txt.contains("FullParityResync"));
-        assert!(txt.contains("--adopt"));
+        assert!(txt.contains("external pool with P=2"));
+        assert!(txt.contains("--keep-existing-data"));
 
         let ref_txt = format_mounted_vdevs_refusal(
             "tank",
@@ -2234,9 +2258,24 @@ mod tests {
             daemon: "not running",
             config_redundancy_warning: Some("SingleConfigCopy: no backup mirror"),
             member_paths: &paths,
+            style: RenderStyle::PLAIN,
         });
+        assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
         assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));
         assert!(text.contains("ferraid pool import nomad"));
         assert!(text.contains("p0 [parity] ok epoch=3"));
+
+        let fancy = format_offline_pool(&OfflinePoolView {
+            array_guid: meta.array_guid,
+            meta: &meta,
+            seqno: 7,
+            locality: PoolLocality::Foreign,
+            daemon: "not running",
+            config_redundancy_warning: Some("SingleConfigCopy: no backup mirror"),
+            member_paths: &paths,
+            style: RenderStyle::FANCY,
+        });
+        assert!(fancy.contains('\x1b'), "fancy must emit ANSI escapes");
+        assert_eq!(strip_ansi(&fancy), text);
     }
 }

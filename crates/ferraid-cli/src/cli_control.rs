@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use ferraid_core::array::{DiskHealth, OpKind};
-use ferraid_core::meta::{MemberRole, MetadataMode, ParityScheme};
+use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
 use ferraid_proto::rpc::{
     ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcRequest, RpcResponse, StatusInfo,
     StreamFrame,
@@ -24,8 +24,8 @@ use crate::render::{
 use ferraid_engine::control::ipc::{self, IpcClient};
 use ferraid_engine::control::pool_service::{
     CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_CONFLICT, EXIT_ERR, EXIT_OK, KnownPool,
-    MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, resolve_live_pool,
-    resolve_local_pool,
+    MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, match_pool_in_list,
+    resolve_live_pool, resolve_local_pool,
 };
 use ferraid_engine::storage::discovery::PoolLocality;
 use ferraid_engine::storage::pool_lock::resolve_run_dir;
@@ -194,35 +194,70 @@ fn build_pool_list_entry(kp: &KnownPool) -> (PoolTableRow, PoolListJsonItem, u8)
                 EXIT_OK,
             )
         } else {
-            let warn_code = if kp.config_redundancy_warning.is_some()
-                && kp
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.metadata_mode == MetadataMode::External)
-            {
-                EXIT_ATTENTION
-            } else {
-                EXIT_OK
+            let default_note = format!("ferraid up {}", kp.pool_name);
+            let (badge, health_s, note, code) = match kp.meta.as_ref() {
+                None => (
+                    PoolHealthBadge::Fail,
+                    "unreadable".to_string(),
+                    default_note,
+                    EXIT_ATTENTION,
+                ),
+                Some(meta) => {
+                    let failed = meta
+                        .members
+                        .iter()
+                        .filter(|m| m.state == MemberState::Failed)
+                        .count();
+                    let parity = meta
+                        .members
+                        .iter()
+                        .filter(|m| m.role == MemberRole::Parity)
+                        .count();
+                    if failed > 0 {
+                        let badge = if failed > parity {
+                            PoolHealthBadge::Fail
+                        } else {
+                            PoolHealthBadge::Warn
+                        };
+                        (
+                            badge,
+                            format!("degraded ({failed} failed)"),
+                            format!("ferraid up {} --allow-degraded", kp.pool_name),
+                            EXIT_ATTENTION,
+                        )
+                    } else if !meta.replacements.is_empty() {
+                        (
+                            PoolHealthBadge::Warn,
+                            "rebuild pending".to_string(),
+                            default_note,
+                            EXIT_ATTENTION,
+                        )
+                    } else if kp.config_redundancy_warning.is_some()
+                        && meta.metadata_mode == MetadataMode::External
+                    {
+                        (
+                            PoolHealthBadge::Warn,
+                            "stopped (warn)".to_string(),
+                            default_note,
+                            EXIT_ATTENTION,
+                        )
+                    } else {
+                        (
+                            PoolHealthBadge::Ok,
+                            "clean".to_string(),
+                            default_note,
+                            EXIT_OK,
+                        )
+                    }
+                }
             };
-            let is_nonraid = kp
-                .meta
-                .as_ref()
-                .is_some_and(|m| m.parity_scheme == ParityScheme::NonraidPq);
             (
                 "stopped".to_string(),
                 "local".to_string(),
-                if warn_code == EXIT_ATTENTION || is_nonraid {
-                    PoolHealthBadge::Warn
-                } else {
-                    PoolHealthBadge::Ok
-                },
-                if warn_code == EXIT_ATTENTION {
-                    "stopped (warn)".to_string()
-                } else {
-                    "clean".to_string()
-                },
-                format!("ferraid up {}", kp.pool_name),
-                warn_code,
+                badge,
+                health_s,
+                note,
+                code,
             )
         };
     let display_name = if kp.pool_name.is_empty() {
@@ -258,6 +293,20 @@ fn build_pool_list_entry(kp: &KnownPool) -> (PoolTableRow, PoolListJsonItem, u8)
     (row, json_item, code)
 }
 
+fn ensure_scan_disks_root_with_euid(scan_disks: bool, euid: libc::uid_t) -> Result<()> {
+    if scan_disks && euid != 0 {
+        bail!(
+            "--scan-disks requires root privileges (uid == 0) to probe block devices; \
+             omit --scan-disks to list known pools"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_scan_disks_root(scan_disks: bool) -> Result<()> {
+    ensure_scan_disks_root_with_euid(scan_disks, unsafe { libc::geteuid() })
+}
+
 /// Multi-pool table listing (`ferraid status --all` / `ferraid pool list`).
 /// Returns the highest attention exit code observed (`2` if any pool needs
 /// attention, `0` otherwise).
@@ -265,18 +314,13 @@ pub fn cmd_pool_list(
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
-    include_foreign: bool,
+    scan_disks: bool,
     json: bool,
     style: RenderStyle,
 ) -> Result<u8> {
+    ensure_scan_disks_root(scan_disks)?;
     let run_dir = resolve_run_dir(run_dir);
-    let is_root = unsafe { libc::geteuid() == 0 };
-    let pools = discover_all_pools(
-        &run_dir,
-        host_config_dir,
-        scan_dir,
-        include_foreign && (is_root || scan_dir.is_some()),
-    )?;
+    let pools = discover_all_pools(&run_dir, host_config_dir, scan_dir, scan_disks)?;
 
     let mut rows = Vec::with_capacity(pools.len());
     let mut json_items = Vec::with_capacity(pools.len());
@@ -301,7 +345,7 @@ pub fn cmd_pool_list(
 /// `ferraid top --plain`.
 fn run_watch_plain(sock: &Path, interval_ms: u64, json: bool) -> Result<u8> {
     let client = IpcClient::new(sock);
-    let interval_ms = interval_ms.clamp(250, 5000);
+    let interval_ms = interval_ms.clamp(1_000, 60_000);
     let mut current_state = ArrayState::Healthy;
     client.subscribe(None, Some(interval_ms), Some(10_000), None, |frame| {
         match frame {
@@ -353,14 +397,17 @@ fn run_watch_plain(sock: &Path, interval_ms: u64, json: bool) -> Result<u8> {
 
 /// Launch interactive TUI (when `tui` feature enabled and TTY + `!plain`) or
 /// fall back cleanly to `run_watch_plain`.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_top(
     pool: Option<&str>,
     interval_ms: u64,
     plain: bool,
+    color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<u8> {
+    let style = RenderStyle::resolve(color, plain);
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
     let all_live: Vec<KnownPool> = discover_local_pools(&run_dir, host_config_dir)
@@ -374,20 +421,21 @@ pub fn cmd_top(
 
     #[cfg(feature = "tui")]
     if !plain && !json && stdout_is_tty() {
-        crate::tui::run_tui(&all_live, initial_idx, interval_ms)?;
+        crate::tui::run_tui(&all_live, initial_idx, interval_ms, style.color)?;
         return Ok(EXIT_OK);
     }
 
-    let _ = (all_live, initial_idx, plain);
+    let _ = (all_live, initial_idx, plain, style);
     run_watch_plain(&target.pool_sock, interval_ms, json)
 }
 
-/// `ferraid status [pool] [-w|--watch] [--all] [--plain] [--color ...] [--json]`
+/// `ferraid status [pool] [-w|--watch] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_status(
     pool: Option<&str>,
     watch: bool,
     all: bool,
+    scan_disks: bool,
     plain: bool,
     color: ColorMode,
     json: bool,
@@ -396,18 +444,27 @@ pub fn cmd_status(
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<u8> {
+    ensure_scan_disks_root(scan_disks)?;
     let style = RenderStyle::resolve(color, plain);
     if watch {
-        return cmd_top(pool, interval_ms, plain, json, run_dir, host_config_dir);
+        return cmd_top(
+            pool,
+            interval_ms,
+            plain,
+            color,
+            json,
+            run_dir,
+            host_config_dir,
+        );
     }
 
     let resolved_run_dir = resolve_run_dir(run_dir);
-    if all || (pool.is_none() && scan_dir.is_some()) {
+    if all || (pool.is_none() && (scan_dir.is_some() || scan_disks)) {
         return cmd_pool_list(
             scan_dir,
             Some(&resolved_run_dir),
             host_config_dir,
-            true,
+            scan_disks,
             json,
             style,
         );
@@ -420,14 +477,19 @@ pub fn cmd_status(
                 scan_dir,
                 Some(&resolved_run_dir),
                 host_config_dir,
-                true,
+                scan_disks,
                 json,
                 style,
             );
         }
     }
 
-    let target = resolve_local_pool(pool, true, &resolved_run_dir, host_config_dir)?;
+    let target = if scan_disks || scan_dir.is_some() {
+        let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan_dir, scan_disks)?;
+        match_pool_in_list(&pools, pool, true)?.clone()
+    } else {
+        resolve_local_pool(pool, true, &resolved_run_dir, host_config_dir)?
+    };
     if target.is_live {
         let info = fetch_status(&target.pool_sock)?;
         if json {
@@ -437,7 +499,7 @@ pub fn cmd_status(
         return Ok(render::render_status(&info, &target.pool_sock, style).code());
     }
 
-    // Stopped local pool view.
+    // Stopped local (or scanned foreign) pool view.
     let (row, jitem, code) = build_pool_list_entry(&target);
     if json {
         println!("{}", serde_json::to_string_pretty(&jitem)?);
@@ -452,6 +514,7 @@ pub fn cmd_status(
                 daemon: "stopped",
                 config_redundancy_warning: target.config_redundancy_warning.as_deref(),
                 member_paths: &target.member_paths,
+                style,
             })
         );
     } else {
@@ -532,10 +595,13 @@ pub fn cmd_events(
 
 // ---- `ferraid scrub` & `cancel|pause|resume` -------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_scrub(
     pool: Option<&str>,
     verify_only: bool,
     no_wait: bool,
+    json: bool,
+    style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<u8> {
@@ -555,47 +621,87 @@ pub fn cmd_scrub(
     }
 
     let op_word = if verify_only { "verify" } else { "scrub" };
-    println!("{op_word} started on pool '{}'", target.pool_name);
     if no_wait {
-        println!(
-            "poll `ferraid status {}` for progress and the outcome",
-            target.pool_name
-        );
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "accepted",
+                    "pool": target.pool_name,
+                    "array_guid": target.pool_guid.to_hex(),
+                    "job": op_word,
+                    "waited": false,
+                }))?
+            );
+        } else {
+            println!("{op_word} started on pool '{}'", target.pool_name);
+            println!(
+                "poll `ferraid status {}` for progress and the outcome",
+                target.pool_name
+            );
+        }
         return Ok(EXIT_OK);
     }
-    println!(
-        "watching progress (Ctrl-C detaches; the {op_word} keeps running in the worker -- \
-         re-check with `ferraid status {}`)",
-        target.pool_name
-    );
+    if !json {
+        println!("{op_word} started on pool '{}'", target.pool_name);
+        println!(
+            "watching progress (Ctrl-C detaches; the {op_word} keeps running in the worker -- \
+             re-check with `ferraid status {}`)",
+            target.pool_name
+        );
+    }
 
     let granule_size = fetch_status_watch(socket)?.status.granule_size;
-    let mut reporter = ProgressReporter::new(op_word, granule_size);
+    let mut reporter = (!json).then(|| ProgressReporter::with_style(op_word, granule_size, style));
 
     if verify_only {
         loop {
             std::thread::sleep(poll_interval());
             let info = fetch_status_watch(socket)?;
             if let Some(op) = info.status.op(OpKind::Verify) {
-                reporter.update(op.progress());
+                if let Some(rep) = reporter.as_mut() {
+                    rep.update(op.progress());
+                }
             } else {
-                reporter.finish();
+                if let Some(rep) = reporter.as_mut() {
+                    rep.finish();
+                }
                 let summary = info.status.last_verify.ok_or_else(|| {
                     anyhow::anyhow!("verify ended without a summary (see worker log)")
                 })?;
                 if let Some(ref e) = summary.error {
                     bail!("verify failed: {e}");
                 }
-                println!("verify complete:");
-                println!("  checked:    {} granules", summary.report.progress.total);
-                println!("  clean:      {}", summary.report.clean_granules);
-                println!("  mismatches: {}", summary.report.mismatched_granules);
-                println!("  took:       {}", human_duration_ms(summary.duration_ms));
-                return Ok(if summary.report.mismatched_granules > 0 {
+                let code = if summary.report.mismatched_granules > 0 {
                     EXIT_ATTENTION
                 } else {
                     EXIT_OK
-                });
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": if code == EXIT_OK { "ok" } else { "attention" },
+                            "pool": target.pool_name,
+                            "array_guid": target.pool_guid.to_hex(),
+                            "job": "verify",
+                            "waited": true,
+                            "checked_granules": summary.report.progress.total,
+                            "clean_granules": summary.report.clean_granules,
+                            "mismatched_granules": summary.report.mismatched_granules,
+                            "aborted": summary.report.aborted,
+                            "duration_ms": summary.duration_ms,
+                            "exit_code": code,
+                        }))?
+                    );
+                } else {
+                    println!("verify complete:");
+                    println!("  checked:    {} granules", summary.report.progress.total);
+                    println!("  clean:      {}", summary.report.clean_granules);
+                    println!("  mismatches: {}", summary.report.mismatched_granules);
+                    println!("  took:       {}", human_duration_ms(summary.duration_ms));
+                }
+                return Ok(code);
             }
         }
     }
@@ -609,23 +715,51 @@ pub fn cmd_scrub(
                 info.status.last_scrub.clone(),
             ))
         },
-        |s: OpProgress| reporter.update(s.progress()),
+        |s: OpProgress| {
+            if let Some(rep) = reporter.as_mut() {
+                rep.update(s.progress());
+            }
+        },
     );
-    reporter.finish();
+    if let Some(rep) = reporter.as_mut() {
+        rep.finish();
+    }
     let summary = res?;
-    println!("scrub complete:");
-    println!("  checked:   {} granules", summary.report.progress.total);
-    println!("  clean:     {}", summary.report.clean);
-    println!("  repaired:  {} parity", summary.report.repaired_parity);
-    render::print_scrub_repairs("  ", &summary);
-    println!("  took:      {}", human_duration_ms(summary.duration_ms));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "pool": target.pool_name,
+                "array_guid": target.pool_guid.to_hex(),
+                "job": "scrub",
+                "waited": true,
+                "checked_granules": summary.report.progress.total,
+                "clean_granules": summary.report.clean,
+                "repaired_parity": summary.report.repaired_parity,
+                "aborted": summary.report.aborted,
+                "duration_ms": summary.duration_ms,
+                "exit_code": EXIT_OK,
+            }))?
+        );
+    } else {
+        println!("scrub complete:");
+        println!("  checked:   {} granules", summary.report.progress.total);
+        println!("  clean:     {}", summary.report.clean);
+        println!("  repaired:  {} parity", summary.report.repaired_parity);
+        render::print_scrub_repairs("  ", &summary);
+        println!("  took:      {}", human_duration_ms(summary.duration_ms));
+    }
     Ok(EXIT_OK)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_job_control(
     pool: &str,
     op: OpKind,
     action: JobAction,
+    json: bool,
+    style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<u8> {
@@ -633,11 +767,30 @@ pub fn cmd_job_control(
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     match ipc::request(&target.pool_sock, &RpcRequest::JobControl { op, action })? {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {
-            println!(
-                "{action:?} {} on pool '{}': ok",
-                op.name(),
-                target.pool_name
-            );
+            let action_word = match action {
+                JobAction::Cancel => "cancel",
+                JobAction::Pause => "pause",
+                JobAction::Resume => "resume",
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "pool": target.pool_name,
+                        "array_guid": target.pool_guid.to_hex(),
+                        "job": op.name(),
+                        "action": action_word,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{action_word} {} on pool '{}': {}",
+                    op.name(),
+                    target.pool_name,
+                    style.green("ok")
+                );
+            }
             Ok(EXIT_OK)
         }
         RpcResponse::Conflict(reason) => {
@@ -1089,6 +1242,7 @@ pub(crate) fn render_status_offline_for_test(
                 daemon: if kp.is_live { "running" } else { "not running" },
                 config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
                 member_paths: &kp.member_paths,
+                style: RenderStyle::PLAIN,
             }));
         }
     }
@@ -1098,6 +1252,7 @@ pub(crate) fn render_status_offline_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_core::meta::ParityScheme;
     use ferraid_engine::storage::pool_create::{
         CreateOptions, DataInitMode, format_pool_with_options,
     };
@@ -1147,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_status_shows_foreign_parity_meta_and_local_offarray_warning() {
+    fn offline_status_shows_foreign_gpt_and_local_external_warning() {
         let dir = TmpDir::new("offline_status");
         let scan_dir = dir.join("devs");
         let orig_host = dir.join("orig_host");
@@ -1316,10 +1471,11 @@ mod tests {
             None,
             false,
             false,
+            false,
             true,
             ColorMode::Never,
             true,
-            500,
+            1_000,
             None,
             Some(&run_dir),
             Some(&var_dir),
@@ -1333,10 +1489,11 @@ mod tests {
             Some("7777"),
             false,
             false,
+            false,
             true,
             ColorMode::Never,
             true,
-            500,
+            1_000,
             None,
             Some(&run_dir),
             Some(&var_dir),
@@ -1446,6 +1603,296 @@ mod tests {
             EXIT_OK
         );
 
+        assert_eq!(
+            cmd_scrub(
+                Some("jsonpool"),
+                false,
+                true,
+                true,
+                RenderStyle::PLAIN,
+                Some(&run_dir),
+                Some(&var_dir),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            cmd_scrub(
+                Some("jsonpool"),
+                true,
+                true,
+                true,
+                RenderStyle::PLAIN,
+                Some(&run_dir),
+                Some(&var_dir),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            cmd_job_control(
+                "jsonpool",
+                OpKind::Scrub,
+                JobAction::Cancel,
+                true,
+                RenderStyle::PLAIN,
+                Some(&run_dir),
+                Some(&var_dir),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+
         server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
+        use ferraid_core::array::{ArrayStats, OpUnit, Progress, VerifyReport};
+        use ferraid_core::meta::Guid;
+        use ferraid_proto::rpc::{ArrayLiveTotals, PROTOCOL_VERSION};
+        use ferraid_proto::status::{ArrayStatus, MetadataStatus, VerifySummary};
+
+        let run_dir_guard = TmpDir::short();
+        let run_dir = run_dir_guard.path.clone();
+        let dir = TmpDir::new("verify_json");
+        let var_dir = dir.join("var");
+        std::fs::create_dir_all(&var_dir).unwrap();
+
+        let guid = Guid([0x99; 32]);
+        let sock = ferraid_engine::storage::pool_lock::pool_sock_path(&run_dir, guid);
+        let meta_path = ferraid_engine::storage::pool_lock::meta_json_path(&run_dir, guid);
+        ferraid_engine::storage::pool_lock::write_runtime_meta(
+            &meta_path,
+            &ferraid_engine::storage::pool_lock::RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "vpool".into(),
+                pid: std::process::id(),
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        let policy = ferraid_engine::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
+            libc::geteuid()
+        });
+        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Scrub { verify_only: true } => RpcResponse::Accepted {
+                job: Some(OpKind::Verify),
+            },
+            RpcRequest::Status => RpcResponse::Status(StatusInfo {
+                version: "0.1.0".into(),
+                pid: 1234,
+                boot_id: 1,
+                uptime_secs: 10,
+                status: ArrayStatus {
+                    array_name: "vpool".into(),
+                    array_guid: guid,
+                    config_seqno: 1,
+                    state: ArrayState::Healthy,
+                    stats: ArrayStats::default(),
+                    dirty_regions: 0,
+                    members: Vec::new(),
+                    ops: Vec::new(),
+                    last_rebuild: None,
+                    last_scrub: None,
+                    last_verify: Some(VerifySummary {
+                        report: VerifyReport {
+                            progress: Progress {
+                                kind: OpKind::Verify,
+                                unit: OpUnit::Granules,
+                                cursor: 10,
+                                total: 10,
+                                done: true,
+                            },
+                            clean_granules: 8,
+                            mismatched_granules: 2,
+                            mismatches: Default::default(),
+                            aborted: false,
+                        },
+                        duration_ms: 42,
+                        error: None,
+                    }),
+                    last_recovery: None,
+                    last_idle_clear: None,
+                    granule_size: 4096,
+                    region_size: 65536,
+                    parity_cover: 1 << 20,
+                    metadata_mode: MetadataMode::Gpt,
+                    metadata: MetadataStatus::Gpt {
+                        copies: 1,
+                        intent_dir: None,
+                    },
+                    parity_scheme: ParityScheme::Native,
+                    read_only: false,
+                    intent_degraded: false,
+                    intent_degraded_members: Vec::new(),
+                    warnings: Vec::new(),
+                    config_redundancy_warning: None,
+                },
+                array_totals: ArrayLiveTotals::default(),
+                disk_os: Vec::new(),
+                vdevs: Vec::new(),
+                recent_events: Vec::new(),
+            }),
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let code = cmd_scrub(
+            Some("vpool"),
+            true,
+            false,
+            true,
+            RenderStyle::PLAIN,
+            Some(&run_dir),
+            Some(&var_dir),
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_ATTENTION);
+
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, ReplacementMeta,
+        };
+        use std::collections::BTreeMap;
+
+        // Root gating on `--scan-disks`.
+        let non_root_err = ensure_scan_disks_root_with_euid(true, 1000).unwrap_err();
+        assert!(format!("{non_root_err:#}").contains("--scan-disks requires root privileges"));
+        assert!(ensure_scan_disks_root_with_euid(true, 0).is_ok());
+        assert!(ensure_scan_disks_root_with_euid(false, 1000).is_ok());
+
+        let base_meta = |mode: MetadataMode, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: mode,
+            parity_scheme: ParityScheme::Native,
+            array_guid: Guid([0x33; 32]),
+            array_name: "tank".into(),
+            granule_size: 4096,
+            region_size: 65536,
+            members: vec![
+                MemberMeta {
+                    guid: Guid([1; 32]),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: d0_st,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: None,
+                },
+                MemberMeta {
+                    guid: Guid([2; 32]),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: p0_st,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: None,
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+
+        let make_kp = |meta: Option<ArrayMeta>, warn: Option<&str>| KnownPool {
+            pool_guid: Guid([0x33; 32]),
+            pool_name: "tank".into(),
+            is_live: false,
+            runtime_meta: None,
+            pool_sock: PathBuf::from("/run/ferraid/pools/33/pool.sock"),
+            meta,
+            config_seqno: 1,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            raw_anchor_count: 0,
+            config_redundancy_warning: warn.map(str::to_string),
+        };
+
+        // 1. Unreadable metadata -> EXIT_ATTENTION, Fail, "unreadable".
+        let (row, _, code) = build_pool_list_entry(&make_kp(None, None));
+        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(row.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(row.health_text, "unreadable");
+
+        // 2. Single failed member (failed <= parity) -> EXIT_ATTENTION, Warn, degraded.
+        let (row, _, code) = build_pool_list_entry(&make_kp(
+            Some(base_meta(
+                MetadataMode::Gpt,
+                MemberState::Failed,
+                MemberState::Ok,
+            )),
+            None,
+        ));
+        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(row.health_kind, PoolHealthBadge::Warn);
+        assert_eq!(row.health_text, "degraded (1 failed)");
+        assert_eq!(row.note, "ferraid up tank --allow-degraded");
+
+        // 3. Two failed members (failed > parity) -> EXIT_ATTENTION, Fail, degraded.
+        let (row, _, code) = build_pool_list_entry(&make_kp(
+            Some(base_meta(
+                MetadataMode::Gpt,
+                MemberState::Failed,
+                MemberState::Failed,
+            )),
+            None,
+        ));
+        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(row.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(row.health_text, "degraded (2 failed)");
+        assert_eq!(row.note, "ferraid up tank --allow-degraded");
+
+        // 4. Pending replacement -> EXIT_ATTENTION, Warn, "rebuild pending".
+        let mut m_repl = base_meta(MetadataMode::Gpt, MemberState::Ok, MemberState::Ok);
+        m_repl.replacements.push(ReplacementMeta {
+            old: Guid([1; 32]),
+            new: Guid([9; 32]),
+            role: MemberRole::Data,
+            cursor_granule: 4,
+        });
+        let (row, _, code) = build_pool_list_entry(&make_kp(Some(m_repl), None));
+        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(row.health_kind, PoolHealthBadge::Warn);
+        assert_eq!(row.health_text, "rebuild pending");
+
+        // 5. External with config redundancy warning -> EXIT_ATTENTION, Warn, "stopped (warn)".
+        let (row, _, code) = build_pool_list_entry(&make_kp(
+            Some(base_meta(
+                MetadataMode::External,
+                MemberState::Ok,
+                MemberState::Ok,
+            )),
+            Some("SingleConfigCopy"),
+        ));
+        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(row.health_kind, PoolHealthBadge::Warn);
+        assert_eq!(row.health_text, "stopped (warn)");
+
+        // 6. Clean stopped local pool -> EXIT_OK, Ok, "clean".
+        let (row, _, code) = build_pool_list_entry(&make_kp(
+            Some(base_meta(
+                MetadataMode::Gpt,
+                MemberState::Ok,
+                MemberState::Ok,
+            )),
+            None,
+        ));
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(row.health_kind, PoolHealthBadge::Ok);
+        assert_eq!(row.health_text, "clean");
     }
 }

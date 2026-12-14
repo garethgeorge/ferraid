@@ -59,15 +59,16 @@ use crate::storage::discovery::identity_bind::BindPolicy;
 use crate::storage::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
 use crate::storage::host_config::{host_pools_dir, scan_host_configs, store_for_pool};
 use crate::storage::member_format::geometry_from_anchor;
-use crate::storage::pool_create::{resolve_mirror_on_data_path, try_read_gpt_any_lbs};
+use crate::storage::pool_create::{build_mirror_list, try_read_gpt_any_lbs};
 use crate::storage::pool_lock::{
-    BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity, NOTIFY_SOCKET_ENV,
-    POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta, consume_boot_start_hints,
-    meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path, read_ublk_table,
-    remove_boot_start_hints, remove_pool_symlinks, remove_runtime_meta, remove_ublk_table,
-    resolve_run_dir, scan_runtime_pools, sd_notify, sd_notify_ready, sd_notify_status,
-    sd_notify_watchdog, start_opts_json_path, stat_dev_identity, ublk_json_path,
-    validate_safe_name, write_boot_start_hints, write_runtime_meta, write_ublk_table,
+    BootIntentErrorPolicy, BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity,
+    NOTIFY_SOCKET_ENV, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RUNTIME_FILES_LOCK,
+    RuntimeMeta, consume_boot_start_hints, meta_json_path, pool_lock_path, pool_run_dir,
+    pool_sock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
+    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify,
+    sd_notify_ready, sd_notify_status, sd_notify_watchdog, start_opts_json_path, stat_dev_identity,
+    ublk_json_path, validate_safe_name, write_boot_start_hints, write_runtime_meta,
+    write_ublk_table,
 };
 
 // ---- Structured CLI exit codes ---------------------------------------------
@@ -759,14 +760,14 @@ pub struct PoolServiceConfig {
     pub by_ferraid_dir: Option<PathBuf>,
     pub devices: Vec<PathBuf>,
     pub scan_dir: Option<PathBuf>,
-    pub meta_dir: Option<PathBuf>,
+    pub intent_log_dir: Option<PathBuf>,
     pub allow_degraded: bool,
     pub read_only: bool,
-    pub allow_grown: bool,
+    pub allow_grown_disk: bool,
     pub accept_fs_change: bool,
     pub allow_cloned_disk: bool,
-    pub clean_flag_only: bool,
-    pub config_mirror_on_data: Option<PathBuf>,
+    pub no_intent_bitmap: bool,
+    pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
@@ -779,15 +780,37 @@ impl PoolServiceConfig {
             by_ferraid_dir: None,
             devices: Vec::new(),
             scan_dir: None,
-            meta_dir: None,
+            intent_log_dir: None,
             allow_degraded: false,
             read_only: false,
-            allow_grown: false,
+            allow_grown_disk: false,
             accept_fs_change: false,
             allow_cloned_disk: false,
-            clean_flag_only: false,
-            config_mirror_on_data: None,
+            no_intent_bitmap: false,
+            config_backups: Vec::new(),
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
+        }
+    }
+
+    /// Snapshot all forwarded `up -> serve` options into a [`BootStartHints`]
+    /// payload for `start_opts.json`.
+    pub fn boot_start_hints(&self) -> BootStartHints {
+        BootStartHints {
+            allow_degraded: self.allow_degraded,
+            read_only: self.read_only,
+            devices: self.devices.clone(),
+            scan_dir: self.scan_dir.clone(),
+            intent_log_dir: self.intent_log_dir.clone(),
+            no_intent_bitmap: self.no_intent_bitmap,
+            intent_error_policy: match self.external_intent_policy {
+                ExternalIntentErrorPolicy::DegradeIntent => None,
+                ExternalIntentErrorPolicy::FailClosed => Some(BootIntentErrorPolicy::FailWrites),
+            },
+            config_backups: self.config_backups.clone(),
+            by_ferraid_dir: self.by_ferraid_dir.clone(),
+            allow_grown_disk: self.allow_grown_disk,
+            accept_fs_change: self.accept_fs_change,
+            allow_cloned_disk: self.allow_cloned_disk,
         }
     }
 }
@@ -798,12 +821,6 @@ fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
         CoordRpcError::Error { code, message } => RpcResponse::Error { code, message },
     }
 }
-
-/// Process-local lock serializing [`PoolIpcHandler::refresh_runtime_files`]
-/// across concurrent `smol::unblock` IPC worker threads so read-modify-write
-/// updates to `ublk.json` never interleave or clobber a newer online disk
-/// rename with a stale snapshot.
-static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Control-socket RPC dispatcher bridging `ferraid-ipc` to `ferraid-obs`
 /// (read-only `Status`/`Events`/`Subscribe`) and `ferraid-coord` (mutations).
@@ -1144,23 +1161,50 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
         return Ok(false);
     };
     log::info!(
-        "applied one-shot boot hints from {} (allow_degraded={}, read_only={})",
+        "applied one-shot boot hints from {} (allow_degraded={}, read_only={}, no_intent_bitmap={})",
         hint_path.display(),
         hint.allow_degraded,
-        hint.read_only
+        hint.read_only,
+        hint.no_intent_bitmap
     );
     cfg.allow_degraded |= hint.allow_degraded;
     cfg.read_only |= hint.read_only;
+    if cfg.devices.is_empty() && !hint.devices.is_empty() {
+        cfg.devices = hint.devices;
+    }
+    if cfg.scan_dir.is_none() {
+        cfg.scan_dir = hint.scan_dir;
+    }
+    if cfg.intent_log_dir.is_none() {
+        cfg.intent_log_dir = hint.intent_log_dir;
+    }
+    cfg.no_intent_bitmap |= hint.no_intent_bitmap;
+    if let Some(policy) = hint.intent_error_policy
+        && cfg.external_intent_policy == ExternalIntentErrorPolicy::DegradeIntent
+    {
+        cfg.external_intent_policy = policy.into();
+    }
+    for backup in hint.config_backups {
+        if !cfg.config_backups.contains(&backup) {
+            cfg.config_backups.push(backup);
+        }
+    }
+    if cfg.by_ferraid_dir.is_none() {
+        cfg.by_ferraid_dir = hint.by_ferraid_dir;
+    }
+    cfg.allow_grown_disk |= hint.allow_grown_disk;
+    cfg.accept_fs_change |= hint.accept_fs_change;
+    cfg.allow_cloned_disk |= hint.allow_cloned_disk;
     Ok(true)
 }
 
-/// Write `start_opts.json` when `allow_degraded || read_only` is set, or remove
-/// any stale `start_opts.json` otherwise, before invoking
+/// Write `start_opts.json` whenever any forwarded start option is non-default,
+/// or remove any stale `start_opts.json` otherwise, before invoking
 /// `systemctl start ferraid@<guid>.service`.
-fn sync_boot_start_hints(run_dir: &Path, guid: Guid, hints: BootStartHints) -> Result<PathBuf> {
+fn sync_boot_start_hints(run_dir: &Path, guid: Guid, hints: &BootStartHints) -> Result<PathBuf> {
     let path = start_opts_json_path(run_dir, guid);
-    if hints.allow_degraded || hints.read_only {
-        write_boot_start_hints(&path, &hints)?;
+    if !hints.is_default() {
+        write_boot_start_hints(&path, hints)?;
     } else {
         remove_boot_start_hints(&path)?;
     }
@@ -1208,7 +1252,7 @@ impl PoolService {
         //    GUID prefix) from host configs or explicit/scanned devices.
         let matched_host = match_host_config(&host_base, &query)?;
 
-        let (devices, scan_dirs, probed_meta) = if !cfg.devices.is_empty() {
+        let (mut devices, mut scan_dirs, probed_meta) = if !cfg.devices.is_empty() {
             let probed = probe_devices_readonly(&cfg.devices);
             (cfg.devices.clone(), None, probed)
         } else if let Some(ref env) = matched_host {
@@ -1346,6 +1390,18 @@ impl PoolService {
         // (and BEFORE checking `NonraidPq && !cfg.read_only` or assembling!).
         if let Some(guid) = known_guid {
             apply_boot_start_hints(&run_dir, guid, &mut cfg)?;
+            if devices.is_empty() && !cfg.devices.is_empty() {
+                devices = cfg.devices.clone();
+                scan_dirs = None;
+            } else if scan_dirs.is_none()
+                && let Some(ref d) = cfg.scan_dir
+            {
+                scan_dirs = Some(ScanDirs {
+                    by_id: Some(d.clone()),
+                    by_partuuid: None,
+                    by_parttypeuuid: None,
+                });
+            }
         }
 
         if let Some(meta) = pre_meta
@@ -1385,12 +1441,9 @@ impl PoolService {
             Vec::new()
         };
 
-        let extra_config_mirrors: Vec<PathBuf> = match (&cfg.config_mirror_on_data, &matched_host) {
-            (Some(target), Some(env)) => {
-                vec![resolve_mirror_on_data_path(target, env.meta.array_guid)]
-            }
-            (Some(target), None) => vec![target.clone()],
-            (None, _) => Vec::new(),
+        let extra_config_mirrors: Vec<PathBuf> = match known_guid {
+            Some(guid) => build_mirror_list(guid, &cfg.config_backups),
+            None => cfg.config_backups.clone(),
         };
 
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
@@ -1407,15 +1460,15 @@ impl PoolService {
             pool_hint,
             host_config_dir: cfg.host_config_dir.clone(),
             extra_config_mirrors,
-            intent_log_dir: cfg.meta_dir.clone(),
+            intent_log_dir: cfg.intent_log_dir.clone(),
             bind_policy: BindPolicy {
-                allow_grown: cfg.allow_grown,
+                allow_grown: cfg.allow_grown_disk,
                 accept_fs_change: cfg.accept_fs_change,
                 allow_cloned_disk: cfg.allow_cloned_disk,
             },
             scan_dirs,
             external_intent_policy: cfg.external_intent_policy,
-            clean_flag_only: cfg.clean_flag_only,
+            clean_flag_only: cfg.no_intent_bitmap,
             symlink_base_dir: effective_by_ferraid.clone(),
             ..Default::default()
         };
@@ -1847,16 +1900,23 @@ impl PoolService {
 
 // ---- `ferraid up` & `ferraid down` entrypoints ------------------------------
 
-/// `ferraid up <pool>`: in `--foreground` mode invokes `PoolService::run`
-/// directly; otherwise validates the local pool and starts
-/// `ferraid@<pool_guid>.service` via `systemctl start`.
-pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
-    if foreground {
-        return PoolService::run(cfg);
-    }
+/// Structured outcome returned by [`cmd_up_with_outcome`] when starting a
+/// pool via systemd (`ferraid@<guid>.service`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpOutcome {
+    pub pool: String,
+    pub array_guid: Guid,
+    pub unit: String,
+}
 
+/// Validate a local pool, persist one-shot `start_opts.json` boot hints, and
+/// start `ferraid@<pool_guid>.service` via `systemctl start`, returning a
+/// structured [`UpOutcome`] without writing directly to stdout.
+pub fn cmd_up_with_outcome<F>(cfg: PoolServiceConfig, on_starting: F) -> Result<UpOutcome>
+where
+    F: FnOnce(&str, &str),
+{
     let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
-    let host_base = host_pools_dir(cfg.host_config_dir.as_deref());
 
     // Refuse foreign pools & unverified nonraid R/W before touching systemd.
     let all = discover_all_pools(
@@ -1910,20 +1970,10 @@ pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
         .into());
     }
 
-    let _ = host_base;
-    let hints_path = sync_boot_start_hints(
-        &run_dir,
-        target.pool_guid,
-        BootStartHints {
-            allow_degraded: cfg.allow_degraded,
-            read_only: cfg.read_only,
-        },
-    )?;
+    let hints = cfg.boot_start_hints();
+    let hints_path = sync_boot_start_hints(&run_dir, target.pool_guid, &hints)?;
     let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
-    println!(
-        "starting systemd unit {unit} for pool '{}'...",
-        target.pool_name
-    );
+    on_starting(&unit, &target.pool_name);
     let status = match Command::new("systemctl").args(["start", &unit]).status() {
         Ok(s) => s,
         Err(e) => {
@@ -1937,7 +1987,24 @@ pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
         let _ = remove_boot_start_hints(&hints_path);
         bail!("`systemctl start {unit}` failed with {status}");
     }
-    println!("pool '{}' is online ({unit})", target.pool_name);
+    Ok(UpOutcome {
+        pool: target.pool_name.clone(),
+        array_guid: target.pool_guid,
+        unit,
+    })
+}
+
+/// `ferraid up <pool>`: in `--foreground` mode invokes `PoolService::run`
+/// directly; otherwise validates the local pool and starts
+/// `ferraid@<pool_guid>.service` via `systemctl start`.
+pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
+    if foreground {
+        return PoolService::run(cfg);
+    }
+    let outcome = cmd_up_with_outcome(cfg, |unit, pool| {
+        println!("starting systemd unit {unit} for pool '{pool}'...");
+    })?;
+    println!("pool '{}' is online ({})", outcome.pool, outcome.unit);
     Ok(())
 }
 
@@ -2386,40 +2453,68 @@ mod tests {
         let run_dir = dir.path().join("run");
         let guid = Guid([0x55; 32]);
 
+        let mut src = PoolServiceConfig::for_pool(guid.to_hex());
+        src.allow_degraded = true;
+        src.read_only = true;
+        src.devices = vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")];
+        src.scan_dir = Some(PathBuf::from("/tmp/devs"));
+        src.intent_log_dir = Some(PathBuf::from("/mnt/nvme/intents"));
+        src.no_intent_bitmap = true;
+        src.external_intent_policy = ExternalIntentErrorPolicy::FailClosed;
+        src.config_backups = vec![
+            PathBuf::from("/mnt/usb"),
+            PathBuf::from("/mnt/nas/backup.json"),
+        ];
+        src.by_ferraid_dir = Some(PathBuf::from("/tmp/by-ferraid"));
+        src.allow_grown_disk = true;
+        src.accept_fs_change = true;
+        src.allow_cloned_disk = true;
+
         // Writing non-default hints creates start_opts.json; consuming merges
-        // both flags and unlinks the file.
-        let path = sync_boot_start_hints(
-            &run_dir,
-            guid,
-            BootStartHints {
-                allow_degraded: true,
-                read_only: true,
-            },
-        )
-        .unwrap();
+        // EVERY forwarded start option and unlinks the file.
+        let path = sync_boot_start_hints(&run_dir, guid, &src.boot_start_hints()).unwrap();
         assert!(path.exists());
 
-        let mut cfg = PoolServiceConfig::for_pool(guid.to_hex());
-        assert!(!cfg.allow_degraded && !cfg.read_only);
-        assert!(apply_boot_start_hints(&run_dir, guid, &mut cfg).unwrap());
-        assert!(cfg.allow_degraded);
-        assert!(cfg.read_only);
+        let mut dst = PoolServiceConfig::for_pool(guid.to_hex());
+        assert!(apply_boot_start_hints(&run_dir, guid, &mut dst).unwrap());
+        assert!(dst.allow_degraded);
+        assert!(dst.read_only);
+        assert_eq!(dst.devices, src.devices);
+        assert_eq!(dst.scan_dir, src.scan_dir);
+        assert_eq!(dst.intent_log_dir, src.intent_log_dir);
+        assert!(dst.no_intent_bitmap);
+        assert_eq!(
+            dst.external_intent_policy,
+            ExternalIntentErrorPolicy::FailClosed
+        );
+        assert_eq!(dst.config_backups, src.config_backups);
+        assert_eq!(dst.by_ferraid_dir, src.by_ferraid_dir);
+        assert!(dst.allow_grown_disk);
+        assert!(dst.accept_fs_change);
+        assert!(dst.allow_cloned_disk);
         assert!(!path.exists());
-        // Second call is a clean no-op.
-        assert!(!apply_boot_start_hints(&run_dir, guid, &mut cfg).unwrap());
 
-        // Writing default (false, false) hints clears any stale file cleanly.
-        sync_boot_start_hints(
-            &run_dir,
-            guid,
-            BootStartHints {
-                allow_degraded: true,
-                read_only: false,
-            },
-        )
-        .unwrap();
+        // Second call is a clean no-op.
+        assert!(!apply_boot_start_hints(&run_dir, guid, &mut dst).unwrap());
+
+        // Resolving config_backups expands directories and keeps explicit .json paths.
+        let resolved = build_mirror_list(guid, &dst.config_backups);
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from(format!("/mnt/usb/.ferraid-{}.config.json", guid.to_hex())),
+                PathBuf::from("/mnt/nas/backup.json"),
+            ]
+        );
+
+        // Writing default hints clears any stale start_opts.json cleanly.
+        let non_default = BootStartHints {
+            no_intent_bitmap: true,
+            ..Default::default()
+        };
+        sync_boot_start_hints(&run_dir, guid, &non_default).unwrap();
         assert!(path.exists());
-        sync_boot_start_hints(&run_dir, guid, BootStartHints::default()).unwrap();
+        sync_boot_start_hints(&run_dir, guid, &BootStartHints::default()).unwrap();
         assert!(!path.exists());
     }
 

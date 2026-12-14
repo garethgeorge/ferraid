@@ -42,8 +42,9 @@ use crate::datapath::coordinator::{
 };
 use crate::datapath::io::metered_dev::GuestVdevTelemetry;
 use crate::storage::pool_lock::{
-    UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, ensure_member_symlink,
-    read_ublk_table, remove_pool_symlinks, remove_ublk_table, write_ublk_table,
+    RUNTIME_FILES_LOCK, UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable,
+    ensure_member_symlink, read_ublk_table, remove_pool_symlinks, remove_ublk_table,
+    write_ublk_table,
 };
 
 /// Kernel ublk feature flags enabling crash-surviving user recovery with
@@ -357,6 +358,46 @@ pub struct ExpectedVdev {
 pub enum RecoveryTableCheck {
     Valid(Vec<i32>),
     Invalid(String),
+}
+
+/// Atomically record or update one vdev entry in `ublk.json` under
+/// [`RUNTIME_FILES_LOCK`]. Called right after `UblkCtrlBuilder::build()` and
+/// strictly BEFORE `UBLK_U_CMD_START_DEV` exposes `/dev/ublkb<dev_id>` so
+/// `ferraid internal udev-link` never races with vdev startup.
+fn record_vdev_in_ublk_table(
+    path: &Path,
+    pool_guid_hex: &str,
+    entry: UblkDeviceEntry,
+) -> Result<()> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = match read_ublk_table(path)? {
+        Some(t)
+            if t.pool_guid == pool_guid_hex && t.schema_version == UBLK_TABLE_SCHEMA_VERSION =>
+        {
+            t
+        }
+        _ => UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: pool_guid_hex.to_string(),
+            recovery_reissue: true,
+            devices: Vec::new(),
+        },
+    };
+    if let Some(existing) = table
+        .devices
+        .iter_mut()
+        .find(|d| d.member_guid == entry.member_guid)
+    {
+        *existing = entry;
+    } else {
+        table.devices.push(entry);
+    }
+    write_ublk_table(path, &table)
+}
+
+fn remove_ublk_table_locked(path: &Path) -> Result<()> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    remove_ublk_table(path)
 }
 
 /// Pure validation of a persisted [`UblkRecoveryTable`] against the assembled
@@ -799,7 +840,7 @@ impl ArrayHandle {
                 "removing runtime symlinks and ublk recovery table",
             );
             if let Some(ref ublk_path) = self.ublk_json_path
-                && let Err(e) = remove_ublk_table(ublk_path)
+                && let Err(e) = remove_ublk_table_locked(ublk_path)
             {
                 log::warn!("failed to remove {}: {e:#}", ublk_path.display());
             }
@@ -944,7 +985,7 @@ pub fn attach_or_recover_vdevs(
             .map(force_delete_quiesced_vdevs)
             .unwrap_or(0);
         if let Some(ref path) = ublk_json_path {
-            let _ = remove_ublk_table(path);
+            let _ = remove_ublk_table_locked(path);
         }
         let msg = format!(
             "stale/partial ublk.json ({reason}); cleaned {deleted} orphaned device(s) and falling back to fresh vdevs"
@@ -959,7 +1000,13 @@ pub fn attach_or_recover_vdevs(
     // 2. Attempt user-recovery attach if all quiesced devices matched; on any
     //    mid-recovery failure, clean up and fall back to fresh creation.
     let mut attach_result = if let Some(ref ids) = recover_ids {
-        match spawn_all_vdevs(&boot, Some(ids)) {
+        match spawn_all_vdevs(
+            &boot,
+            Some(ids),
+            &expected_vdevs,
+            &pool_guid_hex,
+            ublk_json_path.as_deref(),
+        ) {
             Ok(attached) => Some(attached),
             Err(e) => {
                 log::warn!(
@@ -969,7 +1016,7 @@ pub fn attach_or_recover_vdevs(
                     if let Ok(Some(table)) = read_ublk_table(path) {
                         let _ = force_delete_quiesced_vdevs(&table);
                     }
-                    let _ = remove_ublk_table(path);
+                    let _ = remove_ublk_table_locked(path);
                 }
                 boot.handle.emit_event(
                     Severity::Warn,
@@ -989,7 +1036,13 @@ pub fn attach_or_recover_vdevs(
             let n = v.len();
             (v, t, unavail, n)
         } else {
-            match spawn_all_vdevs(&boot, None) {
+            match spawn_all_vdevs(
+                &boot,
+                None,
+                &expected_vdevs,
+                &pool_guid_hex,
+                ublk_json_path.as_deref(),
+            ) {
                 Ok((v, t, unavail)) => (v, t, unavail, 0),
                 Err(e) => {
                     boot.handle.shutdown();
@@ -1013,7 +1066,9 @@ pub fn attach_or_recover_vdevs(
         }
     }
 
-    // 4. Atomically persist `ublk.json` when user recovery is supported.
+    // 4. Write canonical `ublk.json` under `RUNTIME_FILES_LOCK` when user
+    //    recovery is supported (each vdev was already recorded pre-start), or
+    //    remove any partial table if the kernel lacked `UBLK_F_USER_RECOVERY`.
     if let Some(ref path) = ublk_json_path {
         if !user_recovery_unavailable {
             let table = UblkRecoveryTable {
@@ -1031,11 +1086,12 @@ pub fn attach_or_recover_vdevs(
                     })
                     .collect(),
             };
+            let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = write_ublk_table(path, &table) {
                 log::warn!("failed to persist {}: {e:#}", path.display());
             }
         } else {
-            let _ = remove_ublk_table(path);
+            let _ = remove_ublk_table_locked(path);
         }
     }
 
@@ -1081,9 +1137,20 @@ pub fn attach_or_recover_vdevs(
     })
 }
 
+fn cleanup_failed_fresh_ublk_table(recover_ids: Option<&[i32]>, ublk_json_path: Option<&Path>) {
+    if recover_ids.is_none()
+        && let Some(path) = ublk_json_path
+    {
+        let _ = remove_ublk_table_locked(path);
+    }
+}
+
 fn spawn_all_vdevs(
     boot: &coordinator::CoordinatorBoot,
     recover_ids: Option<&[i32]>,
+    expected_vdevs: &[ExpectedVdev],
+    pool_guid_hex: &str,
+    ublk_json_path: Option<&Path>,
 ) -> Result<(Vec<VdevInfo>, Vec<JoinHandle<()>>, bool)> {
     let mut vdevs = Vec::with_capacity(boot.vdev_names.len());
     let mut dev_threads = Vec::with_capacity(boot.vdev_names.len());
@@ -1098,6 +1165,7 @@ fn spawn_all_vdevs(
             Ok(b) => b,
             Err(e) => {
                 cleanup_vdev_threads(&vdevs, &mut dev_threads);
+                cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                 return Err(e);
             }
         };
@@ -1105,6 +1173,27 @@ fn spawn_all_vdevs(
         let guest_telemetry = Arc::new(GuestVdevTelemetry::new());
         let thread_telem = guest_telemetry.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(i32, bool), String>>();
+
+        let pre_start_path = ublk_json_path.map(Path::to_path_buf);
+        let pre_start_pool = pool_guid_hex.to_string();
+        let pre_start_expected = expected_vdevs[i].clone();
+        let on_pre_start = move |dev_id: i32| {
+            if let Some(ref path) = pre_start_path {
+                let entry = UblkDeviceEntry {
+                    member_guid: pre_start_expected.member_guid.clone(),
+                    name: pre_start_expected.name.clone(),
+                    dev_id,
+                    size_bytes: pre_start_expected.size_bytes,
+                };
+                if let Err(e) = record_vdev_in_ublk_table(path, &pre_start_pool, entry) {
+                    log::warn!(
+                        "failed to pre-record vdev {} (dev_id={dev_id}) in {}: {e:#}",
+                        pre_start_expected.name,
+                        path.display()
+                    );
+                }
+            }
+        };
 
         let thread = match std::thread::Builder::new()
             .name(format!("ferraid-vd{i}"))
@@ -1119,6 +1208,7 @@ fn spawn_all_vdevs(
                     bridge,
                     thread_telem,
                     &ready_tx,
+                    on_pre_start,
                 ) {
                     log::error!("vdev {i} failed: {e:#}");
                     let _ = ready_tx.send(Err(format!("{e:#}")));
@@ -1129,6 +1219,7 @@ fn spawn_all_vdevs(
             Ok(t) => t,
             Err(e) => {
                 cleanup_vdev_threads(&vdevs, &mut dev_threads);
+                cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                 return Err(e);
             }
         };
@@ -1142,6 +1233,7 @@ fn spawn_all_vdevs(
             Err(e) => {
                 let _ = thread.join();
                 cleanup_vdev_threads(&vdevs, &mut dev_threads);
+                cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                 return Err(e);
             }
         };
@@ -1178,7 +1270,7 @@ fn cleanup_vdev_threads(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<()>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_vdev_device(
+fn run_vdev_device<F: FnOnce(i32)>(
     vdev: usize,
     size: u64,
     io_align: u32,
@@ -1188,6 +1280,7 @@ fn run_vdev_device(
     bridge: Arc<QueueBridge>,
     guest_telemetry: Arc<GuestVdevTelemetry>,
     ready_tx: &mpsc::Sender<Result<(i32, bool), String>>,
+    on_pre_start: F,
 ) -> Result<()> {
     let lbs_shift = logical_bs_shift_for_io_align(io_align);
     let pbs_shift = lbs_shift.max(12);
@@ -1240,6 +1333,13 @@ fn run_vdev_device(
             }
         }
     };
+
+    // Persist this vdev's `dev_id` into `ublk.json` strictly BEFORE
+    // `ctrl.run_target(...)` issues `UBLK_U_CMD_START_DEV` and triggers udev
+    // (`ferraid internal udev-link`).
+    if !user_recovery_unavailable {
+        on_pre_start(ctrl.dev_info().dev_id as i32);
+    }
 
     let tgt_init = move |dev: &mut UblkDev| {
         let tgt = &mut dev.tgt;
@@ -1528,5 +1628,54 @@ mod tests {
         // Follow-up READ reuses the exact same allocation again.
         let read_buf2 = ScratchPool::take_pooled(&pool, 8192).into_inner();
         assert_eq!(read_buf2.as_ptr(), first_ptr);
+    }
+
+    #[test]
+    fn record_vdev_in_ublk_table_records_incrementally_and_preserves_siblings() {
+        let dir =
+            std::env::temp_dir().join(format!("ferraid_ublk_prestart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ublk_path = dir.join("ublk.json");
+        let pool_guid = "11".repeat(32);
+
+        // First vdev recorded before START_DEV creates the table immediately.
+        let e0 = UblkDeviceEntry {
+            member_guid: "aa".repeat(32),
+            name: "d0".into(),
+            dev_id: 2,
+            size_bytes: 16 << 20,
+        };
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0.clone()).unwrap();
+        let t1 = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(t1.devices, vec![e0.clone()]);
+
+        // Second vdev appends while preserving the first.
+        let e1 = UblkDeviceEntry {
+            member_guid: "bb".repeat(32),
+            name: "d1".into(),
+            dev_id: 5,
+            size_bytes: 32 << 20,
+        };
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e1.clone()).unwrap();
+        let t2 = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(t2.devices, vec![e0.clone(), e1.clone()]);
+
+        // Updating d0 in place (e.g. during user-recovery) preserves sibling d1.
+        let e0_renamed = UblkDeviceEntry {
+            name: "media0".into(),
+            ..e0
+        };
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0_renamed.clone()).unwrap();
+        let t3 = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(t3.devices, vec![e0_renamed, e1]);
+
+        // Cleanup on fresh failure removes partial table; recovery leaves it intact.
+        cleanup_failed_fresh_ublk_table(Some(&[2, 5]), Some(&ublk_path));
+        assert!(ublk_path.exists());
+        cleanup_failed_fresh_ublk_table(None, Some(&ublk_path));
+        assert!(!ublk_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

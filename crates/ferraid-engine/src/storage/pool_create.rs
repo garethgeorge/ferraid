@@ -1,4 +1,4 @@
-//! `ferraidd create`: offline pool formatting across the two symmetric
+//! `ferraid pool create`: offline pool formatting across the two symmetric
 //! metadata modes:
 //!
 //! - [`MetadataMode::Gpt`] *(default)*: symmetric 2-partition UEFI GPT on EVERY
@@ -73,15 +73,15 @@ pub enum DataInitMode {
     /// [`MetadataMode::External`], zero-touch inspect without modifying disks.
     #[default]
     Fresh,
-    /// Preserve existing data (`--keep-existing-data` / `--adopt`):
+    /// Preserve existing data (`--keep-existing-data`):
     /// - In [`MetadataMode::Gpt`], append Partition 2 in free GPT tail space
     ///   while preserving existing `DiskGUID`, Partition 1, and payload bytes
     ///   verbatim.
     /// - In [`MetadataMode::External`], strictly read-only inspection across
     ///   all disks.
     Adopt,
-    /// Unpartitioned escape hatch (`--raw`, [`MetadataMode::External`] only):
-    /// open strictly read-only, zero GPT writes, bind raw device span
+    /// Internal unpartitioned raw-device binding ([`MetadataMode::External`]
+    /// only): open strictly read-only, zero GPT writes, bind raw device span
     /// `[0 .. align_down(len, BLOCK_ALIGN))`.
     Raw,
 }
@@ -108,11 +108,10 @@ pub struct CreateOptions {
     /// in both [`MetadataMode::Gpt`] (`--intent-log-dir`) and
     /// [`MetadataMode::External`].
     pub meta_dir: Option<PathBuf>,
-    /// Secondary atomic config mirror targets persisted into `mirrors.conf`.
+    /// Secondary atomic config backup/mirror targets (`--config-backup`),
+    /// persisted into `mirrors.conf` (explicit `.json` file as-is; directory
+    /// resolves to `<dir>/.ferraid-<pool_guid>.config.json`).
     pub config_mirrors: Vec<PathBuf>,
-    /// Opt-in secondary mirror target on a mounted data filesystem (directory
-    /// or explicit `.json` file), persisted into `mirrors.conf`.
-    pub config_mirror_on_data: Option<PathBuf>,
     /// IO alignment floor for `layout.required_parity_len_aligned` (bytes;
     /// defaults to `BLOCK_ALIGN` = 4096; `0` also uses `BLOCK_ALIGN`).
     pub io_align: u64,
@@ -128,7 +127,6 @@ impl Default for CreateOptions {
             host_config_dir: None,
             meta_dir: None,
             config_mirrors: Vec::new(),
-            config_mirror_on_data: None,
             io_align: BLOCK_ALIGN as u64,
         }
     }
@@ -307,13 +305,13 @@ pub fn format_pool_with_options(
 fn validate_create_options(opts: &CreateOptions) -> Result<()> {
     ensure!(
         !(opts.data_init == DataInitMode::Adopt && opts.force),
-        "--adopt / --keep-existing-data and --force are mutually exclusive"
+        "--keep-existing-data and --force are mutually exclusive"
     );
     if opts.metadata_mode == MetadataMode::Gpt {
         ensure!(
             opts.data_init != DataInitMode::Raw,
-            "--raw is not supported with --mode gpt (gpt mode requires a 2-partition GPT on \
-             every member disk); use --mode external for raw unpartitioned disks"
+            "raw unpartitioned binding is not supported with --mode gpt (gpt mode requires a \
+             2-partition GPT on every member disk); use --mode external for raw unpartitioned disks"
         );
     }
     Ok(())
@@ -765,11 +763,7 @@ fn format_gpt(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated Gpt config invalid (bug): {e}"))?;
 
-    let all_mirrors = build_mirror_list(
-        array_guid,
-        &opts.config_mirrors,
-        opts.config_mirror_on_data.as_deref(),
-    );
+    let all_mirrors = build_mirror_list(array_guid, &opts.config_mirrors);
     let host_store = store_for_pool(opts.host_config_dir.as_deref(), array_guid, &all_mirrors)?;
     if !all_mirrors.is_empty() {
         write_mirrors_conf(host_store.pool_dir(), host_store.secondary_mirrors())?;
@@ -964,11 +958,7 @@ fn format_external(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated External config invalid (bug): {e}"))?;
 
-    let all_mirrors = build_mirror_list(
-        array_guid,
-        &opts.config_mirrors,
-        opts.config_mirror_on_data.as_deref(),
-    );
+    let all_mirrors = build_mirror_list(array_guid, &opts.config_mirrors);
     let host_store = store_for_pool(opts.host_config_dir.as_deref(), array_guid, &all_mirrors)?;
     if !all_mirrors.is_empty() {
         write_mirrors_conf(host_store.pool_dir(), host_store.secondary_mirrors())?;
@@ -1025,21 +1015,12 @@ pub(crate) struct ZeroTouchProbe {
 }
 
 /// Build the deduplicated secondary mirror target list from `--config-backup`
-/// plus optional `--config-mirror-on-data` (mapping an existing directory to
-/// `<dir>/.ferraid-<pool_guid>.config.json`).
-pub(crate) fn build_mirror_list(
-    array_guid: Guid,
-    config_mirrors: &[PathBuf],
-    mirror_on_data: Option<&Path>,
-) -> Vec<PathBuf> {
+/// targets, mapping each entry through [`resolve_mirror_on_data_path`] (explicit
+/// `.json` file as-is; directory -> `<dir>/.ferraid-<pool_guid>.config.json`).
+pub(crate) fn build_mirror_list(array_guid: Guid, config_mirrors: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for m in config_mirrors {
-        if !out.contains(m) {
-            out.push(m.clone());
-        }
-    }
-    if let Some(target) = mirror_on_data {
-        let resolved = resolve_mirror_on_data_path(target, array_guid);
+        let resolved = resolve_mirror_on_data_path(m, array_guid);
         if !out.contains(&resolved) {
             out.push(resolved);
         }
@@ -1047,9 +1028,9 @@ pub(crate) fn build_mirror_list(
     out
 }
 
-/// Resolve `--config-mirror-on-data <path>`: if `<path>` is an explicit `.json`
+/// Resolve a `--config-backup <PATH>` target: if `<PATH>` is an explicit `.json`
 /// file, use it as-is; otherwise place `.ferraid-<pool_guid>.config.json` inside
-/// that mounted directory.
+/// that directory.
 pub(crate) fn resolve_mirror_on_data_path(target: &Path, array_guid: Guid) -> PathBuf {
     let is_json = target
         .extension()
@@ -1909,9 +1890,10 @@ mod tests {
         assert_eq!(intent.params().parity_epoch(), 0);
         assert_eq!(intent.dirty_regions().len() as u64, rep.regions_to_sync);
 
-        // With a reachable secondary mirror -> SingleConfigCopy warning clears.
+        // With reachable secondary mirrors (directory + explicit .json) -> SingleConfigCopy warning clears.
         let mirror_dir = dir.join("backup_mirror");
         std::fs::create_dir_all(&mirror_dir).unwrap();
+        let explicit_backup = dir.join("explicit_backup.json");
         let d1 = dir.join("d1.img");
         let p1 = dir.join("p1.img");
         make_disk(&d1, disk_len);
@@ -1926,16 +1908,16 @@ mod tests {
                 metadata_mode: MetadataMode::External,
                 data_init: DataInitMode::Raw,
                 host_config_dir: Some(pools_dir.clone()),
-                config_mirrors: vec![mirror_dir.clone()],
+                config_mirrors: vec![mirror_dir.clone(), explicit_backup.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(rep2.config_redundancy_warning, None);
-        let mirrored_cfg = mirror_dir
-            .join(rep2.array_guid.to_hex())
-            .join("config.json");
+        let mirrored_cfg =
+            mirror_dir.join(format!(".ferraid-{}.config.json", rep2.array_guid.to_hex()));
         assert!(host_config::read_verified_config_file(&mirrored_cfg).is_some());
+        assert!(host_config::read_verified_config_file(&explicit_backup).is_some());
     }
 
     #[test]
@@ -1988,7 +1970,7 @@ mod tests {
             );
         }
 
-        // Reject --raw under --mode gpt
+        // Reject DataInitMode::Raw under --mode gpt
         let err = format_pool_with_options(
             "rawgpt",
             &data,
