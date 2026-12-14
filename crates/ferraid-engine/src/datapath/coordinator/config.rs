@@ -12,15 +12,15 @@
 //! - the member GUID → **device-path / metadata-path / inode** maps;
 //! - per-member `IoClass::Config` write-latency recording into the member's
 //!   shared `Arc<AtomicDiskTelemetry>`;
-//! - non-blocking secondary-mirror drain (`drain_mirrors_async`) and
-//!   `last_mirror_report()` inspection against [`PosixHostConfigStore`].
+//! - `last_mirror_report()` and `check_external_redundancy()` inspection
+//!   against [`PosixHostConfigStore`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
@@ -58,8 +58,8 @@ pub(crate) struct ConfigManager {
     commit_lock: AsyncMutex,
     mirror: RefCell<Option<Mirror>>,
     /// Cheap `Arc`-backed clone of the mirror's host store so lock-free
-    /// `last_mirror_report`, `check_external_redundancy`, and bounded
-    /// `drain_mirrors_async` work even while `mirror` is taken across an await.
+    /// `last_mirror_report` and `check_external_redundancy` work even while
+    /// `mirror` is taken across an await.
     host_store: PosixHostConfigStore,
     /// Optional coordinator doorbell used to bridge offloaded host-config
     /// worker wakes directly into `UringReactor::submit_and_drain`.
@@ -255,20 +255,6 @@ impl ConfigManager {
         }
     }
 
-    /// Asynchronously wait up to `timeout` for any queued or in-flight
-    /// background secondary config mirror fan-out to flush cleanly.
-    pub(crate) async fn drain_mirrors_async(&self, timeout: Duration) -> bool {
-        if let Some(ref doorbell) = self.doorbell {
-            wake_doorbell(
-                Arc::clone(doorbell),
-                self.host_store.drain_mirrors_async(timeout),
-            )
-            .await
-        } else {
-            self.host_store.drain_mirrors_async(timeout).await
-        }
-    }
-
     /// Latest secondary-mirror fan-out report from [`PosixHostConfigStore`].
     pub(crate) fn last_mirror_report(&self) -> MirrorReport {
         self.host_store.last_mirror_report()
@@ -276,17 +262,19 @@ impl ConfigManager {
 
     /// Lock-free `SingleConfigCopy` redundancy warning check for snapshots.
     pub(crate) fn check_external_redundancy(&self) -> Option<String> {
-        let live = self.host_store.check_external_redundancy();
-        if live.is_some() {
+        let report = self.host_store.last_mirror_report();
+        if report.configured > 0 || self.host_store.secondary_mirrors().is_empty() {
+            let live = self.host_store.check_external_redundancy();
             *self.redundancy_warning.borrow_mut() = live.clone();
             live
-        } else if self.host_store.has_offload()
-            && self.host_store.last_mirror_report().configured == 0
-        {
+        } else if self.host_store.has_offload() {
+            // No runtime commit has populated `last_mirror_report` yet; preserve
+            // the boot-time probe result without doing blocking fs IO on coord.
             self.redundancy_warning.borrow().clone()
         } else {
-            *self.redundancy_warning.borrow_mut() = None;
-            None
+            let live = self.host_store.check_external_redundancy();
+            *self.redundancy_warning.borrow_mut() = live.clone();
+            live
         }
     }
 

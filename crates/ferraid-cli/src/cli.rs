@@ -400,6 +400,7 @@ pub enum Command {
     },
 
     /// NonRAID / Unraid compatibility workflows (`import`, `verify`, `convert`).
+    #[command(hide = true)]
     Nonraid {
         #[command(subcommand)]
         action: NonraidCommand,
@@ -2100,6 +2101,45 @@ mod tests {
         assert!(Cli::try_parse_from(["ferraid", "create", "tank"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "start", "tank"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "stop", "tank"]).is_err());
+    }
+
+    #[test]
+    fn nonraid_subcommand_hidden_in_help_but_still_parses() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            !help.contains("nonraid"),
+            "hidden `nonraid` subcommand must not appear in top-level help:\n{help}"
+        );
+        let long_help = Cli::command().render_long_help().to_string();
+        assert!(
+            !long_help.contains("nonraid"),
+            "hidden `nonraid` subcommand must not appear in top-level long help:\n{long_help}"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "nonraid",
+                "import",
+                "media",
+                "--slot",
+                "0=/dev/sda1",
+                "--dry-run",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["ferraid", "nonraid", "verify", "media"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "nonraid",
+                "convert",
+                "media",
+                "--to-native",
+                "--dry-run",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

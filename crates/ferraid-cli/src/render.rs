@@ -1088,6 +1088,13 @@ pub fn format_status_styled(
                         style.badge_warn()
                     );
                 }
+                PoolWarning::ConfigMirrorDegraded { detail } => {
+                    let _ = writeln!(
+                        out,
+                        "  {} config mirror degraded: {detail}",
+                        style.badge_warn()
+                    );
+                }
                 PoolWarning::UnverifiedNonraidPool => {
                     let _ = writeln!(
                         out,
@@ -2110,6 +2117,23 @@ mod tests {
             .warnings
             .push(PoolWarning::UnverifiedNonraidPool);
         assert_eq!(status_outcome(&with_unverified).code(), 2);
+
+        let mut with_mirror_deg = base_status();
+        with_mirror_deg
+            .warnings
+            .push(PoolWarning::ConfigMirrorDegraded {
+                detail: "/mnt/usb/config.json: timed out".into(),
+            });
+        let (mirror_txt, mirror_out) = format_status_styled(
+            &wrap_info(with_mirror_deg),
+            Path::new("/run/ferraid/s"),
+            RenderStyle::PLAIN,
+        );
+        assert_eq!(mirror_out.code(), 2);
+        assert!(
+            mirror_txt.contains("config mirror degraded: /mnt/usb/config.json: timed out"),
+            "got:\n{mirror_txt}"
+        );
 
         let mut with_idle_err = base_status();
         with_idle_err.last_idle_clear = Some(ferraid_proto::status::IdleClearSummary {

@@ -29,7 +29,6 @@ use ferraid_proto::status::{
 use crate::datapath::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::datapath::io::uring_dev::UringReactor;
 use crate::offload::{OffloadError, OffloadPool};
-use crate::storage::host_config::DEFAULT_MIRROR_DRAIN_TIMEOUT;
 
 mod admin_ops;
 mod boot;
@@ -257,13 +256,6 @@ impl CoordState {
                     self.scrub.wake_for_shutdown();
                     self.verify.wake_for_shutdown();
                     self.rebuild.wake_for_shutdown();
-                    // Flush any queued coalesced secondary config mirrors before exit.
-                    let config = Rc::clone(&self.config);
-                    self.spawn(async move {
-                        let _ = config
-                            .drain_mirrors_async(DEFAULT_MIRROR_DRAIN_TIMEOUT)
-                            .await;
-                    });
                 }
             }
         }

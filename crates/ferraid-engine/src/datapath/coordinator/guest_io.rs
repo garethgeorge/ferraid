@@ -24,7 +24,6 @@ use ferraid_core::meta::MemberRole;
 
 use super::mailbox::{IoReply, QueueBridge, VdevOp};
 use super::{CoordState, Core};
-use crate::storage::host_config::DEFAULT_MIRROR_DRAIN_TIMEOUT;
 
 fn err_to_result(e: &ArrayError) -> i32 {
     match e {
@@ -153,12 +152,6 @@ impl CoordState {
             let res = state.core.settle().await.map_err(|e| e.to_string());
             let res = match res {
                 Ok(()) => {
-                    // Drain any queued background secondary config mirrors so a
-                    // settled array has consistent host + secondary replicas.
-                    let _ = state
-                        .config
-                        .drain_mirrors_async(DEFAULT_MIRROR_DRAIN_TIMEOUT)
-                        .await;
                     if state.clean_flag_only {
                         let meta_dir = state
                             .intent_log_dir

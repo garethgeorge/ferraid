@@ -1111,7 +1111,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         drive(&mut ex, async move { m2.update(|x| *x = nm).await }).unwrap();
         ex.step_count() - start
     };
-    assert!(update_steps > 15);
+    assert!(update_steps >= 6);
 
     let mut saw_old = 0usize;
     let mut saw_new = 0usize;

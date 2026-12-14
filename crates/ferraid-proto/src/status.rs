@@ -141,6 +141,9 @@ pub enum PoolWarning {
     SingleConfigCopy { parity_count: usize },
     /// External intent log hit EIO; crash recovery will require full resync.
     IntentDegraded { disk: String, detail: String },
+    /// One or more secondary `--config-backup` mirror targets failed on the
+    /// most recent config commit.
+    ConfigMirrorDegraded { detail: String },
     /// Imported nonraid pool has not completed read-only parity verification.
     UnverifiedNonraidPool,
     /// Kernel lacks `UBLK_F_USER_RECOVERY`; crashes will drop mounted vdevs.
@@ -673,6 +676,9 @@ mod tests {
             PoolWarning::IntentDegraded {
                 disk: "p0".into(),
                 detail: "EIO".into(),
+            },
+            PoolWarning::ConfigMirrorDegraded {
+                detail: "/mnt/usb/config.json: timed out".into(),
             },
             PoolWarning::UnverifiedNonraidPool,
             PoolWarning::UserRecoveryUnavailable,

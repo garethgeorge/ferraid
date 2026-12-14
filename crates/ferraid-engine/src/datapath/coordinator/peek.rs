@@ -17,6 +17,7 @@
 //!    `EventBus` fanout runs entirely on `ferraid-obs`.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -233,6 +234,14 @@ impl CoreStateSnapshot {
     }
 }
 
+fn format_mirror_failures(failed: &[(PathBuf, String)]) -> String {
+    failed
+        .iter()
+        .map(|(p, e)| format!("{}: {e}", p.display()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl CoordState {
     /// Observe `ArrayState` transitions and push `EventKind::StateChanged` to
     /// `ferraid-obs`. Returns `true` if a state transition occurred.
@@ -303,12 +312,7 @@ impl CoordState {
         let mut prev = self.last_mirror_failures.borrow_mut();
         if report.failed != *prev {
             if !report.failed.is_empty() {
-                let detail = report
-                    .failed
-                    .iter()
-                    .map(|(p, e)| format!("{}: {e}", p.display()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let detail = format_mirror_failures(&report.failed);
                 self.peek.record_transition(
                     Severity::Warn,
                     EventKind::ConfigMirrorDegraded { detail },
@@ -419,6 +423,12 @@ impl CoordState {
                 disk: disk.clone(),
                 detail: "external intent log IO error; crash recovery will require full resync"
                     .into(),
+            });
+        }
+        let mirror_report = self.config.last_mirror_report();
+        if !mirror_report.failed.is_empty() {
+            warnings.push(PoolWarning::ConfigMirrorDegraded {
+                detail: format_mirror_failures(&mirror_report.failed),
             });
         }
         if self.user_recovery_unavailable.get() {
@@ -748,5 +758,17 @@ mod tests {
         let (evs2, broadcast2, _) = peek.drain_transitions(&mut seen);
         assert!(broadcast2);
         assert_eq!(evs2.len(), 1);
+    }
+
+    #[test]
+    fn format_mirror_failures_joins_target_and_error_cleanly() {
+        let failed = vec![
+            (PathBuf::from("/mnt/usb"), "not found".to_string()),
+            (PathBuf::from("/boot/ferraid/cfg.json"), "timed out".into()),
+        ];
+        assert_eq!(
+            format_mirror_failures(&failed),
+            "/mnt/usb: not found; /boot/ferraid/cfg.json: timed out"
+        );
     }
 }

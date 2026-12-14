@@ -48,6 +48,9 @@
 //! - Divergent `HostReplica` yields to `MemberDisk` unless `trust_host_config`.
 
 use std::cell::RefCell;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_128;
@@ -59,6 +62,39 @@ use crate::meta::{
     ArrayMeta, Guid, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetadataMode,
 };
 use crate::meta_region::MetaGeometry;
+
+/// Poll a homogeneous `Vec` of futures concurrently to completion in fixed
+/// index order `0..N` (zero `unsafe`, zero `dyn Trait`, 100% deterministic for
+/// `ferraid-sim`).
+pub async fn join_all_vec<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+    let n = futs.len();
+    let mut pending: Vec<Option<Pin<Box<F>>>> =
+        futs.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = (0..n).map(|_| None).collect();
+    let mut remaining = n;
+
+    poll_fn(move |cx| {
+        for i in 0..n {
+            if let Some(fut) = pending[i].as_mut()
+                && let Poll::Ready(out) = fut.as_mut().poll(cx)
+            {
+                pending[i] = None;
+                outputs[i] = Some(out);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            let results = outputs
+                .iter_mut()
+                .map(|slot| slot.take().expect("all futures completed"))
+                .collect();
+            Poll::Ready(results)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
 
 // ---- header payload codec (fixed 96-byte little-endian) -----------------
 //
@@ -1570,31 +1606,49 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             // ---- Phase 1: Prepare (`Tentative`) across EVERY active replica ----
             // `disk_slots[i]` is NOT updated here so `committed_slot` stays intact
             // even if Phase 1 fails partway and a follow-up update retries.
-            for (i, (dev, geom)) in self.disks.iter().enumerate() {
-                let target_slot = target_slots[i];
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
+            let phase1_epochs: Vec<u64> = {
+                let mut e = self.next_epoch.borrow_mut();
+                let mut epochs = Vec::with_capacity(self.disks.len());
+                for _ in 0..self.disks.len() {
                     let next_e = e
                         .checked_add(1)
                         .ok_or((None, ConfigStoreError::CounterOverflow))?;
                     *e = next_e;
-                    next_e
-                };
-                let win = geom
-                    .config_slot(dev, target_slot)
-                    .map_err(|e| (Some(i), ConfigStoreError::Dev(e)))?;
-                write_slot_raw(
-                    &win,
-                    &next.array_guid,
-                    seqno,
-                    epoch,
-                    CommitPhase::Tentative,
-                    parent_hash,
-                    &blob,
-                    blob_hash,
-                )
-                .await
-                .map_err(|e| (Some(i), e))?;
+                    epochs.push(next_e);
+                }
+                epochs
+            };
+            let array_guid = &next.array_guid;
+            let blob_ref = blob.as_slice();
+            let phase1_futs: Vec<_> = self
+                .disks
+                .iter()
+                .enumerate()
+                .map(|(i, (dev, geom))| {
+                    let target_slot = target_slots[i];
+                    let epoch = phase1_epochs[i];
+                    async move {
+                        let win = geom
+                            .config_slot(dev, target_slot)
+                            .map_err(ConfigStoreError::Dev)?;
+                        write_slot_raw(
+                            &win,
+                            array_guid,
+                            seqno,
+                            epoch,
+                            CommitPhase::Tentative,
+                            parent_hash,
+                            blob_ref,
+                            blob_hash,
+                        )
+                        .await
+                    }
+                })
+                .collect();
+            for (i, res) in join_all_vec(phase1_futs).await.into_iter().enumerate() {
+                if let Err(e) = res {
+                    return Err((Some(i), e));
+                }
             }
             if self.host.is_enabled() {
                 let epoch = {
@@ -1632,58 +1686,68 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             let mut any_committed = false;
             let mut phase2_err: Option<(Option<usize>, ConfigStoreError)> = None;
 
-            for (i, (dev, geom)) in self.disks.iter().enumerate() {
-                let target_slot = target_slots[i];
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    match e.checked_add(1) {
-                        Some(next_e) => {
-                            *e = next_e;
-                            next_e
-                        }
-                        None => {
-                            record_phase2_error(
-                                &mut phase2_err,
-                                None,
-                                ConfigStoreError::CounterOverflow,
-                            );
-                            break;
-                        }
+            let phase2_epochs: Option<Vec<u64>> = {
+                let mut e = self.next_epoch.borrow_mut();
+                let n = self.disks.len() as u64;
+                if e.checked_add(n).is_some() {
+                    let mut epochs = Vec::with_capacity(self.disks.len());
+                    for _ in 0..self.disks.len() {
+                        *e += 1;
+                        epochs.push(*e);
                     }
-                };
-                match geom.config_slot(dev, target_slot) {
-                    Ok(win) => {
-                        let (header_written, res) = write_slot_header_only(
-                            &win,
-                            &next.array_guid,
-                            seqno,
-                            epoch,
-                            CommitPhase::Committed,
-                            blob.len() as u64,
-                            blob_hash,
-                            parent_hash,
-                        )
-                        .await;
-                        if header_written {
-                            any_committed = true;
-                        }
-                        match res {
-                            Ok(()) => {
-                                self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
-                                    committed_seqno: seqno,
-                                    committed_slot: target_slot,
-                                    needs_repropagate: false,
-                                });
-                            }
-                            Err(e) => {
-                                record_phase2_error(&mut phase2_err, Some(i), e);
+                    Some(epochs)
+                } else {
+                    None
+                }
+            };
+            if let Some(phase2_epochs) = phase2_epochs {
+                let blob_len = blob.len() as u64;
+                let phase2_futs: Vec<_> = self
+                    .disks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (dev, geom))| {
+                        let target_slot = target_slots[i];
+                        let epoch = phase2_epochs[i];
+                        async move {
+                            match geom.config_slot(dev, target_slot) {
+                                Ok(win) => {
+                                    write_slot_header_only(
+                                        &win,
+                                        array_guid,
+                                        seqno,
+                                        epoch,
+                                        CommitPhase::Committed,
+                                        blob_len,
+                                        blob_hash,
+                                        parent_hash,
+                                    )
+                                    .await
+                                }
+                                Err(e) => (false, Err(ConfigStoreError::Dev(e))),
                             }
                         }
-                    }
-                    Err(e) => {
-                        record_phase2_error(&mut phase2_err, Some(i), ConfigStoreError::Dev(e));
+                    })
+                    .collect();
+                for (i, (header_written, res)) in
+                    join_all_vec(phase2_futs).await.into_iter().enumerate()
+                {
+                    any_committed |= header_written;
+                    match res {
+                        Ok(()) => {
+                            self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
+                                committed_seqno: seqno,
+                                committed_slot: target_slots[i],
+                                needs_repropagate: false,
+                            });
+                        }
+                        Err(e) => {
+                            record_phase2_error(&mut phase2_err, Some(i), e);
+                        }
                     }
                 }
+            } else {
+                record_phase2_error(&mut phase2_err, None, ConfigStoreError::CounterOverflow);
             }
             if self.host.is_enabled() {
                 let epoch_opt = {
@@ -2063,6 +2127,43 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, ConfigStoreError::CounterOverflow));
+        });
+    }
+
+    #[test]
+    fn join_all_vec_polls_deterministically_and_preserves_order() {
+        smol::block_on(async {
+            // Empty vec resolves immediately.
+            let empty: Vec<std::future::Ready<u32>> = Vec::new();
+            assert!(join_all_vec(empty).await.is_empty());
+
+            // Non-Clone outputs complete in index order regardless of yield counts,
+            // and polling order is strictly deterministic `0..N` each round.
+            struct NonClone(usize);
+            let log = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let yields = [2usize, 0, 1];
+            let futs: Vec<_> = yields
+                .into_iter()
+                .enumerate()
+                .map(|(idx, mut remaining_yields)| {
+                    let log = std::rc::Rc::clone(&log);
+                    poll_fn(move |cx| {
+                        log.borrow_mut().push(idx);
+                        if remaining_yields == 0 {
+                            Poll::Ready(NonClone(idx * 10))
+                        } else {
+                            remaining_yields -= 1;
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                })
+                .collect();
+
+            let out: Vec<usize> = join_all_vec(futs).await.into_iter().map(|v| v.0).collect();
+            assert_eq!(out, vec![0, 10, 20]);
+            // Round 1 polls 0, 1 (done), 2; Round 2 polls 0, 2 (done); Round 3 polls 0 (done).
+            assert_eq!(*log.borrow(), vec![0, 1, 2, 0, 2, 0]);
         });
     }
 }

@@ -10,21 +10,19 @@
 //! - Synchronous mode (offline CLI and tests): performs POSIX writes directly and
 //!   fans out to configured secondary mirrors inline during `commit()`.
 //! - Offloaded mode ([`PosixHostConfigStore::with_offload`]): runs primary local
-//!   config reads/writes on a bounded [`OffloadPool`] with a short TTL and decouples
-//!   secondary mirror fan-out into a coalescing background worker so slow or stalled
-//!   mirror targets never block `commit()` or hold config commit locks.
+//!   config reads/writes and parallel secondary mirror fan-out on a bounded
+//!   [`OffloadPool`] with short TTLs while reserving at least 1 worker headroom
+//!   for primary commits when a secondary mirror target is wedged.
 
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -69,10 +67,6 @@ pub const DEFAULT_PRIMARY_TTL: Duration = Duration::from_secs(5);
 /// Default bounded TTL for each offloaded secondary mirror target write.
 pub const DEFAULT_MIRROR_TTL: Duration = Duration::from_secs(5);
 
-/// Default bounded flush/drain timeout when dropping the last handle of an
-/// offloaded [`PosixHostConfigStore`].
-pub const DEFAULT_MIRROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
 
@@ -109,8 +103,8 @@ pub struct MirrorReport {
 ///
 /// By default, operations execute synchronously (suitable for offline CLI
 /// commands and direct tests). Calling [`Self::with_offload`] moves primary
-/// reads/writes onto a bounded [`OffloadPool`] with short TTLs and decouples
-/// secondary mirror fan-out onto a coalescing background worker.
+/// reads/writes and parallel timeout-bounded secondary mirror fan-out onto a
+/// bounded [`OffloadPool`].
 #[derive(Debug, Clone)]
 pub struct PosixHostConfigStore {
     enabled: bool,
@@ -119,457 +113,44 @@ pub struct PosixHostConfigStore {
     last_mirror_report: Arc<Mutex<MirrorReport>>,
     primary_ttl: Duration,
     mirror_ttl: Duration,
-    drain_timeout: Duration,
-    offload: Option<OffloadContext>,
+    offload: Option<OffloadPool>,
+    active_mirror_targets: Arc<Mutex<HashSet<PathBuf>>>,
+    stalled_mirror_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     test_mirror_hook: Option<TestMirrorHook>,
 }
 
-#[derive(Clone)]
-struct OffloadContext {
-    // Declared before `pool` so `MirrorWorker::drop` flushes on `pool` before
-    // this context drops its handle to `pool`.
-    mirror_worker: Arc<MirrorWorker>,
-    pool: OffloadPool,
-}
+const MIRROR_JOB_RUNNING: u8 = 0;
+const MIRROR_JOB_DONE: u8 = 1;
+const MIRROR_JOB_STALLED: u8 = 2;
 
-impl fmt::Debug for OffloadContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OffloadContext")
-            .field("pool", &self.pool)
-            .finish()
-    }
-}
-
-struct MirrorPending {
-    env: ConfigEnvelope,
-    pretty_bytes: Vec<u8>,
-    targets: Vec<PathBuf>,
-    mirror_ttl: Duration,
-}
-
-struct MirrorWorkerState {
-    pending: Option<MirrorPending>,
-    enqueued_gen: u64,
-    completed_gen: u64,
-    in_flight: bool,
-    shutdown: bool,
-    async_waiters: Vec<smol::channel::Sender<()>>,
-}
-
-struct MirrorWorker {
-    pool: OffloadPool,
-    last_mirror_report: Arc<Mutex<MirrorReport>>,
-    state: Arc<(Mutex<MirrorWorkerState>, Condvar)>,
-    shutdown_tx: smol::channel::Sender<()>,
-    shutdown_rx: smol::channel::Receiver<()>,
-    driver: Mutex<Option<JoinHandle<()>>>,
-    active_targets: Arc<Mutex<HashSet<PathBuf>>>,
-    drain_timeout_ms: AtomicU64,
-    #[cfg(test)]
-    test_hook: Arc<Mutex<Option<TestMirrorHook>>>,
-}
-
-impl MirrorWorker {
-    fn new(
-        pool: OffloadPool,
-        last_mirror_report: Arc<Mutex<MirrorReport>>,
-        drain_timeout: Duration,
-    ) -> Self {
-        let (shutdown_tx, shutdown_rx) = smol::channel::bounded::<()>(1);
-        Self {
-            pool,
-            last_mirror_report,
-            state: Arc::new((
-                Mutex::new(MirrorWorkerState {
-                    pending: None,
-                    enqueued_gen: 0,
-                    completed_gen: 0,
-                    in_flight: false,
-                    shutdown: false,
-                    async_waiters: Vec::new(),
-                }),
-                Condvar::new(),
-            )),
-            shutdown_tx,
-            shutdown_rx,
-            driver: Mutex::new(None),
-            active_targets: Arc::new(Mutex::new(HashSet::new())),
-            drain_timeout_ms: AtomicU64::new(duration_to_u64_ms(drain_timeout)),
-            #[cfg(test)]
-            test_hook: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn set_drain_timeout(&self, timeout: Duration) {
-        self.drain_timeout_ms
-            .store(duration_to_u64_ms(timeout), Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    fn set_test_hook(&self, hook: Option<TestMirrorHook>) {
-        *lock_unpoisoned(&self.test_hook) = hook;
-    }
-
-    fn enqueue(
-        &self,
-        env: ConfigEnvelope,
-        pretty_bytes: Vec<u8>,
-        targets: Vec<PathBuf>,
-        mirror_ttl: Duration,
-    ) {
-        if targets.is_empty() {
-            let mut st = lock_unpoisoned(&self.state.0);
-            st.pending = None;
-            if !st.in_flight {
-                *lock_unpoisoned(&self.last_mirror_report) = MirrorReport::default();
-                notify_drained(&mut st, &self.state.1);
-            }
-            return;
-        }
-
-        {
-            let mut st = lock_unpoisoned(&self.state.0);
-            if st.shutdown {
-                return;
-            }
-            // Coalesce back-to-back commits to the newest seqno.
-            let should_replace = st
-                .pending
-                .as_ref()
-                .is_none_or(|existing| env.seqno >= existing.env.seqno);
-            if should_replace {
-                st.pending = Some(MirrorPending {
-                    env,
-                    pretty_bytes,
-                    targets,
-                    mirror_ttl,
-                });
-                st.enqueued_gen = st.enqueued_gen.saturating_add(1);
-            }
-            self.state.1.notify_all();
-        }
-
-        self.ensure_driver_started();
-    }
-
-    fn ensure_driver_started(&self) {
-        let mut guard = lock_unpoisoned(&self.driver);
-        if guard.is_some() {
-            return;
-        }
-
-        let pool = self.pool.clone();
-        let last_mirror_report = Arc::clone(&self.last_mirror_report);
-        let state = Arc::clone(&self.state);
-        let shutdown_rx = self.shutdown_rx.clone();
-        let active_targets = Arc::clone(&self.active_targets);
-        #[cfg(test)]
-        let test_hook = Arc::clone(&self.test_hook);
-
-        match thread::Builder::new()
-            .name("ferraid-mirror".to_string())
-            .spawn(move || {
-                run_mirror_driver(
-                    pool,
-                    last_mirror_report,
-                    state,
-                    shutdown_rx,
-                    active_targets,
-                    #[cfg(test)]
-                    test_hook,
-                );
-            }) {
-            Ok(handle) => {
-                *guard = Some(handle);
-            }
-            Err(err) => {
-                log::warn!("failed to spawn secondary mirror worker thread (non-fatal): {err}");
-                let mut st = lock_unpoisoned(&self.state.0);
-                if let Some(dropped) = st.pending.take() {
-                    let msg = format!("failed to spawn mirror worker thread: {err}");
-                    let failed = dropped
-                        .targets
-                        .into_iter()
-                        .map(|t| (t, msg.clone()))
-                        .collect::<Vec<_>>();
-                    *lock_unpoisoned(&self.last_mirror_report) = MirrorReport {
-                        configured: failed.len(),
-                        reachable: 0,
-                        failed,
-                    };
-                }
-                notify_drained(&mut st, &self.state.1);
-            }
-        }
-    }
-
-    fn drain_blocking(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut st = lock_unpoisoned(&self.state.0);
-        loop {
-            if st.pending.is_none() && !st.in_flight {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (guard, wait_res) = self
-                .state
-                .1
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if wait_res.timed_out() && (st.pending.is_some() || st.in_flight) {
-                return false;
-            }
-        }
-    }
-
-    async fn drain_async(&self, timeout: Duration) -> bool {
-        let rx = {
-            let mut st = lock_unpoisoned(&self.state.0);
-            if st.pending.is_none() && !st.in_flight {
-                return true;
-            }
-            let (tx, rx) = smol::channel::bounded::<()>(1);
-            st.async_waiters.push(tx);
-            rx
-        };
-        smol::future::or(
-            async move {
-                let _ = rx.recv().await;
-                true
-            },
-            async move {
-                smol::Timer::after(timeout).await;
-                false
-            },
-        )
-        .await
-    }
-}
-
-impl Drop for MirrorWorker {
-    fn drop(&mut self) {
-        let drain_timeout = Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed));
-        let _ = self.drain_blocking(drain_timeout);
-
-        {
-            let mut st = lock_unpoisoned(&self.state.0);
-            st.shutdown = true;
-            st.pending = None;
-            notify_drained(&mut st, &self.state.1);
-        }
-        self.shutdown_tx.close();
-
-        let handle = lock_unpoisoned(&self.driver).take();
-        if let Some(h) = handle
-            && h.thread().id() != thread::current().id()
-        {
-            let _ = h.join();
-        }
-    }
-}
-
-struct MirrorSlotGuard {
+struct MirrorJobLease {
     target: PathBuf,
     active_targets: Arc<Mutex<HashSet<PathBuf>>>,
+    stalled_workers: Arc<AtomicUsize>,
+    state: Arc<AtomicU8>,
+    permit_tx: smol::channel::Sender<()>,
 }
 
-impl Drop for MirrorSlotGuard {
+impl Drop for MirrorJobLease {
     fn drop(&mut self) {
         lock_unpoisoned(&self.active_targets).remove(&self.target);
+        if self.state.swap(MIRROR_JOB_DONE, Ordering::AcqRel) == MIRROR_JOB_STALLED {
+            self.stalled_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        let _ = self.permit_tx.try_send(());
     }
-}
-
-enum MirrorStepOutcome {
-    Completed(Result<Result<()>, OffloadError>),
-    Shutdown,
-}
-
-fn run_mirror_driver(
-    pool: OffloadPool,
-    last_mirror_report: Arc<Mutex<MirrorReport>>,
-    state: Arc<(Mutex<MirrorWorkerState>, Condvar)>,
-    shutdown_rx: smol::channel::Receiver<()>,
-    active_targets: Arc<Mutex<HashSet<PathBuf>>>,
-    #[cfg(test)] test_hook: Arc<Mutex<Option<TestMirrorHook>>>,
-) {
-    loop {
-        let next = {
-            let mut st = lock_unpoisoned(&state.0);
-            loop {
-                if let Some(work) = st.pending.take() {
-                    st.in_flight = true;
-                    break Some((work, st.enqueued_gen));
-                }
-                if st.shutdown {
-                    break None;
-                }
-                st = state.1.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some((work, generation)) = next else {
-            break;
-        };
-
-        #[cfg(test)]
-        let hook = lock_unpoisoned(&test_hook).clone();
-
-        let report = smol::block_on(fan_out_mirrors_offloaded(
-            &pool,
-            &work,
-            &shutdown_rx,
-            &active_targets,
-            #[cfg(test)]
-            hook.as_ref(),
-        ));
-
-        if let Some(report) = report {
-            *lock_unpoisoned(&last_mirror_report) = report;
-        }
-
-        let mut st = lock_unpoisoned(&state.0);
-        st.completed_gen = st.completed_gen.max(generation);
-        st.in_flight = false;
-        if st.pending.is_none() {
-            notify_drained(&mut st, &state.1);
-        }
-        if st.shutdown && st.pending.is_none() {
-            break;
-        }
-    }
-}
-
-async fn fan_out_mirrors_offloaded(
-    pool: &OffloadPool,
-    work: &MirrorPending,
-    shutdown_rx: &smol::channel::Receiver<()>,
-    active_targets: &Arc<Mutex<HashSet<PathBuf>>>,
-    #[cfg(test)] test_hook: Option<&TestMirrorHook>,
-) -> Option<MirrorReport> {
-    let mut report = MirrorReport {
-        configured: work.targets.len(),
-        reachable: 0,
-        failed: Vec::new(),
-    };
-    let pool_hex = work.env.meta.array_guid.to_hex();
-    // Always reserve at least one offload worker for primary host config and
-    // coordinator operations so stalled mirror mounts cannot starve the pool.
-    let max_mirror_inflight = pool.worker_count().saturating_sub(1).max(1);
-
-    for target in &work.targets {
-        if shutdown_rx.is_closed() {
-            return None;
-        }
-
-        let slot_guard = {
-            let mut active = lock_unpoisoned(active_targets);
-            if active.contains(target) {
-                let msg = "previous secondary mirror write still in flight (timed out)".to_string();
-                log::warn!(
-                    "secondary config mirror {} skipped (non-fatal): {msg}",
-                    target.display()
-                );
-                report.failed.push((target.clone(), msg));
-                continue;
-            }
-            if active.len() >= max_mirror_inflight {
-                let msg =
-                    "secondary mirror offload capacity busy (previous mirror stalled)".to_string();
-                log::warn!(
-                    "secondary config mirror {} skipped (non-fatal): {msg}",
-                    target.display()
-                );
-                report.failed.push((target.clone(), msg));
-                continue;
-            }
-            active.insert(target.clone());
-            MirrorSlotGuard {
-                target: target.clone(),
-                active_targets: Arc::clone(active_targets),
-            }
-        };
-
-        let target_for_job = target.clone();
-        let pool_hex_for_job = pool_hex.clone();
-        let bytes_for_job = work.pretty_bytes.clone();
-        #[cfg(test)]
-        let hook_for_job = test_hook.cloned();
-        #[cfg(test)]
-        let seqno_for_job = work.env.seqno;
-
-        let step = smol::future::or(
-            async {
-                let res = pool
-                    .run_with_timeout(work.mirror_ttl, move || {
-                        let _guard = slot_guard;
-                        #[cfg(test)]
-                        if let Some(ref h) = hook_for_job {
-                            h.before_write(&target_for_job, seqno_for_job);
-                        }
-                        write_secondary_mirror(&target_for_job, &pool_hex_for_job, &bytes_for_job)
-                    })
-                    .await;
-                MirrorStepOutcome::Completed(res)
-            },
-            async {
-                let _ = shutdown_rx.recv().await;
-                MirrorStepOutcome::Shutdown
-            },
-        )
-        .await;
-
-        match step {
-            MirrorStepOutcome::Shutdown => return None,
-            MirrorStepOutcome::Completed(Ok(Ok(()))) => {
-                report.reachable += 1;
-            }
-            MirrorStepOutcome::Completed(Ok(Err(e))) => {
-                let msg = format!("{e:#}");
-                log::warn!(
-                    "secondary config mirror {} failed (non-fatal): {msg}",
-                    target.display()
-                );
-                report.failed.push((target.clone(), msg));
-            }
-            MirrorStepOutcome::Completed(Err(err)) => {
-                let msg = err.to_string();
-                log::warn!(
-                    "secondary config mirror {} failed (non-fatal): {msg}",
-                    target.display()
-                );
-                report.failed.push((target.clone(), msg));
-            }
-        }
-    }
-
-    Some(report)
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn notify_drained(st: &mut MirrorWorkerState, cvar: &Condvar) {
-    for waiter in st.async_waiters.drain(..) {
-        let _ = waiter.try_send(());
-    }
-    cvar.notify_all();
-}
-
-fn duration_to_u64_ms(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 #[derive(Clone, Debug)]
 struct TestMirrorHook {
-    started: Arc<(Mutex<usize>, Condvar)>,
-    release: Arc<(Mutex<bool>, Condvar)>,
-    recorded_seqnos: Arc<Mutex<Vec<u64>>>,
+    started: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     block_target: Option<PathBuf>,
 }
 
@@ -577,15 +158,13 @@ struct TestMirrorHook {
 impl TestMirrorHook {
     fn new(block_target: Option<PathBuf>) -> Self {
         Self {
-            started: Arc::new((Mutex::new(0), Condvar::new())),
-            release: Arc::new((Mutex::new(false), Condvar::new())),
-            recorded_seqnos: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             block_target,
         }
     }
 
-    fn before_write(&self, target: &Path, seqno: u64) {
-        lock_unpoisoned(&self.recorded_seqnos).push(seqno);
+    fn before_write(&self, target: &Path) {
         if self.block_target.as_ref().is_none_or(|only| only == target) {
             {
                 let mut count = lock_unpoisoned(&self.started.0);
@@ -599,34 +178,13 @@ impl TestMirrorHook {
         }
     }
 
-    fn wait_started(&self, min_count: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut count = lock_unpoisoned(&self.started.0);
-        while *count < min_count {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (guard, res) = self
-                .started
-                .1
-                .wait_timeout(count, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            count = guard;
-            if res.timed_out() && *count < min_count {
-                return false;
-            }
-        }
-        true
+    fn started_count(&self) -> usize {
+        *lock_unpoisoned(&self.started.0)
     }
 
     fn release_all(&self) {
         *lock_unpoisoned(&self.release.0) = true;
         self.release.1.notify_all();
-    }
-
-    fn recorded_seqnos(&self) -> Vec<u64> {
-        lock_unpoisoned(&self.recorded_seqnos).clone()
     }
 
     /// Returns a RAII guard that calls [`Self::release_all`] on drop so panic
@@ -660,8 +218,9 @@ impl PosixHostConfigStore {
             last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
             primary_ttl: DEFAULT_PRIMARY_TTL,
             mirror_ttl: DEFAULT_MIRROR_TTL,
-            drain_timeout: DEFAULT_MIRROR_DRAIN_TIMEOUT,
             offload: None,
+            active_mirror_targets: Arc::new(Mutex::new(HashSet::new())),
+            stalled_mirror_workers: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_mirror_hook: None,
         }
@@ -693,35 +252,24 @@ impl PosixHostConfigStore {
             last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
             primary_ttl: DEFAULT_PRIMARY_TTL,
             mirror_ttl: DEFAULT_MIRROR_TTL,
-            drain_timeout: DEFAULT_MIRROR_DRAIN_TIMEOUT,
             offload: None,
+            active_mirror_targets: Arc::new(Mutex::new(HashSet::new())),
+            stalled_mirror_workers: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_mirror_hook: None,
         }
     }
 
-    /// Attach a bounded [`OffloadPool`] so primary host config operations
-    /// execute off the coordinator event loop with a short bounded TTL and
-    /// secondary mirror fan-out runs on a coalescing background worker.
+    /// Attach a bounded [`OffloadPool`] so primary host config operations and
+    /// parallel secondary mirror fan-out execute off the coordinator event loop
+    /// with bounded TTLs.
     pub fn with_offload(mut self, pool: OffloadPool) -> Self {
-        let mirror_worker = Arc::new(MirrorWorker::new(
-            pool.clone(),
-            Arc::clone(&self.last_mirror_report),
-            self.drain_timeout,
-        ));
-        #[cfg(test)]
-        if let Some(ref hook) = self.test_mirror_hook {
-            mirror_worker.set_test_hook(Some(hook.clone()));
-        }
-        self.offload = Some(OffloadContext {
-            mirror_worker,
-            pool,
-        });
+        self.offload = Some(pool);
         self
     }
 
-    /// True if an [`OffloadPool`] is attached for non-blocking primary and
-    /// coalesced background secondary mirror execution.
+    /// True if an [`OffloadPool`] is attached for non-blocking offloaded
+    /// primary and parallel secondary mirror execution.
     pub fn has_offload(&self) -> bool {
         self.offload.is_some()
     }
@@ -740,23 +288,20 @@ impl PosixHostConfigStore {
         self
     }
 
-    /// Override the bounded flush/drain timeout used when dropping the last
-    /// handle of an offloaded store (default: [`DEFAULT_MIRROR_DRAIN_TIMEOUT`]).
-    pub fn with_mirror_drain_timeout(mut self, timeout: Duration) -> Self {
-        self.drain_timeout = timeout;
-        if let Some(ref ctx) = self.offload {
-            ctx.mirror_worker.set_drain_timeout(timeout);
-        }
+    #[cfg(test)]
+    fn with_test_mirror_hook(mut self, hook: TestMirrorHook) -> Self {
+        self.test_mirror_hook = Some(hook);
         self
     }
 
     #[cfg(test)]
-    fn with_test_mirror_hook(mut self, hook: TestMirrorHook) -> Self {
-        if let Some(ref ctx) = self.offload {
-            ctx.mirror_worker.set_test_hook(Some(hook.clone()));
-        }
-        self.test_mirror_hook = Some(hook);
-        self
+    fn active_mirror_count(&self) -> usize {
+        lock_unpoisoned(&self.active_mirror_targets).len()
+    }
+
+    #[cfg(test)]
+    fn stalled_mirror_worker_count(&self) -> usize {
+        self.stalled_mirror_workers.load(Ordering::Acquire)
     }
 
     /// Configure explicit secondary mirror targets for atomic best-effort fan-out
@@ -807,33 +352,13 @@ impl PosixHostConfigStore {
         lock_unpoisoned(&self.last_mirror_report).clone()
     }
 
-    /// Wait up to `timeout` for any queued or in-flight background secondary
-    /// mirror fan-out to finish. Returns `true` if fully drained (or if no
-    /// offload pool is attached), `false` if `timeout` expired first.
-    pub fn drain_mirrors(&self, timeout: Duration) -> bool {
-        match &self.offload {
-            Some(ctx) => ctx.mirror_worker.drain_blocking(timeout),
-            None => true,
-        }
-    }
-
-    /// Asynchronously wait up to `timeout` for any queued or in-flight
-    /// background secondary mirror fan-out to finish without blocking the
-    /// caller's `smol::LocalExecutor`.
-    pub async fn drain_mirrors_async(&self, timeout: Duration) -> bool {
-        match &self.offload {
-            Some(ctx) => ctx.mirror_worker.drain_async(timeout).await,
-            None => true,
-        }
-    }
-
     /// Check secondary-mirror redundancy for [`MetadataMode::External`] pools:
     /// emits an actionable `SingleConfigCopy` warning if 0 secondary mirror
     /// targets are configured or reachable.
     ///
     /// When an [`OffloadPool`] is attached, this method never performs
     /// synchronous filesystem probes on secondary mirror paths; it reports
-    /// from the shared [`MirrorReport`] populated by the background worker.
+    /// from the shared [`MirrorReport`] updated inline by `commit()`.
     pub fn check_external_redundancy(&self) -> Option<String> {
         if !self.enabled {
             return None;
@@ -948,9 +473,8 @@ impl HostConfigStore for PosixHostConfigStore {
             return Ok(None);
         }
         let path = self.config_path();
-        if let Some(ref ctx) = self.offload {
-            return ctx
-                .pool
+        if let Some(ref pool) = self.offload {
+            return pool
                 .run_with_timeout(self.primary_ttl, move || {
                     read_envelope_file(&path, CommitPhase::Committed)
                 })
@@ -965,9 +489,8 @@ impl HostConfigStore for PosixHostConfigStore {
             return Ok(None);
         }
         let path = self.tentative_path();
-        if let Some(ref ctx) = self.offload {
-            return ctx
-                .pool
+        if let Some(ref pool) = self.offload {
+            return pool
                 .run_with_timeout(self.primary_ttl, move || {
                     read_envelope_file(&path, CommitPhase::Tentative)
                 })
@@ -982,10 +505,9 @@ impl HostConfigStore for PosixHostConfigStore {
             return Ok(());
         }
         let bytes = serialize_envelope_pretty(env)?;
-        if let Some(ref ctx) = self.offload {
+        if let Some(ref pool) = self.offload {
             let pool_dir = self.pool_dir.clone();
-            return ctx
-                .pool
+            return pool
                 .run_with_timeout(self.primary_ttl, move || {
                     write_tentative_sync(&pool_dir, &bytes)
                 })
@@ -1000,26 +522,192 @@ impl HostConfigStore for PosixHostConfigStore {
             return Ok(());
         }
         let bytes = serialize_envelope_pretty(env)?;
-        if let Some(ref ctx) = self.offload {
+        if let Some(ref pool) = self.offload {
             let pool_dir = self.pool_dir.clone();
             let tent = self.tentative_path();
             let primary_bytes = bytes.clone();
-            ctx.pool
-                .run_with_timeout(self.primary_ttl, move || {
-                    write_primary_commit_sync(&pool_dir, &tent, &primary_bytes)
-                })
-                .await
-                .map_err(map_offload_err)??;
+            let primary_fut = pool.run_with_timeout(self.primary_ttl, move || {
+                write_primary_commit_sync(&pool_dir, &tent, &primary_bytes)
+            });
 
-            // Decouple secondary mirror fan-out onto the coalescing background
-            // worker so commit returns immediately without holding config locks.
-            ctx.mirror_worker.enqueue(
-                env.clone(),
-                bytes,
-                self.secondary_mirrors.clone(),
-                self.mirror_ttl,
-            );
-            return Ok(());
+            let mirrors_fut = async {
+                let targets = &self.secondary_mirrors;
+                if targets.is_empty() {
+                    return MirrorReport::default();
+                }
+
+                // Always reserve at least 1 worker headroom for primary host
+                // config and coordinator operations when stalled targets are
+                // wedged in kernel syscalls.
+                let max_mirror_workers = pool.worker_count().saturating_sub(1);
+                let stalled = self.stalled_mirror_workers.load(Ordering::Acquire);
+                let headroom = max_mirror_workers.saturating_sub(stalled);
+                let (permit_tx, permit_rx) = smol::channel::bounded::<()>(headroom.max(1));
+                for _ in 0..headroom {
+                    let _ = permit_tx.try_send(());
+                }
+
+                let pool_hex = env.meta.array_guid.to_hex();
+                let deadline = Instant::now() + self.mirror_ttl;
+                let mirror_ttl = self.mirror_ttl;
+
+                let futs: Vec<_> = targets
+                    .iter()
+                    .map(|target| {
+                        let target = target.clone();
+                        let pool = pool.clone();
+                        let pool_hex = pool_hex.clone();
+                        let bytes = bytes.clone();
+                        let active_targets = Arc::clone(&self.active_mirror_targets);
+                        let stalled_workers = Arc::clone(&self.stalled_mirror_workers);
+                        let permit_tx = permit_tx.clone();
+                        let permit_rx = permit_rx.clone();
+                        #[cfg(test)]
+                        let hook = self.test_mirror_hook.clone();
+
+                        async move {
+                            if lock_unpoisoned(&active_targets).contains(&target) {
+                                let msg =
+                                    "previous secondary mirror write still in flight (timed out)"
+                                        .to_string();
+                                log::warn!(
+                                    "secondary config mirror {} skipped (non-fatal): {msg}",
+                                    target.display()
+                                );
+                                return Err((target, msg));
+                            }
+                            if headroom == 0 {
+                                let msg = "secondary mirror offload capacity busy \
+                                           (previous mirror stalled)"
+                                    .to_string();
+                                log::warn!(
+                                    "secondary config mirror {} skipped (non-fatal): {msg}",
+                                    target.display()
+                                );
+                                return Err((target, msg));
+                            }
+
+                            let acquired =
+                                smol::future::or(async { permit_rx.recv().await.is_ok() }, async {
+                                    smol::Timer::at(deadline).await;
+                                    false
+                                })
+                                .await;
+                            if !acquired {
+                                let msg = format!(
+                                    "secondary mirror offload timed out after {mirror_ttl:?} \
+                                     waiting for worker capacity (previous mirror stalled)"
+                                );
+                                log::warn!(
+                                    "secondary config mirror {} skipped (non-fatal): {msg}",
+                                    target.display()
+                                );
+                                return Err((target, msg));
+                            }
+
+                            {
+                                let mut active = lock_unpoisoned(&active_targets);
+                                if !active.insert(target.clone()) {
+                                    drop(active);
+                                    let _ = permit_tx.try_send(());
+                                    let msg = "previous secondary mirror write still in flight \
+                                               (timed out)"
+                                        .to_string();
+                                    log::warn!(
+                                        "secondary config mirror {} skipped (non-fatal): {msg}",
+                                        target.display()
+                                    );
+                                    return Err((target, msg));
+                                }
+                            }
+
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                lock_unpoisoned(&active_targets).remove(&target);
+                                let _ = permit_tx.try_send(());
+                                let msg = OffloadError::TimedOut(mirror_ttl).to_string();
+                                log::warn!(
+                                    "secondary config mirror {} failed (non-fatal): {msg}",
+                                    target.display()
+                                );
+                                return Err((target, msg));
+                            }
+
+                            let state = Arc::new(AtomicU8::new(MIRROR_JOB_RUNNING));
+                            let lease = MirrorJobLease {
+                                target: target.clone(),
+                                active_targets: Arc::clone(&active_targets),
+                                stalled_workers: Arc::clone(&stalled_workers),
+                                state: Arc::clone(&state),
+                                permit_tx,
+                            };
+                            let target_for_job = target.clone();
+                            let res = pool
+                                .run_with_timeout(remaining, move || {
+                                    let _lease = lease;
+                                    #[cfg(test)]
+                                    if let Some(ref h) = hook {
+                                        h.before_write(&target_for_job);
+                                    }
+                                    write_secondary_mirror(&target_for_job, &pool_hex, &bytes)
+                                })
+                                .await;
+
+                            match res {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(e)) => {
+                                    let msg = format!("{e:#}");
+                                    log::warn!(
+                                        "secondary config mirror {} failed (non-fatal): {msg}",
+                                        target.display()
+                                    );
+                                    Err((target, msg))
+                                }
+                                Err(err) => {
+                                    if matches!(err, OffloadError::TimedOut(_)) {
+                                        stalled_workers.fetch_add(1, Ordering::AcqRel);
+                                        if state
+                                            .compare_exchange(
+                                                MIRROR_JOB_RUNNING,
+                                                MIRROR_JOB_STALLED,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            )
+                                            .is_err()
+                                        {
+                                            stalled_workers.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let msg = err.to_string();
+                                    log::warn!(
+                                        "secondary config mirror {} failed (non-fatal): {msg}",
+                                        target.display()
+                                    );
+                                    Err((target, msg))
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+
+                let outcomes = ferraid_core::config_store::join_all_vec(futs).await;
+                let mut report = MirrorReport {
+                    configured: targets.len(),
+                    reachable: 0,
+                    failed: Vec::new(),
+                };
+                for outcome in outcomes {
+                    match outcome {
+                        Ok(()) => report.reachable += 1,
+                        Err(failure) => report.failed.push(failure),
+                    }
+                }
+                report
+            };
+
+            let (primary_res, mirror_report) = smol::future::zip(primary_fut, mirrors_fut).await;
+            *lock_unpoisoned(&self.last_mirror_report) = mirror_report;
+            return primary_res.map_err(map_offload_err)?;
         }
 
         write_primary_commit_sync(&self.pool_dir, &self.tentative_path(), &bytes)?;
@@ -1032,11 +720,10 @@ impl HostConfigStore for PosixHostConfigStore {
         if !self.enabled {
             return Ok(());
         }
-        if let Some(ref ctx) = self.offload {
+        if let Some(ref pool) = self.offload {
             let pool_dir = self.pool_dir.clone();
             let tent = self.tentative_path();
-            return ctx
-                .pool
+            return pool
                 .run_with_timeout(self.primary_ttl, move || {
                     discard_tentative_sync(&pool_dir, &tent)
                 })
@@ -2274,269 +1961,73 @@ mod tests {
         ConfigEnvelope::new(seqno, seqno, CommitPhase::Committed, parent_hash, meta).unwrap()
     }
 
+    fn wait_until_idle(store: &PosixHostConfigStore, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while store.active_mirror_count() > 0 || store.stalled_mirror_worker_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for released mirror worker to finish (active={}, stalled={})",
+                store.active_mirror_count(),
+                store.stalled_mirror_worker_count()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
-    fn offloaded_primary_commit_completes_promptly_while_secondary_mirror_stalls() {
-        let tmp = TmpDir::new("offload_stall");
+    fn offloaded_parallel_primary_and_backup_commit_lifecycle_and_primary_ttl() {
+        let tmp = TmpDir::new("offload_parallel");
         let pools_base = tmp.path.join("pools");
-        let mirror_dir = tmp.path.join("stalled_mirror");
-        fs::create_dir_all(&mirror_dir).unwrap();
+        let mirror_dir1 = tmp.path.join("backup_dir_1");
+        let mirror_dir2 = tmp.path.join("backup_dir_2");
+        fs::create_dir_all(&mirror_dir1).unwrap();
+        fs::create_dir_all(&mirror_dir2).unwrap();
 
         let pool_guid = guid(31);
-        let pool = OffloadPool::new(2).unwrap();
-        let hook = TestMirrorHook::new(Some(mirror_dir.clone()));
-
+        let pool = OffloadPool::new(3).unwrap();
         let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
-            .with_secondary_mirrors(vec![mirror_dir.clone()])
-            .with_mirror_ttl(Duration::from_secs(30))
-            .with_test_mirror_hook(hook.clone())
-            .with_offload(pool);
-        let _release_guard = hook.release_guard();
+            .with_secondary_mirrors(vec![mirror_dir1.clone(), mirror_dir2.clone()])
+            .with_offload(pool.clone());
         assert!(store.has_offload());
 
-        let env1 = make_committed_env(pool_guid, 1, "stall-v1", Hash128::ZERO);
-        let t0 = Instant::now();
-        smol::block_on(store.commit(&env1)).unwrap();
-        let commit_elapsed = t0.elapsed();
-
-        assert!(
-            commit_elapsed < Duration::from_secs(2),
-            "primary commit must not stall behind secondary mirror (took {commit_elapsed:?})"
-        );
-        // Primary config.json is already durably written while mirror is blocked.
-        let on_disk = smol::block_on(store.read_committed()).unwrap().unwrap();
-        assert_eq!(on_disk, env1);
-
-        // Wait until the background worker actually enters the blocked mirror hook.
-        assert!(
-            hook.wait_started(1, Duration::from_secs(2)),
-            "background mirror worker should have started writing mirror target"
-        );
-        let mirror_cfg = mirror_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME);
-        assert!(
-            !mirror_cfg.exists(),
-            "secondary mirror should still be blocked in hook"
-        );
-
-        // A second primary commit also completes immediately without waiting for
-        // the stalled mirror.
-        let env2 = make_committed_env(pool_guid, 2, "stall-v2", env1.blob_hash);
-        let t1 = Instant::now();
-        smol::block_on(store.commit(&env2)).unwrap();
-        assert!(
-            t1.elapsed() < Duration::from_secs(2),
-            "subsequent primary commit must also complete promptly"
-        );
-
-        // Unblock the mirror hook and drain cleanly.
-        hook.release_all();
-        assert!(store.drain_mirrors(Duration::from_secs(5)));
-
-        let mirrored = read_verified_config_file(&mirror_cfg).expect("mirror written after drain");
-        assert_eq!(mirrored, env2);
-        let report = store.last_mirror_report();
-        assert_eq!(report.configured, 1);
-        assert_eq!(report.reachable, 1);
-        assert!(report.failed.is_empty());
-    }
-
-    #[test]
-    fn offloaded_burst_commits_coalesce_to_latest_seqno() {
-        let tmp = TmpDir::new("offload_coalesce");
-        let pools_base = tmp.path.join("pools");
-        let mirror_dir = tmp.path.join("coalesce_mirror");
-        fs::create_dir_all(&mirror_dir).unwrap();
-
-        let pool_guid = guid(32);
-        let pool = OffloadPool::new(2).unwrap();
-        let hook = TestMirrorHook::new(Some(mirror_dir.clone()));
-
-        let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
-            .with_offload(pool)
-            .with_secondary_mirrors(vec![mirror_dir.clone()])
-            .with_test_mirror_hook(hook.clone());
-        let _release_guard = hook.release_guard();
-
-        // Commit seqno 1 and pause the background mirror worker mid-flight on seqno 1.
-        let env1 = make_committed_env(pool_guid, 1, "burst-1", Hash128::ZERO);
-        smol::block_on(store.commit(&env1)).unwrap();
-        assert!(
-            hook.wait_started(1, Duration::from_secs(2)),
-            "mirror worker must enter seqno 1 before firing burst"
-        );
-
-        // Fire a rapid burst of commits seqno 2..=10 while seqno 1 is still in flight.
-        let mut prev_hash = env1.blob_hash;
-        let mut latest = env1;
-        for seqno in 2..=10u64 {
-            let env = make_committed_env(pool_guid, seqno, &format!("burst-{seqno}"), prev_hash);
-            smol::block_on(store.commit(&env)).unwrap();
-            prev_hash = env.blob_hash;
-            latest = env;
-        }
-
-        // Release the gate and await async drain on a LocalExecutor.
-        hook.release_all();
-        let exe = std::rc::Rc::new(smol::LocalExecutor::new());
-        let drained = smol::block_on(exe.run(store.drain_mirrors_async(Duration::from_secs(5))));
-        assert!(drained, "async mirror drain must complete cleanly");
-
-        // Primary and secondary mirror must both settle on seqno 10.
-        let primary = smol::block_on(store.read_committed()).unwrap().unwrap();
-        assert_eq!(primary, latest);
-        let mirror_cfg = mirror_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME);
-        let mirrored = read_verified_config_file(&mirror_cfg).expect("coalesced mirror valid");
-        assert_eq!(mirrored, latest);
-
-        // Intermediate seqnos 2..=9 must have coalesced away so only [1, 10] wrote.
+        // Full 2PC lifecycle on offloaded store: tentative -> discard -> tentative -> commit.
+        let (tent_meta, _) = make_v2_parity_meta(pool_guid, "life-tent", 256 << 10);
+        let tent_env =
+            ConfigEnvelope::new(1, 1, CommitPhase::Tentative, Hash128::ZERO, tent_meta).unwrap();
+        smol::block_on(store.write_tentative(&tent_env)).unwrap();
         assert_eq!(
-            hook.recorded_seqnos(),
-            vec![1, 10],
-            "intermediate burst commits must coalesce to newest seqno"
+            smol::block_on(store.read_tentative()).unwrap().as_ref(),
+            Some(&tent_env)
         );
-        let report = store.last_mirror_report();
-        assert_eq!(report.configured, 1);
-        assert_eq!(report.reachable, 1);
-        assert!(report.failed.is_empty());
-    }
+        smol::block_on(store.discard_tentative()).unwrap();
+        assert!(smol::block_on(store.read_tentative()).unwrap().is_none());
 
-    #[test]
-    fn offloaded_unreachable_and_timed_out_mirrors_record_report_without_failing_commit() {
-        let tmp = TmpDir::new("offload_unreach");
-        let pools_base = tmp.path.join("pools");
-        let good_dir = tmp.path.join("good_mirror");
-        fs::create_dir_all(&good_dir).unwrap();
-        let missing_dir = tmp.path.join("missing_usb");
-        let missing_file = tmp.path.join("missing_mount/config.json");
-
-        let pool_guid = guid(33);
-        let pool = OffloadPool::new(2).unwrap();
-
-        // 1. Mix of 1 reachable + 2 unreachable mirrors: commit succeeds, report
-        //    captures both failures, and shared handle sees the exact report.
-        let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
-            .with_secondary_mirrors(vec![
-                good_dir.clone(),
-                missing_dir.clone(),
-                missing_file.clone(),
-            ])
-            .with_offload(pool.clone());
-        let report_handle = store.mirror_report_handle();
-
-        let env1 = make_committed_env(pool_guid, 1, "unreach-1", Hash128::ZERO);
+        let env1 = make_committed_env(pool_guid, 1, "parallel-v1", Hash128::ZERO);
+        smol::block_on(store.write_tentative(&tent_env)).unwrap();
         smol::block_on(store.commit(&env1)).unwrap();
-        assert!(store.drain_mirrors(Duration::from_secs(5)));
 
-        let report = store.last_mirror_report();
-        assert_eq!(report, *lock_unpoisoned(&report_handle));
-        assert_eq!(report.configured, 3);
-        assert_eq!(report.reachable, 1);
-        assert_eq!(report.failed.len(), 2);
-        assert_eq!(report.failed[0].0, missing_dir);
-        assert_eq!(report.failed[1].0, missing_file);
-        assert!(store.check_external_redundancy().is_none());
-
-        let good_copy =
-            read_verified_config_file(&good_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
-                .expect("reachable mirror updated");
-        assert_eq!(good_copy, env1);
-
-        // 2. All mirrors unreachable: primary commit still succeeds and
-        //    check_external_redundancy surfaces SingleConfigCopy from MirrorReport.
-        let mut all_bad = store.clone();
-        all_bad.set_secondary_mirrors(vec![missing_dir.clone(), missing_file.clone()]);
-        let env2 = make_committed_env(pool_guid, 2, "unreach-2", env1.blob_hash);
-        smol::block_on(all_bad.commit(&env2)).unwrap();
-        assert!(all_bad.drain_mirrors(Duration::from_secs(5)));
-
-        let bad_report = all_bad.last_mirror_report();
-        assert_eq!(bad_report.configured, 2);
-        assert_eq!(bad_report.reachable, 0);
-        assert_eq!(bad_report.failed.len(), 2);
-        let warn = all_bad
-            .check_external_redundancy()
-            .expect("expected SingleConfigCopy warning when all mirrors fail");
-        assert!(warn.contains("SingleConfigCopy"), "got: {warn}");
-
-        // 3. Stalled mirror hitting short mirror_ttl records timeout failure in
-        //    MirrorReport without failing primary commit.
-        let stalled_dir = tmp.path.join("timeout_mirror");
-        fs::create_dir_all(&stalled_dir).unwrap();
-        let hook = TestMirrorHook::new(Some(stalled_dir.clone()));
-        let ttl_store = PosixHostConfigStore::in_base_dir(&pools_base, guid(34))
-            .with_secondary_mirrors(vec![stalled_dir.clone()])
-            .with_mirror_ttl(Duration::from_millis(50))
-            .with_test_mirror_hook(hook.clone())
-            .with_offload(pool);
-        let _release_guard = hook.release_guard();
-
-        let env_ttl = make_committed_env(guid(34), 1, "ttl-1", Hash128::ZERO);
-        smol::block_on(ttl_store.commit(&env_ttl)).unwrap();
-        assert!(ttl_store.drain_mirrors(Duration::from_secs(5)));
-
-        let ttl_report = ttl_store.last_mirror_report();
-        assert_eq!(ttl_report.configured, 1);
-        assert_eq!(ttl_report.reachable, 0);
-        assert_eq!(ttl_report.failed.len(), 1);
-        assert_eq!(ttl_report.failed[0].0, stalled_dir);
-        assert!(
-            ttl_report.failed[0].1.contains("timed out"),
-            "expected timeout message, got: {}",
-            ttl_report.failed[0].1
+        // Both primary AND all secondary backup mirrors are durably updated
+        // inline before `commit()` returns (zero background drain needed).
+        assert!(!store.tentative_path().exists());
+        assert_eq!(
+            smol::block_on(store.read_committed()).unwrap().as_ref(),
+            Some(&env1)
         );
-
-        // Release blocked worker thread before pool drops.
-        hook.release_all();
-    }
-
-    #[test]
-    fn offloaded_2pc_lifecycle_drop_drain_and_primary_ttl_timeout() {
-        let tmp = TmpDir::new("offload_lifecycle");
-        let pools_base = tmp.path.join("pools");
-        let mirror_dir = tmp.path.join("drop_drain_mirror");
-        fs::create_dir_all(&mirror_dir).unwrap();
-
-        let pool_guid = guid(35);
-        let pool = OffloadPool::new(2).unwrap();
-
-        // Full 2PC roundtrip on offloaded store: write_tentative, read_tentative,
-        // discard_tentative, write_tentative, commit, read_committed, then Drop drains mirror.
-        let env1 = make_committed_env(pool_guid, 1, "life-1", Hash128::ZERO);
-        {
-            let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
-                .with_secondary_mirrors(vec![mirror_dir.clone()])
-                .with_offload(pool.clone());
-
-            let (tent_meta, _) = make_v2_parity_meta(pool_guid, "life-tent", 256 << 10);
-            let tent_env =
-                ConfigEnvelope::new(1, 1, CommitPhase::Tentative, Hash128::ZERO, tent_meta)
-                    .unwrap();
-            smol::block_on(store.write_tentative(&tent_env)).unwrap();
-            assert_eq!(
-                smol::block_on(store.read_tentative()).unwrap().as_ref(),
-                Some(&tent_env)
-            );
-            smol::block_on(store.discard_tentative()).unwrap();
-            assert!(smol::block_on(store.read_tentative()).unwrap().is_none());
-
-            smol::block_on(store.write_tentative(&tent_env)).unwrap();
-            smol::block_on(store.commit(&env1)).unwrap();
-            assert!(!store.tentative_path().exists());
-            assert_eq!(
-                smol::block_on(store.read_committed()).unwrap().as_ref(),
-                Some(&env1)
-            );
-            // Drop `store` without calling `drain_mirrors`: Drop performs bounded flush.
+        for dir in [&mirror_dir1, &mirror_dir2] {
+            let copy =
+                read_verified_config_file(&dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
+                    .expect("backup mirror updated synchronously on commit return");
+            assert_eq!(copy, env1);
         }
-
-        let mirrored =
-            read_verified_config_file(&mirror_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
-                .expect("Drop must flush pending mirror write cleanly");
-        assert_eq!(mirrored, env1);
+        let report = store.last_mirror_report();
+        assert_eq!(report.configured, 2);
+        assert_eq!(report.reachable, 2);
+        assert!(report.failed.is_empty());
 
         // Primary TTL expiry when all offload workers are saturated returns
         // transient ETIMEDOUT cleanly.
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let (started_tx, started_rx) = smol::channel::bounded::<()>(2);
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (started_tx, started_rx) = smol::channel::bounded::<()>(3);
         let exe = std::rc::Rc::new(smol::LocalExecutor::new());
 
         let store_ttl = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
@@ -2545,7 +2036,7 @@ mod tests {
 
         let err = smol::block_on(exe.run(async {
             let mut holders = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let p = pool.clone();
                 let rel = Arc::clone(&release);
                 let stx = started_tx.clone();
@@ -2562,8 +2053,9 @@ mod tests {
                         .await;
                 }));
             }
-            started_rx.recv().await.unwrap();
-            started_rx.recv().await.unwrap();
+            for _ in 0..3 {
+                started_rx.recv().await.unwrap();
+            }
 
             let res = store_ttl.read_committed().await;
 
@@ -2585,5 +2077,238 @@ mod tests {
                 transient: true,
             }
         );
+    }
+
+    #[test]
+    fn offloaded_unreachable_and_timed_out_mirrors_populate_report_synchronously() {
+        let tmp = TmpDir::new("offload_unreach");
+        let pools_base = tmp.path.join("pools");
+        let good_dir = tmp.path.join("good_mirror");
+        fs::create_dir_all(&good_dir).unwrap();
+        let missing_dir = tmp.path.join("missing_usb");
+        let missing_file = tmp.path.join("missing_mount/config.json");
+
+        let pool_guid = guid(33);
+        let pool = OffloadPool::new(2).unwrap();
+
+        // 1. Mix of 1 reachable + 2 unreachable mirrors: commit succeeds, report
+        //    is populated immediately on return, and shared handle matches.
+        let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
+            .with_secondary_mirrors(vec![
+                good_dir.clone(),
+                missing_dir.clone(),
+                missing_file.clone(),
+            ])
+            .with_offload(pool.clone());
+        let report_handle = store.mirror_report_handle();
+
+        let env1 = make_committed_env(pool_guid, 1, "unreach-1", Hash128::ZERO);
+        smol::block_on(store.commit(&env1)).unwrap();
+
+        let report = store.last_mirror_report();
+        assert_eq!(report, *lock_unpoisoned(&report_handle));
+        assert_eq!(report.configured, 3);
+        assert_eq!(report.reachable, 1);
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].0, missing_dir);
+        assert_eq!(report.failed[1].0, missing_file);
+        assert!(store.check_external_redundancy().is_none());
+
+        let good_copy =
+            read_verified_config_file(&good_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
+                .expect("reachable mirror updated");
+        assert_eq!(good_copy, env1);
+
+        // 2. All mirrors unreachable: primary commit still succeeds and
+        //    check_external_redundancy surfaces SingleConfigCopy immediately.
+        let mut all_bad = store.clone();
+        all_bad.set_secondary_mirrors(vec![missing_dir.clone(), missing_file.clone()]);
+        let env2 = make_committed_env(pool_guid, 2, "unreach-2", env1.blob_hash);
+        smol::block_on(all_bad.commit(&env2)).unwrap();
+
+        let bad_report = all_bad.last_mirror_report();
+        assert_eq!(bad_report.configured, 2);
+        assert_eq!(bad_report.reachable, 0);
+        assert_eq!(bad_report.failed.len(), 2);
+        let warn = all_bad
+            .check_external_redundancy()
+            .expect("expected SingleConfigCopy warning when all mirrors fail");
+        assert!(warn.contains("SingleConfigCopy"), "got: {warn}");
+
+        // 3. Stalled mirror hitting short mirror_ttl records timeout failure
+        //    synchronously on return without failing primary commit.
+        let stalled_dir = tmp.path.join("timeout_mirror");
+        fs::create_dir_all(&stalled_dir).unwrap();
+        let hook = TestMirrorHook::new(Some(stalled_dir.clone()));
+        let ttl_store = PosixHostConfigStore::in_base_dir(&pools_base, guid(34))
+            .with_secondary_mirrors(vec![stalled_dir.clone()])
+            .with_mirror_ttl(Duration::from_millis(50))
+            .with_test_mirror_hook(hook.clone())
+            .with_offload(pool);
+        let _release_guard = hook.release_guard();
+
+        let env_ttl = make_committed_env(guid(34), 1, "ttl-1", Hash128::ZERO);
+        smol::block_on(ttl_store.commit(&env_ttl)).unwrap();
+
+        let primary = smol::block_on(ttl_store.read_committed()).unwrap().unwrap();
+        assert_eq!(primary, env_ttl);
+        let ttl_report = ttl_store.last_mirror_report();
+        assert_eq!(ttl_report.configured, 1);
+        assert_eq!(ttl_report.reachable, 0);
+        assert_eq!(ttl_report.failed.len(), 1);
+        assert_eq!(ttl_report.failed[0].0, stalled_dir);
+        assert!(
+            ttl_report.failed[0].1.contains("timed out"),
+            "expected timeout message, got: {}",
+            ttl_report.failed[0].1
+        );
+
+        hook.release_all();
+        wait_until_idle(&ttl_store, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn offloaded_hung_target_skips_duplicates_preserves_primary_and_recovers() {
+        let tmp = TmpDir::new("offload_hung_recover");
+        let pools_base = tmp.path.join("pools");
+        let stalled_dir = tmp.path.join("stalled_mirror");
+        let good_dir = tmp.path.join("good_mirror");
+        fs::create_dir_all(&stalled_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+
+        let pool_guid = guid(35);
+        // 2-worker pool: 1 worker reserved for primary, 1 worker for mirrors.
+        let pool = OffloadPool::new(2).unwrap();
+        let hook = TestMirrorHook::new(Some(stalled_dir.clone()));
+        let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
+            .with_secondary_mirrors(vec![stalled_dir.clone(), good_dir.clone()])
+            .with_mirror_ttl(Duration::from_millis(200))
+            .with_test_mirror_hook(hook.clone())
+            .with_offload(pool);
+        let _release_guard = hook.release_guard();
+
+        // Commit 1: `stalled_dir` wedges worker 1 and hits `mirror_ttl`, while
+        // primary succeeds on worker 0 and `good_dir` cannot starve worker 0.
+        let env1 = make_committed_env(pool_guid, 1, "hung-v1", Hash128::ZERO);
+        smol::block_on(store.commit(&env1)).unwrap();
+        assert_eq!(
+            smol::block_on(store.read_committed()).unwrap().as_ref(),
+            Some(&env1)
+        );
+        assert_eq!(hook.started_count(), 1);
+        assert_eq!(store.active_mirror_count(), 1);
+        assert_eq!(store.stalled_mirror_worker_count(), 1);
+        let rep1 = store.last_mirror_report();
+        assert_eq!(rep1.configured, 2);
+        assert_eq!(rep1.reachable, 0);
+        assert_eq!(rep1.failed.len(), 2);
+
+        // Commit 2 while `stalled_dir` is STILL wedged: skips `stalled_dir` via
+        // `active_mirror_targets` and skips `good_dir` due to reserved primary
+        // headroom — completes without waiting for `mirror_ttl`, piling
+        // duplicate hung tasks, or starving the primary worker.
+        let env2 = make_committed_env(pool_guid, 2, "hung-v2", env1.blob_hash);
+        let t0 = Instant::now();
+        smol::block_on(store.commit(&env2)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "repeat commit while target wedged should skip immediately (took {elapsed:?})"
+        );
+        assert_eq!(
+            smol::block_on(store.read_committed()).unwrap().as_ref(),
+            Some(&env2)
+        );
+        assert_eq!(
+            hook.started_count(),
+            1,
+            "must not submit duplicate hung task for already-active target"
+        );
+        let rep2 = store.last_mirror_report();
+        assert_eq!(rep2.configured, 2);
+        assert_eq!(rep2.reachable, 0);
+        assert_eq!(rep2.failed.len(), 2);
+        assert!(
+            rep2.failed[0].1.contains("still in flight"),
+            "expected active-target skip message, got: {}",
+            rep2.failed[0].1
+        );
+        assert!(
+            rep2.failed[1].1.contains("capacity busy"),
+            "expected headroom skip message, got: {}",
+            rep2.failed[1].1
+        );
+
+        // Release wedged mirror worker and wait for lease cleanup.
+        hook.release_all();
+        wait_until_idle(&store, Duration::from_secs(2));
+
+        // Commit 3: both mirrors recover cleanly and MirrorReport clears failures.
+        // Use the default 5 s mirror TTL on a shared clone so parallel test fsync
+        // contention never causes a spurious timeout.
+        let recovered_store = store.clone().with_mirror_ttl(DEFAULT_MIRROR_TTL);
+        let env3 = make_committed_env(pool_guid, 3, "hung-v3", env2.blob_hash);
+        smol::block_on(recovered_store.commit(&env3)).unwrap();
+        let rep3 = store.last_mirror_report();
+        assert_eq!(rep3.configured, 2);
+        assert_eq!(rep3.reachable, 2, "unexpected failures: {:?}", rep3.failed);
+        assert!(rep3.failed.is_empty());
+        for dir in [&stalled_dir, &good_dir] {
+            let copy =
+                read_verified_config_file(&dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME))
+                    .expect("recovered mirror must hold latest env");
+            assert_eq!(copy, env3);
+        }
+    }
+
+    #[test]
+    fn offloaded_three_worker_pool_keeps_healthy_mirror_working_while_peer_stalls() {
+        let tmp = TmpDir::new("offload_3w");
+        let pools_base = tmp.path.join("pools");
+        let stalled_dir = tmp.path.join("stalled_mirror");
+        let good_dir = tmp.path.join("good_mirror");
+        fs::create_dir_all(&stalled_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+
+        let pool_guid = guid(36);
+        let pool = OffloadPool::new(3).unwrap();
+        let hook = TestMirrorHook::new(Some(stalled_dir.clone()));
+        let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid)
+            .with_secondary_mirrors(vec![stalled_dir.clone(), good_dir.clone()])
+            .with_mirror_ttl(Duration::from_millis(250))
+            .with_test_mirror_hook(hook.clone())
+            .with_offload(pool);
+        let _release_guard = hook.release_guard();
+
+        // Commit 1: primary (W0), stalled_dir (W1), good_dir (W2) run in parallel.
+        let env1 = make_committed_env(pool_guid, 1, "w3-v1", Hash128::ZERO);
+        smol::block_on(store.commit(&env1)).unwrap();
+        let rep1 = store.last_mirror_report();
+        assert_eq!(rep1.configured, 2);
+        assert_eq!(rep1.reachable, 1, "unexpected failures: {:?}", rep1.failed);
+        assert_eq!(rep1.failed.len(), 1);
+        assert_eq!(rep1.failed[0].0, stalled_dir);
+        assert_eq!(
+            read_verified_config_file(&good_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME)),
+            Some(env1.clone())
+        );
+
+        // Commit 2 while stalled_dir is still wedged: stalled_dir is skipped
+        // immediately, while good_dir still updates using remaining headroom.
+        let store2 = store.clone().with_mirror_ttl(DEFAULT_MIRROR_TTL);
+        let env2 = make_committed_env(pool_guid, 2, "w3-v2", env1.blob_hash);
+        smol::block_on(store2.commit(&env2)).unwrap();
+        let rep2 = store.last_mirror_report();
+        assert_eq!(rep2.configured, 2);
+        assert_eq!(rep2.reachable, 1, "unexpected failures: {:?}", rep2.failed);
+        assert_eq!(rep2.failed.len(), 1);
+        assert_eq!(rep2.failed[0].0, stalled_dir);
+        assert_eq!(
+            read_verified_config_file(&good_dir.join(pool_guid.to_hex()).join(CONFIG_FILENAME)),
+            Some(env2)
+        );
+
+        hook.release_all();
+        wait_until_idle(&store, Duration::from_secs(2));
     }
 }
