@@ -123,6 +123,9 @@ impl LoopDev {
         cmd.arg(backing);
         let raw = run_cmd_stdout(&mut cmd)?;
         ensure!(!raw.is_empty(), "losetup returned empty device path");
+        let _ = Command::new("udevadm")
+            .args(["settle", "--timeout=5"])
+            .status();
         Ok(Self {
             path: PathBuf::from(raw),
         })

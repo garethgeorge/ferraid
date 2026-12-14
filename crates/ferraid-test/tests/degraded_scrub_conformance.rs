@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_engine::datapath::ublk::array_target::ArrayHandle;
-use ferraid_test::array_rig::ArrayRig;
+use ferraid_test::array_rig::{ArrayRig, GPT_PAYLOAD_OFFSET};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
 
@@ -224,8 +224,10 @@ fn degraded_scrub_read_and_rebuild() {
     // Device-level rebuild proof: the replacement backing file now holds the
     // reconstructed marker — identical to the original d1 backing file's
     // pre-fail content over the marker region.
-    let orig = read_file_region(rig.data_backing(1), MARK_OFF, MARK_LEN).expect("read orig d1");
-    let rebuilt = read_file_region(&spare, MARK_OFF, MARK_LEN).expect("read spare");
+    let orig = read_file_region(rig.data_backing(1), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
+        .expect("read orig d1");
+    let rebuilt =
+        read_file_region(&spare, GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN).expect("read spare");
     assert_eq!(orig, mark, "original d1 backing must still hold the marker");
     assert_eq!(
         rebuilt, mark,
@@ -273,7 +275,8 @@ fn degraded_scrub_adopts_backing_corruption() {
             .write(true)
             .open(rig.data_backing(0))
             .expect("open d0 backing for corruption");
-        f.seek(SeekFrom::Start(MARK_OFF)).expect("seek");
+        f.seek(SeekFrom::Start(GPT_PAYLOAD_OFFSET + MARK_OFF))
+            .expect("seek");
         f.write_all(&garbage).expect("write garbage");
         f.sync_all().expect("sync corruption");
     }
@@ -315,8 +318,8 @@ fn degraded_scrub_adopts_backing_corruption() {
 
     // Device-level proof: the corruption REMAINS in the backing file (adopted,
     // not repaired in place).
-    let adopted =
-        read_file_region(rig.data_backing(0), MARK_OFF, MARK_LEN).expect("read d0 backing");
+    let adopted = read_file_region(rig.data_backing(0), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
+        .expect("read d0 backing");
     assert_eq!(
         adopted, garbage,
         "d0 backing file must still hold the corrupted (adopted) bytes"

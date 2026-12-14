@@ -608,12 +608,16 @@ fn array_replace_foreign_anchor_rejected() {
             .expect_err("replace with a foreign pool's member must be rejected");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("already carries a ferraid member anchor"),
+            msg.contains("contains an existing Ferraid member anchor"),
             "refusal must name the foreign anchor: {msg}"
         );
         assert!(
-            msg.contains("another pool"),
-            "refusal must say the disk belongs to another pool: {msg}"
+            msg.contains(&rig_b.array_guid.to_hex()[..12]),
+            "refusal must name the foreign pool's array GUID prefix: {msg}"
+        );
+        assert!(
+            msg.contains("refusing replacement target"),
+            "refusal must refuse the replacement target: {msg}"
         );
 
         // The daemon stays live; no rebuild started, no phantom outcome.
@@ -1019,8 +1023,12 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     // the same highest-seqno mirror merge discovery does — a plain per-disk
     // scan is unreliable here, since d1 was dropped from the config fan-out
     // before the fail/replace commits and still holds a stale doc.
-    let lp = ferraid_engine::storage::pool_admin::open_pool("rig", &rig.device_paths())
-        .expect("offline open of the crashed pool");
+    let lp = ferraid_engine::storage::pool_admin::open_pool_in(
+        "rig",
+        &rig.device_paths(),
+        Some(&rig.host_config_dir),
+    )
+    .expect("offline open of the crashed pool");
     assert!(
         lp.meta
             .replacements

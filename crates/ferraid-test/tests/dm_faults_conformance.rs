@@ -41,7 +41,9 @@ use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberState;
 use ferraid_engine::datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_engine::storage::pool_create;
-use ferraid_test::array_rig::{ArrayRig, RIG_REGION_SIZE, data_backing_len, parity_backing_len};
+use ferraid_test::array_rig::{
+    ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, data_backing_len, parity_backing_len,
+};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
 use rand::rngs::SmallRng;
@@ -294,7 +296,7 @@ fn dm_dust_silent_bad_sectors() {
     // Mark the marker's sectors bad on the dust target and enable failures, so
     // the next read of that region returns EIO from the underlying device.
     // Under MetadataMode::Gpt, Partition 1 begins at 1 MiB (sector 2048).
-    let block = ((1 << 20) + off) / 512; // 512-byte dust blocks
+    let block = (GPT_PAYLOAD_OFFSET + off) / 512; // 512-byte dust blocks
     for i in 0..(mark.len() as u64 / 512) {
         dust.message(&format!("addbadblock {}", block + i))
             .expect("dmsetup message addbadblock");
@@ -405,7 +407,8 @@ fn dm_fallback_random_corruption_scrub() {
     // Corrupt vdev1's backing file at each marker offset (silent: parity still
     // describes the original bytes, so those stripes are now inconsistent).
     for off in &offs {
-        corrupt_backing(rig.data_backing(1), *off, MARK_LEN).expect("corrupt backing");
+        corrupt_backing(rig.data_backing(1), GPT_PAYLOAD_OFFSET + *off, MARK_LEN)
+            .expect("corrupt backing");
     }
     let expected_garbage = garbage(MARK_LEN);
 
@@ -460,7 +463,8 @@ fn dm_fallback_random_corruption_scrub() {
     // not repaired in place).
     for off in &offs {
         assert_eq!(
-            read_file_region(rig.data_backing(1), *off, MARK_LEN).expect("read backing"),
+            read_file_region(rig.data_backing(1), GPT_PAYLOAD_OFFSET + *off, MARK_LEN)
+                .expect("read backing"),
             expected_garbage,
             "vdev1 backing at {off:#x} must still hold the corrupted (adopted) bytes"
         );

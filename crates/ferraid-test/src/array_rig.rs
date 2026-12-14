@@ -25,6 +25,10 @@ use ferraid_engine::storage::pool_create::{self, CreateOptions, DataInitMode};
 /// rig arrays small while still exercising multi-region intent tracking.
 pub const RIG_REGION_SIZE: u64 = 64 << 20;
 
+/// Start offset of GPT Partition 1 (payload) on symmetric `MetadataMode::Gpt`
+/// member disks formatted by [`ArrayRig`] (1 MiB alignment).
+pub const GPT_PAYLOAD_OFFSET: u64 = 1 << 20;
+
 /// Symmetric GPT overhead per member disk in `MetadataMode::Gpt`:
 /// 1 MiB primary GPT head alignment + 16 MiB Partition 2 (`FERRAID_META_TYPE_GUID`)
 /// + 1 MiB backup GPT tail alignment = 18 MiB.
