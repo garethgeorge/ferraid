@@ -826,6 +826,7 @@ pub fn cmd_disk_rename(
 pub fn cmd_disk_wipe(
     devices: &[PathBuf],
     confirm_pool: &str,
+    force: bool,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
@@ -834,10 +835,12 @@ pub fn cmd_disk_wipe(
     refuse_if_running(confirm_pool, &run_dir)?;
     let (guid, seqno, _) = lookup_host_pool_hint(confirm_pool, host_config_dir);
     // Match `derive_offline_plan`'s required confirmation token: if the pool is
-    // registered locally, confirm_pool satisfies it via either name or GUID.
+    // registered locally, `confirm_pool` satisfies it via either name or GUID
+    // without `--force`; for unregistered/foreign pools (`guid == None`),
+    // `derive_offline_plan` requires explicit `--force`.
     let confirm = ConfirmFlags {
         adopt: false,
-        force: true,
+        force,
         confirm_pool: guid
             .map(|g| g.to_hex())
             .or_else(|| Some(confirm_pool.to_string())),
@@ -1266,9 +1269,98 @@ mod tests {
             cmd_disk_wipe(
                 std::slice::from_ref(&p1),
                 "beta",
+                false,
                 Some(&run_dir),
                 Some(&host_dir),
                 json_yes,
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+    }
+
+    #[test]
+    fn disk_wipe_unregistered_pool_requires_explicit_force_flag() {
+        let dir = TmpDir::new("wipe_force");
+        let run_dir = dir.join("run");
+        let orig_host = dir.join("orig_var");
+        let empty_host = dir.join("empty_var");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&orig_host).unwrap();
+        std::fs::create_dir_all(&empty_host).unwrap();
+
+        let d0 = dir.join("d0.img");
+        let p0 = dir.join("p0.img");
+        make_disk(&d0, 20 << 20);
+        make_disk(&p0, 20 << 20);
+
+        let created = pool_create::format_pool_with_options(
+            "foreignpool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            64 << 10,
+            &pool_create::CreateOptions {
+                metadata_mode: MetadataMode::ParityMeta,
+                data_init: pool_create::DataInitMode::Fresh,
+                host_config_dir: Some(orig_host),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dry_args = PlanConfirmArgs {
+            dry_run: true,
+            yes: false,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+        let exec_args = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+        let guid_prefix = &created.array_guid.to_hex()[..8];
+
+        // 1. `--dry-run` works even without `--force`.
+        assert_eq!(
+            cmd_disk_wipe(
+                std::slice::from_ref(&p0),
+                guid_prefix,
+                false,
+                Some(&run_dir),
+                Some(&empty_host),
+                dry_args,
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+
+        // 2. Without `--force`, unregistered/foreign pool wipe MUST be rejected.
+        let err = cmd_disk_wipe(
+            std::slice::from_ref(&p0),
+            guid_prefix,
+            false,
+            Some(&run_dir),
+            Some(&empty_host),
+            exec_args,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--force"),
+            "expected --force confirmation error, got: {err:#}"
+        );
+
+        // 3. With explicit `--force`, wipe succeeds cleanly.
+        assert_eq!(
+            cmd_disk_wipe(
+                std::slice::from_ref(&p0),
+                guid_prefix,
+                true,
+                Some(&run_dir),
+                Some(&empty_host),
+                exec_args,
             )
             .unwrap(),
             EXIT_OK

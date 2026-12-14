@@ -713,6 +713,10 @@ pub enum DiskCommand {
         confirm_pool: String,
         #[arg(long)]
         dry_run: bool,
+        /// Required when wiping disks of an unregistered/foreign pool not in
+        /// the local host config store.
+        #[arg(long)]
+        force: bool,
         #[arg(short = 'y', long)]
         yes: bool,
         #[arg(long)]
@@ -1489,6 +1493,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 devices,
                 confirm_pool,
                 dry_run,
+                force,
                 yes,
                 json,
                 plain,
@@ -1496,6 +1501,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             } => crate::cli_offline::cmd_disk_wipe(
                 &devices,
                 &confirm_pool,
+                force,
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
                 PlanConfirmArgs {
@@ -1801,18 +1807,47 @@ mod tests {
             ])
             .is_ok()
         );
-        assert!(
-            Cli::try_parse_from([
-                "ferraid",
-                "disk",
-                "wipe",
-                "/dev/sdb",
-                "--confirm-pool",
-                "tank",
-                "--dry-run"
-            ])
-            .is_ok()
-        );
+        let wipe_default = Cli::try_parse_from([
+            "ferraid",
+            "disk",
+            "wipe",
+            "/dev/sdb",
+            "--confirm-pool",
+            "tank",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wipe_default.command,
+            Command::Disk {
+                action: DiskCommand::Wipe {
+                    force: false,
+                    dry_run: true,
+                    ..
+                }
+            }
+        ));
+        let wipe_force = Cli::try_parse_from([
+            "ferraid",
+            "disk",
+            "wipe",
+            "/dev/sdb",
+            "--confirm-pool",
+            "tank",
+            "--force",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wipe_force.command,
+            Command::Disk {
+                action: DiskCommand::Wipe {
+                    force: true,
+                    yes: true,
+                    ..
+                }
+            }
+        ));
         assert!(
             Cli::try_parse_from(["ferraid", "disk", "rebind", "tank", "d0", "/dev/sdx"]).is_ok()
         );

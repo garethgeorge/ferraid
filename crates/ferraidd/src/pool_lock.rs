@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_common::meta::Guid;
@@ -184,7 +185,7 @@ pub struct UblkRecoveryTable {
 }
 
 /// Atomically write `meta.json` (`0644`) via
-/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
 pub fn write_runtime_meta(path: &Path, meta: &RuntimeMeta) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(meta).context("serialize RuntimeMeta")?;
     bytes.push(b'\n');
@@ -210,7 +211,7 @@ pub fn remove_runtime_meta(path: &Path) -> Result<()> {
 }
 
 /// Atomically write `ublk.json` (`0600`) via
-/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
 pub fn write_ublk_table(path: &Path, table: &UblkRecoveryTable) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(table).context("serialize UblkRecoveryTable")?;
     bytes.push(b'\n');
@@ -248,7 +249,7 @@ pub struct BootStartHints {
 }
 
 /// Atomically write `start_opts.json` (`0600`) via
-/// `write(.tmp.<pid>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
 pub fn write_boot_start_hints(path: &Path, hints: &BootStartHints) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(hints).context("serialize BootStartHints")?;
     bytes.push(b'\n');
@@ -345,23 +346,63 @@ impl fmt::Display for PoolLockedError {
 
 impl std::error::Error for PoolLockedError {}
 
+/// Kernel device identity captured via `fstat(2)` / `stat(2)` for a member
+/// device or backing file, used to verify post-open identity across the
+/// `PoolLockGuard` -> `UringDev::open` `flock` handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberDevIdentity {
+    pub is_block: bool,
+    pub st_rdev: u64,
+    pub st_dev: u64,
+    pub st_ino: u64,
+}
+
+impl MemberDevIdentity {
+    /// True when `self` and `other` refer to the same underlying block device
+    /// (`st_rdev`) or regular file (`(st_dev, st_ino)`).
+    pub fn same_target(&self, other: &Self) -> bool {
+        if self.is_block || other.is_block {
+            self.is_block && other.is_block && self.st_rdev == other.st_rdev
+        } else {
+            self.st_dev == other.st_dev && self.st_ino == other.st_ino
+        }
+    }
+}
+
+/// Inspect the current underlying [`MemberDevIdentity`] of `path` by opening
+/// it read-only and calling `fstat(2)`.
+pub fn stat_dev_identity(path: &Path) -> io::Result<MemberDevIdentity> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    let st = fstat_fd(file.as_raw_fd())?;
+    Ok(MemberDevIdentity {
+        is_block: (st.st_mode & libc::S_IFMT) == libc::S_IFBLK,
+        st_rdev: st.st_rdev as u64,
+        st_dev: st.st_dev as u64,
+        st_ino: st.st_ino as u64,
+    })
+}
+
 struct PendingMemberLock {
     path: PathBuf,
     file: File,
-    is_block: bool,
-    st_rdev: u64,
-    st_dev: u64,
-    st_ino: u64,
+    identity: MemberDevIdentity,
 }
 
 impl PendingMemberLock {
     fn sort_key(&self) -> (bool, u64, u64, u64) {
-        (self.is_block, self.st_rdev, self.st_dev, self.st_ino)
+        (
+            self.identity.is_block,
+            self.identity.st_rdev,
+            self.identity.st_dev,
+            self.identity.st_ino,
+        )
     }
 
     fn same_target(&self, other: &Self) -> bool {
-        (self.is_block && other.is_block && self.st_rdev == other.st_rdev)
-            || (self.st_dev == other.st_dev && self.st_ino == other.st_ino)
+        self.identity.same_target(&other.identity)
     }
 }
 
@@ -376,6 +417,7 @@ pub struct PoolLockGuard {
     pool_lock_path: Option<PathBuf>,
     _pool_lock: Option<File>,
     member_paths: Vec<PathBuf>,
+    member_identities: Vec<(PathBuf, MemberDevIdentity)>,
     _member_locks: Vec<File>,
 }
 
@@ -473,10 +515,12 @@ impl PoolLockGuard {
             pending.push(PendingMemberLock {
                 path: path.clone(),
                 file,
-                is_block,
-                st_rdev: st.st_rdev as u64,
-                st_dev: st.st_dev as u64,
-                st_ino: st.st_ino as u64,
+                identity: MemberDevIdentity {
+                    is_block,
+                    st_rdev: st.st_rdev as u64,
+                    st_dev: st.st_dev as u64,
+                    st_ino: st.st_ino as u64,
+                },
             });
             for child_path in child_paths {
                 let child_file = match OpenOptions::new()
@@ -503,10 +547,12 @@ impl PoolLockGuard {
                 pending.push(PendingMemberLock {
                     path: child_path,
                     file: child_file,
-                    is_block: child_is_block,
-                    st_rdev: child_st.st_rdev as u64,
-                    st_dev: child_st.st_dev as u64,
-                    st_ino: child_st.st_ino as u64,
+                    identity: MemberDevIdentity {
+                        is_block: child_is_block,
+                        st_rdev: child_st.st_rdev as u64,
+                        st_dev: child_st.st_dev as u64,
+                        st_ino: child_st.st_ino as u64,
+                    },
                 });
             }
         }
@@ -516,10 +562,12 @@ impl PoolLockGuard {
 
         // 3. Acquire member locks in strictly ascending order; drop all on any contention.
         let mut locked_paths = Vec::with_capacity(pending.len());
+        let mut locked_identities = Vec::with_capacity(pending.len());
         let mut locked_files = Vec::with_capacity(pending.len());
         for entry in pending {
             match try_flock_ex_nb(&entry.file) {
                 Ok(()) => {
+                    locked_identities.push((entry.path.clone(), entry.identity));
                     locked_paths.push(entry.path);
                     locked_files.push(entry.file);
                 }
@@ -546,6 +594,7 @@ impl PoolLockGuard {
             pool_lock_path: acquired_pool_lock_path,
             _pool_lock: acquired_pool_lock,
             member_paths: locked_paths,
+            member_identities: locked_identities,
             _member_locks: locked_files,
         })
     }
@@ -563,6 +612,11 @@ impl PoolLockGuard {
     /// Deduplicated member paths currently locked, in acquisition order.
     pub fn locked_member_paths(&self) -> &[PathBuf] {
         &self.member_paths
+    }
+
+    /// Deduplicated `(path, fstat identity)` pairs captured on the locked fds.
+    pub fn locked_member_identities(&self) -> &[(PathBuf, MemberDevIdentity)] {
+        &self.member_identities
     }
 
     /// Number of unique member targets locked by this guard.
@@ -1035,7 +1089,9 @@ fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     ensure_dir_mode(parent, RUN_DIR_MODE)
         .with_context(|| format!("create parent dir {}", parent.display()))?;
 
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res: io::Result<()> = (|| {
         let mut file = OpenOptions::new()
@@ -1088,7 +1144,6 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixDatagram;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1686,5 +1741,55 @@ mod tests {
         .unwrap();
         assert_eq!(g_both.locked_member_count(), 3);
         g_both.release();
+    }
+
+    #[test]
+    fn concurrent_atomic_write_file_and_member_identity_checks() {
+        use std::sync::Arc;
+
+        let tmp = TmpDir::new("concurrent_write");
+        let target = Arc::new(tmp.path.join("ublk.json"));
+
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let p = Arc::clone(&target);
+            threads.push(std::thread::spawn(move || {
+                for iter in 0..25usize {
+                    let body = format!("{{\"t\":{t},\"i\":{iter}}}\n");
+                    atomic_write_file(&p, body.as_bytes(), UBLK_JSON_MODE).unwrap();
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let data = fs::read(&*target).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert!(v.get("t").is_some());
+        let mode = fs::metadata(&*target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, UBLK_JSON_MODE);
+
+        let leftover: Vec<String> = fs::read_dir(&tmp.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // MemberDevIdentity matches same file and rejects swapped inode.
+        let f1 = tmp.path.join("disk.img");
+        fs::write(&f1, b"v1").unwrap();
+        let guard = PoolLockGuard::acquire(None, std::slice::from_ref(&f1)).unwrap();
+        let ids = guard.locked_member_identities().to_vec();
+        assert_eq!(ids.len(), 1);
+        assert!(stat_dev_identity(&f1).unwrap().same_target(&ids[0].1));
+        guard.release();
+
+        // Replace `f1` via atomic rename from a distinct inode.
+        let f2 = tmp.path.join("disk_new.img");
+        fs::write(&f2, b"v2").unwrap();
+        fs::rename(&f2, &f1).unwrap();
+        assert!(!stat_dev_identity(&f1).unwrap().same_target(&ids[0].1));
     }
 }

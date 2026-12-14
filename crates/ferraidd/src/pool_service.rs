@@ -3,6 +3,7 @@
 //! exit-code classification (Design 02 §2.1–§2.5, §3.2, §7.2).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -48,11 +49,12 @@ use crate::pool_create::{
     self, CreateOptions, DataInitMode, resolve_mirror_on_data_path, try_read_gpt_any_lbs,
 };
 use crate::pool_lock::{
-    BootStartHints, DEFAULT_BY_FERRAID_DIR, POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError,
-    RuntimeMeta, admin_sock_path, consume_boot_start_hints, meta_json_path, pool_lock_path,
-    pool_run_dir, pool_sock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
-    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify,
-    sd_notify_ready, sd_notify_status, sd_notify_watchdog, start_opts_json_path, ublk_json_path,
+    BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity, NOTIFY_SOCKET_ENV,
+    POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta, admin_sock_path,
+    consume_boot_start_hints, meta_json_path, pool_lock_path, pool_run_dir, pool_sock_path,
+    read_ublk_table, remove_boot_start_hints, remove_pool_symlinks, remove_runtime_meta,
+    remove_ublk_table, resolve_run_dir, scan_runtime_pools, sd_notify, sd_notify_ready,
+    sd_notify_status, sd_notify_watchdog, start_opts_json_path, stat_dev_identity, ublk_json_path,
     validate_safe_name, write_boot_start_hints, write_runtime_meta, write_ublk_table,
 };
 
@@ -654,6 +656,134 @@ fn probe_devices_readonly(devices: &[PathBuf]) -> Option<(Guid, ArrayMeta)> {
     best.map(|(g, _, m)| (g, m))
 }
 
+/// Strictly read-only anchor/config probe for Ring-3 `PlanAction::DiskWipe`:
+/// returns `(seqno, Some(pool_guid), 0)` when every anchored target device
+/// belongs to a single pool, or `(0, None, 0)` if no ferraid anchors exist or
+/// multiple pools are mixed.
+fn probe_wipe_pool_context(
+    devices: &[String],
+    host_config_dir: Option<&Path>,
+) -> (u64, Option<Guid>, u64) {
+    let mut matched_guid: Option<Guid> = None;
+    let mut best_seqno: u64 = 0;
+
+    let mut record = |guid: Guid, seqno: u64| -> bool {
+        if let Some(prev) = matched_guid {
+            if prev != guid {
+                return false;
+            }
+        } else {
+            matched_guid = Some(guid);
+        }
+        best_seqno = best_seqno.max(seqno);
+        true
+    };
+
+    for raw in devices {
+        let Ok(canon) = std::fs::canonicalize(raw) else {
+            continue;
+        };
+        let Ok(file) = File::open(&canon) else {
+            continue;
+        };
+        let Ok(md) = file.metadata() else {
+            continue;
+        };
+        let is_block = md.file_type().is_block_device();
+        if !is_block && !md.file_type().is_file() {
+            continue;
+        }
+        let Ok(geo) = backing_geometry(&file) else {
+            continue;
+        };
+        let Ok(fdev) = FileDev::open(&canon, false) else {
+            continue;
+        };
+
+        // Direct anchor (v1 TailAll or v2 dedicated Partition 2).
+        if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev)) {
+            let seq = geometry_from_anchor(geo.size_bytes, &anchor)
+                .ok()
+                .and_then(|geom| {
+                    smol::block_on(read_best(&fdev, &geom, Some(&anchor.array_guid)))
+                        .ok()
+                        .flatten()
+                })
+                .map(|doc| doc.seqno)
+                .unwrap_or(0);
+            if !record(anchor.array_guid, seq) {
+                return (0, None, 0);
+            }
+            continue;
+        }
+
+        // Whole-disk GPT containing Partition 2.
+        let lbs = 1u64 << geo.logical_bs_shift;
+        if let Some(gpt) = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block) {
+            for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
+                let p2_start = p2.start_bytes(gpt.logical_bs);
+                let p2_len = p2.len_bytes(gpt.logical_bs);
+                if p2_start.saturating_add(p2_len) > fdev.len_bytes() {
+                    continue;
+                }
+                if let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
+                    && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
+                {
+                    let seq = geometry_from_anchor(p2_len, &anchor)
+                        .ok()
+                        .and_then(|geom| {
+                            smol::block_on(read_best(&win, &geom, Some(&anchor.array_guid)))
+                                .ok()
+                                .flatten()
+                        })
+                        .map(|doc| doc.seqno)
+                        .unwrap_or(0);
+                    if !record(anchor.array_guid, seq) {
+                        return (0, None, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(guid) = matched_guid else {
+        return (0, None, 0);
+    };
+    if best_seqno == 0 {
+        let host_base = host_pools_dir(host_config_dir);
+        if let Some((_, env)) = scan_host_configs(&host_base)
+            .into_iter()
+            .find(|(_, env)| env.meta.array_guid == guid)
+        {
+            best_seqno = env.seqno;
+        }
+    }
+    (best_seqno, Some(guid), 0)
+}
+
+/// Verify that every probed member path still resolves to the exact
+/// `(is_block, st_rdev, st_dev, st_ino)` captured under `member_probe`
+/// immediately before `coordinator::spawn_with_options`.
+fn verify_probed_member_identities(probed: &[(PathBuf, MemberDevIdentity)]) -> Result<()> {
+    for (path, expected) in probed {
+        let actual = stat_dev_identity(path).with_context(|| {
+            format!(
+                "post-open identity check failed for member path {}",
+                path.display()
+            )
+        })?;
+        ensure!(
+            actual.same_target(expected),
+            "member path {} changed device identity during lock handoff \
+             (before: {:?}, after: {:?})",
+            path.display(),
+            expected,
+            actual
+        );
+    }
+    Ok(())
+}
+
 fn match_pool_query_against_meta(query: &str, meta: &ArrayMeta) -> bool {
     if meta.array_name == query {
         return true;
@@ -768,6 +898,12 @@ fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
     }
 }
 
+/// Process-local lock serializing [`PoolIpcHandler::refresh_runtime_files`]
+/// across concurrent `smol::unblock` IPC worker threads so read-modify-write
+/// updates to `meta.json` and `ublk.json` never interleave or clobber a newer
+/// online rename with a stale snapshot.
+static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
+
 struct PoolIpcHandler {
     coord: CoordHandle,
     stop_requested: Arc<AtomicBool>,
@@ -796,12 +932,17 @@ impl PoolIpcHandler {
     /// member names) after any online `Execute` mutation so
     /// `ferraid internal udev-link` and discovery reflect online renames
     /// immediately.
+    ///
+    /// Serialized by [`RUNTIME_FILES_LOCK`] acquired BEFORE querying
+    /// `self.coord.status_info()` so concurrent online mutations always write
+    /// monotonically fresh `meta.json` and `ublk.json` contents.
     fn refresh_runtime_files(&self) {
+        let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(info) = self.coord.status_info() else {
             return;
         };
         {
-            let mut guard = self.runtime_meta.lock().unwrap();
+            let mut guard = self.runtime_meta.lock().unwrap_or_else(|e| e.into_inner());
             if guard.pool_name != info.status.array_name {
                 guard.pool_name = info.status.array_name.clone();
                 if let Err(e) = write_runtime_meta(&self.meta_path, &guard) {
@@ -964,9 +1105,19 @@ impl IpcHandler for PoolIpcHandler {
     }
 }
 
-/// Meaningful systemd watchdog thread (Design 02 §2.3): probes the coordinator
-/// mailbox (`CoordHandle::heartbeat`) every `interval` (~10 s) and sends
-/// `WATCHDOG=1` ONLY when the coordinator replies cleanly.
+/// Meaningful systemd watchdog thread (`ferraid-watchdog`, Design 02 §2.3).
+///
+/// Rather than blindly ticking, this thread wakes every `interval`
+/// (`$WATCHDOG_USEC / 3`, clamped to `100ms..=10s`), submits a lightweight
+/// `CoordMsg::Heartbeat` probe through the coordinator mailbox
+/// (`CoordHandle::heartbeat`), and sends `WATCHDOG=1` (`sd_notify_watchdog()`)
+/// ONLY when the coordinator replies cleanly within the probe timeout.
+///
+/// If the coordinator thread wedges or stops draining its mailbox, the probe
+/// fails and `WATCHDOG=1` is withheld so systemd delivers `SIGABRT` and
+/// triggers clean `UBLK_F_USER_RECOVERY` restart. Spawned only when systemd
+/// watchdog supervision is enabled (`NOTIFY_SOCKET` + `WATCHDOG_USEC > 0` +
+/// matching/unset `WATCHDOG_PID`).
 struct WatchdogGuard {
     stop: Arc<(Mutex<bool>, Condvar)>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -976,6 +1127,7 @@ impl WatchdogGuard {
     fn spawn(coord: CoordHandle, interval: Duration) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
+        let probe_timeout = interval.min(Duration::from_secs(5));
         let join = std::thread::Builder::new()
             .name("ferraid-watchdog".into())
             .spawn(move || {
@@ -991,7 +1143,7 @@ impl WatchdogGuard {
                             break;
                         }
                     }
-                    match coord.heartbeat(Duration::from_secs(5)) {
+                    match coord.heartbeat(probe_timeout) {
                         Ok(()) => {
                             if let Err(e) = sd_notify_watchdog() {
                                 log::warn!("sd_notify WATCHDOG=1 failed: {e:#}");
@@ -1032,17 +1184,49 @@ impl Drop for WatchdogGuard {
     }
 }
 
-/// Determine watchdog probe cadence from `$WATCHDOG_USEC` (`/ 3`, clamped to
-/// `1s..=10s`), defaulting to `10s`.
-fn watchdog_probe_interval() -> Duration {
-    if let Ok(raw) = std::env::var("WATCHDOG_USEC")
-        && let Ok(usec) = raw.trim().parse::<u64>()
-        && usec > 0
-    {
-        let third_ms = (usec / 3000).clamp(1_000, 10_000);
-        return Duration::from_millis(third_ms);
+/// Pure `sd_watchdog_enabled(3)` cadence resolver:
+/// returns `Some(interval)` (`WATCHDOG_USEC / 3`, clamped to `100ms..=10s`)
+/// ONLY when `$NOTIFY_SOCKET` is non-empty, `$WATCHDOG_USEC` parses to a
+/// positive microsecond value, and `$WATCHDOG_PID` (if set) matches
+/// `current_pid`. Returns `None` outside systemd watchdog supervision.
+fn watchdog_probe_interval_from(
+    notify_socket: Option<&OsStr>,
+    watchdog_usec: Option<&str>,
+    watchdog_pid: Option<&str>,
+    current_pid: u32,
+) -> Option<Duration> {
+    if !notify_socket.is_some_and(|s| !s.is_empty()) {
+        return None;
     }
-    Duration::from_secs(10)
+    if let Some(pid_raw) = watchdog_pid.map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            return None;
+        };
+        if pid != current_pid {
+            return None;
+        }
+    }
+    let usec = watchdog_usec?.trim().parse::<u64>().ok()?;
+    if usec == 0 {
+        return None;
+    }
+    let third_ms = (usec / 3000).clamp(100, 10_000);
+    Some(Duration::from_millis(third_ms))
+}
+
+/// Determine watchdog probe cadence from `$NOTIFY_SOCKET`, `$WATCHDOG_USEC`,
+/// and `$WATCHDOG_PID`. Returns `None` when systemd watchdog supervision is
+/// not configured for this process.
+fn watchdog_probe_interval() -> Option<Duration> {
+    let notify_socket = std::env::var_os(NOTIFY_SOCKET_ENV);
+    let watchdog_usec = std::env::var("WATCHDOG_USEC").ok();
+    let watchdog_pid = std::env::var("WATCHDOG_PID").ok();
+    watchdog_probe_interval_from(
+        notify_socket.as_deref(),
+        watchdog_usec.as_deref(),
+        watchdog_pid.as_deref(),
+        std::process::id(),
+    )
 }
 
 fn default_by_ferraid_dir(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -1228,11 +1412,22 @@ impl PoolService {
 
         // 3. Acquire `PoolLockGuard` (`pool.lock` + sorted member fds by
         //    ascending `st_rdev`) BEFORE opening/modifying disks (`EWOULDBLOCK`
-        //    -> exit 3). We keep `pool.lock` held continuously across the
-        //    entire worker lifetime and release only the member probe guard
-        //    right before `coordinator::spawn_with_options`, which immediately
-        //    re-acquires and holds `flock(LOCK_EX | LOCK_NB)` on every member
-        //    fd via `UringDev::open`.
+        //    -> exit 3).
+        //
+        //    Lock handoff contract: Linux BSD `flock(2)` is scoped to each open
+        //    file description (not PID), and `UringDev::open` inside
+        //    `coordinator::spawn_with_options` opens fresh fds and takes
+        //    `flock(LOCK_EX | LOCK_NB)`. Holding `member_probe` across
+        //    `spawn_with_options` would therefore self-contend (`EWOULDBLOCK`).
+        //    Instead we:
+        //    (a) hold `pool.lock` continuously across the entire worker lifetime;
+        //    (b) snapshot each member's `(is_block, st_rdev, st_dev, st_ino)`
+        //        from `member_probe`'s locked fds before releasing `member_probe`;
+        //    (c) let `UringDev::open` immediately take long-lived exclusive
+        //        `flock`s on the opened member fds; and
+        //    (d) immediately post-open verify `boot.meta.array_guid == known_guid`,
+        //        non-foreign locality, safe names, NonraidPq gate, and unchanged
+        //        member device identities before serving or writing runtime state.
         let mut pool_lock_guard: Option<PoolLockGuard> = if let Some(guid) = known_guid {
             let lock_path = pool_lock_path(&run_dir, guid);
             let pool_lock = PoolLockGuard::acquire(Some(&lock_path), &[]).map_err(|e| {
@@ -1273,7 +1468,7 @@ impl PoolService {
             .into());
         }
 
-        if !devices.is_empty() {
+        let probed_identities: Vec<(PathBuf, MemberDevIdentity)> = if !devices.is_empty() {
             let member_probe = PoolLockGuard::acquire(None, &devices).map_err(|e| {
                 if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
                     anyhow::Error::new(CliExitError::conflict(
@@ -1286,10 +1481,14 @@ impl PoolService {
                     e
                 }
             })?;
-            // Release member probe fds right before `UringDev::open` acquires
-            // its own long-lived exclusive flocks inside the coordinator.
+            let ids = member_probe.locked_member_identities().to_vec();
+            // Must drop before `UringDev::open` takes its own exclusive `flock`s
+            // (see lock handoff contract above).
             drop(member_probe);
-        }
+            ids
+        } else {
+            Vec::new()
+        };
 
         let extra_config_mirrors: Vec<PathBuf> = match (&cfg.config_mirror_on_data, &matched_host) {
             (Some(target), Some(env)) => {
@@ -1328,7 +1527,57 @@ impl PoolService {
 
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
-        let boot = coordinator::spawn_with_options(devices, start_opts)?;
+        let boot = coordinator::spawn_with_options(devices, start_opts).map_err(|e| {
+            let msg = format!("{e:#}");
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("locked by another running ferraid")
+                || lower.contains("flock contention")
+            {
+                anyhow::Error::new(CliExitError::conflict(
+                    msg,
+                    Some(ConflictReason::PoolLocked { holder_pid: None }),
+                ))
+            } else {
+                e
+            }
+        })?;
+        // Post-open verification under `pool.lock` + `UringDev` exclusive `flock`s:
+        // reject any identity swap, GUID drift, or foreign-pool substitution across
+        // the `member_probe` -> `UringDev::open` handoff window.
+        if let Some(expected_guid) = known_guid
+            && boot.meta.array_guid != expected_guid
+        {
+            let got = boot.meta.array_guid;
+            abort_boot(boot);
+            bail!(
+                "assembled pool GUID {} does not match pre-locked pool GUID {}; \
+                 aborting after device change during lock handoff",
+                &got.to_hex()[..12],
+                &expected_guid.to_hex()[..12]
+            );
+        }
+        if let Err(e) = verify_probed_member_identities(&probed_identities) {
+            abort_boot(boot);
+            return Err(e);
+        }
+        if boot.meta.metadata_mode != MetadataMode::TailAll
+            && classify_pool_locality(boot.meta.array_guid, &host_base) == PoolLocality::Foreign
+        {
+            let g = boot.meta.array_guid;
+            let name = boot.meta.array_name.clone();
+            abort_boot(boot);
+            return Err(CliExitError::conflict(
+                format!(
+                    "pool '{}' ({}) is a foreign pool (not imported on this host); \
+                     run `ferraid pool import {}` first",
+                    name,
+                    &g.to_hex()[..12],
+                    name
+                ),
+                Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
+            )
+            .into());
+        }
         if !match_pool_query_against_meta(&query, &boot.meta) {
             let found = boot.meta.array_name.clone();
             abort_boot(boot);
@@ -1443,8 +1692,14 @@ impl PoolService {
             }
         };
 
-        // 6. Start coordinator-probing systemd watchdog thread (`CoordMsg::Heartbeat`).
-        let watchdog = WatchdogGuard::spawn(boot.handle.clone(), watchdog_probe_interval());
+        // 6. Start the coordinator-probing systemd watchdog thread
+        //    (`ferraid-watchdog`) ONLY when systemd watchdog supervision is
+        //    configured (`$NOTIFY_SOCKET` + `$WATCHDOG_USEC > 0`, honoring
+        //    `$WATCHDOG_PID`). It issues `CoordMsg::Heartbeat` every
+        //    `WATCHDOG_USEC / 3` and emits `WATCHDOG=1` via `sd_notify_watchdog`
+        //    strictly when the coordinator replies cleanly.
+        let mut watchdog = watchdog_probe_interval()
+            .map(|interval| WatchdogGuard::spawn(boot.handle.clone(), interval));
         let _ = sd_notify_status(&format!("recovering pool '{array_name}'"));
 
         println!("control socket: {}", sock_path.display());
@@ -1479,7 +1734,9 @@ impl PoolService {
                 Some(Ok(outcome)) => break outcome,
                 Some(Err(e)) => {
                     stopping.store(true, Ordering::Release);
-                    watchdog.stop();
+                    if let Some(w) = watchdog.take() {
+                        w.stop();
+                    }
                     abort_boot(boot);
                     let _ = server.shutdown();
                     let _ = remove_runtime_meta(&meta_path);
@@ -1494,7 +1751,9 @@ impl PoolService {
                         println!("stopping during recovery...");
                         let _ = sd_notify("STOPPING=1");
                         stopping.store(true, Ordering::Release);
-                        watchdog.stop();
+                        if let Some(w) = watchdog.take() {
+                            w.stop();
+                        }
                         PoolIpcHandler::broadcast_stop_frame(
                             &stop_streams,
                             StreamFrame::StopPhase {
@@ -1560,7 +1819,9 @@ impl PoolService {
             Ok(h) => h,
             Err(e) => {
                 stopping.store(true, Ordering::Release);
-                watchdog.stop();
+                if let Some(w) = watchdog.take() {
+                    w.stop();
+                }
                 let _ = server.shutdown();
                 let _ = remove_runtime_meta(&meta_path);
                 drop(pool_lock_guard);
@@ -1626,7 +1887,9 @@ impl PoolService {
         println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
         let _ = sd_notify("STOPPING=1");
         stopping.store(true, Ordering::Release);
-        watchdog.stop();
+        if let Some(w) = watchdog.take() {
+            w.stop();
+        }
 
         // 11. Graceful phased teardown: keep `pool.sock` open until
         //     `ArrayHandle::stop_with_phases()` finishes draining ublk,
@@ -2007,6 +2270,12 @@ impl AdminHelperHandler {
     }
 
     fn resolve_plan_context(&self, action: &PlanAction) -> (u64, Option<Guid>, u64) {
+        if let PlanAction::DiskWipe { devices } = action {
+            // Probe target device anchors read-only so `derive_offline_plan`
+            // binds `required_confirmations.confirm_pool` to the real owning
+            // pool GUID (matching `execute_offline_action` and `ferraid-web`).
+            return probe_wipe_pool_context(devices, self.host_config_dir.as_deref());
+        }
         let pool_ref = match action {
             PlanAction::PoolImport { pool_or_guid, .. } => Some(pool_or_guid.as_str()),
             PlanAction::PoolRecover { pool }
@@ -2043,6 +2312,51 @@ impl AdminHelperHandler {
         } else {
             (0, None, 0)
         }
+    }
+
+    /// Refuse offline Ring-3 mutations if `pool` is currently running, acquire
+    /// `pool.lock` when the pool GUID is known, and resolve member paths when
+    /// an explicit `scan_dir` is configured.
+    fn guard_stopped_pool(
+        &self,
+        pool: &str,
+    ) -> Result<(Option<PoolLockGuard>, Vec<PathBuf>), Box<RpcResponse>> {
+        if pool_admin::pool_daemon_running_in(pool, &self.run_dir, &[]).is_some() {
+            return Err(Box::new(RpcResponse::Conflict(
+                ConflictReason::PoolLocked { holder_pid: None },
+            )));
+        }
+        let pools = discover_all_pools(
+            &self.run_dir,
+            self.host_config_dir.as_deref(),
+            self.scan_dir.as_deref(),
+            true,
+        )
+        .unwrap_or_default();
+        let Ok(found) = match_pool_in_list(&pools, Some(pool), false) else {
+            return Ok((None, Vec::new()));
+        };
+        if found.is_live {
+            return Err(Box::new(RpcResponse::Conflict(
+                ConflictReason::PoolLocked {
+                    holder_pid: found.runtime_meta.as_ref().map(|m| m.pid),
+                },
+            )));
+        }
+        let lock_path = pool_lock_path(&self.run_dir, found.pool_guid);
+        let lock = PoolLockGuard::acquire(Some(&lock_path), &[])
+            .map_err(|e| Box::new(map_offline_err(e)))?;
+        let member_paths = if self.scan_dir.is_some()
+            && found
+                .meta
+                .as_ref()
+                .is_none_or(|m| m.metadata_mode != MetadataMode::OffArray)
+        {
+            found.member_paths.values().map(PathBuf::from).collect()
+        } else {
+            Vec::new()
+        };
+        Ok((Some(lock), member_paths))
     }
 
     fn execute_offline_action(&self, action: PlanAction, confirm: ConfirmFlags) -> RpcResponse {
@@ -2089,8 +2403,15 @@ impl AdminHelperHandler {
                 Err(e) => map_offline_err(e),
             },
             PlanAction::PoolRecover { pool } => {
-                match pool_admin::recover_pool_offline(&pool, &[], self.host_config_dir.as_deref())
-                {
+                let (_lock, members) = match self.guard_stopped_pool(&pool) {
+                    Ok(g) => g,
+                    Err(resp) => return *resp,
+                };
+                match pool_admin::recover_pool_offline(
+                    &pool,
+                    &members,
+                    self.host_config_dir.as_deref(),
+                ) {
                     Ok(_) => RpcResponse::Ok,
                     Err(e) => map_offline_err(e),
                 }
@@ -2107,6 +2428,10 @@ impl AdminHelperHandler {
                             .into(),
                     };
                 }
+                let (_lock, members) = match self.guard_stopped_pool(&pool) {
+                    Ok(g) => g,
+                    Err(resp) => return *resp,
+                };
                 let data: Vec<PathBuf> = devices.into_iter().map(PathBuf::from).collect();
                 let opts = AddOptions {
                     data_init: if confirm.adopt {
@@ -2118,17 +2443,21 @@ impl AdminHelperHandler {
                     host_config_dir: self.host_config_dir.clone(),
                     meta_dir: None,
                 };
-                match pool_admin::add_data_disks_with_options(&pool, &[], &data, &opts) {
+                match pool_admin::add_data_disks_with_options(&pool, &members, &data, &opts) {
                     Ok(_) => RpcResponse::Ok,
                     Err(e) => map_offline_err(e),
                 }
             }
             PlanAction::DiskRemove { pool, disk, wipe } => {
+                let (_lock, members) = match self.guard_stopped_pool(&pool) {
+                    Ok(g) => g,
+                    Err(resp) => return *resp,
+                };
                 let opts = RemoveOptions {
                     host_config_dir: self.host_config_dir.clone(),
                     meta_dir: None,
                 };
-                match pool_admin::remove_disk_with_wipe(&pool, &[], &disk, wipe, &opts) {
+                match pool_admin::remove_disk_with_wipe(&pool, &members, &disk, wipe, &opts) {
                     Ok(_) => RpcResponse::Ok,
                     Err(e) => map_offline_err(e),
                 }
@@ -2137,7 +2466,9 @@ impl AdminHelperHandler {
                 let Some(ref confirm_pool) = confirm.confirm_pool else {
                     return RpcResponse::Error {
                         code: RpcErrorCode::InvalidRequest,
-                        message: "disk wipe requires confirm_pool".into(),
+                        message:
+                            "confirmation required: pass --confirm-pool <pool-or-guid> for disk wipe"
+                                .into(),
                     };
                 };
                 let paths: Vec<PathBuf> = devices.into_iter().map(PathBuf::from).collect();
@@ -2152,10 +2483,14 @@ impl AdminHelperHandler {
                 }
             }
             PlanAction::DiskRebind { pool, disk, dev } => {
+                let (_lock, members) = match self.guard_stopped_pool(&pool) {
+                    Ok(g) => g,
+                    Err(resp) => return *resp,
+                };
                 let maps = vec![(disk, PathBuf::from(dev))];
                 match pool_admin::rebind_disks_with_devices(
                     &pool,
-                    &[],
+                    &members,
                     &maps,
                     self.host_config_dir.as_deref(),
                     confirm.force,
@@ -3228,7 +3563,7 @@ mod tests {
             0,
         );
 
-        let handler = PoolIpcHandler {
+        let handler = Arc::new(PoolIpcHandler {
             coord: boot.handle.clone(),
             stop_requested: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -3237,7 +3572,7 @@ mod tests {
             meta_path,
             ublk_path: ublk_path.clone(),
             runtime_meta: Arc::new(Mutex::new(rmeta)),
-        };
+        });
         let admin_peer = PeerAuth {
             pid: std::process::id() as i32,
             uid: 0,
@@ -3284,8 +3619,212 @@ mod tests {
         );
         assert_eq!(created.array_guid, guid);
 
+        // 3. Concurrent `refresh_runtime_files` calls stay serialized and consistent.
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let h = Arc::clone(&handler);
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    h.refresh_runtime_files();
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let after_concurrent = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(after_concurrent.devices[0].name, "media0");
+
         boot.handle.settle().unwrap();
         boot.handle.shutdown();
         boot.join.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn watchdog_probe_interval_requires_systemd_watchdog_env() {
+        let sock = Some(OsStr::new("/run/systemd/notify"));
+        // Missing NOTIFY_SOCKET -> disabled.
+        assert_eq!(
+            watchdog_probe_interval_from(None, Some("30000000"), None, 100),
+            None
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(Some(OsStr::new("")), Some("30000000"), None, 100),
+            None
+        );
+        // Missing / zero / invalid WATCHDOG_USEC -> disabled.
+        assert_eq!(watchdog_probe_interval_from(sock, None, None, 100), None);
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("0"), None, 100),
+            None
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("notanumber"), None, 100),
+            None
+        );
+        // Mismatched or invalid WATCHDOG_PID -> disabled.
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("30000000"), Some("999"), 100),
+            None
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("30000000"), Some("abc"), 100),
+            None
+        );
+        // Valid env -> WATCHDOG_USEC / 3 clamped to 100ms..=10s.
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("30000000"), None, 100),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("9000000"), Some("100"), 100),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("120000000"), Some("100"), 100),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            watchdog_probe_interval_from(sock, Some("900000"), Some("100"), 100),
+            Some(Duration::from_millis(300))
+        );
+    }
+
+    #[test]
+    fn verify_probed_member_identities_detects_swapped_device() {
+        let dir = TmpDir::new("member_id_check");
+        let p = dir.path().join("d0.img");
+        std::fs::write(&p, b"orig").unwrap();
+
+        let guard = PoolLockGuard::acquire(None, std::slice::from_ref(&p)).unwrap();
+        let ids = guard.locked_member_identities().to_vec();
+        guard.release();
+
+        // Unchanged path passes.
+        verify_probed_member_identities(&ids).unwrap();
+
+        // Atomic swap to a different inode is detected and rejected.
+        let p_new = dir.path().join("d0_swap.img");
+        std::fs::write(&p_new, b"swapped").unwrap();
+        std::fs::rename(&p_new, &p).unwrap();
+        let err = verify_probed_member_identities(&ids).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed device identity"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn admin_helper_disk_wipe_plan_and_execute_end_to_end() {
+        let dir = TmpDir::new("admin_wipe_e2e");
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&d0, &p0] {
+            let f = File::create(p).unwrap();
+            f.set_len(20 << 20).unwrap();
+        }
+        let created = pool_create::format_pool_with_options(
+            "wipepool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            64 << 10,
+            &CreateOptions {
+                metadata_mode: MetadataMode::ParityMeta,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let handler = AdminHelperHandler {
+            run_dir,
+            host_config_dir: Some(host_dir),
+            scan_dir: None,
+            plan_cache: Arc::new(Mutex::new(PlanCache::new())),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+        let admin_peer = PeerAuth {
+            pid: std::process::id() as i32,
+            uid: 0,
+            gid: 0,
+            role: PeerRole::Admin,
+        };
+
+        // 1. Plan resolves owning pool GUID from p0's anchor and demands confirm_pool.
+        let plan = match handler.handle(
+            admin_peer,
+            RpcRequest::Plan {
+                action: PlanAction::DiskWipe {
+                    devices: vec![p0.display().to_string()],
+                },
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Plan(p)) => p,
+            HandlerAction::Reply(other) => panic!("expected Plan reply, got {other:?}"),
+            _ => panic!("expected Reply action"),
+        };
+        assert_eq!(
+            plan.required_confirmations.confirm_pool.as_deref(),
+            Some(created.array_guid.to_hex().as_str())
+        );
+        assert!(!plan.required_confirmations.force);
+
+        // 2. Execute without confirm_pool is rejected with confirmation error.
+        match handler.handle(
+            admin_peer,
+            RpcRequest::Execute {
+                plan_token: plan.plan_token.clone(),
+                confirm: ConfirmFlags::default(),
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Error {
+                code: RpcErrorCode::InvalidRequest,
+                message,
+            }) => {
+                assert!(
+                    message.contains("--confirm-pool"),
+                    "expected --confirm-pool message, got: {message}"
+                );
+            }
+            HandlerAction::Reply(other) => {
+                panic!("expected InvalidRequest confirmation error, got {other:?}")
+            }
+            _ => panic!("expected Reply action"),
+        }
+
+        // 3. Plan + Execute with matching confirm_pool succeeds cleanly and wipes p0.
+        let plan2 = match handler.handle(
+            admin_peer,
+            RpcRequest::Plan {
+                action: PlanAction::DiskWipe {
+                    devices: vec![p0.display().to_string()],
+                },
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Plan(p)) => p,
+            HandlerAction::Reply(other) => panic!("expected Plan reply, got {other:?}"),
+            _ => panic!("expected Reply action"),
+        };
+        assert!(matches!(
+            handler.handle(
+                admin_peer,
+                RpcRequest::Execute {
+                    plan_token: plan2.plan_token,
+                    confirm: ConfirmFlags {
+                        confirm_pool: Some(created.array_guid.to_hex()),
+                        ..Default::default()
+                    },
+                },
+            ),
+            HandlerAction::Reply(RpcResponse::Ok)
+        ));
     }
 }

@@ -16,6 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -33,18 +34,15 @@ pub const FERRAID_MON_GROUP: &str = "ferraid-mon";
 
 /// Committed `ConfigEnvelope` filename inside a pool directory.
 pub const CONFIG_FILENAME: &str = "config.json";
-const CONFIG_TMP_FILENAME: &str = "config.tmp";
 
 /// Phase-1 tentative `ConfigEnvelope` filename inside a pool directory.
 pub const TENTATIVE_FILENAME: &str = "config.tentative.json";
-const TENTATIVE_TMP_FILENAME: &str = "config.tentative.tmp";
 
 /// Host-local secondary mirror target list inside a pool directory.
 pub const MIRRORS_CONF_FILENAME: &str = "mirrors.conf";
 
 /// Durable clean-shutdown state file for `OffArray --clean-flag-only` mode.
 pub const CLEAN_STATE_FILENAME: &str = "clean_state.json";
-const CLEAN_STATE_TMP_FILENAME: &str = "clean_state.tmp";
 
 /// Optional pointer file inside `<pool_dir>` naming an operator-configured
 /// `--meta-dir` for `OffArray` intent logs / `clean_state.json`.
@@ -56,6 +54,9 @@ pub const FERRAID_VAR_DIR_ENV: &str = "FERRAID_VAR_DIR";
 
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
+
+/// Maximum scratch buffer size for `getgrnam_r` `ERANGE` retries (1 MiB).
+const MAX_GETGRNAM_BUF: usize = 1 << 20;
 
 /// Durable clean-shutdown flag persisted in `clean_state.json` for
 /// `MetadataMode::OffArray` pools running with `--clean-flag-only`
@@ -309,13 +310,7 @@ impl HostConfigStore for PosixHostConfigStore {
         }
         ensure_dir_mode(&self.pool_dir, DIR_MODE).map_err(map_io_err)?;
         let bytes = serialize_envelope_pretty(env)?;
-        atomic_write_in_dir(
-            &self.pool_dir,
-            TENTATIVE_TMP_FILENAME,
-            TENTATIVE_FILENAME,
-            &bytes,
-        )
-        .map_err(map_io_err)
+        atomic_write_in_dir(&self.pool_dir, TENTATIVE_FILENAME, &bytes).map_err(map_io_err)
     }
 
     async fn commit(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
@@ -324,8 +319,7 @@ impl HostConfigStore for PosixHostConfigStore {
         }
         ensure_dir_mode(&self.pool_dir, DIR_MODE).map_err(map_io_err)?;
         let bytes = serialize_envelope_pretty(env)?;
-        atomic_write_in_dir(&self.pool_dir, CONFIG_TMP_FILENAME, CONFIG_FILENAME, &bytes)
-            .map_err(map_io_err)?;
+        atomic_write_in_dir(&self.pool_dir, CONFIG_FILENAME, &bytes).map_err(map_io_err)?;
 
         // Remove staged tentative file (ignore ENOENT) and durably sync directory.
         let tent = self.tentative_path();
@@ -454,13 +448,8 @@ pub fn write_clean_state(meta_dir: &Path, state: &CleanState) -> Result<()> {
         .with_context(|| format!("create meta dir {}", meta_dir.display()))?;
     let mut bytes = serde_json::to_vec_pretty(state).context("serialize clean_state.json")?;
     bytes.push(b'\n');
-    atomic_write_in_dir(
-        meta_dir,
-        CLEAN_STATE_TMP_FILENAME,
-        CLEAN_STATE_FILENAME,
-        &bytes,
-    )
-    .with_context(|| format!("write {}", meta_dir.join(CLEAN_STATE_FILENAME).display()))
+    atomic_write_in_dir(meta_dir, CLEAN_STATE_FILENAME, &bytes)
+        .with_context(|| format!("write {}", meta_dir.join(CLEAN_STATE_FILENAME).display()))
 }
 
 /// Atomically persist `CleanState { seqno, clean: false }` before serving
@@ -581,13 +570,8 @@ pub fn write_mirrors_conf(pool_dir: &Path, mirrors: &[PathBuf]) -> Result<()> {
         buf.push_str(trimmed);
         buf.push('\n');
     }
-    atomic_write_in_dir(
-        pool_dir,
-        "mirrors.conf.tmp",
-        MIRRORS_CONF_FILENAME,
-        buf.as_bytes(),
-    )
-    .with_context(|| format!("write {}", pool_dir.join(MIRRORS_CONF_FILENAME).display()))
+    atomic_write_in_dir(pool_dir, MIRRORS_CONF_FILENAME, buf.as_bytes())
+        .with_context(|| format!("write {}", pool_dir.join(MIRRORS_CONF_FILENAME).display()))
 }
 
 // ---- Low-level POSIX durability & verification helpers -------------------
@@ -717,35 +701,44 @@ fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn atomic_write_in_dir(
-    dir: &Path,
-    tmp_name: &str,
-    final_name: &str,
-    bytes: &[u8],
-) -> io::Result<()> {
-    let tmp_path = dir.join(tmp_name);
+fn atomic_write_in_dir(dir: &Path, final_name: &str, bytes: &[u8]) -> io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{final_name}.tmp.{}.{seq}", std::process::id()));
     let final_path = dir.join(final_name);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(FILE_MODE)
-        .open(&tmp_path)?;
+    let write_res: io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&tmp_path)?;
 
-    let fd = file.as_raw_fd();
-    // Explicit fchmod overrides any restrictive process umask.
-    // Safety: valid open fd.
-    if unsafe { libc::fchmod(fd, FILE_MODE as libc::mode_t) } != 0 {
-        return Err(io::Error::last_os_error());
+        let fd = file.as_raw_fd();
+        // Explicit fchmod overrides any restrictive process umask.
+        // Safety: valid open fd.
+        if unsafe { libc::fchmod(fd, FILE_MODE as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        try_fchown_mon_group(fd);
+
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    try_fchown_mon_group(fd);
 
-    file.write_all(bytes)?;
-    file.sync_data()?;
-    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
-    fs::rename(&tmp_path, &final_path)?;
     fsync_dir(dir)?;
     Ok(())
 }
@@ -762,7 +755,7 @@ fn write_secondary_mirror(target: &Path, pool_hex: &str, bytes: &[u8]) -> Result
         let pool_subdir = target.join(pool_hex);
         ensure_dir_mode(&pool_subdir, DIR_MODE)
             .with_context(|| format!("prepare mirror pool dir {}", pool_subdir.display()))?;
-        atomic_write_in_dir(&pool_subdir, CONFIG_TMP_FILENAME, CONFIG_FILENAME, bytes)
+        atomic_write_in_dir(&pool_subdir, CONFIG_FILENAME, bytes)
             .with_context(|| format!("atomic write mirror in {}", pool_subdir.display()))?;
         return Ok(());
     }
@@ -792,8 +785,7 @@ fn write_secondary_mirror(target: &Path, pool_hex: &str, bytes: &[u8]) -> Result
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid mirror filename: {}", target.display()))?;
-    let tmp_name = format!(".{file_name}.tmp");
-    atomic_write_in_dir(parent, &tmp_name, file_name, bytes)
+    atomic_write_in_dir(parent, file_name, bytes)
         .with_context(|| format!("atomic write mirror {}", target.display()))?;
     Ok(())
 }
@@ -824,23 +816,36 @@ fn try_fchown_mon_group(fd: RawFd) {
 
 fn lookup_group_gid(name: &str) -> Option<libc::gid_t> {
     let c_name = CString::new(name).ok()?;
-    let mut grp: libc::group = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::group = std::ptr::null_mut();
-    let mut buf = vec![0u8; 4096];
-    // Safety: thread-safe getgrnam_r with valid NUL-terminated name and scratch buffer.
-    let rc = unsafe {
-        libc::getgrnam_r(
-            c_name.as_ptr(),
-            &mut grp,
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc == 0 && !result.is_null() {
-        Some(grp.gr_gid)
-    } else {
-        None
+    let mut buf_len = 4096usize;
+
+    loop {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+
+        // Safety: thread-safe `getgrnam_r` with valid NUL-terminated name and scratch buffer.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+
+        if rc == 0 {
+            return if result.is_null() {
+                None
+            } else {
+                Some(grp.gr_gid)
+            };
+        }
+        if rc == libc::ERANGE && buf_len < MAX_GETGRNAM_BUF {
+            buf_len = (buf_len * 2).min(MAX_GETGRNAM_BUF);
+            continue;
+        }
+        return None;
     }
 }
 
@@ -856,7 +861,6 @@ mod tests {
         MemberState, MetadataMode, ParityScheme,
     };
     use ferraid_common::meta_region::{MetaGeometry, MetaParams};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TmpDir {
         path: PathBuf,
@@ -1383,6 +1387,55 @@ mod tests {
         assert_eq!(
             resolve_offarray_meta_dir(&pool_dir, Some(&explicit)).unwrap(),
             explicit
+        );
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_and_error_cleanup_leave_no_temp_files() {
+        let tmp = TmpDir::new("concurrent_atomic");
+        let dir = Arc::new(tmp.path.clone());
+
+        // 1. Concurrent same-process writes to the exact same file never collide.
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let d = Arc::clone(&dir);
+            threads.push(std::thread::spawn(move || {
+                for iter in 0..25usize {
+                    let payload = format!("{{\"thread\":{t},\"iter\":{iter}}}\n");
+                    atomic_write_in_dir(&d, CONFIG_FILENAME, payload.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let final_path = dir.join(CONFIG_FILENAME);
+        let final_bytes = fs::read(&final_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&final_bytes).unwrap();
+        assert!(parsed.get("thread").is_some());
+        let mode = fs::metadata(&final_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, FILE_MODE);
+
+        // 2. Rename error (target is a non-empty directory) cleans up its temp file.
+        let blocking_dir = dir.join("blocked.json");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        fs::write(blocking_dir.join("child"), b"keep").unwrap();
+        assert!(atomic_write_in_dir(&dir, "blocked.json", b"{}\n").is_err());
+
+        // Zero leftover `.tmp.` files in directory.
+        let leftover: Vec<String> = fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // 3. lookup_group_gid resolves `root` and returns None for unknown groups.
+        assert_eq!(lookup_group_gid("root"), Some(0));
+        assert_eq!(
+            lookup_group_gid("ferraid_definitely_no_such_group_999"),
+            None
         );
     }
 }

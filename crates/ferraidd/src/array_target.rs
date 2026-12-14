@@ -369,31 +369,84 @@ pub fn validate_recovery_table(
     RecoveryTableCheck::Valid(ids)
 }
 
-/// Probe a single kernel ublk device `dev_id` and confirm it is currently
-/// `UBLK_S_DEV_QUIESCED` with byte size matching `expected_size_bytes`.
-fn probe_quiesced_vdev(dev_id: i32, expected_size_bytes: u64) -> Result<(), String> {
-    let ctrl = UblkCtrl::new_simple(dev_id)
-        .map_err(|e| format!("open ublk control for id {dev_id}: {e}"))?;
-    ctrl.read_dev_info()
-        .map_err(|e| format!("read_dev_info for ublk {dev_id}: {e}"))?;
-    let info = ctrl.dev_info();
-    if info.state != libublk::sys::UBLK_S_DEV_QUIESCED as u16 {
+fn logical_bs_shift_for_io_align(io_align: u32) -> u8 {
+    io_align.max(512).trailing_zeros() as u8
+}
+
+/// Pure validation of a quiesced kernel ublk device's state and basic params
+/// against expected byte size, `UBLK_ATTR_READ_ONLY` bit, and logical block
+/// size (`logical_bs_shift`).
+fn verify_quiesced_vdev_params(
+    dev_id: i32,
+    state: u16,
+    params: &libublk::sys::ublk_params,
+    expected_size_bytes: u64,
+    expected_read_only: bool,
+    expected_io_align: u32,
+) -> Result<(), String> {
+    if state != libublk::sys::UBLK_S_DEV_QUIESCED as u16 {
         return Err(format!(
-            "ublk {dev_id} is in state {} (expected UBLK_S_DEV_QUIESCED={})",
-            info.state,
+            "ublk {dev_id} is in state {state} (expected UBLK_S_DEV_QUIESCED={})",
             libublk::sys::UBLK_S_DEV_QUIESCED
         ));
     }
-    let mut params = libublk::sys::ublk_params::default();
-    ctrl.get_params(&mut params)
-        .map_err(|e| format!("get_params for ublk {dev_id}: {e}"))?;
     let kernel_size = params.basic.dev_sectors << 9;
     if kernel_size != expected_size_bytes {
         return Err(format!(
             "ublk {dev_id} kernel size {kernel_size} != expected {expected_size_bytes}"
         ));
     }
+    let kernel_read_only = (params.basic.attrs & libublk::sys::UBLK_ATTR_READ_ONLY) != 0;
+    if kernel_read_only != expected_read_only {
+        return Err(format!(
+            "ublk {dev_id} read_only={kernel_read_only} != expected {expected_read_only}"
+        ));
+    }
+    let expected_lbs_shift = logical_bs_shift_for_io_align(expected_io_align);
+    if params.basic.logical_bs_shift != expected_lbs_shift {
+        return Err(format!(
+            "ublk {dev_id} logical_bs_shift {} ({} bytes) != expected {} ({} bytes)",
+            params.basic.logical_bs_shift,
+            1u64.checked_shl(params.basic.logical_bs_shift as u32)
+                .unwrap_or(0),
+            expected_lbs_shift,
+            1u64 << expected_lbs_shift
+        ));
+    }
     Ok(())
+}
+
+/// Probe a single kernel ublk device `dev_id` and confirm it is currently
+/// `UBLK_S_DEV_QUIESCED` with byte size, `UBLK_ATTR_READ_ONLY` flag, and
+/// `logical_bs_shift` matching the expected vdev geometry and mode.
+fn probe_quiesced_vdev(
+    dev_id: i32,
+    expected_size_bytes: u64,
+    expected_read_only: bool,
+    expected_io_align: u32,
+) -> Result<(), String> {
+    let ctrl = UblkCtrl::new_simple(dev_id)
+        .map_err(|e| format!("open ublk control for id {dev_id}: {e}"))?;
+    ctrl.read_dev_info()
+        .map_err(|e| format!("read_dev_info for ublk {dev_id}: {e}"))?;
+    let state = ctrl.dev_info().state;
+    if state != libublk::sys::UBLK_S_DEV_QUIESCED as u16 {
+        return Err(format!(
+            "ublk {dev_id} is in state {state} (expected UBLK_S_DEV_QUIESCED={})",
+            libublk::sys::UBLK_S_DEV_QUIESCED
+        ));
+    }
+    let mut params = libublk::sys::ublk_params::default();
+    ctrl.get_params(&mut params)
+        .map_err(|e| format!("get_params for ublk {dev_id}: {e}"))?;
+    verify_quiesced_vdev_params(
+        dev_id,
+        state,
+        &params,
+        expected_size_bytes,
+        expected_read_only,
+        expected_io_align,
+    )
 }
 
 /// True when `UblkCtrl::del_dev_async()` failed solely because the running
@@ -805,8 +858,15 @@ pub fn attach_or_recover_vdevs(
                 match validate_recovery_table(&table, &pool_guid_hex, &expected_vdevs) {
                     RecoveryTableCheck::Valid(ids) => {
                         let mut probe_err = None;
-                        for (&dev_id, exp) in ids.iter().zip(expected_vdevs.iter()) {
-                            if let Err(e) = probe_quiesced_vdev(dev_id, exp.size_bytes) {
+                        for (i, (&dev_id, exp)) in ids.iter().zip(expected_vdevs.iter()).enumerate()
+                        {
+                            let io_align = boot.vdev_io_aligns.get(i).copied().unwrap_or(512);
+                            if let Err(e) = probe_quiesced_vdev(
+                                dev_id,
+                                exp.size_bytes,
+                                boot.read_only,
+                                io_align,
+                            ) {
                                 probe_err = Some(e);
                                 break;
                             }
@@ -1080,7 +1140,7 @@ fn run_vdev_device(
     guest_telemetry: Arc<GuestVdevTelemetry>,
     ready_tx: &mpsc::Sender<Result<(i32, bool), String>>,
 ) -> Result<()> {
-    let lbs_shift = io_align.max(512).trailing_zeros() as u8;
+    let lbs_shift = logical_bs_shift_for_io_align(io_align);
     let pbs_shift = lbs_shift.max(12);
     let attrs = if read_only {
         libublk::sys::UBLK_ATTR_VOLATILE_CACHE | libublk::sys::UBLK_ATTR_READ_ONLY
@@ -1321,5 +1381,74 @@ mod tests {
         )));
         assert!(!is_del_dev_async_unsupported(&UblkError::UringTimeout));
         assert!(!is_del_dev_async_unsupported(&UblkError::QueueIsDown));
+    }
+
+    #[test]
+    fn verify_quiesced_vdev_params_checks_state_size_ro_and_lbs() {
+        let quiesced = libublk::sys::UBLK_S_DEV_QUIESCED as u16;
+        let live = libublk::sys::UBLK_S_DEV_LIVE as u16;
+        let size = 16u64 << 20;
+
+        let make_params = |dev_bytes: u64, ro: bool, lbs_shift: u8| {
+            let mut attrs = libublk::sys::UBLK_ATTR_VOLATILE_CACHE;
+            if ro {
+                attrs |= libublk::sys::UBLK_ATTR_READ_ONLY;
+            }
+            libublk::sys::ublk_params {
+                types: libublk::sys::UBLK_PARAM_TYPE_BASIC,
+                basic: libublk::sys::ublk_param_basic {
+                    attrs,
+                    logical_bs_shift: lbs_shift,
+                    dev_sectors: dev_bytes >> 9,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+
+        // Exact matches (R/W 512 and R/O 4096) succeed.
+        let rw_512 = make_params(size, false, 9);
+        assert!(verify_quiesced_vdev_params(0, quiesced, &rw_512, size, false, 512).is_ok());
+
+        let ro_4k = make_params(size, true, 12);
+        assert!(verify_quiesced_vdev_params(1, quiesced, &ro_4k, size, true, 4096).is_ok());
+
+        // Non-quiesced state rejected.
+        assert!(
+            verify_quiesced_vdev_params(0, live, &rw_512, size, false, 512)
+                .unwrap_err()
+                .contains("UBLK_S_DEV_QUIESCED")
+        );
+
+        // Size mismatch rejected.
+        assert!(
+            verify_quiesced_vdev_params(0, quiesced, &rw_512, size + 4096, false, 512)
+                .unwrap_err()
+                .contains("kernel size")
+        );
+
+        // Read-only mismatch rejected in both directions.
+        assert!(
+            verify_quiesced_vdev_params(0, quiesced, &rw_512, size, true, 512)
+                .unwrap_err()
+                .contains("read_only")
+        );
+        assert!(
+            verify_quiesced_vdev_params(1, quiesced, &ro_4k, size, false, 4096)
+                .unwrap_err()
+                .contains("read_only")
+        );
+
+        // Logical block size mismatch rejected in both directions.
+        assert!(
+            verify_quiesced_vdev_params(0, quiesced, &rw_512, size, false, 4096)
+                .unwrap_err()
+                .contains("logical_bs_shift")
+        );
+        assert!(
+            verify_quiesced_vdev_params(1, quiesced, &ro_4k, size, true, 512)
+                .unwrap_err()
+                .contains("logical_bs_shift")
+        );
     }
 }
