@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::telemetry::{
-    ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, LatencyHist, WindowedRate,
+    ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist, WindowedRate,
 };
 use ferraid_core::array::status::{OpKind, Progress};
 use ferraid_core::array::{
@@ -78,7 +78,9 @@ pub struct VdevMount {
     pub source: String,
 }
 
-/// One published data vdev as reported in [`StatusInfo`].
+/// One published data vdev as reported in [`StatusInfo`], carrying its kernel
+/// device identity, live mount table, and cumulative guest request latency
+/// histograms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdevStatus {
     /// Logical member name from the config.
@@ -104,9 +106,6 @@ pub struct VdevStatus {
     /// Cumulative end-to-end guest write latency histogram.
     #[serde(default)]
     pub guest_write_lat: LatencyHist,
-    /// Rolling 1 s guest IOPS, throughput, and p50/p99 latency.
-    #[serde(default)]
-    pub guest_rates: DiskLiveRates,
 }
 
 /// Structured pool metadata persistence status surfaced in [`ArrayStatus`].
@@ -647,9 +646,9 @@ impl ArrayStatus {
 }
 
 /// Complete daemon/pool status snapshot returned by `RpcRequest::Status`:
-/// embeds [`ArrayStatus`] verbatim plus worker process identity, aggregate
-/// live rates, per-member OS latency snapshots, published vdev status + mounts,
-/// and the most recent events.
+/// embeds [`ArrayStatus`] verbatim plus worker process identity, cumulative
+/// per-member OS latency snapshots, published vdev status + mounts + cumulative
+/// guest latency histograms, and the most recent events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
     /// Daemon binary version.
@@ -667,12 +666,8 @@ pub struct StatusInfo {
     pub uptime_ms: u64,
     /// The array-wide status document.
     pub status: ArrayStatus,
-    /// Aggregate live guest vs. physical IOPS, bandwidth, intent IO, write-amp,
-    /// and p50/p99 latency over the most recent tick interval.
-    #[serde(default)]
-    pub array_totals: ArrayLiveTotals,
-    /// Per-member OS-layer telemetry (cumulative `IoClass` histograms, rolling
-    /// rates, last error age), parallel to `status.members`.
+    /// Per-member OS-layer cumulative telemetry (cumulative `IoClass`
+    /// histograms and last error age), parallel to `status.members`.
     #[serde(default)]
     pub disk_os: Vec<DiskOsSnapshot>,
     /// Published data vdevs (empty until recovery completes and ublk devices

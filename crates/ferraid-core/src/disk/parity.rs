@@ -20,6 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
+use crate::array::DiskHealth;
 use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use crate::disk::ManagedDisk;
@@ -192,6 +193,23 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         &self.disk
     }
 
+    /// Administratively fail this parity disk and release its intent log handle.
+    pub fn fail(&self) {
+        self.disk.fail();
+        self.drop_intent();
+    }
+
+    /// Mark this parity disk absent and release its intent log handle.
+    pub fn mark_absent(&self) {
+        self.disk.mark_absent();
+        self.drop_intent();
+    }
+
+    /// True if an intent log handle is currently installed on this slot.
+    pub fn has_intent(&self) -> bool {
+        self.intent.borrow().is_some()
+    }
+
     /// Configure whether this parity disk's intent log resides on the parity
     /// disk itself or externally on host storage, and the external error policy.
     pub fn set_intent_location(&self, loc: IntentLocation, policy: ExternalIntentErrorPolicy) {
@@ -289,6 +307,7 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
                 IntentLocation::OnDisk => {
                     if e.is_fatal() {
                         self.disk.mark_failed(e);
+                        self.drop_intent();
                     }
                 }
                 IntentLocation::External => {
@@ -298,6 +317,7 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
                     #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
                     if e.is_fatal() {
                         self.disk.mark_failed(e);
+                        self.drop_intent();
                     }
 
                     if !self.intent_degraded.replace(true) {
@@ -378,6 +398,38 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     /// `flock`, if any) is closed immediately once a parity disk fails.
     pub fn drop_intent(&self) {
         *self.intent.borrow_mut() = None;
+    }
+
+    pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        let res = self.disk.read_at(off, buf).await;
+        if res.is_err() && self.disk.health() == DiskHealth::Failed {
+            self.drop_intent();
+        }
+        res
+    }
+
+    pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        let res = self.disk.write_at(off, buf).await;
+        if res.is_err() && self.disk.health() == DiskHealth::Failed {
+            self.drop_intent();
+        }
+        res
+    }
+
+    pub async fn flush(&self) -> DevResult<()> {
+        let res = self.disk.flush().await;
+        if res.is_err() && self.disk.health() == DiskHealth::Failed {
+            self.drop_intent();
+        }
+        res
+    }
+
+    pub async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        let res = self.disk.read_zero_extended(off, buf).await;
+        if res.is_err() && self.disk.health() == DiskHealth::Failed {
+            self.drop_intent();
+        }
+        res
     }
 }
 

@@ -196,10 +196,10 @@ impl ReplaceJob {
         let Some(a) = anchor else {
             return Ok(());
         };
-        if a.array_guid == self.state.boot.array_guid && a.disk_guid == self.old_guid {
-            return Ok(());
-        }
         if a.array_guid == self.state.boot.array_guid {
+            if a.disk_guid == self.old_guid {
+                return Ok(());
+            }
             if self.resuming && a.disk_guid == self.spare_guid {
                 return Ok(());
             }
@@ -208,6 +208,22 @@ impl ReplaceJob {
                 .replacements
                 .iter()
                 .any(|r| r.old == self.old_guid && r.new == a.disk_guid)
+            {
+                return Ok(());
+            }
+            // Reattaching the same physical device (`target_inode == old_inode`)
+            // after an earlier cancelled reattach leaves the cancelled spare's
+            // anchor GUID on disk; allow overwriting as long as it does not
+            // match another member or another member's replacement.
+            if self.self_replace
+                && !doc
+                    .members
+                    .iter()
+                    .any(|m| m.guid == a.disk_guid && m.guid != self.old_guid)
+                && !doc
+                    .replacements
+                    .iter()
+                    .any(|r| r.old != self.old_guid && r.new == a.disk_guid)
             {
                 return Ok(());
             }
@@ -409,14 +425,6 @@ impl ReplaceJob {
             .borrow_mut()
             .insert(self.dref, Arc::clone(&self.spare_telem));
 
-        if self.self_replace
-            && let Err(e) = self.dev.try_lock_exclusive(&self.spare_path)
-        {
-            log::warn!(
-                "could not re-acquire exclusive lock on reattached device {}: {e}",
-                self.spare_path
-            );
-        }
         Ok(prepared)
     }
 
@@ -433,18 +441,12 @@ impl ReplaceJob {
         let req_intent_len = member_iparams.device_len_required();
         let intent_path_bg = intent_path.clone();
 
-        // Release any open fd + flock held by the failed parity slot before
-        // opening the same external intent file exclusively.
-        self.state
-            .core
-            .release_failed_parity_intent(parity_idx as usize);
-
         let (ifile, ilen, ialign) = self
             .state
             .run_offload(move || {
                 ensure_external_intent_file(&intent_path_bg, req_intent_len)
                     .map_err(|e| format!("{e:#}"))?;
-                UringDev::open_backing(&intent_path_bg, true)
+                UringDev::open_backing(&intent_path_bg)
                     .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))
             })
             .await
@@ -589,7 +591,9 @@ impl ReplaceJob {
     pub(crate) async fn run(self, on_accept: impl FnOnce(Result<(), String>)) {
         let prepared = match self.prep_and_swap().await {
             Err(e) => {
-                self.state.jobs.rebuild.abort();
+                let state = Rc::clone(&self.state);
+                drop(self);
+                state.jobs.rebuild.abort();
                 on_accept(Err(e));
                 return;
             }
@@ -714,6 +718,8 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Interrupted(last) => {
+                drop(dev);
+                drop(prepared);
                 log::info!(
                     "rebuild of {disk} interrupted by shutdown; resumes from checkpoint on next start"
                 );
@@ -724,6 +730,8 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
+                drop(dev);
+                drop(prepared);
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );

@@ -60,13 +60,9 @@ fn gpt_meta(seed: u64, n_parity: usize) -> ArrayMeta {
         slot: None,
         parity_epoch: 0,
         tail_geom: Some(g),
-        identity: Some(DataDiskIdentity {
-            dev_len_bytes: USABLE_LEN,
-            part_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
-            gpt_disk_guid: None,
-            hw_ids: vec!["ata-CANARY_D0".into()],
-            file_hint: None,
-        }),
+        identity: Some(DataDiskIdentity::from_part_uuid(
+            "00000000-0000-4000-8000-000000000001",
+        )),
     }];
     for j in 0..n_parity {
         members.push(MemberMeta {
@@ -115,7 +111,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format(pairs_all(&p_devs), Some(host.clone()), meta),
+        ConfigMirror::format(pairs_all(&p_devs), vec![host.clone()], meta),
     )
     .expect("format");
 
@@ -138,7 +134,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
         let surv_disks = pairs_all(&p_devs[1..]);
         let h = host.clone();
         drive(&mut ex, async move {
-            ConfigMirror::assemble(surv_disks, Some(h), Some(&array_guid)).await
+            ConfigMirror::assemble(surv_disks, vec![h], Some(&array_guid)).await
         })
         .expect("survivors assemble cleanly")
     };
@@ -155,7 +151,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Committed(2, "branch-B") -> `ConfigStoreError::Diverged { seqno: 2 }`!
     let all_disks = pairs_all(&p_devs);
     match drive(&mut ex, async move {
-        ConfigMirror::assemble(all_disks, Some(host), Some(&array_guid)).await
+        ConfigMirror::assemble(all_disks, vec![host], Some(&array_guid)).await
     }) {
         Ok(_) => Ok(()),
         Err(ConfigStoreError::Diverged { seqno }) => Err(seqno),

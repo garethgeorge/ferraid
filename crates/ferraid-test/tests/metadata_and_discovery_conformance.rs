@@ -35,7 +35,7 @@ use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_po
 use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{ConfigMirror, HostConfigStore, read_best};
+use ferraid_core::config_store::{ConfigMirror, read_best};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
@@ -53,7 +53,7 @@ use ferraid_datapath::disk::gpt::{
     plan_member_gpt, read_gpt_at, write_gpt_layout,
 };
 use ferraid_datapath::disk::host_config::{
-    CONFIG_FILENAME, PosixHostConfigStore, read_verified_config_file,
+    CONFIG_FILENAME, PosixHostConfigStore, host_stores_for_pool, read_verified_config_file,
 };
 use ferraid_datapath::disk::member_format::{
     data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
@@ -460,11 +460,8 @@ fn format_gpt_on_p2(
             parity_epoch: 0,
             tail_geom: Some(d2_geom),
             identity: Some(DataDiskIdentity {
-                dev_len_bytes: d.p1_len,
                 part_uuid: Some(d.part_uuid.clone()),
-                gpt_disk_guid: Some(d.disk_guid.clone()),
-                hw_ids: Vec::new(),
-                file_hint: None,
+                disk_guid: Some(d.disk_guid.clone()),
             }),
         });
     }
@@ -512,11 +509,8 @@ fn format_gpt_on_p2(
             parity_epoch: 0,
             tail_geom: Some(p2_geom),
             identity: Some(DataDiskIdentity {
-                dev_len_bytes: p.p1_len,
                 part_uuid: Some(p.p1_uuid.clone()),
-                gpt_disk_guid: Some(p.disk_guid.clone()),
-                hw_ids: Vec::new(),
-                file_hint: None,
+                disk_guid: Some(p.disk_guid.clone()),
             }),
         });
     }
@@ -537,7 +531,7 @@ fn format_gpt_on_p2(
         .map_err(|e| anyhow::anyhow!("ArrayMeta::validate: {e}"))?;
 
     let store = PosixHostConfigStore::in_base_dir(pools_dir, array_guid);
-    block_on(ConfigMirror::format(p2_pairs, Some(store), meta))
+    block_on(ConfigMirror::format(p2_pairs, vec![store], meta))
         .map_err(|e| anyhow::anyhow!("ConfigMirror::format: {e}"))?;
 
     Ok((array_guid, parity_guids, first_geom.unwrap()))
@@ -761,26 +755,26 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
 }
 
 /// Non-root smoke test for `--mode external`: verifies zero bytes written to
-/// member disks, secondary `--config-backup` fan-out, corrupt primary detection,
-/// and recovery from the secondary backup.
+/// member disks, peer `--config-backup` directory 2PC writes, corrupt primary
+/// detection, and automatic 2PC recovery from the peer backup directory.
 #[test]
 fn doc1_external_secondary_mirror_recovery_nonroot() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pools_dir = dir.path().join("pools");
-    let backup_json = dir
-        .path()
-        .join("backup_mirror")
-        .join("external_backup.json");
-    fs::create_dir_all(backup_json.parent().unwrap()).unwrap();
+    let backup_mirror = dir.path().join("backup_mirror");
+    fs::create_dir_all(&backup_mirror).unwrap();
 
     let d0 = dir.path().join("d0.img");
     let p0 = dir.path().join("p0.img");
     let len = 2 << 20;
     create_sized_file(&d0, len).unwrap();
     create_sized_file(&p0, len).unwrap();
+    ferraid_datapath::disk::gpt::write_test_mbr_p1(&d0, 0xE100_0001).unwrap();
+    ferraid_datapath::disk::gpt::write_test_mbr_p1(&p0, 0xE100_0002).unwrap();
     {
         let f = OpenOptions::new().write(true).open(&d0).unwrap();
-        f.write_all_at(&marker(0xE1), 64 << 10).unwrap();
+        f.write_all_at(&marker(0xE1), (1 << 20) + (64 << 10))
+            .unwrap();
         f.sync_data().unwrap();
     }
     let sha_d0_before = sha256_path(&d0).unwrap();
@@ -794,14 +788,15 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         64 << 10,
         &CreateOptions {
             metadata_mode: MetadataMode::External,
-            data_init: DataInitMode::Raw,
+            data_init: DataInitMode::Fresh,
             host_config_dir: Some(pools_dir.clone()),
-            config_mirrors: vec![backup_json.clone()],
+            config_mirrors: vec![backup_mirror.clone()],
             ..Default::default()
         },
     )
     .expect("format External pool with --config-backup");
     let array_guid = report.array_guid;
+    assert_eq!(report.config_redundancy_warning, None);
 
     // Member disks MUST be byte-for-byte untouched by `--mode external`.
     assert_eq!(
@@ -815,34 +810,58 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         "External format must not modify parity disk bytes"
     );
 
-    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid)
-        .with_mirrors_from_conf()
-        .unwrap();
-    assert_eq!(store.check_external_redundancy(), None);
+    let stores = host_stores_for_pool(
+        Some(&pools_dir),
+        array_guid,
+        std::slice::from_ref(&backup_mirror),
+    )
+    .unwrap();
+    assert_eq!(stores.len(), 2);
 
-    let primary_cfg = store.config_path();
+    let primary_cfg = stores[0].config_path();
+    let backup_cfg = stores[1].config_path();
+    assert_eq!(
+        backup_cfg,
+        backup_mirror
+            .join(array_guid.to_hex())
+            .join(CONFIG_FILENAME)
+    );
     let primary_env = read_verified_config_file(&primary_cfg).expect("primary config valid");
-    let backup_env = read_verified_config_file(&backup_json).expect("secondary backup valid");
+    let backup_env = read_verified_config_file(&backup_cfg).expect("peer backup valid");
     assert_eq!(backup_env, primary_env);
 
-    // Corrupt primary config.json -> verification MUST reject it.
+    // Corrupt primary config.json -> verification MUST reject it, while assemble
+    // across uniform peer host replicas recovers cleanly and repairs primary.
     fs::write(&primary_cfg, b"{corrupt primary config json\n").unwrap();
     assert!(read_verified_config_file(&primary_cfg).is_none());
 
-    // Recover from secondary `--config-backup` and re-verify ConfigMirror assembly!
-    let recovered_env = read_verified_config_file(&backup_json).expect("secondary backup valid");
-    assert!(recovered_env.verify());
-    assert_eq!(recovered_env.meta, primary_env.meta);
-    block_on(store.commit(&recovered_env)).unwrap();
-
-    let mirror = block_on(ConfigMirror::read_agree(
+    let (mirror, assemble_report) = block_on(ConfigMirror::assemble(
         Vec::<(FileDev, MetaGeometry)>::new(),
-        Some(store),
+        stores,
         Some(&array_guid),
     ))
     .unwrap();
     assert_eq!(mirror.current(), primary_env.meta);
     assert_eq!(mirror.seqno(), 1);
+    assert_eq!(assemble_report.hosts_repropagated, vec![0]);
+    let repaired = read_verified_config_file(&primary_cfg).expect("repaired primary config");
+    assert_eq!(repaired.seqno, primary_env.seqno);
+    assert_eq!(repaired.blob_hash, primary_env.blob_hash);
+    assert_eq!(repaired.meta, primary_env.meta);
+    assert!(repaired.epoch > primary_env.epoch);
+
+    // Deleting primary config.json completely also discovers and heals from backup_mirror.
+    fs::remove_file(&primary_cfg).unwrap();
+    let stores2 = host_stores_for_pool(Some(&pools_dir), array_guid, &[backup_mirror]).unwrap();
+    let (mirror2, assemble_report2) = block_on(ConfigMirror::assemble(
+        Vec::<(FileDev, MetaGeometry)>::new(),
+        stores2,
+        Some(&array_guid),
+    ))
+    .unwrap();
+    assert_eq!(mirror2.current(), primary_env.meta);
+    assert_eq!(assemble_report2.hosts_repropagated, vec![0]);
+    assert!(read_verified_config_file(&primary_cfg).is_some());
 }
 
 // ============================================================================
@@ -1616,7 +1635,7 @@ fn doc1_foreign_import_roundtrip() {
                 (d1_p2_fdev, d2_geom),
                 (p0_p2_fdev, p2_geom),
             ],
-            Some(store),
+            vec![store],
             Some(&array_guid),
         ))
         .expect("assemble foreign Partition 2s into host store");
@@ -2040,9 +2059,8 @@ fn doc1_external_secondary_mirror_recovery() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir");
     let pools_dir = dir.path().join("pools");
-    let mirror_dir = dir.path().join("secondary_mirror");
-    fs::create_dir_all(&mirror_dir).unwrap();
-    let backup_json = mirror_dir.join("external_backup.json");
+    let backup_mirror = dir.path().join("backup_mirror");
+    fs::create_dir_all(&backup_mirror).unwrap();
     let lbs = 512u64;
 
     // 3 pre-existing 64 MiB 1-partition GPT disks with ZERO free tail space
@@ -2093,12 +2111,13 @@ fn doc1_external_secondary_mirror_recovery() {
             metadata_mode: MetadataMode::External,
             data_init: DataInitMode::Adopt,
             host_config_dir: Some(pools_dir.clone()),
-            config_mirrors: vec![backup_json.clone()],
+            config_mirrors: vec![backup_mirror.clone()],
             ..Default::default()
         },
     )
     .expect("format External pool with --config-backup");
     let array_guid = report.array_guid;
+    assert_eq!(report.config_redundancy_warning, None);
 
     // Verify ALL 3 member disks are byte-for-byte untouched after `--mode external` format!
     assert_eq!(
@@ -2118,12 +2137,12 @@ fn doc1_external_secondary_mirror_recovery() {
     );
 
     let pool_dir = pools_dir.join(array_guid.to_hex());
-    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid)
-        .with_mirrors_from_conf()
-        .unwrap();
-    let primary_cfg = store.config_path();
+    let primary_cfg = pool_dir.join(CONFIG_FILENAME);
+    let backup_cfg = backup_mirror
+        .join(array_guid.to_hex())
+        .join(CONFIG_FILENAME);
     assert!(read_verified_config_file(&primary_cfg).is_some());
-    assert!(read_verified_config_file(&backup_json).is_some());
+    assert!(read_verified_config_file(&backup_cfg).is_some());
     assert!(external_intent_path(&pool_dir, 0).is_file());
 
     let devices = vec![d0_p1.clone(), d1_p1.clone(), p0_p1.clone()];
@@ -2189,27 +2208,26 @@ fn doc1_external_secondary_mirror_recovery() {
         assert!(block_on(probe_anchor(&fdev)).unwrap().is_none());
     }
 
-    // 2. Corrupt primary `config.json` -> verification & boot MUST fail cleanly.
+    // 2. Corrupt primary `config.json`, then boot directly with `--config-backup <backup_mirror>`:
+    //    2PC boot recovery MUST recover automatically from the peer backup directory,
+    //    roll primary `config.json` forward cleanly, and preserve 0 resync + markers + scrub!
     fs::write(&primary_cfg, b"{corrupt primary config json!\n").unwrap();
     assert!(read_verified_config_file(&primary_cfg).is_none());
-    assert!(
-        start_array_with_options(&devices, base_opts.clone()).is_err(),
-        "corrupt primary config.json must fail assembly until recovered"
-    );
-
-    // 3. Repair primary from secondary `--config-backup` and verify clean boot (0 resync)!
-    let mirror_env =
-        read_verified_config_file(&backup_json).expect("secondary --config-backup must be valid");
-    assert!(mirror_env.verify());
-    block_on(store.commit(&mirror_env)).expect("restore primary config from secondary backup");
-    assert!(read_verified_config_file(&primary_cfg).is_some());
 
     {
-        let handle = start_array_with_options(&devices, base_opts.clone())
-            .expect("clean boot after secondary backup recovery");
+        let recovery_opts = StartOptions {
+            extra_config_mirrors: vec![backup_mirror.clone()],
+            ..base_opts.clone()
+        };
+        let handle = start_array_with_options(&devices, recovery_opts)
+            .expect("boot recovery from peer --config-backup directory");
         assert!(
             handle.was_clean && handle.recovered_regions == 0,
-            "boot after config backup repair with intact intent_p0.img must be clean"
+            "boot after peer config backup recovery with intact intent_p0.img must be clean"
+        );
+        assert!(
+            read_verified_config_file(&primary_cfg).is_some(),
+            "roll_forward must automatically repair primary config.json"
         );
         assert_eq!(
             read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
@@ -2222,6 +2240,21 @@ fn doc1_external_secondary_mirror_recovery() {
         let scrub = handle.scrub().expect("scrub after backup recovery");
         assert_eq!(scrub.scrub_report().unwrap().repaired_parity, 0);
         handle.stop().expect("clean stop #2");
+    }
+
+    // 3. Delete primary `config.json` completely and reboot with `--config-backup <backup_mirror>`:
+    //    must also discover from peer backup directory and recreate primary `config.json`.
+    fs::remove_file(&primary_cfg).expect("delete primary config.json");
+    {
+        let recovery_opts = StartOptions {
+            extra_config_mirrors: vec![backup_mirror],
+            ..base_opts.clone()
+        };
+        let handle = start_array_with_options(&devices, recovery_opts)
+            .expect("boot recovery after deleting primary config.json");
+        assert!(handle.was_clean && handle.recovered_regions == 0);
+        assert!(read_verified_config_file(&primary_cfg).is_some());
+        handle.stop().expect("clean stop #3");
     }
 
     // 4. Delete `intent_p0.img` -> next boot recreates all-dirty with 0 data loss!

@@ -6,12 +6,10 @@ license.workspace = true
 
 [dependencies]
 ferraid-core = { workspace = true }
+ferraid-proto = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
-
-[dev-dependencies]
-ferraid-proto = { workspace = true }
 serde_json = { workspace = true }
 xxhash-rust = { workspace = true }
 

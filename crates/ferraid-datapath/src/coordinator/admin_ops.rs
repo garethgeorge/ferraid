@@ -287,7 +287,24 @@ impl CoordState {
     ) {
         let state = Rc::clone(self);
         self.spawn(async move {
-            let (_dref, old_guid, role) = resolved;
+            let (dref, old_guid, role) = resolved;
+            let health = state
+                .core
+                .health()
+                .into_iter()
+                .find(|&(d, _)| d == dref)
+                .map(|(_, h)| h);
+            if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
+                state.jobs.rebuild.abort();
+                reply(Err(format!(
+                    "replace target '{disk}' is not failed (health: {health:?})"
+                )));
+                return;
+            }
+            {
+                let _guard = state.config.commit_lock.lock().await;
+                state.config.remove_replica(old_guid);
+            }
             let (doc, _) = state.config.current();
             let metadata_mode = doc.metadata_mode;
             let old_inode = state.dev_inode(old_guid);
@@ -317,8 +334,8 @@ impl CoordState {
                         .map_err(|e| format!("{e:#}"))?;
                     }
 
-                    let (file, len, io_align) = UringDev::open_backing(&path_bg, !self_replace)
-                        .map_err(|e| format!("{e:#}"))?;
+                    let (file, len, io_align) =
+                        UringDev::open_backing(&path_bg).map_err(|e| format!("{e:#}"))?;
                     let spare_guid = crate::disk::member_format::generate_guid()
                         .map_err(|e| format!("{e:#}"))?;
                     Ok::<_, String>((file, len, io_align, spare_guid, self_replace))
@@ -376,7 +393,7 @@ impl CoordState {
             let spare_path = plan.spare_path.clone();
             let open_res = state
                 .run_offload(move || {
-                    UringDev::open_backing(&spare_path, true).map_err(|e| format!("{e:#}"))
+                    UringDev::open_backing(&spare_path).map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .map_err(|e| format!("{e}"));

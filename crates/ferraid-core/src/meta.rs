@@ -213,7 +213,7 @@ pub enum MetadataMode {
     #[default]
     Gpt,
     /// Zero ferraid bytes and zero partition edits on all disks (data and
-    /// parity alike; accepts GPT, MBR, or raw whole disks). Config lives in the
+    /// parity alike; accepts GPT or MBR partitioned disks/partitions). Config lives in the
     /// host config store (+ optional backup mirrors); intent logs live in the
     /// configured intent-log directory (defaulting to `<pool_dir>/`).
     External,
@@ -251,25 +251,43 @@ pub struct FsSignature {
     pub uuid: String,
 }
 
-/// Zero-touch hardware + partition identity used to bind member disks in
-/// [`MetadataMode::External`] (and optionally cross-check Partition 1 in
+/// Stable partition / disk identity used to bind member disks in
+/// [`MetadataMode::External`] (and optionally disambiguate Partition 1 in
 /// [`MetadataMode::Gpt`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DataDiskIdentity {
-    /// Exact raw block device or partition byte length (fast-reject gate).
-    pub dev_len_bytes: u64,
-    /// GPT partition entry UniquePartitionGUID (stable across HBA swaps & mkfs).
+    /// GPT `UniquePartitionGUID` or MBR `<8-hex-sig>-<02x-partnum>` `PARTUUID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_uuid: Option<String>,
-    /// GPT header DiskGUID at LBA 1 (for whole-disk adoption or parent check).
+    /// Whole-disk GPT `DiskGUID` or MBR `<8-hex-sig>` disk signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpt_disk_guid: Option<String>,
-    /// Stable `/dev/disk/by-id` basenames (`ata-`/`nvme-`/`scsi-`/`wwn-`), sorted & deduped.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hw_ids: Vec<String>,
-    /// Loopback / regular-file path hint (dev & `ferraid-test` only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_hint: Option<String>,
+    pub disk_guid: Option<String>,
+}
+
+impl DataDiskIdentity {
+    /// Construct a partition-scoped identity from a GPT `UniquePartitionGUID`
+    /// or MBR `PARTUUID`.
+    pub fn from_part_uuid(part_uuid: impl Into<String>) -> Self {
+        Self {
+            part_uuid: Some(part_uuid.into()),
+            disk_guid: None,
+        }
+    }
+
+    /// Construct a whole-disk identity from a GPT `DiskGUID` or MBR disk
+    /// signature.
+    pub fn from_disk_guid(disk_guid: impl Into<String>) -> Self {
+        Self {
+            part_uuid: None,
+            disk_guid: Some(disk_guid.into()),
+        }
+    }
+
+    /// True when neither `part_uuid` nor `disk_guid` carries a non-empty value.
+    pub fn is_empty(&self) -> bool {
+        self.part_uuid.as_deref().is_none_or(str::is_empty)
+            && self.disk_guid.as_deref().is_none_or(str::is_empty)
+    }
 }
 
 /// One committed ancestor entry recorded in [`ArrayMeta::lineage`] for
@@ -417,8 +435,8 @@ pub enum MetaError {
     BadMemberUsable(Guid),
     /// A member's `slot` is missing, out of range, duplicated, or forbidden.
     BadMemberSlot(Guid),
-    /// A member requires a `DataDiskIdentity` in this mode, or its recorded
-    /// `dev_len_bytes` is smaller than `io_offset + effective_usable()`.
+    /// A member requires a non-empty [`DataDiskIdentity`] in this mode, or an
+    /// empty [`DataDiskIdentity`] was supplied.
     BadMemberIdentity(Guid),
     /// `lineage` exceeds [`MAX_LINEAGE_ENTRIES`] or has non-increasing seqnos.
     InvalidLineage,
@@ -531,6 +549,11 @@ impl ArrayMeta {
                     let g = m.require_tail_geom()?;
                     g.check_for_mode(MetadataMode::Gpt)
                         .map_err(|_| MetaError::BadMemberGeometry(m.guid))?;
+                    if let Some(id) = &m.identity
+                        && id.is_empty()
+                    {
+                        return Err(MetaError::BadMemberIdentity(m.guid));
+                    }
                     if m.usable_bytes == 0 {
                         return Err(MetaError::BadMemberUsable(m.guid));
                     }
@@ -539,7 +562,7 @@ impl ArrayMeta {
                     if m.tail_geom.is_some() {
                         return Err(MetaError::BadMemberGeometry(m.guid));
                     }
-                    if m.identity.is_none() {
+                    if !m.identity.as_ref().is_some_and(|id| !id.is_empty()) {
                         return Err(MetaError::BadMemberIdentity(m.guid));
                     }
                     if m.usable_bytes == 0 {
@@ -550,21 +573,14 @@ impl ArrayMeta {
 
             // Authoritative usable length, alignment, and overflow checks.
             let eff_usable = m.effective_usable();
-            let Some(end) = m.io_offset.checked_add(eff_usable) else {
+            if m.io_offset.checked_add(eff_usable).is_none() {
                 return Err(MetaError::BadMemberUsable(m.guid));
-            };
+            }
             if eff_usable == 0
                 || !eff_usable.is_multiple_of(usable_align)
                 || !m.io_offset.is_multiple_of(512)
             {
                 return Err(MetaError::BadMemberUsable(m.guid));
-            }
-
-            // If an identity is present, its recorded length must cover [io_offset, end).
-            if let Some(id) = &m.identity
-                && (id.dev_len_bytes == 0 || end > id.dev_len_bytes)
-            {
-                return Err(MetaError::BadMemberIdentity(m.guid));
             }
 
             // ParityScheme-specific sparse slot checks.
@@ -1114,13 +1130,18 @@ mod tests {
 
     #[test]
     fn gpt_and_external_mode_validation() {
-        let id = |len: u64| DataDiskIdentity {
-            dev_len_bytes: len,
-            part_uuid: Some("11111111-2222-4333-8444-555555555555".into()),
-            gpt_disk_guid: None,
-            hw_ids: vec!["ata-TEST_01".into()],
-            file_hint: None,
-        };
+        let id = || DataDiskIdentity::from_part_uuid("11111111-2222-4333-8444-555555555555");
+        assert!(!id().is_empty());
+        assert!(DataDiskIdentity::default().is_empty());
+        assert!(
+            DataDiskIdentity {
+                part_uuid: Some(String::new()),
+                disk_guid: None,
+            }
+            .is_empty()
+        );
+        assert!(!DataDiskIdentity::from_disk_guid("aabbccdd").is_empty());
+
         let d_p2_geom =
             MetaGeometry::for_data(MEMBER_META_TAIL_BYTES, MetaParams::default()).unwrap();
         let p_p2_geom = MetaGeometry::for_parity(
@@ -1151,7 +1172,7 @@ mod tests {
                     slot: None,
                     parity_epoch: 0,
                     tail_geom: Some(d_p2_geom),
-                    identity: Some(id(1 << 30)),
+                    identity: Some(id()),
                 },
                 MemberMeta {
                     guid: guid(2),
@@ -1177,10 +1198,17 @@ mod tests {
         let j = serde_json::to_string(&gpt).unwrap();
         assert_eq!(serde_json::from_str::<ArrayMeta>(&j).unwrap(), gpt);
 
-        // Gpt mode allows optional identity on data (identity: None is valid).
+        // Gpt mode allows optional identity on data (identity: None is valid),
+        // but rejects Some(empty).
         let mut no_id = gpt.clone();
         no_id.members[0].identity = None;
         assert_eq!(no_id.validate(), Ok(()));
+        let mut empty_gpt_id = gpt.clone();
+        empty_gpt_id.members[0].identity = Some(DataDiskIdentity::default());
+        assert!(matches!(
+            empty_gpt_id.validate(),
+            Err(MetaError::BadMemberIdentity(_))
+        ));
 
         // Gpt mode requires tail_geom on EVERY member (data AND parity).
         let mut bad = gpt.clone();
@@ -1226,7 +1254,7 @@ mod tests {
                     slot: Some(1),
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                    identity: Some(id()),
                 },
                 MemberMeta {
                     guid: guid(11),
@@ -1238,7 +1266,7 @@ mod tests {
                     slot: Some(3),
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                    identity: Some(id()),
                 },
                 MemberMeta {
                     guid: guid(12),
@@ -1250,7 +1278,7 @@ mod tests {
                     slot: Some(0),
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                    identity: Some(id()),
                 },
                 MemberMeta {
                     guid: guid(13),
@@ -1262,7 +1290,7 @@ mod tests {
                     slot: Some(29),
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(id((32 << 10) + (1 << 20) + 512)),
+                    identity: Some(id()),
                 },
             ],
             replacements: vec![],
@@ -1270,7 +1298,7 @@ mod tests {
         };
         assert_eq!(nr.validate(), Ok(()));
 
-        // External mode forbids tail_geom and requires identity on every member.
+        // External mode forbids tail_geom and requires non-empty identity on every member.
         let mut bad = nr.clone();
         bad.members[0].tail_geom = Some(d_p2_geom);
         assert!(matches!(
@@ -1279,6 +1307,12 @@ mod tests {
         ));
         let mut bad = nr.clone();
         bad.members[2].identity = None;
+        assert!(matches!(
+            bad.validate(),
+            Err(MetaError::BadMemberIdentity(_))
+        ));
+        let mut bad = nr.clone();
+        bad.members[2].identity = Some(DataDiskIdentity::default());
         assert!(matches!(
             bad.validate(),
             Err(MetaError::BadMemberIdentity(_))

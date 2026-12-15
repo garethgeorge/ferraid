@@ -139,34 +139,8 @@ pub fn sd_notify_stopping(status: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::tempdir;
     use std::time::Duration;
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ferraid_sd_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[test]
     fn sd_notify_unset_filesystem_socket_and_abstract_socket() {
@@ -181,8 +155,8 @@ mod tests {
         }
 
         // 2. Filesystem UnixDatagram socket via sd_notify_to.
-        let tmp = TmpDir::new("sdnotify");
-        let sock_path = tmp.path.join("notify.sock");
+        let tmp = tempdir();
+        let sock_path = tmp.path().join("notify.sock");
         let server = UnixDatagram::bind(&sock_path).unwrap();
         server
             .set_read_timeout(Some(Duration::from_secs(2)))

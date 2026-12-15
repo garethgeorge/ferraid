@@ -275,12 +275,11 @@ impl CoordState {
         );
     }
 
-    /// Update tracked secondary config mirror failures and emit
+    /// Update tracked config host replica failures and emit
     /// `ConfigMirrorDegraded` when the failure set changes.
     pub(super) fn sync_mirror_degraded(&self) {
-        let report = self.config.last_mirror_report();
         self.transitions
-            .sync_mirror_degraded(report.failed, &self.peek);
+            .sync_mirror_degraded(self.config.degraded_hosts(), &self.peek);
     }
 
     /// Construct a side-effect-free [`CoreSnapshot`] for `version`.
@@ -376,10 +375,10 @@ impl CoordState {
                     .into(),
             });
         }
-        let mirror_report = self.config.last_mirror_report();
-        if !mirror_report.failed.is_empty() {
+        let degraded_hosts = self.config.degraded_hosts();
+        if !degraded_hosts.is_empty() {
             warnings.push(PoolWarning::ConfigMirrorDegraded {
-                detail: format_mirror_failures(&mirror_report.failed),
+                detail: format_mirror_failures(&degraded_hosts),
             });
         }
         if self.user_recovery_unavailable.get() {

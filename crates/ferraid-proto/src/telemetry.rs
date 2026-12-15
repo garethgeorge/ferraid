@@ -384,16 +384,25 @@ pub struct ArrayLiveTotals {
     pub dev_p99_us: Option<u64>,
 }
 
-/// Per-member OS-layer telemetry snapshot carried in `StatusInfo` parallel to
-/// `ArrayStatus::members`: cumulative `IoClass` histograms (for Prometheus and
-/// drill-down views), rolling [`DiskLiveRates`], rolling intent rates/p99, and
+/// Per-member OS-layer cumulative telemetry snapshot carried in `StatusInfo`
+/// parallel to `ArrayStatus::members`: cumulative `IoClass` histograms (for
+/// Prometheus, cumulative status views, and client delta rate math) and
 /// wall-clock age of the most recent IO error.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskOsSnapshot {
     /// Cumulative OS-timed histograms per [`IoClass`] (`Data`, `Parity`, `Intent`, `Config`).
     pub lat: DevIoClassHist,
+    /// Milliseconds elapsed since the last recorded IO error on this disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_age_ms: Option<u64>,
+}
+
+/// Client-sampled rolling physical and intent-log rates for one member disk
+/// over the most recent telemetry interval.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskOsRates {
     /// Rolling physical read/write IOPS, bytes/sec, and p50/p99 over the latest tick.
-    pub rates: DiskLiveRates,
+    pub io: DiskLiveRates,
     /// Rolling intent-log write ops/sec over the latest tick.
     #[serde(default)]
     pub intent_writes_per_sec: u64,
@@ -403,9 +412,6 @@ pub struct DiskOsSnapshot {
     /// Rolling intent-log p99 latency (us) over the latest tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_p99_us: Option<u64>,
-    /// Milliseconds elapsed since the last recorded IO error on this disk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error_age_ms: Option<u64>,
 }
 
 impl DiskOsSnapshot {
@@ -471,17 +477,16 @@ pub fn compute_disk_rates(
     }
 }
 
-/// Convenience helper computing a full [`DiskOsSnapshot`] from previous and
+/// Compute client-sampled [`DiskOsRates`] over `dt_ms` from previous and
 /// current [`DiskMetrics`] + [`DevIoClassHist`] snapshots.
-pub fn compute_disk_os_snapshot(
+pub fn compute_disk_os_rates(
     prev_metrics: &DiskMetrics,
     curr_metrics: &DiskMetrics,
     prev_lat: &DevIoClassHist,
     curr_lat: &DevIoClassHist,
     dt_ms: u64,
-    last_error_age_ms: Option<u64>,
-) -> DiskOsSnapshot {
-    let rates = compute_disk_rates(
+) -> DiskOsRates {
+    let io = compute_disk_rates(
         prev_metrics,
         curr_metrics,
         &prev_lat.dev_read_hist(),
@@ -500,13 +505,11 @@ pub fn compute_disk_os_snapshot(
         .intent_combined_hist()
         .saturating_sub(&prev_lat.intent_combined_hist());
 
-    DiskOsSnapshot {
-        lat: *curr_lat,
-        rates,
+    DiskOsRates {
+        io,
         intent_writes_per_sec: rate_per_sec(d_intent_writes, dt_ms),
         intent_bps: rate_per_sec(d_intent_bytes, dt_ms),
         intent_p99_us: d_intent_lat.p99_us(),
-        last_error_age_ms,
     }
 }
 
@@ -1069,22 +1072,10 @@ mod tests {
         dev_hist.record_flush_us(IoClass::Intent, 300);
         dev_hist.record_write_us(IoClass::Config, 800);
 
-        let snap = compute_disk_os_snapshot(
-            &DiskMetrics::default(),
-            &DiskMetrics {
-                dev_reads: 1,
-                dev_read_bytes: 4096,
-                dev_writes: 1,
-                dev_write_bytes: 4096,
-                intent_writes: 1,
-                intent_bytes: 4096,
-                ..Default::default()
-            },
-            &DevIoClassHist::default(),
-            &dev_hist,
-            1000,
-            Some(123),
-        );
+        let snap = DiskOsSnapshot {
+            lat: dev_hist,
+            last_error_age_ms: Some(123),
+        };
         assert_eq!(snap.class_read_lat(IoClass::Data).count, 1);
         assert_eq!(snap.class_write_lat(IoClass::Parity).count, 1);
         assert_eq!(snap.class_flush_lat(IoClass::Intent).count, 1);
@@ -1093,6 +1084,57 @@ mod tests {
 
         let j = serde_json::to_string(&snap).unwrap();
         assert_eq!(serde_json::from_str::<DiskOsSnapshot>(&j).unwrap(), snap);
+
+        let snap_no_err = DiskOsSnapshot {
+            lat: dev_hist,
+            last_error_age_ms: None,
+        };
+        let j_no_err = serde_json::to_string(&snap_no_err).unwrap();
+        assert!(!j_no_err.contains("last_error_age_ms"));
+        assert_eq!(
+            serde_json::from_str::<DiskOsSnapshot>(&j_no_err).unwrap(),
+            snap_no_err
+        );
+
+        let curr_metrics = DiskMetrics {
+            dev_reads: 10,
+            dev_read_bytes: 40_960,
+            dev_writes: 20,
+            dev_write_bytes: 81_920,
+            intent_writes: 4,
+            intent_bytes: 16_384,
+            ..Default::default()
+        };
+        let os_rates = compute_disk_os_rates(
+            &DiskMetrics::default(),
+            &curr_metrics,
+            &DevIoClassHist::default(),
+            &dev_hist,
+            500,
+        );
+        assert_eq!(os_rates.io.read_iops, 20);
+        assert_eq!(os_rates.io.write_iops, 40);
+        assert_eq!(os_rates.io.read_bps, 81_920);
+        assert_eq!(os_rates.io.write_bps, 163_840);
+        assert!(os_rates.io.read_p50_us.is_some());
+        assert!(os_rates.io.write_p99_us.is_some());
+        assert_eq!(os_rates.intent_writes_per_sec, 8);
+        assert_eq!(os_rates.intent_bps, 32_768);
+        assert!(os_rates.intent_p99_us.is_some());
+
+        let rj = serde_json::to_string(&os_rates).unwrap();
+        assert_eq!(serde_json::from_str::<DiskOsRates>(&rj).unwrap(), os_rates);
+
+        let zero_rates = compute_disk_os_rates(
+            &DiskMetrics::default(),
+            &curr_metrics,
+            &DevIoClassHist::default(),
+            &dev_hist,
+            0,
+        );
+        assert_eq!(zero_rates.io.read_iops, 0);
+        assert_eq!(zero_rates.intent_writes_per_sec, 0);
+        assert_eq!(zero_rates.intent_bps, 0);
 
         let totals = compute_array_totals(
             &ArrayStats::default(),

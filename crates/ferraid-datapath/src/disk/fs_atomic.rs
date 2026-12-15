@@ -208,32 +208,8 @@ pub fn mon_group_gid() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::tempdir;
     use serde::Deserialize;
-    use std::path::PathBuf;
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ferraid_fsa_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct SampleDoc {
@@ -276,8 +252,8 @@ nobody:x:65534:
 
     #[test]
     fn atomic_write_remove_and_json_roundtrip() {
-        let tmp = TmpDir::new("roundtrip");
-        let sub = tmp.path.join("a/b");
+        let tmp = tempdir();
+        let sub = tmp.path().join("a/b");
         ensure_dir_mode(&sub, 0o750).unwrap();
         assert_eq!(
             fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
@@ -304,14 +280,14 @@ nobody:x:65534:
 
     #[test]
     fn atomic_write_cleans_up_temp_on_rename_error() {
-        let tmp = TmpDir::new("cleanup");
-        let blocking_dir = tmp.path.join("blocked");
+        let tmp = tempdir();
+        let blocking_dir = tmp.path().join("blocked");
         fs::create_dir_all(&blocking_dir).unwrap();
         fs::write(blocking_dir.join("child"), b"keep").unwrap();
 
         assert!(atomic_write(&blocking_dir, b"payload", 0o600).is_err());
 
-        let leftover: Vec<String> = fs::read_dir(&tmp.path)
+        let leftover: Vec<String> = fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())

@@ -310,23 +310,21 @@ impl UringDev {
     /// (512-truncated) or BLKGETSIZE64; alignment 512 for files, logical block
     /// size for block devices.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
-        let (file, len, io_align) = Self::open_backing(path, true)?;
+        let (file, len, io_align) = Self::open_backing(path)?;
         Ok(Self::from_opened(file, len, io_align, reactor))
     }
 
-    /// Blocking half of [`Self::open`]: open `path`, optionally take a
-    /// non-blocking exclusive `flock`, and query backing geometry (`ioctl`/stat).
+    /// Blocking half of [`Self::open`]: open `path`, acquire a non-blocking
+    /// exclusive `flock`, and query backing geometry (`ioctl`/stat).
     /// Returns `Send` values so live disk replacement can offload this via
     /// `smol::unblock` without stalling the coordinator event loop.
-    pub fn open_backing(path: &std::path::Path, lock: bool) -> Result<(File, u64, u32)> {
+    pub fn open_backing(path: &std::path::Path) -> Result<(File, u64, u32)> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
-        if lock {
-            flock_exclusive(&file, path)?;
-        }
+        flock_exclusive(&file, path)?;
         let geo = crate::io::backing_geometry(&file)?;
         Ok((file, geo.size_bytes, 1u32 << geo.logical_bs_shift))
     }
@@ -340,12 +338,6 @@ impl UringDev {
             len,
             io_align,
         }
-    }
-
-    /// Acquire a non-blocking exclusive `flock` on this open handle (used
-    /// after self-replace drops the old fd).
-    pub fn try_lock_exclusive(&self, label: &str) -> Result<()> {
-        flock_exclusive(&self.file, std::path::Path::new(label))
     }
 
     /// `(st_dev, st_ino)` identity of the underlying open file/device, used to

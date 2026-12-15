@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, NoHost};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, NoHost};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
@@ -117,7 +117,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     let array_guid = meta.array_guid;
     let mut mirror = block_on(ConfigMirror::format(
         all_disks.clone(),
-        None::<NoHost>,
+        Vec::<NoHost>::new(),
         meta,
     ))
     .expect("format succeeds");
@@ -144,7 +144,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
                 m.array_name = format!("pool-{tag}");
             }));
 
-            if let Err((Some(failed_pos), _)) = res {
+            if let Err((Some(FailedReplica::Disk(failed_pos)), _)) = res {
                 let failed_phys = active[failed_pos];
                 all_disks[failed_phys].0.clear_faults();
 
@@ -178,7 +178,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
             }
             match block_on(ConfigMirror::assemble(
                 all_disks.clone(),
-                None::<NoHost>,
+                Vec::<NoHost>::new(),
                 Some(&array_guid),
             )) {
                 Ok((reopened, _report)) => {
@@ -196,7 +196,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     }
     match block_on(ConfigMirror::assemble(
         all_disks,
-        None::<NoHost>,
+        Vec::<NoHost>::new(),
         Some(&array_guid),
     )) {
         Ok(_) => Ok(()),

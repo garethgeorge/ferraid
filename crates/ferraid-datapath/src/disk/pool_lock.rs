@@ -255,8 +255,6 @@ pub struct BootStartHints {
     pub config_backups: Vec<PathBuf>,
     #[serde(default)]
     pub by_ferraid_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub allow_grown_disk: bool,
 }
 
 impl BootStartHints {
@@ -270,7 +268,6 @@ impl BootStartHints {
             && self.intent_error_policy.is_none()
             && self.config_backups.is_empty()
             && self.by_ferraid_dir.is_none()
-            && !self.allow_grown_disk
     }
 }
 
@@ -647,34 +644,10 @@ fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::disk::fs_atomic::atomic_write;
+    use crate::test_support::tempdir;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ferraid_pl_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     fn test_guid(seed: u8) -> Guid {
         let mut b = [0u8; 32];
@@ -789,20 +762,20 @@ mod tests {
 
     #[test]
     fn atomic_runtime_meta_and_ublk_table_roundtrip_permissions_and_scan() {
-        let tmp = TmpDir::new("schemas");
+        let tmp = tempdir();
         let g1 = test_guid(1);
         let g2 = test_guid(2);
 
         // Missing files return Ok(None) and empty scan.
         assert_eq!(
-            read_runtime_meta(&meta_json_path(&tmp.path, g1)).unwrap(),
+            read_runtime_meta(&meta_json_path(tmp.path(), g1)).unwrap(),
             None
         );
         assert_eq!(
-            read_ublk_table(&ublk_json_path(&tmp.path, g1)).unwrap(),
+            read_ublk_table(&ublk_json_path(tmp.path(), g1)).unwrap(),
             None
         );
-        assert!(scan_runtime_pools(&tmp.path).unwrap().is_empty());
+        assert!(scan_runtime_pools(tmp.path()).unwrap().is_empty());
 
         let m1 = RuntimeMeta {
             pool_guid: g1.to_hex(),
@@ -821,27 +794,27 @@ mod tests {
             started_at_unix: 1734087329,
         };
 
-        let m1_path = meta_json_path(&tmp.path, g1);
+        let m1_path = meta_json_path(tmp.path(), g1);
         write_runtime_meta(&m1_path, &m1).unwrap();
-        write_runtime_meta(&meta_json_path(&tmp.path, g2), &m2).unwrap();
+        write_runtime_meta(&meta_json_path(tmp.path(), g2), &m2).unwrap();
 
         assert_eq!(read_runtime_meta(&m1_path).unwrap(), Some(m1.clone()));
         let mode_meta = fs::metadata(&m1_path).unwrap().mode() & 0o777;
         assert_eq!(mode_meta, 0o644);
 
         // Write a corrupt sibling pool dir and verify scan skips it without failing.
-        let bad_dir = pools_run_dir(&tmp.path).join("zzzz_corrupt");
+        let bad_dir = pools_run_dir(tmp.path()).join("zzzz_corrupt");
         fs::create_dir_all(&bad_dir).unwrap();
         fs::write(bad_dir.join(META_JSON_FILENAME), b"{ not json").unwrap();
 
-        let scanned = scan_runtime_pools(&tmp.path).unwrap();
+        let scanned = scan_runtime_pools(tmp.path()).unwrap();
         assert_eq!(scanned.len(), 2);
         let names: Vec<&str> = scanned.iter().map(|(_, m)| m.pool_name.as_str()).collect();
         assert!(names.contains(&"tank"));
         assert!(names.contains(&"media"));
 
         // UblkRecoveryTable atomic write, mode 0600, overwrite, and remove.
-        let ublk_path = ublk_json_path(&tmp.path, g1);
+        let ublk_path = ublk_json_path(tmp.path(), g1);
         let table = UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: g1.to_hex(),
@@ -877,10 +850,10 @@ mod tests {
 
     #[test]
     fn pool_lock_guard_contention_holder_pid_and_release() {
-        let tmp = TmpDir::new("locks");
+        let tmp = tempdir();
         let g = test_guid(7);
-        let lock_path = pool_lock_path(&tmp.path, g);
-        let meta_path = meta_json_path(&tmp.path, g);
+        let lock_path = pool_lock_path(tmp.path(), g);
+        let meta_path = meta_json_path(tmp.path(), g);
 
         // Write sibling meta.json to test best-effort holder_pid lookup on pool.lock contention.
         write_runtime_meta(
@@ -901,8 +874,8 @@ mod tests {
         assert_eq!(guard.pool_lock_path(), lock_path.as_path());
         let mode_lock = fs::metadata(&lock_path).unwrap().mode() & 0o777;
         assert_eq!(mode_lock, 0o600);
-        let run_mode = fs::metadata(&tmp.path).unwrap().mode() & 0o777;
-        let pools_mode = fs::metadata(pools_run_dir(&tmp.path)).unwrap().mode() & 0o777;
+        let run_mode = fs::metadata(tmp.path()).unwrap().mode() & 0o777;
+        let pools_mode = fs::metadata(pools_run_dir(tmp.path())).unwrap().mode() & 0o777;
         assert_eq!(run_mode, RUN_DIR_MODE);
         assert_eq!(pools_mode, RUN_DIR_MODE);
 
@@ -922,8 +895,8 @@ mod tests {
 
     #[test]
     fn by_ferraid_symlink_create_replace_rotate_and_remove() {
-        let tmp = TmpDir::new("symlinks");
-        let base = tmp.path.join("by-ferraid");
+        let tmp = tempdir();
+        let base = tmp.path().join("by-ferraid");
 
         // Reject unsafe names.
         assert!(ensure_member_symlink(&base, "../bad", "d0", Path::new("/dev/ublkb0")).is_err());
@@ -976,12 +949,12 @@ mod tests {
 
     #[test]
     fn boot_start_hints_write_consume_and_remove_roundtrip() {
-        let tmp = TmpDir::new("start_opts");
+        let tmp = tempdir();
         let g = test_guid(21);
-        let p = start_opts_json_path(&tmp.path, g);
+        let p = start_opts_json_path(tmp.path(), g);
         assert_eq!(
             p,
-            tmp.path
+            tmp.path()
                 .join(POOLS_SUBDIR)
                 .join(g.to_hex())
                 .join(START_OPTS_JSON_FILENAME)
@@ -995,9 +968,8 @@ mod tests {
             scan_dir: Some(PathBuf::from("/tmp/devs")),
             intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
             intent_error_policy: Some(ExternalIntentErrorPolicy::FailClosed),
-            config_backups: vec![PathBuf::from("/mnt/usb/backup.json")],
+            config_backups: vec![PathBuf::from("/mnt/usb/backup")],
             by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
-            allow_grown_disk: true,
         };
         assert!(!hints.is_default());
         assert!(BootStartHints::default().is_default());
@@ -1033,8 +1005,8 @@ mod tests {
     fn concurrent_atomic_write_file() {
         use std::sync::Arc;
 
-        let tmp = TmpDir::new("concurrent_write");
-        let target = Arc::new(tmp.path.join("ublk.json"));
+        let tmp = tempdir();
+        let target = Arc::new(tmp.path().join("ublk.json"));
 
         let mut threads = Vec::new();
         for t in 0..8usize {
@@ -1055,7 +1027,7 @@ mod tests {
         let mode = fs::metadata(&*target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, UBLK_JSON_MODE);
 
-        let leftover: Vec<String> = fs::read_dir(&tmp.path)
+        let leftover: Vec<String> = fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())

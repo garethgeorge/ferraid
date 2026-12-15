@@ -34,9 +34,9 @@ use ferraid_core::meta_region::{
     Anchor, META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor,
 };
 use ferraid_proto::rpc::{
-    ArrayEvent, ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist,
-    MemberStatus, MetadataStatus, PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
-    VdevStatus, WireRequest, WireResponse,
+    ArrayEvent, ArrayState, ConfirmFlags, JobAction, LatencyHist, MemberStatus, MetadataStatus,
+    PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, VdevStatus, WireRequest,
+    WireResponse,
 };
 use ferraid_proto::status::ArrayStatus;
 use ferraid_sim::testkit::drive;
@@ -1008,7 +1008,6 @@ fn fuzz_rpc_json_deserialization() {
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
         },
-        array_totals: ArrayLiveTotals::default(),
         disk_os: Vec::new(),
         vdevs: vec![VdevStatus {
             name: "d0".into(),
@@ -1020,7 +1019,6 @@ fn fuzz_rpc_json_deserialization() {
             guest_lat: LatencyHist::default(),
             guest_read_lat: LatencyHist::default(),
             guest_write_lat: LatencyHist::default(),
-            guest_rates: DiskLiveRates::default(),
         }],
         recent_events: Vec::new(),
     };
@@ -1273,7 +1271,7 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
             win0.flush().await.unwrap();
             match ConfigMirror::read_agree(
                 vec![(d, g), (d_stale, g)],
-                None::<NoHost>,
+                Vec::<NoHost>::new(),
                 Some(&array_guid),
             )
             .await
@@ -1359,9 +1357,83 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
 
             let _ = read_best(&d1, &g, Some(&array_guid)).await;
             let _ = read_best(&d2, &g, Some(&array_guid)).await;
-            let _ =
-                ConfigMirror::read_agree(vec![(d1, g), (d2, g)], None::<NoHost>, Some(&array_guid))
-                    .await;
+            let _ = ConfigMirror::read_agree(
+                vec![(d1, g), (d2, g)],
+                Vec::<NoHost>::new(),
+                Some(&array_guid),
+            )
+            .await;
         });
     }
+}
+
+// ============================================================================
+// 7. `ferraid_sim::parser_fuzz` byte-slice entrypoints & deterministic driver
+// ============================================================================
+
+#[test]
+fn parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs() {
+    use ferraid_core::config_store::{CommitPhase, ConfigEnvelope};
+    use ferraid_core::meta::Hash128;
+    use ferraid_sim::parser_fuzz::{
+        ParserFuzzSummary, fuzz_anchor_bytes, fuzz_array_meta_bytes, fuzz_config_slots_bytes,
+        fuzz_intent_log_bytes, fuzz_parsers_one, fuzz_rpc_json_bytes, fuzz_svp_page_bytes,
+    };
+
+    let meta = sample_meta();
+    let meta_json = serde_json::to_vec(&meta).unwrap();
+    let env_json = serde_json::to_vec(
+        &ConfigEnvelope::new(1, 1, CommitPhase::Committed, Hash128::ZERO, meta).unwrap(),
+    )
+    .unwrap();
+    let req_json = serde_json::to_vec(&WireRequest::new(RpcRequest::Ping)).unwrap();
+
+    let mut sealed_page = vec![0u8; PAGE_SIZE];
+    seal_page(
+        PageRole::ConfigHeader,
+        &sample_guid(0xAA).uuid16(),
+        1,
+        b"valid",
+        &mut sealed_page,
+    )
+    .unwrap();
+    let oversized_zero = vec![0u8; 2 * PAGE_SIZE];
+    let page_ff = vec![0xFFu8; PAGE_SIZE];
+
+    let corpus: &[&[u8]] = &[
+        b"",
+        b"{}",
+        &[0u8; 1],
+        &[0xFFu8; 13],
+        &[0u8; 41],
+        &[0u8; 96],
+        &meta_json,
+        &env_json,
+        &req_json,
+        &sealed_page,
+        &page_ff,
+        &oversized_zero,
+    ];
+
+    for input in corpus {
+        fuzz_svp_page_bytes(input);
+        fuzz_anchor_bytes(input);
+        fuzz_intent_log_bytes(input);
+        fuzz_array_meta_bytes(input);
+        fuzz_rpc_json_bytes(input);
+        fuzz_config_slots_bytes(input);
+    }
+
+    let mut agg = ParserFuzzSummary::default();
+    for seed in 0..8u64 {
+        let s = fuzz_parsers_one(seed, 16).unwrap_or_else(|f| panic!("{f}"));
+        agg += s;
+    }
+    assert!(agg.svp_inputs > 0);
+    assert!(agg.anchor_inputs > 0);
+    assert!(agg.intent_log_inputs > 0);
+    assert!(agg.array_meta_inputs > 0);
+    assert!(agg.rpc_json_inputs > 0);
+    assert!(agg.config_slot_inputs > 0);
+    assert_eq!(agg.total_inputs, 8 * 16 * 6);
 }

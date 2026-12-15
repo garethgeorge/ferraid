@@ -1372,11 +1372,8 @@ mod tests {
 
     #[test]
     fn record_vdev_in_ublk_table_records_incrementally_and_preserves_siblings() {
-        let dir =
-            std::env::temp_dir().join(format!("ferraid_ublk_prestart_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ublk_path = dir.join("ublk.json");
+        let dir = crate::test_support::tempdir();
+        let ublk_path = dir.path().join("ublk.json");
         let pool_guid = "11".repeat(32);
 
         // First vdev recorded before START_DEV creates the table immediately.
@@ -1415,7 +1412,5 @@ mod tests {
         assert!(ublk_path.exists());
         cleanup_failed_fresh_ublk_table(None, Some(&ublk_path));
         assert!(!ublk_path.exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

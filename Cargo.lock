@@ -733,10 +733,10 @@ dependencies = [
  "ferraid-datapath",
  "ferraid-proto",
  "libc",
- "log",
  "ratatui",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -750,7 +750,6 @@ dependencies = [
  "ferraid-proto",
  "libc",
  "log",
- "serde",
  "serde_json",
  "sha2",
  "smol",

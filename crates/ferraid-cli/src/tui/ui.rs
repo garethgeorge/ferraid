@@ -302,8 +302,11 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
 
     // Right: Aggregate Array Live Stats & Latency Sparklines.
     let mut lines = Vec::new();
-    if let Some(ref snap) = pool.snapshot {
-        let t = &snap.array_totals;
+    if pool.snapshot.is_some() {
+        let t = pool
+            .latest_sample()
+            .map(|s| s.array_totals)
+            .unwrap_or_default();
         let plain = RenderStyle::PLAIN;
         let amp = match t.write_amp_x100 {
             Some(x) => format!("  amp {:.2}x", x as f64 / 100.0),
@@ -495,8 +498,12 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         .enumerate()
         .map(|(i, m)| {
             let selected = i == state.selected_disk;
-            let os = snap.disk_os.get(i);
-            let rates = os.map(|s| s.rates).unwrap_or_default();
+            let dr = pool
+                .latest_sample()
+                .and_then(|s| s.disk_rates.get(i))
+                .copied()
+                .unwrap_or_default();
+            let rates = dr.io;
             let role = if is_nonraid && m.role == MemberRole::Parity {
                 match m.slot {
                     Some(0) => "parity-P",
@@ -521,7 +528,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 if st.intent_degraded_members.contains(&m.name) {
                     "▲ err".into()
                 } else {
-                    format!("{}/s", os.map(|s| s.intent_writes_per_sec).unwrap_or(0))
+                    format!("{}/s", dr.intent_writes_per_sec)
                 }
             } else {
                 "—".into()

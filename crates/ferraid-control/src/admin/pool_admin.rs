@@ -41,18 +41,17 @@ use ferraid_core::meta_region::MetaGeometry;
 
 use crate::admin::pool_create::{DataInitMode, best_effort_udevadm_settle};
 use ferraid_datapath::disk::device::{
-    collect_hw_ids, is_block_partition, lookup_kernel_partition_gpt_by_path, open_locked_ro,
+    DeviceKey, is_block_partition, lookup_kernel_partition_table_by_path, open_locked_ro,
     open_locked_rw,
 };
-use ferraid_datapath::disk::discovery::identity_bind::BindPolicy;
 use ferraid_datapath::disk::discovery::{
-    AnchoredReplica, AssembleOptions, DeviceKey, FileOpener, InspectOptions, PoolLocality,
-    ScanDirs, assemble_pool, classify_pool_locality, inspect_candidate_sources, scan_candidates_in,
+    AnchoredReplica, AssembleOptions, FileOpener, InspectOptions, PoolLocality, ScanDirs,
+    assemble_pool, classify_pool_locality, inspect_candidate_sources, scan_candidates_in,
     scan_gpt_meta_fast_path,
 };
 use ferraid_datapath::disk::host_config::{
-    PosixHostConfigStore, host_pools_dir, matches_pool_selector, resolve_intent_log_dir,
-    scan_host_configs, store_for_pool, write_mirrors_conf,
+    PosixHostConfigStore, host_pools_dir, host_stores_for_pool, matches_pool_selector,
+    resolve_intent_log_dir, scan_host_configs, write_mirrors_conf,
 };
 use ferraid_datapath::disk::member_format::{
     PlannedGptMember, ZeroTouchMember, commit_gpt_member, external_intent_path,
@@ -160,7 +159,6 @@ fn open_pool_internal(
     pool: &str,
     devices: &[PathBuf],
     host_config_dir: Option<&Path>,
-    bind_policy: BindPolicy,
     allow_bind_errors: bool,
 ) -> Result<LocatedPool> {
     let opts = AssembleOptions {
@@ -171,13 +169,13 @@ fn open_pool_internal(
         host_config_dir: host_config_dir.map(Path::to_path_buf),
         extra_config_mirrors: Vec::new(),
         intent_log_dir: None,
-        bind_policy,
         scan_dirs: None,
         auto_scan_when_empty: false,
         create_standins: false,
         require_pool_match: true,
         allow_missing_payloads: true,
         allow_bind_errors: allow_bind_errors || devices.is_empty(),
+        defer_roll_forward: false,
     };
     let mut opener = FileOpener::new();
     let assembly = assemble_pool(devices, &opts, &mut opener)?;
@@ -228,7 +226,7 @@ pub fn open_pool_in(
     devices: &[PathBuf],
     host_config_dir: Option<&Path>,
 ) -> Result<LocatedPool> {
-    open_pool_internal(pool, devices, host_config_dir, BindPolicy::default(), false)
+    open_pool_internal(pool, devices, host_config_dir, false)
 }
 
 /// Require every config-bearing `state: ok` member (except `skip`, if given) to
@@ -283,7 +281,6 @@ fn open_pool_locked(
     member_devices: &[PathBuf],
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    bind_policy: BindPolicy,
     allow_bind_errors: bool,
 ) -> Result<LockedPool> {
     let pre_lock = if let Some(guid) = resolve_local_pool_guid(pool, host_config_dir) {
@@ -291,13 +288,7 @@ fn open_pool_locked(
     } else {
         None
     };
-    let lp = open_pool_internal(
-        pool,
-        member_devices,
-        host_config_dir,
-        bind_policy,
-        allow_bind_errors,
-    )?;
+    let lp = open_pool_internal(pool, member_devices, host_config_dir, allow_bind_errors)?;
     let pool_lock = match pre_lock {
         Some(guard) => guard,
         None => acquire_pool_lock_for(run_dir, lp.meta.array_guid)?,
@@ -316,7 +307,7 @@ fn commit_offline_update(
     edit: impl FnOnce(&mut ArrayMeta),
 ) -> Result<(u64, usize)> {
     let fanout = fanout_disks(lp, exclude, extra)?;
-    let replica_count = fanout.len() + usize::from(lp.mirror.host().is_some());
+    let replica_count = fanout.len() + lp.mirror.host_count();
     lp.mirror.set_disks(fanout);
     let seqno =
         smol::block_on(lp.mirror.update(edit)).map_err(|e| anyhow::anyhow!("{context}: {e}"))?;
@@ -324,12 +315,16 @@ fn commit_offline_update(
 }
 
 fn host_pool_dir_of(lp: &LocatedPool) -> Result<&Path> {
-    lp.mirror.host().map(|h| h.pool_dir()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "pool '{}' missing local host config store",
-            lp.meta.array_name
-        )
-    })
+    lp.mirror
+        .hosts()
+        .next()
+        .map(|h| h.pool_dir())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pool '{}' missing local host config store",
+                lp.meta.array_name
+            )
+        })
 }
 
 /// The mirror fan-out set for a commit: every located `state: ok`
@@ -464,18 +459,10 @@ pub fn add_data_disks_with_options(
         member_devices,
         opts.host_config_dir.as_deref(),
         opts.run_dir.as_deref(),
-        BindPolicy::default(),
         false,
     )?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
-
-    if lp.meta.metadata_mode == MetadataMode::Gpt {
-        ensure!(
-            opts.data_init != DataInitMode::Raw,
-            "unpartitioned raw data disks are not supported on --mode gpt pools; use a whole disk or a --mode external pool"
-        );
-    }
 
     for m in &lp.meta.members {
         if m.role == MemberRole::Data && m.state == MemberState::Failed {
@@ -510,7 +497,6 @@ pub fn add_data_disks_with_options(
     let pf_opts = PreflightOpts {
         adopt: opts.data_init == DataInitMode::Adopt,
         force: opts.force,
-        raw: opts.data_init == DataInitMode::Raw,
         external_mode: lp.meta.metadata_mode == MetadataMode::External,
     };
     let mut pf_reports = Vec::with_capacity(new_data.len());
@@ -637,11 +623,9 @@ pub fn add_data_disks_with_options(
                 for path in new_data {
                     new_locks.push(open_locked_ro(path)?);
                 }
-                let raw = opts.data_init == DataInitMode::Raw;
-
                 let mut probes: Vec<ZeroTouchMember> = Vec::with_capacity(new_data.len());
                 for (idx, path) in new_data.iter().enumerate() {
-                    probes.push(probe_zero_touch_member(path, &new_locks[idx], raw)?);
+                    probes.push(probe_zero_touch_member(path, &new_locks[idx])?);
                 }
 
                 let parity_cover = compute_and_check_add_parity_cover(
@@ -807,7 +791,6 @@ fn remove_disk_inner(
         member_devices,
         opts.host_config_dir.as_deref(),
         opts.run_dir.as_deref(),
-        BindPolicy::default(),
         false,
     )?;
     let lp = &mut locked.lp;
@@ -1044,16 +1027,16 @@ pub fn import_pool(
         replica_windows.push((win, rep.geom));
     }
 
-    let host_store = store_for_pool(host_config_dir, array_guid, config_mirrors)?;
-    let config_path = host_store.config_path();
-    if !host_store.secondary_mirrors().is_empty() {
-        write_mirrors_conf(host_store.pool_dir(), host_store.secondary_mirrors())?;
+    let host_stores = host_stores_for_pool(host_config_dir, array_guid, config_mirrors)?;
+    let config_path = host_stores[0].config_path();
+    if !config_mirrors.is_empty() {
+        write_mirrors_conf(host_stores[0].pool_dir(), config_mirrors)?;
     }
 
     let mut mirror = smol::block_on(
         ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::read_agree(
             replica_windows,
-            Some(host_store),
+            host_stores,
             Some(&array_guid),
         ),
     )
@@ -1137,14 +1120,7 @@ pub fn rebind_disks_with_devices(
     let map_paths: Vec<PathBuf> = maps.iter().map(|(_, p)| p.clone()).collect();
     dedup_canonical_devices(&map_paths)?;
 
-    let mut locked = open_pool_locked(
-        pool,
-        member_devices,
-        host_config_dir,
-        run_dir,
-        BindPolicy { allow_grown: true },
-        true,
-    )?;
+    let mut locked = open_pool_locked(pool, member_devices, host_config_dir, run_dir, true)?;
     let lp = &mut locked.lp;
 
     ensure!(
@@ -1172,7 +1148,6 @@ pub fn rebind_disks_with_devices(
 
         let pf_opts = PreflightOpts {
             adopt: !force,
-            raw: false,
             force,
             external_mode: true,
         };
@@ -1185,7 +1160,7 @@ pub fn rebind_disks_with_devices(
             })?;
 
         let ro_lock = open_locked_ro(new_path)?;
-        let fresh_id = probe_rebind_identity(
+        let (fresh_id, avail_len) = probe_rebind_identity(
             new_path,
             &ro_lock,
             rep.dev_len,
@@ -1199,12 +1174,12 @@ pub fn rebind_disks_with_devices(
             .checked_add(member.effective_usable())
             .ok_or_else(|| anyhow::anyhow!("member {} range overflow", member.name))?;
         ensure!(
-            fresh_id.dev_len_bytes >= required_end,
+            avail_len >= required_end,
             "rebind target {} for member '{}' is too small: {} bytes < required {} \
              (io_offset {} + usable {})",
             new_path.display(),
             member.name,
-            fresh_id.dev_len_bytes,
+            avail_len,
             required_end,
             member.io_offset,
             member.effective_usable()
@@ -1246,15 +1221,15 @@ fn probe_rebind_identity(
     dev_len: u64,
     is_block: bool,
     member: &MemberMeta,
-) -> Result<DataDiskIdentity> {
+) -> Result<(DataDiskIdentity, u64)> {
     if member.io_offset == 0 {
-        return Ok(probe_zero_touch_member(path, file, false)?.identity);
+        let probed = probe_zero_touch_member(path, file)?;
+        return Ok((probed.identity, probed.p1_len));
     }
 
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let hw_ids = collect_hw_ids(&canon);
-    let (part_uuid, gpt_disk_guid) = if is_block && is_block_partition(&canon) {
-        match lookup_kernel_partition_gpt_by_path(&canon) {
+    let (part_uuid, disk_guid) = if is_block && is_block_partition(&canon) {
+        match lookup_kernel_partition_table_by_path(&canon) {
             Some((pu, _tg, dg)) => (Some(pu), Some(dg)),
             None => (None, None),
         }
@@ -1271,22 +1246,19 @@ fn probe_rebind_identity(
         let dg = sources
             .into_iter()
             .find(|s| s.slice_offset == 0)
-            .and_then(|s| s.cand.gpt_disk_guid);
+            .and_then(|s| s.cand.disk_guid);
         (None, dg)
     };
-    let file_hint =
-        if !is_block && part_uuid.is_none() && gpt_disk_guid.is_none() && hw_ids.is_empty() {
-            Some(canon.display().to_string())
-        } else {
-            None
-        };
-    Ok(DataDiskIdentity {
-        dev_len_bytes: dev_len,
+    let identity = DataDiskIdentity {
         part_uuid,
-        gpt_disk_guid,
-        hw_ids,
-        file_hint,
-    })
+        disk_guid,
+    };
+    ensure!(
+        !identity.is_empty(),
+        "rebind target {} has neither a valid GPT nor MBR partition table",
+        path.display()
+    );
+    Ok((identity, dev_len))
 }
 
 /// Summary of [`rename_pool_offline`].
@@ -1308,14 +1280,7 @@ pub fn rename_pool_offline(
 ) -> Result<RenamePoolReport> {
     ferraid_datapath::disk::pool_lock::validate_safe_name(new_name)
         .context("invalid new pool name")?;
-    let mut locked = open_pool_locked(
-        pool,
-        member_devices,
-        host_config_dir,
-        run_dir,
-        BindPolicy::default(),
-        false,
-    )?;
+    let mut locked = open_pool_locked(pool, member_devices, host_config_dir, run_dir, false)?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
     let old_name = lp.meta.array_name.clone();
@@ -1361,14 +1326,7 @@ pub fn rename_disk_offline(
 ) -> Result<RenameDiskReport> {
     ferraid_datapath::disk::pool_lock::validate_safe_name(new_name)
         .context("invalid new disk name")?;
-    let mut locked = open_pool_locked(
-        pool,
-        member_devices,
-        host_config_dir,
-        run_dir,
-        BindPolicy::default(),
-        false,
-    )?;
+    let mut locked = open_pool_locked(pool, member_devices, host_config_dir, run_dir, false)?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
     let target = lp
@@ -1423,14 +1381,7 @@ pub fn recover_pool_offline(
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<RecoverPoolReport> {
-    let mut locked = open_pool_locked(
-        pool,
-        member_devices,
-        host_config_dir,
-        run_dir,
-        BindPolicy::default(),
-        false,
-    )?;
+    let mut locked = open_pool_locked(pool, member_devices, host_config_dir, run_dir, false)?;
     let lp = &mut locked.lp;
     let prev_seqno = lp.seqno;
     let (new_seqno, replicas_synced) = commit_offline_update(
@@ -1574,8 +1525,10 @@ pub fn wipe_devices_for_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::pool_create::tests::write_test_gpt_p1;
     use crate::admin::pool_create::{CreateOptions, format_pool_with_options};
+    use crate::test_support::{
+        make_disk, make_mbr_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1,
+    };
     use ferraid_core::config_store::read_best;
     use ferraid_core::meta_region::probe_anchor;
     use ferraid_datapath::disk::member_format::{
@@ -1583,37 +1536,6 @@ mod tests {
     };
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!("ferraid_admin_{}_{}_{tag}", std::process::id(), id));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn make_disk(path: &Path, len: u64) {
-        let f = std::fs::File::create(path).unwrap();
-        f.set_len(len).unwrap();
-    }
 
     fn open_p2_window(path: &Path, rw: bool) -> (WindowedDev<FileDev>, MetaGeometry) {
         let layout = find_member_gpt_layout(path).unwrap().expect("GPT present");
@@ -1630,12 +1552,12 @@ mod tests {
 
     #[test]
     fn remove_parity_marks_remaining_parity_all_dirty() {
-        let dir = TmpDir::new("rmparity");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let p0 = dir.join("p0.img");
-        let p1 = dir.join("p1.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
         for p in [&d0, &d1, &p0, &p1] {
             make_disk(p, DISK_LEN);
         }
@@ -1677,7 +1599,7 @@ mod tests {
             &RemoveOptions {
                 host_config_dir: Some(pools_dir),
                 meta_dir: None,
-                run_dir: Some(dir.join("run")),
+                run_dir: Some(dir.path().join("run")),
             },
         )
         .unwrap();
@@ -1711,13 +1633,13 @@ mod tests {
 
     #[test]
     fn remove_with_second_absent_failed_data_member_does_not_panic() {
-        let dir = TmpDir::new("twofailed");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let d2 = dir.join("d2.img");
-        let p0 = dir.join("p0.img");
-        let p1 = dir.join("p1.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let d2 = dir.path().join("d2.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
         for p in [&d0, &d1, &d2, &p0, &p1] {
             make_disk(p, DISK_LEN);
         }
@@ -1760,7 +1682,7 @@ mod tests {
             &RemoveOptions {
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
-                run_dir: Some(dir.join("run")),
+                run_dir: Some(dir.path().join("run")),
             },
         )
         .unwrap();
@@ -1774,11 +1696,11 @@ mod tests {
 
     #[test]
     fn open_pool_skips_roll_forward_on_failed_disk() {
-        let dir = TmpDir::new("norollfailed");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
         for p in [&d0, &d1, &p0] {
             make_disk(p, DISK_LEN);
         }
@@ -1838,11 +1760,11 @@ mod tests {
 
     #[test]
     fn add_data_disks_rejects_duplicate_paths() {
-        let dir = TmpDir::new("adddup");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        let d1 = dir.join("d1.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d1 = dir.path().join("d1.img");
         for p in [&d0, &p0, &d1] {
             make_disk(p, DISK_LEN);
         }
@@ -1861,7 +1783,7 @@ mod tests {
 
         let opts = AddOptions {
             host_config_dir: Some(pools_dir),
-            run_dir: Some(dir.join("run")),
+            run_dir: Some(dir.path().join("run")),
             ..Default::default()
         };
         let err = add_data_disks_with_options(
@@ -1893,16 +1815,16 @@ mod tests {
 
     #[test]
     fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
-        let dir = TmpDir::new("import_modes");
-        let orig_host = dir.join("orig_host");
-        let new_host_default = dir.join("new_host_default");
-        let new_host_clean = dir.join("new_host_clean");
-        let data_only_host = dir.join("data_only_host");
-        let mirror_dir = dir.join("mirror_target");
+        let dir = tempdir();
+        let orig_host = dir.path().join("orig_host");
+        let new_host_default = dir.path().join("new_host_default");
+        let new_host_clean = dir.path().join("new_host_clean");
+        let data_only_host = dir.path().join("data_only_host");
+        let mirror_dir = dir.path().join("mirror_target");
         std::fs::create_dir_all(&mirror_dir).unwrap();
 
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
         make_disk(&d0, DISK_LEN);
         make_disk(&p0, DISK_LEN);
 
@@ -1927,7 +1849,7 @@ mod tests {
         );
         assert!(open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean)).is_err());
 
-        let run_dir = dir.join("run");
+        let run_dir = dir.path().join("run");
         // 1. Import with `--trust-existing-parity` onto `new_host_clean`.
         let rep_clean = import_pool(
             "nomad",
@@ -1991,25 +1913,21 @@ mod tests {
 
     #[test]
     fn rebind_disks_updates_identity_and_rejects_undersized_target() {
-        let dir = TmpDir::new("rebind_test");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        let d0_moved = dir.join("d0_moved.img");
-        let d0_tiny = dir.join("d0_tiny.img");
-        let disk_len = 2u64 << 20;
-        make_disk(&d0, disk_len);
-        make_disk(&p0, disk_len);
-        make_disk(&d0_moved, disk_len);
-        make_disk(&d0_tiny, 512 << 10);
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d0_moved = dir.path().join("d0_moved.img");
+        let d0_tiny = dir.path().join("d0_tiny.img");
+        let disk_len = 4u64 << 20;
+        make_mbr_disk(&d0, disk_len, 0x2100_0001);
+        make_mbr_disk(&p0, disk_len, 0x2100_0002);
+        let moved_mbr = make_mbr_disk(&d0_moved, disk_len, 0x2100_0003);
+        make_mbr_disk(&d0_tiny, 2u64 << 20, 0x2100_0004);
 
         let uuid_raw = [0x22u8; 16];
-        {
-            let f = OpenOptions::new().write(true).open(&d0_moved).unwrap();
-            f.write_all_at(b"XFSB", 0).unwrap();
-            f.write_all_at(&uuid_raw, 32).unwrap();
-            f.sync_data().unwrap();
-        }
+        let p1_start = moved_mbr.partition(1).unwrap().start_bytes(512);
+        stamp_xfs_magic(&d0_moved, p1_start, &uuid_raw);
 
         format_pool_with_options(
             "extrebind",
@@ -2019,14 +1937,14 @@ mod tests {
             REGION,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let run_dir = dir.join("run");
+        let run_dir = dir.path().join("run");
         let err = rebind_disks(
             "extrebind",
             &[("d0".into(), d0_tiny)],
@@ -2051,22 +1969,19 @@ mod tests {
 
         let lp = open_pool_in("extrebind", &[d0_moved.clone(), p0], Some(&pools_dir)).unwrap();
         let d0_id = lp.meta.members[0].identity.as_ref().unwrap();
-        assert_eq!(d0_id.dev_len_bytes, disk_len);
-        assert_eq!(
-            d0_id.file_hint.as_deref(),
-            Some(std::fs::canonicalize(&d0_moved).unwrap().to_str().unwrap())
-        );
+        assert_eq!(d0_id.part_uuid.as_deref(), Some("21000003-01"));
+        assert_eq!(d0_id.disk_guid.as_deref(), Some("21000003"));
     }
 
     #[test]
     fn gpt_add_joins_p2_to_config_mirror_and_external_remove_cleans_intent() {
-        let dir = TmpDir::new("gpt_add_rm");
-        let pools_dir = dir.join("pools");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
 
         // 1. GPT `--keep-existing-data` add of d1: appends Partition 2 and joins ConfigMirror!
-        let d0 = dir.join("gpt_d0.img");
-        let d1 = dir.join("gpt_d1.img");
-        let p0 = dir.join("gpt_p0.img");
+        let d0 = dir.path().join("gpt_d0.img");
+        let d1 = dir.path().join("gpt_d1.img");
+        let p0 = dir.path().join("gpt_p0.img");
         for p in [&d0, &d1, &p0] {
             make_disk(p, DISK_LEN);
         }
@@ -2075,11 +1990,7 @@ mod tests {
             let p1_first_lba = (1u64 << 20) / 512;
             let p1_last_lba = ((3u64 << 20) / 512) - 1;
             write_test_gpt_p1(&d1, DISK_LEN, p1_first_lba, p1_last_lba, 0, "adopted-d1");
-            let f = OpenOptions::new().read(true).write(true).open(&d1).unwrap();
-            let p1_start = p1_first_lba * 512;
-            f.write_all_at(b"XFSB", p1_start).unwrap();
-            f.write_all_at(&[0x55; 16], p1_start + 32).unwrap();
-            f.sync_data().unwrap();
+            stamp_xfs_magic(&d1, p1_first_lba * 512, &[0x55; 16]);
         }
         let created = format_pool_with_options(
             "gptgrow",
@@ -2096,7 +2007,7 @@ mod tests {
         )
         .unwrap();
 
-        let run_dir = dir.join("run");
+        let run_dir = dir.path().join("run");
         let add_rep = add_data_disks_with_options(
             "gptgrow",
             &[d0, p0],
@@ -2123,11 +2034,11 @@ mod tests {
         assert_eq!(doc.meta.members.len(), 3);
 
         // 2. External P=2 -> remove p1 cleans up obsolete `intent_p1.img`.
-        let od0 = dir.join("ext_d0.img");
-        let op0 = dir.join("ext_p0.img");
-        let op1 = dir.join("ext_p1.img");
-        for p in [&od0, &op0, &op1] {
-            make_disk(p, 2u64 << 20);
+        let od0 = dir.path().join("ext_d0.img");
+        let op0 = dir.path().join("ext_p0.img");
+        let op1 = dir.path().join("ext_p1.img");
+        for (idx, p) in [&od0, &op0, &op1].iter().enumerate() {
+            make_mbr_disk(p, 2u64 << 20, 0x2200_0001 + idx as u32);
         }
         let ext_created = format_pool_with_options(
             "extrm",
@@ -2137,7 +2048,7 @@ mod tests {
             REGION,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
@@ -2166,12 +2077,12 @@ mod tests {
 
     #[test]
     fn gpt_import_boot_resync_semantics() {
-        let dir = TmpDir::new("gpt_import_boot");
-        let orig_host = dir.join("orig_host");
-        let clean_host = dir.join("clean_host");
-        let fenced_host = dir.join("fenced_host");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let orig_host = dir.path().join("orig_host");
+        let clean_host = dir.path().join("clean_host");
+        let fenced_host = dir.path().join("fenced_host");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
         make_disk(&d0, DISK_LEN);
         make_disk(&p0, DISK_LEN);
 
@@ -2207,7 +2118,7 @@ mod tests {
             boot.join.join().unwrap().unwrap();
         }
 
-        let run_dir = dir.join("run");
+        let run_dir = dir.path().join("run");
         // Import with `--trust-existing-parity` onto `clean_host`: next boot is CLEAN.
         let rep_clean = import_pool(
             "traveler",
@@ -2268,16 +2179,20 @@ mod tests {
     fn external_add_data_disks_adopt_and_raw_are_zero_touch() {
         use sha2::{Digest, Sha256};
 
-        let dir = TmpDir::new("ext_add_zero_touch");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        let d1_gpt = dir.join("d1_gpt.img");
-        let d2_raw = dir.join("d2_raw.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d1_gpt = dir.path().join("d1_gpt.img");
+        let d2_mbr = dir.path().join("d2_mbr.img");
+        let d3_raw = dir.path().join("d3_raw.img");
         let disk_len: u64 = 2 << 20;
-        for p in [&d0, &p0, &d1_gpt, &d2_raw] {
-            make_disk(p, disk_len);
-        }
+        make_mbr_disk(&d0, disk_len, 0x2300_0001);
+        make_mbr_disk(&p0, disk_len, 0x2300_0002);
+        let d2_mbr_table = make_mbr_disk(&d2_mbr, disk_len, 0x2300_0003);
+        let d2_p1_len = d2_mbr_table.partition(1).unwrap().len_bytes(512);
+        make_disk(&d1_gpt, disk_len);
+        make_disk(&d3_raw, disk_len);
 
         // Format d1_gpt with an existing 1 MiB GPT Partition 1 + XFS magic.
         let (p1_uuid_str, d1_disk_guid_str, p1_len) = {
@@ -2291,26 +2206,20 @@ mod tests {
                 0,
                 "ext-adopt-d1",
             );
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&d1_gpt)
-                .unwrap();
-            let p1_start = p1_first_lba * 512;
-            f.write_all_at(b"XFSB", p1_start).unwrap();
-            f.write_all_at(&[0x44; 16], p1_start + 32).unwrap();
-            f.sync_data().unwrap();
+            stamp_xfs_magic(&d1_gpt, p1_first_lba * 512, &[0x44; 16]);
             (p1_uuid_str, dg_str, (p1_last_lba - p1_first_lba + 1) * 512)
         };
         let d1_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d1_gpt).unwrap()).into();
 
-        // Write non-signature sentinel bytes in d2_raw so we verify exact zero-touch preservation.
+        // Write non-signature sentinel bytes inside d2_mbr Partition 1 to verify exact zero-touch preservation.
         {
-            let f = OpenOptions::new().write(true).open(&d2_raw).unwrap();
-            f.write_all_at(&[0xA5u8; 4096], 128 << 10).unwrap();
+            let f = OpenOptions::new().write(true).open(&d2_mbr).unwrap();
+            let p1_start = d2_mbr_table.partition(1).unwrap().start_bytes(512);
+            f.write_all_at(&[0xA5u8; 4096], p1_start + (128 << 10))
+                .unwrap();
             f.sync_data().unwrap();
         }
-        let d2_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d2_raw).unwrap()).into();
+        let d2_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d2_mbr).unwrap()).into();
 
         let created = format_pool_with_options(
             "extgrow",
@@ -2320,14 +2229,14 @@ mod tests {
             REGION,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let run_dir = dir.join("run");
+        let run_dir = dir.path().join("run");
         // 1. Add d1_gpt with DataInitMode::Adopt.
         let rep1 = add_data_disks_with_options(
             "extgrow",
@@ -2363,23 +2272,19 @@ mod tests {
         assert_eq!(d1_meta.usable_bytes, p1_len);
         let d1_id = d1_meta.identity.as_ref().expect("d1 identity recorded");
         assert_eq!(d1_id.part_uuid.as_deref(), Some(p1_uuid_str.as_str()));
-        assert_eq!(
-            d1_id.gpt_disk_guid.as_deref(),
-            Some(d1_disk_guid_str.as_str())
-        );
-        assert_eq!(d1_id.dev_len_bytes, p1_len);
+        assert_eq!(d1_id.disk_guid.as_deref(), Some(d1_disk_guid_str.as_str()));
 
-        // 2. Add d2_raw with DataInitMode::Raw.
+        // 2. Add d2_mbr with DataInitMode::Fresh.
         let rep2 = add_data_disks_with_options(
             "extgrow",
             &[d0.clone(), d1_gpt.clone(), p0.clone()],
-            std::slice::from_ref(&d2_raw),
+            std::slice::from_ref(&d2_mbr),
             &AddOptions {
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
-                run_dir: Some(run_dir),
+                run_dir: Some(run_dir.clone()),
             },
         )
         .unwrap();
@@ -2387,10 +2292,10 @@ mod tests {
         assert!(rep2.parity_marked > 0);
         assert_eq!(rep2.added.len(), 1);
         assert_eq!(rep2.added[0].0, "d2");
-        let d2_sha_after: [u8; 32] = Sha256::digest(std::fs::read(&d2_raw).unwrap()).into();
+        let d2_sha_after: [u8; 32] = Sha256::digest(std::fs::read(&d2_mbr).unwrap()).into();
         assert_eq!(
             d2_sha_after, d2_sha_before,
-            "External Raw add must modify 0 bytes on newly added disk"
+            "External MBR Fresh add must modify 0 bytes on newly added disk"
         );
 
         let env2 =
@@ -2398,14 +2303,29 @@ mod tests {
         assert_eq!(env2.seqno, 3);
         let d2_meta = env2.meta.members.iter().find(|m| m.name == "d2").unwrap();
         assert_eq!(d2_meta.tail_geom, None);
-        assert_eq!(d2_meta.usable_bytes, disk_len);
+        assert_eq!(d2_meta.usable_bytes, d2_p1_len);
         let d2_id = d2_meta.identity.as_ref().expect("d2 identity recorded");
-        assert_eq!(d2_id.part_uuid, None);
-        assert_eq!(d2_id.gpt_disk_guid, None);
-        assert_eq!(d2_id.dev_len_bytes, disk_len);
-        assert_eq!(
-            d2_id.file_hint.as_deref(),
-            Some(std::fs::canonicalize(&d2_raw).unwrap().to_str().unwrap())
+        assert_eq!(d2_id.part_uuid.as_deref(), Some("23000003-01"));
+        assert_eq!(d2_id.disk_guid.as_deref(), Some("23000003"));
+
+        // 3. Adding an unpartitioned raw disk is refused cleanly.
+        let err_raw = add_data_disks_with_options(
+            "extgrow",
+            &[d0.clone(), d1_gpt.clone(), d2_mbr.clone(), p0.clone()],
+            std::slice::from_ref(&d3_raw),
+            &AddOptions {
+                data_init: DataInitMode::Fresh,
+                force: false,
+                host_config_dir: Some(pools_dir.clone()),
+                meta_dir: None,
+                run_dir: Some(run_dir),
+            },
+        )
+        .err()
+        .expect("raw add must be refused");
+        assert!(
+            format!("{err_raw:#}").contains("neither a valid GPT nor MBR"),
+            "unexpected raw add error: {err_raw:#}"
         );
 
         // Verify parity intent log is ALL-DIRTY and grown pool opens cleanly.
@@ -2417,7 +2337,7 @@ mod tests {
         assert!(!intent.was_clean_shutdown());
         assert_eq!(intent.dirty_regions().len() as u64, rep2.regions_to_sync);
 
-        let lp = open_pool_in("extgrow", &[d0, d1_gpt, d2_raw, p0], Some(&pools_dir)).unwrap();
+        let lp = open_pool_in("extgrow", &[d0, d1_gpt, d2_mbr, p0], Some(&pools_dir)).unwrap();
         assert_eq!(lp.seqno, 3);
         assert_eq!(lp.disks.len(), 4);
     }
@@ -2426,14 +2346,14 @@ mod tests {
     fn external_add_data_disks_refuses_undersized_parity() {
         use sha2::{Digest, Sha256};
 
-        let dir = TmpDir::new("ext_add_small_parity");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        let d_big = dir.join("d_big.img");
-        make_disk(&d0, 2 << 20);
-        make_disk(&p0, 2 << 20);
-        make_disk(&d_big, 4 << 20);
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d_big = dir.path().join("d_big.img");
+        make_mbr_disk(&d0, 2 << 20, 0x2400_0001);
+        make_mbr_disk(&p0, 2 << 20, 0x2400_0002);
+        make_mbr_disk(&d_big, 4 << 20, 0x2400_0003);
         let d_big_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d_big).unwrap()).into();
 
         let created = format_pool_with_options(
@@ -2444,7 +2364,7 @@ mod tests {
             REGION,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
@@ -2456,11 +2376,11 @@ mod tests {
             &[d0.clone(), p0.clone()],
             std::slice::from_ref(&d_big),
             &AddOptions {
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
-                run_dir: Some(dir.join("run")),
+                run_dir: Some(dir.path().join("run")),
             },
         )
         .err()

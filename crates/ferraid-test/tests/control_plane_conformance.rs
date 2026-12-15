@@ -744,7 +744,6 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                         intent_degraded_members: Vec::new(),
                         warnings: Vec::new(),
                     },
-                    array_totals: Default::default(),
                     disk_os: Vec::new(),
                     vdevs: Vec::new(),
                     recent_events: Vec::new(),

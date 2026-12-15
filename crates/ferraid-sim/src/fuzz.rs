@@ -151,7 +151,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "fuzz failure (repro: FERRAID_FUZZ_SEED={:#x}): {}",
+            "fuzz failure (repro: ferraid-fuzz --seed {:#x} --iters 1): {}",
             self.seed, self.context
         )
     }
@@ -3786,7 +3786,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         if v.absent {
             h.rig.core.mark_absent(v.disk);
         } else {
-            h.rig.core.fail_disk(v.disk);
+            h.rig.core.fail_disk_for_recovery(v.disk);
         }
         ensure!(
             h,
@@ -4046,7 +4046,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         if v.absent {
             h.rig.core.mark_absent(v.disk);
         } else {
-            h.rig.core.fail_disk(v.disk);
+            h.rig.core.fail_disk_for_recovery(v.disk);
             if v.bad_sector_on_recover
                 && let DiskRef::Data(i) = v.disk
             {
@@ -4914,7 +4914,7 @@ fn chaos_cascaded_rebuild_scenario(
         )?
         .map_err(|context| Failure { seed, context })?;
     h.rig = rig;
-    h.rig.core.fail_disk(v2);
+    h.rig.core.fail_disk_for_recovery(v2);
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
@@ -5795,7 +5795,7 @@ fn chaos_straggler_markov_scenario(
         )?
         .map_err(|context| Failure { seed, context })?;
     h.rig = rig;
-    h.rig.core.fail_disk(victim_ref);
+    h.rig.core.fail_disk_for_recovery(victim_ref);
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },

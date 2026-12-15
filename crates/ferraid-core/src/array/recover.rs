@@ -143,6 +143,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let dirty = self.dirty_region_union();
             let all_clean = self.writable_parity().all(|p| p.was_clean_shutdown());
             if all_clean && dirty.is_empty() {
+                self.release_failed_devices();
                 return Ok(RecoveryReport {
                     progress: recovery_progress(0, 0, true),
                     granules_rewritten: 0,
@@ -278,6 +279,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             .await?;
         self.settle_parity_logs().await?;
         *self.recover_state.borrow_mut() = None;
+        self.release_failed_devices();
 
         if report.unrecoverable_granules > 0 {
             log::warn!(

@@ -8,10 +8,12 @@
 //! randomness flows from a master seed through labeled sub-streams
 //! (ChaCha8Rng); `SmallRng` is banned in this crate.
 
+pub mod config_2pc_fuzz;
 pub mod dev;
 pub mod exec;
 pub mod fuzz;
 pub mod host_store;
+pub mod parser_fuzz;
 pub mod seed;
 pub mod testkit;
 

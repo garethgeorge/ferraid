@@ -631,10 +631,9 @@ pub struct PreflightOpts {
     /// Explicit destructive override (`--force`) for foreign or inactive
     /// Ferraid signatures. Never bypasses mounts, holders, or active locks.
     pub force: bool,
-    /// Allow unpartitioned raw data disk (no GPT partitioning).
-    pub raw: bool,
     /// True when operating in `MetadataMode::External` (permits zero-touch
-    /// `--keep-existing-data` on verified parity disks).
+    /// `--keep-existing-data` on verified parity disks and clean GPT/MBR
+    /// partition tables).
     pub external_mode: bool,
 }
 
@@ -643,8 +642,6 @@ pub struct PreflightOpts {
 pub enum PlannedAction {
     /// Blank (or forced) data disk: create a standard 1 MiB-aligned GPT Partition 1.
     CreateFreshGpt,
-    /// Blank (or forced) unpartitioned raw data disk: bind directly without GPT partitioning.
-    UseRawBlank,
     /// Zero-touch adoption: do not repartition or write ferraid metadata.
     AdoptZeroTouch,
     /// Destructive format / rebuild permitted (parity target or data replace target).
@@ -720,6 +717,14 @@ fn evaluate_policy(
         .iter()
         .any(|s| matches!(s, ForeignSignature::FerraidAnchor { .. }));
     let is_blank = signatures.is_empty();
+    let has_only_ptable = !is_blank
+        && signatures.iter().all(|s| {
+            matches!(
+                s,
+                ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
+            )
+        });
+    let is_effectively_blank = is_blank || (opts.external_mode && has_only_ptable);
 
     let sig_summary = || {
         signatures
@@ -731,21 +736,15 @@ fn evaluate_policy(
 
     match role {
         TargetRole::DataAdd => {
-            if is_blank {
-                if opts.adopt {
+            if is_effectively_blank {
+                if opts.adopt || opts.external_mode {
                     Ok(PlannedAction::AdoptZeroTouch)
-                } else if opts.raw {
-                    Ok(PlannedAction::UseRawBlank)
                 } else {
                     Ok(PlannedAction::CreateFreshGpt)
                 }
             } else if has_anchor {
                 if opts.force {
-                    Ok(if opts.raw {
-                        PlannedAction::UseRawBlank
-                    } else {
-                        PlannedAction::CreateFreshGpt
-                    })
+                    Ok(PlannedAction::CreateFreshGpt)
                 } else {
                     bail!(
                         "{} contains an existing Ferraid member anchor ({}); \
@@ -757,11 +756,7 @@ fn evaluate_policy(
             } else if opts.adopt {
                 Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
-                Ok(if opts.raw {
-                    PlannedAction::UseRawBlank
-                } else {
-                    PlannedAction::CreateFreshGpt
-                })
+                Ok(PlannedAction::CreateFreshGpt)
             } else {
                 bail!(
                     "{} is not blank (found: {}); pass --keep-existing-data for zero-touch adoption \
@@ -772,7 +767,7 @@ fn evaluate_policy(
             }
         }
         TargetRole::Parity => {
-            if is_blank {
+            if is_effectively_blank {
                 if opts.external_mode && opts.adopt {
                     Ok(PlannedAction::AdoptZeroTouch)
                 } else {
@@ -803,7 +798,7 @@ fn evaluate_policy(
             }
         }
         TargetRole::DataReplace => {
-            if is_blank || opts.force {
+            if is_effectively_blank || opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else if has_anchor {
                 bail!(
@@ -887,83 +882,29 @@ pub fn preflight_check_target(
 mod tests {
     use super::*;
     use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
+    use crate::test_support::{make_sparse, temp_disk, tempdir};
     use ferraid_core::meta_region::{
         MEMBER_META_TAIL_BYTES, META_FORMAT_VERSION, MetaGeometry, MetaParams,
     };
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpFile {
-        path: PathBuf,
-        file: File,
-    }
-
-    impl TmpFile {
-        fn new(tag: &str, len: u64) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "ferraid_pf_{}_{}_{tag}.img",
-                std::process::id(),
-                id
-            ));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            file.set_len(len).unwrap();
-            Self { path, file }
-        }
-    }
-
-    impl Drop for TmpFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!("ferraid_pfdir_{}_{}_{tag}", std::process::id(), id));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[test]
     fn probe_mbr_gpt_lvm2_mdadm_and_ferraid_anchors() {
         // Legacy MBR @ 510.
         {
-            let tmp = TmpFile::new("mbr", 1 << 20);
-            tmp.file.write_all_at(&[0x55, 0xAA], 510).unwrap();
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
+            let tmp = temp_disk(1 << 20);
+            tmp.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512).unwrap();
             assert_eq!(sigs, vec![ForeignSignature::Mbr { protective: false }]);
         }
 
         // LVM2 PV ("LABELONE" @ 512) + mdadm (0xA92B4EFC @ 4096).
         {
-            let tmp = TmpFile::new("lvm_md", 1 << 20);
-            tmp.file.write_all_at(b"LABELONE", 512).unwrap();
-            tmp.file
+            let tmp = temp_disk(1 << 20);
+            tmp.as_file().write_all_at(b"LABELONE", 512).unwrap();
+            tmp.as_file()
                 .write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 4096)
                 .unwrap();
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512).unwrap();
             assert!(sigs.contains(&ForeignSignature::Lvm2Pv));
             assert!(sigs.contains(&ForeignSignature::Mdadm { offset: 4096 }));
         }
@@ -971,8 +912,8 @@ mod tests {
         // Direct dedicated-partition Ferraid anchor at aligned_end - 4096 (e.g. kernel Partition 2).
         {
             let len = 1 << 20;
-            let tmp = TmpFile::new("anchor_direct", len);
-            let dev = FileDev::open(&tmp.path, true).unwrap();
+            let tmp = temp_disk(len);
+            let dev = FileDev::open(tmp.path(), true).unwrap();
             let ag = Guid([0x11; 32]);
             let dg = Guid([0x22; 32]);
             let geom = MetaGeometry::for_data(
@@ -984,7 +925,7 @@ mod tests {
             .unwrap();
             smol::block_on(geom.write_anchor(&dev, ag, dg, MemberRole::Data)).unwrap();
 
-            let sigs = probe_foreign_signatures(&tmp.file, len, 512).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
             assert_eq!(
                 sigs,
                 vec![ForeignSignature::FerraidAnchor {
@@ -1001,7 +942,7 @@ mod tests {
         {
             let dev_len = 32 << 20;
             let lbs = 512u64;
-            let tmp = TmpFile::new("gpt_anchor", dev_len);
+            let tmp = temp_disk(dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
             let specs = plan_member_gpt(
                 dev_len,
@@ -1012,12 +953,12 @@ mod tests {
                 MEMBER_META_TAIL_BYTES,
             )
             .unwrap();
-            let table = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
+            let table = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
             let p2 = table.partition(2).unwrap();
             let p2_off = p2.start_bytes(lbs);
             let p2_len = p2.len_bytes(lbs);
 
-            let dev = FileDev::open(&tmp.path, true).unwrap();
+            let dev = FileDev::open(tmp.path(), true).unwrap();
             let p2_win = ferraid_core::dev_adapters::WindowedDev::new(dev, p2_off, p2_len).unwrap();
             let geom = MetaGeometry::for_parity(
                 p2_len,
@@ -1030,7 +971,7 @@ mod tests {
             let dg = Guid([0xBB; 32]);
             smol::block_on(geom.write_anchor(&p2_win, ag, dg, MemberRole::Parity)).unwrap();
 
-            let sigs = probe_foreign_signatures(&tmp.file, dev_len, lbs).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), dev_len, lbs).unwrap();
             assert!(sigs.contains(&ForeignSignature::Mbr { protective: true }));
             assert!(sigs.contains(&ForeignSignature::Gpt {
                 primary: true,
@@ -1049,13 +990,13 @@ mod tests {
 
     #[test]
     fn dedup_canonical_devices_and_parent_child_conflicts() {
-        let dir = TmpDir::new("dedup");
-        let f1 = dir.path.join("d0.img");
-        let f2 = dir.path.join("d1.img");
-        let sym1 = dir.path.join("d0_symlink.img");
-        let hard1 = dir.path.join("d0_hardlink.img");
-        File::create(&f1).unwrap().set_len(4096).unwrap();
-        File::create(&f2).unwrap().set_len(4096).unwrap();
+        let dir = tempdir();
+        let f1 = dir.path().join("d0.img");
+        let f2 = dir.path().join("d1.img");
+        let sym1 = dir.path().join("d0_symlink.img");
+        let hard1 = dir.path().join("d0_hardlink.img");
+        make_sparse(&f1, 4096);
+        make_sparse(&f2, 4096);
         std::os::unix::fs::symlink(&f1, &sym1).unwrap();
         fs::hard_link(&f1, &hard1).unwrap();
 
@@ -1120,8 +1061,8 @@ mod tests {
 
     #[test]
     fn mountinfo_and_sysfs_holders_blocking_unconditional() {
-        let dir = TmpDir::new("sysfs");
-        let sysfs = dir.path.join("sys");
+        let dir = tempdir();
+        let sysfs = dir.path().join("sys");
 
         // Build synthetic sysfs hierarchy for whole disk sda (8:0) with child sda1 (8:1).
         let sda_dir = sysfs.join("devices/block/sda");
@@ -1138,7 +1079,7 @@ mod tests {
         std::os::unix::fs::symlink(&sda1_dir, dev_block.join("8:1")).unwrap();
 
         // Mountinfo where child 8:1 is mounted at /mnt/data.
-        let mountinfo_path = dir.path.join("mountinfo");
+        let mountinfo_path = dir.path().join("mountinfo");
         fs::write(
             &mountinfo_path,
             "36 29 8:1 / /mnt/data rw,relatime shared:1 - xfs /dev/sda1 rw\n\
@@ -1213,11 +1154,11 @@ mod tests {
 
     #[test]
     fn flock_contention_refused_even_with_force() {
-        let tmp = TmpFile::new("flock", 1 << 20);
-        let held = FileDev::open_locked(&tmp.path).unwrap();
+        let tmp = temp_disk(1 << 20);
+        let held = FileDev::open_locked(tmp.path()).unwrap();
 
         let err = preflight_check_target(
-            &tmp.path,
+            tmp.path(),
             TargetRole::Parity,
             PreflightOpts {
                 force: true,
@@ -1229,7 +1170,7 @@ mod tests {
 
         drop(held);
         // After releasing lock, blank target passes.
-        let rep = preflight_check_target(&tmp.path, TargetRole::Parity, PreflightOpts::default())
+        let rep = preflight_check_target(tmp.path(), TargetRole::Parity, PreflightOpts::default())
             .unwrap();
         assert_eq!(rep.action, PlannedAction::FormatTarget);
     }
@@ -1237,15 +1178,15 @@ mod tests {
     #[test]
     fn enforcement_policy_matrix() {
         // Prepare 3 regular-file fixtures: Blank, XFS (foreign), Ferraid Anchor.
-        let blank = TmpFile::new("mat_blank", 1 << 20);
+        let blank = temp_disk(1 << 20);
 
-        let foreign = TmpFile::new("mat_xfs", 1 << 20);
-        foreign.file.write_all_at(b"XFSB", 0).unwrap();
-        foreign.file.write_all_at(&[0x5A; 16], 32).unwrap();
+        let foreign = temp_disk(1 << 20);
+        foreign.as_file().write_all_at(b"XFSB", 0).unwrap();
+        foreign.as_file().write_all_at(&[0x5A; 16], 32).unwrap();
 
-        let anchored = TmpFile::new("mat_anchor", 1 << 20);
+        let anchored = temp_disk(1 << 20);
         {
-            let dev = FileDev::open(&anchored.path, true).unwrap();
+            let dev = FileDev::open(anchored.path(), true).unwrap();
             let geom = MetaGeometry::for_data(
                 1 << 20,
                 MetaParams {
@@ -1271,8 +1212,8 @@ mod tests {
             force: true,
             ..Default::default()
         };
-        let raw = PreflightOpts {
-            raw: true,
+        let ext_default = PreflightOpts {
+            external_mode: true,
             ..Default::default()
         };
         let ext_adopt = PreflightOpts {
@@ -1286,68 +1227,80 @@ mod tests {
             ..Default::default()
         };
 
+        let mbr_only = temp_disk(4 << 20);
+        crate::disk::gpt::write_test_mbr_p1(mbr_only.path(), 0x1122_3344).unwrap();
+
         // --- Row 1: DataAdd (create / add) ---
         assert_eq!(
-            preflight_check_target(&blank.path, TargetRole::DataAdd, default)
+            preflight_check_target(blank.path(), TargetRole::DataAdd, default)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
+        // Clean MBR partition table: refused in Gpt mode without adopt/force, allowed in External mode.
+        assert!(preflight_check_target(mbr_only.path(), TargetRole::DataAdd, default).is_err());
         assert_eq!(
-            preflight_check_target(&blank.path, TargetRole::DataAdd, raw)
+            preflight_check_target(mbr_only.path(), TargetRole::DataAdd, ext_default)
                 .unwrap()
                 .action,
-            PlannedAction::UseRawBlank
+            PlannedAction::AdoptZeroTouch
         );
         // Foreign on DataAdd: refused by default; allowed with --keep-existing-data (zero-touch) or --force (wipe).
-        assert!(preflight_check_target(&foreign.path, TargetRole::DataAdd, default).is_err());
+        assert!(preflight_check_target(foreign.path(), TargetRole::DataAdd, default).is_err());
         let adopted_rep =
-            preflight_check_target(&foreign.path, TargetRole::DataAdd, adopt).unwrap();
+            preflight_check_target(foreign.path(), TargetRole::DataAdd, adopt).unwrap();
         assert_eq!(adopted_rep.action, PlannedAction::AdoptZeroTouch);
         assert_eq!(adopted_rep.fs_sig.as_ref().unwrap().kind, FsKind::Xfs);
         assert_eq!(
-            preflight_check_target(&foreign.path, TargetRole::DataAdd, force)
+            preflight_check_target(foreign.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
         // Existing Ferraid anchor on DataAdd: refused by default AND refused with --keep-existing-data; needs --force.
-        assert!(preflight_check_target(&anchored.path, TargetRole::DataAdd, default).is_err());
-        assert!(preflight_check_target(&anchored.path, TargetRole::DataAdd, adopt).is_err());
+        assert!(preflight_check_target(anchored.path(), TargetRole::DataAdd, default).is_err());
+        assert!(preflight_check_target(anchored.path(), TargetRole::DataAdd, adopt).is_err());
         assert_eq!(
-            preflight_check_target(&anchored.path, TargetRole::DataAdd, force)
+            preflight_check_target(anchored.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
         // Mutual exclusion of --keep-existing-data && --force.
-        assert!(preflight_check_target(&foreign.path, TargetRole::DataAdd, both).is_err());
+        assert!(preflight_check_target(foreign.path(), TargetRole::DataAdd, both).is_err());
 
         // --- Row 2: Parity (create / add / replace) ---
         assert_eq!(
-            preflight_check_target(&blank.path, TargetRole::Parity, default)
+            preflight_check_target(blank.path(), TargetRole::Parity, default)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(&foreign.path, TargetRole::Parity, default).is_err());
-        assert!(preflight_check_target(&foreign.path, TargetRole::Parity, adopt).is_err());
+        assert!(preflight_check_target(mbr_only.path(), TargetRole::Parity, default).is_err());
         assert_eq!(
-            preflight_check_target(&foreign.path, TargetRole::Parity, ext_adopt)
+            preflight_check_target(mbr_only.path(), TargetRole::Parity, ext_default)
+                .unwrap()
+                .action,
+            PlannedAction::FormatTarget
+        );
+        assert!(preflight_check_target(foreign.path(), TargetRole::Parity, default).is_err());
+        assert!(preflight_check_target(foreign.path(), TargetRole::Parity, adopt).is_err());
+        assert_eq!(
+            preflight_check_target(foreign.path(), TargetRole::Parity, ext_adopt)
                 .unwrap()
                 .action,
             PlannedAction::AdoptZeroTouch
         );
         assert_eq!(
-            preflight_check_target(&foreign.path, TargetRole::Parity, force)
+            preflight_check_target(foreign.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(&anchored.path, TargetRole::Parity, default).is_err());
-        assert!(preflight_check_target(&anchored.path, TargetRole::Parity, ext_adopt).is_err());
+        assert!(preflight_check_target(anchored.path(), TargetRole::Parity, default).is_err());
+        assert!(preflight_check_target(anchored.path(), TargetRole::Parity, ext_adopt).is_err());
         assert_eq!(
-            preflight_check_target(&anchored.path, TargetRole::Parity, force)
+            preflight_check_target(anchored.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
@@ -1355,22 +1308,22 @@ mod tests {
 
         // --- Row 3: DataReplace ---
         assert_eq!(
-            preflight_check_target(&blank.path, TargetRole::DataReplace, default)
+            preflight_check_target(blank.path(), TargetRole::DataReplace, default)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(&foreign.path, TargetRole::DataReplace, default).is_err());
-        assert!(preflight_check_target(&foreign.path, TargetRole::DataReplace, adopt).is_err());
+        assert!(preflight_check_target(foreign.path(), TargetRole::DataReplace, default).is_err());
+        assert!(preflight_check_target(foreign.path(), TargetRole::DataReplace, adopt).is_err());
         assert_eq!(
-            preflight_check_target(&foreign.path, TargetRole::DataReplace, force)
+            preflight_check_target(foreign.path(), TargetRole::DataReplace, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(&anchored.path, TargetRole::DataReplace, default).is_err());
+        assert!(preflight_check_target(anchored.path(), TargetRole::DataReplace, default).is_err());
         assert_eq!(
-            preflight_check_target(&anchored.path, TargetRole::DataReplace, force)
+            preflight_check_target(anchored.path(), TargetRole::DataReplace, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget

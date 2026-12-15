@@ -206,7 +206,7 @@ fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
 
     // Data(0) is present-but-Failed (e.g. failed earlier, still attached at
     // degraded start) and its sector at offset 0 returns a fatal read EIO.
-    rig.core.fail_disk(DiskRef::Data(0));
+    rig.core.fail_disk_for_recovery(DiskRef::Data(0));
     rig.data[0].set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
 
     {

@@ -203,7 +203,8 @@ impl CoordState {
             || {
                 let m = self.config.take_mirror()?;
                 let g = self.config.mirror_guids_snapshot();
-                Some((m, g))
+                let h = self.config.host_paths_snapshot();
+                Some((m, g, h))
             },
             |m, g, unhealthy| {
                 config::retain_mirror_with_guids(m, g, |guid| !unhealthy.contains(guid));
@@ -211,8 +212,9 @@ impl CoordState {
                 // `disk_replica_count()` stays accurate during the `.await`.
                 self.config.set_mirror_guids(g.clone());
             },
-            |m, g| {
-                self.config.restore_mirror_with_guids(m, g);
+            |m, g, h| {
+                self.config.set_host_paths(h.clone());
+                self.config.restore_mirror_with_state(m, g, h);
             },
             Some(&self.doorbell),
             |doc, guids, us, failed_guid| {
@@ -223,6 +225,10 @@ impl CoordState {
                 {
                     self.core.fail_disk(dref);
                 }
+            },
+            |path, detail| {
+                self.config.record_degraded_host(path, detail);
+                self.sync_mirror_degraded();
             },
             |doc, seqno| {
                 self.config.refresh_doc_seqno(doc.clone(), seqno);
@@ -262,11 +268,11 @@ impl CoordState {
 
     pub(super) fn metadata_status(&self) -> MetadataStatus {
         let doc = self.config.current().0;
+        let host_paths = self.config.host_paths();
         config::compute_metadata_status(
             doc.metadata_mode,
             self.config.disk_replica_count(),
-            self.config.has_host_store(),
-            self.config.secondary_mirrors(),
+            &host_paths,
             self.boot.intent_log_dir.as_deref(),
         )
     }
@@ -502,6 +508,7 @@ impl CoordState {
                             .emit_event(Severity::Warn, EventKind::IdleClearFailed { error: msg });
                     }
                     if cleared > 0 {
+                        state.sync_mirror_degraded();
                         state.publish_snapshot();
                     }
                 });
@@ -537,11 +544,11 @@ fn run(
     let resume_rebuild = boot.resume_rebuild;
     let started_at = boot.boot_ctx.started_at;
 
+    let boot_host_paths = boot.config.host_paths();
     let placeholder_metadata = config::compute_metadata_status(
         boot.info.meta.metadata_mode,
         boot.config.disk_replica_count(),
-        boot.config.has_host_store(),
-        boot.config.secondary_mirrors(),
+        &boot_host_paths,
         boot.boot_ctx.intent_log_dir.as_deref(),
     );
     let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -581,6 +588,7 @@ fn run(
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
     });
+    state.sync_mirror_degraded();
     state.publish_snapshot();
 
     let _ = assembled_tx.send(Ok((boot.info, peek.clone())));

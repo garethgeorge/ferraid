@@ -14,9 +14,11 @@
 //!   budgets on the single `smol` reactor thread so observer traffic can never
 //!   starve administrative operations.
 //! - **NDJSON framing & bounds:** Each RPC request and response is a single
-//!   newline-delimited JSON line capped strictly at [`MAX_FRAME_BYTES`] (1 MiB)
-//!   with zero `dyn Trait`. [`WireHeader::protocol_version`] is checked against
-//!   [`PROTOCOL_VERSION`] BEFORE decoding `RpcRequest` variants, returning
+//!   newline-delimited JSON line capped strictly at [`MAX_FRAME_BYTES`] (1 MiB);
+//!   [`serve`] erases `H: IpcHandler` once into `Arc<dyn IpcHandler>` on this
+//!   cold control-plane boundary so the UDS reactor compiles only once.
+//!   [`WireHeader::protocol_version`] is checked against [`PROTOCOL_VERSION`]
+//!   BEFORE decoding `RpcRequest` variants, returning
 //!   [`RpcErrorCode::UnsupportedVersion`] on mismatch.
 //! - **Inline reads, offloaded mutations, stateless long-polling:** Non-blocking
 //!   read-only ops (`Ping`, `Status`, `Events`) execute inline on the `smol`
@@ -115,7 +117,7 @@ pub enum HandlerAction {
     },
 }
 
-/// Monomorphized server-side RPC handler (no `dyn Trait`).
+/// Cold-path server-side RPC handler invoked by the UDS reactor.
 pub trait IpcHandler: Send + Sync + 'static {
     fn handle(&self, role: SocketRole, req: RpcRequest) -> HandlerAction;
 }
@@ -194,6 +196,18 @@ pub fn serve<H: IpcHandler>(
     mon_sock: Option<(&Path, Option<u32>)>,
     handler: H,
 ) -> Result<IpcServer> {
+    serve_dyn(
+        admin_sock,
+        mon_sock,
+        Arc::new(handler) as Arc<dyn IpcHandler>,
+    )
+}
+
+fn serve_dyn(
+    admin_sock: &Path,
+    mon_sock: Option<(&Path, Option<u32>)>,
+    handler: Arc<dyn IpcHandler>,
+) -> Result<IpcServer> {
     if let Some((mon_path, _)) = mon_sock {
         ensure!(
             mon_path != admin_sock,
@@ -246,7 +260,6 @@ pub fn serve<H: IpcHandler>(
 
     let (shutdown_tx, shutdown_rx) = smol::channel::bounded::<()>(1);
     let stopping = Arc::new(AtomicBool::new(false));
-    let handler = Arc::new(handler);
 
     let thread = {
         let stopping = Arc::clone(&stopping);
@@ -367,10 +380,10 @@ async fn with_timeout<T>(dur: Duration, fut: impl Future<Output = T>) -> Option<
     .await
 }
 
-fn run_reactor<H: IpcHandler>(
+fn run_reactor(
     admin_listener: UnixListener,
     mon_listener: Option<UnixListener>,
-    handler: Arc<H>,
+    handler: Arc<dyn IpcHandler>,
     shutdown_rx: smol::channel::Receiver<()>,
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -490,10 +503,10 @@ fn run_reactor<H: IpcHandler>(
     Ok(())
 }
 
-async fn handle_connection<H: IpcHandler>(
+async fn handle_connection(
     mut stream: smol::Async<UnixStream>,
     role: SocketRole,
-    handler: Arc<H>,
+    handler: Arc<dyn IpcHandler>,
     conn_stop_rx: smol::channel::Receiver<()>,
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -689,9 +702,9 @@ async fn read_line_capped(
     }
 }
 
-async fn write_json_line_timeout<T: serde::Serialize>(
+async fn write_json_line_timeout(
     stream: &mut smol::Async<UnixStream>,
-    value: &T,
+    value: &WireResponse,
     timeout: Duration,
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(value).context("serialize ipc frame")?;
@@ -940,14 +953,11 @@ mod tests {
     use std::sync::{Barrier, Mutex, mpsc};
     use std::time::Instant;
 
-    use ferraid_core::array::{ArrayStats, OpKind};
-    use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+    use crate::test_support::{sample_array_status, sample_status_info};
+    use ferraid_core::array::OpKind;
+    use ferraid_core::meta::Guid;
     use ferraid_datapath::coordinator::peek::{CoreSnapshot, EVENT_RING_CAP};
-    use ferraid_proto::rpc::{
-        ActionPlan, ArrayLiveTotals, DiskLiveRates, EventKind, FailureReason, JobAction,
-        LatencyHist, Severity, StatusInfo, VdevStatus,
-    };
-    use ferraid_proto::status::{ArrayState, ArrayStatus, MetadataStatus};
+    use ferraid_proto::rpc::{ActionPlan, EventKind, FailureReason, JobAction, Severity};
 
     fn sock_path(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -965,88 +975,12 @@ mod tests {
         std::fs::metadata(path).unwrap().mode() & 0o777
     }
 
-    fn sample_status_info() -> StatusInfo {
-        let mut guest_read_lat = LatencyHist::default();
-        guest_read_lat.record_us(120);
-        let mut guest_write_lat = LatencyHist::default();
-        guest_write_lat.record_us(240);
-        let guest_lat = guest_read_lat.merge(&guest_write_lat);
-
-        StatusInfo {
-            version: "test".into(),
-            pid: std::process::id(),
-            boot_id: 1,
-            uptime_secs: 10,
-            uptime_ms: 10_000,
-            status: ArrayStatus {
-                array_name: "arr".into(),
-                array_guid: Guid([0u8; 32]),
-                config_seqno: 1,
-                state: ArrayState::Healthy,
-                stats: ArrayStats {
-                    dev_reads: 10,
-                    dev_writes: 5,
-                    ..Default::default()
-                },
-                dirty_regions: 3,
-                members: Vec::new(),
-                ops: Vec::new(),
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 65536,
-                parity_cover: 65536,
-                metadata_mode: Default::default(),
-                metadata: Default::default(),
-                parity_scheme: Default::default(),
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
-            array_totals: ArrayLiveTotals::default(),
-            disk_os: Vec::new(),
-            vdevs: vec![VdevStatus {
-                name: "d0".into(),
-                dev_id: 0,
-                bdev_path: "/dev/ublkb0".into(),
-                symlink_path: None,
-                size_bytes: 65536,
-                mounts: Vec::new(),
-                guest_lat,
-                guest_read_lat,
-                guest_write_lat,
-                guest_rates: DiskLiveRates::default(),
-            }],
-            recent_events: Vec::new(),
-        }
-    }
-
     fn sample_peek(boot_id: u64, array_name: &str) -> PeekHandle {
         PeekHandle::new(CoreSnapshot {
             snapshot_version: 1,
             boot_id,
             started_at: Instant::now(),
-            status: ArrayStatus {
-                array_name: array_name.into(),
-                array_guid: Guid([0xAA; 32]),
-                config_seqno: 1,
-                state: ArrayState::Healthy,
-                stats: ArrayStats::default(),
-                dirty_regions: 0,
-                members: Vec::new(),
-                ops: Vec::new(),
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 65536,
-                parity_cover: 65536,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::default(),
-                parity_scheme: ParityScheme::Native,
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
+            status: sample_array_status(array_name, Guid([0xAA; 32])),
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,

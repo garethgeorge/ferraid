@@ -215,19 +215,8 @@ fn mounts_for_bdev_from(path: &Path, mountinfo_path: &Path) -> Result<Vec<VdevMo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::tempdir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp_path(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "ferraid_mountinfo_{}_{}_{tag}",
-            std::process::id(),
-            id
-        ))
-    }
 
     #[test]
     fn unescape_standard_and_general_octal_sequences() {
@@ -360,38 +349,38 @@ mod tests {
         let (maj, min) = stat_rdev(Path::new("/dev/null")).expect("stat /dev/null");
         assert_eq!((maj, min), (1, 3));
 
+        let tmp = tempdir();
+
         // Symlink to /dev/null follows through via stat(2) (not lstat).
-        let link = tmp_path("null_link");
+        let link = tmp.path().join("null_link");
         std::os::unix::fs::symlink("/dev/null", &link).unwrap();
         let link_rdev = stat_rdev(&link).expect("stat symlink to /dev/null");
-        let _ = fs::remove_file(&link);
         assert_eq!(link_rdev, (1, 3));
 
         // Regular file is rejected cleanly.
-        let reg = tmp_path("reg");
+        let reg = tmp.path().join("reg");
         fs::write(&reg, b"not a device").unwrap();
         let err = stat_rdev(&reg).unwrap_err();
-        let _ = fs::remove_file(&reg);
         assert!(
             err.to_string().contains("not a block or character device"),
             "unexpected error: {err:#}"
         );
 
         // Nonexistent path fails cleanly.
-        let missing = tmp_path("missing");
+        let missing = tmp.path().join("missing");
         assert!(stat_rdev(&missing).is_err());
     }
 
     #[test]
     fn mounts_for_bdev_from_matches_resolved_rdev() {
-        let mi_path = tmp_path("mountinfo");
+        let tmp = tempdir();
+        let mi_path = tmp.path().join("mountinfo");
         fs::write(
             &mi_path,
             "99 1 1:3 / /mnt/null\\040test ro,nosuid - tmpfs /dev/null ro\n",
         )
         .unwrap();
         let res = mounts_for_bdev_from(Path::new("/dev/null"), &mi_path).unwrap();
-        let _ = fs::remove_file(&mi_path);
         assert_eq!(
             res,
             vec![VdevMountEntry {

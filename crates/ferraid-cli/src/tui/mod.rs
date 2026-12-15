@@ -335,17 +335,16 @@ pub fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{sample_mounted_vdev, sample_status_info, with_boot_uptime};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ferraid_core::array::{ArrayStats, DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
-    use ferraid_core::disk::DiskMetrics;
+    use ferraid_core::array::{OpKind, OpUnit, Progress, RebuildReport};
     use ferraid_core::disk_ref::DiskRef;
-    use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
+    use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::{
-        ArrayEvent, ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, EventKind, FailureReason,
-        JobAction, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, Severity, StatusInfo,
-        VdevMount, VdevStatus, WindowedRate,
+        ArrayEvent, DiskOsSnapshot, EventKind, FailureReason, JobAction, LiveJobSnapshot,
+        OpProgress, Severity, StatusInfo, WindowedRate,
     };
-    use ferraid_proto::status::{ArrayState, ArrayStatus};
+    use ferraid_proto::status::ArrayState;
     use ferraid_proto::telemetry::{DevIoClassHist, IoClass, LatencyHist};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -358,8 +357,25 @@ mod tests {
         let mut dev_hist = DevIoClassHist::default();
         dev_hist.data.write = hist;
 
-        let ops = if with_job {
-            vec![OpProgress {
+        let mut info =
+            with_boot_uptime(sample_status_info(name, Guid([0x8f; 32])), boot_id, 300_000);
+        info.status.config_seqno = 17;
+        info.status.dirty_regions = 4;
+        info.status.region_size = 1 << 30;
+        info.status.parity_cover = 4 << 30;
+        info.status.members[0].dev_path = "/dev/sda1".into();
+        info.status.members[0].size_bytes = 4 << 30;
+        info.status.members[0].metrics.dev_reads = 1000;
+        info.status.members[0].metrics.dev_writes = 2000;
+        info.status.members[0].metrics.dev_read_bytes = 64 << 20;
+        info.status.members[0].metrics.dev_write_bytes = 128 << 20;
+        info.status.members[0].metrics.dev_flushes = 42;
+        info.status.members[0].metrics.inflight = 2;
+        info.status.members[1].dev_path = "/dev/sdb1".into();
+        info.status.members[1].size_bytes = 4 << 30;
+        if with_job {
+            info.status.state = ArrayState::Rebuilding;
+            info.status.ops = vec![OpProgress {
                 snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
@@ -378,161 +394,41 @@ mod tests {
                 },
                 paused: false,
                 cancellable: true,
-            }]
-        } else {
-            Vec::new()
-        };
-
-        StatusInfo {
-            version: "0.1.0".into(),
-            pid: 4120,
-            boot_id,
-            uptime_secs: 300,
-            uptime_ms: 300_000,
-            status: ArrayStatus {
-                array_name: name.into(),
-                array_guid: Guid([0x8f; 32]),
-                config_seqno: 17,
-                state: if with_job {
-                    ArrayState::Rebuilding
-                } else {
-                    ArrayState::Healthy
-                },
-                stats: ArrayStats::default(),
-                dirty_regions: 4,
-                members: vec![
-                    MemberStatus {
-                        name: "d0".into(),
-                        guid: Guid([1; 32]),
-                        role: MemberRole::Data,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Data(0),
-                        dev_path: "/dev/sda1".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 4 << 30,
-                        metrics: DiskMetrics {
-                            dev_reads: 1000,
-                            dev_writes: 2000,
-                            dev_read_bytes: 64 << 20,
-                            dev_write_bytes: 128 << 20,
-                            dev_flushes: 42,
-                            inflight: 2,
-                            ..Default::default()
-                        },
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                    MemberStatus {
-                        name: "p0".into(),
-                        guid: Guid([2; 32]),
-                        role: MemberRole::Parity,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Parity(0),
-                        dev_path: "/dev/sdb1".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 4 << 30,
-                        metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                ],
-                ops,
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 1 << 30,
-                parity_cover: 4 << 30,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::Gpt {
-                    copies: 2,
-                    intent_dir: None,
-                },
-                parity_scheme: ParityScheme::Native,
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
-            array_totals: ArrayLiveTotals {
-                guest_read_iops: 65,
-                guest_write_iops: 42,
-                guest_read_bps: 26 << 20,
-                guest_write_bps: 12 << 20,
-                dev_read_iops: 587,
-                dev_write_iops: 204,
-                dev_read_bps: 230 << 20,
-                dev_write_bps: 73 << 20,
-                intent_writes_per_sec: 18,
-                intent_bps: 72 << 10,
-                write_amp_x100: Some(581),
-                guest_p50_us: Some(1400),
-                guest_p99_us: Some(9800),
-                dev_p50_us: Some(1100),
-                dev_p99_us: Some(6200),
-            },
-            disk_os: vec![
-                DiskOsSnapshot {
-                    lat: dev_hist,
-                    rates: DiskLiveRates {
-                        read_iops: 150,
-                        write_iops: 38,
-                        read_bps: 60 << 20,
-                        write_bps: 11 << 20,
-                        read_p50_us: Some(1100),
-                        read_p99_us: Some(4800),
-                        write_p50_us: Some(1200),
-                        write_p99_us: Some(5100),
-                    },
-                    intent_writes_per_sec: 0,
-                    intent_bps: 0,
-                    intent_p99_us: None,
-                    last_error_age_ms: None,
-                },
-                DiskOsSnapshot::default(),
-            ],
-            vdevs: vec![VdevStatus {
-                name: "d0".into(),
-                dev_id: 0,
-                bdev_path: "/dev/ublkb0".into(),
-                symlink_path: Some("/dev/disk/by-ferraid/tank/d0".into()),
-                size_bytes: 4 << 30,
-                mounts: vec![VdevMount {
-                    mountpoint: "/mnt/d0".into(),
-                    fstype: "xfs".into(),
-                    read_only: false,
-                    source: "/dev/ublkb0".into(),
-                }],
-                guest_lat: LatencyHist::default(),
-                guest_read_lat: LatencyHist::default(),
-                guest_write_lat: LatencyHist::default(),
-                guest_rates: DiskLiveRates::default(),
-            }],
-            recent_events: vec![
-                ArrayEvent {
-                    seq: 1,
-                    boot_id,
-                    timestamp_unix_ms: 1_700_000_000_000,
-                    uptime_ms: 1000,
-                    severity: Severity::Info,
-                    kind: EventKind::JobStarted {
-                        op: OpKind::Rebuild,
-                    },
-                },
-                ArrayEvent {
-                    seq: 2,
-                    boot_id,
-                    timestamp_unix_ms: 1_700_000_005_000,
-                    uptime_ms: 5000,
-                    severity: Severity::Error,
-                    kind: EventKind::DiskFailed {
-                        disk: "p1".into(),
-                        reason: FailureReason::IoError,
-                        error: Some("EIO".into()),
-                    },
-                },
-            ],
+            }];
         }
+        info.disk_os = vec![
+            DiskOsSnapshot {
+                lat: dev_hist,
+                last_error_age_ms: None,
+            },
+            DiskOsSnapshot::default(),
+        ];
+        info.vdevs = vec![sample_mounted_vdev("d0", "tank", 4 << 30, "/mnt/d0")];
+        info.recent_events = vec![
+            ArrayEvent {
+                seq: 1,
+                boot_id,
+                timestamp_unix_ms: 1_700_000_000_000,
+                uptime_ms: 1000,
+                severity: Severity::Info,
+                kind: EventKind::JobStarted {
+                    op: OpKind::Rebuild,
+                },
+            },
+            ArrayEvent {
+                seq: 2,
+                boot_id,
+                timestamp_unix_ms: 1_700_000_005_000,
+                uptime_ms: 5000,
+                severity: Severity::Error,
+                kind: EventKind::DiskFailed {
+                    disk: "p1".into(),
+                    reason: FailureReason::IoError,
+                    error: Some("EIO".into()),
+                },
+            },
+        ];
+        info
     }
 
     fn buffer_text(backend: &TestBackend) -> String {
@@ -578,8 +474,6 @@ mod tests {
             let mut snap = sample_snapshot("tank", 10, true);
             snap.uptime_ms = 300_000 + i * 1_000;
             snap.uptime_secs = 300 + i;
-            snap.array_totals = ArrayLiveTotals::default();
-            snap.disk_os[0].rates = DiskLiveRates::default();
             snap.status.stats.guest_reads = i * 65;
             snap.status.stats.guest_writes = i * 42;
             snap.status.stats.guest_read_bytes = i * (25 << 20);

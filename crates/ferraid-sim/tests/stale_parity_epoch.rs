@@ -96,14 +96,8 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn make_identity(tag: &str, len: u64) -> DataDiskIdentity {
-    DataDiskIdentity {
-        dev_len_bytes: len,
-        part_uuid: Some(format!("00000000-0000-4000-8000-{tag:0>12}")),
-        gpt_disk_guid: None,
-        hw_ids: vec![format!("ata-SIM_EPOCH_{tag}")],
-        file_hint: None,
-    }
+fn make_identity(tag: &str, _len: u64) -> DataDiskIdentity {
+    DataDiskIdentity::from_part_uuid(format!("00000000-0000-4000-8000-{tag:0>12}"))
 }
 
 fn make_buf(len: usize, rng: &mut ChaCha8Rng) -> AlignedBuf {
@@ -336,7 +330,7 @@ impl GptRig {
         pairs.extend(parity_metas.iter().map(|d| (d.clone(), p2_geom)));
         let h = host.clone();
         let mirror = drive(ex, async move {
-            ConfigMirror::format(pairs, Some(h), meta).await
+            ConfigMirror::format(pairs, vec![h], meta).await
         })
         .expect("format ConfigMirror");
         assert_eq!(mirror.seqno(), 1);
@@ -526,7 +520,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], Some(h), Some(&ag)).await
+            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], vec![h], Some(&ag)).await
         })
         .expect("host-only read_agree for P=1 degraded boot")
     };
@@ -614,7 +608,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
+            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
         })
         .expect("assemble adopts S+1 on stale p0 return")
     };
@@ -764,7 +758,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], Some(h), Some(&ag)).await
+            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], vec![h], Some(&ag)).await
         })
         .expect("host-only read_agree for RO degraded boot");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -809,13 +803,13 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
+            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
         })
         .expect("clean assemble on p0 replug after RO degraded boot")
     };
     assert_eq!(rep.adopted_seqno, 1);
     assert!(rep.repropagated.is_empty());
-    assert!(!rep.host_repropagated);
+    assert!(rep.hosts_repropagated.is_empty());
     let p0_after = replug_mirror.current().member(p0_guid).unwrap().clone();
     assert_eq!(p0_after.state, MemberState::Ok);
     assert_eq!(p0_after.parity_epoch, 0);
@@ -923,7 +917,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             let h = new_host.clone();
             let ag = rig.array_guid;
             drive(&mut ex, async move {
-                ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
+                ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
             })
             .expect("assemble foreign disks into new host store")
         };
@@ -1106,7 +1100,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pairs, Some(h), Some(&ag)).await
+            ConfigMirror::read_agree(pairs, vec![h], Some(&ag)).await
         })
         .expect("RO degraded read_agree");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -1135,7 +1129,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
+            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
         })
         .expect("degraded survivor assemble")
     };
@@ -1218,7 +1212,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
+            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
         })
         .expect("assemble on replug")
     };

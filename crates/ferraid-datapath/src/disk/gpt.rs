@@ -16,10 +16,15 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::AsRawFd;
+#[cfg(any(test, feature = "test-utils"))]
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::MemberRole;
+
+#[cfg(any(test, feature = "test-utils"))]
+use crate::io::backing_geometry;
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -973,47 +978,198 @@ pub fn try_read_gpt_any_lbs(
     None
 }
 
+// ---- Pure-Rust MBR Reader & Test Helper ----------------------------------
+
+/// One primary MBR partition entry (1-based `part_num` in `1..=4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbrPartition {
+    pub part_num: u32,
+    pub part_type: u8,
+    pub start_lba: u64,
+    pub num_sectors: u64,
+}
+
+impl MbrPartition {
+    /// Byte offset of partition start for a disk with `logical_bs` bytes/sector.
+    pub fn start_bytes(&self, logical_bs: u64) -> u64 {
+        self.start_lba * logical_bs
+    }
+
+    /// Exact byte length of this partition for a disk with `logical_bs` bytes/sector.
+    pub fn len_bytes(&self, logical_bs: u64) -> u64 {
+        self.num_sectors * logical_bs
+    }
+}
+
+/// Validated MS-DOS MBR partition table carrying a non-zero 32-bit disk
+/// signature and at least one non-empty primary partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbrTable {
+    pub logical_bs: u64,
+    pub disk_signature: u32,
+    pub partitions: Vec<MbrPartition>,
+}
+
+impl MbrTable {
+    /// Canonical lowercase 8-hex-digit MBR disk signature (`xxxxxxxx`).
+    pub fn disk_guid_str(&self) -> String {
+        format!("{:08x}", self.disk_signature)
+    }
+
+    /// Linux `PARTUUID` string for MBR partition `part_num` (`xxxxxxxx-yy`).
+    pub fn part_uuid_str(&self, part_num: u32) -> String {
+        format!("{:08x}-{:02x}", self.disk_signature, part_num)
+    }
+
+    /// Look up a partition by its 1-based partition number.
+    pub fn partition(&self, part_num: u32) -> Option<&MbrPartition> {
+        self.partitions.iter().find(|p| p.part_num == part_num)
+    }
+}
+
+/// Read and validate an MS-DOS MBR partition table at LBA 0.
+///
+/// Returns `Ok(None)` when:
+/// - `dev_len < logical_bs.max(512)`
+/// - boot signature `[510..512] != [0x55, 0xAA]`
+/// - any of the 4 partition entries has `part_type == 0xEE` (protective/hybrid GPT)
+/// - the 4-byte LE `disk_signature` at `440..444` is `0`
+/// - no non-empty partition entry (`part_type != 0 && num_sectors > 0`) exists
+pub fn read_mbr(file: &File, dev_len: u64, logical_bs: u64) -> Result<Option<MbrTable>> {
+    validate_logical_bs(logical_bs)?;
+    if dev_len < logical_bs.max(512) {
+        return Ok(None);
+    }
+
+    let mut sector = [0u8; 512];
+    file.read_exact_at(&mut sector, 0)
+        .context("read MBR at LBA 0")?;
+
+    if sector[510..512] != [0x55, 0xAA] {
+        return Ok(None);
+    }
+
+    let disk_signature = u32::from_le_bytes(sector[440..444].try_into().unwrap());
+    if disk_signature == 0 {
+        return Ok(None);
+    }
+
+    let mut partitions = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let off = 446 + idx * 16;
+        let part_type = sector[off + 4];
+        if part_type == 0xEE {
+            return Ok(None);
+        }
+        let start_lba = u64::from(u32::from_le_bytes(
+            sector[off + 8..off + 12].try_into().unwrap(),
+        ));
+        let num_sectors = u64::from(u32::from_le_bytes(
+            sector[off + 12..off + 16].try_into().unwrap(),
+        ));
+        if part_type != 0 && num_sectors > 0 {
+            partitions.push(MbrPartition {
+                part_num: (idx + 1) as u32,
+                part_type,
+                start_lba,
+                num_sectors,
+            });
+        }
+    }
+
+    if partitions.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(MbrTable {
+        logical_bs,
+        disk_signature,
+        partitions,
+    }))
+}
+
+/// Read an MBR table using `logical_bs`, with a 4096 B fallback for regular
+/// `.img` files whose `backing_geometry` defaults to 512 B.
+pub fn try_read_mbr_any_lbs(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    is_block: bool,
+) -> Option<MbrTable> {
+    if let Ok(Some(m)) = read_mbr(file, dev_len, logical_bs) {
+        return Some(m);
+    }
+    if !is_block
+        && logical_bs == 512
+        && let Ok(Some(m)) = read_mbr(file, dev_len, 4096)
+    {
+        return Some(m);
+    }
+    None
+}
+
+/// Stamp a 1 MiB-aligned MBR Partition 1 (`part_type = 0x83` Linux) with
+/// non-zero `disk_sig` up to `align_down(len, 1 MiB)` (minimum `4096` sectors).
+#[cfg(any(test, feature = "test-utils"))]
+pub fn write_test_mbr_p1(path: &Path, disk_sig: u32) -> Result<MbrTable> {
+    ensure!(disk_sig != 0, "MBR disk signature must be non-zero");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {} for test MBR write", path.display()))?;
+    let geo = backing_geometry(&file)?;
+    let dev_len = geo.size_bytes;
+    let lbs = 1u64 << geo.logical_bs_shift;
+    let total_lbas = dev_len / lbs;
+    ensure!(
+        total_lbas >= 4096,
+        "device {} too small for test MBR ({dev_len} B / {total_lbas} sectors; need >= 4096)",
+        path.display()
+    );
+
+    let start_lba = GPT_ALIGN_1MIB / lbs;
+    let end_bytes = align_down(dev_len, GPT_ALIGN_1MIB);
+    let end_lba = end_bytes / lbs;
+    ensure!(
+        end_lba > start_lba && end_lba <= total_lbas,
+        "device {} too small for 1 MiB-aligned MBR Partition 1",
+        path.display()
+    );
+    let num_sectors = end_lba - start_lba;
+    ensure!(
+        end_lba <= u64::from(u32::MAX),
+        "MBR partition exceeds 32-bit LBA limit"
+    );
+
+    let mut sector = [0u8; 512];
+    sector[440..444].copy_from_slice(&disk_sig.to_le_bytes());
+    sector[446] = 0x00;
+    sector[447..450].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    sector[450] = 0x83;
+    sector[451..454].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    sector[454..458].copy_from_slice(&(start_lba as u32).to_le_bytes());
+    sector[458..462].copy_from_slice(&(num_sectors as u32).to_le_bytes());
+    sector[510] = 0x55;
+    sector[511] = 0xAA;
+
+    file.write_all_at(&sector, 0)
+        .with_context(|| format!("write test MBR to {}", path.display()))?;
+    file.sync_data()
+        .with_context(|| format!("sync test MBR on {}", path.display()))?;
+    let _ = reread_partition_table(&file);
+
+    read_mbr(&file, dev_len, lbs)?
+        .ok_or_else(|| anyhow::anyhow!("written test MBR on {} failed readback", path.display()))
+}
+
 // ---- Tests ---------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_disk;
     use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpFile {
-        path: PathBuf,
-        file: File,
-    }
-
-    impl TmpFile {
-        fn new(tag: &str, len: u64) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "ferraid_gpt_{}_{}_{tag}.img",
-                std::process::id(),
-                id
-            ));
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            file.set_len(len).unwrap();
-            Self { path, file }
-        }
-    }
-
-    impl Drop for TmpFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 
     #[test]
     fn crc32_ieee_known_vectors() {
@@ -1078,7 +1234,7 @@ mod tests {
     fn gpt_roundtrip_512b_and_4kn_primary_and_backup_verified() {
         for &lbs in &[512u64, 4096u64] {
             let dev_len = 64 << 20; // 64 MiB
-            let tmp = TmpFile::new(&format!("rt_{lbs}"), dev_len);
+            let tmp = temp_disk(dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
             let specs = plan_member_gpt(
                 dev_len,
@@ -1090,14 +1246,14 @@ mod tests {
             )
             .unwrap();
 
-            let written = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
+            let written = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
             assert_eq!(written.logical_bs, lbs);
             assert_eq!(written.disk_guid, disk_guid);
             assert_eq!(written.partitions.len(), 2);
 
             // Verify Protective MBR at LBA 0.
             let mut mbr = vec![0u8; lbs as usize];
-            tmp.file.read_exact_at(&mut mbr, 0).unwrap();
+            tmp.as_file().read_exact_at(&mut mbr, 0).unwrap();
             assert_eq!(&mbr[510..512], &[0x55, 0xAA]);
             assert_eq!(mbr[450], 0xEE);
             assert_eq!(u32::from_le_bytes(mbr[454..458].try_into().unwrap()), 1);
@@ -1109,23 +1265,23 @@ mod tests {
 
             // Verify BOTH Primary (LBA 1) and Backup (last LBA) headers & entry arrays
             // independently pass CRC32 validation and match identically.
-            let primary = read_gpt_at(&tmp.file, dev_len, lbs, 1)
+            let primary = read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
                 .unwrap()
                 .expect("primary GPT valid");
             let backup_lba = dev_len / lbs - 1;
-            let backup = read_gpt_at(&tmp.file, dev_len, lbs, backup_lba)
+            let backup = read_gpt_at(tmp.as_file(), dev_len, lbs, backup_lba)
                 .unwrap()
                 .expect("backup GPT valid");
             assert_eq!(primary, written);
             assert_eq!(backup, written);
 
-            let read = read_gpt(&tmp.file, dev_len, lbs)
+            let read = read_gpt(tmp.as_file(), dev_len, lbs)
                 .unwrap()
                 .expect("read_gpt valid");
             assert_eq!(read, written);
 
             // Safe no-op on regular files.
-            reread_partition_table(&tmp.file).unwrap();
+            reread_partition_table(tmp.as_file()).unwrap();
         }
     }
 
@@ -1133,7 +1289,7 @@ mod tests {
     fn corrupt_primary_falls_back_to_backup_gpt() {
         let lbs = 512u64;
         let dev_len = 64 << 20;
-        let tmp = TmpFile::new("fallback", dev_len);
+        let tmp = temp_disk(dev_len);
         let disk_guid = generate_gpt_uuid().unwrap();
         let specs = plan_member_gpt(
             dev_len,
@@ -1144,33 +1300,37 @@ mod tests {
             MEMBER_META_TAIL_BYTES,
         )
         .unwrap();
-        let written = write_gpt_layout(&tmp.file, dev_len, lbs, disk_guid, &specs).unwrap();
+        let written = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
 
         // Corrupt one byte in Primary GPT header (breaks header CRC32).
         let mut byte = [0u8; 1];
-        tmp.file.read_exact_at(&mut byte, lbs + 40).unwrap();
+        tmp.as_file().read_exact_at(&mut byte, lbs + 40).unwrap();
         byte[0] ^= 0x01;
-        tmp.file.write_all_at(&byte, lbs + 40).unwrap();
+        tmp.as_file().write_all_at(&byte, lbs + 40).unwrap();
 
-        assert!(read_gpt_at(&tmp.file, dev_len, lbs, 1).unwrap().is_none());
-        let recovered = read_gpt(&tmp.file, dev_len, lbs)
+        assert!(
+            read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                .unwrap()
+                .is_none()
+        );
+        let recovered = read_gpt(tmp.as_file(), dev_len, lbs)
             .unwrap()
             .expect("backup GPT must recover");
         assert_eq!(recovered, written);
 
         // Corrupt Backup GPT partition entry array too -> Ok(None).
         let backup_entries_lba = dev_len / lbs - 33;
-        tmp.file
+        tmp.as_file()
             .write_all_at(&[0xFF], backup_entries_lba * lbs + 10)
             .unwrap();
-        assert!(read_gpt(&tmp.file, dev_len, lbs).unwrap().is_none());
+        assert!(read_gpt(tmp.as_file(), dev_len, lbs).unwrap().is_none());
     }
 
     #[test]
     fn blank_disk_reads_as_none() {
-        let tmp = TmpFile::new("blank", 4 << 20);
-        assert!(read_gpt(&tmp.file, 4 << 20, 512).unwrap().is_none());
-        assert!(read_gpt(&tmp.file, 4 << 20, 4096).unwrap().is_none());
+        let tmp = temp_disk(4 << 20);
+        assert!(read_gpt(tmp.as_file(), 4 << 20, 512).unwrap().is_none());
+        assert!(read_gpt(tmp.as_file(), 4 << 20, 4096).unwrap().is_none());
     }
 
     #[test]
@@ -1262,7 +1422,7 @@ mod tests {
     fn plan_append_meta_partition_preserves_p1_and_payload_verbatim() {
         for &lbs in &[512u64, 4096u64] {
             let dev_len = 64u64 << 20;
-            let tmp = TmpFile::new(&format!("append_{lbs}"), dev_len);
+            let tmp = temp_disk(dev_len);
             let orig_disk_guid = generate_gpt_uuid().unwrap();
             let orig_p1_uuid = generate_gpt_uuid().unwrap();
             let p1_first_lba = GPT_ALIGN_1MIB / lbs;
@@ -1277,15 +1437,15 @@ mod tests {
                 name: "existing-user-data".into(),
             }];
             let initial_table =
-                write_gpt_layout(&tmp.file, dev_len, lbs, orig_disk_guid, &orig_specs).unwrap();
+                write_gpt_layout(tmp.as_file(), dev_len, lbs, orig_disk_guid, &orig_specs).unwrap();
 
             // Write recognizable user payload bytes across Partition 1 head & tail.
             let head_pattern = vec![0xA5u8; 8192];
             let tail_pattern = vec![0x5Au8; 8192];
             let p1_start = p1_first_lba * lbs;
             let p1_end = (p1_last_lba + 1) * lbs;
-            tmp.file.write_all_at(&head_pattern, p1_start).unwrap();
-            tmp.file
+            tmp.as_file().write_all_at(&head_pattern, p1_start).unwrap();
+            tmp.as_file()
                 .write_all_at(&tail_pattern, p1_end - tail_pattern.len() as u64)
                 .unwrap();
 
@@ -1294,7 +1454,7 @@ mod tests {
                     .unwrap();
             assert_eq!(appended_specs.len(), 2);
             let updated_table = write_gpt_layout(
-                &tmp.file,
+                tmp.as_file(),
                 dev_len,
                 lbs,
                 initial_table.disk_guid,
@@ -1321,8 +1481,10 @@ mod tests {
             // Partition 1 payload bytes must be 100% untouched.
             let mut got_head = vec![0u8; head_pattern.len()];
             let mut got_tail = vec![0u8; tail_pattern.len()];
-            tmp.file.read_exact_at(&mut got_head, p1_start).unwrap();
-            tmp.file
+            tmp.as_file()
+                .read_exact_at(&mut got_head, p1_start)
+                .unwrap();
+            tmp.as_file()
                 .read_exact_at(&mut got_tail, p1_end - tail_pattern.len() as u64)
                 .unwrap();
             assert_eq!(got_head, head_pattern);
@@ -1366,7 +1528,7 @@ mod tests {
     #[test]
     fn writer_rejects_overlapping_or_out_of_bounds_partitions() {
         let dev_len = 8 << 20;
-        let tmp = TmpFile::new("overlap", dev_len);
+        let tmp = temp_disk(dev_len);
         let dg = generate_gpt_uuid().unwrap();
         let specs = vec![
             GptPartition {
@@ -1388,7 +1550,7 @@ mod tests {
                 name: "p2".into(),
             },
         ];
-        assert!(write_gpt_layout(&tmp.file, dev_len, 512, dg, &specs).is_err());
+        assert!(write_gpt_layout(tmp.as_file(), dev_len, 512, dg, &specs).is_err());
     }
 
     #[test]
@@ -1429,15 +1591,15 @@ mod tests {
             ];
 
             for (label, specs) in cases {
-                let tmp = TmpFile::new(&format!("sfdisk_{label}_{lbs}"), dev_len);
+                let tmp = temp_disk(dev_len);
                 let dg = generate_gpt_uuid().unwrap();
-                let written = write_gpt_layout(&tmp.file, dev_len, lbs, dg, &specs).unwrap();
+                let written = write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
 
                 let out = Command::new("sfdisk")
                     .arg("--verify")
                     .arg("--sector-size")
                     .arg(lbs.to_string())
-                    .arg(&tmp.path)
+                    .arg(tmp.path())
                     .output()
                     .unwrap();
                 assert!(
@@ -1452,7 +1614,7 @@ mod tests {
                     .arg("--dump")
                     .arg("--sector-size")
                     .arg(lbs.to_string())
-                    .arg(&tmp.path)
+                    .arg(tmp.path())
                     .output()
                     .unwrap();
                 assert!(dump.status.success());
@@ -1476,5 +1638,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mbr_reader_and_test_writer_reject_protective_zero_sig_and_empty() {
+        let dev_len = 4u64 << 20;
+        let tmp = temp_disk(dev_len);
+
+        // Zero disk_sig rejected by write_test_mbr_p1.
+        assert!(write_test_mbr_p1(tmp.path(), 0).is_err());
+
+        // Valid MBR round-trip.
+        let tbl = write_test_mbr_p1(tmp.path(), 0x1A2B_3C4D).unwrap();
+        assert_eq!(tbl.logical_bs, 512);
+        assert_eq!(tbl.disk_signature, 0x1A2B_3C4D);
+        assert_eq!(tbl.disk_guid_str(), "1a2b3c4d");
+        assert_eq!(tbl.part_uuid_str(1), "1a2b3c4d-01");
+        assert_eq!(tbl.partitions.len(), 1);
+        let p1 = tbl.partition(1).unwrap();
+        assert_eq!(p1.part_num, 1);
+        assert_eq!(p1.part_type, 0x83);
+        assert_eq!(p1.start_bytes(512), 1 << 20);
+        assert_eq!(p1.len_bytes(512), 3 << 20);
+        assert!(tbl.partition(2).is_none());
+
+        let re = read_mbr(tmp.as_file(), dev_len, 512).unwrap().unwrap();
+        assert_eq!(re, tbl);
+        assert_eq!(
+            try_read_mbr_any_lbs(tmp.as_file(), dev_len, 512, false),
+            Some(tbl)
+        );
+
+        // Zero on-disk signature rejected even with valid partition entry and 0x55AA.
+        tmp.as_file().write_all_at(&[0u8; 4], 440).unwrap();
+        assert!(read_mbr(tmp.as_file(), dev_len, 512).unwrap().is_none());
+
+        // Restore non-zero signature, then add a 0xEE entry (hybrid/protective GPT) -> rejected.
+        tmp.as_file()
+            .write_all_at(&0x1A2B_3C4Du32.to_le_bytes(), 440)
+            .unwrap();
+        tmp.as_file().write_all_at(&[0xEE], 446 + 16 + 4).unwrap();
+        assert!(read_mbr(tmp.as_file(), dev_len, 512).unwrap().is_none());
+
+        // Clear all partition entries (non-zero sig, 0x55AA, 0 partitions) -> rejected.
+        tmp.as_file().write_all_at(&[0u8; 64], 446).unwrap();
+        assert!(read_mbr(tmp.as_file(), dev_len, 512).unwrap().is_none());
+
+        // Corrupt 0x55AA boot signature -> rejected.
+        let tmp2 = temp_disk(dev_len);
+        write_test_mbr_p1(tmp2.path(), 0xDEAD_BEEF).unwrap();
+        tmp2.as_file().write_all_at(&[0x00, 0x00], 510).unwrap();
+        assert!(read_mbr(tmp2.as_file(), dev_len, 512).unwrap().is_none());
+
+        // Protective MBR created by write_gpt_layout is rejected by read_mbr.
+        let gpt_len = 64u64 << 20;
+        let tmp_gpt = temp_disk(gpt_len);
+        let dg = generate_gpt_uuid().unwrap();
+        let specs = plan_member_gpt(
+            gpt_len,
+            512,
+            MemberRole::Data,
+            "d",
+            "p",
+            MEMBER_META_TAIL_BYTES,
+        )
+        .unwrap();
+        write_gpt_layout(tmp_gpt.as_file(), gpt_len, 512, dg, &specs).unwrap();
+        // Even if someone stamps a non-zero disk signature into a PMBR, 0xEE still rejects.
+        tmp_gpt
+            .as_file()
+            .write_all_at(&0xCAFE_BABEu32.to_le_bytes(), 440)
+            .unwrap();
+        assert!(read_mbr(tmp_gpt.as_file(), gpt_len, 512).unwrap().is_none());
     }
 }

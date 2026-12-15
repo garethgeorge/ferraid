@@ -36,14 +36,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
-use ferraid_core::meta::{ArrayMeta, Guid, MetadataMode, ParityScheme};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MetadataMode, ParityScheme};
 use ferraid_proto::rpc::{
-    ArrayLiveTotals, ConflictReason, DiskLiveRates, DiskOsSnapshot, PROTOCOL_VERSION, RpcErrorCode,
-    RpcRequest, RpcResponse, StatusInfo, StopPhaseKind, VdevMount, VdevStatus,
+    ConflictReason, DiskOsSnapshot, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse,
+    StatusInfo, StopPhaseKind, VdevMount, VdevStatus,
 };
 use ferraid_proto::status::{EventKind, Severity};
 
-use crate::admin::pool_create::build_mirror_list;
 use crate::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
 use crate::control::systemd::{
     NOTIFY_SOCKET_ENV, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
@@ -51,11 +50,11 @@ use crate::control::systemd::{
 use ferraid_datapath::coordinator::{
     self, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
-use ferraid_datapath::disk::discovery::identity_bind::BindPolicy;
+use ferraid_datapath::disk::device::DEFAULT_SCAN_DIR;
 use ferraid_datapath::disk::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
 use ferraid_datapath::disk::fs_atomic::mon_group_gid;
 use ferraid_datapath::disk::host_config::{
-    find_host_pool, host_pools_dir, matches_pool_selector, scan_host_configs, store_for_pool,
+    find_host_pool, host_pools_dir, host_stores_for_pool, matches_pool_selector, scan_host_configs,
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
@@ -318,9 +317,16 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
     for (_path, env) in scan_host_configs(&host_base) {
         let guid = env.meta.array_guid;
         let redundancy_warning = if env.meta.metadata_mode == MetadataMode::External {
-            store_for_pool(host_config_dir, guid, &[])
-                .ok()
-                .and_then(|s| s.check_external_redundancy())
+            let stores = host_stores_for_pool(host_config_dir, guid, &[]).unwrap_or_default();
+            let copies = stores.iter().filter(|s| s.config_path().is_file()).count();
+            if copies <= 1 {
+                let parity_count = env.meta.members_of(MemberRole::Parity).count();
+                Some(format!(
+                    "SingleConfigCopy: external metadata with P={parity_count} parity has only {copies} config.json copy (configure --config-backup)"
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -412,7 +418,7 @@ pub fn discover_all_pools(
     let explicit_scan = scan_dir.is_some();
     let dir = scan_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(discovery::DEFAULT_SCAN_DIR));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SCAN_DIR));
 
     if (include_device_scan || explicit_scan) && dir.is_dir() {
         let groups = match discovery::scan_groups(&dir) {
@@ -607,7 +613,6 @@ pub struct PoolServiceConfig {
     pub intent_log_dir: Option<PathBuf>,
     pub allow_degraded: bool,
     pub read_only: bool,
-    pub allow_grown_disk: bool,
     pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
@@ -624,7 +629,6 @@ impl PoolServiceConfig {
             intent_log_dir: None,
             allow_degraded: false,
             read_only: false,
-            allow_grown_disk: false,
             config_backups: Vec::new(),
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
@@ -647,7 +651,6 @@ impl PoolServiceConfig {
             },
             config_backups: self.config_backups.clone(),
             by_ferraid_dir: self.by_ferraid_dir.clone(),
-            allow_grown_disk: self.allow_grown_disk,
         }
     }
 }
@@ -670,7 +673,7 @@ fn live_mounts_for_bdev(bdev_path: &str) -> Vec<VdevMount> {
         .collect()
 }
 
-/// Assemble a full Protocol v2 [`StatusInfo`] directly from [`PeekHandle`],
+/// Assemble a full [`StatusInfo`] directly from [`PeekHandle`],
 /// lock-free [`AtomicDiskTelemetry`] / [`AtomicIoClassHist`], and on-demand
 /// `/proc/self/mountinfo` lookups.
 pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
@@ -701,7 +704,6 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
                 guest_lat: hists.combined(),
                 guest_read_lat: hists.read,
                 guest_write_lat: hists.write,
-                guest_rates: DiskLiveRates::default(),
             }
         })
         .collect();
@@ -713,7 +715,6 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         uptime_secs,
         uptime_ms,
         status: snap.status.clone(),
-        array_totals: ArrayLiveTotals::default(),
         disk_os,
         vdevs,
         recent_events: peek.recent_events(RECENT_EVENTS_COUNT),
@@ -1089,7 +1090,6 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
     if cfg.by_ferraid_dir.is_none() {
         cfg.by_ferraid_dir = hint.by_ferraid_dir;
     }
-    cfg.allow_grown_disk |= hint.allow_grown_disk;
     Ok(true)
 }
 
@@ -1302,10 +1302,7 @@ impl PoolService {
             .into());
         }
 
-        let extra_config_mirrors: Vec<PathBuf> = match known_guid {
-            Some(guid) => build_mirror_list(guid, &cfg.config_backups),
-            None => cfg.config_backups.clone(),
-        };
+        let extra_config_mirrors = cfg.config_backups.clone();
 
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
         let pool_hint = matched_host
@@ -1321,9 +1318,6 @@ impl PoolService {
             host_config_dir: cfg.host_config_dir.clone(),
             extra_config_mirrors,
             intent_log_dir: cfg.intent_log_dir.clone(),
-            bind_policy: BindPolicy {
-                allow_grown: cfg.allow_grown_disk,
-            },
             scan_dirs,
             external_intent_policy: cfg.external_intent_policy,
             ..Default::default()
@@ -2002,37 +1996,16 @@ mod tests {
     use super::*;
     use crate::admin::pool_admin;
     use crate::admin::pool_create::{self, CreateOptions, DataInitMode};
+    use crate::test_support::{
+        make_disk, sample_array_status, sample_member_status, short_tempdir, tempdir,
+        write_test_runtime_meta,
+    };
     use ferraid_core::dev_adapters::WindowedDev;
     use ferraid_core::file_dev::FileDev;
     use ferraid_datapath::disk::pool_lock::{
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
     };
     use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
-    use std::fs::File;
-    use std::sync::atomic::AtomicU64;
-
-    struct TmpDir(PathBuf);
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!(
-                "ferraid_svc_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn known(name: &str, guid_byte: u8, live: bool) -> KnownPool {
         let g = Guid([guid_byte; 32]);
@@ -2106,17 +2079,9 @@ mod tests {
 
     #[test]
     fn udev_link_reads_ublk_and_meta_without_disk_io() {
-        let dir = TmpDir::new("udev_link");
+        let dir = tempdir();
         let guid = Guid([0x42; 32]);
-        let rmeta = RuntimeMeta {
-            pool_guid: guid.to_hex(),
-            pool_name: "tank".into(),
-            pid: 9999,
-            boot_id: 1,
-            protocol_version: PROTOCOL_VERSION,
-            started_at_unix: 1_700_000_000,
-        };
-        write_runtime_meta(&meta_json_path(dir.path(), guid), &rmeta).unwrap();
+        write_test_runtime_meta(dir.path(), guid, "tank", 9999);
         let table = UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: guid.to_hex(),
@@ -2174,7 +2139,7 @@ mod tests {
 
     #[test]
     fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
-        let dir = TmpDir::new("svc_guards");
+        let dir = tempdir();
         let run_dir = dir.path().join("run");
         let orig_host = dir.path().join("orig_host");
         let local_host = dir.path().join("local_host");
@@ -2185,8 +2150,7 @@ mod tests {
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         for p in [&d0, &p0] {
-            let f = File::create(p).unwrap();
-            f.set_len(20 << 20).unwrap();
+            make_disk(p, 20 << 20);
         }
         let rep = pool_create::format_pool_with_options(
             "guardpool",
@@ -2224,7 +2188,7 @@ mod tests {
 
     #[test]
     fn offline_rename_recover_and_wipe_end_to_end() {
-        let dir = TmpDir::new("offline_ops");
+        let dir = tempdir();
         let run_dir = dir.path().join("run");
         let host_dir = dir.path().join("var");
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -2233,8 +2197,7 @@ mod tests {
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         for p in [&d0, &p0] {
-            let f = File::create(p).unwrap();
-            f.set_len(20 << 20).unwrap();
+            make_disk(p, 20 << 20);
         }
         let created = pool_create::format_pool_with_options(
             "alpha",
@@ -2304,7 +2267,7 @@ mod tests {
 
     #[test]
     fn boot_start_hints_sync_and_merge_into_pool_service_config() {
-        let dir = TmpDir::new("boot_hints");
+        let dir = tempdir();
         let run_dir = dir.path().join("run");
         let guid = Guid([0x55; 32]);
 
@@ -2315,12 +2278,8 @@ mod tests {
         src.scan_dir = Some(PathBuf::from("/tmp/devs"));
         src.intent_log_dir = Some(PathBuf::from("/mnt/nvme/intents"));
         src.external_intent_policy = ExternalIntentErrorPolicy::FailClosed;
-        src.config_backups = vec![
-            PathBuf::from("/mnt/usb"),
-            PathBuf::from("/mnt/nas/backup.json"),
-        ];
+        src.config_backups = vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")];
         src.by_ferraid_dir = Some(PathBuf::from("/tmp/by-ferraid"));
-        src.allow_grown_disk = true;
 
         // Writing non-default hints creates start_opts.json; consuming merges
         // EVERY forwarded start option and unlinks the file.
@@ -2340,21 +2299,10 @@ mod tests {
         );
         assert_eq!(dst.config_backups, src.config_backups);
         assert_eq!(dst.by_ferraid_dir, src.by_ferraid_dir);
-        assert!(dst.allow_grown_disk);
         assert!(!path.exists());
 
         // Second call is a clean no-op.
         assert!(!apply_boot_start_hints(&run_dir, guid, &mut dst).unwrap());
-
-        // Resolving config_backups expands directories and keeps explicit .json paths.
-        let resolved = build_mirror_list(guid, &dst.config_backups);
-        assert_eq!(
-            resolved,
-            vec![
-                PathBuf::from(format!("/mnt/usb/.ferraid-{}.config.json", guid.to_hex())),
-                PathBuf::from("/mnt/nas/backup.json"),
-            ]
-        );
 
         // Writing default hints clears any stale start_opts.json cleanly.
         let non_default = BootStartHints {
@@ -2369,15 +2317,14 @@ mod tests {
 
     #[test]
     fn online_rpc_rejects_disk_rename_and_executes_disk_fail() {
-        let dir = TmpDir::new("rpc_disk_rename_offline");
+        let dir = tempdir();
         let host_dir = dir.path().join("var");
         std::fs::create_dir_all(&host_dir).unwrap();
 
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         for p in [&d0, &p0] {
-            let f = File::create(p).unwrap();
-            f.set_len(20 << 20).unwrap();
+            make_disk(p, 20 << 20);
         }
         let created = pool_create::format_pool_with_options(
             "renpool",
@@ -2584,28 +2531,6 @@ mod tests {
         );
     }
 
-    struct ShortRunDir(PathBuf);
-    impl ShortRunDir {
-        fn new() -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/admin.sock`
-            // to stay strictly under Linux's 108-byte `SUN_LEN` limit.
-            let p = PathBuf::from(format!("/tmp/fp{}_{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for ShortRunDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid, scheme: ParityScheme) {
         use ferraid_core::config_store::ConfigMirror;
         use ferraid_core::meta::{
@@ -2636,13 +2561,9 @@ mod tests {
                     slot: d_slot,
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(DataDiskIdentity {
-                        dev_len_bytes: 1 << 20,
-                        part_uuid: None,
-                        gpt_disk_guid: None,
-                        hw_ids: Vec::new(),
-                        file_hint: Some("/tmp/fake_d0.img".into()),
-                    }),
+                    identity: Some(DataDiskIdentity::from_part_uuid(
+                        "11111111-1111-4111-8111-111111111101",
+                    )),
                 },
                 MemberMeta {
                     guid: Guid([guid.0[0].wrapping_add(2); 32]),
@@ -2654,23 +2575,19 @@ mod tests {
                     slot: p_slot,
                     parity_epoch: 0,
                     tail_geom: None,
-                    identity: Some(DataDiskIdentity {
-                        dev_len_bytes: 1 << 20,
-                        part_uuid: None,
-                        gpt_disk_guid: None,
-                        hw_ids: Vec::new(),
-                        file_hint: Some("/tmp/fake_p0.img".into()),
-                    }),
+                    identity: Some(DataDiskIdentity::from_part_uuid(
+                        "11111111-1111-4111-8111-111111111102",
+                    )),
                 },
             ],
             replacements: Vec::new(),
             lineage: Vec::new(),
         };
-        let host_store = store_for_pool(Some(host_dir), guid, &[]).unwrap();
+        let host_stores = host_stores_for_pool(Some(host_dir), guid, &[]).unwrap();
         smol::block_on(
             ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
                 Vec::new(),
-                Some(host_store),
+                host_stores,
                 meta,
             ),
         )
@@ -2679,7 +2596,7 @@ mod tests {
 
     #[test]
     fn cmd_up_with_outcome_refuses_foreign_pool_before_systemctl() {
-        let dir = TmpDir::new("up_foreign");
+        let dir = tempdir();
         let scan_dir = dir.path().join("scan");
         let orig_host = dir.path().join("orig_host");
         let local_host = dir.path().join("local_host");
@@ -2692,8 +2609,7 @@ mod tests {
         let d0 = scan_dir.join("d0.img");
         let p0 = scan_dir.join("p0.img");
         for p in [&d0, &p0] {
-            let f = File::create(p).unwrap();
-            f.set_len(20 << 20).unwrap();
+            make_disk(p, 20 << 20);
         }
         let created = pool_create::format_pool_with_options(
             "foreignup",
@@ -2731,7 +2647,7 @@ mod tests {
 
     #[test]
     fn cmd_up_with_outcome_refuses_unverified_nonraid_rw_before_systemctl() {
-        let dir = TmpDir::new("up_nonraid");
+        let dir = tempdir();
         let host_dir = dir.path().join("host");
         let scan_dir = dir.path().join("scan");
         let run_dir = dir.path().join("run");
@@ -2762,8 +2678,8 @@ mod tests {
 
     #[test]
     fn cmd_up_with_outcome_refuses_already_live_pool_before_systemctl() {
-        let run_dir_guard = ShortRunDir::new();
-        let dir = TmpDir::new("up_live");
+        let run_dir_guard = short_tempdir();
+        let dir = tempdir();
         let host_dir = dir.path().join("host");
         let scan_dir = dir.path().join("scan");
         std::fs::create_dir_all(&host_dir).unwrap();
@@ -2780,18 +2696,7 @@ mod tests {
             admin_sock.display()
         );
         let pid = std::process::id();
-        write_runtime_meta(
-            &meta_json_path(run_dir_guard.path(), guid),
-            &RuntimeMeta {
-                pool_guid: guid.to_hex(),
-                pool_name: "liveup".into(),
-                pid,
-                boot_id: 1,
-                protocol_version: PROTOCOL_VERSION,
-                started_at_unix: 1_700_000_000,
-            },
-        )
-        .unwrap();
+        write_test_runtime_meta(run_dir_guard.path(), guid, "liveup", pid);
 
         let server = ipc::serve_fn(&mon_sock, |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
@@ -2823,15 +2728,10 @@ mod tests {
 
     #[test]
     fn build_status_info_populates_telemetry_guest_hists_and_recent_events() {
-        use ferraid_core::array::{ArrayStats, DiskHealth};
-        use ferraid_core::disk::DiskMetrics;
-        use ferraid_core::disk_ref::DiskRef;
-        use ferraid_core::meta::{MemberRole, MemberState};
+        use ferraid_core::meta::MemberRole;
         use ferraid_datapath::coordinator::{AttachedVdevBinding, CoreSnapshot};
         use ferraid_datapath::io::metered_dev::{AtomicDiskTelemetry, AtomicIoClassHist};
-        use ferraid_proto::status::{
-            ArrayState, ArrayStatus, EventKind, MemberStatus, MetadataStatus, Severity,
-        };
+        use ferraid_proto::status::{EventKind, Severity};
         use ferraid_proto::telemetry::IoClass;
 
         let started_at = Instant::now() - Duration::from_millis(250);
@@ -2849,60 +2749,19 @@ mod tests {
         guest_telem.write.record_us(220);
         guest_telem.flush.record_us(50);
 
+        let mut status = sample_array_status("peekpool", Guid([0x77; 32]));
+        status.config_seqno = 4;
+        status.parity_cover = 1 << 20;
+        status.members = vec![
+            sample_member_status("d0", 0x01, MemberRole::Data, 0, "/dev/null", 1 << 20),
+            sample_member_status("p0", 0x02, MemberRole::Parity, 0, "/dev/null", 1 << 20),
+        ];
+
         let snap = CoreSnapshot {
             snapshot_version: 3,
             boot_id: 987_654,
             started_at,
-            status: ArrayStatus {
-                array_name: "peekpool".into(),
-                array_guid: Guid([0x77; 32]),
-                config_seqno: 4,
-                state: ArrayState::Healthy,
-                stats: ArrayStats::default(),
-                dirty_regions: 0,
-                members: vec![
-                    MemberStatus {
-                        name: "d0".into(),
-                        guid: Guid([0x01; 32]),
-                        role: MemberRole::Data,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Data(0),
-                        dev_path: "/dev/null".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 1 << 20,
-                        metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                    MemberStatus {
-                        name: "p0".into(),
-                        guid: Guid([0x02; 32]),
-                        role: MemberRole::Parity,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Parity(0),
-                        dev_path: "/dev/null".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 1 << 20,
-                        metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                ],
-                ops: Vec::new(),
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 65536,
-                parity_cover: 1 << 20,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::default(),
-                parity_scheme: ParityScheme::Native,
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
+            status,
             disk_telemetry: vec![d_telem, p_telem],
             vdevs: vec![AttachedVdevBinding {
                 name: "d0".into(),
@@ -2929,7 +2788,6 @@ mod tests {
         assert_eq!(info.boot_id, 987_654);
         assert!(info.uptime_ms >= 200);
         assert!(info.uptime_secs <= info.uptime_ms / 1000 + 1);
-        assert_eq!(info.array_totals, ArrayLiveTotals::default());
         assert_eq!(info.disk_os.len(), 2);
         assert_eq!(info.disk_os[0].lat.class(IoClass::Data).read.count, 1);
         assert_eq!(info.disk_os[0].lat.class(IoClass::Data).write.count, 1);
@@ -2943,7 +2801,6 @@ mod tests {
         assert_eq!(info.vdevs[0].guest_read_lat.count, 1);
         assert_eq!(info.vdevs[0].guest_write_lat.count, 1);
         assert_eq!(info.vdevs[0].guest_lat.count, 3);
-        assert_eq!(info.vdevs[0].guest_rates, DiskLiveRates::default());
 
         assert_eq!(info.recent_events.len(), 10);
         assert_eq!(info.recent_events[0].seq, 6);

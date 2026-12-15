@@ -11,7 +11,8 @@ use anyhow::{Result, bail};
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
 use ferraid_proto::rpc::{
-    ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcRequest, RpcResponse, StatusInfo,
+    ArrayLiveTotals, ConfirmFlags, ConflictReason, DiskLiveRates, DiskOsRates, JobAction,
+    PlanAction, RpcRequest, RpcResponse, StatusInfo,
 };
 use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome};
 use serde::Serialize;
@@ -32,6 +33,15 @@ use ferraid_datapath::disk::discovery::PoolLocality;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WatchSample {
+    #[serde(flatten)]
+    pub(crate) info: StatusInfo,
+    pub(crate) array_totals: ArrayLiveTotals,
+    pub(crate) disk_rates: Vec<DiskOsRates>,
+    pub(crate) vdev_rates: Vec<DiskLiveRates>,
+}
 
 fn fetch_status(admin_sock: &Path, mon_sock: &Path) -> Result<(StatusInfo, PathBuf)> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
@@ -413,7 +423,13 @@ fn run_watch_plain_with_polls<W: Write>(
 
         let sample = sampler.observe(&mut info);
         if json {
-            writeln!(out, "{}", serde_json::to_string(&info)?)?;
+            let ws = WatchSample {
+                info,
+                array_totals: sample.array_totals,
+                disk_rates: sample.disk_rates,
+                vdev_rates: sample.vdev_rates,
+            };
+            writeln!(out, "{}", serde_json::to_string(&ws)?)?;
         } else {
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1348,64 +1364,23 @@ pub(crate) fn render_status_offline_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        MockUdsPool, make_disk, make_mbr_disk, sample_status_info, sample_status_with_metrics,
+        short_tempdir, tempdir, with_recent_jobs, write_test_runtime_meta,
+    };
     use ferraid_control::admin::pool_create::{
         CreateOptions, DataInitMode, format_pool_with_options,
     };
     use ferraid_control::control::ipc::EventsReply;
     use ferraid_core::meta::ParityScheme;
-    use std::collections::VecDeque;
-    use std::fs::File;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use std::path::PathBuf;
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!("ferraid_ctl_{}_{}_{tag}", std::process::id(), id));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn short() -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/admin.sock`
-            // to stay strictly under Linux's 108-byte `SUN_LEN` limit.
-            let mut path = PathBuf::from("/tmp");
-            path.push(format!("fc{}_{id}", std::process::id()));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn make_disk(path: &Path, len: u64) {
-        let f = File::create(path).unwrap();
-        f.set_len(len).unwrap();
-    }
 
     #[test]
     fn offline_status_shows_foreign_gpt_and_local_external_warning() {
-        let dir = TmpDir::new("offline_status");
-        let scan_dir = dir.join("devs");
-        let orig_host = dir.join("orig_host");
-        let local_host = dir.join("local_host");
-        let run_dir = dir.join("run");
+        let dir = tempdir();
+        let scan_dir = dir.path().join("devs");
+        let orig_host = dir.path().join("orig_host");
+        let local_host = dir.path().join("local_host");
+        let run_dir = dir.path().join("run");
         std::fs::create_dir_all(&scan_dir).unwrap();
         std::fs::create_dir_all(&local_host).unwrap();
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -1429,10 +1404,10 @@ mod tests {
         )
         .unwrap();
 
-        let off_d0 = dir.join("off_d0.img");
-        let off_p0 = dir.join("off_p0.img");
-        make_disk(&off_d0, 2 << 20);
-        make_disk(&off_p0, 2 << 20);
+        let off_d0 = dir.path().join("off_d0.img");
+        let off_p0 = dir.path().join("off_p0.img");
+        make_mbr_disk(&off_d0, 2 << 20, 0x5500_0001);
+        make_mbr_disk(&off_p0, 2 << 20, 0x5500_0002);
         format_pool_with_options(
             "local_off",
             std::slice::from_ref(&off_d0),
@@ -1441,7 +1416,7 @@ mod tests {
             64 << 10,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(local_host.clone()),
                 ..Default::default()
             },
@@ -1470,75 +1445,27 @@ mod tests {
 
     #[test]
     fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
-        use ferraid_core::array::ArrayStats;
         use ferraid_core::meta::Guid;
-        use ferraid_proto::rpc::{ArrayLiveTotals, ConflictReason, PROTOCOL_VERSION, VdevMount};
-        use ferraid_proto::status::{ArrayStatus, MetadataStatus};
+        use ferraid_proto::rpc::{ConflictReason, VdevMount};
         use std::sync::{Arc, Mutex};
 
-        let run_dir_guard = TmpDir::short();
-        let run_dir = run_dir_guard.path.clone();
-        let dir = TmpDir::new("exit_codes");
-        let var_dir = dir.join("var");
+        let run_dir_guard = short_tempdir();
+        let run_dir = run_dir_guard.path().to_path_buf();
+        let dir = tempdir();
+        let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x77; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
-        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_datapath::disk::pool_lock::write_runtime_meta(
-            &meta_path,
-            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
-                pool_guid: guid.to_hex(),
-                pool_name: "mockpool".into(),
-                pid: std::process::id(),
-                boot_id: 1,
-                protocol_version: PROTOCOL_VERSION,
-                started_at_unix: 1_700_000_000,
-            },
-        )
-        .unwrap();
+        let (sock, _) = write_test_runtime_meta(&run_dir, guid, "mockpool");
 
         let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
         let state_bg = Arc::clone(&state_slot);
         let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => {
-                let st = *state_bg.lock().unwrap();
-                RpcResponse::Status(StatusInfo {
-                    version: "0.1.0".into(),
-                    pid: 1234,
-                    boot_id: 1,
-                    uptime_secs: 10,
-                    uptime_ms: 10_000,
-                    status: ArrayStatus {
-                        array_name: "mockpool".into(),
-                        array_guid: guid,
-                        config_seqno: 1,
-                        state: st,
-                        stats: ArrayStats::default(),
-                        dirty_regions: 0,
-                        members: Vec::new(),
-                        ops: Vec::new(),
-                        recent_jobs: Vec::new(),
-                        granule_size: 4096,
-                        region_size: 65536,
-                        parity_cover: 1 << 20,
-                        metadata_mode: MetadataMode::Gpt,
-                        metadata: MetadataStatus::Gpt {
-                            copies: 1,
-                            intent_dir: None,
-                        },
-                        parity_scheme: ParityScheme::Native,
-                        read_only: false,
-                        intent_degraded: false,
-                        intent_degraded_members: Vec::new(),
-                        warnings: Vec::new(),
-                    },
-                    array_totals: ArrayLiveTotals::default(),
-                    disk_os: Vec::new(),
-                    vdevs: Vec::new(),
-                    recent_events: Vec::new(),
-                })
+                let mut info = sample_status_info("mockpool", guid);
+                info.status.state = *state_bg.lock().unwrap();
+                RpcResponse::Status(info)
             }
             RpcRequest::Stop { force: false, .. } => {
                 RpcResponse::Conflict(ConflictReason::MountedVdevs {
@@ -1615,29 +1542,16 @@ mod tests {
     #[test]
     fn online_disk_fail_replace_reattach_json_execution() {
         use ferraid_core::meta::Guid;
-        use ferraid_proto::rpc::{ActionPlan, PROTOCOL_VERSION};
+        use ferraid_proto::rpc::ActionPlan;
 
-        let run_dir_guard = TmpDir::short();
-        let run_dir = run_dir_guard.path.clone();
-        let dir = TmpDir::new("online_json");
-        let var_dir = dir.join("var");
+        let run_dir_guard = short_tempdir();
+        let run_dir = run_dir_guard.path().to_path_buf();
+        let dir = tempdir();
+        let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x88; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
-        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_datapath::disk::pool_lock::write_runtime_meta(
-            &meta_path,
-            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
-                pool_guid: guid.to_hex(),
-                pool_name: "jsonpool".into(),
-                pid: std::process::id(),
-                boot_id: 1,
-                protocol_version: PROTOCOL_VERSION,
-                started_at_unix: 1_700_000_000,
-            },
-        )
-        .unwrap();
+        let (sock, _) = write_test_runtime_meta(&run_dir, guid, "jsonpool");
 
         let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
@@ -1736,92 +1650,47 @@ mod tests {
 
     #[test]
     fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
-        use ferraid_core::array::{ArrayStats, OpUnit, Progress, VerifyReport};
+        use ferraid_core::array::{OpUnit, Progress, VerifyReport};
         use ferraid_core::meta::Guid;
-        use ferraid_proto::rpc::{ArrayLiveTotals, PROTOCOL_VERSION};
-        use ferraid_proto::status::{ArrayStatus, CompletedJob, JobOutcome, MetadataStatus};
+        use ferraid_proto::status::{CompletedJob, JobOutcome};
 
-        let run_dir_guard = TmpDir::short();
-        let run_dir = run_dir_guard.path.clone();
-        let dir = TmpDir::new("verify_json");
-        let var_dir = dir.join("var");
+        let run_dir_guard = short_tempdir();
+        let run_dir = run_dir_guard.path().to_path_buf();
+        let dir = tempdir();
+        let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x99; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
-        let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
-        ferraid_datapath::disk::pool_lock::write_runtime_meta(
-            &meta_path,
-            &ferraid_datapath::disk::pool_lock::RuntimeMeta {
-                pool_guid: guid.to_hex(),
-                pool_name: "vpool".into(),
-                pid: std::process::id(),
-                boot_id: 1,
-                protocol_version: PROTOCOL_VERSION,
-                started_at_unix: 1_700_000_000,
-            },
-        )
-        .unwrap();
+        let (sock, _) = write_test_runtime_meta(&run_dir, guid, "vpool");
 
         let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Scrub { verify_only: true } => RpcResponse::Accepted {
                 job: Some(OpKind::Verify),
             },
-            RpcRequest::Status => RpcResponse::Status(StatusInfo {
-                version: "0.1.0".into(),
-                pid: 1234,
-                boot_id: 1,
-                uptime_secs: 10,
-                uptime_ms: 10_000,
-                status: ArrayStatus {
-                    array_name: "vpool".into(),
-                    array_guid: guid,
-                    config_seqno: 1,
-                    state: ArrayState::Healthy,
-                    stats: ArrayStats::default(),
-                    dirty_regions: 0,
-                    members: Vec::new(),
-                    ops: Vec::new(),
-                    recent_jobs: vec![CompletedJob {
-                        outcome: JobOutcome::Verify {
-                            report: VerifyReport {
-                                progress: Progress {
-                                    kind: OpKind::Verify,
-                                    unit: OpUnit::Granules,
-                                    cursor: 10,
-                                    total: 10,
-                                    done: true,
-                                },
-                                clean_granules: 8,
-                                mismatched_granules: 2,
-                                mismatches: Default::default(),
-                                aborted: false,
+            RpcRequest::Status => RpcResponse::Status(with_recent_jobs(
+                sample_status_info("vpool", guid),
+                vec![CompletedJob {
+                    outcome: JobOutcome::Verify {
+                        report: VerifyReport {
+                            progress: Progress {
+                                kind: OpKind::Verify,
+                                unit: OpUnit::Granules,
+                                cursor: 10,
+                                total: 10,
+                                done: true,
                             },
+                            clean_granules: 8,
+                            mismatched_granules: 2,
+                            mismatches: Default::default(),
+                            aborted: false,
                         },
-                        duration_ms: 42,
-                        finished_at_unix_ms: 0,
-                        error: None,
-                    }],
-                    granule_size: 4096,
-                    region_size: 65536,
-                    parity_cover: 1 << 20,
-                    metadata_mode: MetadataMode::Gpt,
-                    metadata: MetadataStatus::Gpt {
-                        copies: 1,
-                        intent_dir: None,
                     },
-                    parity_scheme: ParityScheme::Native,
-                    read_only: false,
-                    intent_degraded: false,
-                    intent_degraded_members: Vec::new(),
-                    warnings: Vec::new(),
-                },
-                array_totals: ArrayLiveTotals::default(),
-                disk_os: Vec::new(),
-                vdevs: Vec::new(),
-                recent_events: Vec::new(),
-            }),
+                    duration_ms: 42,
+                    finished_at_unix_ms: 0,
+                    error: None,
+                }],
+            )),
             _ => RpcResponse::Ok,
         })
         .unwrap();
@@ -1981,271 +1850,6 @@ mod tests {
         assert_eq!(summary.health, "clean");
     }
 
-    enum MockAction<T> {
-        Reply(T),
-        Eof,
-    }
-
-    struct MockUdsState {
-        default_events: EventsReply,
-        events_queue: VecDeque<MockAction<EventsReply>>,
-        close_on_empty_events: bool,
-        default_status: Option<StatusInfo>,
-        status_queue: VecDeque<MockAction<StatusInfo>>,
-        close_on_empty_status: bool,
-        recorded: Vec<RpcRequest>,
-    }
-
-    struct MockUdsPool {
-        admin_sock: PathBuf,
-        mon_sock: PathBuf,
-        state: std::sync::Arc<std::sync::Mutex<MockUdsState>>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        join: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl MockUdsPool {
-        fn start(run_dir: &Path, guid: ferraid_core::meta::Guid, pool_name: &str) -> Self {
-            use ferraid_datapath::disk::pool_lock::{
-                RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, write_runtime_meta,
-            };
-            use ferraid_proto::rpc::{PROTOCOL_VERSION, WireRequest, WireResponse};
-            use std::io::{BufRead, BufReader};
-            use std::os::unix::net::UnixListener;
-            use std::sync::atomic::AtomicBool;
-            use std::sync::{Arc, Mutex};
-
-            let admin_sock = admin_sock_path(run_dir, guid);
-            let mon_sock = mon_sock_path(run_dir, guid);
-            assert!(
-                admin_sock.as_os_str().len() < 100,
-                "socket path too long for SUN_LEN: {}",
-                admin_sock.display()
-            );
-            write_runtime_meta(
-                &meta_json_path(run_dir, guid),
-                &RuntimeMeta {
-                    pool_guid: guid.to_hex(),
-                    pool_name: pool_name.into(),
-                    pid: std::process::id(),
-                    boot_id: 1,
-                    protocol_version: PROTOCOL_VERSION,
-                    started_at_unix: 1_700_000_000,
-                },
-            )
-            .unwrap();
-
-            let _ = std::fs::remove_file(&mon_sock);
-            std::fs::create_dir_all(mon_sock.parent().unwrap()).unwrap();
-            let listener = UnixListener::bind(&mon_sock).unwrap();
-
-            let state = Arc::new(Mutex::new(MockUdsState {
-                default_events: EventsReply {
-                    events: Vec::new(),
-                    latest_seq: 0,
-                    missed: 0,
-                    boot_id: 1,
-                },
-                events_queue: VecDeque::new(),
-                close_on_empty_events: false,
-                default_status: None,
-                status_queue: VecDeque::new(),
-                close_on_empty_status: false,
-                recorded: Vec::new(),
-            }));
-            let stop = Arc::new(AtomicBool::new(false));
-            let state_bg = Arc::clone(&state);
-            let stop_bg = Arc::clone(&stop);
-
-            let join = std::thread::spawn(move || {
-                while let Ok((mut stream, _)) = listener.accept() {
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let mut line = String::new();
-                    let n = BufReader::new(&stream).read_line(&mut line).unwrap_or(0);
-                    if n == 0 {
-                        continue;
-                    }
-                    let wire: WireRequest = serde_json::from_str(line.trim_end()).unwrap();
-                    match wire.req {
-                        RpcRequest::Ping => {
-                            let mut bytes =
-                                serde_json::to_vec(&WireResponse::new(wire.id, RpcResponse::Pong))
-                                    .unwrap();
-                            bytes.push(b'\n');
-                            let _ = stream.write_all(&bytes);
-                            let _ = stream.flush();
-                        }
-                        RpcRequest::Status => {
-                            let action = {
-                                let mut st = state_bg.lock().unwrap();
-                                st.recorded.push(RpcRequest::Status);
-                                if let Some(act) = st.status_queue.pop_front() {
-                                    Some(act)
-                                } else if st.close_on_empty_status {
-                                    Some(MockAction::Eof)
-                                } else {
-                                    st.default_status.clone().map(MockAction::Reply)
-                                }
-                            };
-                            match action {
-                                Some(MockAction::Reply(info)) => {
-                                    let mut bytes = serde_json::to_vec(&WireResponse::new(
-                                        wire.id,
-                                        RpcResponse::Status(info),
-                                    ))
-                                    .unwrap();
-                                    bytes.push(b'\n');
-                                    let _ = stream.write_all(&bytes);
-                                    let _ = stream.flush();
-                                }
-                                Some(MockAction::Eof) => {
-                                    // Drop stream without writing to simulate daemon EOF.
-                                }
-                                None => {
-                                    let mut bytes = serde_json::to_vec(&WireResponse::new(
-                                        wire.id,
-                                        RpcResponse::Error {
-                                            code: ferraid_proto::rpc::RpcErrorCode::Internal,
-                                            message: "no status configured in MockUdsPool".into(),
-                                        },
-                                    ))
-                                    .unwrap();
-                                    bytes.push(b'\n');
-                                    let _ = stream.write_all(&bytes);
-                                    let _ = stream.flush();
-                                }
-                            }
-                        }
-                        RpcRequest::Events {
-                            since_seq,
-                            limit,
-                            wait_ms,
-                        } => {
-                            let action = {
-                                let mut st = state_bg.lock().unwrap();
-                                st.recorded.push(RpcRequest::Events {
-                                    since_seq,
-                                    limit,
-                                    wait_ms,
-                                });
-                                if let Some(act) = st.events_queue.pop_front() {
-                                    act
-                                } else if st.close_on_empty_events {
-                                    MockAction::Eof
-                                } else {
-                                    let mut events: Vec<_> = match since_seq {
-                                        Some(s) => st
-                                            .default_events
-                                            .events
-                                            .iter()
-                                            .filter(|e| e.seq > s)
-                                            .cloned()
-                                            .collect(),
-                                        None => st.default_events.events.clone(),
-                                    };
-                                    if let Some(lim) = limit
-                                        && events.len() > lim
-                                    {
-                                        events.truncate(lim);
-                                    }
-                                    MockAction::Reply(EventsReply {
-                                        events,
-                                        latest_seq: st.default_events.latest_seq,
-                                        missed: st.default_events.missed,
-                                        boot_id: st.default_events.boot_id,
-                                    })
-                                }
-                            };
-                            if let MockAction::Reply(reply) = action {
-                                let mut bytes = serde_json::to_vec(&WireResponse::new(
-                                    wire.id,
-                                    RpcResponse::Events {
-                                        events: reply.events,
-                                        latest_seq: reply.latest_seq,
-                                        missed: reply.missed,
-                                        boot_id: reply.boot_id,
-                                    },
-                                ))
-                                .unwrap();
-                                bytes.push(b'\n');
-                                let _ = stream.write_all(&bytes);
-                                let _ = stream.flush();
-                            }
-                        }
-                        other => {
-                            state_bg.lock().unwrap().recorded.push(other);
-                            let mut bytes =
-                                serde_json::to_vec(&WireResponse::new(wire.id, RpcResponse::Ok))
-                                    .unwrap();
-                            bytes.push(b'\n');
-                            let _ = stream.write_all(&bytes);
-                            let _ = stream.flush();
-                        }
-                    }
-                }
-            });
-
-            Self {
-                admin_sock,
-                mon_sock,
-                state,
-                stop,
-                join: Some(join),
-            }
-        }
-
-        fn set_events(&self, events: Vec<ferraid_proto::rpc::ArrayEvent>, latest_seq: u64) {
-            let mut st = self.state.lock().unwrap();
-            st.events_queue.clear();
-            st.close_on_empty_events = false;
-            st.default_events = EventsReply {
-                events,
-                latest_seq,
-                missed: 0,
-                boot_id: 1,
-            };
-        }
-
-        fn script_events(&self, replies: impl IntoIterator<Item = EventsReply>, close_after: bool) {
-            let mut st = self.state.lock().unwrap();
-            st.events_queue.clear();
-            for r in replies {
-                st.events_queue.push_back(MockAction::Reply(r));
-            }
-            st.close_on_empty_events = close_after;
-        }
-
-        fn script_statuses(
-            &self,
-            statuses: impl IntoIterator<Item = StatusInfo>,
-            close_after: bool,
-        ) {
-            let mut st = self.state.lock().unwrap();
-            st.status_queue.clear();
-            for s in statuses {
-                st.status_queue.push_back(MockAction::Reply(s));
-            }
-            st.close_on_empty_status = close_after;
-        }
-
-        fn take_recorded(&self) -> Vec<RpcRequest> {
-            std::mem::take(&mut self.state.lock().unwrap().recorded)
-        }
-    }
-
-    impl Drop for MockUdsPool {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            let _ = std::os::unix::net::UnixStream::connect(&self.mon_sock);
-            if let Some(j) = self.join.take() {
-                let _ = j.join();
-            }
-            let _ = std::fs::remove_file(&self.mon_sock);
-        }
-    }
-
     fn sample_event(seq: u64, boot_id: u64, op: OpKind) -> ferraid_proto::rpc::ArrayEvent {
         use ferraid_proto::rpc::{ArrayEvent, EventKind, Severity};
         ArrayEvent {
@@ -2258,156 +1862,56 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sample_status_with_metrics(
-        guid: ferraid_core::meta::Guid,
-        name: &str,
-        state: ArrayState,
-        boot_id: u64,
-        uptime_ms: u64,
-        dirty_regions: u64,
-        guest_read_bytes: u64,
-        guest_write_bytes: u64,
-        dev_write_bytes: u64,
-        sample_lat_us: Option<u64>,
-    ) -> StatusInfo {
-        use ferraid_core::array::ArrayStats;
-        use ferraid_core::disk::DiskMetrics;
-        use ferraid_core::disk_ref::DiskRef;
-        use ferraid_core::meta::Guid;
-        use ferraid_proto::rpc::ArrayLiveTotals;
-        use ferraid_proto::status::{ArrayStatus, MemberStatus, MetadataStatus, VdevStatus};
-        use ferraid_proto::telemetry::{
-            DevIoClassHist, DiskLiveRates, DiskOsSnapshot, IoClass, LatencyHist,
-        };
-
-        let mut d0_hist = DevIoClassHist::default();
-        let mut g_lat = LatencyHist::default();
-        let mut g_wlat = LatencyHist::default();
-        if let Some(us) = sample_lat_us {
-            d0_hist.record_write_us(IoClass::Data, us);
-            g_wlat.record_us(us);
-            g_lat.record_us(us);
-        }
-
-        StatusInfo {
-            version: "0.1.0".into(),
-            pid: std::process::id(),
-            boot_id,
-            uptime_secs: uptime_ms / 1000,
-            uptime_ms,
-            status: ArrayStatus {
-                array_name: name.into(),
-                array_guid: guid,
-                config_seqno: 3,
-                state,
-                stats: ArrayStats {
-                    guest_reads: guest_read_bytes / 4096,
-                    guest_writes: guest_write_bytes / 4096,
-                    guest_read_bytes,
-                    guest_write_bytes,
-                    dev_reads: guest_read_bytes / 4096,
-                    dev_writes: dev_write_bytes / 4096,
-                    dev_read_bytes: guest_read_bytes,
-                    dev_write_bytes,
-                    ..Default::default()
-                },
-                dirty_regions,
-                members: vec![
-                    MemberStatus {
-                        name: "d0".into(),
-                        guid: Guid([1; 32]),
-                        role: MemberRole::Data,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Data(0),
-                        dev_path: "/dev/sda".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 1 << 30,
-                        metrics: DiskMetrics {
-                            guest_reads: guest_read_bytes / 4096,
-                            guest_writes: guest_write_bytes / 4096,
-                            guest_read_bytes,
-                            guest_write_bytes,
-                            dev_reads: guest_read_bytes / 4096,
-                            dev_writes: guest_write_bytes / 4096,
-                            dev_read_bytes: guest_read_bytes,
-                            dev_write_bytes: guest_write_bytes,
-                            ..Default::default()
-                        },
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                    MemberStatus {
-                        name: "p0".into(),
-                        guid: Guid([2; 32]),
-                        role: MemberRole::Parity,
-                        state: MemberState::Ok,
-                        dref: DiskRef::Parity(0),
-                        dev_path: "/dev/sdb".into(),
-                        health: DiskHealth::Healthy,
-                        size_bytes: 1 << 30,
-                        metrics: DiskMetrics {
-                            dev_writes: dev_write_bytes.saturating_sub(guest_write_bytes) / 4096,
-                            dev_write_bytes: dev_write_bytes.saturating_sub(guest_write_bytes),
-                            ..Default::default()
-                        },
-                        slot: None,
-                        io_offset: 0,
-                        failure_reason: None,
-                    },
-                ],
-                ops: Vec::new(),
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 65536,
-                parity_cover: 1 << 20,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::Gpt {
-                    copies: 2,
-                    intent_dir: None,
-                },
-                parity_scheme: ParityScheme::Native,
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
-            array_totals: ArrayLiveTotals::default(),
-            disk_os: vec![
-                DiskOsSnapshot {
-                    lat: d0_hist,
-                    ..Default::default()
-                },
-                DiskOsSnapshot::default(),
-            ],
-            vdevs: vec![VdevStatus {
-                name: "d0".into(),
-                dev_id: 0,
-                bdev_path: "/dev/ublkb0".into(),
-                symlink_path: None,
-                size_bytes: 1 << 30,
-                mounts: Vec::new(),
-                guest_lat: g_lat,
-                guest_read_lat: LatencyHist::default(),
-                guest_write_lat: g_wlat,
-                guest_rates: DiskLiveRates::default(),
-            }],
-            recent_events: Vec::new(),
-        }
-    }
-
     #[test]
     fn cmd_events_oneshot_plain_empty_nonempty_and_json() {
         use ferraid_core::meta::Guid;
+        use std::sync::{Arc, Mutex};
 
-        let run_dir = TmpDir::short();
-        let host_dir = TmpDir::new("ev_oneshot_host");
+        let run_dir = short_tempdir();
+        let host_dir = tempdir();
         let guid = Guid([0x12; 32]);
-        let mock = MockUdsPool::start(&run_dir.path, guid, "evpool");
+        let (_, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "evpool");
+
+        let state = Arc::new(Mutex::new((
+            Vec::<ferraid_proto::rpc::ArrayEvent>::new(),
+            5u64,
+            Vec::<RpcRequest>::new(),
+        )));
+        let state_bg = Arc::clone(&state);
+        let server = ipc::serve_fn(&mon_sock, move |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Events {
+                since_seq,
+                limit,
+                wait_ms,
+            } => {
+                let mut guard = state_bg.lock().unwrap();
+                guard.2.push(RpcRequest::Events {
+                    since_seq,
+                    limit,
+                    wait_ms,
+                });
+                let mut events: Vec<_> = match since_seq {
+                    Some(s) => guard.0.iter().filter(|e| e.seq > s).cloned().collect(),
+                    None => guard.0.clone(),
+                };
+                if let Some(lim) = limit
+                    && events.len() > lim
+                {
+                    events.truncate(lim);
+                }
+                RpcResponse::Events {
+                    events,
+                    latest_seq: guard.1,
+                    missed: 0,
+                    boot_id: 1,
+                }
+            }
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
 
         // 1. Plain mode with empty events.
-        mock.set_events(Vec::new(), 5);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cmd_events_with_io(
@@ -2417,8 +1921,8 @@ mod tests {
             None,
             false,
             RenderStyle::PLAIN,
-            Some(&run_dir.path),
-            Some(&host_dir.path),
+            Some(run_dir.path()),
+            Some(host_dir.path()),
             &mut out,
             &mut err,
         )
@@ -2429,13 +1933,14 @@ mod tests {
         assert!(err.is_empty());
 
         // 2. Plain mode with non-empty events + explicit since/limit.
-        mock.set_events(
-            vec![
+        {
+            let mut guard = state.lock().unwrap();
+            guard.0 = vec![
                 sample_event(6, 1, OpKind::Scrub),
                 sample_event(7, 1, OpKind::Verify),
-            ],
-            7,
-        );
+            ];
+            guard.1 = 7;
+        }
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cmd_events_with_io(
@@ -2445,8 +1950,8 @@ mod tests {
             Some(10),
             false,
             RenderStyle::PLAIN,
-            Some(&run_dir.path),
-            Some(&host_dir.path),
+            Some(run_dir.path()),
+            Some(host_dir.path()),
             &mut out,
             &mut err,
         )
@@ -2461,7 +1966,7 @@ mod tests {
             out_s.contains("scrub") && out_s.contains("verify"),
             "got:\n{out_s}"
         );
-        let reqs = mock.take_recorded();
+        let reqs = std::mem::take(&mut state.lock().unwrap().2);
         assert!(matches!(
             reqs.last(),
             Some(RpcRequest::Events {
@@ -2481,8 +1986,8 @@ mod tests {
             Some(2),
             true,
             RenderStyle::PLAIN,
-            Some(&run_dir.path),
-            Some(&host_dir.path),
+            Some(run_dir.path()),
+            Some(host_dir.path()),
             &mut out,
             &mut err,
         )
@@ -2500,12 +2005,14 @@ mod tests {
                 Some(2),
                 true,
                 RenderStyle::PLAIN,
-                Some(&run_dir.path),
-                Some(&host_dir.path),
+                Some(run_dir.path()),
+                Some(host_dir.path()),
             )
             .unwrap(),
             EXIT_OK
         );
+
+        server.shutdown().unwrap();
     }
 
     #[test]
@@ -2513,10 +2020,10 @@ mod tests {
         use ferraid_core::meta::Guid;
         use ferraid_proto::rpc::ArrayEvent;
 
-        let run_dir = TmpDir::short();
-        let host_dir = TmpDir::new("ev_follow_host");
+        let run_dir = short_tempdir();
+        let host_dir = tempdir();
         let guid = Guid([0x23; 32]);
-        let mock = MockUdsPool::start(&run_dir.path, guid, "evfollow");
+        let mock = MockUdsPool::start(run_dir.path(), guid, "evfollow");
 
         // 1. Plain long-poll follow with `missed > 0` warning and `boot_id` reset.
         mock.script_events(
@@ -2622,8 +2129,8 @@ mod tests {
             None,
             true,
             RenderStyle::PLAIN,
-            Some(&run_dir.path),
-            Some(&host_dir.path),
+            Some(run_dir.path()),
+            Some(host_dir.path()),
             &mut out,
             &mut err,
         )
@@ -2656,8 +2163,8 @@ mod tests {
                 None,
                 true,
                 RenderStyle::PLAIN,
-                Some(&run_dir.path),
-                Some(&host_dir.path),
+                Some(run_dir.path()),
+                Some(host_dir.path()),
             )
             .unwrap(),
             EXIT_OK
@@ -2668,10 +2175,10 @@ mod tests {
     fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
         use ferraid_core::meta::Guid;
 
-        let run_dir = TmpDir::short();
-        let host_dir = TmpDir::new("watch_host");
+        let run_dir = short_tempdir();
+        let host_dir = tempdir();
         let guid = Guid([0x34; 32]);
-        let mock = MockUdsPool::start(&run_dir.path, guid, "watchpool");
+        let mock = MockUdsPool::start(run_dir.path(), guid, "watchpool");
 
         let s1 = sample_status_with_metrics(
             guid,
@@ -2736,7 +2243,7 @@ mod tests {
             [RpcRequest::Status, RpcRequest::Status]
         ));
 
-        // 2. JSON mode emits NDJSON `StatusInfo` snapshots with sampled `array_totals`.
+        // 2. JSON mode emits NDJSON `WatchSample` snapshots with sampled `array_totals`.
         mock.script_statuses([s1.clone(), s2.clone()], false);
         let mut out = Vec::new();
         let code = run_watch_plain_with_polls(
@@ -2750,16 +2257,18 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_OK);
         let out_s = String::from_utf8(out).unwrap();
-        let infos: Vec<StatusInfo> = out_s
+        let samples: Vec<WatchSample> = out_s
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(infos.len(), 2);
-        assert_eq!(infos[0].status.dirty_regions, 2);
-        assert_eq!(infos[1].status.dirty_regions, 5);
-        assert_eq!(infos[1].array_totals.guest_read_bps, 16 << 20);
-        assert_eq!(infos[1].array_totals.guest_write_bps, 8 << 20);
-        assert_eq!(infos[1].array_totals.write_amp_x100, Some(200));
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].info.status.dirty_regions, 2);
+        assert_eq!(samples[1].info.status.dirty_regions, 5);
+        assert_eq!(samples[1].array_totals.guest_read_bps, 16 << 20);
+        assert_eq!(samples[1].array_totals.guest_write_bps, 8 << 20);
+        assert_eq!(samples[1].array_totals.write_amp_x100, Some(200));
+        assert_eq!(samples[1].disk_rates.len(), 2);
+        assert_eq!(samples[1].vdev_rates.len(), 1);
         let reqs = mock.take_recorded();
         assert!(matches!(
             reqs.as_slice(),
@@ -2789,8 +2298,8 @@ mod tests {
                 true,
                 ColorMode::Never,
                 false,
-                Some(&run_dir.path),
-                Some(&host_dir.path),
+                Some(run_dir.path()),
+                Some(host_dir.path()),
                 &mut out,
             )
             .unwrap(),
@@ -2815,8 +2324,8 @@ mod tests {
                 true,
                 ColorMode::Never,
                 true,
-                Some(&run_dir.path),
-                Some(&host_dir.path),
+                Some(run_dir.path()),
+                Some(host_dir.path()),
                 &mut out,
             )
             .unwrap(),
@@ -2846,8 +2355,8 @@ mod tests {
                 true,
                 ColorMode::Never,
                 true,
-                Some(&run_dir.path),
-                Some(&host_dir.path),
+                Some(run_dir.path()),
+                Some(host_dir.path()),
             )
             .unwrap(),
             EXIT_OK

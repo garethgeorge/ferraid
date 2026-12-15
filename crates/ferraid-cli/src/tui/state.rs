@@ -136,6 +136,10 @@ impl PoolSession {
         }
     }
 
+    pub fn latest_sample(&self) -> Option<&MetricsSample> {
+        self.samples.back()
+    }
+
     pub fn apply_status(&mut self, mut info: StatusInfo) {
         self.reconnecting = false;
         self.pool_name = info.status.array_name.clone();
@@ -147,16 +151,16 @@ impl PoolSession {
             }
         }
         let sample = self.sampler.observe(&mut info);
+        let disk_bw: Vec<u64> = sample
+            .disk_rates
+            .iter()
+            .map(|r| r.io.read_bps.saturating_add(r.io.write_bps) / 1024)
+            .collect();
         if self.samples.len() >= MAX_RING_SAMPLES {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
 
-        let disk_bw: Vec<u64> = info
-            .disk_os
-            .iter()
-            .map(|os| os.rates.read_bps.saturating_add(os.rates.write_bps) / 1024)
-            .collect();
         if self.disk_bw_samples.len() >= MAX_RING_SAMPLES {
             self.disk_bw_samples.pop_front();
         }

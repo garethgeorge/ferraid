@@ -41,6 +41,8 @@ pub struct ProbedDevice {
     pub exists: bool,
     pub len_bytes: u64,
     pub signatures: Vec<String>,
+    /// Non-partition-table signatures (filesystems, LVM2 PVs, MDADM, Ferraid anchors).
+    pub non_ptable_signatures: Vec<String>,
     pub fs_kind: Option<String>,
     pub has_ferraid_anchor: bool,
     pub mounts: Vec<VdevMount>,
@@ -62,6 +64,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
             exists: false,
             len_bytes: 0,
             signatures: Vec::new(),
+            non_ptable_signatures: Vec::new(),
             fs_kind: None,
             has_ferraid_anchor: false,
             mounts: Vec::new(),
@@ -81,6 +84,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
     let mut len_bytes = md.len();
     let mut logical_bs = 512u64;
     let mut signatures = Vec::new();
+    let mut non_ptable_signatures = Vec::new();
     let mut fs_kind = None;
     let mut has_ferraid_anchor = false;
 
@@ -91,6 +95,10 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         }
         if let Ok(sigs) = probe_foreign_signatures(&file, len_bytes, logical_bs) {
             for sig in sigs {
+                let is_ptable_only = matches!(
+                    sig,
+                    ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
+                );
                 match &sig {
                     ForeignSignature::Filesystem(fs) if fs_kind.is_none() => {
                         fs_kind = Some(format!("{:?}", fs.kind).to_ascii_lowercase());
@@ -100,10 +108,16 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
                     }
                     _ => {}
                 }
-                signatures.push(sig.to_string());
+                let s = sig.to_string();
+                if !is_ptable_only {
+                    non_ptable_signatures.push(s.clone());
+                }
+                signatures.push(s);
             }
             signatures.sort();
             signatures.dedup();
+            non_ptable_signatures.sort();
+            non_ptable_signatures.dedup();
         }
     }
 
@@ -135,6 +149,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         exists: true,
         len_bytes,
         signatures,
+        non_ptable_signatures,
         fs_kind,
         has_ferraid_anchor,
         mounts,
@@ -227,6 +242,7 @@ fn collect_device_impacts(
     device: &str,
     probed: &ProbedDevice,
     allow_adopt: bool,
+    ignore_ptable_only: bool,
     impacts: &mut Vec<PlanImpact>,
     confirm: &mut ConfirmFlags,
 ) {
@@ -236,14 +252,19 @@ fn collect_device_impacts(
             mounts: probed.mounts.clone(),
         });
     }
+    let sigs: &[String] = if ignore_ptable_only {
+        &probed.non_ptable_signatures
+    } else {
+        &probed.signatures
+    };
     if allow_adopt && probed.fs_kind.is_some() {
         impacts.push(PlanImpact::AdoptsExistingData {
             device: device.to_string(),
             fstype: probed.fs_kind.clone(),
         });
         confirm.adopt = true;
-    } else if !probed.signatures.is_empty() {
-        for sig in &probed.signatures {
+    } else if !sigs.is_empty() {
+        for sig in sigs {
             impacts.push(PlanImpact::ForeignSignature {
                 device: device.to_string(),
                 signature: sig.clone(),
@@ -293,7 +314,7 @@ pub fn derive_online_plan(
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),
             });
-            collect_device_impacts(new_dev, &probed, false, &mut impacts, &mut confirm);
+            collect_device_impacts(new_dev, &probed, false, false, &mut impacts, &mut confirm);
             probed_devs.push(probed);
             target_paths.push(path);
             format!(
@@ -362,12 +383,20 @@ pub fn derive_offline_plan(
     let summary = match action {
         PlanAction::PoolCreate(spec) => {
             validate_safe_name(&spec.pool).map_err(|e| format!("{e:#}"))?;
+            let ignore_ptable_only = spec.metadata_mode == MetadataMode::External;
             let mut max_data_len = 0u64;
             for d in &spec.data {
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
                 max_data_len = max_data_len.max(probed.len_bytes);
-                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                collect_device_impacts(
+                    d,
+                    &probed,
+                    true,
+                    ignore_ptable_only,
+                    &mut impacts,
+                    &mut confirm,
+                );
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -378,7 +407,14 @@ pub fn derive_offline_plan(
                     device: par.clone(),
                     detail: "parity disk contents will be overwritten".into(),
                 });
-                collect_device_impacts(par, &probed, false, &mut impacts, &mut confirm);
+                collect_device_impacts(
+                    par,
+                    &probed,
+                    false,
+                    ignore_ptable_only,
+                    &mut impacts,
+                    &mut confirm,
+                );
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -424,7 +460,7 @@ pub fn derive_offline_plan(
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
                 max_added = max_added.max(probed.len_bytes);
-                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                collect_device_impacts(d, &probed, true, false, &mut impacts, &mut confirm);
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -592,32 +628,13 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_disk;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp_img(tag: &str, len: u64) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "ferraid_planner_{}_{}_{tag}.img",
-            std::process::id(),
-            id
-        ));
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&p)
-            .unwrap();
-        f.set_len(len).unwrap();
-        p
-    }
 
     #[test]
     fn fingerprint_and_seqno_drift_return_stale_plan() {
-        let img = tmp_img("drift", 65536);
+        let img = temp_disk(65536);
         let pool_guid = Guid([0x42; 32]);
         let ctx = OnlinePoolContext {
             pool_name: "tank",
@@ -630,7 +647,7 @@ mod tests {
         };
         let action = PlanAction::DiskReplace {
             disk: "d1".into(),
-            new_dev: img.display().to_string(),
+            new_dev: img.path().display().to_string(),
         };
         let preview = derive_online_plan(&action, &ctx).unwrap().plan;
         assert!(!preview.required_confirmations.force);
@@ -650,7 +667,7 @@ mod tests {
 
         // Mutate target image (write XFS superblock magic -> signature changes).
         {
-            let f = OpenOptions::new().write(true).open(&img).unwrap();
+            let f = OpenOptions::new().write(true).open(img.path()).unwrap();
             f.write_all_at(b"XFSB", 0).unwrap();
         }
         let drifted = derive_online_plan(&action, &ctx).unwrap().plan;
@@ -686,16 +703,14 @@ mod tests {
             err_seq,
             PlanVerifyError::Stale(ConflictReason::StalePlan { .. })
         ));
-
-        let _ = std::fs::remove_file(&img);
     }
 
     #[test]
     fn confirm_flags_gating_and_pool_rename_is_offline_only() {
         // 1. Foreign signature on DiskReplace requires `--force`.
-        let dirty = tmp_img("dirty_xfs", 65536);
+        let dirty = temp_disk(65536);
         {
-            let f = OpenOptions::new().write(true).open(&dirty).unwrap();
+            let f = OpenOptions::new().write(true).open(dirty.path()).unwrap();
             f.write_all_at(b"XFSB", 0).unwrap();
         }
         let pool_guid = Guid([0x11; 32]);
@@ -710,7 +725,7 @@ mod tests {
         };
         let action = PlanAction::DiskReplace {
             disk: "d0".into(),
-            new_dev: dirty.display().to_string(),
+            new_dev: dirty.path().display().to_string(),
         };
         let plan = derive_online_plan(&action, &ctx).unwrap().plan;
         assert!(plan.required_confirmations.force);
@@ -821,7 +836,5 @@ mod tests {
             )
             .is_ok()
         );
-
-        let _ = std::fs::remove_file(&dirty);
     }
 }

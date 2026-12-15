@@ -4,7 +4,7 @@
 //! structural and destructive operations, with mutating verbs routed through
 //! the stateless `PreviewPlan -> Execute` confirmation flow.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -168,10 +168,8 @@ pub struct ServeArgs {
     /// Override base directory for `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
     #[arg(long)]
     pub by_ferraid_dir: Option<PathBuf>,
-    /// Permit binding a zero-touch member device larger than recorded.
-    #[arg(long)]
-    pub allow_grown_disk: bool,
-    /// Secondary atomic config backup/mirror path (repeatable; file `.json` or directory).
+    /// Peer host config backup directory (repeatable; stores
+    /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
     #[arg(long = "config-backup")]
     pub config_backup: Vec<PathBuf>,
     /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
@@ -196,7 +194,6 @@ impl ServeArgs {
             intent_log_dir: self.intent_log_dir,
             allow_degraded: self.allow_degraded,
             read_only: self.read_only,
-            allow_grown_disk: self.allow_grown_disk,
             config_backups: self.config_backup,
             external_intent_policy: self.intent_error_policy.into(),
         }
@@ -431,8 +428,8 @@ pub enum PoolCommand {
         /// supported in both `--mode gpt` and `--mode external`.
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
-        /// Secondary atomic config backup/mirror path (repeatable; explicit `.json` file
-        /// or directory resolving to `<dir>/.ferraid-<guid>.config.json`).
+        /// Peer host config backup directory (repeatable; stores
+        /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
         #[arg(long = "config-backup")]
         config_backup: Vec<PathBuf>,
         /// Stripe-lock / background-step granule size in bytes.
@@ -463,7 +460,8 @@ pub enum PoolCommand {
         /// Preserve existing parity epochs instead of forcing full parity resync.
         #[arg(long)]
         trust_existing_parity: bool,
-        /// Secondary atomic config backup/mirror path (repeatable).
+        /// Peer host config backup directory (repeatable; stores
+        /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
         #[arg(long = "config-backup")]
         config_backup: Vec<PathBuf>,
         #[command(flatten)]
@@ -701,7 +699,7 @@ pub fn confirm_action_plan(
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
 ) -> Result<bool> {
-    let stdin_is_tty = unsafe { libc::isatty(0) == 1 };
+    let stdin_is_tty = io::stdin().is_terminal();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     confirm_action_plan_with_io(plan, provided, args, stdin_is_tty, &mut stdin, &mut stdout)
@@ -1221,7 +1219,7 @@ mod tests {
             "--parity",
             "/dev/sdb",
             "--config-backup",
-            "/mnt/usb/cfg.json",
+            "/mnt/usb",
             "--config-backup",
             "/mnt/nas",
             "--keep-existing-data",
@@ -1250,10 +1248,7 @@ mod tests {
                 assert_eq!(intent_log_dir, Some(PathBuf::from("/mnt/nvme/intents")));
                 assert_eq!(
                     config_backup,
-                    vec![
-                        PathBuf::from("/mnt/usb/cfg.json"),
-                        PathBuf::from("/mnt/nas")
-                    ]
+                    vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
                 );
             }
             other => panic!("unexpected: {other:?}"),
@@ -1302,10 +1297,6 @@ mod tests {
             vec![
                 "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
                 "--adopt",
-            ],
-            vec![
-                "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
-                "--raw",
             ],
             vec![
                 "ferraid",
@@ -1388,10 +1379,9 @@ mod tests {
             "--intent-error-policy",
             "fail-writes",
             "--config-backup",
-            "/mnt/usb/a.json",
+            "/mnt/usb",
             "--config-backup",
             "/mnt/nas",
-            "--allow-grown-disk",
             "--run-dir",
             "/tmp/r",
         ])
@@ -1401,7 +1391,6 @@ mod tests {
             Command::Up {
                 json: true,
                 serve: ServeArgs {
-                    allow_grown_disk: true,
                     intent_error_policy: CliIntentErrorPolicy::FailWrites,
                     ..
                 },
@@ -1417,15 +1406,13 @@ mod tests {
             "--intent-error-policy",
             "degrade-log",
             "--config-backup",
-            "/mnt/usb/a.json",
-            "--allow-grown-disk",
+            "/mnt/usb",
         ])
         .unwrap();
         assert!(matches!(
             serve_cli.command,
             Command::Serve {
                 serve: ServeArgs {
-                    allow_grown_disk: true,
                     intent_error_policy: CliIntentErrorPolicy::DegradeLog,
                     ..
                 },
@@ -1442,7 +1429,6 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-grown"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--accept-fs-change"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-cloned-disk"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "serve", "tank", "--accept-fs-change"]).is_err());

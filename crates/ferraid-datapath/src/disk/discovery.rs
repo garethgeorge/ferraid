@@ -24,11 +24,6 @@
 //! - A `state: failed` PARITY member may be absent even without
 //!   `--allow-degraded` (it gets an inert stand-in until replaced).
 
-pub use crate::disk::device::{
-    DEFAULT_PARTTYPEUUID_DIR, DEFAULT_PARTUUID_DIR, DEFAULT_SCAN_DIR, DeviceKey,
-};
-pub use crate::disk::identity_bind;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -48,18 +43,21 @@ use ferraid_core::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, M
 use ferraid_core::meta_region::{Anchor, MetaGeometry, probe_anchor};
 
 use crate::disk::device::{
-    collect_hw_ids, device_key_for, lookup_kernel_partition_gpt, open_locked_ro, open_locked_rw,
-    resolve_parent_dev_num,
+    DEFAULT_PARTTYPEUUID_DIR, DEFAULT_PARTUUID_DIR, DEFAULT_SCAN_DIR, DeviceKey, device_key_for,
+    lookup_kernel_partition_table, open_locked_ro, open_locked_rw, resolve_parent_dev_num,
 };
 use crate::disk::gpt::{
-    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, parse_gpt_guid, try_read_gpt_any_lbs,
+    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID, parse_gpt_guid,
+    try_read_gpt_any_lbs, try_read_mbr_any_lbs,
 };
 use crate::disk::host_config::{
-    PosixHostConfigStore, find_host_pool, host_pools_dir, matches_pool_selector,
-    resolve_intent_log_dir, scan_host_configs, store_for_pool,
+    PosixHostConfigStore, find_host_pool, host_pools_dir, host_stores_for_pool,
+    matches_pool_selector, read_mirrors_conf, resolve_intent_log_dir, scan_host_configs,
+    scan_host_configs_in_dirs,
 };
 use crate::disk::identity_bind::{
-    BindPolicy, CandidateDevice, MemberBinding, bind_array_members, pair_member_meta_partition,
+    self, CandidateDevice, MemberBinding, bind_array_members, format_candidate, guid_eq,
+    opt_guid_eq,
 };
 use crate::disk::member_format::geometry_from_anchor;
 use crate::io::backing_geometry;
@@ -294,10 +292,8 @@ pub struct AssembleOptions {
     pub extra_config_mirrors: Vec<PathBuf>,
     /// Override directory for external parity intent logs.
     pub intent_log_dir: Option<PathBuf>,
-    /// Policy overrides for layered `DataDiskIdentity` binding (`External`).
-    pub bind_policy: BindPolicy,
     /// Optional `ScanDirs` override used when `devices` is empty or to enrich
-    /// block-device `hw_ids` / `part_uuid` / `gpt_type_guid`.
+    /// block-device `part_uuid` / `gpt_type_guid`.
     pub scan_dirs: Option<ScanDirs>,
     /// When `true` and `devices` is empty, auto-scan `scan_dirs` (or
     /// `ScanDirs::default()`). Offline `pool_admin` sets this `false`.
@@ -314,6 +310,11 @@ pub struct AssembleOptions {
     /// When `true`, tolerate partial/failed `External` identity binding errors
     /// (used by `rebind` before re-binding disks).
     pub allow_bind_errors: bool,
+    /// When `true`, skip `ConfigMirror::roll_forward` inside [`finalize_assembly`]
+    /// so the caller (e.g. coordinator boot) can drive
+    /// [`ConfigMirror::roll_forward_reporting_failed`] and drop unreachable host
+    /// peer replicas when survivors remain.
+    pub defer_roll_forward: bool,
 }
 
 impl Default for AssembleOptions {
@@ -326,13 +327,13 @@ impl Default for AssembleOptions {
             host_config_dir: None,
             extra_config_mirrors: Vec::new(),
             intent_log_dir: None,
-            bind_policy: BindPolicy::default(),
             scan_dirs: None,
             auto_scan_when_empty: true,
             create_standins: true,
             require_pool_match: false,
             allow_missing_payloads: false,
             allow_bind_errors: false,
+            defer_roll_forward: false,
         }
     }
 }
@@ -394,14 +395,13 @@ pub struct PoolAssembly<D: BlockDev> {
     /// Parity members in role-local config order (`DiskRef::Parity(j)`).
     pub parity: Vec<MemberDisk<D>>,
     /// Unified monomorphized config mirror (`Gpt` uses Partition 2 windows on
-    /// ALL active members — data and parity alike — plus optional `PosixHostConfigStore`;
-    /// `External` uses `disks = []` + `PosixHostConfigStore`).
+    /// ALL active members — data and parity alike — plus `Vec<PosixHostConfigStore>`;
+    /// `External` uses `disks = []` + `Vec<PosixHostConfigStore>`).
     pub mirror: ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
     /// Disk GUIDs aligned 1:1 with `mirror`'s disk replicas (`Vec::new()` in `External` mode).
     pub mirror_guids: Vec<Guid>,
-    /// Pending grown-device `dev_len_bytes` refreshes (`--allow-grown-disk` in
-    /// `External` mode) to commit in `boot.rs` when `!read_only`.
-    pub pending_identity_refreshes: Vec<MemberBinding>,
+    /// Per-pool directories aligned 1:1 with `mirror.hosts()`.
+    pub host_paths: Vec<PathBuf>,
     /// Resolved directory for external intent logs (`intent_p{j}.img`).
     pub intent_log_dir: Option<PathBuf>,
     /// Present replacement spare matching an in-flight `ReplacementMeta` entry
@@ -415,8 +415,8 @@ pub struct CandidateSource {
     pub cand: CandidateDevice,
     /// Byte offset inside `cand.path` where this candidate slice starts.
     pub slice_offset: u64,
-    /// If this candidate is a whole-disk/regular file that has a GPT Partition 1,
-    /// record `(p1_start, p1_len)` for whole-disk `External` mapping.
+    /// If this candidate is a whole-disk/regular file that has a GPT or MBR
+    /// Partition 1, record `(p1_start, p1_len)` for whole-disk `External` mapping.
     pub gpt_p1: Option<(u64, u64)>,
 }
 
@@ -447,9 +447,9 @@ pub struct InspectOptions {
     /// [`ScanDirs::default`]) for candidate devices.
     pub auto_scan_when_empty: bool,
     /// When `true`, collect `udev_map` when auto-scanning or when block devices
-    /// are present; when `false` and a path is a block device, fetch `hw_ids`
-    /// via `collect_hw_ids` and GPT partition info via
-    /// `lookup_kernel_partition_gpt` without scanning `/dev/disk/by-*`.
+    /// are present; when `false` and a path is a block device, fetch GPT/MBR
+    /// partition info via `lookup_kernel_partition_table` without scanning
+    /// `/dev/disk/by-*`.
     pub use_udev_map_for_blocks: bool,
 }
 
@@ -473,10 +473,7 @@ fn walk_udev_dirs(
         match std::fs::read_dir(by_id_dir) {
             Ok(entries) => {
                 for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if let Some(acc) = upsert_candidate_path(&mut accs, &entry.path()) {
-                        acc.hw_ids.insert(name);
-                    }
+                    let _ = upsert_candidate_path(&mut accs, &entry.path());
                 }
             }
             Err(e) if strict_by_id => {
@@ -677,29 +674,22 @@ fn inspect_paths_core(
         };
 
         let udev = udev_map.get(&key);
-        let hw_ids: Vec<String> = if let Some(u) = udev {
-            u.hw_ids.iter().cloned().collect()
-        } else if is_block && !opts.use_udev_map_for_blocks {
-            collect_hw_ids(&canon)
-        } else {
-            Vec::new()
-        };
         let mut part_uuid = udev.and_then(|u| u.part_uuid.clone());
         let mut gpt_type_guid = udev.and_then(|u| u.gpt_type_guid.clone());
-        let mut gpt_disk_guid: Option<String> = None;
+        let mut disk_guid: Option<String> = None;
 
         if is_block
             && let Some(parent) = parent_dev_num
             && (part_uuid.is_none() || gpt_type_guid.is_none())
-            && let Some((pu, tg, dg)) = lookup_kernel_partition_gpt(dev_num.0, dev_num.1, parent)
+            && let Some((pu, tg, dg)) = lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
         {
             if part_uuid.is_none() {
                 part_uuid = Some(pu);
             }
             if gpt_type_guid.is_none() {
-                gpt_type_guid = Some(tg);
+                gpt_type_guid = tg;
             }
-            gpt_disk_guid = Some(dg);
+            disk_guid = Some(dg);
         }
 
         let fdev = match FileDev::open(&canon, false) {
@@ -758,9 +748,8 @@ fn inspect_paths_core(
                 dev_num,
                 parent_dev_num,
                 part_uuid,
-                gpt_disk_guid,
+                disk_guid,
                 gpt_type_guid,
-                hw_ids,
                 anchor: Some(anchor),
             };
             candidates.push(cand.clone());
@@ -852,9 +841,8 @@ fn inspect_paths_core(
                             dev_num: (dev_num.0, dev_num.1.wrapping_add(p2.part_num)),
                             parent_dev_num: Some(dev_num),
                             part_uuid: Some(p2.part_uuid_str()),
-                            gpt_disk_guid: Some(disk_guid_str.clone()),
+                            disk_guid: Some(disk_guid_str.clone()),
                             gpt_type_guid: Some(FERRAID_META_TYPE_GUID.to_ascii_lowercase()),
-                            hw_ids: Vec::new(),
                             anchor: Some(anchor),
                         };
                         anchored.push(AnchoredReplica {
@@ -873,9 +861,8 @@ fn inspect_paths_core(
                                 dev_num,
                                 parent_dev_num,
                                 part_uuid: part_uuid.clone(),
-                                gpt_disk_guid: Some(disk_guid_str.clone()),
+                                disk_guid: Some(disk_guid_str.clone()),
                                 gpt_type_guid: gpt_type_guid.clone(),
-                                hw_ids: hw_ids.clone(),
                                 anchor: Some(anchor),
                             });
                         }
@@ -900,9 +887,8 @@ fn inspect_paths_core(
                                     dev_num: (dev_num.0, dev_num.1.wrapping_add(part.part_num)),
                                     parent_dev_num: Some(dev_num),
                                     part_uuid: Some(part.part_uuid_str()),
-                                    gpt_disk_guid: Some(disk_guid_str.clone()),
+                                    disk_guid: Some(disk_guid_str.clone()),
                                     gpt_type_guid: Some(part.type_guid_str()),
-                                    hw_ids: Vec::new(),
                                     anchor: None,
                                 },
                                 slice_offset: p_start,
@@ -927,9 +913,8 @@ fn inspect_paths_core(
                 dev_num,
                 parent_dev_num: None,
                 part_uuid: None,
-                gpt_disk_guid: Some(disk_guid_str.clone()),
+                disk_guid: Some(disk_guid_str.clone()),
                 gpt_type_guid: None,
-                hw_ids,
                 anchor: None,
             };
             candidates.push(whole_cand.clone());
@@ -952,9 +937,66 @@ fn inspect_paths_core(
                                 dev_num: (dev_num.0, dev_num.1.wrapping_add(part.part_num)),
                                 parent_dev_num: Some(dev_num),
                                 part_uuid: Some(part.part_uuid_str()),
-                                gpt_disk_guid: Some(disk_guid_str.clone()),
+                                disk_guid: Some(disk_guid_str.clone()),
                                 gpt_type_guid: Some(part.type_guid_str()),
-                                hw_ids: Vec::new(),
+                                anchor: None,
+                            },
+                            slice_offset: p_start,
+                            gpt_p1: Some((p_start, p_len)),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2c. Non-anchored signed MBR disk/image (`External` mode or parent of kernel parts).
+        let mbr_opt = if parent_dev_num.is_none() {
+            try_read_mbr_any_lbs(&file, dev_len, logical_bs, is_block)
+        } else {
+            None
+        };
+
+        if let Some(mbr) = mbr_opt {
+            let disk_guid_str = mbr.disk_guid_str();
+            let lbs = mbr.logical_bs;
+            let has_kernel_children = is_block && parents_with_kernel_parts.contains(&dev_num);
+            let p1_bounds = mbr
+                .partition(1)
+                .map(|p1| (p1.start_bytes(lbs), p1.len_bytes(lbs)))
+                .filter(|&(s, l)| s.checked_add(l).is_some_and(|e| e <= dev_len));
+            let whole_cand = CandidateDevice {
+                path: canon.clone(),
+                dev_len_bytes: dev_len,
+                dev_num,
+                parent_dev_num: None,
+                part_uuid: None,
+                disk_guid: Some(disk_guid_str.clone()),
+                gpt_type_guid: None,
+                anchor: None,
+            };
+            candidates.push(whole_cand.clone());
+            sources.push(CandidateSource {
+                key,
+                cand: whole_cand,
+                slice_offset: 0,
+                gpt_p1: p1_bounds,
+            });
+            if emit_virtual_slices && !has_kernel_children {
+                for part in &mbr.partitions {
+                    let p_start = part.start_bytes(lbs);
+                    let p_len = part.len_bytes(lbs);
+                    if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len) {
+                        sources.push(CandidateSource {
+                            key,
+                            cand: CandidateDevice {
+                                path: canon.clone(),
+                                dev_len_bytes: p_len,
+                                dev_num: (dev_num.0, dev_num.1.wrapping_add(part.part_num)),
+                                parent_dev_num: Some(dev_num),
+                                part_uuid: Some(mbr.part_uuid_str(part.part_num)),
+                                disk_guid: Some(disk_guid_str.clone()),
+                                gpt_type_guid: None,
                                 anchor: None,
                             },
                             slice_offset: p_start,
@@ -973,9 +1015,8 @@ fn inspect_paths_core(
             dev_num,
             parent_dev_num,
             part_uuid,
-            gpt_disk_guid,
+            disk_guid,
             gpt_type_guid,
-            hw_ids,
             anchor: None,
         };
         candidates.push(cand.clone());
@@ -1061,7 +1102,6 @@ fn select_host_config<'a>(
     host_configs: &'a [(PathBuf, ferraid_core::config_store::ConfigEnvelope)],
     pool_hint: Option<&str>,
     all_cands: &[CandidateDevice],
-    bind_policy: BindPolicy,
 ) -> Result<&'a ferraid_core::config_store::ConfigEnvelope> {
     if host_configs.is_empty() {
         bail!("no ferraid anchors found on devices and no local host pool configs exist");
@@ -1093,7 +1133,7 @@ fn select_host_config<'a>(
         if env.meta.metadata_mode != MetadataMode::External {
             continue;
         }
-        let res = bind_array_members(&env.meta, all_cands, bind_policy);
+        let res = bind_array_members(&env.meta, all_cands);
         if res.is_ok() && !res.bindings.is_empty() {
             matching.push(env);
         }
@@ -1133,9 +1173,7 @@ fn payload_window_for_source(
         m.io_offset
     } else if let Some((p1_start, p1_len)) = src.gpt_p1
         && p1_len >= usable
-        && m.identity
-            .as_ref()
-            .is_some_and(|id| id.gpt_disk_guid.is_some())
+        && m.identity.as_ref().is_some_and(|id| id.disk_guid.is_some())
     {
         p1_start
     } else {
@@ -1170,7 +1208,7 @@ fn zero_write_report(seqno: u64) -> AssembleReport {
         adopted_seqno: seqno,
         repropagated: Vec::new(),
         torn_adopted: false,
-        host_repropagated: false,
+        hosts_repropagated: Vec::new(),
         tentative_discarded: false,
         tentative_rolled_forward: false,
     }
@@ -1306,16 +1344,30 @@ where
         }
     }
 
-    // Zero on-disk anchors: resolve pool from PosixHostConfigStore (`External` mode).
+    // Zero on-disk anchors: resolve pool from PosixHostConfigStore peers (`External` mode).
     let host_base = host_pools_dir(opts.host_config_dir.as_deref());
-    let host_configs = scan_host_configs(&host_base);
+    let mut scan_dirs = vec![host_base.clone()];
+    for dir in &opts.extra_config_mirrors {
+        if !scan_dirs.contains(dir) {
+            scan_dirs.push(dir.clone());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&host_base) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir()
+                && let Ok(conf_dirs) = read_mirrors_conf(&entry.path())
+            {
+                for dir in conf_dirs {
+                    if !scan_dirs.contains(&dir) {
+                        scan_dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
+    let host_configs = scan_host_configs_in_dirs(&scan_dirs);
     let all_cands: Vec<CandidateDevice> = sources.iter().map(|s| s.cand.clone()).collect();
-    let chosen_env = select_host_config(
-        &host_configs,
-        opts.pool_hint.as_deref(),
-        &all_cands,
-        opts.bind_policy,
-    )?;
+    let chosen_env = select_host_config(&host_configs, opts.pool_hint.as_deref(), &all_cands)?;
     let array_guid = chosen_env.meta.array_guid;
     anyhow::ensure!(
         chosen_env.meta.metadata_mode == MetadataMode::External,
@@ -1325,14 +1377,18 @@ where
         array_guid
     );
 
-    let host_store = store_for_pool(
+    let host_stores = host_stores_for_pool(
         opts.host_config_dir.as_deref(),
         array_guid,
         &opts.extra_config_mirrors,
     )?;
+    let host_paths: Vec<PathBuf> = host_stores
+        .iter()
+        .map(|s| s.pool_dir().to_path_buf())
+        .collect();
     let intent_log_dir = resolve_intent_log_dir(
         MetadataMode::External,
-        host_store.pool_dir(),
+        host_stores[0].pool_dir(),
         opts.intent_log_dir.as_deref(),
     )?;
 
@@ -1340,7 +1396,7 @@ where
         .drive(async move {
             ConfigMirror::read_agree(
                 Vec::<(WindowedDev<D>, MetaGeometry)>::new(),
-                Some(host_store),
+                host_stores,
                 Some(&array_guid),
             )
             .await
@@ -1353,7 +1409,7 @@ where
         meta.metadata_mode
     );
 
-    let bind_res = bind_array_members(&meta, &all_cands, opts.bind_policy);
+    let bind_res = bind_array_members(&meta, &all_cands);
     if !bind_res.is_ok() && !opts.allow_bind_errors {
         bail!(
             "member identity binding failed for External pool '{}': {}",
@@ -1361,12 +1417,6 @@ where
             format_bind_errors(&bind_res.errors)
         );
     }
-    let pending_identity_refreshes: Vec<MemberBinding> = bind_res
-        .bindings
-        .iter()
-        .filter(|b| b.needs_identity_commit())
-        .cloned()
-        .collect();
 
     let mut present: BTreeMap<Guid, ResolvedDisk<D>> = BTreeMap::new();
     for m in meta
@@ -1396,8 +1446,8 @@ where
         PoolLocality::Local,
         mirror,
         Vec::new(),
+        host_paths,
         present,
-        pending_identity_refreshes,
         intent_log_dir,
         None,
         opts,
@@ -1412,6 +1462,136 @@ struct ResolvedDisk<D> {
     meta: Option<(DeviceSlice<D>, MetaGeometry)>,
     path: PathBuf,
     meta_path: Option<PathBuf>,
+}
+
+/// Match a `MetadataMode::Gpt` dedicated Partition 2 (`FERRAID_META_TYPE_GUID`)
+/// to its sibling payload Partition 1 on the same parent whole disk
+/// (`parent_dev_num`), for EITHER `MemberRole::Data` or `MemberRole::Parity`.
+///
+/// External repartitioning & growth of Partition 1 are allowed: `member.identity.part_uuid`
+/// is used only to disambiguate when `siblings.len() > 1` on a data disk, while
+/// the shrink-only check (`payload.dev_len_bytes >= required_bytes`) remains enforced.
+pub fn pair_member_meta_partition(
+    candidates: &[CandidateDevice],
+    meta_cand: &CandidateDevice,
+    member: &MemberMeta,
+) -> anyhow::Result<CandidateDevice> {
+    let is_meta_type = meta_cand
+        .gpt_type_guid
+        .as_deref()
+        .is_some_and(|g| guid_eq(g, FERRAID_META_TYPE_GUID));
+    if !is_meta_type {
+        anyhow::bail!(
+            "invalid GPT Partition 2 {}: expected GPT type GUID {}, found {:?}",
+            meta_cand.path.display(),
+            FERRAID_META_TYPE_GUID,
+            meta_cand.gpt_type_guid
+        );
+    }
+    let Some(parent) = meta_cand.parent_dev_num else {
+        anyhow::bail!(
+            "invalid GPT Partition 2 {}: metadata partition has no parent whole-disk (major, minor)",
+            meta_cand.path.display()
+        );
+    };
+
+    let mut siblings: Vec<&CandidateDevice> = candidates
+        .iter()
+        .filter(|c| {
+            if c.dev_num == meta_cand.dev_num || c.parent_dev_num != Some(parent) {
+                return false;
+            }
+            match member.role {
+                MemberRole::Parity => c
+                    .gpt_type_guid
+                    .as_deref()
+                    .is_some_and(|g| guid_eq(g, FERRAID_PARITY_TYPE_GUID)),
+                MemberRole::Data => !c.gpt_type_guid.as_deref().is_some_and(|g| {
+                    guid_eq(g, FERRAID_META_TYPE_GUID) || guid_eq(g, FERRAID_PARITY_TYPE_GUID)
+                }),
+            }
+        })
+        .collect();
+
+    if member.role == MemberRole::Data
+        && siblings.len() > 1
+        && let Some(expected_uuid) = member
+            .identity
+            .as_ref()
+            .and_then(|id| id.part_uuid.as_deref())
+    {
+        let exact: Vec<&CandidateDevice> = siblings
+            .iter()
+            .copied()
+            .filter(|c| opt_guid_eq(Some(expected_uuid), c.part_uuid.as_deref()))
+            .collect();
+        if !exact.is_empty() {
+            siblings = exact;
+        }
+    }
+
+    let role_label = match member.role {
+        MemberRole::Data => "data",
+        MemberRole::Parity => "parity",
+    };
+    let part_desc = match member.role {
+        MemberRole::Data => "data",
+        MemberRole::Parity => "FERRAID_PARITY_TYPE_GUID",
+    };
+
+    let payload = match siblings.len() {
+        0 => {
+            anyhow::bail!(
+                "{role_label} member '{}' ({}) Partition 2 ({}) has no sibling \
+                 {part_desc} Partition 1 on parent {}:{}",
+                member.name,
+                member.guid,
+                meta_cand.path.display(),
+                parent.0,
+                parent.1
+            );
+        }
+        1 => siblings[0],
+        _ => {
+            let cands = siblings
+                .iter()
+                .copied()
+                .map(format_candidate)
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "{role_label} member '{}' ({}) Partition 2 ({}) has {} sibling \
+                 {part_desc} partitions on the same parent: [{}]",
+                member.name,
+                member.guid,
+                meta_cand.path.display(),
+                siblings.len(),
+                cands
+            );
+        }
+    };
+
+    // Shrink-only byte-size gate against `io_offset + usable_bytes`.
+    let (required_bytes, end_overflow) =
+        member.io_offset.overflowing_add(member.effective_usable());
+    if end_overflow || payload.dev_len_bytes < required_bytes {
+        let required_bytes = if end_overflow {
+            u64::MAX
+        } else {
+            required_bytes
+        };
+        anyhow::bail!(
+            "{role_label} member '{}' ({}) sibling Partition 1 ({}) is too small: \
+             need {} bytes, found {} bytes",
+            member.name,
+            member.guid,
+            payload.path.display(),
+            required_bytes,
+            payload.dev_len_bytes
+        );
+    }
+
+    Ok(payload.clone())
 }
 
 fn resolve_gpt_member<D: BlockDev + Clone, O: DiskOpener<D>>(
@@ -1497,15 +1677,19 @@ where
         "no readable GPT metadata partitions found"
     );
 
-    let host_store = if locality == PoolLocality::Local || opts.allow_foreign {
-        Some(store_for_pool(
+    let host_stores = if locality == PoolLocality::Local || opts.allow_foreign {
+        host_stores_for_pool(
             opts.host_config_dir.as_deref(),
             array_guid,
             &opts.extra_config_mirrors,
-        )?)
+        )?
     } else {
-        None
+        Vec::new()
     };
+    let host_paths: Vec<PathBuf> = host_stores
+        .iter()
+        .map(|s| s.pool_dir().to_path_buf())
+        .collect();
 
     let mut mirror_input: Vec<(WindowedDev<D>, MetaGeometry)> =
         Vec::with_capacity(opened_meta.len());
@@ -1514,7 +1698,7 @@ where
     }
     let mut mirror = opener
         .drive(async move {
-            ConfigMirror::read_agree(mirror_input, host_store, Some(&array_guid)).await
+            ConfigMirror::read_agree(mirror_input, host_stores, Some(&array_guid)).await
         })?
         .map_err(|e| anyhow::anyhow!("assemble GPT config: {e}"))?;
     let meta = mirror.current();
@@ -1613,12 +1797,12 @@ where
     mirror.retain_disks(|i| active_guids.contains(&opened_meta[i].0.anchor.disk_guid));
     debug_assert_eq!(mirror.disk_count(), mirror_guids.len());
     anyhow::ensure!(
-        !active_guids.is_empty() || mirror.host().is_some(),
+        !active_guids.is_empty() || mirror.host_count() > 0,
         "no active config replicas remain for pool '{}'",
         meta.array_name
     );
 
-    let intent_log_dir = if let Some(host) = mirror.host() {
+    let intent_log_dir = if let Some(host) = mirror.hosts().next() {
         resolve_intent_log_dir(
             MetadataMode::Gpt,
             host.pool_dir(),
@@ -1645,8 +1829,8 @@ where
         locality,
         mirror,
         mirror_guids,
+        host_paths,
         present,
-        Vec::new(),
         intent_log_dir,
         resume_spare_ctx,
         opts,
@@ -1666,8 +1850,8 @@ fn finalize_assembly<D, O>(
     locality: PoolLocality,
     mirror: ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
     mirror_guids: Vec<Guid>,
+    host_paths: Vec<PathBuf>,
     mut present: BTreeMap<Guid, ResolvedDisk<D>>,
-    pending_identity_refreshes: Vec<MemberBinding>,
     intent_log_dir: Option<PathBuf>,
     resume_ctx: Option<ResumeContext<D>>,
     opts: &AssembleOptions,
@@ -1908,7 +2092,7 @@ where
         None
     };
 
-    let (mirror, assemble_report) = if opts.read_only {
+    let (mirror, assemble_report) = if opts.read_only || opts.defer_roll_forward {
         (mirror, zero_write_report(seqno))
     } else {
         let mode_label = match meta.metadata_mode {
@@ -1932,7 +2116,7 @@ where
         parity,
         mirror,
         mirror_guids,
-        pending_identity_refreshes,
+        host_paths,
         intent_log_dir,
         resume_rebuild,
     })
@@ -1963,8 +2147,8 @@ pub fn classify_pool_locality(array_guid: Guid, host_config_dir: &Path) -> PoolL
 /// Directories consulted by [`scan_candidates_in`].
 #[derive(Debug, Clone)]
 pub struct ScanDirs {
-    /// `/dev/disk/by-id`-style directory whose entry basenames (including
-    /// `-partN`) are aggregated into `CandidateDevice::hw_ids`.
+    /// `/dev/disk/by-id`-style directory whose entries are enumerated as
+    /// block-device candidates.
     pub by_id: Option<PathBuf>,
     /// Optional `/dev/disk/by-partuuid`-style directory whose entry basenames
     /// populate `CandidateDevice::part_uuid`.
@@ -1987,7 +2171,6 @@ impl Default for ScanDirs {
 
 struct CandidateAcc {
     path: PathBuf,
-    hw_ids: BTreeSet<String>,
     part_uuid: Option<String>,
     gpt_type_guid: Option<String>,
 }
@@ -2007,7 +2190,6 @@ fn upsert_candidate_path<'a>(
     let (key, _, _) = device_key_for(&md)?;
     Some(map.entry(key).or_insert_with(|| CandidateAcc {
         path: canon,
-        hw_ids: BTreeSet::new(),
         part_uuid: None,
         gpt_type_guid: None,
     }))
@@ -2276,43 +2458,19 @@ mod tests {
     use super::*;
     use crate::disk::device::parse_sysfs_dev_num;
     use crate::disk::gpt::{
-        FERRAID_PARITY_TYPE_GUID, FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid,
-        plan_member_gpt, read_gpt, write_gpt_layout,
+        FERRAID_PARITY_TYPE_GUID, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, plan_member_gpt, read_gpt,
+        write_gpt_layout, write_test_mbr_p1,
     };
     use crate::disk::member_format::{
         data_meta_geometry, format_parity_intent, generate_guid, intent_params_with_epoch,
         parity_meta_geometry, write_member_anchor,
     };
+    use crate::test_support::{make_sparse, tempdir};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, DataDiskIdentity, ParityScheme};
     use ferraid_core::meta_region::MEMBER_META_TAIL_BYTES;
     use std::fs::OpenOptions;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!("ferraid_disc_{}_{}_{tag}", std::process::id(), id));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     fn format_gpt_pool_fixture(
         name: &str,
@@ -2329,8 +2487,7 @@ mod tests {
             .iter()
             .chain(std::iter::once(&parity_path.to_path_buf()))
         {
-            let f = std::fs::File::create(p).unwrap();
-            f.set_len(disk_len).unwrap();
+            make_sparse(p, disk_len);
         }
 
         let array_guid = generate_guid().unwrap();
@@ -2381,11 +2538,8 @@ mod tests {
                 parity_epoch: 0,
                 tail_geom: Some(p2_geom),
                 identity: Some(DataDiskIdentity {
-                    dev_len_bytes: p1_len,
                     part_uuid: Some(p1.part_uuid_str()),
-                    gpt_disk_guid: Some(tbl.disk_guid_str()),
-                    hw_ids: Vec::new(),
-                    file_hint: None,
+                    disk_guid: Some(tbl.disk_guid_str()),
                 }),
             });
         }
@@ -2438,11 +2592,8 @@ mod tests {
             parity_epoch: 0,
             tail_geom: Some(p2_geom),
             identity: Some(DataDiskIdentity {
-                dev_len_bytes: p1_len,
                 part_uuid: Some(p1.part_uuid_str()),
-                gpt_disk_guid: Some(p_tbl.disk_guid_str()),
-                hw_ids: Vec::new(),
-                file_hint: None,
+                disk_guid: Some(p_tbl.disk_guid_str()),
             }),
         });
 
@@ -2461,17 +2612,17 @@ mod tests {
         meta.validate().unwrap();
 
         let store = PosixHostConfigStore::in_base_dir(host_config_dir, array_guid);
-        smol::block_on(ConfigMirror::format(mirror_disks, Some(store), meta)).unwrap();
+        smol::block_on(ConfigMirror::format(mirror_disks, vec![store], meta)).unwrap();
         array_guid
     }
 
     #[test]
     fn scan_groups_picks_highest_seqno_across_gpt_disks() {
-        let dir = TmpDir::new("maxseq");
-        let pools_dir = dir.join("pools");
-        let stale = dir.join("00_stale.img");
-        let fresh = dir.join("zz_fresh.img");
-        let parity = dir.join("mm_parity.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let stale = dir.path().join("00_stale.img");
+        let fresh = dir.path().join("zz_fresh.img");
+        let parity = dir.path().join("mm_parity.img");
         let disk_len = 20u64 << 20;
         let array_guid = format_gpt_pool_fixture(
             "tank-old",
@@ -2496,7 +2647,7 @@ mod tests {
             let geom = geometry_from_anchor(p2.len_bytes(512), &anchor).unwrap();
             let (mirror, _) = smol::block_on(ConfigMirror::assemble(
                 vec![(win, geom)],
-                None::<ferraid_core::config_store::NoHost>,
+                Vec::<ferraid_core::config_store::NoHost>::new(),
                 Some(&array_guid),
             ))
             .unwrap();
@@ -2507,7 +2658,7 @@ mod tests {
             assert_eq!(seq, 2);
         }
 
-        let groups = scan_groups(&dir.path).unwrap();
+        let groups = scan_groups(dir.path()).unwrap();
         let group = groups.get(&array_guid).expect("array found");
         assert_eq!(group.seqno, 2, "must adopt highest seqno across all disks");
         assert_eq!(
@@ -2520,11 +2671,11 @@ mod tests {
 
     #[test]
     fn gpt_recovers_full_config_from_data_disks_when_parity_and_host_config_are_lost() {
-        let dir = TmpDir::new("lost_parity_and_host");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
         let array_guid =
             format_gpt_pool_fixture("survive", &[d0.clone(), d1.clone()], &p0, &pools_dir);
 
@@ -2572,11 +2723,11 @@ mod tests {
 
     #[test]
     fn assemble_pool_file_opener_offline_works_without_standins() {
-        let dir = TmpDir::new("file_opener");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
         let array_guid =
             format_gpt_pool_fixture("offline", &[d0.clone(), d1.clone()], &p0, &pools_dir);
 
@@ -2605,23 +2756,21 @@ mod tests {
     }
 
     #[test]
-    fn scan_includes_partn_entries_and_deduplicates_symlinks_into_hw_ids() {
+    fn scan_includes_partn_entries_and_deduplicates_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let root = TmpDir::new("partn_dedup");
-        let backing = root.join("backing");
-        let by_id = root.join("by-id");
-        let by_partuuid = root.join("by-partuuid");
-        let by_parttypeuuid = root.join("by-parttypeuuid");
+        let root = tempdir();
+        let backing = root.path().join("backing");
+        let by_id = root.path().join("by-id");
+        let by_partuuid = root.path().join("by-partuuid");
+        let by_parttypeuuid = root.path().join("by-parttypeuuid");
         std::fs::create_dir_all(&backing).unwrap();
         std::fs::create_dir_all(&by_id).unwrap();
         std::fs::create_dir_all(&by_partuuid).unwrap();
         std::fs::create_dir_all(&by_parttypeuuid).unwrap();
 
         let p2_file = backing.join("sda2.img");
-        let f = File::create(&p2_file).unwrap();
-        f.set_len(MEMBER_META_TAIL_BYTES).unwrap();
-        drop(f);
+        make_sparse(&p2_file, MEMBER_META_TAIL_BYTES);
         let dev = FileDev::open(&p2_file, true).unwrap();
         let geom = parity_meta_geometry(dev.len_bytes(), 16 << 20, 16384).unwrap();
         let array_guid = generate_guid().unwrap();
@@ -2637,9 +2786,7 @@ mod tests {
         drop(dev);
 
         let other_file = backing.join("sdb1.img");
-        let f2 = File::create(&other_file).unwrap();
-        f2.set_len(4 << 20).unwrap();
-        drop(f2);
+        make_sparse(&other_file, 4 << 20);
 
         symlink(&p2_file, by_id.join("wwn-0x5000-part2")).unwrap();
         symlink(&p2_file, by_id.join("ata-WDC_PARITY-part2")).unwrap();
@@ -2673,14 +2820,6 @@ mod tests {
         .unwrap();
         assert_eq!(cands.len(), 2);
         let p2_cand = cands.iter().find(|c| c.anchor.is_some()).unwrap();
-        assert_eq!(
-            p2_cand.hw_ids,
-            vec![
-                "ata-WDC_PARITY-part2".to_string(),
-                "scsi-35000-part2".to_string(),
-                "wwn-0x5000-part2".to_string(),
-            ]
-        );
         assert_eq!(p2_cand.part_uuid.as_deref(), Some(p2_partuuid));
         assert_eq!(
             p2_cand.gpt_type_guid.as_deref(),
@@ -2692,7 +2831,7 @@ mod tests {
         assert_eq!(fast[0].anchor.unwrap().array_guid, array_guid);
         assert_eq!(fast[0].part_uuid.as_deref(), Some(p2_partuuid));
 
-        let nested_dir = root.join("by-parttypeuuid-nested");
+        let nested_dir = root.path().join("by-parttypeuuid-nested");
         let meta_subdir = nested_dir.join(FERRAID_META_TYPE_GUID.to_ascii_lowercase());
         std::fs::create_dir_all(&meta_subdir).unwrap();
         symlink(&p2_file, meta_subdir.join(p2_partuuid)).unwrap();
@@ -2703,27 +2842,27 @@ mod tests {
 
     #[test]
     fn classify_pool_locality_distinguishes_local_vs_foreign() {
-        let dir = TmpDir::new("locality");
+        let dir = tempdir();
         let local_guid = generate_guid().unwrap();
         let foreign_guid = generate_guid().unwrap();
 
         assert_eq!(
-            classify_pool_locality(local_guid, &dir.join("nonexistent")),
+            classify_pool_locality(local_guid, &dir.path().join("nonexistent")),
             PoolLocality::Foreign
         );
-        let pool_dir = dir.join(&local_guid.to_hex());
+        let pool_dir = dir.path().join(local_guid.to_hex());
         std::fs::create_dir_all(&pool_dir).unwrap();
         assert_eq!(
-            classify_pool_locality(local_guid, &dir.path),
+            classify_pool_locality(local_guid, dir.path()),
             PoolLocality::Foreign
         );
         std::fs::write(pool_dir.join("config.json"), "{}").unwrap();
         assert_eq!(
-            classify_pool_locality(local_guid, &dir.path),
+            classify_pool_locality(local_guid, dir.path()),
             PoolLocality::Local
         );
         assert_eq!(
-            classify_pool_locality(foreign_guid, &dir.path),
+            classify_pool_locality(foreign_guid, dir.path()),
             PoolLocality::Foreign
         );
     }
@@ -2732,16 +2871,14 @@ mod tests {
     fn scan_groups_reads_gpt_meta_partition_behind_partn_symlink() {
         use std::os::unix::fs::symlink;
 
-        let root = TmpDir::new("sg_gpt");
-        let backing = root.join("backing");
-        let by_id = root.join("by-id");
+        let root = tempdir();
+        let backing = root.path().join("backing");
+        let by_id = root.path().join("by-id");
         std::fs::create_dir_all(&backing).unwrap();
         std::fs::create_dir_all(&by_id).unwrap();
 
         let p2_file = backing.join("loop0p2.img");
-        let f = File::create(&p2_file).unwrap();
-        f.set_len(MEMBER_META_TAIL_BYTES).unwrap();
-        drop(f);
+        make_sparse(&p2_file, MEMBER_META_TAIL_BYTES);
         let dev = FileDev::open(&p2_file, true).unwrap();
         let data_geom = data_meta_geometry(dev.len_bytes()).unwrap();
         let parity_geom = parity_meta_geometry(dev.len_bytes(), 16 << 20, 16384).unwrap();
@@ -2768,11 +2905,8 @@ mod tests {
                     parity_epoch: 0,
                     tail_geom: Some(data_geom),
                     identity: Some(DataDiskIdentity {
-                        dev_len_bytes: 16 << 20,
                         part_uuid: Some("11111111-1111-4111-8111-111111111111".into()),
-                        gpt_disk_guid: None,
-                        hw_ids: vec!["ata-D0-part1".into()],
-                        file_hint: None,
+                        disk_guid: None,
                     }),
                 },
                 MemberMeta {
@@ -2786,11 +2920,8 @@ mod tests {
                     parity_epoch: 0,
                     tail_geom: Some(parity_geom),
                     identity: Some(DataDiskIdentity {
-                        dev_len_bytes: 16 << 20,
                         part_uuid: Some("22222222-2222-4222-8222-222222222222".into()),
-                        gpt_disk_guid: None,
-                        hw_ids: vec!["ata-P0-part1".into()],
-                        file_hint: None,
+                        disk_guid: None,
                     }),
                 },
             ],
@@ -2800,7 +2931,7 @@ mod tests {
         meta.validate().unwrap();
         smol::block_on(ConfigMirror::format(
             vec![(dev.clone(), data_geom)],
-            None::<ferraid_core::config_store::NoHost>,
+            Vec::<ferraid_core::config_store::NoHost>::new(),
             meta.clone(),
         ))
         .unwrap();
@@ -2846,20 +2977,18 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let root = TmpDir::new("auto_scan_skip");
-        let backing = root.join("backing");
-        let by_id = root.join("by-id");
+        let root = tempdir();
+        let backing = root.path().join("backing");
+        let by_id = root.path().join("by-id");
         std::fs::create_dir_all(&backing).unwrap();
         std::fs::create_dir_all(&by_id).unwrap();
 
         let good = backing.join("good.img");
-        let f = File::create(&good).unwrap();
-        f.set_len(1 << 20).unwrap();
-        drop(f);
+        make_sparse(&good, 1 << 20);
         symlink(&good, by_id.join("ata-GOOD")).unwrap();
 
         let empty = backing.join("empty.img");
-        File::create(&empty).unwrap();
+        make_sparse(&empty, 0);
         symlink(&empty, by_id.join("ata-EMPTY")).unwrap();
 
         symlink(backing.join("missing.img"), by_id.join("ata-DANGLING")).unwrap();
@@ -2871,9 +3000,7 @@ mod tests {
         symlink(&fifo, by_id.join("ata-FIFO")).unwrap();
 
         let unreadable = backing.join("unreadable.img");
-        let f = File::create(&unreadable).unwrap();
-        f.set_len(1 << 20).unwrap();
-        drop(f);
+        make_sparse(&unreadable, 1 << 20);
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
         symlink(&unreadable, by_id.join("ata-UNREADABLE")).unwrap();
 
@@ -2905,23 +3032,19 @@ mod tests {
     fn inspect_devices_readonly_explicit_devices_fails_without_allow_degraded() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = TmpDir::new("explicit_strict");
-        let good = root.join("good.img");
-        let f = File::create(&good).unwrap();
-        f.set_len(1 << 20).unwrap();
-        drop(f);
+        let root = tempdir();
+        let good = root.path().join("good.img");
+        make_sparse(&good, 1 << 20);
 
-        let missing = root.join("does_not_exist.img");
-        let unsupported = root.join("dir_not_a_blockdev");
+        let missing = root.path().join("does_not_exist.img");
+        let unsupported = root.path().join("dir_not_a_blockdev");
         std::fs::create_dir_all(&unsupported).unwrap();
 
-        let empty = root.join("empty.img");
-        File::create(&empty).unwrap();
+        let empty = root.path().join("empty.img");
+        make_sparse(&empty, 0);
 
-        let unreadable = root.join("unreadable.img");
-        let f = File::create(&unreadable).unwrap();
-        f.set_len(1 << 20).unwrap();
-        drop(f);
+        let unreadable = root.path().join("unreadable.img");
+        make_sparse(&unreadable, 1 << 20);
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let strict = AssembleOptions::default();
@@ -2967,8 +3090,8 @@ mod tests {
             format_gpt_guid,
         };
 
-        let dir = TmpDir::new("gpt_virtual_slices");
-        let img = dir.join("ext_gpt.img");
+        let dir = tempdir();
+        let img = dir.path().join("ext_gpt.img");
         let disk_len: u64 = 4 << 20;
         let lbs: u64 = 512;
         let f = OpenOptions::new()
@@ -3031,7 +3154,7 @@ mod tests {
         assert_eq!(whole.cand.parent_dev_num, None);
         assert_eq!(whole.cand.part_uuid, None);
         assert_eq!(
-            whole.cand.gpt_disk_guid.as_deref(),
+            whole.cand.disk_guid.as_deref(),
             Some(disk_guid_str.as_str())
         );
         assert_eq!(whole.cand.gpt_type_guid, None);
@@ -3052,10 +3175,7 @@ mod tests {
             s1.cand.part_uuid.as_deref(),
             Some(format_gpt_guid(&p1_uuid).as_str())
         );
-        assert_eq!(
-            s1.cand.gpt_disk_guid.as_deref(),
-            Some(disk_guid_str.as_str())
-        );
+        assert_eq!(s1.cand.disk_guid.as_deref(), Some(disk_guid_str.as_str()));
         assert_eq!(
             s1.cand.gpt_type_guid.as_deref(),
             Some(LINUX_FILESYSTEM_TYPE_GUID.to_ascii_lowercase().as_str())
@@ -3076,10 +3196,7 @@ mod tests {
             s2.cand.part_uuid.as_deref(),
             Some(format_gpt_guid(&p2_uuid).as_str())
         );
-        assert_eq!(
-            s2.cand.gpt_disk_guid.as_deref(),
-            Some(disk_guid_str.as_str())
-        );
+        assert_eq!(s2.cand.disk_guid.as_deref(), Some(disk_guid_str.as_str()));
         assert_eq!(
             s2.cand.gpt_type_guid.as_deref(),
             Some(format_gpt_guid(&custom_type_guid).as_str())
@@ -3090,8 +3207,8 @@ mod tests {
 
     #[test]
     fn select_pool_handles_single_empty_missing_and_ambiguous_pools() {
-        let dir = TmpDir::new("select_pool");
-        let empty_scan = dir.join("empty_scan");
+        let dir = tempdir();
+        let empty_scan = dir.path().join("empty_scan");
         std::fs::create_dir_all(&empty_scan).unwrap();
         let err = select_pool(&empty_scan, "alpha").err().unwrap();
         let msg = format!("{err:#}");
@@ -3100,8 +3217,8 @@ mod tests {
             "empty dir error mismatch: {msg}"
         );
 
-        let scan_one = dir.join("scan_one");
-        let pools_one = dir.join("pools_one");
+        let scan_one = dir.path().join("scan_one");
+        let pools_one = dir.path().join("pools_one");
         std::fs::create_dir_all(&scan_one).unwrap();
         let d0 = scan_one.join("d0.img");
         let p0 = scan_one.join("p0.img");
@@ -3123,7 +3240,7 @@ mod tests {
 
         let d0_dup = scan_one.join("dup_d0.img");
         let p0_dup = scan_one.join("dup_p0.img");
-        let pools_two = dir.join("pools_two");
+        let pools_two = dir.path().join("pools_two");
         let g2 = format_gpt_pool_fixture("alpha", &[d0_dup], &p0_dup, &pools_two);
         assert_ne!(g1, g2);
 
@@ -3137,13 +3254,16 @@ mod tests {
 
     #[test]
     fn locate_pool_devices_passes_explicit_devices_and_discovers_via_scan_dir() {
-        let dir = TmpDir::new("locate_pool");
-        let explicit = vec![dir.join("explicit_a.img"), dir.join("explicit_b.img")];
+        let dir = tempdir();
+        let explicit = vec![
+            dir.path().join("explicit_a.img"),
+            dir.path().join("explicit_b.img"),
+        ];
         let got_explicit = locate_pool_devices("anypool", &explicit, None).unwrap();
         assert_eq!(got_explicit, explicit);
 
-        let scan_dir = dir.join("scan");
-        let pools_dir = dir.join("pools");
+        let scan_dir = dir.path().join("scan");
+        let pools_dir = dir.path().join("pools");
         std::fs::create_dir_all(&scan_dir).unwrap();
         let d0 = scan_dir.join("d0.img");
         let d1 = scan_dir.join("d1.img");
@@ -3160,5 +3280,486 @@ mod tests {
             .map(|p| std::fs::canonicalize(&p).unwrap())
             .collect();
         assert_eq!(found_set, expected_set);
+    }
+
+    #[test]
+    fn pair_member_meta_partition_allows_repartition_and_growth_and_reports_role_errors() {
+        const DISK_LEN: u64 = 100 << 20;
+        let cand = |path: &str, dev_num: (u32, u32)| CandidateDevice {
+            path: PathBuf::from(path),
+            dev_len_bytes: DISK_LEN,
+            dev_num,
+            parent_dev_num: None,
+            part_uuid: None,
+            disk_guid: None,
+            gpt_type_guid: None,
+            anchor: None,
+        };
+
+        let p1_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let parity_member = MemberMeta {
+            guid: Guid([10; 32]),
+            name: "p0".into(),
+            role: MemberRole::Parity,
+            state: MemberState::Ok,
+            usable_bytes: DISK_LEN,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: None,
+            identity: Some(DataDiskIdentity::from_part_uuid(p1_uuid)),
+        };
+
+        let mut p1 = cand("/dev/sda1", (8, 1));
+        p1.parent_dev_num = Some((8, 0));
+        p1.part_uuid = Some(p1_uuid.to_uppercase());
+        p1.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.to_uppercase());
+
+        let mut p2 = cand("/dev/sda2", (8, 2));
+        p2.dev_len_bytes = 16 << 20;
+        p2.parent_dev_num = Some((8, 0));
+        p2.gpt_type_guid = Some(FERRAID_META_TYPE_GUID.to_lowercase());
+
+        let mut other_p1 = cand("/dev/sdb1", (8, 17));
+        other_p1.parent_dev_num = Some((8, 16));
+        other_p1.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.into());
+
+        // Happy path.
+        let paired = pair_member_meta_partition(
+            &[other_p1.clone(), p2.clone(), p1.clone()],
+            &p2,
+            &parity_member,
+        )
+        .unwrap();
+        assert_eq!(paired.path, PathBuf::from("/dev/sda1"));
+
+        // External repartitioning (new PARTUUID) + grown Partition 1 SUCCEEDS!
+        let mut p1_repart_grown = p1.clone();
+        p1_repart_grown.part_uuid = Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+        p1_repart_grown.dev_len_bytes = DISK_LEN + (16 << 20);
+        let paired_grown =
+            pair_member_meta_partition(&[p1_repart_grown, p2.clone()], &p2, &parity_member)
+                .unwrap();
+        assert_eq!(paired_grown.dev_len_bytes, DISK_LEN + (16 << 20));
+
+        // Missing sibling for parity vs data reports accurate role-specific message.
+        let err_p =
+            pair_member_meta_partition(&[other_p1, p2.clone()], &p2, &parity_member).unwrap_err();
+        assert!(err_p.to_string().contains("parity member"), "err: {err_p}");
+        assert!(
+            err_p.to_string().contains("FERRAID_PARITY_TYPE_GUID"),
+            "err: {err_p}"
+        );
+
+        let data_m = MemberMeta {
+            guid: Guid([11; 32]),
+            name: "d0".into(),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            usable_bytes: DISK_LEN,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: None,
+            identity: Some(DataDiskIdentity::from_part_uuid(
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            )),
+        };
+        let err_d = pair_member_meta_partition(&[p2.clone()], &p2, &data_m).unwrap_err();
+        assert!(err_d.to_string().contains("data member"), "err: {err_d}");
+        assert!(!err_d.to_string().contains("parity"), "err: {err_d}");
+
+        // Ambiguous parity siblings on same parent.
+        let mut p1_dup = p1.clone();
+        p1_dup.path = PathBuf::from("/dev/sda3");
+        p1_dup.dev_num = (8, 3);
+        let err_amb =
+            pair_member_meta_partition(&[p1.clone(), p1_dup, p2.clone()], &p2, &parity_member)
+                .unwrap_err();
+        assert!(
+            err_amb
+                .to_string()
+                .contains("sibling FERRAID_PARITY_TYPE_GUID partitions"),
+            "err: {err_amb}"
+        );
+
+        // Undersized Partition 1 rejected for both data and parity with accurate role prefix.
+        let mut p1_small = p1.clone();
+        p1_small.dev_len_bytes = DISK_LEN - 4096;
+        let err_small_p =
+            pair_member_meta_partition(&[p1_small, p2.clone()], &p2, &parity_member).unwrap_err();
+        assert!(
+            err_small_p.to_string().contains("parity member")
+                && err_small_p.to_string().contains("is too small"),
+            "err: {err_small_p}"
+        );
+
+        let mut d_p1 = cand("/dev/sda1", (8, 1));
+        d_p1.parent_dev_num = Some((8, 0));
+        d_p1.part_uuid = Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        let mut d_small = d_p1.clone();
+        d_small.dev_len_bytes = DISK_LEN - 4096;
+        let err_small_d =
+            pair_member_meta_partition(&[d_small, p2.clone()], &p2, &data_m).unwrap_err();
+        assert!(
+            err_small_d.to_string().contains("data member")
+                && err_small_d.to_string().contains("is too small"),
+            "err: {err_small_d}"
+        );
+
+        // Multi-partition data disk disambiguates by PARTUUID.
+        let mut d_p3 = cand("/dev/sda3", (8, 3));
+        d_p3.parent_dev_num = Some((8, 0));
+        d_p3.part_uuid = Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+        let paired_data =
+            pair_member_meta_partition(&[d_p3.clone(), d_p1, p2.clone()], &p2, &data_m).unwrap();
+        assert_eq!(paired_data.path, PathBuf::from("/dev/sda1"));
+
+        // Ambiguous data siblings when neither matches PARTUUID reports "data member" error.
+        let mut d_p4 = cand("/dev/sda4", (8, 4));
+        d_p4.parent_dev_num = Some((8, 0));
+        d_p4.part_uuid = Some("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".into());
+        let err_d_amb =
+            pair_member_meta_partition(&[d_p3, d_p4, p2.clone()], &p2, &data_m).unwrap_err();
+        assert!(
+            err_d_amb.to_string().contains("data member")
+                && err_d_amb.to_string().contains("sibling data partitions"),
+            "err: {err_d_amb}"
+        );
+
+        // Wrong GPT type GUID on meta_cand.
+        let mut not_meta = p2;
+        not_meta.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.into());
+        let err = pair_member_meta_partition(&[p1, not_meta.clone()], &not_meta, &parity_member)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid GPT Partition 2"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn mbr_external_assembly_binds_and_exposes_partition_1_payload() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0_mbr.img");
+        let p0 = dir.path().join("p0_mbr.img");
+        let disk_len: u64 = 4 << 20;
+        for p in [&d0, &p0] {
+            make_sparse(p, disk_len);
+        }
+        let d0_mbr = write_test_mbr_p1(&d0, 0x1234_5678).unwrap();
+        let p0_mbr = write_test_mbr_p1(&p0, 0x9ABC_DEF0).unwrap();
+        let p1_start = d0_mbr.partition(1).unwrap().start_bytes(512);
+        let p1_len = d0_mbr.partition(1).unwrap().len_bytes(512);
+        assert_eq!(p1_start, 1 << 20);
+        assert_eq!(p1_len, 3 << 20);
+
+        // Stamp recognizable payload inside d0 Partition 1.
+        {
+            let f = OpenOptions::new().write(true).open(&d0).unwrap();
+            f.write_all_at(b"MBR-PAYLOAD-OK", p1_start + 4096).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // Verify inspect_candidate_sources emits whole-disk + virtual MBR partition slice.
+        let (sources, anchored) =
+            inspect_candidate_sources(&[d0.clone(), p0.clone()], &InspectOptions::default())
+                .unwrap();
+        assert!(anchored.is_empty());
+        let d0_canon = std::fs::canonicalize(&d0).unwrap();
+        let whole_d0 = sources
+            .iter()
+            .find(|s| s.cand.path == d0_canon && s.slice_offset == 0)
+            .expect("MBR whole disk source");
+        assert_eq!(whole_d0.cand.disk_guid.as_deref(), Some("12345678"));
+        assert_eq!(whole_d0.gpt_p1, Some((p1_start, p1_len)));
+        let slice_d0 = sources
+            .iter()
+            .find(|s| s.cand.path == d0_canon && s.slice_offset == p1_start)
+            .expect("MBR virtual slice 1");
+        assert_eq!(slice_d0.cand.part_uuid.as_deref(), Some("12345678-01"));
+        assert_eq!(slice_d0.cand.disk_guid.as_deref(), Some("12345678"));
+        assert_eq!(slice_d0.cand.gpt_type_guid, None);
+
+        let array_guid = generate_guid().unwrap();
+        let d0_guid = generate_guid().unwrap();
+        let p0_guid = generate_guid().unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::External,
+            parity_scheme: ParityScheme::Native,
+            array_guid,
+            array_name: "mbrext".into(),
+            granule_size: 4096,
+            region_size: 64 << 10,
+            members: vec![
+                MemberMeta {
+                    guid: d0_guid,
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        part_uuid: Some(d0_mbr.part_uuid_str(1)),
+                        disk_guid: Some(d0_mbr.disk_guid_str()),
+                    }),
+                },
+                MemberMeta {
+                    guid: p0_guid,
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        part_uuid: Some(p0_mbr.part_uuid_str(1)),
+                        disk_guid: Some(p0_mbr.disk_guid_str()),
+                    }),
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        meta.validate().unwrap();
+        let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+        smol::block_on(ConfigMirror::format(
+            Vec::<(FileDev, MetaGeometry)>::new(),
+            vec![store],
+            meta,
+        ))
+        .unwrap();
+
+        let mut opener = FileOpener::new();
+        let asm = assemble_pool(
+            &[d0, p0],
+            &AssembleOptions {
+                pool_hint: Some("mbrext".into()),
+                host_config_dir: Some(pools_dir),
+                auto_scan_when_empty: false,
+                ..Default::default()
+            },
+            &mut opener,
+        )
+        .unwrap();
+        assert_eq!(asm.data.len(), 1);
+        assert_eq!(asm.parity.len(), 1);
+        assert_eq!(asm.data[0].payload_offset, p1_start);
+        assert_eq!(asm.data[0].payload_len, p1_len);
+        assert_eq!(asm.parity[0].payload_offset, p1_start);
+        assert_eq!(asm.parity[0].payload_len, p1_len);
+
+        let mut buf = ferraid_core::blockdev::AlignedBuf::new(4096);
+        smol::block_on(asm.data[0].dev.read_at(p1_start + 4096, &mut buf)).unwrap();
+        assert_eq!(&buf.as_slice()[..14], b"MBR-PAYLOAD-OK");
+    }
+
+    #[test]
+    fn gpt_repartitioned_and_grown_p1_assembles_via_p2_anchor() {
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d0_len: u64 = 24 << 20;
+        let p0_len: u64 = 24 << 20;
+        let lbs: u64 = 512;
+        let region: u64 = 64 << 10;
+
+        for (p, len) in [(&d0, d0_len), (&p0, p0_len)] {
+            make_sparse(p, len);
+        }
+
+        // Build d0 with 2 MiB Partition 1 ([1..3) MiB) and 16 MiB Partition 2 ([7..23) MiB),
+        // leaving 4 MiB gap so Partition 1 can later be externally repartitioned & grown.
+        let orig_d0_disk_guid = generate_gpt_uuid().unwrap();
+        let orig_d0_p1_uuid = generate_gpt_uuid().unwrap();
+        let orig_p1_len: u64 = 2 << 20;
+        let p2_start: u64 = 7 << 20;
+        let d0_specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: orig_d0_p1_uuid,
+                first_lba: (1 << 20) / lbs,
+                last_lba: ((3 << 20) / lbs) - 1,
+                attributes: 0,
+                name: "d0-orig".into(),
+            },
+            GptPartition {
+                part_num: 2,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: generate_gpt_uuid().unwrap(),
+                first_lba: p2_start / lbs,
+                last_lba: ((p2_start + MEMBER_META_TAIL_BYTES) / lbs) - 1,
+                attributes: 0,
+                name: "ferraid-meta-repart".into(),
+            },
+        ];
+        let d0_file = OpenOptions::new().read(true).write(true).open(&d0).unwrap();
+        let d0_tbl = write_gpt_layout(&d0_file, d0_len, lbs, orig_d0_disk_guid, &d0_specs).unwrap();
+        let d0_p2 = d0_tbl.partition(2).unwrap();
+        let d0_geom = data_meta_geometry(d0_p2.len_bytes(lbs)).unwrap();
+
+        let p0_specs = plan_member_gpt(
+            p0_len,
+            lbs,
+            MemberRole::Parity,
+            "ferraid-parity-repart",
+            "repart",
+            MEMBER_META_TAIL_BYTES,
+        )
+        .unwrap();
+        let p0_file = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
+        let p0_tbl = write_gpt_layout(
+            &p0_file,
+            p0_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &p0_specs,
+        )
+        .unwrap();
+        let p0_p1 = p0_tbl.partition(1).unwrap();
+        let p0_p2 = p0_tbl.partition(2).unwrap();
+        let p0_p1_len = p0_p1.len_bytes(lbs);
+        let p0_geom = parity_meta_geometry(p0_p2.len_bytes(lbs), p0_p1_len, region).unwrap();
+
+        let array_guid = generate_guid().unwrap();
+        let d0_guid = generate_guid().unwrap();
+        let p0_guid = generate_guid().unwrap();
+
+        let d0_fdev = FileDev::open(&d0, true).unwrap();
+        let d0_p2_win =
+            WindowedDev::new(d0_fdev, d0_p2.start_bytes(lbs), d0_p2.len_bytes(lbs)).unwrap();
+        smol::block_on(write_member_anchor(
+            &d0_p2_win,
+            &d0_geom,
+            array_guid,
+            d0_guid,
+            MemberRole::Data,
+        ))
+        .unwrap();
+
+        let p0_fdev = FileDev::open(&p0, true).unwrap();
+        let p0_p2_win = WindowedDev::new(
+            p0_fdev.clone(),
+            p0_p2.start_bytes(lbs),
+            p0_p2.len_bytes(lbs),
+        )
+        .unwrap();
+        let p0_intent_win =
+            WindowedDev::new(p0_fdev, p0_p2.start_bytes(lbs), p0_geom.intent_window_len()).unwrap();
+        let iparams = intent_params_with_epoch(array_guid.uuid16(), region, orig_p1_len, 0);
+        smol::block_on(format_parity_intent(p0_intent_win, &iparams)).unwrap();
+        smol::block_on(write_member_anchor(
+            &p0_p2_win,
+            &p0_geom,
+            array_guid,
+            p0_guid,
+            MemberRole::Parity,
+        ))
+        .unwrap();
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::Gpt,
+            parity_scheme: ParityScheme::Native,
+            array_guid,
+            array_name: "repart".into(),
+            granule_size: 4096,
+            region_size: region,
+            members: vec![
+                MemberMeta {
+                    guid: d0_guid,
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: orig_p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: Some(d0_geom),
+                    identity: Some(DataDiskIdentity {
+                        part_uuid: Some(d0_tbl.partition(1).unwrap().part_uuid_str()),
+                        disk_guid: Some(d0_tbl.disk_guid_str()),
+                    }),
+                },
+                MemberMeta {
+                    guid: p0_guid,
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: p0_p1_len,
+                    io_offset: 0,
+                    slot: None,
+                    parity_epoch: 0,
+                    tail_geom: Some(p0_geom),
+                    identity: Some(DataDiskIdentity {
+                        part_uuid: Some(p0_p1.part_uuid_str()),
+                        disk_guid: Some(p0_tbl.disk_guid_str()),
+                    }),
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        meta.validate().unwrap();
+        let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+        smol::block_on(ConfigMirror::format(
+            vec![(d0_p2_win, d0_geom), (p0_p2_win, p0_geom)],
+            vec![store],
+            meta,
+        ))
+        .unwrap();
+
+        // Externally repartition d0 Partition 1 (new PARTUUID AND new DiskGUID) and grow it from 2 MiB -> 6 MiB,
+        // leaving Partition 2 untouched!
+        let new_p1_uuid = generate_gpt_uuid().unwrap();
+        assert_ne!(new_p1_uuid, orig_d0_p1_uuid);
+        let new_specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: new_p1_uuid,
+                first_lba: (1 << 20) / lbs,
+                last_lba: ((7 << 20) / lbs) - 1, // grown 2 MiB -> 6 MiB
+                attributes: 0,
+                name: "d0-repart".into(),
+            },
+            d0_p2.clone(),
+        ];
+        write_gpt_layout(
+            &d0_file,
+            d0_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &new_specs,
+        )
+        .unwrap();
+
+        let mut opener = FileOpener::new();
+        let asm = assemble_pool(
+            &[d0, p0],
+            &AssembleOptions {
+                host_config_dir: Some(pools_dir),
+                auto_scan_when_empty: false,
+                ..Default::default()
+            },
+            &mut opener,
+        )
+        .expect(
+            "repartitioned and grown GPT Partition 1 must assemble cleanly via Partition 2 Anchor",
+        );
+        assert_eq!(asm.data.len(), 1);
+        assert_eq!(asm.data[0].payload_offset, 1 << 20);
+        assert_eq!(asm.data[0].payload_len, orig_p1_len);
     }
 }

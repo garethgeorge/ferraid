@@ -146,7 +146,6 @@ pub fn cmd_pool_create(
             .iter()
             .map(|p| p.display().to_string())
             .collect(),
-        raw: opts.data_init == pool_create::DataInitMode::Raw,
         granule_size: Some(granule_size),
         region_size: Some(region_size),
     };
@@ -835,37 +834,8 @@ fn cmd_disk_rebind_to<W: Write>(
 mod tests {
     use super::*;
     use crate::render::RenderStyle;
+    use crate::test_support::{make_disk, make_mbr_disk, tempdir};
     use ferraid_proto::rpc::ConflictReason;
-    use std::fs::File;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpDir(PathBuf);
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!(
-                "ferraid_offcli_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn join(&self, s: &str) -> PathBuf {
-            self.0.join(s)
-        }
-    }
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_disk(path: &Path, len: u64) {
-        let f = File::create(path).unwrap();
-        f.set_len(len).unwrap();
-    }
 
     #[test]
     fn offline_rename_plans_use_stateless_sha256_fingerprint_and_seqno() {
@@ -956,16 +926,16 @@ mod tests {
         };
         use ferraid_proto::rpc::PROTOCOL_VERSION;
 
-        let dir = TmpDir::new("ren_live");
-        let run_dir = dir.join("run");
-        let host_dir = dir.join("host");
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&host_dir).unwrap();
 
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        make_disk(&d0, 8 << 20);
-        make_disk(&p0, 8 << 20);
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_mbr_disk(&d0, 8 << 20, 0x3300_0001);
+        make_mbr_disk(&p0, 8 << 20, 0x3300_0002);
 
         let report = pool_create::format_pool_with_options(
             "livepool",
@@ -976,7 +946,7 @@ mod tests {
             &pool_create::CreateOptions {
                 metadata_mode: MetadataMode::External,
                 host_config_dir: Some(host_dir.clone()),
-                meta_dir: Some(dir.join("intent")),
+                meta_dir: Some(dir.path().join("intent")),
                 ..Default::default()
             },
         )
@@ -1045,16 +1015,16 @@ mod tests {
 
     #[test]
     fn offline_mutating_commands_execute_cleanly_with_yes_and_json() {
-        let dir = TmpDir::new("json_exec");
-        let run_dir = dir.join("run");
-        let host_dir = dir.join("var");
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&host_dir).unwrap();
 
-        let d0 = dir.join("d0.img");
-        let d1 = dir.join("d1.img");
-        let p0 = dir.join("p0.img");
-        let p1 = dir.join("p1.img");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
         for p in [&d0, &d1, &p0, &p1] {
             make_disk(p, 20 << 20);
         }
@@ -1178,16 +1148,16 @@ mod tests {
 
     #[test]
     fn disk_wipe_unregistered_pool_requires_explicit_force_flag() {
-        let dir = TmpDir::new("wipe_force");
-        let run_dir = dir.join("run");
-        let orig_host = dir.join("orig_var");
-        let empty_host = dir.join("empty_var");
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let orig_host = dir.path().join("orig_var");
+        let empty_host = dir.path().join("empty_var");
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&orig_host).unwrap();
         std::fs::create_dir_all(&empty_host).unwrap();
 
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
         make_disk(&d0, 20 << 20);
         make_disk(&p0, 20 << 20);
 
@@ -1288,16 +1258,16 @@ mod tests {
         // 1. `--dry-run` exits 0 without importing into `host_config_dir`, then
         //    human `--yes` imports the foreign pool and bumps parity epoch 0 -> 1.
         {
-            let dir = TmpDir::new("imp_human");
-            let run_dir = dir.join("run");
-            let orig_host = dir.join("orig_host");
-            let local_host = dir.join("local_host");
+            let dir = tempdir();
+            let run_dir = dir.path().join("run");
+            let orig_host = dir.path().join("orig_host");
+            let local_host = dir.path().join("local_host");
             std::fs::create_dir_all(&run_dir).unwrap();
             std::fs::create_dir_all(&orig_host).unwrap();
             std::fs::create_dir_all(&local_host).unwrap();
 
-            let d0 = dir.join("d0.img");
-            let p0 = dir.join("p0.img");
+            let d0 = dir.path().join("d0.img");
+            let p0 = dir.path().join("p0.img");
             make_disk(&d0, 20 << 20);
             make_disk(&p0, 20 << 20);
             let created = pool_create::format_pool_with_options(
@@ -1375,16 +1345,16 @@ mod tests {
         // 2. `--json --trust-existing-parity` preserves epoch and reports
         //    `was_foreign == true`, `assumed_clean == true`, and persists config.
         {
-            let dir = TmpDir::new("imp_trust");
-            let run_dir = dir.join("run");
-            let orig_host = dir.join("orig_host");
-            let local_host = dir.join("local_host");
+            let dir = tempdir();
+            let run_dir = dir.path().join("run");
+            let orig_host = dir.path().join("orig_host");
+            let local_host = dir.path().join("local_host");
             std::fs::create_dir_all(&run_dir).unwrap();
             std::fs::create_dir_all(&orig_host).unwrap();
             std::fs::create_dir_all(&local_host).unwrap();
 
-            let d0 = dir.join("d0.img");
-            let p0 = dir.join("p0.img");
+            let d0 = dir.path().join("d0.img");
+            let p0 = dir.path().join("p0.img");
             make_disk(&d0, 20 << 20);
             make_disk(&p0, 20 << 20);
             let created = pool_create::format_pool_with_options(
@@ -1443,11 +1413,11 @@ mod tests {
 
         // 3. `--scan-dir` discovery without explicit `--device` args.
         {
-            let dir = TmpDir::new("imp_scan");
-            let scan_dir = dir.join("scan");
-            let run_dir = dir.join("run");
-            let orig_host = dir.join("orig_host");
-            let local_host = dir.join("local_host");
+            let dir = tempdir();
+            let scan_dir = dir.path().join("scan");
+            let run_dir = dir.path().join("run");
+            let orig_host = dir.path().join("orig_host");
+            let local_host = dir.path().join("local_host");
             std::fs::create_dir_all(&scan_dir).unwrap();
             std::fs::create_dir_all(&run_dir).unwrap();
             std::fs::create_dir_all(&orig_host).unwrap();
@@ -1496,16 +1466,19 @@ mod tests {
 
     #[test]
     fn cmd_disk_rebind_external_dry_run_human_and_json() {
-        let dir = TmpDir::new("disk_rebind");
-        let run_dir = dir.join("run");
-        let host_dir = dir.join("var");
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&host_dir).unwrap();
 
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
-        make_disk(&d0, 2 << 20);
-        make_disk(&p0, 2 << 20);
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d0_new = dir.path().join("d0_new.img");
+        let d0_new2 = dir.path().join("d0_new2.img");
+        for (idx, p) in [&d0, &p0, &d0_new, &d0_new2].iter().enumerate() {
+            make_mbr_disk(p, 2 << 20, 0x4400_0001 + idx as u32);
+        }
 
         let created = pool_create::format_pool_with_options(
             "extrebind",
@@ -1515,23 +1488,20 @@ mod tests {
             64 << 10,
             &pool_create::CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: pool_create::DataInitMode::Raw,
+                data_init: pool_create::DataInitMode::Fresh,
                 host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
         let d0_guid = created.disks[0].guid;
-        let orig_canon = std::fs::canonicalize(&d0).unwrap();
 
         let initial_cfgs = scan_host_configs(&host_dir);
         assert_eq!(initial_cfgs.len(), 1);
         assert_eq!(initial_cfgs[0].1.seqno, 1);
 
-        // Move backing image to a new path.
-        let d0_moved = dir.join("d0_moved.img");
-        std::fs::rename(&d0, &d0_moved).unwrap();
-        let moved_canon = std::fs::canonicalize(&d0_moved).unwrap();
+        let new_canon = std::fs::canonicalize(&d0_new).unwrap();
+        let new2_canon = std::fs::canonicalize(&d0_new2).unwrap();
 
         let dry_args = PlanConfirmArgs {
             dry_run: true,
@@ -1557,7 +1527,7 @@ mod tests {
             cmd_disk_rebind(
                 "extrebind",
                 "d0",
-                &d0_moved,
+                &d0_new,
                 &[],
                 false,
                 Some(&run_dir),
@@ -1578,18 +1548,18 @@ mod tests {
                 .identity
                 .as_ref()
                 .unwrap()
-                .file_hint
+                .part_uuid
                 .as_deref(),
-            Some(orig_canon.to_string_lossy().as_ref())
+            Some("44000001-01")
         );
 
-        // 2. Human `--yes` increments seqno and binds the moved backing path.
+        // 2. Human `--yes` increments seqno and binds the new backing disk.
         let mut out = Vec::new();
         assert_eq!(
             cmd_disk_rebind_to(
                 "extrebind",
                 "d0",
-                &d0_moved,
+                &d0_new,
                 &[],
                 false,
                 Some(&run_dir),
@@ -1603,46 +1573,36 @@ mod tests {
         let out_s = String::from_utf8(out).unwrap();
         assert!(out_s.contains("rebound 1 member(s)"), "got:\n{out_s}");
         assert!(
-            out_s.contains(&d0_moved.display().to_string()),
+            out_s.contains(&d0_new.display().to_string()),
             "got:\n{out_s}"
         );
 
         let after_human = scan_host_configs(&host_dir);
         assert_eq!(after_human[0].1.seqno, 2);
-        assert_eq!(
-            after_human[0]
-                .1
-                .meta
-                .member(d0_guid)
-                .unwrap()
-                .identity
-                .as_ref()
-                .unwrap()
-                .file_hint
-                .as_deref(),
-            Some(moved_canon.to_string_lossy().as_ref())
-        );
-        let lp = pool_admin::open_pool_in(
-            "extrebind",
-            &[d0_moved.clone(), p0.clone()],
-            Some(&host_dir),
-        )
-        .unwrap();
-        assert_eq!(lp.disks.get(&d0_guid).unwrap().path, moved_canon);
+        let rebound_id = after_human[0]
+            .1
+            .meta
+            .member(d0_guid)
+            .unwrap()
+            .identity
+            .as_ref()
+            .unwrap();
+        assert_eq!(rebound_id.part_uuid.as_deref(), Some("44000003-01"));
+        assert_eq!(rebound_id.disk_guid.as_deref(), Some("44000003"));
+        let lp =
+            pool_admin::open_pool_in("extrebind", &[d0_new.clone(), p0.clone()], Some(&host_dir))
+                .unwrap();
+        assert_eq!(lp.disks.get(&d0_guid).unwrap().path, new_canon);
         drop(lp);
 
         // 3. `--json --yes` after moving again increments seqno to 3 and
-        //    emits valid JSON + opens cleanly via the rebound path.
-        let d0_moved2 = dir.join("d0_moved2.img");
-        std::fs::rename(&d0_moved, &d0_moved2).unwrap();
-        let moved2_canon = std::fs::canonicalize(&d0_moved2).unwrap();
-
+        //    emits valid JSON + opens cleanly via the second rebound disk.
         let mut json_out = Vec::new();
         assert_eq!(
             cmd_disk_rebind_to(
                 "extrebind",
                 "d0",
-                &d0_moved2,
+                &d0_new2,
                 &[],
                 false,
                 Some(&run_dir),
@@ -1660,11 +1620,11 @@ mod tests {
         assert_eq!(v["config_seqno"], 3);
         assert_eq!(v["rebound"][0]["name"], "d0");
         assert_eq!(v["rebound"][0]["guid"], d0_guid.to_hex());
-        assert_eq!(v["rebound"][0]["path"], d0_moved2.display().to_string());
+        assert_eq!(v["rebound"][0]["path"], d0_new2.display().to_string());
 
         let after_json = scan_host_configs(&host_dir);
         assert_eq!(after_json[0].1.seqno, 3);
-        let lp2 = pool_admin::open_pool_in("extrebind", &[d0_moved2, p0], Some(&host_dir)).unwrap();
-        assert_eq!(lp2.disks.get(&d0_guid).unwrap().path, moved2_canon);
+        let lp2 = pool_admin::open_pool_in("extrebind", &[d0_new2, p0], Some(&host_dir)).unwrap();
+        assert_eq!(lp2.disks.get(&d0_guid).unwrap().path, new2_canon);
     }
 }

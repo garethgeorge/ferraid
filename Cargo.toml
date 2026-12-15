@@ -8,6 +8,7 @@ members = [
     "crates/ferraid-sim",
     "crates/ferraid-test",
 ]
+exclude = ["fuzz"]
 # Host-buildable crates: bare `cargo build/test` on macOS covers these;
 # VM recipes use --workspace for the Linux-only crates.
 default-members = ["crates/ferraid-core", "crates/ferraid-proto", "crates/ferraid-sim"]

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, ExternalIntentErrorPolicy, IntentLocation};
 use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
+use ferraid_core::config_store::{ConfigStoreError, FailedReplica};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
@@ -24,10 +25,9 @@ use ferraid_proto::telemetry::IoClass;
 use super::BootContext;
 use super::MemberRuntime;
 use super::config::ConfigManager;
-use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, wake_doorbell};
+use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
-use crate::disk::discovery::identity_bind::BindPolicy;
 use crate::disk::discovery::{AssembleOptions, MatchedResumeSpare, ScanDirs, UringSlice};
 use crate::disk::member_format::{
     ensure_external_intent_file, external_intent_path, format_parity_intent, intent_params,
@@ -62,8 +62,6 @@ pub struct StartOptions {
     /// Override directory for external intent logs (`intent_p*.img`)
     /// (supported in both `Gpt` via `--intent-log-dir` and `External`).
     pub intent_log_dir: Option<PathBuf>,
-    /// Policy overrides for stable-ID `DataDiskIdentity` binding.
-    pub bind_policy: BindPolicy,
     /// Optional `ScanDirs` override for candidate scanning.
     pub scan_dirs: Option<ScanDirs>,
     /// External intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
@@ -86,8 +84,8 @@ impl StartOptions {
             host_config_dir: self.host_config_dir.clone(),
             extra_config_mirrors: self.extra_config_mirrors.clone(),
             intent_log_dir: self.intent_log_dir.clone(),
-            bind_policy: self.bind_policy,
             scan_dirs: self.scan_dirs.clone(),
+            defer_roll_forward: true,
             ..AssembleOptions::default()
         }
     }
@@ -216,20 +214,49 @@ pub(super) fn assemble_core(
 
     let mut meta = assembly.meta.clone();
     let mut seqno = assembly.seqno;
-
-    // Probe external config redundancy once at boot and enable offloaded
-    // host-config execution on PosixHostConfigStore so runtime reads/writes and
-    // secondary mirror fan-out never block the coordinator event loop.
-    if let Some(host) = assembly.mirror.host_mut() {
-        if assembly.meta.metadata_mode == MetadataMode::External {
-            host.seed_boot_mirror_report();
-        }
-        host.enable_offload();
-    }
-    let mirror = assembly.mirror;
+    let mut mirror = assembly.mirror;
     let mirror_guids = assembly.mirror_guids;
+    let mut host_paths = assembly.host_paths;
+    let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
 
-    // ---- Pre-write degraded parity fencing & grown-disk length refreshes ----
+    if !opts.read_only {
+        let mode_label = match meta.metadata_mode {
+            MetadataMode::Gpt => "GPT",
+            MetadataMode::External => "External",
+        };
+        loop {
+            let (m, res) = drive_to_completion_with_doorbell(
+                exe,
+                reactor,
+                channel,
+                doorbell_buf,
+                async move {
+                    let res = mirror.roll_forward_reporting_failed().await;
+                    (mirror, res)
+                },
+            )?;
+            mirror = m;
+            match res {
+                Ok(_report) => break,
+                Err((Some(FailedReplica::Host(j)), ConfigStoreError::Dev(e)))
+                    if mirror.total_replicas() > 1 =>
+                {
+                    let path = host_paths.remove(j);
+                    mirror.retain_hosts(|idx| idx != j);
+                    log::warn!(
+                        "dropping unreachable/failed config host replica {} during boot ({e}); \
+                         continuing with {} active replica(s)",
+                        path.display(),
+                        mirror.total_replicas()
+                    );
+                    boot_degraded_hosts.push((path, format!("{e}")));
+                }
+                Err((_, e)) => anyhow::bail!("roll forward {mode_label} config: {e}"),
+            }
+        }
+    }
+
+    // ---- Pre-write degraded parity fencing ----
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.
@@ -244,49 +271,60 @@ pub(super) fn assemble_core(
         Vec::new()
     };
     let has_fence = !absent_ok_parity.is_empty();
-    let has_refreshes = !assembly.pending_identity_refreshes.is_empty();
 
-    let mirror = if !opts.read_only && (has_refreshes || has_fence) {
-        if has_fence {
-            let mut preview = mirror.current();
-            preview
-                .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
-                .map_err(|e| anyhow::anyhow!("fence absent parity members: {e}"))?;
-        }
-        let refreshes = assembly.pending_identity_refreshes.clone();
-        let fence_guids = absent_ok_parity.clone();
-        let (mirror, new_seqno) = drive_to_completion_with_doorbell(
-            exe,
-            reactor,
-            Some((channel, doorbell_buf)),
-            async move {
-                let s = mirror
-                    .update(|m| {
-                        for binding in &refreshes {
-                            if let Some(mm) =
-                                m.members.iter_mut().find(|x| x.guid == binding.member_guid)
-                                && let Some(ref mut id) = mm.identity
-                            {
-                                binding.apply_refresh(id);
-                            }
-                        }
-                        if !fence_guids.is_empty() {
+    let mirror = if !opts.read_only && has_fence {
+        let mut preview = mirror.current();
+        preview
+            .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
+            .map_err(|e| anyhow::anyhow!("fence absent parity members: {e}"))?;
+        let mut mirror = mirror;
+        loop {
+            let prev_seqno = mirror.seqno();
+            let fence_guids = absent_ok_parity.clone();
+            let (m, res) = drive_to_completion_with_doorbell(
+                exe,
+                reactor,
+                channel,
+                doorbell_buf,
+                async move {
+                    let res = mirror
+                        .update_reporting_failed(|m| {
                             let _ = m.fence_absent_parity_for_rw_degraded(&fence_guids);
-                        }
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("pre-write boot config commit failed: {e}"))?;
-                Ok::<_, anyhow::Error>((mirror, s))
-            },
-        )??;
-        meta = mirror.current();
-        seqno = new_seqno;
-        if has_fence {
-            log::warn!(
-                "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
-                absent_ok_parity.len()
-            );
+                        })
+                        .await;
+                    (mirror, res)
+                },
+            )?;
+            mirror = m;
+            match res {
+                Ok(new_seqno) => {
+                    meta = mirror.current();
+                    seqno = new_seqno;
+                    break;
+                }
+                Err((Some(FailedReplica::Host(j)), ConfigStoreError::Dev(e)))
+                    if mirror.total_replicas() > 1 =>
+                {
+                    let path = host_paths.remove(j);
+                    mirror.retain_hosts(|idx| idx != j);
+                    log::warn!(
+                        "dropping failed config host replica {} during boot parity fence ({e})",
+                        path.display()
+                    );
+                    boot_degraded_hosts.push((path, format!("{e}")));
+                    if mirror.seqno() > prev_seqno {
+                        meta = mirror.current();
+                        seqno = mirror.seqno();
+                        break;
+                    }
+                }
+                Err((_, e)) => anyhow::bail!("pre-write boot config commit failed: {e}"),
+            }
         }
+        log::warn!(
+            "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
+            absent_ok_parity.len()
+        );
         for md in &mut assembly.data {
             if let Some(updated) = meta.member(md.member.guid) {
                 md.member = updated.clone();
@@ -302,11 +340,10 @@ pub(super) fn assemble_core(
         }
         mirror
     } else {
-        if opts.read_only && (has_fence || has_refreshes) {
+        if opts.read_only && has_fence {
             log::info!(
-                "read-only boot: skipping degraded parity fencing ({} absent) and {} pending identity refresh(es)",
-                absent_ok_parity.len(),
-                assembly.pending_identity_refreshes.len()
+                "read-only boot: skipping degraded parity fencing ({} absent)",
+                absent_ok_parity.len()
             );
         }
         mirror
@@ -434,142 +471,135 @@ pub(super) fn assemble_core(
     let OpenedIntents {
         intents,
         read_only_was_clean,
-    } = drive_to_completion_with_doorbell(
-        exe,
-        reactor,
-        Some((channel, doorbell_buf)),
-        async move {
-            let mut intents = Vec::with_capacity(plans.len());
-            let mut ro_clean = true;
-            for plan in plans {
-                match plan {
-                    IntentOpenPlan::Skip { name, reason } => {
-                        log::warn!(
-                            "holding parity member {name} inactive ({reason}) — skipping intent-log IO"
+    } = drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
+        let mut intents = Vec::with_capacity(plans.len());
+        let mut ro_clean = true;
+        for plan in plans {
+            match plan {
+                IntentOpenPlan::Skip { name, reason } => {
+                    log::warn!(
+                        "holding parity member {name} inactive ({reason}) — skipping intent-log IO"
+                    );
+                    intents.push(None);
+                }
+                IntentOpenPlan::OnDiskSlice {
+                    slice,
+                    telem,
+                    expected,
+                    name,
+                } => {
+                    let mk_win = || -> Result<Dev> {
+                        let mdev = MeteredUringDev::with_telemetry(
+                            slice.dev.clone(),
+                            Arc::clone(&telem),
+                            IoClass::Intent,
                         );
-                        intents.push(None);
-                    }
-                    IntentOpenPlan::OnDiskSlice {
-                        slice,
-                        telem,
-                        expected,
-                        name,
-                    } => {
-                        let mk_win = || -> Result<Dev> {
-                            let mdev = MeteredUringDev::with_telemetry(
-                                slice.dev.clone(),
-                                Arc::clone(&telem),
-                                IoClass::Intent,
-                            );
-                            WindowedDev::new(mdev, slice.base, slice.len)
-                                .map_err(|e| anyhow::anyhow!("intent window {name}: {e}"))
-                        };
-                        match open_parity_intent(mk_win()?, uuid, Some(&expected)).await? {
-                            Some(log) => {
-                                if !log.was_clean_shutdown() || !log.dirty_regions().is_empty() {
-                                    ro_clean = false;
-                                }
-                                intents.push(Some(log));
+                        WindowedDev::new(mdev, slice.base, slice.len)
+                            .map_err(|e| anyhow::anyhow!("intent window {name}: {e}"))
+                    };
+                    match open_parity_intent(mk_win()?, uuid, Some(&expected)).await? {
+                        Some(log) => {
+                            if !log.was_clean_shutdown() || !log.dirty_regions().is_empty() {
+                                ro_clean = false;
                             }
-                            None if read_only => {
-                                log::warn!(
-                                    "read-only boot: parity member {name} has missing/stale intent log \
+                            intents.push(Some(log));
+                        }
+                        None if read_only => {
+                            log::warn!(
+                                "read-only boot: parity member {name} has missing/stale intent log \
                                      (expected parity_epoch={}); holding parity failed without modifying disk",
-                                    expected.parity_epoch()
-                                );
-                                ro_clean = false;
-                                intents.push(None);
-                            }
-                            None => {
-                                log::warn!(
-                                    "parity disk {name}: no valid intent log; recreating all-dirty \
+                                expected.parity_epoch()
+                            );
+                            ro_clean = false;
+                            intents.push(None);
+                        }
+                        None => {
+                            log::warn!(
+                                "parity disk {name}: no valid intent log; recreating all-dirty \
                                      at parity_epoch={}",
-                                    expected.parity_epoch()
-                                );
-                                let log = format_parity_intent(mk_win()?, &expected)
-                                    .await
-                                    .with_context(|| format!("recreate intent log {name}"))?;
-                                intents.push(Some(log));
-                            }
+                                expected.parity_epoch()
+                            );
+                            let log = format_parity_intent(mk_win()?, &expected)
+                                .await
+                                .with_context(|| format!("recreate intent log {name}"))?;
+                            intents.push(Some(log));
                         }
                     }
-                    IntentOpenPlan::ExternalFile {
-                        path,
-                        telem,
-                        expected,
-                        name,
-                    } => {
-                        let req_len = expected.device_len_required();
-                        if read_only {
-                            let existing_ok = std::fs::metadata(&path)
-                                .ok()
-                                .is_some_and(|m| m.is_file() && m.len() >= req_len);
-                            if !existing_ok {
-                                log::warn!(
-                                    "read-only boot: external intent file {} for {name} missing or \
+                }
+                IntentOpenPlan::ExternalFile {
+                    path,
+                    telem,
+                    expected,
+                    name,
+                } => {
+                    let req_len = expected.device_len_required();
+                    if read_only {
+                        let existing_ok = std::fs::metadata(&path)
+                            .ok()
+                            .is_some_and(|m| m.is_file() && m.len() >= req_len);
+                        if !existing_ok {
+                            log::warn!(
+                                "read-only boot: external intent file {} for {name} missing or \
                                      too small; holding parity failed without creating file",
-                                    path.display()
-                                );
-                                ro_clean = false;
-                                intents.push(None);
-                                continue;
-                            }
-                        } else {
-                            ensure_external_intent_file(&path, req_len)?;
-                        }
-                        let idev = UringDev::open(&path, reactor_for_intents.clone())
-                            .with_context(|| {
-                                format!("open external intent file {}", path.display())
-                            })?;
-                        let len = idev.len_bytes();
-                        let mk_win = || -> Result<Dev> {
-                            let mdev = MeteredUringDev::with_telemetry(
-                                idev.clone(),
-                                Arc::clone(&telem),
-                                IoClass::Intent,
+                                path.display()
                             );
-                            WindowedDev::new(mdev, 0, len)
-                                .map_err(|e| anyhow::anyhow!("intent window {name}: {e}"))
-                        };
-                        match open_parity_intent(mk_win()?, uuid, Some(&expected)).await? {
-                            Some(log) => {
-                                if !log.was_clean_shutdown() || !log.dirty_regions().is_empty() {
-                                    ro_clean = false;
-                                }
-                                intents.push(Some(log));
-                            }
-                            None if read_only => {
-                                log::warn!(
-                                    "read-only boot: external intent file {} for {name} is \
-                                     invalid/stale; holding parity failed without mutating file",
-                                    path.display()
-                                );
+                            ro_clean = false;
+                            intents.push(None);
+                            continue;
+                        }
+                    } else {
+                        ensure_external_intent_file(&path, req_len)?;
+                    }
+                    let idev = UringDev::open(&path, reactor_for_intents.clone())
+                        .with_context(|| format!("open external intent file {}", path.display()))?;
+                    let len = idev.len_bytes();
+                    let mk_win = || -> Result<Dev> {
+                        let mdev = MeteredUringDev::with_telemetry(
+                            idev.clone(),
+                            Arc::clone(&telem),
+                            IoClass::Intent,
+                        );
+                        WindowedDev::new(mdev, 0, len)
+                            .map_err(|e| anyhow::anyhow!("intent window {name}: {e}"))
+                    };
+                    match open_parity_intent(mk_win()?, uuid, Some(&expected)).await? {
+                        Some(log) => {
+                            if !log.was_clean_shutdown() || !log.dirty_regions().is_empty() {
                                 ro_clean = false;
-                                intents.push(None);
                             }
-                            None => {
-                                log::warn!(
-                                    "external parity intent {name}: recreating {} all-dirty at parity_epoch={}",
-                                    path.display(),
-                                    expected.parity_epoch()
-                                );
-                                let log = format_parity_intent(mk_win()?, &expected)
-                                    .await
-                                    .with_context(|| {
-                                        format!("format external intent file {}", path.display())
-                                    })?;
-                                intents.push(Some(log));
-                            }
+                            intents.push(Some(log));
+                        }
+                        None if read_only => {
+                            log::warn!(
+                                "read-only boot: external intent file {} for {name} is \
+                                     invalid/stale; holding parity failed without mutating file",
+                                path.display()
+                            );
+                            ro_clean = false;
+                            intents.push(None);
+                        }
+                        None => {
+                            log::warn!(
+                                "external parity intent {name}: recreating {} all-dirty at parity_epoch={}",
+                                path.display(),
+                                expected.parity_epoch()
+                            );
+                            let log = format_parity_intent(mk_win()?, &expected)
+                                .await
+                                .with_context(|| {
+                                    format!("format external intent file {}", path.display())
+                                })?;
+                            intents.push(Some(log));
                         }
                     }
                 }
             }
-            Ok::<_, anyhow::Error>(OpenedIntents {
-                intents,
-                read_only_was_clean: ro_clean,
-            })
-        },
-    )??;
+        }
+        Ok::<_, anyhow::Error>(OpenedIntents {
+            intents,
+            read_only_was_clean: ro_clean,
+        })
+    })??;
 
     let intent_missing: Vec<bool> = intents.iter().map(Option::is_none).collect();
     let core: Rc<Core> = ArrayCore::new_with_optional_intents(layout, data, parity, intents)
@@ -621,7 +651,11 @@ pub(super) fn assemble_core(
                  `replace`/`reattach` it to restore redundancy",
                 md.member.name
             );
-            core.fail_disk(dref);
+            if opts.read_only {
+                core.fail_disk(dref);
+            } else {
+                core.fail_disk_for_recovery(dref);
+            }
             if let Some(rt) = members.get_mut(&md.member.guid) {
                 rt.failure_reason = Some(FailureReason::ConfigFailed);
             }
@@ -668,6 +702,8 @@ pub(super) fn assemble_core(
     let config = Rc::new(ConfigManager::new(
         mirror,
         mirror_guids,
+        host_paths,
+        boot_degraded_hosts,
         meta.clone(),
         seqno,
     ));
@@ -717,31 +753,82 @@ pub(super) fn assemble_core(
 
 /// Drive one pure-io_uring future to completion on the (otherwise idle)
 /// executor+reactor.
+/// Drive one future (mixing io_uring IO and offloaded `smol::unblock` tasks)
+/// to completion on an otherwise-idle executor+reactor.
 pub(crate) fn drive_to_completion<T: 'static>(
     exe: &Rc<smol::LocalExecutor<'static>>,
     reactor: &UringReactor,
     fut: impl std::future::Future<Output = T> + 'static,
 ) -> Result<T> {
-    drive_to_completion_with_doorbell(exe, reactor, None, fut)
+    let local_db = Arc::new(EventfdDoorbell::new()?);
+    let mut local_buf = Box::new(0u64);
+    let mut armed = false;
+    let slot: Rc<std::cell::RefCell<Option<T>>> = Rc::new(std::cell::RefCell::new(None));
+    {
+        let slot = slot.clone();
+        let db = Arc::clone(&local_db);
+        exe.spawn(async move {
+            let val = wake_doorbell(db, fut).await;
+            *slot.borrow_mut() = Some(val);
+        })
+        .detach();
+    }
+    loop {
+        while exe.try_tick() {}
+        if let Some(v) = slot.borrow_mut().take() {
+            while armed {
+                local_db.ring();
+                match reactor.submit_and_drain() {
+                    Ok(true) => armed = false,
+                    Ok(false) => {}
+                    Err(e) => {
+                        std::mem::forget(local_buf);
+                        reactor.cancel_and_drain();
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(v);
+        }
+        if !armed {
+            reactor.arm_doorbell(
+                local_db.as_raw_fd(),
+                local_buf.as_mut() as *mut u64 as *mut u8,
+            )?;
+            armed = true;
+        }
+        match reactor.submit_and_drain() {
+            Ok(doorbell_fired) => {
+                if doorbell_fired {
+                    armed = false;
+                }
+            }
+            Err(e) => {
+                if armed {
+                    std::mem::forget(local_buf);
+                }
+                reactor.cancel_and_drain();
+                return Err(e);
+            }
+        }
+    }
 }
 
-/// Drive one future to completion on `exe` + `reactor`, optionally waking and
-/// re-arming the coordinator doorbell eventfd for offloaded blocking tasks.
+/// Drive one future to completion on `exe` + `reactor`, waking and re-arming the
+/// coordinator doorbell eventfd (already armed on `reactor`) for offloaded tasks.
 fn drive_to_completion_with_doorbell<T: 'static>(
     exe: &Rc<smol::LocalExecutor<'static>>,
     reactor: &UringReactor,
-    mut doorbell: Option<(&Arc<DoorbellChannel<CoordMsg>>, &mut Box<u64>)>,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
     fut: impl std::future::Future<Output = T> + 'static,
 ) -> Result<T> {
     let slot: Rc<std::cell::RefCell<Option<T>>> = Rc::new(std::cell::RefCell::new(None));
     {
         let slot = slot.clone();
-        let db = doorbell.as_ref().map(|(ch, _)| ch.doorbell());
+        let db = channel.doorbell();
         exe.spawn(async move {
-            let val = match db {
-                Some(d) => wake_doorbell(d, fut).await,
-                None => fut.await,
-            };
+            let val = wake_doorbell(db, fut).await;
             *slot.borrow_mut() = Some(val);
         })
         .detach();
@@ -751,12 +838,9 @@ fn drive_to_completion_with_doorbell<T: 'static>(
         if let Some(v) = slot.borrow_mut().take() {
             return Ok(v);
         }
-        if doorbell.is_none() && !reactor.has_inflight() {
-            anyhow::bail!("stalled with no in-flight IO");
-        }
         match reactor.submit_and_drain() {
             Ok(doorbell_fired) => {
-                if doorbell_fired && let Some((channel, doorbell_buf)) = doorbell.as_mut() {
+                if doorbell_fired {
                     reactor.arm_doorbell(
                         channel.eventfd_raw(),
                         doorbell_buf.as_mut() as *mut u64 as *mut u8,

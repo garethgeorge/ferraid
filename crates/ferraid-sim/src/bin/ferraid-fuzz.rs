@@ -1,116 +1,316 @@
-//! Fuzz runner: iterate seeds through `fuzz_one`, stop on the first failure
-//! with a reproducible seed. Wall-clock and OS entropy live HERE (the bin),
-//! never inside the deterministic harness.
+//! Continuous fuzz runner: iterate seeds through `array` (`fuzz_one`),
+//! `config-2pc` (`fuzz_config_2pc_one`), `parsers` (`fuzz_parsers_one`), or
+//! `all`, stopping on the first failure with a reproducible seed. Wall-clock
+//! and OS entropy live HERE (the bin), never inside the deterministic library
+//! modules.
 //!
-//! Usage: ferraid-fuzz [--seed 0xHEX] [--iters N] [--config small|default|adversarial|shapes|chaos]
+//! Usage:
+//!   ferraid-fuzz [--suite array|config-2pc|parsers|all] [--seed 0xHEX]
+//!                [--iters N] [--duration SECS]
+//!                [--config small|default|adversarial|shapes|chaos]
 
-use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ferraid_sim::config_2pc_fuzz::{Config2pcSummary, fuzz_config_2pc_one};
+use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzSummary, fuzz_one};
+use ferraid_sim::parser_fuzz::{ParserFuzzSummary, fuzz_parsers_one};
+
+const DEFAULT_ITERS: u64 = 200;
+const PARSER_ROUNDS_PER_ITER: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Suite {
+    Array,
+    Config2pc,
+    Parsers,
+    All,
+}
+
+impl Suite {
+    fn parse(s: &str) -> Self {
+        match s {
+            "array" => Suite::Array,
+            "config-2pc" => Suite::Config2pc,
+            "parsers" => Suite::Parsers,
+            "all" => Suite::All,
+            other => {
+                eprintln!("unknown suite '{other}' (expected array|config-2pc|parsers|all)");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    fn includes_array(self) -> bool {
+        matches!(self, Suite::Array | Suite::All)
+    }
+
+    fn includes_config_2pc(self) -> bool {
+        matches!(self, Suite::Config2pc | Suite::All)
+    }
+
+    fn includes_parsers(self) -> bool {
+        matches!(self, Suite::Parsers | Suite::All)
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+ferraid-fuzz — continuous host-native deterministic fuzzer
+
+USAGE:
+    ferraid-fuzz [OPTIONS]
+
+OPTIONS:
+    --suite <SUITE>      Fuzz suite: array (default), config-2pc, parsers, all
+    --seed <0xHEX>       Pin starting master seed (hexadecimal)
+    --iters <N>          Iterations to run (default: {DEFAULT_ITERS}; 0 = run until Ctrl-C or failure)
+    --duration <SECS>    Run continuously until SECS seconds elapse
+    --config <CFG>       Array fuzz preset: small, default, adversarial, shapes, chaos
+    -h, --help           Print this help message and exit"
+    );
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn fresh_entropy_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let nanos_lo = nanos as u64;
+    let nanos_hi = (nanos >> 64) as u64;
+    let pid = std::process::id() as u64;
+    let rs_hash = RandomState::new().build_hasher().finish();
+    splitmix64(nanos_lo ^ nanos_hi.rotate_left(17) ^ pid.rotate_left(31) ^ rs_hash)
+}
+
+fn fail_and_exit(sub_suite: &str, cfg_name: &str, f: &Failure) -> ! {
+    eprintln!("{f}");
+    eprintln!(
+        "repro: ferraid-fuzz --suite {sub_suite} --config {cfg_name} --seed {:#x} --iters 1",
+        f.seed
+    );
+    std::process::exit(1);
+}
 
 fn main() {
     let mut seed: Option<u64> = None;
-    let mut iters: u64 = 200;
+    let mut iters_arg: Option<u64> = None;
+    let mut duration: Option<Duration> = None;
+    let mut cfg_name = "default";
     let mut cfg = FuzzConfig::default_cfg();
+    let mut suite = Suite::Array;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
             "--seed" => {
                 let v = args.next().expect("--seed VALUE");
-                let v = v.trim_start_matches("0x");
+                let v = v
+                    .strip_prefix("0x")
+                    .or_else(|| v.strip_prefix("0X"))
+                    .unwrap_or(&v);
                 seed = Some(u64::from_str_radix(v, 16).expect("hex seed"));
             }
-            "--iters" => iters = args.next().expect("--iters N").parse().expect("number"),
+            "--iters" => {
+                iters_arg = Some(args.next().expect("--iters N").parse().expect("number"));
+            }
+            "--duration" => {
+                let raw = args.next().expect("--duration SECS");
+                let secs: f64 = raw.parse().expect("seconds");
+                assert!(
+                    secs.is_finite() && secs >= 0.0,
+                    "--duration must be non-negative"
+                );
+                duration = Some(Duration::from_secs_f64(secs));
+            }
+            "--suite" => {
+                let v = args.next().expect("--suite SUITE");
+                suite = Suite::parse(&v);
+            }
             "--config" => {
-                cfg = match args.next().expect("--config NAME").as_str() {
-                    "small" => FuzzConfig::small(),
-                    "default" => FuzzConfig::default_cfg(),
-                    "adversarial" => FuzzConfig::adversarial(),
-                    "shapes" => FuzzConfig::shapes(),
-                    "chaos" => FuzzConfig::chaos(),
+                let v = args.next().expect("--config NAME");
+                (cfg_name, cfg) = match v.as_str() {
+                    "small" => ("small", FuzzConfig::small()),
+                    "default" => ("default", FuzzConfig::default_cfg()),
+                    "adversarial" => ("adversarial", FuzzConfig::adversarial()),
+                    "shapes" => ("shapes", FuzzConfig::shapes()),
+                    "chaos" => ("chaos", FuzzConfig::chaos()),
                     other => panic!("unknown config {other}"),
-                }
+                };
             }
             other => panic!("unknown arg {other}"),
         }
     }
 
-    let base = seed.unwrap_or_else(|| {
-        // Fresh entropy per run unless pinned.
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64
-    });
-    let started = std::time::Instant::now();
-    let mut agg = FuzzSummary::default();
-    for i in 0..iters {
+    let max_iters: Option<u64> = match (iters_arg, duration) {
+        (Some(0), _) => None,
+        (Some(n), _) => Some(n),
+        (None, Some(_)) => None,
+        (None, None) => Some(DEFAULT_ITERS),
+    };
+
+    let base = seed.unwrap_or_else(fresh_entropy_seed);
+    let started = Instant::now();
+    let progress_every: u64 = match suite {
+        Suite::Parsers => 250,
+        Suite::Config2pc => 100,
+        Suite::Array | Suite::All => 25,
+    };
+
+    let mut array_agg = FuzzSummary::default();
+    let mut c2pc_agg = Config2pcSummary::default();
+    let mut parser_agg = ParserFuzzSummary::default();
+
+    let mut i: u64 = 0;
+    loop {
+        if let Some(limit) = max_iters
+            && i >= limit
+        {
+            break;
+        }
+        if let Some(dur) = duration
+            && started.elapsed() >= dur
+        {
+            break;
+        }
+
         let s = base.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        match fuzz_one(s, &cfg) {
-            Ok(sum) => {
-                agg += sum;
-                if (i + 1) % 25 == 0 {
-                    eprintln!("[{}/{iters}] ok (last seed {s:#x})", i + 1);
-                }
+
+        if suite.includes_array() {
+            match fuzz_one(s, &cfg) {
+                Ok(sum) => array_agg += sum,
+                Err(f) => fail_and_exit("array", cfg_name, &f),
             }
-            Err(f) => {
-                eprintln!("{f}");
-                eprintln!("repro: just fuzz-repro {:#x}", f.seed);
-                std::process::exit(1);
+        }
+        if suite.includes_config_2pc() {
+            match fuzz_config_2pc_one(s) {
+                Ok(sum) => c2pc_agg += sum,
+                Err(f) => fail_and_exit("config-2pc", cfg_name, &f),
+            }
+        }
+        if suite.includes_parsers() {
+            match fuzz_parsers_one(s, PARSER_ROUNDS_PER_ITER) {
+                Ok(sum) => parser_agg += sum,
+                Err(f) => fail_and_exit("parsers", cfg_name, &f),
+            }
+        }
+
+        i += 1;
+        if i.is_multiple_of(progress_every) {
+            if let Some(limit) = max_iters {
+                eprintln!("[{i}/{limit}] ok (last seed {s:#x})");
+            } else {
+                eprintln!(
+                    "[{i} iters, {:.1}s] ok (last seed {s:#x})",
+                    started.elapsed().as_secs_f64()
+                );
             }
         }
     }
-    println!(
-        "fuzz PASS: {iters} seeds in {:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases, {} degraded crashes, {} chaos phases, {} topology phases",
-        started.elapsed().as_secs_f64(),
-        agg.crashes,
-        agg.corruptions,
-        agg.fail_rebuilds,
-        agg.workloads,
-        agg.faults,
-        agg.degraded_crashes,
-        agg.chaos_phases,
-        agg.topology_phases
-    );
-    println!(
-        "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}, phantom-write {}, misdirected-write {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}, workload-scrubs {}, degraded-reads-raced {}; clear-idle runs {} (cleared {}, dwell=0 {}), absent {}, multi-victim {}, failed-data-eio {}, beyond-tolerance {}",
-        agg.transient_eio_fires,
-        agg.fatal_eio_fires,
-        agg.drop_write_fires,
-        agg.delay_fires,
-        agg.phantom_write_fires,
-        agg.misdirected_write_fires,
-        agg.demote_committed,
-        agg.committed_nonempty,
-        agg.cut_in_flight,
-        agg.workload_scrubs,
-        agg.degraded_reads_raced,
-        agg.clear_idle_runs,
-        agg.clear_idle_cleared,
-        agg.clear_idle_zero_dwell,
-        agg.absent_degraded_crashes,
-        agg.multi_victim_degraded_crashes,
-        agg.failed_data_eio_recoveries,
-        agg.beyond_tolerance_recoveries
-    );
-    println!(
-        "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=4 {}, ragged {}, tiny-subregion {}",
-        agg.reordered_cache_cuts,
-        agg.phantom_misdirected_scrubs,
-        agg.markov_storms,
-        agg.extreme_straggler_runs,
-        agg.overlapping_lane_runs,
-        agg.chained_cascades,
-        agg.topo_add_data,
-        agg.topo_pcover_grew,
-        agg.topo_remove_data,
-        agg.topo_remove_parity,
-        agg.topo_add_parity,
-        agg.topo_larger_spare,
-        agg.shape_mixed_au,
-        agg.shape_single_data,
-        agg.shape_wide_multipage,
-        agg.shape_quad_parity,
-        agg.shape_extreme_ragged,
-        agg.shape_tiny_subregion
-    );
+
+    let elapsed = started.elapsed().as_secs_f64();
+
+    if suite.includes_array() {
+        println!(
+            "fuzz PASS: {i} seeds in {elapsed:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases, {} degraded crashes, {} chaos phases, {} topology phases",
+            array_agg.crashes,
+            array_agg.corruptions,
+            array_agg.fail_rebuilds,
+            array_agg.workloads,
+            array_agg.faults,
+            array_agg.degraded_crashes,
+            array_agg.chaos_phases,
+            array_agg.topology_phases
+        );
+        println!(
+            "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}, phantom-write {}, misdirected-write {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}, workload-scrubs {}, degraded-reads-raced {}; clear-idle runs {} (cleared {}, dwell=0 {}), absent {}, multi-victim {}, failed-data-eio {}, beyond-tolerance {}",
+            array_agg.transient_eio_fires,
+            array_agg.fatal_eio_fires,
+            array_agg.drop_write_fires,
+            array_agg.delay_fires,
+            array_agg.phantom_write_fires,
+            array_agg.misdirected_write_fires,
+            array_agg.demote_committed,
+            array_agg.committed_nonempty,
+            array_agg.cut_in_flight,
+            array_agg.workload_scrubs,
+            array_agg.degraded_reads_raced,
+            array_agg.clear_idle_runs,
+            array_agg.clear_idle_cleared,
+            array_agg.clear_idle_zero_dwell,
+            array_agg.absent_degraded_crashes,
+            array_agg.multi_victim_degraded_crashes,
+            array_agg.failed_data_eio_recoveries,
+            array_agg.beyond_tolerance_recoveries
+        );
+        println!(
+            "  verify & cancel & checkpoint — verify_runs {} (corrupt {}), cancelled_jobs {} (verify {}, scrub {}, rebuild {}), multi_crash_checkpoint_resumes {}",
+            array_agg.verify_runs,
+            array_agg.verify_corrupt_runs,
+            array_agg.cancelled_jobs,
+            array_agg.cancel_verify_runs,
+            array_agg.cancel_scrub_runs,
+            array_agg.cancel_rebuild_runs,
+            array_agg.multi_crash_checkpoint_resumes
+        );
+        println!(
+            "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=4 {}, ragged {}, tiny-subregion {}",
+            array_agg.reordered_cache_cuts,
+            array_agg.phantom_misdirected_scrubs,
+            array_agg.markov_storms,
+            array_agg.extreme_straggler_runs,
+            array_agg.overlapping_lane_runs,
+            array_agg.chained_cascades,
+            array_agg.topo_add_data,
+            array_agg.topo_pcover_grew,
+            array_agg.topo_remove_data,
+            array_agg.topo_remove_parity,
+            array_agg.topo_add_parity,
+            array_agg.topo_larger_spare,
+            array_agg.shape_mixed_au,
+            array_agg.shape_single_data,
+            array_agg.shape_wide_multipage,
+            array_agg.shape_quad_parity,
+            array_agg.shape_extreme_ragged,
+            array_agg.shape_tiny_subregion
+        );
+    }
+
+    if suite.includes_config_2pc() {
+        println!(
+            "config-2pc PASS: {i} seeds in {elapsed:.1}s — gpt_runs {}, external_multi_host_runs {}, commits {}, fault_rounds {}, power_cuts {}, os_rollbacks {}",
+            c2pc_agg.gpt_runs,
+            c2pc_agg.external_multi_host_runs,
+            c2pc_agg.commits,
+            c2pc_agg.fault_rounds,
+            c2pc_agg.power_cuts,
+            c2pc_agg.os_rollbacks
+        );
+    }
+
+    if suite.includes_parsers() {
+        println!(
+            "parsers PASS: {i} seeds in {elapsed:.1}s — total_inputs {} (svp {}, anchor {}, intent_log {}, array_meta {}, rpc_json {}, config_slots {})",
+            parser_agg.total_inputs,
+            parser_agg.svp_inputs,
+            parser_agg.anchor_inputs,
+            parser_agg.intent_log_inputs,
+            parser_agg.array_meta_inputs,
+            parser_agg.rpc_json_inputs,
+            parser_agg.config_slot_inputs
+        );
+    }
 }

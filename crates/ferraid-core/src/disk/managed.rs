@@ -45,9 +45,12 @@ pub struct ManagedDisk<D: BlockDev> {
     id: DiskRef,
     /// `Rc`-wrapped device inside a `RefCell` so `replace_dev` can swap in a
     /// spare without ever conflicting with in-flight IO: every async IO method
-    /// clones the `Rc` and drops the `RefCell` borrow BEFORE `.await`.
-    dev: RefCell<Rc<D>>,
+    /// clones the `Rc` and drops the `RefCell` borrow BEFORE `.await`. `None`
+    /// once the disk fails or becomes absent so its backing fd/handle drops
+    /// immediately.
+    dev: RefCell<Option<Rc<D>>>,
     len: Cell<u64>,
+    io_align: Cell<u32>,
     health: Cell<DiskHealth>,
     /// Shared `Rc<Cell<DiskMetrics>>` so `ParityDiskManager`'s
     /// `IntentMeteredDev<M>` updates the exact same metrics cell without any
@@ -58,10 +61,12 @@ pub struct ManagedDisk<D: BlockDev> {
 impl<D: BlockDev> ManagedDisk<D> {
     pub fn new(id: DiskRef, dev: D) -> Self {
         let len = dev.len_bytes();
+        let io_align = dev.io_align();
         Self {
             id,
-            dev: RefCell::new(Rc::new(dev)),
+            dev: RefCell::new(Some(Rc::new(dev))),
             len: Cell::new(len),
+            io_align: Cell::new(io_align),
             health: Cell::new(DiskHealth::Healthy),
             metrics: Rc::new(Cell::new(DiskMetrics::default())),
         }
@@ -108,7 +113,18 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     pub fn io_align(&self) -> u32 {
-        self.dev.borrow().io_align()
+        self.io_align.get()
+    }
+
+    /// Release the underlying device handle (`Rc<D>`). Any in-flight async IO
+    /// already holds its own cloned `Rc<D>` and completes cleanly.
+    pub fn drop_dev(&self) {
+        *self.dev.borrow_mut() = None;
+    }
+
+    /// True if a device handle is currently installed in this slot.
+    pub fn has_dev(&self) -> bool {
+        self.dev.borrow().is_some()
     }
 
     pub fn metrics(&self) -> DiskMetrics {
@@ -176,10 +192,23 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// the first not-Failed -> Failed edge (from Healthy OR Rebuilding — a
     /// spare can die mid-rebuild) logs and bumps the `failed` counter, so a
     /// caller marking after an IO method already self-marked never
-    /// double-counts.
+    /// double-counts. Immediately releases the stored device handle.
     pub fn mark_failed(&self, err: &DevError) {
         if self.health.get() != DiskHealth::Failed {
             log::error!("disk {:?} failed: {err}", self.id);
+            self.health.set(DiskHealth::Failed);
+            self.bump(|m| m.failed += 1);
+        }
+        self.drop_dev();
+    }
+
+    /// Transition health to `DiskHealth::Failed` (logging and bumping `failed`
+    /// once if not already `Failed`) WITHOUT dropping `self.dev`. Strictly for
+    /// boot-time present-but-`Failed` data disks whose frozen bytes `recover()`
+    /// reads before calling `release_failed_devices()`.
+    pub fn mark_failed_for_recovery(&self) {
+        if self.health.get() != DiskHealth::Failed {
+            log::error!("disk {:?} failed (retained handle for recovery)", self.id);
             self.health.set(DiskHealth::Failed);
             self.bump(|m| m.failed += 1);
         }
@@ -205,6 +234,7 @@ impl<D: BlockDev> ManagedDisk<D> {
             );
             self.health.set(DiskHealth::Absent);
         }
+        self.drop_dev();
     }
 
     /// Record a device IO error (bumping this disk's read/write/intent error
@@ -241,7 +271,9 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let dev = self.dev.borrow().clone();
+        let Some(dev) = self.dev.borrow().clone() else {
+            return Err(DevError::Dead);
+        };
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_read(buf.len() as u64);
         let res = dev.read_at(off, buf).await;
@@ -249,7 +281,9 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        let dev = self.dev.borrow().clone();
+        let Some(dev) = self.dev.borrow().clone() else {
+            return Err(DevError::Dead);
+        };
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_write(buf.len() as u64);
         let res = dev.write_at(off, buf).await;
@@ -257,7 +291,9 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     pub async fn flush(&self) -> DevResult<()> {
-        let dev = self.dev.borrow().clone();
+        let Some(dev) = self.dev.borrow().clone() else {
+            return Err(DevError::Dead);
+        };
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_flush();
         let res = dev.flush().await;
@@ -287,9 +323,10 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// to the replacement's length; data members keep their fixed logical vdev
     /// length. The caller is responsible for the subsequent `set_health`.
     pub fn replace_dev(&self, new: D) {
+        self.io_align.set(new.io_align());
         if matches!(self.id, DiskRef::Parity(_)) {
             self.len.set(new.len_bytes());
         }
-        *self.dev.borrow_mut() = Rc::new(new);
+        *self.dev.borrow_mut() = Some(Rc::new(new));
     }
 }

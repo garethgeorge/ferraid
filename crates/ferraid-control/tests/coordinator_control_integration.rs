@@ -18,7 +18,7 @@ use ferraid_datapath::coordinator::{
 };
 use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
 use ferraid_proto::status::{CompletedJob, EventKind};
-use ferraid_proto::telemetry::{ArrayLiveTotals, IoClass};
+use ferraid_proto::telemetry::IoClass;
 use tempfile::TempDir;
 
 struct PoolFixture {
@@ -228,7 +228,6 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 
     let info = build_status_info(&boot.peek);
     assert_eq!(info.boot_id, boot.boot_id);
-    assert_eq!(info.array_totals, ArrayLiveTotals::default());
     assert!(info.uptime_ms >= info.uptime_secs * 1000);
     assert_eq!(info.disk_os.len(), 3);
     assert!(

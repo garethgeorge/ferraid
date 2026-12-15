@@ -1,8 +1,8 @@
 //! Shared Linux block-device, sysfs, device-key, and `flock`/`O_EXCL` helpers.
 //!
 //! Consolidates `DeviceKey`, `major:minor` parsing, sysfs parent/partition/holder
-//! inspection, `/dev/disk/by-id` hardware-ID collection, kernel partition GPT
-//! lookup, and locked backing-device opens across `disk/` and `ferraid-control`.
+//! inspection, kernel partition table lookup (GPT + MBR), and locked
+//! backing-device opens across `disk/` and `ferraid-control`.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::disk::gpt::read_gpt;
+use crate::disk::gpt::{read_gpt, read_mbr};
 use crate::io::backing_geometry;
 
 /// Default device-scan directory: stable-by-id symlinks to every disk and
@@ -261,47 +261,14 @@ pub fn enumerate_child_partitions(major: u32, minor: u32) -> Vec<PathBuf> {
     enumerate_child_partitions_in(Path::new("/sys/dev/block"), Path::new("/dev"), major, minor)
 }
 
-/// Collect sorted, deduplicated `<scan_dir>/*` basenames resolving to `path`'s
-/// `(major, minor)` (empty for non-block devices).
-pub fn collect_hw_ids_in(path: &Path, scan_dir: &Path) -> Vec<String> {
-    let Ok(md) = fs::metadata(path) else {
-        return Vec::new();
-    };
-    if !md.file_type().is_block_device() {
-        return Vec::new();
-    }
-    let target_rdev = md.rdev();
-    let Ok(entries) = fs::read_dir(scan_dir) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(canon) = fs::canonicalize(entry.path())
-            && let Ok(m) = fs::metadata(&canon)
-            && m.file_type().is_block_device()
-            && m.rdev() == target_rdev
-        {
-            ids.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-/// Collect sorted, deduplicated `/dev/disk/by-id/*` basenames resolving to
-/// `path`'s `(major, minor)` (empty for non-block devices).
-pub fn collect_hw_ids(path: &Path) -> Vec<String> {
-    collect_hw_ids_in(path, Path::new(DEFAULT_SCAN_DIR))
-}
-
-/// Best-effort lookup of `(part_uuid, gpt_type_guid, gpt_disk_guid)` for a
-/// Linux kernel block partition node by reading its parent whole disk's GPT.
-pub fn lookup_kernel_partition_gpt(
+/// Best-effort lookup of `(part_uuid, gpt_type_guid, disk_guid)` for a
+/// Linux kernel block partition node by reading its parent whole disk's GPT
+/// (falling back to MBR when no GPT is present).
+pub fn lookup_kernel_partition_table(
     maj: u32,
     min: u32,
     parent: (u32, u32),
-) -> Option<(String, String, String)> {
+) -> Option<(String, Option<String>, String)> {
     let part_num: u32 = fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
         .ok()?
         .trim()
@@ -314,25 +281,33 @@ pub fn lookup_kernel_partition_gpt(
     let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
     let pgeo = backing_geometry(&parent_file).ok()?;
     let plbs = 1u64 << pgeo.logical_bs_shift;
-    let gpt = read_gpt(&parent_file, pgeo.size_bytes, plbs).ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((
-        part.part_uuid_str(),
-        part.type_guid_str(),
-        gpt.disk_guid_str(),
-    ))
+    if let Ok(Some(gpt)) = read_gpt(&parent_file, pgeo.size_bytes, plbs) {
+        let part = gpt.partition(part_num)?;
+        return Some((
+            part.part_uuid_str(),
+            Some(part.type_guid_str()),
+            gpt.disk_guid_str(),
+        ));
+    }
+    if let Ok(Some(mbr)) = read_mbr(&parent_file, pgeo.size_bytes, plbs) {
+        let _part = mbr.partition(part_num)?;
+        return Some((mbr.part_uuid_str(part_num), None, mbr.disk_guid_str()));
+    }
+    None
 }
 
-/// Convenience wrapper around [`lookup_kernel_partition_gpt`] starting from a
-/// device path. Returns `(part_uuid, gpt_type_guid, gpt_disk_guid)`.
-pub fn lookup_kernel_partition_gpt_by_path(path: &Path) -> Option<(String, String, String)> {
+/// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
+/// device path. Returns `(part_uuid, gpt_type_guid, disk_guid)`.
+pub fn lookup_kernel_partition_table_by_path(
+    path: &Path,
+) -> Option<(String, Option<String>, String)> {
     let md = fs::metadata(path).ok()?;
     if !md.file_type().is_block_device() {
         return None;
     }
     let (maj, min) = rdev_major_minor(md.rdev());
     let parent = resolve_parent_dev_num(maj, min)?;
-    lookup_kernel_partition_gpt(maj, min, parent)
+    lookup_kernel_partition_table(maj, min, parent)
 }
 
 /// Acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on an already

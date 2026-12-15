@@ -207,14 +207,19 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     /// Cancel an in-flight rebuild, clearing the core's rebuild state,
     /// returning the target member from `Rebuilding` back to `Failed` (without
-    /// inflating `disks_failed`), and returning the partial [`RebuildReport`].
-    /// Returns `None` if no rebuild is currently in progress.
+    /// inflating `disks_failed`), immediately releasing the spare device handle
+    /// (and parity intent handle, if any), and returning the partial
+    /// [`RebuildReport`]. Returns `None` if no rebuild is currently in progress.
     pub fn cancel_rebuild(&self) -> Option<RebuildReport> {
         let st = self.rebuild.borrow_mut().take()?;
         let report = self.refresh_report(st.report, st.read_errors_base);
         let target = self.member(report.target);
         if target.health() == DiskHealth::Rebuilding {
             target.set_health(DiskHealth::Failed);
+        }
+        target.drop_dev();
+        if let DiskRef::Parity(j) = report.target {
+            self.parity[j as usize].drop_intent();
         }
         Some(report)
     }
@@ -260,8 +265,13 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             .await;
         if res.is_err() && self.member(target).health() != DiskHealth::Rebuilding {
             // The spare died (or was administratively failed): this rebuild
-            // can never complete. Clear the state so replace can run again.
+            // can never complete. Clear the state and release spare handles so
+            // replace can run again.
             *self.rebuild.borrow_mut() = None;
+            self.member(target).drop_dev();
+            if let DiskRef::Parity(j) = target {
+                self.parity[j as usize].drop_intent();
+            }
         }
         res
     }

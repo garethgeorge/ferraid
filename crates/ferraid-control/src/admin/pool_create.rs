@@ -16,7 +16,7 @@
 //!     tail space.
 //! - [`MetadataMode::External`] *(zero-touch on all disks)*: writes **0 ferraid
 //!   bytes** and makes **0 partition edits** on every data and parity disk
-//!   (accepts GPT, MBR, or raw whole disks / partitions untouched). Config lives
+//!   (accepts GPT or MBR whole disks / partitions untouched). Config lives
 //!   in [`PosixHostConfigStore`] (+ optional secondary backups); parity intent
 //!   logs live under `--intent-log-dir` (defaulting to `<pool_dir>/`). Surfaces
 //!   `SingleConfigCopy` when no reachable secondary config mirror is configured.
@@ -27,7 +27,7 @@
 //! `flock` locks for the full formatting duration.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
@@ -43,7 +43,7 @@ use ferraid_core::meta_region::MetaGeometry;
 
 use ferraid_datapath::disk::device::{is_block_partition, open_locked_ro, open_locked_rw};
 use ferraid_datapath::disk::host_config::{
-    PosixHostConfigStore, resolve_intent_log_dir, store_for_pool, write_meta_dir_link,
+    PosixHostConfigStore, host_stores_for_pool, resolve_intent_log_dir, write_meta_dir_link,
     write_mirrors_conf,
 };
 use ferraid_datapath::disk::member_format::{
@@ -70,10 +70,6 @@ pub enum DataInitMode {
     /// - In [`MetadataMode::External`], strictly read-only inspection across
     ///   all disks.
     Adopt,
-    /// Internal unpartitioned raw-device binding ([`MetadataMode::External`]
-    /// only): open strictly read-only, zero GPT writes, bind raw device span
-    /// `[0 .. align_down(len, BLOCK_ALIGN))`.
-    Raw,
 }
 
 /// Full options controlling [`format_pool_with_options`].
@@ -94,9 +90,9 @@ pub struct CreateOptions {
     /// in both [`MetadataMode::Gpt`] (`--intent-log-dir`) and
     /// [`MetadataMode::External`].
     pub meta_dir: Option<PathBuf>,
-    /// Secondary atomic config backup/mirror targets (`--config-backup`),
-    /// persisted into `mirrors.conf` (explicit `.json` file as-is; directory
-    /// resolves to `<dir>/.ferraid-<pool_guid>.config.json`).
+    /// Additional peer host config directories (`--config-backup`),
+    /// persisted into `mirrors.conf` (each storing `<dir>/<pool_guid>/config.json`
+    /// and `config.tentative.json` as uniform 2PC replicas).
     pub config_mirrors: Vec<PathBuf>,
     /// IO alignment floor for `layout.required_parity_len_aligned` (bytes;
     /// defaults to `BLOCK_ALIGN` = 4096; `0` also uses `BLOCK_ALIGN`).
@@ -197,7 +193,6 @@ pub fn format_pool_with_options(
     let pf_opts = PreflightOpts {
         adopt: opts.data_init == DataInitMode::Adopt,
         force: opts.force,
-        raw: opts.data_init == DataInitMode::Raw,
         external_mode: opts.metadata_mode == MetadataMode::External,
     };
 
@@ -288,13 +283,6 @@ fn validate_create_options(opts: &CreateOptions) -> Result<()> {
         !(opts.data_init == DataInitMode::Adopt && opts.force),
         "--keep-existing-data and --force are mutually exclusive"
     );
-    if opts.metadata_mode == MetadataMode::Gpt {
-        ensure!(
-            opts.data_init != DataInitMode::Raw,
-            "raw unpartitioned binding is not supported with --mode gpt (gpt mode requires a \
-             2-partition GPT on every member disk); use --mode external for raw unpartitioned disks"
-        );
-    }
     Ok(())
 }
 
@@ -449,20 +437,24 @@ fn format_gpt(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated Gpt config invalid (bug): {e}"))?;
 
-    let all_mirrors = build_mirror_list(array_guid, &opts.config_mirrors);
-    let host_store = store_for_pool(opts.host_config_dir.as_deref(), array_guid, &all_mirrors)?;
-    if !all_mirrors.is_empty() {
-        write_mirrors_conf(host_store.pool_dir(), host_store.secondary_mirrors())?;
+    let host_stores = host_stores_for_pool(
+        opts.host_config_dir.as_deref(),
+        array_guid,
+        &opts.config_mirrors,
+    )?;
+    let primary_dir = host_stores[0].pool_dir().to_path_buf();
+    if !opts.config_mirrors.is_empty() {
+        write_mirrors_conf(&primary_dir, &opts.config_mirrors)?;
     }
     if let Some(ref custom_meta_dir) = opts.meta_dir {
-        write_meta_dir_link(host_store.pool_dir(), custom_meta_dir)?;
+        write_meta_dir_link(&primary_dir, custom_meta_dir)?;
         format_external_intents(custom_meta_dir, parity.len(), &iparams)?;
     }
 
     smol::block_on(
         ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
             mirror_disks,
-            Some(host_store),
+            host_stores,
             meta,
         ),
     )
@@ -511,11 +503,9 @@ fn format_external(
         locks.push(fd);
     }
 
-    let raw = opts.data_init == DataInitMode::Raw;
-
     let mut data_probes: Vec<ZeroTouchMember> = Vec::with_capacity(data.len());
     for (i, path) in data.iter().enumerate() {
-        let probed = probe_zero_touch_member(path, &locks[i], raw)
+        let probed = probe_zero_touch_member(path, &locks[i])
             .with_context(|| format!("inspect data disk d{i} ({})", path.display()))?;
         data_probes.push(probed);
     }
@@ -527,7 +517,7 @@ fn format_external(
 
     let mut parity_probes: Vec<ZeroTouchMember> = Vec::with_capacity(parity.len());
     for (j, path) in parity.iter().enumerate() {
-        let probed = probe_zero_touch_member(path, &locks[data.len() + j], raw)
+        let probed = probe_zero_touch_member(path, &locks[data.len() + j])
             .with_context(|| format!("inspect parity disk p{j} ({})", path.display()))?;
         if probed.usable_bytes < parity_cover {
             bail!(
@@ -588,32 +578,43 @@ fn format_external(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated External config invalid (bug): {e}"))?;
 
-    let all_mirrors = build_mirror_list(array_guid, &opts.config_mirrors);
-    let host_store = store_for_pool(opts.host_config_dir.as_deref(), array_guid, &all_mirrors)?;
-    if !all_mirrors.is_empty() {
-        write_mirrors_conf(host_store.pool_dir(), host_store.secondary_mirrors())?;
+    let host_stores = host_stores_for_pool(
+        opts.host_config_dir.as_deref(),
+        array_guid,
+        &opts.config_mirrors,
+    )?;
+    let primary_dir = host_stores[0].pool_dir().to_path_buf();
+    if !opts.config_mirrors.is_empty() {
+        write_mirrors_conf(&primary_dir, &opts.config_mirrors)?;
     }
     if let Some(ref custom_meta_dir) = opts.meta_dir {
-        write_meta_dir_link(host_store.pool_dir(), custom_meta_dir)?;
+        write_meta_dir_link(&primary_dir, custom_meta_dir)?;
     }
 
     let meta_dir = resolve_intent_log_dir(
         MetadataMode::External,
-        host_store.pool_dir(),
+        &primary_dir,
         opts.meta_dir.as_deref(),
     )?
-    .unwrap_or_else(|| host_store.pool_dir().to_path_buf());
+    .unwrap_or(primary_dir);
     format_external_intents(&meta_dir, parity.len(), &iparams)?;
 
     let mirror = smol::block_on(
         ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
             Vec::new(),
-            Some(host_store),
+            host_stores,
             meta,
         ),
     )
     .map_err(|e| anyhow::anyhow!("write External host config: {e}"))?;
-    let config_redundancy_warning = mirror.host().and_then(|h| h.check_external_redundancy());
+    let config_redundancy_warning = if mirror.total_replicas() <= 1 {
+        Some(format!(
+            "SingleConfigCopy: external metadata with P={} parity has only 1 config.json copy (configure --config-backup)",
+            parity.len()
+        ))
+    } else {
+        None
+    };
 
     drop(locks);
 
@@ -628,34 +629,6 @@ fn format_external(
 }
 
 // ---- Shared low-level helpers (reused by pool_admin & pool_service) -------
-
-/// Build the deduplicated secondary mirror target list from `--config-backup`
-/// targets, mapping each entry through [`resolve_mirror_on_data_path`] (explicit
-/// `.json` file as-is; directory -> `<dir>/.ferraid-<pool_guid>.config.json`).
-pub(crate) fn build_mirror_list(array_guid: Guid, config_mirrors: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for m in config_mirrors {
-        let resolved = resolve_mirror_on_data_path(m, array_guid);
-        if !out.contains(&resolved) {
-            out.push(resolved);
-        }
-    }
-    out
-}
-
-/// Resolve a `--config-backup <PATH>` target: if `<PATH>` is an explicit `.json`
-/// file, use it as-is; otherwise place `.ferraid-<pool_guid>.config.json` inside
-/// that directory.
-pub(crate) fn resolve_mirror_on_data_path(target: &Path, array_guid: Guid) -> PathBuf {
-    let is_json = target
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if is_json {
-        target.to_path_buf()
-    } else {
-        target.join(format!(".ferraid-{}.config.json", array_guid.to_hex()))
-    }
-}
 
 /// Best-effort `udevadm settle --timeout=5` after releasing member `flock`s
 /// following GPT partitioning / `BLKRRPART`, so kernel partition nodes and
@@ -679,8 +652,11 @@ pub(crate) fn best_effort_udevadm_settle() {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::test_support::{
+        make_disk, make_mbr_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1,
+    };
     use ferraid_core::config_store::ConfigMirror;
     use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, META_FORMAT_VERSION, probe_anchor};
     use ferraid_datapath::disk::host_config;
@@ -688,174 +664,8 @@ pub(crate) mod tests {
         external_intent_path, find_member_gpt_layout, geometry_from_anchor, open_parity_intent,
     };
     use std::fs::OpenOptions;
-    use std::io::Read;
     use std::os::unix::fs::FileExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const LINUX_FS_GPT_TYPE: [u8; 16] = [
-        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
-        0xE4,
-    ];
-
-    fn crc32_ieee(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 {
-                    0xEDB8_8320 ^ (crc >> 1)
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    fn random_gpt_uuid() -> [u8; 16] {
-        let mut raw = [0u8; 16];
-        File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(&mut raw)
-            .unwrap();
-        raw[7] = (raw[7] & 0x0F) | 0x40;
-        raw[8] = (raw[8] & 0x3F) | 0x80;
-        raw
-    }
-
-    fn format_gpt_uuid(bytes: &[u8; 16]) -> String {
-        let mut g = *bytes;
-        g[0..4].reverse();
-        g[4..6].reverse();
-        g[6..8].reverse();
-        let mut out = String::with_capacity(36);
-        for (i, byte) in g.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                out.push('-');
-            }
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out
-    }
-
-    /// Write a valid single-partition (Linux filesystem) UEFI GPT on a 512-byte
-    /// LBS regular file for `--keep-existing-data` tests.
-    /// Returns `(disk_guid_str, p1_part_uuid_str, p1_entry_bytes)`.
-    pub(crate) fn write_test_gpt_p1(
-        path: &Path,
-        dev_len: u64,
-        first_lba: u64,
-        last_lba: u64,
-        attributes: u64,
-        name: &str,
-    ) -> (String, String, [u8; 128]) {
-        const LBS: u64 = 512;
-        const ENTRIES: u32 = 128;
-        const ENTRY_SIZE: u32 = 128;
-        let total_lbas = dev_len / LBS;
-        let disk_guid = random_gpt_uuid();
-        let p1_uuid = random_gpt_uuid();
-
-        let mut entry = [0u8; 128];
-        entry[0..16].copy_from_slice(&LINUX_FS_GPT_TYPE);
-        entry[16..32].copy_from_slice(&p1_uuid);
-        entry[32..40].copy_from_slice(&first_lba.to_le_bytes());
-        entry[40..48].copy_from_slice(&last_lba.to_le_bytes());
-        entry[48..56].copy_from_slice(&attributes.to_le_bytes());
-        for (i, cu) in name.encode_utf16().take(36).enumerate() {
-            entry[56 + i * 2..58 + i * 2].copy_from_slice(&cu.to_le_bytes());
-        }
-
-        let mut entries_buf = vec![0u8; (ENTRIES * ENTRY_SIZE) as usize];
-        entries_buf[0..128].copy_from_slice(&entry);
-        let entries_crc = crc32_ieee(&entries_buf);
-
-        let build_hdr = |my_lba: u64, alt_lba: u64, entries_lba: u64| -> [u8; 512] {
-            let mut h = [0u8; 512];
-            h[0..8].copy_from_slice(b"EFI PART");
-            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-            h[12..16].copy_from_slice(&92u32.to_le_bytes());
-            h[24..32].copy_from_slice(&my_lba.to_le_bytes());
-            h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
-            h[40..48].copy_from_slice(&34u64.to_le_bytes());
-            h[48..56].copy_from_slice(&(total_lbas - 34).to_le_bytes());
-            h[56..72].copy_from_slice(&disk_guid);
-            h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
-            h[80..84].copy_from_slice(&ENTRIES.to_le_bytes());
-            h[84..88].copy_from_slice(&ENTRY_SIZE.to_le_bytes());
-            h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-            let hcrc = crc32_ieee(&h[0..92]);
-            h[16..20].copy_from_slice(&hcrc.to_le_bytes());
-            h
-        };
-
-        let mut mbr = [0u8; 512];
-        mbr[446..450].copy_from_slice(&[0x00, 0x02, 0x00, 0xEE]);
-        mbr[450..454].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x01]);
-        mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
-        mbr[458..462]
-            .copy_from_slice(&((total_lbas - 1).min(u32::MAX as u64) as u32).to_le_bytes());
-        mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
-
-        let backup_lba = total_lbas - 1;
-        let backup_entries_lba = total_lbas - 33;
-        let pri_hdr = build_hdr(1, backup_lba, 2);
-        let bak_hdr = build_hdr(backup_lba, 1, backup_entries_lba);
-
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
-        f.write_all_at(&mbr, 0).unwrap();
-        f.write_all_at(&pri_hdr, LBS).unwrap();
-        f.write_all_at(&entries_buf, 2 * LBS).unwrap();
-        f.write_all_at(&entries_buf, backup_entries_lba * LBS)
-            .unwrap();
-        f.write_all_at(&bak_hdr, backup_lba * LBS).unwrap();
-        f.sync_data().unwrap();
-
-        (
-            format_gpt_uuid(&disk_guid),
-            format_gpt_uuid(&p1_uuid),
-            entry,
-        )
-    }
-
-    struct TmpDir {
-        path: PathBuf,
-    }
-
-    impl TmpDir {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "ferraid_create_{}_{}_{tag}",
-                std::process::id(),
-                id
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn make_disk(path: &Path, len: u64) {
-        let f = std::fs::File::create(path).unwrap();
-        f.set_len(len).unwrap();
-    }
 
     fn file_digest(path: &Path) -> [u64; 4] {
         let bytes = std::fs::read(path).unwrap();
@@ -885,15 +695,15 @@ pub(crate) mod tests {
     const GRANULE: u64 = 4096;
     const REGION: u64 = 64 << 10;
 
-    fn setup(dir: &TmpDir) -> (Vec<PathBuf>, Vec<PathBuf>, CreateOptions) {
-        let d0 = dir.join("data0.img");
-        let d1 = dir.join("data1.img");
-        let p0 = dir.join("parity0.img");
+    fn setup(dir: &tempfile::TempDir) -> (Vec<PathBuf>, Vec<PathBuf>, CreateOptions) {
+        let d0 = dir.path().join("data0.img");
+        let d1 = dir.path().join("data1.img");
+        let p0 = dir.path().join("parity0.img");
         for p in [&d0, &d1, &p0] {
             make_disk(p, DISK_LEN);
         }
         let opts = CreateOptions {
-            host_config_dir: Some(dir.join("pools")),
+            host_config_dir: Some(dir.path().join("pools")),
             ..Default::default()
         };
         (vec![d0, d1], vec![p0], opts)
@@ -901,7 +711,7 @@ pub(crate) mod tests {
 
     #[test]
     fn gpt_symmetric_create_and_reopen_via_all_member_anchors() {
-        let dir = TmpDir::new("gpt_ok");
+        let dir = tempdir();
         let (data, parity, opts) = setup(&dir);
         let pools_dir = opts.host_config_dir.clone().unwrap();
 
@@ -946,7 +756,7 @@ pub(crate) mod tests {
         let data_only_mirrors = mirror_disks.drain(..2).collect();
         let (mirror, report) = smol::block_on(ConfigMirror::assemble(
             data_only_mirrors,
-            None::<ferraid_core::config_store::NoHost>,
+            Vec::<ferraid_core::config_store::NoHost>::new(),
             None,
         ))
         .unwrap();
@@ -999,10 +809,10 @@ pub(crate) mod tests {
 
     #[test]
     fn gpt_keep_existing_data_appends_p2_preserving_p1_and_payload_verbatim() {
-        let dir = TmpDir::new("gpt_adopt");
-        let pools_dir = dir.join("pools");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
         // d0 = 24 MiB with existing 4 MiB Partition 1 + XFS magic + 18 MiB free tail space.
         let d0_len = 24u64 << 20;
         let p0_len = 24u64 << 20;
@@ -1025,10 +835,9 @@ pub(crate) mod tests {
             0x0000_0000_0000_0001,
             "existing-xfs",
         );
+        stamp_xfs_magic(&d0, p1_start, &xfs_uuid);
         {
             let f = OpenOptions::new().read(true).write(true).open(&d0).unwrap();
-            f.write_all_at(b"XFSB", p1_start).unwrap();
-            f.write_all_at(&xfs_uuid, p1_start + 32).unwrap();
             f.write_all_at(b"USERDATA-VERBATIM", p1_start + 4096)
                 .unwrap();
             f.sync_data().unwrap();
@@ -1040,7 +849,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // Undersized parity (20 MiB -> P1 = 2 MiB < d0 P1 = 4 MiB) MUST fail BEFORE modifying d0!
-        let small_p0 = dir.join("small_p0.img");
+        let small_p0 = dir.path().join("small_p0.img");
         make_disk(&small_p0, 20 << 20);
         let d0_digest_before = file_digest(&d0);
         let err = format_pool_with_options(
@@ -1102,18 +911,14 @@ pub(crate) mod tests {
         let env = host_config::read_verified_config_file(&cfg_path).unwrap();
         let d0_id = env.meta.members[0].identity.as_ref().unwrap();
         assert_eq!(d0_id.part_uuid.as_deref(), Some(orig_p1_uuid.as_str()));
-        assert_eq!(
-            d0_id.gpt_disk_guid.as_deref(),
-            Some(orig_disk_guid.as_str())
-        );
-        assert_eq!(d0_id.dev_len_bytes, p1_len);
+        assert_eq!(d0_id.disk_guid.as_deref(), Some(orig_disk_guid.as_str()));
     }
 
     #[test]
     fn gpt_keep_existing_data_refuses_mbr_or_raw_disk_advising_external() {
-        let dir = TmpDir::new("gpt_adopt_mbr");
-        let d0 = dir.join("mbr_d0.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let d0 = dir.path().join("mbr_d0.img");
+        let p0 = dir.path().join("p0.img");
         make_disk(&d0, DISK_LEN);
         make_disk(&p0, DISK_LEN);
         {
@@ -1130,7 +935,7 @@ pub(crate) mod tests {
             &CreateOptions {
                 metadata_mode: MetadataMode::Gpt,
                 data_init: DataInitMode::Adopt,
-                host_config_dir: Some(dir.join("pools")),
+                host_config_dir: Some(dir.path().join("pools")),
                 ..Default::default()
             },
         )
@@ -1141,9 +946,9 @@ pub(crate) mod tests {
 
     #[test]
     fn gpt_supports_external_intent_log_dir() {
-        let dir = TmpDir::new("gpt_ext_intent");
+        let dir = tempdir();
         let (data, parity, mut opts) = setup(&dir);
-        let intent_dir = dir.join("nvme_intents");
+        let intent_dir = dir.path().join("nvme_intents");
         opts.meta_dir = Some(intent_dir.clone());
 
         let rep =
@@ -1159,14 +964,14 @@ pub(crate) mod tests {
 
     #[test]
     fn external_mode_zero_touch_on_all_disks_and_single_copy_warning() {
-        let dir = TmpDir::new("external_create");
-        let pools_dir = dir.join("pools");
-        let custom_meta = dir.join("custom_meta");
-        let d0 = dir.join("d0.img");
-        let p0 = dir.join("p0.img");
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let custom_meta = dir.path().join("custom_meta");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
         let disk_len = 2u64 << 20;
-        make_disk(&d0, disk_len);
-        make_disk(&p0, disk_len);
+        make_mbr_disk(&d0, disk_len, 0x1122_3344);
+        make_mbr_disk(&p0, disk_len, 0x5566_7788);
         let d0_before = file_digest(&d0);
         let p0_before = file_digest(&p0);
 
@@ -1214,14 +1019,18 @@ pub(crate) mod tests {
         assert_eq!(intent.params().parity_epoch(), 0);
         assert_eq!(intent.dirty_regions().len() as u64, rep.regions_to_sync);
 
-        // With reachable secondary mirrors (directory + explicit .json) -> SingleConfigCopy warning clears.
-        let mirror_dir = dir.join("backup_mirror");
+        // With reachable peer config backup directories -> SingleConfigCopy warning clears.
+        let mirror_dir = dir.path().join("backup_mirror");
+        let mirror_dir2 = dir.path().join("backup_mirror_2");
         std::fs::create_dir_all(&mirror_dir).unwrap();
-        let explicit_backup = dir.join("explicit_backup.json");
-        let d1 = dir.join("d1.img");
-        let p1 = dir.join("p1.img");
+        std::fs::create_dir_all(&mirror_dir2).unwrap();
+        let d1 = dir.path().join("d1.img");
+        let p1 = dir.path().join("p1.img");
         make_disk(&d1, disk_len);
         make_disk(&p1, disk_len);
+        let lba_end = (disk_len / 512) - 34;
+        write_test_gpt_p1(&d1, disk_len, 2048, lba_end, 0, "ext2-d1");
+        write_test_gpt_p1(&p1, disk_len, 2048, lba_end, 0, "ext2-p1");
         let rep2 = format_pool_with_options(
             "ext2",
             std::slice::from_ref(&d1),
@@ -1230,44 +1039,48 @@ pub(crate) mod tests {
             REGION,
             &CreateOptions {
                 metadata_mode: MetadataMode::External,
-                data_init: DataInitMode::Raw,
+                data_init: DataInitMode::Fresh,
                 host_config_dir: Some(pools_dir.clone()),
-                config_mirrors: vec![mirror_dir.clone(), explicit_backup.clone()],
+                config_mirrors: vec![mirror_dir.clone(), mirror_dir2.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(rep2.config_redundancy_warning, None);
-        let mirrored_cfg =
-            mirror_dir.join(format!(".ferraid-{}.config.json", rep2.array_guid.to_hex()));
+        let mirrored_cfg = mirror_dir
+            .join(rep2.array_guid.to_hex())
+            .join(host_config::CONFIG_FILENAME);
+        let mirrored_cfg2 = mirror_dir2
+            .join(rep2.array_guid.to_hex())
+            .join(host_config::CONFIG_FILENAME);
         assert!(host_config::read_verified_config_file(&mirrored_cfg).is_some());
-        assert!(host_config::read_verified_config_file(&explicit_backup).is_some());
+        assert!(host_config::read_verified_config_file(&mirrored_cfg2).is_some());
     }
 
     #[test]
     fn create_rejects_missing_tiny_duplicate_locked_and_existing_anchor() {
-        let dir = TmpDir::new("guards");
+        let dir = tempdir();
         let (data, parity, opts) = setup(&dir);
 
         // Missing disk
         let mut missing = data.clone();
-        missing[0] = dir.join("nope.img");
+        missing[0] = dir.path().join("nope.img");
         assert!(format_pool_with_options("t", &missing, &parity, GRANULE, REGION, &opts).is_err());
 
         // Tiny data disk (< 18 MiB)
-        let tiny = dir.join("tiny.img");
+        let tiny = dir.path().join("tiny.img");
         make_disk(&tiny, 4 << 20);
         assert!(format_pool_with_options("t", &[tiny], &parity, GRANULE, REGION, &opts).is_err());
 
         // Undersized parity
-        let small_p = dir.join("small_p.img");
+        let small_p = dir.path().join("small_p.img");
         make_disk(&small_p, 19 << 20);
         let err =
             format_pool_with_options("t", &data, &[small_p], GRANULE, REGION, &opts).unwrap_err();
         assert!(format!("{err:#}").contains("too small"), "got: {err:#}");
 
         // Duplicate devices (via symlink)
-        let link = dir.join("d0_link.img");
+        let link = dir.path().join("d0_link.img");
         std::os::unix::fs::symlink(&data[0], &link).unwrap();
         let err = format_pool_with_options(
             "dup",
@@ -1294,28 +1107,34 @@ pub(crate) mod tests {
             );
         }
 
-        // Reject DataInitMode::Raw under --mode gpt
+        // Reject raw unpartitioned disks under --mode external
+        let raw_d = dir.path().join("raw_d.img");
+        let raw_p = dir.path().join("raw_p.img");
+        make_disk(&raw_d, 2 << 20);
+        make_disk(&raw_p, 2 << 20);
         let err = format_pool_with_options(
-            "rawgpt",
-            &data,
-            &parity,
+            "rawext",
+            &[raw_d],
+            &[raw_p],
             GRANULE,
             REGION,
             &CreateOptions {
-                data_init: DataInitMode::Raw,
-                ..opts.clone()
+                metadata_mode: MetadataMode::External,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(dir.path().join("pools")),
+                ..Default::default()
             },
         )
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("--mode external"),
+            format!("{err:#}").contains("neither a valid GPT nor MBR"),
             "got: {err:#}"
         );
 
         // Format once, then refuse existing anchor on BOTH data and parity!
         format_pool_with_options("first", &data, &parity, GRANULE, REGION, &opts).unwrap();
-        let fresh_d = dir.join("fresh_d.img");
-        let fresh_p = dir.join("fresh_p.img");
+        let fresh_d = dir.path().join("fresh_d.img");
+        let fresh_p = dir.path().join("fresh_p.img");
         make_disk(&fresh_d, DISK_LEN);
         make_disk(&fresh_p, DISK_LEN);
 

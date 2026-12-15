@@ -24,7 +24,7 @@ use std::rc::Rc;
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, NoHost};
+use ferraid_core::config_store::{ConfigMirror, FailedReplica, NoHost};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::svp::PAGE_SIZE;
@@ -1000,7 +1000,7 @@ impl CoordinatorConfig {
                     self.commits.set(self.commits.get() + 1);
                     return Ok(seq);
                 }
-                Err((Some(failed_idx), _err)) => {
+                Err((Some(FailedReplica::Disk(failed_idx)), _err)) => {
                     // Drop the dead peer from the mirror fan-out and retry with a fresh
                     // monotonic seqno. Rebuild the Rc by unwrapping (we hold `self.lock`,
                     // so nobody else holds a clone except `self.mirror` and local `m`).
@@ -1017,7 +1017,9 @@ impl CoordinatorConfig {
                         .expect("sole mirror owner under AsyncMutex")
                         .retain_disks(|i| i != failed_idx);
                 }
-                Err((None, err)) => return Err(format!("config commit failed: {err}")),
+                Err((failed, err)) => {
+                    return Err(format!("config commit failed ({failed:?}): {err}"));
+                }
             }
         }
     }
@@ -1194,7 +1196,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .collect();
         let mirror = drive(
             &mut ex,
-            ConfigMirror::format(fmt_pairs, None::<NoHost>, init_meta),
+            ConfigMirror::format(fmt_pairs, Vec::<NoHost>::new(), init_meta),
         )
         .expect("coord format config");
         let cfg = CoordinatorConfig::new(mirror, init_disk_entries);
@@ -1621,8 +1623,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let agreed = drive(&mut ex, async move {
-                ConfigMirror::read_agree(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
-                    .await
+                ConfigMirror::read_agree(
+                    surviving_cfg_disks,
+                    Vec::<NoHost>::new(),
+                    Some(&array_guid),
+                )
+                .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-race read_agree failed: {e}"));
             assert_eq!(agreed.seqno(), cfg.seqno());
@@ -1674,7 +1680,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid)).await
+                ConfigMirror::assemble(surviving_cfg_disks, Vec::<NoHost>::new(), Some(&array_guid))
+                    .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-crash config assemble failed: {e}"));
             assert!(reassembled_cfg.seqno() >= cfg.seqno());
@@ -1779,7 +1786,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid)).await
+                ConfigMirror::assemble(surviving_cfg_disks, Vec::<NoHost>::new(), Some(&array_guid))
+                    .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: mid-lifecycle crash assemble failed: {e}"));
             let adopted = reassembled_cfg.current();

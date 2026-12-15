@@ -5,6 +5,7 @@
 //! metrics stream.
 
 use std::fmt::Write as _;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ use ferraid_proto::rpc::{
 use ferraid_proto::status::{
     ArrayState, ArrayStatus, CompletedJob, JobOutcome, MetadataStatus, OpProgress, PoolWarning,
 };
-use ferraid_proto::telemetry::{ArrayLiveTotals, DiskLiveRates, LatencyHist, RateWindow};
+use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, RateWindow};
 
 use ferraid_datapath::disk::discovery::PoolLocality;
 use serde::Serialize;
@@ -134,8 +135,7 @@ impl RenderStyle {
 }
 
 pub fn stdout_is_tty() -> bool {
-    // Safety: fd 1 is always valid for the life of the process.
-    unsafe { libc::isatty(1) == 1 }
+    std::io::stdout().is_terminal()
 }
 
 /// Count visible characters ignoring ANSI CSI SGR escape sequences (`\x1b[...m`).
@@ -1071,39 +1071,54 @@ pub fn format_status_styled(
         }
     }
 
-    // 3. ARRAY IO (1s live)
-    let t = &info.array_totals;
-    let _ = writeln!(out);
-    let _ = writeln!(out, "{}", style.bold("ARRAY IO (1s live)"));
-    let _ = writeln!(
-        out,
-        "  guest     {:>5} R / {:>4} W IOPS   {:>6} R / {:>5} W MiB/s   lat p50/p99: {} / {} ms",
-        t.guest_read_iops,
-        t.guest_write_iops,
-        bps_to_mib_str(t.guest_read_bps),
-        bps_to_mib_str(t.guest_write_bps),
-        opt_us_to_ms(t.guest_p50_us, style),
-        opt_us_to_ms(t.guest_p99_us, style),
-    );
-    let amp_str = match t.write_amp_x100 {
+    // 3. ARRAY IO (cumulative)
+    let mut cum_guest_lat = LatencyHist::default();
+    for v in &info.vdevs {
+        cum_guest_lat.merge_in_place(&v.guest_lat);
+    }
+    let mut cum_dev_lat = LatencyHist::default();
+    for os in &info.disk_os {
+        cum_dev_lat.merge_in_place(&os.lat.dev_combined_hist());
+    }
+    let write_amp_x100 = if st.stats.guest_write_bytes == 0 {
+        None
+    } else {
+        let phys_write =
+            (st.stats.dev_write_bytes as u128).saturating_add(st.stats.intent_bytes as u128);
+        let amp = phys_write.saturating_mul(100) / (st.stats.guest_write_bytes as u128);
+        Some(u32::try_from(amp).unwrap_or(u32::MAX))
+    };
+    let amp_str = match write_amp_x100 {
         Some(x100) => format!("   amp: {:.2}x", x100 as f64 / 100.0),
         None => String::new(),
     };
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", style.bold("ARRAY IO (cumulative)"));
     let _ = writeln!(
         out,
-        "  physical  {:>5} R / {:>4} W IOPS   {:>6} R / {:>5} W MiB/s   lat p50/p99: {} / {} ms{amp_str}",
-        t.dev_read_iops,
-        t.dev_write_iops,
-        bps_to_mib_str(t.dev_read_bps),
-        bps_to_mib_str(t.dev_write_bps),
-        opt_us_to_ms(t.dev_p50_us, style),
-        opt_us_to_ms(t.dev_p99_us, style),
+        "  guest     {:>6} R / {:>6} W ops   {:>9} R / {:>9} W   lat p50/p99: {} / {} ms",
+        human_count(st.stats.guest_reads),
+        human_count(st.stats.guest_writes),
+        human_bytes(st.stats.guest_read_bytes),
+        human_bytes(st.stats.guest_write_bytes),
+        opt_us_to_ms(cum_guest_lat.p50_us(), style),
+        opt_us_to_ms(cum_guest_lat.p99_us(), style),
     );
     let _ = writeln!(
         out,
-        "  intent    {:>5} W ops/s ({}/s)   errors: {} R / {} W / {} I",
-        t.intent_writes_per_sec,
-        human_bytes(t.intent_bps),
+        "  physical  {:>6} R / {:>6} W ops   {:>9} R / {:>9} W   lat p50/p99: {} / {} ms{amp_str}",
+        human_count(st.stats.dev_reads),
+        human_count(st.stats.dev_writes),
+        human_bytes(st.stats.dev_read_bytes),
+        human_bytes(st.stats.dev_write_bytes),
+        opt_us_to_ms(cum_dev_lat.p50_us(), style),
+        opt_us_to_ms(cum_dev_lat.p99_us(), style),
+    );
+    let _ = writeln!(
+        out,
+        "  intent    {:>6} W ({})   errors: {} R / {} W / {} I",
+        human_count(st.stats.intent_writes),
+        human_bytes(st.stats.intent_bytes),
         st.stats.read_errors,
         st.stats.write_errors,
         st.stats.intent_errors,
@@ -1122,8 +1137,8 @@ pub fn format_status_styled(
                 "HEALTH",
                 "OFFSET",
                 "SIZE",
-                "IOPS(R/W)",
-                "BW(R/W MiB/s)",
+                "IO(R/W)",
+                "BYTES(R/W)",
                 "p50/p99(ms)",
                 "INTENT",
                 "ERRS",
@@ -1153,8 +1168,8 @@ pub fn format_status_styled(
                 "ROLE",
                 "HEALTH",
                 "SIZE",
-                "IOPS(R/W)",
-                "BW(R/W MiB/s)",
+                "IO(R/W)",
+                "BYTES(R/W)",
                 "p50/p99(ms)",
                 "INTENT",
                 "ERRS",
@@ -1180,7 +1195,6 @@ pub fn format_status_styled(
     let mut error_notes: Vec<String> = Vec::new();
     for (idx, m) in st.members.iter().enumerate() {
         let os_snap = info.disk_os.get(idx);
-        let rates: DiskLiveRates = os_snap.map(|s| s.rates).unwrap_or_default();
 
         let role_label = if is_nonraid && m.role == MemberRole::Parity {
             match m.slot {
@@ -1232,31 +1246,21 @@ pub fn format_status_styled(
         } else {
             human_bytes(m.size_bytes)
         };
-        let iops_col = format!("{:>3} / {:>3}", rates.read_iops, rates.write_iops);
-        let bw_col = format!(
+        let io_col = format!(
             "{} / {}",
-            bps_to_mib_str(rates.read_bps),
-            bps_to_mib_str(rates.write_bps)
+            human_count(m.metrics.dev_reads),
+            human_count(m.metrics.dev_writes)
         );
-        let no_rate_lat = rates.read_p50_us.is_none()
-            && rates.write_p50_us.is_none()
-            && rates.read_p99_us.is_none()
-            && rates.write_p99_us.is_none();
-        let (p50, p99) = if no_rate_lat {
-            let cum = os_snap.map(|os| os.lat.dev_read_hist().merge(&os.lat.dev_write_hist()));
-            (
-                cum.as_ref().and_then(LatencyHist::p50_us),
-                cum.as_ref().and_then(LatencyHist::p99_us),
-            )
-        } else {
-            (
-                rates.read_p50_us.or(rates.write_p50_us),
-                match (rates.read_p99_us, rates.write_p99_us) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                },
-            )
-        };
+        let bytes_col = format!(
+            "{} / {}",
+            human_bytes(m.metrics.dev_read_bytes),
+            human_bytes(m.metrics.dev_write_bytes)
+        );
+        let cum = os_snap.map(|os| os.lat.dev_combined_hist());
+        let (p50, p99) = (
+            cum.as_ref().and_then(LatencyHist::p50_us),
+            cum.as_ref().and_then(LatencyHist::p99_us),
+        );
         let lat_col = format!(
             "{} / {}",
             opt_us_to_ms(p50, style),
@@ -1266,8 +1270,7 @@ pub fn format_status_styled(
             if st.intent_degraded_members.contains(&m.name) {
                 format!("{} err", style.badge_warn())
             } else {
-                let iw = os_snap.map(|s| s.intent_writes_per_sec).unwrap_or(0);
-                format!("{iw}/s")
+                human_count(m.metrics.intent_writes)
             }
         } else {
             style.dash().to_string()
@@ -1301,8 +1304,8 @@ pub fn format_status_styled(
                 health,
                 off_str,
                 size_col,
-                iops_col,
-                bw_col,
+                io_col,
+                bytes_col,
                 lat_col,
                 intent_col,
                 errs_col,
@@ -1314,8 +1317,8 @@ pub fn format_status_styled(
                 role_label.to_string(),
                 health,
                 size_col,
-                iops_col,
-                bw_col,
+                io_col,
+                bytes_col,
                 lat_col,
                 intent_col,
                 errs_col,
@@ -1375,21 +1378,7 @@ pub fn format_status_styled(
             true,
         );
         for v in &info.vdevs {
-            let no_guest_rate_lat = v.guest_rates.read_p50_us.is_none()
-                && v.guest_rates.write_p50_us.is_none()
-                && v.guest_rates.read_p99_us.is_none()
-                && v.guest_rates.write_p99_us.is_none();
-            let (gp50, gp99) = if no_guest_rate_lat {
-                (v.guest_lat.p50_us(), v.guest_lat.p99_us())
-            } else {
-                (
-                    v.guest_rates.read_p50_us.or(v.guest_rates.write_p50_us),
-                    match (v.guest_rates.read_p99_us, v.guest_rates.write_p99_us) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    },
-                )
-            };
+            let (gp50, gp99) = (v.guest_lat.p50_us(), v.guest_lat.p99_us());
             let glat = format!(
                 "{} / {} ms",
                 opt_us_to_ms(gp50, style),
@@ -1857,12 +1846,12 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{sample_array_status, sample_mounted_vdev, status_info_from_array};
     use ferraid_core::array::ArrayStats;
     use ferraid_core::disk::DiskMetrics;
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta};
-    use ferraid_proto::rpc::{ArrayLiveTotals, ConfirmFlags, MemberStatus, VdevStatus};
-    use ferraid_proto::telemetry::LatencyHist;
+    use ferraid_proto::rpc::{ArrayLiveTotals, ConfirmFlags, VdevMount};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1918,106 +1907,60 @@ mod tests {
     }
 
     fn base_status() -> ArrayStatus {
-        ArrayStatus {
-            array_name: "tank".into(),
-            array_guid: Guid([0x8f; 32]),
-            config_seqno: 17,
-            state: ArrayState::Healthy,
-            stats: ArrayStats::default(),
-            dirty_regions: 0,
-            members: vec![
-                MemberStatus {
-                    name: "d0".into(),
-                    guid: Guid([1; 32]),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    dref: DiskRef::Data(0),
-                    dev_path: "/dev/sda1".into(),
-                    health: DiskHealth::Healthy,
-                    size_bytes: 4 << 30,
-                    metrics: DiskMetrics::default(),
-                    slot: None,
-                    io_offset: 0,
-                    failure_reason: None,
-                },
-                MemberStatus {
-                    name: "p0".into(),
-                    guid: Guid([2; 32]),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    dref: DiskRef::Parity(0),
-                    dev_path: "/dev/sdb1".into(),
-                    health: DiskHealth::Healthy,
-                    size_bytes: 4 << 30,
-                    metrics: DiskMetrics::default(),
-                    slot: None,
-                    io_offset: 0,
-                    failure_reason: None,
-                },
-            ],
-            ops: Vec::new(),
-            recent_jobs: Vec::new(),
-            granule_size: 4096,
-            region_size: 1 << 30,
-            parity_cover: 4 << 30,
-            metadata_mode: MetadataMode::Gpt,
-            metadata: MetadataStatus::Gpt {
-                copies: 2,
-                intent_dir: None,
-            },
-            parity_scheme: ParityScheme::Native,
-            read_only: false,
-            intent_degraded: false,
-            intent_degraded_members: Vec::new(),
-            warnings: Vec::new(),
-        }
+        let mut st = sample_array_status("tank", Guid([0x8f; 32]));
+        st.config_seqno = 17;
+        st.region_size = 1 << 30;
+        st.parity_cover = 4 << 30;
+        st.members[0].dev_path = "/dev/sda1".into();
+        st.members[0].size_bytes = 4 << 30;
+        st.members[1].dev_path = "/dev/sdb1".into();
+        st.members[1].size_bytes = 4 << 30;
+        st
     }
 
-    fn wrap_info(status: ArrayStatus) -> StatusInfo {
-        StatusInfo {
-            version: "0.1.0".into(),
-            pid: 4120,
-            boot_id: 1,
-            uptime_secs: 42,
-            uptime_ms: 42_000,
-            status,
-            array_totals: ArrayLiveTotals {
-                guest_read_iops: 65,
-                guest_write_iops: 42,
-                guest_read_bps: 26 << 20,
-                guest_write_bps: 12 << 20,
-                dev_read_iops: 587,
-                dev_write_iops: 204,
-                dev_read_bps: 230 << 20,
-                dev_write_bps: 73 << 20,
-                intent_writes_per_sec: 18,
-                intent_bps: 72 << 10,
-                write_amp_x100: Some(581),
-                guest_p50_us: Some(1400),
-                guest_p99_us: Some(9800),
-                dev_p50_us: Some(1100),
-                dev_p99_us: Some(6200),
-            },
-            disk_os: Vec::new(),
-            vdevs: vec![VdevStatus {
-                name: "d0".into(),
-                dev_id: 0,
-                bdev_path: "/dev/ublkb0".into(),
-                symlink_path: Some("/dev/disk/by-ferraid/tank/d0".into()),
-                size_bytes: 4 << 30,
-                mounts: vec![VdevMount {
-                    mountpoint: "/mnt/d0".into(),
-                    fstype: "xfs".into(),
-                    read_only: false,
-                    source: "/dev/ublkb0".into(),
-                }],
-                guest_lat: LatencyHist::default(),
-                guest_read_lat: LatencyHist::default(),
-                guest_write_lat: LatencyHist::default(),
-                guest_rates: DiskLiveRates::default(),
-            }],
-            recent_events: Vec::new(),
+    fn wrap_info(mut status: ArrayStatus) -> StatusInfo {
+        if status.stats == ArrayStats::default() {
+            status.stats = ArrayStats {
+                guest_reads: 1_200,
+                guest_writes: 600,
+                guest_read_bytes: 26 << 20,
+                guest_write_bytes: 100 << 20,
+                dev_reads: 3_400,
+                dev_writes: 1_800,
+                dev_read_bytes: 230 << 20,
+                dev_write_bytes: 580 << 20,
+                intent_writes: 180,
+                intent_bytes: 1 << 20,
+                ..Default::default()
+            };
         }
+        if status.members.len() >= 2 && status.members[0].metrics == DiskMetrics::default() {
+            status.members[0].metrics = DiskMetrics {
+                guest_reads: 1_200,
+                guest_writes: 600,
+                guest_read_bytes: 26 << 20,
+                guest_write_bytes: 100 << 20,
+                dev_reads: 1_200,
+                dev_writes: 600,
+                dev_read_bytes: 26 << 20,
+                dev_write_bytes: 100 << 20,
+                ..Default::default()
+            };
+            status.members[1].metrics = DiskMetrics {
+                dev_reads: 2_200,
+                dev_writes: 1_200,
+                dev_read_bytes: 204 << 20,
+                dev_write_bytes: 480 << 20,
+                intent_writes: 180,
+                intent_bytes: 1 << 20,
+                ..Default::default()
+            };
+        }
+        let mut info = status_info_from_array(status);
+        info.uptime_secs = 42;
+        info.uptime_ms = 42_000;
+        info.vdevs = vec![sample_mounted_vdev("d0", "tank", 4 << 30, "/mnt/d0")];
+        info
     }
 
     #[test]
@@ -2040,8 +1983,12 @@ mod tests {
             plain.contains("[OK]"),
             "plain must use ASCII badge:\n{plain}"
         );
-        assert!(plain.contains("ARRAY IO (1s live)"), "got:\n{plain}");
+        assert!(plain.contains("ARRAY IO (cumulative)"), "got:\n{plain}");
         assert!(plain.contains("amp: 5.81x"), "got:\n{plain}");
+        assert!(plain.contains("IO(R/W)"), "got:\n{plain}");
+        assert!(plain.contains("BYTES(R/W)"), "got:\n{plain}");
+        assert!(plain.contains("1.2K / 600"), "got:\n{plain}");
+        assert!(plain.contains("26.0 MiB / 100.0 MiB"), "got:\n{plain}");
         assert!(
             plain.contains("/dev/disk/by-ferraid/tank/d0"),
             "got:\n{plain}"
@@ -2321,7 +2268,7 @@ mod tests {
     }
 
     #[test]
-    fn format_status_falls_back_to_cumulative_histograms_when_rates_are_empty() {
+    fn format_status_renders_cumulative_metrics_and_histograms() {
         use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot, IoClass};
 
         let mut info = wrap_info(base_status());
@@ -2332,17 +2279,18 @@ mod tests {
         info.disk_os = vec![
             DiskOsSnapshot {
                 lat: d0_hist,
-                ..Default::default()
+                last_error_age_ms: None,
             },
             DiskOsSnapshot {
                 lat: p0_hist,
-                ..Default::default()
+                last_error_age_ms: None,
             },
         ];
         info.vdevs[0].guest_lat.record_us(6_000);
 
-        let d0_comb = d0_hist.dev_read_hist().merge(&d0_hist.dev_write_hist());
-        let p0_comb = p0_hist.dev_read_hist().merge(&p0_hist.dev_write_hist());
+        let d0_comb = d0_hist.dev_combined_hist();
+        let p0_comb = p0_hist.dev_combined_hist();
+        let array_dev_comb = d0_comb.merge(&p0_comb);
         let expected_d0 = format!(
             "{} / {}",
             opt_us_to_ms(d0_comb.p50_us(), RenderStyle::PLAIN),
@@ -2352,6 +2300,11 @@ mod tests {
             "{} / {}",
             opt_us_to_ms(p0_comb.p50_us(), RenderStyle::PLAIN),
             opt_us_to_ms(p0_comb.p99_us(), RenderStyle::PLAIN)
+        );
+        let expected_array_dev = format!(
+            "{} / {} ms   amp: 5.81x",
+            opt_us_to_ms(array_dev_comb.p50_us(), RenderStyle::PLAIN),
+            opt_us_to_ms(array_dev_comb.p99_us(), RenderStyle::PLAIN)
         );
         let expected_guest = format!(
             "{} / {} ms",
@@ -2364,6 +2317,14 @@ mod tests {
         assert_eq!(outcome, StatusOutcome::Healthy);
         assert!(d0_comb.p50_us().is_some() && p0_comb.p50_us().is_some());
         assert!(info.vdevs[0].guest_lat.p50_us().is_some());
+        assert!(
+            text.contains("ARRAY IO (cumulative)"),
+            "expected cumulative ARRAY IO header:\n{text}"
+        );
+        assert!(
+            text.contains(&expected_array_dev),
+            "expected array cumulative dev latency + amp ({expected_array_dev}):\n{text}"
+        );
         assert!(
             text.contains(&expected_d0),
             "expected d0 cumulative latency ({expected_d0}):\n{text}"

@@ -620,30 +620,51 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             .count()
     }
 
-    /// Test/CLI hook: administratively fail a disk.
+    /// Administratively fail a disk and immediately release its device handle
+    /// (plus intent log handle for parity).
     pub fn fail_disk(&self, disk: DiskRef) {
-        self.member(disk).fail();
-        if let DiskRef::Parity(j) = disk {
-            self.parity[j as usize].drop_intent();
+        match disk {
+            DiskRef::Data(i) => self.data[i as usize].fail(),
+            DiskRef::Parity(j) => self.parity[j as usize].fail(),
         }
     }
 
-    /// Release the opened intent log handle on a failed or absent parity slot so
-    /// its underlying device handle (and any OS `flock`) is closed before a
-    /// replacement opens the same external intent path.
-    pub fn release_failed_parity_intent(&self, parity_idx: usize) {
-        if let Some(p) = self.parity.get(parity_idx)
-            && matches!(p.health(), DiskHealth::Failed | DiskHealth::Absent)
-        {
-            p.drop_intent();
+    /// Transition a member to `Failed` while retaining a data member's device
+    /// handle so `recover()` can read its frozen bytes before releasing it via
+    /// `release_failed_devices()`. Failed parity members are never read by
+    /// recovery and drop both device and intent handles immediately.
+    pub fn fail_disk_for_recovery(&self, disk: DiskRef) {
+        match disk {
+            DiskRef::Data(i) => self.data[i as usize].mark_failed_for_recovery(),
+            DiskRef::Parity(j) => self.parity[j as usize].fail(),
         }
     }
 
-    /// Mark a data member ABSENT (a degraded start where the disk vanished and
-    /// its slot holds an inert stand-in): recovery reconstructs it from the
+    /// Mark a member ABSENT (a degraded start where the disk vanished and its
+    /// slot holds an inert stand-in): immediately drops its device handle (and
+    /// intent log handle for parity) so recovery reconstructs it from the
     /// survivors rather than reading the stand-in. See [`DiskHealth::Absent`].
     pub fn mark_absent(&self, disk: DiskRef) {
-        self.member(disk).mark_absent();
+        match disk {
+            DiskRef::Data(i) => self.data[i as usize].mark_absent(),
+            DiskRef::Parity(j) => self.parity[j as usize].mark_absent(),
+        }
+    }
+
+    /// Release all device (and parity intent) handles on members currently in
+    /// `Failed` or `Absent` state (called once `recover_step` finishes).
+    pub(super) fn release_failed_devices(&self) {
+        for d in &self.data {
+            if matches!(d.health(), DiskHealth::Failed | DiskHealth::Absent) {
+                d.drop_dev();
+            }
+        }
+        for p in &self.parity {
+            if matches!(p.health(), DiskHealth::Failed | DiskHealth::Absent) {
+                p.drop_dev();
+                p.drop_intent();
+            }
+        }
     }
 
     fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
@@ -1498,5 +1519,334 @@ mod tests {
             core.scratch.borrow().free_len() >= free_before.max(3),
             "RAII PooledBufs must return to scratch pool on write error"
         );
+    }
+
+    struct TrackedDevProbe {
+        live: Rc<Cell<usize>>,
+        fatal_reads: Rc<Cell<bool>>,
+        fatal_writes: Rc<Cell<bool>>,
+    }
+
+    struct DropCountingDev {
+        data: RefCell<Vec<u8>>,
+        live: Rc<Cell<usize>>,
+        fatal_reads: Rc<Cell<bool>>,
+        fatal_writes: Rc<Cell<bool>>,
+    }
+
+    impl DropCountingDev {
+        fn new(len: usize) -> (Self, TrackedDevProbe) {
+            let live = Rc::new(Cell::new(1));
+            let fatal_reads = Rc::new(Cell::new(false));
+            let fatal_writes = Rc::new(Cell::new(false));
+            let dev = Self {
+                data: RefCell::new(vec![0u8; len]),
+                live: Rc::clone(&live),
+                fatal_reads: Rc::clone(&fatal_reads),
+                fatal_writes: Rc::clone(&fatal_writes),
+            };
+            let probe = TrackedDevProbe {
+                live,
+                fatal_reads,
+                fatal_writes,
+            };
+            (dev, probe)
+        }
+    }
+
+    impl Drop for DropCountingDev {
+        fn drop(&mut self) {
+            self.live.set(self.live.get() - 1);
+        }
+    }
+
+    impl BlockDev for DropCountingDev {
+        fn len_bytes(&self) -> u64 {
+            self.data.borrow().len() as u64
+        }
+        fn io_align(&self) -> u32 {
+            4096
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            if self.fatal_reads.get() {
+                return Err(DevError::Io {
+                    errno: 5,
+                    transient: false,
+                });
+            }
+            let d = self.data.borrow();
+            let off = off as usize;
+            let len = buf.len();
+            buf.as_mut_slice().copy_from_slice(&d[off..off + len]);
+            Ok(())
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            if self.fatal_writes.get() {
+                return Err(DevError::Io {
+                    errno: 5,
+                    transient: false,
+                });
+            }
+            let mut d = self.data.borrow_mut();
+            let off = off as usize;
+            d[off..off + buf.len()].copy_from_slice(buf.as_slice());
+            Ok(())
+        }
+        async fn flush(&self) -> DevResult<()> {
+            Ok(())
+        }
+    }
+
+    struct TrackedArray {
+        core: Rc<ArrayCore<DropCountingDev, DropCountingDev>>,
+        data_probes: Vec<TrackedDevProbe>,
+        parity_probes: Vec<TrackedDevProbe>,
+        intent_probes: Vec<TrackedDevProbe>,
+        params: IntentParams,
+        disk_len: usize,
+    }
+
+    fn make_tracked_array(n_data: usize, n_parity: usize) -> TrackedArray {
+        let granule = 4096u64;
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let region_count = disk_len as u64 / region;
+        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let params = IntentParams::new([0x77; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+
+        let mut data_devs = Vec::with_capacity(n_data);
+        let mut data_probes = Vec::with_capacity(n_data);
+        for _ in 0..n_data {
+            let (d, probe) = DropCountingDev::new(disk_len);
+            data_devs.push(d);
+            data_probes.push(probe);
+        }
+
+        let mut parity_devs = Vec::with_capacity(n_parity);
+        let mut parity_probes = Vec::with_capacity(n_parity);
+        let mut intents = Vec::with_capacity(n_parity);
+        let mut intent_probes = Vec::with_capacity(n_parity);
+        for _ in 0..n_parity {
+            let (p, p_probe) = DropCountingDev::new(disk_len);
+            parity_devs.push(p);
+            parity_probes.push(p_probe);
+
+            let (m, m_probe) = DropCountingDev::new(ilen);
+            intent_probes.push(m_probe);
+            let log = smol::block_on(IntentLog::create(m, params.clone())).unwrap();
+            intents.push(log);
+        }
+
+        let core = ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap();
+        TrackedArray {
+            core,
+            data_probes,
+            parity_probes,
+            intent_probes,
+            params,
+            disk_len,
+        }
+    }
+
+    #[test]
+    fn fail_disk_and_mark_absent_drop_handles_immediately() {
+        let arr = make_tracked_array(2, 2);
+        assert_eq!(arr.data_probes[0].live.get(), 1);
+        assert_eq!(arr.data_probes[1].live.get(), 1);
+        assert_eq!(arr.parity_probes[0].live.get(), 1);
+        assert_eq!(arr.intent_probes[0].live.get(), 1);
+        assert_eq!(arr.parity_probes[1].live.get(), 1);
+        assert_eq!(arr.intent_probes[1].live.get(), 1);
+
+        arr.core.fail_disk(DiskRef::Data(0));
+        assert_eq!(arr.data_probes[0].live.get(), 0);
+        assert!(!arr.core.data[0].has_dev());
+        assert_eq!(arr.core.vdev_io_align(0), Some(4096));
+        assert_eq!(arr.data_probes[1].live.get(), 1);
+
+        arr.core.fail_disk(DiskRef::Parity(0));
+        assert_eq!(arr.parity_probes[0].live.get(), 0);
+        assert_eq!(arr.intent_probes[0].live.get(), 0);
+        assert!(!arr.core.parity[0].has_dev());
+        assert!(!arr.core.parity[0].has_intent());
+        assert_eq!(arr.parity_probes[1].live.get(), 1);
+        assert_eq!(arr.intent_probes[1].live.get(), 1);
+
+        arr.core.mark_absent(DiskRef::Data(1));
+        assert_eq!(arr.data_probes[1].live.get(), 0);
+        assert!(!arr.core.data[1].has_dev());
+
+        arr.core.mark_absent(DiskRef::Parity(1));
+        assert_eq!(arr.parity_probes[1].live.get(), 0);
+        assert_eq!(arr.intent_probes[1].live.get(), 0);
+        assert!(!arr.core.parity[1].has_dev());
+        assert!(!arr.core.parity[1].has_intent());
+    }
+
+    #[test]
+    fn fail_disk_for_recovery_retains_data_handle_until_recover_completes() {
+        // 1. Clean-shutdown fast path: Data(0) stays open before recover(), then
+        //    drops immediately upon completion; Parity(0) drops immediately.
+        let clean = make_tracked_array(2, 2);
+        smol::block_on(clean.core.settle()).unwrap();
+        clean.core.fail_disk_for_recovery(DiskRef::Data(0));
+        clean.core.fail_disk_for_recovery(DiskRef::Parity(0));
+        assert_eq!(clean.data_probes[0].live.get(), 1);
+        assert!(clean.core.data[0].has_dev());
+        assert_eq!(clean.parity_probes[0].live.get(), 0);
+        assert_eq!(clean.intent_probes[0].live.get(), 0);
+        assert!(!clean.core.parity[0].has_dev());
+        assert!(!clean.core.parity[0].has_intent());
+
+        let rep = smol::block_on(clean.core.recover()).unwrap();
+        assert!(rep.was_clean);
+        assert!(rep.progress.done);
+        assert_eq!(clean.data_probes[0].live.get(), 0);
+        assert!(!clean.core.data[0].has_dev());
+
+        // 2. Dirty-region recovery: Data(0) holds frozen bytes, stays open
+        //    across intermediate recover_step(1), and drops on completion.
+        let dirty = make_tracked_array(2, 1);
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0x55);
+        smol::block_on(dirty.core.write(0, 0, &w0)).unwrap();
+        smol::block_on(dirty.core.settle()).unwrap();
+
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0xAA);
+        smol::block_on(dirty.core.write(1, 0, &w1)).unwrap();
+        smol::block_on(dirty.core.write(1, 8192, &w1)).unwrap();
+
+        dirty.core.fail_disk_for_recovery(DiskRef::Data(0));
+        assert_eq!(dirty.data_probes[0].live.get(), 1);
+        assert!(dirty.core.data[0].has_dev());
+
+        let step1 = smol::block_on(dirty.core.recover_step(1)).unwrap();
+        assert!(!step1.progress.done);
+        assert_eq!(dirty.data_probes[0].live.get(), 1);
+        assert!(dirty.core.data[0].has_dev());
+
+        let step_done = smol::block_on(dirty.core.recover()).unwrap();
+        assert!(!step_done.was_clean);
+        assert!(step_done.progress.done);
+        assert_eq!(dirty.data_probes[0].live.get(), 0);
+        assert!(!dirty.core.data[0].has_dev());
+
+        // Reconstructed degraded read of Data(0) matches its frozen 0x55 bytes.
+        let mut rbuf = AlignedBuf::new(4096);
+        smol::block_on(dirty.core.read(0, 0, &mut rbuf)).unwrap();
+        assert_eq!(rbuf.as_slice(), &[0x55; 4096]);
+    }
+
+    #[test]
+    fn cancel_rebuild_immediately_drops_spare_handles() {
+        let arr = make_tracked_array(2, 2);
+
+        // Data spare cancel drops D immediately.
+        arr.core.fail_disk(DiskRef::Data(0));
+        let (d_spare, d_probe) = DropCountingDev::new(arr.disk_len);
+        arr.core
+            .replace_disk(DiskRef::Data(0), d_spare, None)
+            .unwrap();
+        assert_eq!(d_probe.live.get(), 1);
+        let p = smol::block_on(arr.core.rebuild_step(2)).unwrap();
+        assert!(!p.progress.done);
+        assert_eq!(d_probe.live.get(), 1);
+        assert!(arr.core.cancel_rebuild().is_some());
+        assert_eq!(d_probe.live.get(), 0);
+        assert!(!arr.core.data[0].has_dev());
+        assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
+
+        // Parity spare cancel drops both D and M immediately.
+        arr.core.fail_disk(DiskRef::Parity(0));
+        let (p_spare, p_probe) = DropCountingDev::new(arr.disk_len);
+        let (m_spare, m_probe) = DropCountingDev::new(arr.params.device_len_required() as usize);
+        let log = smol::block_on(IntentLog::create(m_spare, arr.params.clone())).unwrap();
+        arr.core
+            .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
+            .unwrap();
+        assert_eq!(p_probe.live.get(), 1);
+        assert_eq!(m_probe.live.get(), 1);
+        let p = smol::block_on(arr.core.rebuild_step(2)).unwrap();
+        assert!(!p.progress.done);
+        assert!(arr.core.cancel_rebuild().is_some());
+        assert_eq!(p_probe.live.get(), 0);
+        assert_eq!(m_probe.live.get(), 0);
+        assert!(!arr.core.parity[0].has_dev());
+        assert!(!arr.core.parity[0].has_intent());
+        assert_eq!(arr.core.parity[0].health(), DiskHealth::Failed);
+    }
+
+    #[test]
+    fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
+        let arr = make_tracked_array(2, 2);
+        let mut wbuf = AlignedBuf::new(4096);
+        wbuf.as_mut_slice().fill(0x33);
+        smol::block_on(arr.core.write(0, 0, &wbuf)).unwrap();
+
+        // 1. Fatal read error on Data(0): absorbed via degraded read, drops D0 immediately.
+        arr.data_probes[0].fatal_reads.set(true);
+        let mut rbuf = AlignedBuf::new(4096);
+        smol::block_on(arr.core.read(0, 0, &mut rbuf)).unwrap();
+        assert_eq!(rbuf.as_slice(), &[0x33; 4096]);
+        assert_eq!(arr.data_probes[0].live.get(), 0);
+        assert!(!arr.core.data[0].has_dev());
+        assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
+
+        // 2. Fatal write error on Data(1): drops D1 immediately.
+        arr.data_probes[1].fatal_writes.set(true);
+        assert!(smol::block_on(arr.core.write(1, 0, &wbuf)).is_err());
+        assert_eq!(arr.data_probes[1].live.get(), 0);
+        assert!(!arr.core.data[1].has_dev());
+        assert_eq!(arr.core.data[1].health(), DiskHealth::Failed);
+
+        // 3. Fatal payload write error on Parity(0) and fatal intent write error on Parity(1).
+        let arr2 = make_tracked_array(2, 2);
+        arr2.parity_probes[0].fatal_writes.set(true);
+        arr2.intent_probes[1].fatal_writes.set(true);
+        smol::block_on(arr2.core.write(0, 0, &wbuf)).unwrap();
+
+        assert_eq!(arr2.parity_probes[0].live.get(), 0);
+        assert_eq!(arr2.intent_probes[0].live.get(), 0);
+        assert!(!arr2.core.parity[0].has_dev());
+        assert!(!arr2.core.parity[0].has_intent());
+        assert_eq!(arr2.core.parity[0].health(), DiskHealth::Failed);
+
+        assert_eq!(arr2.parity_probes[1].live.get(), 0);
+        assert_eq!(arr2.intent_probes[1].live.get(), 0);
+        assert!(!arr2.core.parity[1].has_dev());
+        assert!(!arr2.core.parity[1].has_intent());
+        assert_eq!(arr2.core.parity[1].health(), DiskHealth::Failed);
+
+        // 4. Fatal write error on rebuilding parity spare during rebuild_step drops D and M.
+        let arr3 = make_tracked_array(2, 1);
+        arr3.core.fail_disk(DiskRef::Parity(0));
+        let (p_spare, p_probe) = DropCountingDev::new(arr3.disk_len);
+        let (m_spare, m_probe) = DropCountingDev::new(arr3.params.device_len_required() as usize);
+        let log = smol::block_on(IntentLog::create(m_spare, arr3.params.clone())).unwrap();
+        arr3.core
+            .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
+            .unwrap();
+        p_probe.fatal_writes.set(true);
+        assert!(smol::block_on(arr3.core.rebuild_step(1)).is_err());
+        assert_eq!(p_probe.live.get(), 0);
+        assert_eq!(m_probe.live.get(), 0);
+        assert!(!arr3.core.parity[0].has_dev());
+        assert!(!arr3.core.parity[0].has_intent());
+        assert_eq!(arr3.core.parity[0].health(), DiskHealth::Failed);
+
+        // 5. Fatal write error on rebuilding data spare during rebuild_step drops D.
+        let arr4 = make_tracked_array(2, 1);
+        arr4.core.fail_disk(DiskRef::Data(0));
+        let (d_spare, d_probe) = DropCountingDev::new(arr4.disk_len);
+        arr4.core
+            .replace_disk(DiskRef::Data(0), d_spare, None)
+            .unwrap();
+        d_probe.fatal_writes.set(true);
+        assert!(smol::block_on(arr4.core.rebuild_step(1)).is_err());
+        assert_eq!(d_probe.live.get(), 0);
+        assert!(!arr4.core.data[0].has_dev());
+        assert_eq!(arr4.core.data[0].health(), DiskHealth::Failed);
     }
 }

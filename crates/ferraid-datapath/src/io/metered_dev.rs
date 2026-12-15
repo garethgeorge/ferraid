@@ -226,7 +226,6 @@ impl AtomicDiskTelemetry {
         DiskOsSnapshot {
             lat: self.hists_snapshot(),
             last_error_age_ms: self.last_error_age_ms(now),
-            ..DiskOsSnapshot::default()
         }
     }
 }
@@ -335,29 +334,16 @@ mod tests {
     use super::*;
     use crate::coordinator::drive_to_completion;
     use crate::io::uring_dev::UringReactor;
+    use crate::test_support::temp_disk;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicU64 as StdAtomicU64;
-
-    fn tmp_file(tag: &str, len: u64) -> std::path::PathBuf {
-        static N: StdAtomicU64 = StdAtomicU64::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "ferraid_metered_{}_{}_{tag}.img",
-            std::process::id(),
-            id
-        ));
-        let f = std::fs::File::create(&p).unwrap();
-        f.set_len(len).unwrap();
-        p
-    }
 
     #[test]
     fn metered_uring_dev_shares_atomic_telemetry_across_classes_and_records_errors() {
-        let path = tmp_file("classes", 65536);
+        let disk = temp_disk(65536);
         let reactor = UringReactor::new(32).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
 
-        let base = UringDev::open(&path, reactor.clone()).unwrap();
+        let base = UringDev::open(disk.path(), reactor.clone()).unwrap();
         let data_dev = MeteredUringDev::new(base, IoClass::Data);
         let parity_dev = data_dev.with_class(IoClass::Parity);
         let intent_dev = data_dev.with_class(IoClass::Intent);
@@ -384,8 +370,6 @@ mod tests {
             data_dev.telemetry().snapshot(Instant::now())
         })
         .unwrap();
-
-        let _ = std::fs::remove_file(&path);
 
         assert_eq!(snap.class_read_lat(IoClass::Data).count, 2); // 1 ok + 1 err
         assert_eq!(snap.class_write_lat(IoClass::Data).count, 1);

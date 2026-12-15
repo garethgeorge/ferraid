@@ -12,7 +12,9 @@ pub use crate::status::{
     JobOutcome, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning,
     RECENT_NON_IDLE_CAP, Severity, StatusInfo, StopPhaseKind, VdevMount, VdevStatus, WindowedRate,
 };
-pub use crate::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, LatencyHist};
+pub use crate::telemetry::{
+    ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist,
+};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
 
@@ -137,8 +139,6 @@ pub struct PoolCreateSpec {
     pub meta_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_backups: Vec<String>,
-    #[serde(default)]
-    pub raw: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granule_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,7 +402,6 @@ mod tests {
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },
-            array_totals: ArrayLiveTotals::default(),
             disk_os: Vec::new(),
             vdevs: vec![VdevStatus {
                 name: "d0".into(),
@@ -419,7 +418,6 @@ mod tests {
                 guest_lat: LatencyHist::default(),
                 guest_read_lat: LatencyHist::default(),
                 guest_write_lat: LatencyHist::default(),
-                guest_rates: DiskLiveRates::default(),
             }],
             recent_events: Vec::new(),
         }
@@ -465,7 +463,6 @@ mod tests {
                     metadata_mode: MetadataMode::Gpt,
                     meta_dir: None,
                     config_backups: Vec::new(),
-                    raw: false,
                     granule_size: Some(4096),
                     region_size: Some(65536),
                 }),

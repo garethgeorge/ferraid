@@ -8,21 +8,25 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use ferraid_core::array::{ArrayStats, OpKind, OpUnit};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_proto::status::StatusInfo;
 use ferraid_proto::telemetry::{
-    ArrayLiveTotals, DevIoClassHist, LatencyHist, RateWindow, compute_array_totals,
-    compute_disk_os_snapshot, compute_guest_rates,
+    ArrayLiveTotals, DevIoClassHist, DiskLiveRates, DiskOsRates, LatencyHist, RateWindow,
+    compute_array_totals, compute_disk_os_rates, compute_guest_rates,
 };
 
 /// Client-sampled array metrics snapshot produced by [`TelemetrySampler::observe`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSample {
     pub uptime_ms: u64,
     pub dirty_regions: u64,
     pub array_totals: ArrayLiveTotals,
+    pub disk_rates: Vec<DiskOsRates>,
+    pub vdev_rates: Vec<DiskLiveRates>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,9 +139,8 @@ impl TelemetrySampler {
         }
     }
 
-    /// Observe a newly polled [`StatusInfo`], mutating its live rate fields
-    /// (`disk_os[*].rates`, `vdevs[*].guest_rates`, `array_totals`, and
-    /// `status.ops[*].rate`) in place once a positive-`dt_ms` delta exists.
+    /// Observe a newly polled [`StatusInfo`], updating `status.ops[*].rate` in
+    /// place and returning client-sampled live rates in [`MetricsSample`].
     pub fn observe(&mut self, info: &mut StatusInfo) -> MetricsSample {
         let boot_changed = self
             .prev
@@ -158,99 +161,114 @@ impl TelemetrySampler {
             return MetricsSample {
                 uptime_ms: info.uptime_ms,
                 dirty_regions: info.status.dirty_regions,
-                array_totals: info.array_totals,
+                array_totals: ArrayLiveTotals::default(),
+                disk_rates: vec![DiskOsRates::default(); info.status.members.len()],
+                vdev_rates: vec![DiskLiveRates::default(); info.vdevs.len()],
             };
         }
 
         let prev = self.prev.as_ref().expect("baseline seeded above");
         let dt_ms = info.uptime_ms.saturating_sub(prev.uptime_ms);
-        if dt_ms > 0 {
-            let mut curr_disk_metrics = BTreeMap::new();
-            let mut curr_disk_hists = BTreeMap::new();
-            let mut delta_dev_lat = LatencyHist::default();
-
-            for (i, m) in info.status.members.iter().enumerate() {
-                curr_disk_metrics.insert(m.dref, m.metrics);
-                if let Some(os) = info.disk_os.get_mut(i) {
-                    let prev_metrics = prev.disk_metrics.get(&m.dref).copied().unwrap_or_default();
-                    let prev_hist = prev.disk_hists.get(&m.dref).copied().unwrap_or_default();
-                    let curr_hist = os.lat;
-                    let d_read = curr_hist
-                        .dev_read_hist()
-                        .saturating_sub(&prev_hist.dev_read_hist());
-                    let d_write = curr_hist
-                        .dev_write_hist()
-                        .saturating_sub(&prev_hist.dev_write_hist());
-                    delta_dev_lat.merge_in_place(&d_read);
-                    delta_dev_lat.merge_in_place(&d_write);
-
-                    *os = compute_disk_os_snapshot(
-                        &prev_metrics,
-                        &m.metrics,
-                        &prev_hist,
-                        &curr_hist,
-                        dt_ms,
-                        os.last_error_age_ms,
-                    );
-                    curr_disk_hists.insert(m.dref, curr_hist);
-                }
-            }
-
-            let mut delta_guest_lat = LatencyHist::default();
-            let mut curr_vdev_read = Vec::with_capacity(info.vdevs.len());
-            let mut curr_vdev_write = Vec::with_capacity(info.vdevs.len());
-            let mut curr_vdev_combined = Vec::with_capacity(info.vdevs.len());
-
-            for (i, v) in info.vdevs.iter_mut().enumerate() {
-                let dref = DiskRef::Data(i as u32);
-                let pm = prev.disk_metrics.get(&dref).copied().unwrap_or_default();
-                let cm = curr_disk_metrics.get(&dref).copied().unwrap_or_default();
-                let pr = prev.vdev_read_hists.get(i).copied().unwrap_or_default();
-                let pw = prev.vdev_write_hists.get(i).copied().unwrap_or_default();
-                let pc = prev.vdev_combined_hists.get(i).copied().unwrap_or_default();
-
-                delta_guest_lat.merge_in_place(&v.guest_lat.saturating_sub(&pc));
-                v.guest_rates = compute_guest_rates(
-                    &pm,
-                    &cm,
-                    &pr,
-                    &v.guest_read_lat,
-                    &pw,
-                    &v.guest_write_lat,
-                    dt_ms,
-                );
-
-                curr_vdev_read.push(v.guest_read_lat);
-                curr_vdev_write.push(v.guest_write_lat);
-                curr_vdev_combined.push(v.guest_lat);
-            }
-
-            info.array_totals = compute_array_totals(
-                &prev.stats,
-                &info.status.stats,
-                dt_ms,
-                (!delta_guest_lat.is_empty()).then_some(&delta_guest_lat),
-                (!delta_dev_lat.is_empty()).then_some(&delta_dev_lat),
-            );
-
-            self.update_job_rates(info);
-
-            self.prev = Some(SamplerBaseline {
-                boot_id: info.boot_id,
+        if dt_ms == 0 {
+            return MetricsSample {
                 uptime_ms: info.uptime_ms,
-                stats: info.status.stats,
-                disk_metrics: curr_disk_metrics,
-                disk_hists: curr_disk_hists,
-                vdev_read_hists: curr_vdev_read,
-                vdev_write_hists: curr_vdev_write,
-                vdev_combined_hists: curr_vdev_combined,
-            });
+                dirty_regions: info.status.dirty_regions,
+                array_totals: ArrayLiveTotals::default(),
+                disk_rates: vec![DiskOsRates::default(); info.status.members.len()],
+                vdev_rates: vec![DiskLiveRates::default(); info.vdevs.len()],
+            };
         }
+
+        let mut curr_disk_metrics = BTreeMap::new();
+        let mut curr_disk_hists = BTreeMap::new();
+        let mut delta_dev_lat = LatencyHist::default();
+        let mut disk_rates = Vec::with_capacity(info.status.members.len());
+
+        for (i, m) in info.status.members.iter().enumerate() {
+            curr_disk_metrics.insert(m.dref, m.metrics);
+            if let Some(os) = info.disk_os.get(i) {
+                let prev_metrics = prev.disk_metrics.get(&m.dref).copied().unwrap_or_default();
+                let prev_hist = prev.disk_hists.get(&m.dref).copied().unwrap_or_default();
+                let curr_hist = os.lat;
+                let d_read = curr_hist
+                    .dev_read_hist()
+                    .saturating_sub(&prev_hist.dev_read_hist());
+                let d_write = curr_hist
+                    .dev_write_hist()
+                    .saturating_sub(&prev_hist.dev_write_hist());
+                delta_dev_lat.merge_in_place(&d_read);
+                delta_dev_lat.merge_in_place(&d_write);
+
+                disk_rates.push(compute_disk_os_rates(
+                    &prev_metrics,
+                    &m.metrics,
+                    &prev_hist,
+                    &curr_hist,
+                    dt_ms,
+                ));
+                curr_disk_hists.insert(m.dref, curr_hist);
+            } else {
+                disk_rates.push(DiskOsRates::default());
+            }
+        }
+
+        let mut delta_guest_lat = LatencyHist::default();
+        let mut curr_vdev_read = Vec::with_capacity(info.vdevs.len());
+        let mut curr_vdev_write = Vec::with_capacity(info.vdevs.len());
+        let mut curr_vdev_combined = Vec::with_capacity(info.vdevs.len());
+        let mut vdev_rates = Vec::with_capacity(info.vdevs.len());
+
+        for (i, v) in info.vdevs.iter().enumerate() {
+            let dref = DiskRef::Data(i as u32);
+            let pm = prev.disk_metrics.get(&dref).copied().unwrap_or_default();
+            let cm = curr_disk_metrics.get(&dref).copied().unwrap_or_default();
+            let pr = prev.vdev_read_hists.get(i).copied().unwrap_or_default();
+            let pw = prev.vdev_write_hists.get(i).copied().unwrap_or_default();
+            let pc = prev.vdev_combined_hists.get(i).copied().unwrap_or_default();
+
+            delta_guest_lat.merge_in_place(&v.guest_lat.saturating_sub(&pc));
+            vdev_rates.push(compute_guest_rates(
+                &pm,
+                &cm,
+                &pr,
+                &v.guest_read_lat,
+                &pw,
+                &v.guest_write_lat,
+                dt_ms,
+            ));
+
+            curr_vdev_read.push(v.guest_read_lat);
+            curr_vdev_write.push(v.guest_write_lat);
+            curr_vdev_combined.push(v.guest_lat);
+        }
+
+        let array_totals = compute_array_totals(
+            &prev.stats,
+            &info.status.stats,
+            dt_ms,
+            (!delta_guest_lat.is_empty()).then_some(&delta_guest_lat),
+            (!delta_dev_lat.is_empty()).then_some(&delta_dev_lat),
+        );
+
+        self.update_job_rates(info);
+
+        self.prev = Some(SamplerBaseline {
+            boot_id: info.boot_id,
+            uptime_ms: info.uptime_ms,
+            stats: info.status.stats,
+            disk_metrics: curr_disk_metrics,
+            disk_hists: curr_disk_hists,
+            vdev_read_hists: curr_vdev_read,
+            vdev_write_hists: curr_vdev_write,
+            vdev_combined_hists: curr_vdev_combined,
+        });
 
         MetricsSample {
             uptime_ms: info.uptime_ms,
             dirty_regions: info.status.dirty_regions,
-            array_totals: info.array_totals,
+            array_totals,
+            disk_rates,
+            vdev_rates,
         }
     }
 }
@@ -258,94 +276,25 @@ impl TelemetrySampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::array::{DiskHealth, Progress, RebuildReport, RecoveryReport};
-    use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
-    use ferraid_proto::status::{
-        ArrayState, ArrayStatus, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress,
-        VdevStatus,
-    };
-    use ferraid_proto::telemetry::{DiskLiveRates, DiskOsSnapshot, IoClass, WindowedRate};
+    use crate::test_support::{sample_status_info, with_boot_uptime, with_vdev_count};
+    use ferraid_core::array::{Progress, RebuildReport, RecoveryReport};
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
+    use ferraid_proto::telemetry::{IoClass, WindowedRate};
 
     fn make_status(boot_id: u64, uptime_ms: u64, vdev_count: usize) -> StatusInfo {
-        let mut members = vec![MemberStatus {
-            name: "d0".into(),
-            guid: Guid([1; 32]),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            dref: DiskRef::Data(0),
-            dev_path: "/dev/sda".into(),
-            health: DiskHealth::Healthy,
-            size_bytes: 1 << 30,
-            metrics: DiskMetrics::default(),
-            slot: None,
-            io_offset: 0,
-            failure_reason: None,
-        }];
-        members.push(MemberStatus {
-            name: "p0".into(),
-            guid: Guid([2; 32]),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            dref: DiskRef::Parity(0),
-            dev_path: "/dev/sdb".into(),
-            health: DiskHealth::Healthy,
-            size_bytes: 1 << 30,
-            metrics: DiskMetrics::default(),
-            slot: None,
-            io_offset: 0,
-            failure_reason: None,
-        });
-
-        let vdevs = (0..vdev_count)
-            .map(|i| VdevStatus {
-                name: format!("d{i}"),
-                dev_id: i as i32,
-                bdev_path: format!("/dev/ublkb{i}"),
-                symlink_path: None,
-                size_bytes: 1 << 30,
-                mounts: Vec::new(),
-                guest_lat: LatencyHist::default(),
-                guest_read_lat: LatencyHist::default(),
-                guest_write_lat: LatencyHist::default(),
-                guest_rates: DiskLiveRates::default(),
-            })
-            .collect();
-
-        StatusInfo {
-            version: "0.1.0".into(),
-            pid: 1000,
-            boot_id,
-            uptime_secs: uptime_ms / 1000,
-            uptime_ms,
-            status: ArrayStatus {
-                array_name: "tank".into(),
-                array_guid: Guid([0x11; 32]),
-                config_seqno: 1,
-                state: ArrayState::Healthy,
-                stats: ArrayStats::default(),
-                dirty_regions: 0,
-                members,
-                ops: Vec::new(),
-                recent_jobs: Vec::new(),
-                granule_size: 4096,
-                region_size: 65536,
-                parity_cover: 1 << 30,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::Gpt {
-                    copies: 2,
-                    intent_dir: None,
-                },
-                parity_scheme: ParityScheme::Native,
-                read_only: false,
-                intent_degraded: false,
-                intent_degraded_members: Vec::new(),
-                warnings: Vec::new(),
-            },
-            array_totals: ArrayLiveTotals::default(),
-            disk_os: vec![DiskOsSnapshot::default(), DiskOsSnapshot::default()],
-            vdevs,
-            recent_events: Vec::new(),
-        }
+        let mut info = with_vdev_count(
+            with_boot_uptime(
+                sample_status_info("tank", Guid([0x11; 32])),
+                boot_id,
+                uptime_ms,
+            ),
+            vdev_count,
+            1 << 30,
+        );
+        info.pid = 1000;
+        info.status.parity_cover = 1 << 30;
+        info
     }
 
     #[test]
@@ -400,11 +349,15 @@ mod tests {
         let sample0 = sampler.observe(&mut s0);
         assert_eq!(sample0.uptime_ms, 1_000);
         assert_eq!(sample0.array_totals, ArrayLiveTotals::default());
+        assert_eq!(sample0.disk_rates, vec![DiskOsRates::default(); 2]);
+        assert_eq!(sample0.vdev_rates, vec![DiskLiveRates::default(); 1]);
 
         // Zero-dt observation must not reset baseline or divide by zero.
         let mut s0_dup = s0.clone();
         let sample_dup = sampler.observe(&mut s0_dup);
         assert_eq!(sample_dup.array_totals, ArrayLiveTotals::default());
+        assert_eq!(sample_dup.disk_rates, vec![DiskOsRates::default(); 2]);
+        assert_eq!(sample_dup.vdev_rates, vec![DiskLiveRates::default(); 1]);
 
         // Second observation at uptime_ms = 1_500 (dt_ms = 500 -> rates scale x2):
         // Guest: +50 reads (200 KiB), +25 writes (100 KiB) -> 100 R IOPS, 50 W IOPS, 400 KiB/s R, 200 KiB/s W
@@ -493,21 +446,21 @@ mod tests {
             t.guest_p99_us
         );
 
-        // Per-disk and per-vdev rates updated in place on `s1`.
-        assert_eq!(s1.disk_os[0].rates.read_iops, 100);
-        assert_eq!(s1.disk_os[0].rates.write_iops, 50);
-        assert!(s1.disk_os[0].rates.read_p50_us.unwrap() >= 1_000);
-        assert_eq!(s1.disk_os[0].rates.write_p50_us, None);
-        assert_eq!(s1.disk_os[1].intent_writes_per_sec, 8);
-        assert_eq!(s1.disk_os[1].intent_bps, 32 * 1024);
-        assert!(s1.disk_os[1].intent_p99_us.unwrap() >= 512);
+        // Per-disk and per-vdev rates returned in `MetricsSample`.
+        assert_eq!(sample1.disk_rates[0].io.read_iops, 100);
+        assert_eq!(sample1.disk_rates[0].io.write_iops, 50);
+        assert!(sample1.disk_rates[0].io.read_p50_us.unwrap() >= 1_000);
+        assert_eq!(sample1.disk_rates[0].io.write_p50_us, None);
+        assert_eq!(sample1.disk_rates[1].intent_writes_per_sec, 8);
+        assert_eq!(sample1.disk_rates[1].intent_bps, 32 * 1024);
+        assert!(sample1.disk_rates[1].intent_p99_us.unwrap() >= 512);
 
-        assert_eq!(s1.vdevs[0].guest_rates.read_iops, 100);
-        assert_eq!(s1.vdevs[0].guest_rates.write_iops, 50);
-        assert_eq!(s1.vdevs[0].guest_rates.read_bps, 400 * 1024);
-        assert_eq!(s1.vdevs[0].guest_rates.write_bps, 200 * 1024);
-        assert!(s1.vdevs[0].guest_rates.read_p99_us.unwrap() >= 2_048);
-        assert!(s1.vdevs[0].guest_rates.write_p99_us.unwrap() >= 4_096);
+        assert_eq!(sample1.vdev_rates[0].read_iops, 100);
+        assert_eq!(sample1.vdev_rates[0].write_iops, 50);
+        assert_eq!(sample1.vdev_rates[0].read_bps, 400 * 1024);
+        assert_eq!(sample1.vdev_rates[0].write_bps, 200 * 1024);
+        assert!(sample1.vdev_rates[0].read_p99_us.unwrap() >= 2_048);
+        assert!(sample1.vdev_rates[0].write_p99_us.unwrap() >= 4_096);
     }
 
     #[test]

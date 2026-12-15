@@ -1,0 +1,57 @@
+[workspace]
+members = ["."]
+
+[package]
+name = "ferraid-fuzz-targets"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferraid-sim = { path = "../crates/ferraid-sim" }
+
+[[bin]]
+name = "fuzz_svp_page"
+path = "fuzz_targets/fuzz_svp_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_anchor"
+path = "fuzz_targets/fuzz_anchor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_intent_log"
+path = "fuzz_targets/fuzz_intent_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_array_meta"
+path = "fuzz_targets/fuzz_array_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rpc_json"
+path = "fuzz_targets/fuzz_rpc_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_slots"
+path = "fuzz_targets/fuzz_config_slots.rs"
+test = false
+doc = false
+bench = false
