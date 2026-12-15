@@ -537,8 +537,8 @@ fn format_gpt_on_p2(
         .map_err(|e| anyhow::anyhow!("ArrayMeta::validate: {e}"))?;
 
     let store = PosixHostConfigStore::in_base_dir(pools_dir, array_guid);
-    block_on(ConfigMirror::format_with_host(p2_pairs, store, meta))
-        .map_err(|e| anyhow::anyhow!("ConfigMirror::format_with_host: {e}"))?;
+    block_on(ConfigMirror::format(p2_pairs, Some(store), meta))
+        .map_err(|e| anyhow::anyhow!("ConfigMirror::format: {e}"))?;
 
     Ok((array_guid, parity_guids, first_geom.unwrap()))
 }
@@ -835,11 +835,10 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
     assert_eq!(recovered_env.meta, primary_env.meta);
     block_on(store.commit(&recovered_env)).unwrap();
 
-    let mirror = block_on(ConfigMirror::read_agree_with_host(
+    let mirror = block_on(ConfigMirror::read_agree(
         Vec::<(FileDev, MetaGeometry)>::new(),
-        store,
+        Some(store),
         Some(&array_guid),
-        false,
     ))
     .unwrap();
     assert_eq!(mirror.current(), primary_env.meta);
@@ -1611,15 +1610,14 @@ fn doc1_foreign_import_roundtrip() {
         let d1_p2_fdev = FileDev::open(&d1_p2, true).unwrap();
         let p0_p2_fdev = FileDev::open(&p0_p2, true).unwrap();
         let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
-        let (mirror, _rep) = block_on(ConfigMirror::assemble_with_host(
+        let (mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
                 (d0_p2_fdev, d2_geom),
                 (d1_p2_fdev, d2_geom),
                 (p0_p2_fdev, p2_geom),
             ],
-            store,
+            Some(store),
             Some(&array_guid),
-            false,
         ))
         .expect("assemble foreign Partition 2s into host store");
         let seq = block_on(mirror.update(|m| {

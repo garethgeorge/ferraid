@@ -43,8 +43,10 @@ workspace `default-members`; VM recipes use `--workspace`.
 
 ## Hard coding rules
 
-- **No `dyn Trait`.** Core is generic over `BlockDev` (`T: BlockDev`) and
-  monomorphized; no trait objects, no `Box<dyn ...>`.
+- **No `dyn Trait` on the I/O hot path.** Core (`ferraid-core` datapath, `ublk`
+  queues, `io_uring` reactor) is generic over `BlockDev` (`T: BlockDev`) and
+  monomorphized; trait objects (`dyn Trait` / `Box<dyn ...>` / `Arc<dyn ...>`)
+  are fine on cold control-plane, CLI, discovery, and test paths.
 - **Minimize hot-path allocations.** Reuse pooled, 4096-aligned `AlignedBuf`s
   (`BufPool`); their backing allocation must not move (io_uring requirement).
 - **Never rewrite the proven async ublk internals** in `ferraidd/src/ramdisk.rs`

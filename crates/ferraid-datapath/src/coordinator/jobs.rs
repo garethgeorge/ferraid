@@ -91,7 +91,13 @@ impl BackgroundJob {
         unit_bytes: u64,
         cancellable: bool,
     ) -> Self {
-        Self::new_with(true, Some(initial), Some(Instant::now()), unit_bytes, cancellable)
+        Self::new_with(
+            true,
+            Some(initial),
+            Some(Instant::now()),
+            unit_bytes,
+            cancellable,
+        )
     }
 
     /// Initial boot-time recovery job, born running before the first step.

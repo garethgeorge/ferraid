@@ -1,6 +1,6 @@
 //! Stateless anti-TOCTOU `PreviewPlan -> Execute` guard.
 //!
-//! Shared by online pool mutations on `pool.sock` (`DiskFail`, `DiskReplace`,
+//! Shared by online pool mutations on `admin.sock` (`DiskFail`, `DiskReplace`,
 //! `DiskReattach`) and offline direct root CLI mutations:
 //!
 //! 1. **Preview:** Read-only probe of target devices (`st_rdev` or
@@ -254,7 +254,7 @@ fn collect_device_impacts(
 }
 
 /// Derive impacts, confirmations, and anti-TOCTOU fingerprint for an online
-/// [`PlanAction`] served on `pool.sock`.
+/// [`PlanAction`] served on `admin.sock`.
 pub fn derive_online_plan(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
@@ -324,7 +324,9 @@ pub fn derive_online_plan(
             )
         }
         _ => {
-            return Err("action is an offline operation and cannot be planned on pool.sock".into());
+            return Err(
+                "action is an offline operation and cannot be planned on admin.sock".into(),
+            );
         }
     };
 
@@ -466,7 +468,7 @@ pub fn derive_offline_plan(
             target_paths.push(p);
             format!("rebind disk '{disk}' in pool '{pool}' to '{dev}'")
         }
-        _ => return Err("action is an online operation and must be planned on pool.sock".into()),
+        _ => return Err("action is an online operation and must be planned on admin.sock".into()),
     };
 
     for p in extra_paths {

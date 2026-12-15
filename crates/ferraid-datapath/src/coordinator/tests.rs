@@ -252,7 +252,7 @@ fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
     meta.validate().unwrap();
 
     let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
-    smol::block_on(ConfigMirror::format_with_host(mirror_disks, store, meta)).unwrap();
+    smol::block_on(ConfigMirror::format(mirror_disks, Some(store), meta)).unwrap();
 
     GptFixture {
         _dir: dir,
@@ -430,7 +430,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         "preflight must reject non-blank spare: {err:#}"
     );
 
-    // Replacing `d1` formats symmetric P1+P2 with v2 Data Anchor and rejoins ConfigManager fanout!
+    // Replacing `d1` formats symmetric P1+P2 with Data Anchor and rejoins ConfigMirror!
     let d1_spare = fx._dir.join("d1_spare.img");
     make_sparse(&d1_spare, file_len);
     boot2.handle.replace("d1".into(), d1_spare.clone()).unwrap();
@@ -740,9 +740,9 @@ fn create_external_fixture(tag: &str, name: &str) -> ExternalFixture {
     meta.validate().unwrap();
 
     let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
-    smol::block_on(ConfigMirror::format_with_host(
+    smol::block_on(ConfigMirror::format(
         Vec::<(FileDev, ferraid_core::meta_region::MetaGeometry)>::new(),
-        store,
+        Some(store),
         meta,
     ))
     .unwrap();
@@ -914,7 +914,7 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     .unwrap();
     boot.waiter.wait().unwrap();
 
-    // Both PoolRename and DiskRename are strictly offline-only on pool.sock.
+    // Both PoolRename and DiskRename are strictly offline-only on admin.sock.
     for offline_action in [
         PlanAction::PoolRename {
             pool: "origpool".into(),
@@ -1242,11 +1242,10 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     }
     {
         let store = PosixHostConfigStore::in_base_dir(&fx.pools_dir, fx.array_guid);
-        let (mirror, _) = smol::block_on(ConfigMirror::assemble_with_host(
+        let (mirror, _) = smol::block_on(ConfigMirror::assemble(
             Vec::<(FileDev, ferraid_core::meta_region::MetaGeometry)>::new(),
-            store,
+            Some(store),
             Some(&fx.array_guid),
-            false,
         ))
         .unwrap();
         smol::block_on(mirror.update(|m| {

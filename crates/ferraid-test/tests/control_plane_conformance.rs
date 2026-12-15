@@ -1,6 +1,6 @@
 //! Control-Plane Linux VM Conformance Tests: `flock` Exclusivity, Mount-Aware
-//! Phased `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival, Kernel
-//! `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
+//! Phased `down`, `UBLK_F_USER_RECOVERY` Live Restart Survival, Two-Socket
+//! Authorization (`admin.sock` + `mon.sock`), and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
 //! The 6 root VM conformance tests are `#[ignore]` and require Linux root +
@@ -10,15 +10,16 @@
 //! 2. [`conformance_mount_aware_down`]
 //! 3. [`conformance_ublk_user_recovery`]
 //! 4. [`conformance_ublk_stale_recovery_fallback`]
-//! 5. [`conformance_so_peercred`]
+//! 5. [`conformance_two_socket_auth`]
 //! 6. [`conformance_systemd_unit`]
 //!
-//! Two non-root unit tests exercise the binary locator and short `run_dir`
-//! `SUN_LEN` helpers directly during ordinary `cargo test --workspace`.
+//! Non-root unit tests exercise the binary locator, short `run_dir` `SUN_LEN`
+//! helpers, and two-socket permissions / `Observer` role enforcement directly
+//! during ordinary `cargo test --workspace`.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,8 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ferraid_control::control::peer_auth::{MON_GROUP_NAME, lookup_group_gid};
 use ferraid_core::array::OpKind;
+use ferraid_datapath::disk::fs_atomic::{MON_GROUP_NAME, lookup_group_gid};
 use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
 };
@@ -339,21 +340,21 @@ impl Drop for BindMountGuard {
 const MAX_SAFE_SOCK_PATH_LEN: usize = 99;
 
 /// Create a short `/tmp/fr-XXXXXX` runtime directory so
-/// `<run_dir>/pools/<64-hex>/pool.sock` (~95 bytes) stays strictly below
+/// `<run_dir>/pools/<64-hex>/admin.sock` (~96 bytes) stays strictly below
 /// Linux's 108-byte `SUN_LEN` limit and is removed automatically on `Drop`.
 fn create_short_run_dir() -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new()
         .prefix("fr-")
         .tempdir_in("/tmp")
         .context("create short run_dir under /tmp")?;
-    // Ensure traversal permissions so unprivileged peer-cred / ferraid-web
-    // child processes can reach `<run_dir>/pools/*/pool.sock`.
+    // Ensure traversal permissions so unprivileged `ferraid-mon` / `ferraid-web`
+    // child processes can reach `<run_dir>/pools/*/mon.sock`.
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
     let worst_case_sock = dir
         .path()
         .join("pools")
         .join("0".repeat(64))
-        .join("pool.sock");
+        .join("admin.sock");
     ensure!(
         worst_case_sock.as_os_str().len() <= MAX_SAFE_SOCK_PATH_LEN,
         "short run_dir socket path {} ({} bytes) exceeds safe SUN_LEN bound ({MAX_SAFE_SOCK_PATH_LEN})",
@@ -366,7 +367,7 @@ fn create_short_run_dir() -> Result<tempfile::TempDir> {
 struct Doc2PoolFixture {
     data_loops: Vec<LoopDev>,
     parity_loops: Vec<LoopDev>,
-    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/pool.sock`
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` limit; cleaned up on `Drop`.
     _run_dir: tempfile::TempDir,
     /// Real-disk scratch dir for backing images, `var_dir`, and test mountpoints.
@@ -390,10 +391,10 @@ impl Doc2PoolFixture {
             .tempdir_in(ferraid_test::scratch_base())
             .context("create doc2 scratch dir")?;
 
-        // Ensure traversal permissions so unprivileged peer-cred / ferraid-web
-        // child processes (`nobody:ferraid-mon`) can reach
-        // `run_dir/pools/*/pool.sock` and `var_dir/pools/*/config.json`.
-        // `PosixHostConfigStore` creates `pools/<guid>` as `0750 root:ferraid-mon`
+        // Ensure traversal permissions so unprivileged `nobody:ferraid-mon`
+        // child processes can reach `run_dir/pools/*/mon.sock` and
+        // `var_dir/pools/*/config.json`. `PosixHostConfigStore` and
+        // `ensure_pool_run_dir` create `pools/<guid>` as `0750 root:ferraid-mon`
         // while leaving the parent `pools` directory subject to umask, so create
         // and explicitly chmod both `pools` parent dirs to `0755`.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
@@ -513,12 +514,16 @@ impl Doc2PoolFixture {
         self.run_dir.join("pools").join(guid)
     }
 
-    fn pool_sock(&self, guid: &str) -> PathBuf {
-        self.pool_run_dir(guid).join("pool.sock")
+    fn admin_sock(&self, guid: &str) -> PathBuf {
+        self.pool_run_dir(guid).join("admin.sock")
+    }
+
+    fn mon_sock(&self, guid: &str) -> PathBuf {
+        self.pool_run_dir(guid).join("mon.sock")
     }
 
     fn wait_ready(&self, guid: &str, timeout: Duration) -> Result<StatusInfo> {
-        let sock = self.pool_sock(guid);
+        let sock = self.admin_sock(guid);
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(WireResponse {
@@ -674,7 +679,7 @@ fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
             fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        let sock = p.join("pools").join("a".repeat(64)).join("pool.sock");
+        let sock = p.join("pools").join("a".repeat(64)).join("admin.sock");
         assert!(
             sock.as_os_str().len() < 100,
             "socket path {} ({} bytes) must stay strictly < 100 bytes",
@@ -688,6 +693,173 @@ fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
         "short run_dir {} must be removed on Drop",
         path.display()
     );
+}
+
+#[test]
+fn doc2_two_socket_permissions_and_observer_enforcement() {
+    use ferraid_control::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
+    use ferraid_core::array::{ArrayStats, OpUnit};
+    use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+    use ferraid_proto::status::{ArrayStatus, MetadataStatus};
+
+    struct RoleCheckHandler;
+    impl IpcHandler for RoleCheckHandler {
+        fn handle(&self, role: SocketRole, req: RpcRequest) -> HandlerAction {
+            if !role.allows(&req) {
+                return HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::PermissionDenied,
+                    message: "operation requires admin socket access".into(),
+                });
+            }
+            let reply = match req {
+                RpcRequest::Ping => RpcResponse::Pong,
+                RpcRequest::Status => RpcResponse::Status(StatusInfo {
+                    version: "0.1.0".into(),
+                    pid: std::process::id(),
+                    boot_id: 1,
+                    uptime_secs: 1,
+                    uptime_ms: 1_000,
+                    status: ArrayStatus {
+                        array_name: "authpool".into(),
+                        array_guid: Guid([0x55; 32]),
+                        config_seqno: 1,
+                        state: ferraid_proto::status::ArrayState::Healthy,
+                        stats: ArrayStats::default(),
+                        dirty_regions: 0,
+                        members: Vec::new(),
+                        ops: Vec::new(),
+                        recent_jobs: Vec::new(),
+                        granule_size: 4096,
+                        region_size: 65536,
+                        parity_cover: 1 << 20,
+                        metadata_mode: MetadataMode::External,
+                        metadata: MetadataStatus::External {
+                            meta_dir: "/tmp/i".into(),
+                            config_copies: 1,
+                            backup_paths: Vec::new(),
+                        },
+                        parity_scheme: ParityScheme::Native,
+                        read_only: false,
+                        intent_degraded: false,
+                        intent_degraded_members: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    array_totals: Default::default(),
+                    disk_os: Vec::new(),
+                    vdevs: Vec::new(),
+                    recent_events: Vec::new(),
+                }),
+                RpcRequest::Events { .. } => RpcResponse::Events {
+                    events: Vec::new(),
+                    latest_seq: 0,
+                    missed: 0,
+                    boot_id: 1,
+                },
+                RpcRequest::Scrub { .. } => RpcResponse::Accepted {
+                    job: Some(OpKind::Scrub),
+                },
+                RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+                _ => RpcResponse::Ok,
+            };
+            HandlerAction::Reply(reply)
+        }
+    }
+
+    let run_dir = create_short_run_dir().unwrap();
+
+    // 1. Without monitor group GID -> admin.sock is 0600, mon.sock falls back to 0600.
+    let admin_no_grp = run_dir.path().join("a1.sock");
+    let mon_no_grp = run_dir.path().join("m1.sock");
+    let srv_no_grp =
+        ipc::serve(&admin_no_grp, Some((&mon_no_grp, None)), RoleCheckHandler).unwrap();
+    assert_eq!(
+        fs::metadata(&admin_no_grp).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&mon_no_grp).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    srv_no_grp.shutdown().unwrap();
+
+    // 2. With reachable group GID (current egid) -> admin.sock is 0600, mon.sock is 0660,
+    //    and Observer role allows Ping/Status/Events while denying mutating RPCs.
+    let admin_sock = run_dir.path().join("a2.sock");
+    let mon_sock = run_dir.path().join("m2.sock");
+    let current_gid = unsafe { libc::getegid() };
+    let srv = ipc::serve(
+        &admin_sock,
+        Some((&mon_sock, Some(current_gid))),
+        RoleCheckHandler,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mon_meta = fs::metadata(&mon_sock).unwrap();
+    assert_eq!(mon_meta.permissions().mode() & 0o777, 0o660);
+    assert_eq!(mon_meta.gid(), current_gid);
+
+    // Observer socket: Ping, Status, Events succeed.
+    assert!(matches!(
+        uds_rpc_sync(&mon_sock, RpcRequest::Ping).unwrap().resp,
+        RpcResponse::Pong
+    ));
+    assert!(matches!(
+        uds_rpc_sync(&mon_sock, RpcRequest::Status).unwrap().resp,
+        RpcResponse::Status(_)
+    ));
+    assert!(matches!(
+        uds_rpc_sync(
+            &mon_sock,
+            RpcRequest::Events {
+                since_seq: None,
+                limit: Some(5),
+                wait_ms: None,
+            }
+        )
+        .unwrap()
+        .resp,
+        RpcResponse::Events { .. }
+    ));
+
+    // Observer socket: mutating RPCs fail with PermissionDenied.
+    assert!(matches!(
+        uds_rpc_sync(&mon_sock, RpcRequest::Scrub { verify_only: false })
+            .unwrap()
+            .resp,
+        RpcResponse::Error {
+            code: RpcErrorCode::PermissionDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        uds_rpc_sync(
+            &mon_sock,
+            RpcRequest::Stop {
+                force: false,
+                timeout_ms: 5000,
+            }
+        )
+        .unwrap()
+        .resp,
+        RpcResponse::Error {
+            code: RpcErrorCode::PermissionDenied,
+            ..
+        }
+    ));
+
+    // Admin socket: mutations succeed.
+    assert!(matches!(
+        uds_rpc_sync(&admin_sock, RpcRequest::Scrub { verify_only: false })
+            .unwrap()
+            .resp,
+        RpcResponse::Accepted { .. }
+    ));
+
+    let _ = OpUnit::Granules;
+    srv.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -737,7 +909,7 @@ fn conformance_flock_exclusivity() -> Result<()> {
     // 3. Alternate `--run-dir` opener passing raw member devices -> blocked by
     //    ascending-`st_rdev` member `flock` -> exit 3!
     //    Keep `alt_run_dir` in a short `/tmp/fr-XXXXXX` tempdir (removed on Drop)
-    //    so `<alt_run_dir>/pools/<64-hex>/pool.sock` stays strictly < 100 bytes.
+    //    so `<alt_run_dir>/pools/<64-hex>/admin.sock` stays strictly < 100 bytes.
     let alt_run_guard = create_short_run_dir()?;
     let alt_run_dir = alt_run_guard.path();
     let mut alt_cmd = fx.cmd();
@@ -772,8 +944,8 @@ fn conformance_flock_exclusivity() -> Result<()> {
 
 /// Mount XFS via `/dev/disk/by-ferraid/<pool>/d0` at a path containing spaces
 /// plus a bind mount -> `ferraid down` exits `3` listing both mountpoints ->
-/// unmount -> `ferraid down` streams phases, exits `0`, and unlinks `pool.sock`
-/// strictly after teardown.
+/// unmount -> `ferraid down` emits StopPhase events, exits `0`, and unlinks
+/// `admin.sock`/`mon.sock` strictly after teardown.
 #[test]
 #[ignore]
 fn conformance_mount_aware_down() -> Result<()> {
@@ -824,8 +996,8 @@ fn conformance_mount_aware_down() -> Result<()> {
         "expected bind mountpoint in output: {combined}"
     );
     ensure!(
-        fx.pool_sock(&guid).exists(),
-        "pool.sock must remain live after mount-busy refusal"
+        fx.admin_sock(&guid).exists() && fx.mon_sock(&guid).exists(),
+        "admin.sock and mon.sock must remain live after mount-busy refusal"
     );
 
     // Unmount both mounts, then perform clean phased `ferraid down`.
@@ -855,8 +1027,8 @@ fn conformance_mount_aware_down() -> Result<()> {
         worker_status.code()
     );
     ensure!(
-        !fx.pool_sock(&guid).exists(),
-        "pool.sock must be unlinked strictly after teardown completes"
+        !fx.admin_sock(&guid).exists() && !fx.mon_sock(&guid).exists(),
+        "admin.sock and mon.sock must be unlinked strictly after teardown completes"
     );
     Ok(())
 }
@@ -969,7 +1141,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
             .args(["scrub", &fx.pool_name, "--verify-only", "--run-dir"])
             .arg(&fx.run_dir),
     )?;
-    let final_st = match uds_rpc_sync(&fx.pool_sock(&guid), RpcRequest::Status)?.resp {
+    let final_st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
         RpcResponse::Status(s) => s,
         other => bail!("unexpected Status response: {other:?}"),
     };
@@ -1179,7 +1351,7 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
     //    cleaned 1 orphaned device, verify refreshed `ublk.json` and `d0`/`d1`,
     //    and shut down cleanly with `ferraid down`.
     assert_config_mirror_degraded_event(
-        &fx.pool_sock(&guid),
+        &fx.admin_sock(&guid),
         &["stale/partial ublk.json", "cleaned 1 orphaned device(s)"],
     )?;
     let tbl2: UblkRecoveryTable = read_ublk_table(&ublk_path)?
@@ -1216,35 +1388,60 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
         "expected 2 fresh vdevs after corrupt ublk.json fallback, got {}",
         st3.vdevs.len()
     );
-    assert_config_mirror_degraded_event(&fx.pool_sock(&guid), &["corrupt ublk.json"])?;
+    assert_config_mirror_degraded_event(&fx.admin_sock(&guid), &["corrupt ublk.json"])?;
     verify_vdev_symlinks_rw(&fx.pool_name, &["d0", "d1"], 0x62)?;
     stop_pool_cleanly(&fx, &mut worker3)?;
     Ok(())
 }
 
-/// Internal subprocess entrypoint for [`conformance_so_peercred`]; runs as a
-/// dropped-privilege UID/GID set via `pre_exec` so kernel `SO_PEERCRED` +
-/// `SO_PEERGROUPS` are exercised end-to-end with zero external tools.
+/// Internal subprocess entrypoint for [`conformance_two_socket_auth`]; runs as
+/// a dropped-privilege UID/GID set via `pre_exec` so filesystem permissions on
+/// `admin.sock` (`0600`) and `mon.sock` (`0660 root:ferraid-mon`), plus
+/// `Observer` role enforcement, are exercised end-to-end with zero external tools.
 #[test]
 #[ignore]
-fn doc2_peercred_probe_helper() -> Result<()> {
-    let Some(sock) = std::env::var_os("FERRAID_DOC2_PROBE_SOCK") else {
+fn doc2_socket_auth_probe_helper() -> Result<()> {
+    let Some(admin_sock) = std::env::var_os("FERRAID_DOC2_ADMIN_SOCK") else {
         return Ok(());
     };
-    let sock = PathBuf::from(sock);
+    let Some(mon_sock) = std::env::var_os("FERRAID_DOC2_MON_SOCK") else {
+        return Ok(());
+    };
+    let admin_sock = PathBuf::from(admin_sock);
+    let mon_sock = PathBuf::from(mon_sock);
     let mode = std::env::var("FERRAID_DOC2_PROBE_MODE").unwrap_or_default();
+
+    let assert_connect_denied = |sock: &Path, label: &str| -> Result<()> {
+        match UnixStream::connect(sock) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => bail!(
+                "{label}: expected PermissionDenied connecting to {}, got {e}",
+                sock.display()
+            ),
+            Ok(_) => bail!("{label}: unexpected connect success on {}", sock.display()),
+        }
+    };
 
     match mode.as_str() {
         "observer" => {
-            // Observer persona (`ferraid-mon`): Status & Events succeed.
-            let st = uds_rpc_sync(&sock, RpcRequest::Status)?;
+            // Observer persona (`nobody:ferraid-mon`):
+            // - `admin.sock` (0600) MUST deny connect at OS layer.
+            assert_connect_denied(&admin_sock, "observer admin.sock")?;
+            // - `mon.sock` (0660 root:ferraid-mon): Ping, Status & Events succeed.
+            let ping = uds_rpc_sync(&mon_sock, RpcRequest::Ping)?;
+            ensure!(
+                matches!(ping.resp, RpcResponse::Pong),
+                "observer Ping failed: {:?}",
+                ping.resp
+            );
+            let st = uds_rpc_sync(&mon_sock, RpcRequest::Status)?;
             ensure!(
                 matches!(st.resp, RpcResponse::Status(_)),
                 "observer Status failed: {:?}",
                 st.resp
             );
             let ev = uds_rpc_sync(
-                &sock,
+                &mon_sock,
                 RpcRequest::Events {
                     since_seq: None,
                     limit: Some(10),
@@ -1257,8 +1454,8 @@ fn doc2_peercred_probe_helper() -> Result<()> {
                 ev.resp
             );
 
-            // Mutating RPCs MUST return PermissionDenied for Observer peers.
-            let scrub = uds_rpc_sync(&sock, RpcRequest::Scrub { verify_only: false })?;
+            // Mutating RPCs on `mon.sock` MUST return PermissionDenied for Observer peers.
+            let scrub = uds_rpc_sync(&mon_sock, RpcRequest::Scrub { verify_only: false })?;
             ensure!(
                 matches!(
                     scrub.resp,
@@ -1271,7 +1468,7 @@ fn doc2_peercred_probe_helper() -> Result<()> {
                 scrub.resp
             );
             let stop = uds_rpc_sync(
-                &sock,
+                &mon_sock,
                 RpcRequest::Stop {
                     force: false,
                     timeout_ms: 5000,
@@ -1290,14 +1487,14 @@ fn doc2_peercred_probe_helper() -> Result<()> {
             );
         }
         "admin" => {
-            // Admin persona (`root` / uid 0): reads and mutations both succeed.
-            let st = uds_rpc_sync(&sock, RpcRequest::Status)?;
+            // Admin persona (`root` / uid 0): reads and mutations succeed on `admin.sock`.
+            let st = uds_rpc_sync(&admin_sock, RpcRequest::Status)?;
             ensure!(
                 matches!(st.resp, RpcResponse::Status(_)),
                 "root Admin Status failed: {:?}",
                 st.resp
             );
-            let scrub = uds_rpc_sync(&sock, RpcRequest::Scrub { verify_only: true })?;
+            let scrub = uds_rpc_sync(&admin_sock, RpcRequest::Scrub { verify_only: true })?;
             ensure!(
                 matches!(scrub.resp, RpcResponse::Accepted { .. }),
                 "root Admin Scrub must succeed with Accepted, got {:?}",
@@ -1305,24 +1502,9 @@ fn doc2_peercred_probe_helper() -> Result<()> {
             );
         }
         "unrelated" => {
-            // Connect WITHOUT writing a single byte; server must reject pre-parse.
-            let mut stream = UnixStream::connect(&sock)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut line = String::new();
-            let n = BufReader::new(&mut stream).read_line(&mut line)?;
-            ensure!(n > 0, "expected pre-parse PermissionDenied line on connect");
-            let resp: WireResponse = serde_json::from_str(line.trim_end())?;
-            ensure!(
-                matches!(
-                    resp.resp,
-                    RpcResponse::Error {
-                        code: RpcErrorCode::PermissionDenied,
-                        ..
-                    }
-                ),
-                "unrelated UID must get PermissionDenied pre-parse, got {:?}",
-                resp.resp
-            );
+            // Unprivileged user without `ferraid-mon` membership is denied on BOTH sockets.
+            assert_connect_denied(&admin_sock, "unrelated admin.sock")?;
+            assert_connect_denied(&mon_sock, "unrelated mon.sock")?;
         }
         other => bail!("unknown FERRAID_DOC2_PROBE_MODE '{other}'"),
     }
@@ -1330,8 +1512,9 @@ fn doc2_peercred_probe_helper() -> Result<()> {
     Ok(())
 }
 
-fn spawn_peercred_probe(
-    sock: &Path,
+fn spawn_socket_auth_probe(
+    admin_sock: &Path,
+    mon_sock: &Path,
     mode: &str,
     uid: u32,
     gid: u32,
@@ -1341,11 +1524,12 @@ fn spawn_peercred_probe(
     let mut cmd = Command::new(exe);
     cmd.args([
         "--exact",
-        "doc2_peercred_probe_helper",
+        "doc2_socket_auth_probe_helper",
         "--ignored",
         "--nocapture",
     ])
-    .env("FERRAID_DOC2_PROBE_SOCK", sock)
+    .env("FERRAID_DOC2_ADMIN_SOCK", admin_sock)
+    .env("FERRAID_DOC2_MON_SOCK", mon_sock)
     .env("FERRAID_DOC2_PROBE_MODE", mode);
 
     // Safety: `pre_exec` invokes only async-signal-safe syscalls (`setgroups`,
@@ -1373,7 +1557,7 @@ fn spawn_peercred_probe(
     let out = run_cmd(&mut cmd)?;
     ensure!(
         out.status.success(),
-        "peercred probe mode='{mode}' failed (code {:?}):\nstdout: {}\nstderr: {}",
+        "two-socket auth probe mode='{mode}' failed (code {:?}):\nstdout: {}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -1381,29 +1565,63 @@ fn spawn_peercred_probe(
     Ok(())
 }
 
-/// Connect to `pool.sock` under the two authorization personas (`root` = Admin,
-/// `nobody:ferraid-mon` = Observer reads OK / mutations `PermissionDenied`) and
-/// as `nobody:nogroup` (rejected pre-parse before writing any bytes).
+/// Verify two-socket permissions (`admin.sock` = `0600 root`,
+/// `mon.sock` = `0660 root:ferraid-mon`) and RPC enforcement across `root`
+/// (Admin), `nobody:ferraid-mon` (Observer on `mon.sock`, denied on `admin.sock`),
+/// and `nobody:nogroup` (denied on both sockets).
 #[test]
 #[ignore]
-fn conformance_so_peercred() -> Result<()> {
+fn conformance_two_socket_auth() -> Result<()> {
     let mon_gid = ensure_system_group(MON_GROUP_NAME)?;
 
-    let fx = Doc2PoolFixture::create("peercred", 2, 1, SMALL_DISK_BYTES)?;
+    let fx = Doc2PoolFixture::create("sockauth", 2, 1, SMALL_DISK_BYTES)?;
     let guid = fx.find_pool_guid()?;
     let mut worker = fx.spawn_foreground()?;
     fx.wait_ready(&guid, Duration::from_secs(30))?;
 
-    let sock = fx.pool_sock(&guid);
+    let admin_sock = fx.admin_sock(&guid);
+    let mon_sock = fx.mon_sock(&guid);
 
-    // 1. `root` (uid == 0) -> Admin persona: reads and mutations succeed.
-    spawn_peercred_probe(&sock, "admin", 0, 0, Vec::new())?;
+    let admin_meta = fs::metadata(&admin_sock)?;
+    ensure!(
+        admin_meta.permissions().mode() & 0o777 == 0o600 && admin_meta.uid() == 0,
+        "admin.sock must be 0600 owned by root, got {:o} uid={}",
+        admin_meta.permissions().mode() & 0o777,
+        admin_meta.uid(),
+    );
+    let mon_meta = fs::metadata(&mon_sock)?;
+    ensure!(
+        mon_meta.permissions().mode() & 0o777 == 0o660
+            && mon_meta.uid() == 0
+            && mon_meta.gid() == mon_gid,
+        "mon.sock must be 0660 root:{MON_GROUP_NAME} (gid {mon_gid}), got {:o} uid={} gid={}",
+        mon_meta.permissions().mode() & 0o777,
+        mon_meta.uid(),
+        mon_meta.gid(),
+    );
 
-    // 2. `nobody:ferraid-mon` (via supplementary GID — exercises SO_PEERGROUPS) -> Observer.
-    spawn_peercred_probe(&sock, "observer", NOBODY_UID, NOBODY_GID, vec![mon_gid])?;
+    // 1. `root` (uid == 0) -> Admin on `admin.sock`: reads and mutations succeed.
+    spawn_socket_auth_probe(&admin_sock, &mon_sock, "admin", 0, 0, Vec::new())?;
 
-    // 3. `nobody:nogroup` (unrelated UID, no ferraid-mon group) -> rejected pre-parse.
-    spawn_peercred_probe(&sock, "unrelated", NOBODY_UID, NOBODY_GID, Vec::new())?;
+    // 2. `nobody:ferraid-mon` -> denied on `admin.sock`, Observer on `mon.sock`.
+    spawn_socket_auth_probe(
+        &admin_sock,
+        &mon_sock,
+        "observer",
+        NOBODY_UID,
+        NOBODY_GID,
+        vec![mon_gid],
+    )?;
+
+    // 3. `nobody:nogroup` -> denied on BOTH `admin.sock` and `mon.sock`.
+    spawn_socket_auth_probe(
+        &admin_sock,
+        &mon_sock,
+        "unrelated",
+        NOBODY_UID,
+        NOBODY_GID,
+        Vec::new(),
+    )?;
 
     run_cmd_ok(
         fx.cmd()
@@ -1494,7 +1712,7 @@ fn conformance_systemd_unit() -> Result<()> {
     ensure!(main_pid_1 > 0, "expected active MainPID after READY=1");
 
     // Immediately after READY=1: recovery MUST already be done and symlinks MUST exist!
-    let st1 = match uds_rpc_sync(&fx.pool_sock(&guid), RpcRequest::Status)?.resp {
+    let st1 = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
         RpcResponse::Status(s) => s,
         other => bail!("unexpected Status after READY=1: {other:?}"),
     };

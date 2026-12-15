@@ -65,7 +65,7 @@ pub struct ArrayRig {
     /// Held (not `_`-discarded at construction) so cleanup runs on rig
     /// drop, after any `ArrayHandle` has been stopped.
     _dir: tempfile::TempDir,
-    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/pool.sock`
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` Unix socket limit.
     _run_dir: tempfile::TempDir,
     /// Isolated per-rig host config store directory (`<dir>/pools`).
@@ -78,8 +78,10 @@ pub struct ArrayRig {
     pub parity_paths: Vec<PathBuf>,
     /// Standardized runtime directory (`--run-dir`) for child-daemon runs.
     pub run_dir: PathBuf,
-    /// Control socket path (`<run_dir>/pools/<guid>/pool.sock`) for child-daemon runs.
+    /// Admin control socket path (`<run_dir>/pools/<guid>/admin.sock`) for child-daemon runs.
     pub socket: PathBuf,
+    /// Monitor socket path (`<run_dir>/pools/<guid>/mon.sock`) for child-daemon runs.
+    pub mon_socket: PathBuf,
 }
 
 impl ArrayRig {
@@ -147,7 +149,10 @@ impl ArrayRig {
             .tempdir_in("/tmp")
             .context("create short rig run_dir under /tmp")?;
         let run_dir = run_dir_guard.path().to_path_buf();
-        let socket = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, report.array_guid);
+        let socket =
+            ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, report.array_guid);
+        let mon_socket =
+            ferraid_datapath::disk::pool_lock::mon_sock_path(&run_dir, report.array_guid);
         Ok(Self {
             _dir: dir,
             _run_dir: run_dir_guard,
@@ -157,6 +162,7 @@ impl ArrayRig {
             parity_paths,
             run_dir,
             socket,
+            mon_socket,
         })
     }
 
@@ -207,11 +213,17 @@ impl ArrayRig {
         &self.run_dir
     }
 
-    /// The control socket path (`<run_dir>/pools/<guid>/pool.sock`) for
+    /// The admin control socket path (`<run_dir>/pools/<guid>/admin.sock`) for
     /// child-daemon runs (for IPC checks; the in-process [`start`](Self::start)
     /// does not serve RPC).
     pub fn control_socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The read-only monitor socket path (`<run_dir>/pools/<guid>/mon.sock`)
+    /// for child-daemon runs.
+    pub fn mon_socket(&self) -> &Path {
+        &self.mon_socket
     }
 
     /// The backing file behind data disk `i` (for eject / direct inspection).

@@ -130,7 +130,8 @@ pub enum IntentLocation {
 
 /// Write-path failure policy when an [`IntentLocation::External`] intent log
 /// encounters a device IO error (`EIO` / `ENOSPC` / `Dead`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ExternalIntentErrorPolicy {
     /// Latch `intent_degraded = true`, treat all regions as conservatively
     /// dirty, suppress clears and clean-shutdown writes, and allow guest writes

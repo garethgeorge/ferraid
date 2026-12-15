@@ -43,7 +43,7 @@ use ferraid_core::meta_region::MetaGeometry;
 
 use ferraid_datapath::disk::device::{is_block_partition, open_locked_ro, open_locked_rw};
 use ferraid_datapath::disk::host_config::{
-    PosixHostConfigStore, resolve_external_meta_dir, store_for_pool, write_meta_dir_link,
+    PosixHostConfigStore, resolve_intent_log_dir, store_for_pool, write_meta_dir_link,
     write_mirrors_conf,
 };
 use ferraid_datapath::disk::member_format::{
@@ -460,9 +460,9 @@ fn format_gpt(
     }
 
     smol::block_on(
-        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format_with_host(
+        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
             mirror_disks,
-            host_store,
+            Some(host_store),
             meta,
         ),
     )
@@ -597,18 +597,23 @@ fn format_external(
         write_meta_dir_link(host_store.pool_dir(), custom_meta_dir)?;
     }
 
-    let meta_dir = resolve_external_meta_dir(host_store.pool_dir(), opts.meta_dir.as_deref())?;
+    let meta_dir = resolve_intent_log_dir(
+        MetadataMode::External,
+        host_store.pool_dir(),
+        opts.meta_dir.as_deref(),
+    )?
+    .unwrap_or_else(|| host_store.pool_dir().to_path_buf());
     format_external_intents(&meta_dir, parity.len(), &iparams)?;
 
     let mirror = smol::block_on(
-        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format_with_host(
+        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
             Vec::new(),
-            host_store,
+            Some(host_store),
             meta,
         ),
     )
     .map_err(|e| anyhow::anyhow!("write External host config: {e}"))?;
-    let config_redundancy_warning = mirror.host().check_external_redundancy();
+    let config_redundancy_warning = mirror.host().and_then(|h| h.check_external_redundancy());
 
     drop(locks);
 
@@ -939,8 +944,12 @@ pub(crate) mod tests {
 
         // Assemble strictly from the two DATA disks alone (simulating lost parity + wiped host dir!).
         let data_only_mirrors = mirror_disks.drain(..2).collect();
-        let (mirror, report) =
-            smol::block_on(ConfigMirror::assemble(data_only_mirrors, None)).unwrap();
+        let (mirror, report) = smol::block_on(ConfigMirror::assemble(
+            data_only_mirrors,
+            None::<ferraid_core::config_store::NoHost>,
+            None,
+        ))
+        .unwrap();
         assert_eq!(report.adopted_seqno, 1);
         assert!(!report.torn_adopted);
         let meta = mirror.current();

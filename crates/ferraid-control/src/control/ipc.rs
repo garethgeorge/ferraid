@@ -317,9 +317,12 @@ fn socket_is_live(path: &Path) -> bool {
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return false,
         Err(_) => return true,
     };
-    if let Ok(RpcResponse::Pong) =
-        send_wire(stream, &RpcRequest::Ping, Some(PROBE_TIMEOUT), Some(PROBE_TIMEOUT))
-    {
+    if let Ok(RpcResponse::Pong) = send_wire(
+        stream,
+        &RpcRequest::Ping,
+        Some(PROBE_TIMEOUT),
+        Some(PROBE_TIMEOUT),
+    ) {
         log::warn!(
             "control socket {} answered a Ping (live daemon)",
             path.display()
@@ -475,8 +478,7 @@ fn run_reactor<H: IpcHandler>(
             if active_admin.get() + active_mon.get() == 0 {
                 break;
             }
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-            else {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
             if with_timeout(remaining, listener).await.is_none() {
@@ -496,35 +498,34 @@ async fn handle_connection<H: IpcHandler>(
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
     // 1. Read one NDJSON request line capped strictly at 1 MiB.
-    let raw_line = match with_timeout(IO_TIMEOUT, read_line_capped(&mut stream, MAX_FRAME_BYTES))
-        .await
-    {
-        None => {
-            let resp = WireResponse::new(
-                None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: "timed out reading request".into(),
-                },
-            );
-            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
-            return Ok(());
-        }
-        Some(Ok(LineRead::Eof)) => return Ok(()),
-        Some(Ok(LineRead::TooLong)) => {
-            let resp = WireResponse::new(
-                None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
-                },
-            );
-            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
-            return Ok(());
-        }
-        Some(Ok(LineRead::Line(line))) => line,
-        Some(Err(e)) => return Err(e).context("read ipc request"),
-    };
+    let raw_line =
+        match with_timeout(IO_TIMEOUT, read_line_capped(&mut stream, MAX_FRAME_BYTES)).await {
+            None => {
+                let resp = WireResponse::new(
+                    None,
+                    RpcResponse::Error {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "timed out reading request".into(),
+                    },
+                );
+                let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+                return Ok(());
+            }
+            Some(Ok(LineRead::Eof)) => return Ok(()),
+            Some(Ok(LineRead::TooLong)) => {
+                let resp = WireResponse::new(
+                    None,
+                    RpcResponse::Error {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
+                    },
+                );
+                let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+                return Ok(());
+            }
+            Some(Ok(LineRead::Line(line))) => line,
+            Some(Err(e)) => return Err(e).context("read ipc request"),
+        };
 
     // 2. Validate `protocol_version == PROTOCOL_VERSION` BEFORE decoding
     //    `RpcRequest` payload variants.
@@ -1347,8 +1348,12 @@ mod tests {
         // 2. mon_gid = Some(own_gid) -> chown succeeds, mon.sock upgrades to 0660.
         let admin_b = sock_path("perm_gid_admin");
         let mon_b = sock_path("perm_gid_mon");
-        let srv_b =
-            serve(&admin_b, Some((&mon_b, Some(own_gid))), FnHandler(test_handler)).unwrap();
+        let srv_b = serve(
+            &admin_b,
+            Some((&mon_b, Some(own_gid))),
+            FnHandler(test_handler),
+        )
+        .unwrap();
         assert_eq!(mode_bits(&admin_b), 0o600);
         assert_eq!(mode_bits(&mon_b), 0o660);
         assert_eq!(std::fs::metadata(&mon_b).unwrap().gid(), own_gid);
@@ -1549,7 +1554,9 @@ mod tests {
         for _ in 0..MAX_MON_CONNS {
             let p = mon_sock.clone();
             mon_waiters.push(std::thread::spawn(move || {
-                IpcClient::new(&p).events(Some(0), None, Some(15_000)).unwrap()
+                IpcClient::new(&p)
+                    .events(Some(0), None, Some(15_000))
+                    .unwrap()
             }));
         }
         for _ in 0..MAX_MON_CONNS {
@@ -1647,8 +1654,12 @@ mod tests {
     fn connect_read_only_and_request_read_only_fallback() {
         let admin_sock = sock_path("ro_admin");
         let mon_sock = sock_path("ro_mon");
-        let server =
-            serve(&admin_sock, Some((&mon_sock, None)), FnHandler(test_handler)).unwrap();
+        let server = serve(
+            &admin_sock,
+            Some((&mon_sock, None)),
+            FnHandler(test_handler),
+        )
+        .unwrap();
 
         // 1. Both sockets reachable -> chooses admin_sock.
         let client = IpcClient::connect_read_only(&admin_sock, &mon_sock).unwrap();
@@ -1685,10 +1696,8 @@ mod tests {
             struct RestoreDir(PathBuf);
             impl Drop for RestoreDir {
                 fn drop(&mut self) {
-                    let _ = std::fs::set_permissions(
-                        &self.0,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
                     let _ = std::fs::remove_dir_all(&self.0);
                 }
             }

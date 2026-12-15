@@ -22,7 +22,8 @@ use ferraid_proto::status::FailureReason;
 use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
-use super::config::{ConfigManager, MemberRuntime};
+use super::MemberRuntime;
+use super::config::ConfigManager;
 use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
@@ -52,8 +53,6 @@ pub struct StartOptions {
     pub read_only: bool,
     /// Permit starting a `PoolLocality::Foreign` pool without prior import.
     pub allow_foreign: bool,
-    /// Trust `HostConfigStore` over `MemberDisk` on equal-seqno divergence.
-    pub trust_host_config: bool,
     /// Optional pool name or 64-hex GUID hint for host-store-only resolution.
     pub pool_hint: Option<String>,
     /// Override base directory for `PosixHostConfigStore`.
@@ -83,7 +82,6 @@ impl StartOptions {
             allow_degraded: self.allow_degraded,
             read_only: self.read_only,
             allow_foreign: self.allow_foreign,
-            trust_host_config: self.trust_host_config,
             pool_hint: self.pool_hint.clone(),
             host_config_dir: self.host_config_dir.clone(),
             extra_config_mirrors: self.extra_config_mirrors.clone(),
@@ -164,6 +162,7 @@ impl BootWaiter {
 pub(super) struct BootAssembly {
     pub(super) core: Rc<Core>,
     pub(super) config: Rc<ConfigManager>,
+    pub(super) members: BTreeMap<Guid, MemberRuntime>,
     pub(super) boot_ctx: BootContext,
     pub(super) info: AssembledInfo,
     pub(super) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
@@ -218,19 +217,17 @@ pub(super) fn assemble_core(
     let mut meta = assembly.meta.clone();
     let mut seqno = assembly.seqno;
 
-    // Probe external config redundancy before enabling offloaded host-config
-    // execution (once enabled, `PosixHostConfigStore::check_external_redundancy`
-    // avoids synchronous fs probes).
-    let boot_single_config_copy = assembly.meta.metadata_mode == MetadataMode::External
-        && assembly.mirror.host().check_external_redundancy().is_some();
-
-    // Enable offloaded host-config execution on PosixHostConfigStore so runtime
-    // host config reads/writes and secondary mirror fan-out never block the
-    // coordinator event loop.
-    if assembly.mirror.host().is_enabled() {
-        assembly.mirror.host_mut().enable_offload();
+    // Probe external config redundancy once at boot and enable offloaded
+    // host-config execution on PosixHostConfigStore so runtime reads/writes and
+    // secondary mirror fan-out never block the coordinator event loop.
+    if let Some(host) = assembly.mirror.host_mut() {
+        if assembly.meta.metadata_mode == MetadataMode::External {
+            host.seed_boot_mirror_report();
+        }
+        host.enable_offload();
     }
     let mirror = assembly.mirror;
+    let mirror_guids = assembly.mirror_guids;
 
     // ---- Pre-write degraded parity fencing & grown-disk length refreshes ----
     // When starting R/W degraded with an absent parity member, durably mark it
@@ -588,23 +585,18 @@ pub(super) fn assemble_core(
         }
     }
 
-    // Symmetric per-member runtime table (EVERY member: data and parity alike;
-    // fanout holds present Ok non-standin Partition 2 replicas).
+    // Symmetric per-member runtime table owned by CoordState (EVERY member).
     let mut members: BTreeMap<Guid, MemberRuntime> = assembly
         .data
         .iter()
         .chain(assembly.parity.iter())
         .map(|md| {
-            let fanout = (md.member.state == MemberState::Ok && !md.standin)
-                .then(|| md.meta.as_ref().map(|(s, g)| (s.clone(), *g)))
-                .flatten();
             (
                 md.member.guid,
                 MemberRuntime {
                     dev_path: md.path.display().to_string(),
                     meta_path: md.meta_path.clone(),
                     dev_inode: (!md.standin).then(|| md.dev.dev_inode()).flatten(),
-                    fanout,
                     failure_reason: None,
                 },
             )
@@ -675,14 +667,10 @@ pub(super) fn assemble_core(
     let dev_telemetry = Rc::new(RefCell::new(dev_telemetry));
     let config = Rc::new(ConfigManager::new(
         mirror,
+        mirror_guids,
         meta.clone(),
         seqno,
-        members,
-        boot_single_config_copy,
-        assembly.intent_log_dir.clone(),
-        Some(channel.doorbell()),
     ));
-    config.attach_telemetry(Rc::clone(&dev_telemetry));
 
     let checkpoint_bytes = opts
         .rebuild_checkpoint_bytes
@@ -718,6 +706,7 @@ pub(super) fn assemble_core(
     Ok(BootAssembly {
         core,
         config,
+        members,
         boot_ctx,
         info,
         dev_telemetry,

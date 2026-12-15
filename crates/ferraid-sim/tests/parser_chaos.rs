@@ -1359,12 +1359,9 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
 
             let _ = read_best(&d1, &g, Some(&array_guid)).await;
             let _ = read_best(&d2, &g, Some(&array_guid)).await;
-            let _ = ConfigMirror::read_agree(
-                vec![(d1, g), (d2, g)],
-                None::<NoHost>,
-                Some(&array_guid),
-            )
-            .await;
+            let _ =
+                ConfigMirror::read_agree(vec![(d1, g), (d2, g)], None::<NoHost>, Some(&array_guid))
+                    .await;
         });
     }
 }

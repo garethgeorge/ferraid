@@ -583,10 +583,14 @@ pub fn format_event_kind(kind: &EventKind) -> String {
             (None, true) => format!("{} cancelled", op.name()),
             (None, false) => format!("{} completed", op.name()),
         },
-        EventKind::ScrubRepaired { granule } => {
-            format!("scrub repaired parity @ granule {granule}")
+        EventKind::StopPhase { phase, detail } => {
+            if detail.is_empty() {
+                format!("stop phase: {phase:?}")
+            } else {
+                format!("stop phase {phase:?}: {detail}")
+            }
         }
-        EventKind::VerifyMismatch { granule } => format!("verify mismatch @ granule {granule}"),
+        EventKind::StopFailed { error } => format!("stop failed: {error}"),
         EventKind::IdleClearFailed { error } => format!("idle intent clear failed: {error}"),
         EventKind::IntentDegraded { disk, detail } => {
             format!("intent degraded on {disk}: {detail}")
@@ -2019,7 +2023,7 @@ mod tests {
     #[test]
     fn plain_vs_fancy_status_snapshots_and_exit_codes() {
         let info = wrap_info(base_status());
-        let sock = Path::new("/run/ferraid/pools/8f8f/pool.sock");
+        let sock = Path::new("/run/ferraid/pools/8f8f/mon.sock");
 
         let (plain, out_plain) = format_status_styled(&info, sock, RenderStyle::PLAIN);
         assert_eq!(out_plain, StatusOutcome::Healthy);

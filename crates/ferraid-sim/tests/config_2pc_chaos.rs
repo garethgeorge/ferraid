@@ -261,9 +261,8 @@ fn matrix_row_01_clean_steady_state() {
     for d in &p_devs {
         arm_disk_write_trap(d);
     }
-    let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-            .expect("clean steady assemble must issue zero writes");
+    let (assembled, report) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+        .expect("clean steady assemble must issue zero writes");
     for d in &p_devs {
         assert_eq!(d.fault_fires().fatal_eio, 0);
         clear_disk_write_trap(d);
@@ -344,9 +343,8 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
     assert!(host.durable_tentative().is_some());
 
     // All members of meta_1 (p0 & p1) are present and none reached Committed(2).
-    let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-            .expect("Row 2 discard must succeed");
+    let (assembled, report) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+        .expect("Row 2 discard must succeed");
     assert_eq!(report.adopted_seqno, 1);
     assert!(report.tentative_discarded);
     assert!(!report.tentative_rolled_forward);
@@ -414,13 +412,8 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
 
     // p0 vanishes! Survivors {p1, host} boot (seeing only Committed(1)) and commit
     // DIFFERENT doc "branch-B" at seqno 2!
-    let (surv, _) = assemble_host(
-        &mut ex,
-        pairs(&p_devs[1..2]),
-        host.clone(),
-        array_guid,
-    )
-    .expect("survivors assemble");
+    let (surv, _) = assemble_host(&mut ex, pairs(&p_devs[1..2]), host.clone(), array_guid)
+        .expect("survivors assemble");
     assert_eq!(surv.seqno(), 1);
     let s_rc = Rc::new(surv);
     let s_ref = s_rc.clone();
@@ -433,9 +426,8 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
 
     // p0 returns holding Tentative(2, "branch-A") + Committed(1)!
     // Row 3: Committed(2, "branch-B") strictly outranks Tentative(2, "branch-A")!
-    let (rejoined, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-            .expect("Row 3 MUST NOT return Diverged");
+    let (rejoined, report) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+        .expect("Row 3 MUST NOT return Diverged");
     assert_eq!(report.adopted_seqno, 2);
     assert_eq!(rejoined.current().array_name, "branch-B");
     assert_eq!(
@@ -522,8 +514,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
 
     // Assemble adopts Committed(2) and promotes p1 + host.
     let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-            .expect("Row 4 assemble");
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid).expect("Row 4 assemble");
     assert_eq!(report.adopted_seqno, 2);
     assert_eq!(report.repropagated, vec![1]);
     assert!(report.host_repropagated);
@@ -573,14 +564,9 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     host.clear_faults();
 
     // p0 VANISHES! Only {p1, host} assemble.
-    let (assembled, report) = assemble_host(
-        &mut ex,
-        pairs(&p_devs[1..2]),
-        host.clone(),
-        array_guid,
-        false,
-    )
-    .expect("Row 5 roll-forward");
+    let (assembled, report) =
+        assemble_host(&mut ex, pairs(&p_devs[1..2]), host.clone(), array_guid)
+            .expect("Row 5 roll-forward");
     assert_eq!(report.adopted_seqno, 2);
     assert!(report.tentative_rolled_forward);
     assert!(!report.tentative_discarded);
@@ -636,13 +622,9 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
     p_devs[1].clear_faults();
 
     // Only p0 + host are present (p1 is absent!).
-    let (assembled, report) = assemble_host(
-        &mut ex,
-        pairs(&p_devs[0..1]),
-        host.clone(),
-        array_guid,
-    )
-    .expect("Row 6 roll-forward");
+    let (assembled, report) =
+        assemble_host(&mut ex, pairs(&p_devs[0..1]), host.clone(), array_guid)
+            .expect("Row 6 roll-forward");
     assert_eq!(report.adopted_seqno, 2);
     assert!(report.tentative_rolled_forward);
     assert_eq!(assembled.current().array_name, "p1-vanish-roll");
@@ -747,8 +729,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     // OS rolls back to S=1 and commits a colliding edit at seqno 2 ("host-edit")
     // without parity disks attached (e.g. degraded host-only edit after snapshot restore).
     host.restore(&snap_s1);
-    let (host_only, _) =
-        assemble_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap();
+    let (host_only, _) = assemble_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap();
     let h_rc = Rc::new(host_only);
     let h_ref = h_rc.clone();
     drive(&mut ex, async move {
@@ -943,8 +924,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
 
         // Host rolls back to S=1 and independently advances 2_H -> 3_H.
         host.restore(&snap_s1);
-        let mh =
-            Rc::new(read_agree_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap());
+        let mh = Rc::new(read_agree_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap());
         for name in ["2H", "3H"] {
             let r = mh.clone();
             drive(&mut ex, async move {
@@ -979,9 +959,8 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         }
         drop(md);
 
-        let (assembled, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-                .expect("newer MemberDisk must override older forked HostReplica");
+        let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+            .expect("newer MemberDisk must override older forked HostReplica");
         assert_eq!(rep.adopted_seqno, 4);
         assert!(rep.host_repropagated);
         assert_eq!(assembled.current().array_name, "4M");
@@ -1151,11 +1130,8 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             host.power_cut();
 
             // Scenario A: Full-set reboot must adopt cleanly (either seqno 1 or 2).
-            let (assembled, rep) =
-                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-                    .unwrap_or_else(|e| {
-                        panic!("P={n_parity} cut={cut}: full assemble failed: {e}")
-                    });
+            let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+                .unwrap_or_else(|e| panic!("P={n_parity} cut={cut}: full assemble failed: {e}"));
 
             match rep.adopted_seqno {
                 1 => {
@@ -1232,15 +1208,10 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             host.power_cut();
 
             // p0 vanishes; surviving replicas {p1.., host} boot and commit a new edit!
-            let (surv, _) = assemble_host(
-                &mut ex,
-                pairs(&p_devs[1..]),
-                host.clone(),
-                array_guid,
-            )
-            .unwrap_or_else(|e| {
-                panic!("P={n_parity} vanish cut={cut}: survivor assemble failed: {e}")
-            });
+            let (surv, _) = assemble_host(&mut ex, pairs(&p_devs[1..]), host.clone(), array_guid)
+                .unwrap_or_else(|e| {
+                    panic!("P={n_parity} vanish cut={cut}: survivor assemble failed: {e}")
+                });
             let s_rc = Rc::new(surv);
             let sr = s_rc.clone();
             let post_seq = drive(&mut ex, async move {
@@ -1253,11 +1224,10 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             drop(s_rc);
 
             // p0 returns! Reassembling ALL replicas MUST succeed cleanly!
-            let (rejoined, rep) =
-                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-                    .unwrap_or_else(|e| {
-                        panic!("P={n_parity} vanish cut={cut}: returning p0 hit error: {e}")
-                    });
+            let (rejoined, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+                .unwrap_or_else(|e| {
+                    panic!("P={n_parity} vanish cut={cut}: returning p0 hit error: {e}")
+                });
             assert_eq!(rep.adopted_seqno, post_seq);
             assert_eq!(
                 rejoined.current().array_name,
@@ -1891,9 +1861,8 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
 
     // Full reload with ALL disks (`p0` at Committed(2), `p1` at Committed(1)+Tentative(2),
     // `p2` & `host` at Committed(4)) MUST succeed with ZERO `LineageDiverged`!
-    let (reloaded, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-            .expect("full reload after Phase-2 partial failure + dropped-disk retries");
+    let (reloaded, report) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+        .expect("full reload after Phase-2 partial failure + dropped-disk retries");
     assert_eq!(report.adopted_seqno, 4);
     assert_eq!(report.repropagated, vec![0, 1]);
     assert!(!report.host_repropagated);
@@ -1970,9 +1939,8 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         assert_eq!(seq3, 3);
         drop(m_rc);
 
-        let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-                .expect("full reload after p0 Phase-2 fail");
+        let (reloaded, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+            .expect("full reload after p0 Phase-2 fail");
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(rep.repropagated, vec![0]);
         assert_eq!(reloaded.current().array_name, "first-disk-p2-fail");
@@ -2099,9 +2067,8 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         assert_eq!(seq3, 3);
         drop(m_rc);
 
-        let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
-                .expect("full reload after host.commit() Phase-2 fail");
+        let (reloaded, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+            .expect("full reload after host.commit() Phase-2 fail");
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(rep.repropagated, vec![0]);
         assert_eq!(reloaded.current().array_name, "host-commit-fail-v2");

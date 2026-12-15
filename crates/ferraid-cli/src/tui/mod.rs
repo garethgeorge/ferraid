@@ -98,7 +98,8 @@ fn advance_event_cursor(
 
 fn spawn_poller_thread(
     pool_idx: usize,
-    sock: PathBuf,
+    admin_sock: PathBuf,
+    mon_sock: PathBuf,
     interval_ms: u64,
     tx: mpsc::Sender<PollMsg>,
     stop: Arc<AtomicBool>,
@@ -106,10 +107,20 @@ fn spawn_poller_thread(
     let _ = std::thread::Builder::new()
         .name(format!("ferraid-tui-poll-{pool_idx}"))
         .spawn(move || {
-            let client = IpcClient::new(sock);
             let mut cursor: Option<u64> = None;
             let mut last_boot_id: Option<u64> = None;
             while !stop.load(Ordering::Acquire) {
+                let Ok(client) = IpcClient::connect_read_only(&admin_sock, &mon_sock) else {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
+                        return;
+                    }
+                    // Wait briefly before reconnecting (handles UBLK_F_USER_RECOVERY restarts).
+                    sleep_interruptible(&stop, Duration::from_millis(500));
+                    continue;
+                };
                 match client.call(&RpcRequest::Status) {
                     Ok(RpcResponse::Status(info)) => {
                         advance_status_boot_id(info.boot_id, &mut last_boot_id, &mut cursor);
@@ -191,22 +202,22 @@ fn execute_tui_action(state: &mut AppState, action: TuiAction) {
     let (pool_idx, sock, req, label) = match action {
         TuiAction::JobControl {
             pool_idx,
-            pool_sock,
+            admin_sock,
             op,
             action,
         } => (
             pool_idx,
-            pool_sock,
+            admin_sock,
             RpcRequest::JobControl { op, action },
             format!("{action:?} {}", op.name()),
         ),
         TuiAction::Scrub {
             pool_idx,
-            pool_sock,
+            admin_sock,
             verify_only,
         } => (
             pool_idx,
-            pool_sock,
+            admin_sock,
             RpcRequest::Scrub { verify_only },
             if verify_only {
                 "verify".into()
@@ -235,6 +246,15 @@ fn execute_tui_action(state: &mut AppState, action: TuiAction) {
         Ok(other) => {
             state.footer_notice = Some(format!("{label}: unexpected reply {other:?}"));
         }
+        Err(e)
+            if e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::PermissionDenied)
+            }) =>
+        {
+            state.mark_pool_read_only(pool_idx);
+        }
         Err(e) => {
             state.footer_notice = Some(format!("{label} failed: {e:#}"));
         }
@@ -253,7 +273,14 @@ pub fn run_tui(
     let interval_ms = interval_ms.clamp(1_000, 60_000);
     let sessions: Vec<PoolSession> = pools
         .iter()
-        .map(|p| PoolSession::new(p.pool_name.clone(), p.pool_guid, p.pool_sock.clone()))
+        .map(|p| {
+            PoolSession::new(
+                p.pool_name.clone(),
+                p.pool_guid,
+                p.admin_sock.clone(),
+                p.mon_sock.clone(),
+            )
+        })
         .collect();
     let mut state = AppState::new(sessions, initial_pool, interval_ms).with_color(use_color);
 
@@ -262,7 +289,8 @@ pub fn run_tui(
     for (idx, p) in pools.iter().enumerate() {
         spawn_poller_thread(
             idx,
-            p.pool_sock.clone(),
+            p.admin_sock.clone(),
+            p.mon_sock.clone(),
             interval_ms,
             tx.clone(),
             Arc::clone(&stop),
@@ -529,12 +557,14 @@ mod tests {
         let s1 = PoolSession::new(
             "tank".into(),
             Guid([0x8f; 32]),
-            PathBuf::from("/tmp/a.sock"),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
         );
         let s2 = PoolSession::new(
             "backup".into(),
             Guid([0x3c; 32]),
-            PathBuf::from("/tmp/b.sock"),
+            PathBuf::from("/tmp/b.admin.sock"),
+            PathBuf::from("/tmp/b.mon.sock"),
         );
         let mut state = AppState::new(vec![s1, s2], 0, 500);
         assert_eq!(state.interval_ms, 1_000, "interval_ms floor must be 1000ms");
@@ -667,7 +697,8 @@ mod tests {
         let s1 = PoolSession::new(
             "tank".into(),
             Guid([0x8f; 32]),
-            PathBuf::from("/tmp/a.sock"),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
         );
         let mut state = AppState::new(vec![s1], 0, 500);
         state.apply_status(0, sample_snapshot("tank", 1, true));
@@ -794,7 +825,8 @@ mod tests {
         let s1 = PoolSession::new(
             "tank".into(),
             Guid([0x8f; 32]),
-            PathBuf::from("/tmp/a.sock"),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
         );
         let mut state = AppState::new(vec![s1], 0, 120_000).with_color(false);
         assert_eq!(state.interval_ms, 60_000);

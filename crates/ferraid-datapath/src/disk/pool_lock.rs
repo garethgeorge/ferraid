@@ -2,24 +2,23 @@
 //! schemas (`meta.json`, `ublk.json`), and stable `/dev/disk/by-ferraid`
 //! symlink management.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use ferraid_core::array::ExternalIntentErrorPolicy;
+use ferraid_core::disk::ExternalIntentErrorPolicy;
 use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
 
-use crate::disk::device::enumerate_child_partitions;
-#[cfg(test)]
-use crate::disk::device::enumerate_child_partitions_in;
+use crate::disk::fs_atomic::{
+    ensure_dir_mode, fsync_dir, mon_group_gid, read_json_opt, remove_file_synced, write_json_atomic,
+};
 
 /// Process-local lock serializing atomic read-modify-write updates to
 /// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
@@ -37,8 +36,10 @@ pub const FERRAID_RUN_DIR_ENV: &str = "FERRAID_RUN_DIR";
 
 /// Subdirectory under `<run_dir>` containing per-pool runtime directories.
 pub const POOLS_SUBDIR: &str = "pools";
-/// Per-pool control socket filename.
-pub const POOL_SOCK_FILENAME: &str = "pool.sock";
+/// Per-pool root-only control socket filename.
+pub const ADMIN_SOCK_FILENAME: &str = "admin.sock";
+/// Per-pool unprivileged read-only monitor socket filename.
+pub const MON_SOCK_FILENAME: &str = "mon.sock";
 /// Per-pool exclusive `flock` filename.
 pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 /// Per-pool atomic runtime metadata filename.
@@ -52,6 +53,7 @@ pub const START_OPTS_JSON_FILENAME: &str = "start_opts.json";
 pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 1;
 
 const RUN_DIR_MODE: u32 = 0o755;
+const POOL_DIR_MON_MODE: u32 = 0o750;
 const POOL_LOCK_MODE: u32 = 0o600;
 const META_JSON_MODE: u32 = 0o644;
 const UBLK_JSON_MODE: u32 = 0o600;
@@ -124,9 +126,23 @@ pub fn pool_run_dir(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pools_run_dir(run_dir).join(pool_guid.to_hex())
 }
 
-/// `<run_dir>/pools/<pool_guid_hex>/pool.sock`
-pub fn pool_sock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
-    pool_run_dir(run_dir, pool_guid).join(POOL_SOCK_FILENAME)
+/// `<run_dir>/pools/<pool_guid_hex>/admin.sock`
+pub fn admin_sock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(ADMIN_SOCK_FILENAME)
+}
+
+/// `<run_dir>/pools/<pool_guid_hex>/mon.sock`
+pub fn mon_sock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
+    pool_run_dir(run_dir, pool_guid).join(MON_SOCK_FILENAME)
+}
+
+/// Ensure `<run_dir>`, `<run_dir>/pools` (`0755`), and `<run_dir>/pools/<guid>`
+/// (`0750 root:ferraid-mon` when `ferraid-mon` exists and `chgrp` succeeds,
+/// otherwise `0755`) exist and return the per-pool directory path.
+pub fn ensure_pool_run_dir(run_dir: &Path, pool_guid: Guid) -> Result<PathBuf> {
+    let dir = pool_run_dir(run_dir, pool_guid);
+    ensure_pool_dir_at(&dir)?;
+    Ok(dir)
 }
 
 /// `<run_dir>/pools/<pool_guid_hex>/pool.lock`
@@ -147,15 +163,6 @@ pub fn ublk_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
 /// `<run_dir>/pools/<pool_guid_hex>/start_opts.json`
 pub fn start_opts_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(START_OPTS_JSON_FILENAME)
-}
-
-/// Legacy conventional socket paths (checked alongside `<run_dir>/pools/*/pool.sock`
-/// in `ferraid_control::admin::pool_admin::pool_daemon_running_in`).
-pub fn candidate_sockets(pool: &str) -> [PathBuf; 2] {
-    [
-        PathBuf::from(format!("/run/ferraid/{pool}.sock")),
-        PathBuf::from(format!("/tmp/ferraid-{pool}.sock")),
-    ]
 }
 
 // ---- Atomic runtime metadata & ublk recovery schemas ---------------------
@@ -192,82 +199,38 @@ pub struct UblkRecoveryTable {
     pub devices: Vec<UblkDeviceEntry>,
 }
 
-/// Atomically write `meta.json` (`0644`) via
-/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// Atomically write `meta.json` (`0644`).
 pub fn write_runtime_meta(path: &Path, meta: &RuntimeMeta) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(meta).context("serialize RuntimeMeta")?;
-    bytes.push(b'\n');
-    atomic_write_file(path, &bytes, META_JSON_MODE)
+    ensure_runtime_parent_for_file(path)?;
+    write_json_atomic(path, meta, META_JSON_MODE)
         .with_context(|| format!("write runtime meta {}", path.display()))
 }
 
 /// Read `meta.json`. Returns `Ok(None)` if the file does not exist.
 pub fn read_runtime_meta(path: &Path) -> Result<Option<RuntimeMeta>> {
-    let data = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    let meta = serde_json::from_slice(&data)
-        .with_context(|| format!("parse RuntimeMeta JSON {}", path.display()))?;
-    Ok(Some(meta))
+    read_json_opt(path)
 }
 
 /// Remove `meta.json` if present and fsync its parent directory.
 pub fn remove_runtime_meta(path: &Path) -> Result<()> {
-    remove_file_and_fsync_parent(path)
+    remove_file_synced(path).map(|_| ())
 }
 
-/// Atomically write `ublk.json` (`0600`) via
-/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// Atomically write `ublk.json` (`0600`).
 pub fn write_ublk_table(path: &Path, table: &UblkRecoveryTable) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(table).context("serialize UblkRecoveryTable")?;
-    bytes.push(b'\n');
-    atomic_write_file(path, &bytes, UBLK_JSON_MODE)
+    ensure_runtime_parent_for_file(path)?;
+    write_json_atomic(path, table, UBLK_JSON_MODE)
         .with_context(|| format!("write ublk table {}", path.display()))
 }
 
 /// Read `ublk.json`. Returns `Ok(None)` if the file does not exist.
 pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
-    let data = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    let table = serde_json::from_slice(&data)
-        .with_context(|| format!("parse UblkRecoveryTable JSON {}", path.display()))?;
-    Ok(Some(table))
+    read_json_opt(path)
 }
 
 /// Remove `ublk.json` if present and fsync its parent directory.
 pub fn remove_ublk_table(path: &Path) -> Result<()> {
-    remove_file_and_fsync_parent(path)
-}
-
-/// Serialized external write-intent error policy stored in `start_opts.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BootIntentErrorPolicy {
-    DegradeLog,
-    FailWrites,
-}
-
-impl From<BootIntentErrorPolicy> for ExternalIntentErrorPolicy {
-    fn from(p: BootIntentErrorPolicy) -> Self {
-        match p {
-            BootIntentErrorPolicy::DegradeLog => ExternalIntentErrorPolicy::DegradeIntent,
-            BootIntentErrorPolicy::FailWrites => ExternalIntentErrorPolicy::FailClosed,
-        }
-    }
-}
-
-impl From<ExternalIntentErrorPolicy> for BootIntentErrorPolicy {
-    fn from(p: ExternalIntentErrorPolicy) -> Self {
-        match p {
-            ExternalIntentErrorPolicy::DegradeIntent => BootIntentErrorPolicy::DegradeLog,
-            ExternalIntentErrorPolicy::FailClosed => BootIntentErrorPolicy::FailWrites,
-        }
-    }
+    remove_file_synced(path).map(|_| ())
 }
 
 /// One-shot boot start hints written to
@@ -287,7 +250,7 @@ pub struct BootStartHints {
     #[serde(default)]
     pub intent_log_dir: Option<PathBuf>,
     #[serde(default)]
-    pub intent_error_policy: Option<BootIntentErrorPolicy>,
+    pub intent_error_policy: Option<ExternalIntentErrorPolicy>,
     #[serde(default)]
     pub config_backups: Vec<PathBuf>,
     #[serde(default)]
@@ -311,32 +274,26 @@ impl BootStartHints {
     }
 }
 
-/// Atomically write `start_opts.json` (`0600`) via
-/// `write(.tmp.<pid>.<seq>) -> fchmod -> sync_data -> rename -> fsync(dir)`.
+/// Atomically write `start_opts.json` (`0600`).
 pub fn write_boot_start_hints(path: &Path, hints: &BootStartHints) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(hints).context("serialize BootStartHints")?;
-    bytes.push(b'\n');
-    atomic_write_file(path, &bytes, START_OPTS_JSON_MODE)
+    ensure_runtime_parent_for_file(path)?;
+    write_json_atomic(path, hints, START_OPTS_JSON_MODE)
         .with_context(|| format!("write boot start hints {}", path.display()))
 }
 
 /// Remove `start_opts.json` if present and fsync its parent directory.
 pub fn remove_boot_start_hints(path: &Path) -> Result<()> {
-    remove_file_and_fsync_parent(path)
+    remove_file_synced(path).map(|_| ())
 }
 
 /// Atomically consume (read + unlink) `start_opts.json` if present.
 /// Returns `Ok(None)` when the file does not exist.
 pub fn consume_boot_start_hints(path: &Path) -> Result<Option<BootStartHints>> {
-    let data = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    remove_file_and_fsync_parent(path)?;
-    let hints = serde_json::from_slice(&data)
-        .with_context(|| format!("parse BootStartHints JSON {}", path.display()))?;
-    Ok(Some(hints))
+    let hints: Option<BootStartHints> = read_json_opt(path)?;
+    if hints.is_some() {
+        remove_file_synced(path)?;
+    }
+    Ok(hints)
 }
 
 /// Scan `<run_dir>/pools/*/meta.json` and return every valid
@@ -380,10 +337,10 @@ pub fn scan_runtime_pools(run_dir: &Path) -> Result<Vec<(PathBuf, RuntimeMeta)>>
     Ok(out)
 }
 
-// ---- Deadlock-free PoolLockGuard -----------------------------------------
+// ---- PoolLockGuard ---------------------------------------------------------
 
 /// Structured error returned when `flock(LOCK_EX | LOCK_NB)` encounters
-/// contention on `pool.lock` or a member device fd.
+/// contention on `pool.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolLockedError {
     pub path: PathBuf,
@@ -395,311 +352,90 @@ impl fmt::Display for PoolLockedError {
         match self.holder_pid {
             Some(pid) => write!(
                 f,
-                "pool or device is already locked: {} (held by pid {pid})",
+                "pool is already locked: {} (held by pid {pid})",
                 self.path.display()
             ),
-            None => write!(
-                f,
-                "pool or device is already locked: {}",
-                self.path.display()
-            ),
+            None => write!(f, "pool is already locked: {}", self.path.display()),
         }
     }
 }
 
 impl std::error::Error for PoolLockedError {}
 
-/// Kernel device identity captured via `fstat(2)` / `stat(2)` for a member
-/// device or backing file, used to verify post-open identity across the
-/// `PoolLockGuard` -> `UringDev::open` `flock` handoff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemberDevIdentity {
-    pub is_block: bool,
-    pub st_rdev: u64,
-    pub st_dev: u64,
-    pub st_ino: u64,
-}
-
-impl MemberDevIdentity {
-    /// True when `self` and `other` refer to the same underlying block device
-    /// (`st_rdev`) or regular file (`(st_dev, st_ino)`).
-    pub fn same_target(&self, other: &Self) -> bool {
-        if self.is_block || other.is_block {
-            self.is_block && other.is_block && self.st_rdev == other.st_rdev
-        } else {
-            self.st_dev == other.st_dev && self.st_ino == other.st_ino
-        }
-    }
-}
-
-/// Inspect the current underlying [`MemberDevIdentity`] of `path` by opening
-/// it read-only and calling `fstat(2)`.
-pub fn stat_dev_identity(path: &Path) -> io::Result<MemberDevIdentity> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(path)?;
-    let st = fstat_fd(file.as_raw_fd())?;
-    Ok(MemberDevIdentity {
-        is_block: (st.st_mode & libc::S_IFMT) == libc::S_IFBLK,
-        st_rdev: st.st_rdev as u64,
-        st_dev: st.st_dev as u64,
-        st_ino: st.st_ino as u64,
-    })
-}
-
-struct PendingMemberLock {
-    path: PathBuf,
-    file: File,
-    identity: MemberDevIdentity,
-}
-
-impl PendingMemberLock {
-    fn sort_key(&self) -> (bool, u64, u64, u64) {
-        (
-            self.identity.is_block,
-            self.identity.st_rdev,
-            self.identity.st_dev,
-            self.identity.st_ino,
-        )
-    }
-
-    fn same_target(&self, other: &Self) -> bool {
-        self.identity.same_target(&other.identity)
-    }
-}
-
-/// RAII guard holding exclusive non-blocking kernel `flock(2)` locks on
-/// `pool.lock` (optional) and every target member device in deadlock-free
-/// ascending `(is_block, st_rdev, st_dev, st_ino)` order.
+/// RAII guard holding an exclusive non-blocking kernel `flock(2)` lock on
+/// `pool.lock`.
 ///
-/// Dropping the guard closes all file descriptors and atomically releases all
-/// kernel locks.
+/// Dropping the guard closes the file descriptor and atomically releases the
+/// kernel lock. Backing member devices hold their own long-lived exclusive
+/// `flock`s inside `UringDev::open`.
 #[derive(Debug)]
 pub struct PoolLockGuard {
-    pool_lock_path: Option<PathBuf>,
-    _pool_lock: Option<File>,
-    member_paths: Vec<PathBuf>,
-    member_identities: Vec<(PathBuf, MemberDevIdentity)>,
-    _member_locks: Vec<File>,
+    pool_lock_path: PathBuf,
+    _pool_lock: File,
 }
 
 impl PoolLockGuard {
-    /// Acquire `pool.lock` (when `Some`) followed by exclusive `flock` on every
-    /// unique underlying target in `member_paths` — plus any kernel child
-    /// partitions of whole-disk block devices discovered under
-    /// `/sys/dev/block/<maj>:<min>/` — in strictly ascending
-    /// `(is_block, st_rdev, st_dev, st_ino)` order.
+    /// Ensure the parent runtime directory exists and acquire an exclusive
+    /// non-blocking `flock(2)` on `pool_lock_path`.
     ///
-    /// Locking a partition (e.g. `/dev/loopNp1`) locks only that partition so
-    /// independent pools on sibling partitions do not collide; locking a whole
-    /// disk (e.g. `/dev/loopN`) locks both the whole disk and all its child
-    /// partitions, colliding cleanly (`EWOULDBLOCK`) with any worker holding a
-    /// child partition.
-    ///
-    /// If any lock fails with `EWOULDBLOCK`, all previously acquired fds are
-    /// dropped immediately before returning [`PoolLockedError`].
-    pub fn acquire(pool_lock_path: Option<&Path>, member_paths: &[PathBuf]) -> Result<Self> {
-        Self::acquire_with_child_resolver(pool_lock_path, member_paths, |_path, st, is_block| {
-            if is_block {
-                let maj = libc::major(st.st_rdev);
-                let min = libc::minor(st.st_rdev);
-                enumerate_child_partitions(maj, min)
-            } else {
-                Vec::new()
-            }
-        })
-    }
+    /// Returns [`PoolLockedError`] (enriched with `meta.json`'s `pid` when
+    /// available) on `EWOULDBLOCK`.
+    pub fn acquire(pool_lock_path: &Path) -> Result<Self> {
+        ensure_runtime_parent_for_file(pool_lock_path)?;
 
-    fn acquire_with_child_resolver(
-        pool_lock_path: Option<&Path>,
-        member_paths: &[PathBuf],
-        mut resolve_children: impl FnMut(&Path, &libc::stat, bool) -> Vec<PathBuf>,
-    ) -> Result<Self> {
-        let mut acquired_pool_lock: Option<File> = None;
-        let acquired_pool_lock_path = pool_lock_path.map(Path::to_path_buf);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(POOL_LOCK_MODE)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(pool_lock_path)
+            .with_context(|| format!("open pool lock {}", pool_lock_path.display()))?;
 
-        // 1. Acquire `pool.lock` first (when requested).
-        if let Some(lock_path) = pool_lock_path {
-            if let Some(parent) = lock_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                ensure_dir_mode(parent, RUN_DIR_MODE)
-                    .with_context(|| format!("create pool lock parent {}", parent.display()))?;
-            }
-            let lock_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(POOL_LOCK_MODE)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(lock_path)
-                .with_context(|| format!("open pool lock {}", lock_path.display()))?;
-
-            match try_flock_ex_nb(&lock_file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let holder_pid = lock_path
-                        .parent()
-                        .map(|dir| dir.join(META_JSON_FILENAME))
-                        .and_then(|meta_path| read_runtime_meta(&meta_path).ok().flatten())
-                        .map(|meta| meta.pid);
-                    return Err(PoolLockedError {
-                        path: lock_path.to_path_buf(),
-                        holder_pid,
-                    }
-                    .into());
+        match try_flock_ex_nb(&lock_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let holder_pid = pool_lock_path
+                    .parent()
+                    .map(|dir| dir.join(META_JSON_FILENAME))
+                    .and_then(|meta_path| read_runtime_meta(&meta_path).ok().flatten())
+                    .map(|meta| meta.pid);
+                return Err(PoolLockedError {
+                    path: pool_lock_path.to_path_buf(),
+                    holder_pid,
                 }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("flock(LOCK_EX) {}", lock_path.display()));
-                }
+                .into());
             }
-
-            // Enforce 0600 only after we own the exclusive lock.
-            fchmod_fd(lock_file.as_raw_fd(), POOL_LOCK_MODE)
-                .with_context(|| format!("fchmod {}", lock_path.display()))?;
-            acquired_pool_lock = Some(lock_file);
-        }
-
-        // 2. Open each member target (and child partitions of whole block
-        //    devices) read-only, inspect fstat, deduplicate, and sort.
-        let mut pending: Vec<PendingMemberLock> = Vec::with_capacity(member_paths.len());
-        for path in member_paths {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(path)
-                .with_context(|| format!("open member device for lock {}", path.display()))?;
-            let st =
-                fstat_fd(file.as_raw_fd()).with_context(|| format!("fstat {}", path.display()))?;
-            let is_block = (st.st_mode & libc::S_IFMT) == libc::S_IFBLK;
-            let child_paths = resolve_children(path, &st, is_block);
-            pending.push(PendingMemberLock {
-                path: path.clone(),
-                file,
-                identity: MemberDevIdentity {
-                    is_block,
-                    st_rdev: st.st_rdev as u64,
-                    st_dev: st.st_dev as u64,
-                    st_ino: st.st_ino as u64,
-                },
-            });
-            for child_path in child_paths {
-                let child_file = match OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_CLOEXEC)
-                    .open(&child_path)
-                {
-                    Ok(f) => f,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::NotFound
-                            || e.raw_os_error() == Some(libc::ENXIO) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("open child partition for lock {}", child_path.display())
-                        });
-                    }
-                };
-                let child_st = fstat_fd(child_file.as_raw_fd())
-                    .with_context(|| format!("fstat {}", child_path.display()))?;
-                let child_is_block = (child_st.st_mode & libc::S_IFMT) == libc::S_IFBLK;
-                pending.push(PendingMemberLock {
-                    path: child_path,
-                    file: child_file,
-                    identity: MemberDevIdentity {
-                        is_block: child_is_block,
-                        st_rdev: child_st.st_rdev as u64,
-                        st_dev: child_st.st_dev as u64,
-                        st_ino: child_st.st_ino as u64,
-                    },
-                });
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("flock(LOCK_EX) {}", pool_lock_path.display()));
             }
         }
 
-        pending.sort_by_key(PendingMemberLock::sort_key);
-        pending.dedup_by(|b, a| a.same_target(b));
-
-        // 3. Acquire member locks in strictly ascending order; drop all on any contention.
-        let mut locked_paths = Vec::with_capacity(pending.len());
-        let mut locked_identities = Vec::with_capacity(pending.len());
-        let mut locked_files = Vec::with_capacity(pending.len());
-        for entry in pending {
-            match try_flock_ex_nb(&entry.file) {
-                Ok(()) => {
-                    locked_identities.push((entry.path.clone(), entry.identity));
-                    locked_paths.push(entry.path);
-                    locked_files.push(entry.file);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // Explicit drop releases all already-held locks immediately.
-                    drop(locked_files);
-                    drop(acquired_pool_lock);
-                    return Err(PoolLockedError {
-                        path: entry.path,
-                        holder_pid: None,
-                    }
-                    .into());
-                }
-                Err(e) => {
-                    drop(locked_files);
-                    drop(acquired_pool_lock);
-                    return Err(e)
-                        .with_context(|| format!("flock(LOCK_EX) {}", entry.path.display()));
-                }
-            }
-        }
+        // Enforce 0600 only after we own the exclusive lock.
+        lock_file
+            .set_permissions(Permissions::from_mode(POOL_LOCK_MODE))
+            .with_context(|| format!("chmod 0600 {}", pool_lock_path.display()))?;
 
         Ok(Self {
-            pool_lock_path: acquired_pool_lock_path,
-            _pool_lock: acquired_pool_lock,
-            member_paths: locked_paths,
-            member_identities: locked_identities,
-            _member_locks: locked_files,
+            pool_lock_path: pool_lock_path.to_path_buf(),
+            _pool_lock: lock_file,
         })
     }
 
-    /// Explicitly release all held locks.
+    /// Explicitly release the held `pool.lock` fd.
     pub fn release(self) {
         drop(self);
     }
 
-    /// Path to `pool.lock` if one was acquired by this guard.
-    pub fn pool_lock_path(&self) -> Option<&Path> {
-        self.pool_lock_path.as_deref()
-    }
-
-    /// Deduplicated member paths currently locked, in acquisition order.
-    pub fn locked_member_paths(&self) -> &[PathBuf] {
-        &self.member_paths
-    }
-
-    /// Deduplicated `(path, fstat identity)` pairs captured on the locked fds.
-    pub fn locked_member_identities(&self) -> &[(PathBuf, MemberDevIdentity)] {
-        &self.member_identities
-    }
-
-    /// Number of unique member targets locked by this guard.
-    pub fn locked_member_count(&self) -> usize {
-        self._member_locks.len()
+    /// Path to `pool.lock` held by this guard.
+    pub fn pool_lock_path(&self) -> &Path {
+        &self.pool_lock_path
     }
 }
 
 fn try_flock_ex_nb(file: &File) -> io::Result<()> {
     ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
-}
-
-fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // Safety: `fd` is open and `st` is valid for writes.
-    let rc = unsafe { libc::fstat(fd, &mut st) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(st)
 }
 
 // ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------
@@ -841,15 +577,64 @@ pub fn remove_pool_symlinks(base_dir: &Path, pool_name: &str) -> Result<()> {
     }
 }
 
-// ---- Low-level POSIX atomic file & directory helpers ---------------------
+// ---- Per-pool runtime directory permission helper ------------------------
 
-fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
-    let existed = dir.exists();
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+fn best_effort_fsync_dir(dir: &Path) {
+    let _ = fsync_dir(dir);
+}
+
+fn ensure_runtime_parent_for_file(file_path: &Path) -> Result<()> {
+    let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == OsStr::new(POOLS_SUBDIR))
+    {
+        ensure_pool_dir_at(parent)
+    } else {
+        ensure_dir_mode(parent, RUN_DIR_MODE)
+            .with_context(|| format!("create parent dir {}", parent.display()))
+    }
+}
+
+fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
+    if let Some(pools_dir) = pool_dir.parent()
+        && !pools_dir.as_os_str().is_empty()
+    {
+        if let Some(run_dir) = pools_dir.parent()
+            && !run_dir.as_os_str().is_empty()
+            && run_dir != Path::new("/tmp")
+            && run_dir != Path::new("/")
+        {
+            ensure_dir_mode(run_dir, RUN_DIR_MODE)?;
+        }
+        ensure_dir_mode(pools_dir, RUN_DIR_MODE)?;
+    }
+
+    let existed = pool_dir.exists();
+    fs::create_dir_all(pool_dir).with_context(|| format!("create dir {}", pool_dir.display()))?;
+    let gid_applied = mon_group_gid().is_some_and(|gid| match chown(pool_dir, None, Some(gid)) {
+        Ok(()) => true,
+        Err(e) => {
+            log::debug!(
+                "best-effort chgrp {} to gid {gid} failed: {e}",
+                pool_dir.display()
+            );
+            false
+        }
+    });
+    let mode = if gid_applied {
+        POOL_DIR_MON_MODE
+    } else {
+        RUN_DIR_MODE
+    };
+    fs::set_permissions(pool_dir, Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {:04o} dir {}", mode, pool_dir.display()))?;
     if !existed {
-        best_effort_fsync_dir(dir);
-        if let Some(parent) = dir.parent()
+        best_effort_fsync_dir(pool_dir);
+        if let Some(parent) = pool_dir.parent()
             && !parent.as_os_str().is_empty()
         {
             best_effort_fsync_dir(parent);
@@ -858,89 +643,12 @@ fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn fchmod_fd(fd: libc::c_int, mode: u32) -> io::Result<()> {
-    // Safety: `fd` is a valid open file descriptor.
-    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
-    f.sync_all()
-}
-
-fn best_effort_fsync_dir(dir: &Path) {
-    let _ = fsync_dir(dir);
-}
-
-fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("path has no parent directory: {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid filename: {}", path.display()))?;
-
-    ensure_dir_mode(parent, RUN_DIR_MODE)
-        .with_context(|| format!("create parent dir {}", parent.display()))?;
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&tmp_path)?;
-        // Explicit fchmod overrides any restrictive process umask.
-        fchmod_fd(file.as_raw_fd(), mode)?;
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("write temp file {}", tmp_path.display()));
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e)
-            .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
-    }
-
-    fsync_dir(parent).with_context(|| format!("fsync dir {}", parent.display()))?;
-    Ok(())
-}
-
-fn remove_file_and_fsync_parent(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                best_effort_fsync_dir(parent);
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::fs_atomic::atomic_write;
     use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1058,8 +766,12 @@ mod tests {
             PathBuf::from(format!("/run/ferraid/pools/{hex}"))
         );
         assert_eq!(
-            pool_sock_path(run, g),
-            PathBuf::from(format!("/run/ferraid/pools/{hex}/pool.sock"))
+            admin_sock_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/admin.sock"))
+        );
+        assert_eq!(
+            mon_sock_path(run, g),
+            PathBuf::from(format!("/run/ferraid/pools/{hex}/mon.sock"))
         );
         assert_eq!(
             pool_lock_path(run, g),
@@ -1164,22 +876,11 @@ mod tests {
     }
 
     #[test]
-    fn pool_lock_guard_contention_holder_pid_dedup_and_rollback_on_failure() {
+    fn pool_lock_guard_contention_holder_pid_and_release() {
         let tmp = TmpDir::new("locks");
         let g = test_guid(7);
         let lock_path = pool_lock_path(&tmp.path, g);
         let meta_path = meta_json_path(&tmp.path, g);
-
-        let d0 = tmp.path.join("d0.img");
-        let d1 = tmp.path.join("d1.img");
-        let d2 = tmp.path.join("d2.img");
-        fs::write(&d0, b"disk0").unwrap();
-        fs::write(&d1, b"disk1").unwrap();
-        fs::write(&d2, b"disk2").unwrap();
-
-        // Symlink alias to d0 must deduplicate cleanly without self-deadlocking.
-        let d0_alias = tmp.path.join("d0_alias.img");
-        symlink(&d0, &d0_alias).unwrap();
 
         // Write sibling meta.json to test best-effort holder_pid lookup on pool.lock contention.
         write_runtime_meta(
@@ -1195,73 +896,28 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Acquire lock on pool.lock + d2, d0, d0_alias (duplicate alias + unsorted order).
-        let guard = PoolLockGuard::acquire(
-            Some(&lock_path),
-            &[d2.clone(), d0.clone(), d0_alias.clone()],
-        )
-        .expect("initial lock acquisition");
-        assert_eq!(guard.locked_member_count(), 2);
-        assert_eq!(guard.pool_lock_path(), Some(lock_path.as_path()));
+        // 1. Acquire lock on pool.lock cleanly and verify mode 0600 + dir permissions.
+        let guard = PoolLockGuard::acquire(&lock_path).expect("initial lock acquisition");
+        assert_eq!(guard.pool_lock_path(), lock_path.as_path());
         let mode_lock = fs::metadata(&lock_path).unwrap().mode() & 0o777;
         assert_eq!(mode_lock, 0o600);
+        let run_mode = fs::metadata(&tmp.path).unwrap().mode() & 0o777;
+        let pools_mode = fs::metadata(pools_run_dir(&tmp.path)).unwrap().mode() & 0o777;
+        assert_eq!(run_mode, RUN_DIR_MODE);
+        assert_eq!(pools_mode, RUN_DIR_MODE);
 
         // 2. Second contender on pool.lock fails with PoolLockedError and holder_pid = Some(4242).
-        let err = PoolLockGuard::acquire(Some(&lock_path), std::slice::from_ref(&d1)).unwrap_err();
+        let err = PoolLockGuard::acquire(&lock_path).unwrap_err();
         let locked = err
             .downcast_ref::<PoolLockedError>()
             .expect("expected PoolLockedError");
         assert_eq!(locked.path, lock_path);
         assert_eq!(locked.holder_pid, Some(4242));
 
-        // 3. Alternate run-dir contender (None pool_lock_path) touching d0 fails on member flock!
-        let err_alt = PoolLockGuard::acquire(None, &[d1.clone(), d0_alias.clone()]).unwrap_err();
-        let locked_alt = err_alt
-            .downcast_ref::<PoolLockedError>()
-            .expect("expected PoolLockedError on member");
-        assert_eq!(locked_alt.holder_pid, None);
-
-        // Release first guard and test partial-acquisition rollback on sorted member failure.
+        // 3. Releasing allows immediate re-acquisition.
         guard.release();
-
-        // Sort d0, d1, d2 by (st_dev, st_ino) to pick the strictly highest-sorted disk.
-        let mut by_ino: Vec<(u64, u64, PathBuf)> = [&d0, &d1, &d2]
-            .into_iter()
-            .map(|p| {
-                let m = fs::metadata(p).unwrap();
-                (m.dev(), m.ino(), p.clone())
-            })
-            .collect();
-        by_ino.sort();
-        let lowest = by_ino[0].2.clone();
-        let highest = by_ino[2].2.clone();
-
-        // Hold an external lock ONLY on `highest`.
-        let holder = PoolLockGuard::acquire(None, std::slice::from_ref(&highest)).unwrap();
-
-        // Attempt to acquire `pool.lock` + `[highest, lowest]`:
-        // `pool.lock` succeeds, `lowest` sorts first and succeeds, then `highest` fails with EWOULDBLOCK.
-        let err_rollback =
-            PoolLockGuard::acquire(Some(&lock_path), &[highest.clone(), lowest.clone()])
-                .unwrap_err();
-        let locked_rb = err_rollback
-            .downcast_ref::<PoolLockedError>()
-            .expect("expected PoolLockedError on highest");
-        assert_eq!(locked_rb.path, highest);
-
-        // Verify rollback: BOTH `pool.lock` AND `lowest` must be unlocked immediately!
-        let verify_released =
-            PoolLockGuard::acquire(Some(&lock_path), std::slice::from_ref(&lowest))
-                .expect("pool.lock and lowest must have been released on partial lock failure");
-        verify_released.release();
-        holder.release();
-
-        // Empty acquisition (no pool.lock, no members) succeeds cleanly.
-        let empty = PoolLockGuard::acquire(None, &[]).unwrap();
-        assert_eq!(empty.locked_member_count(), 0);
-        assert_eq!(empty.pool_lock_path(), None);
-        assert!(empty.locked_member_paths().is_empty());
-        empty.release();
+        let reacquired = PoolLockGuard::acquire(&lock_path).expect("reacquire after release");
+        reacquired.release();
     }
 
     #[test]
@@ -1338,7 +994,7 @@ mod tests {
             devices: vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")],
             scan_dir: Some(PathBuf::from("/tmp/devs")),
             intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
-            intent_error_policy: Some(BootIntentErrorPolicy::FailWrites),
+            intent_error_policy: Some(ExternalIntentErrorPolicy::FailClosed),
             config_backups: vec![PathBuf::from("/mnt/usb/backup.json")],
             by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
             allow_grown_disk: true,
@@ -1374,122 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn sysfs_child_partition_discovery_and_whole_disk_vs_partition_lock_aliasing() {
-        let tmp = TmpDir::new("sysfs_parts");
-        let sys_block = tmp.path.join("sys_dev_block");
-        let dev_root = tmp.path.join("dev");
-        fs::create_dir_all(sys_block.join("7:0/loop0p1")).unwrap();
-        fs::create_dir_all(sys_block.join("7:0/loop0p2")).unwrap();
-        fs::create_dir_all(sys_block.join("7:0/loop0p3")).unwrap();
-        fs::create_dir_all(sys_block.join("7:0/holders")).unwrap();
-        fs::create_dir_all(sys_block.join("7:0/queue")).unwrap();
-        fs::create_dir_all(sys_block.join("259:0")).unwrap();
-        fs::create_dir_all(dev_root.join("block")).unwrap();
-
-        // Whole disk 7:0 (`loop0`) with 3 child partitions:
-        // - loop0p1 via uevent DEVNAME + partition file
-        // - loop0p2 via sysfs dir name + dev file (no partition file, matches prefix)
-        // - loop0p3 fallback via /dev/block/259:2 (no /dev/loop0p3 node)
-        fs::write(
-            sys_block.join("7:0/uevent"),
-            "DEVNAME=loop0\nDEVTYPE=disk\n",
-        )
-        .unwrap();
-        fs::write(sys_block.join("7:0/loop0p1/partition"), "1\n").unwrap();
-        fs::write(sys_block.join("7:0/loop0p1/dev"), "259:0\n").unwrap();
-        fs::write(
-            sys_block.join("7:0/loop0p1/uevent"),
-            "DEVNAME=loop0p1\nDEVTYPE=partition\n",
-        )
-        .unwrap();
-        fs::write(sys_block.join("7:0/loop0p2/dev"), "259:1\n").unwrap();
-        fs::write(sys_block.join("7:0/loop0p3/partition"), "3\n").unwrap();
-        fs::write(sys_block.join("7:0/loop0p3/dev"), "259:2\n").unwrap();
-
-        // Partition 259:0 itself has a `partition` attribute -> must yield no children.
-        fs::write(sys_block.join("259:0/partition"), "1\n").unwrap();
-
-        let dev_loop0 = dev_root.join("loop0");
-        let dev_p1 = dev_root.join("loop0p1");
-        let dev_p2 = dev_root.join("loop0p2");
-        let dev_p3_blk = dev_root.join("block/259:2");
-        for p in [&dev_loop0, &dev_p1, &dev_p2, &dev_p3_blk] {
-            fs::write(p, b"img").unwrap();
-        }
-
-        let found_whole = enumerate_child_partitions_in(&sys_block, &dev_root, 7, 0);
-        assert_eq!(
-            found_whole,
-            vec![dev_p3_blk.clone(), dev_p1.clone(), dev_p2.clone()]
-        );
-        assert!(
-            enumerate_child_partitions_in(&sys_block, &dev_root, 259, 0).is_empty(),
-            "locking a partition must not expand into sibling partitions or parent"
-        );
-
-        // Simulated partition vs whole-disk locking with child resolver:
-        let resolver = |path: &Path, _st: &libc::stat, _is_blk: bool| -> Vec<PathBuf> {
-            if path == dev_loop0 {
-                vec![dev_p1.clone(), dev_p2.clone()]
-            } else {
-                Vec::new()
-            }
-        };
-
-        // Independent pools on sibling partitions p1 & p2 succeed concurrently.
-        let g_p1 = PoolLockGuard::acquire_with_child_resolver(
-            None,
-            std::slice::from_ref(&dev_p1),
-            resolver,
-        )
-        .unwrap();
-        let g_p2 = PoolLockGuard::acquire_with_child_resolver(
-            None,
-            std::slice::from_ref(&dev_p2),
-            resolver,
-        )
-        .unwrap();
-        assert_eq!(g_p1.locked_member_count(), 1);
-        assert_eq!(g_p2.locked_member_count(), 1);
-
-        // Whole-disk opener MUST collide with held child partition p1/p2 -> PoolLockedError
-        // and roll back `dev_loop0` cleanly!
-        let err = PoolLockGuard::acquire_with_child_resolver(
-            None,
-            std::slice::from_ref(&dev_loop0),
-            resolver,
-        )
-        .unwrap_err();
-        let locked = err
-            .downcast_ref::<PoolLockedError>()
-            .expect("whole-disk lock must fail with PoolLockedError when child partition is held");
-        assert!(
-            locked.path == dev_p1 || locked.path == dev_p2,
-            "expected contention on child partition, got {}",
-            locked.path.display()
-        );
-
-        // Confirm rollback: whole-disk inode itself is NOT leaked locked.
-        let g_raw_only = PoolLockGuard::acquire(None, std::slice::from_ref(&dev_loop0)).unwrap();
-        g_raw_only.release();
-
-        g_p1.release();
-        g_p2.release();
-
-        // Passing whole disk + explicit child partition deduplicates cleanly
-        // without self-deadlock and locks all 3 unique targets.
-        let g_both = PoolLockGuard::acquire_with_child_resolver(
-            None,
-            &[dev_loop0.clone(), dev_p1.clone()],
-            resolver,
-        )
-        .unwrap();
-        assert_eq!(g_both.locked_member_count(), 3);
-        g_both.release();
-    }
-
-    #[test]
-    fn concurrent_atomic_write_file_and_member_identity_checks() {
+    fn concurrent_atomic_write_file() {
         use std::sync::Arc;
 
         let tmp = TmpDir::new("concurrent_write");
@@ -1501,7 +1042,7 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 for iter in 0..25usize {
                     let body = format!("{{\"t\":{t},\"i\":{iter}}}\n");
-                    atomic_write_file(&p, body.as_bytes(), UBLK_JSON_MODE).unwrap();
+                    atomic_write(&p, body.as_bytes(), UBLK_JSON_MODE).unwrap();
                 }
             }));
         }
@@ -1521,20 +1062,5 @@ mod tests {
             .filter(|n| n.contains(".tmp."))
             .collect();
         assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
-
-        // MemberDevIdentity matches same file and rejects swapped inode.
-        let f1 = tmp.path.join("disk.img");
-        fs::write(&f1, b"v1").unwrap();
-        let guard = PoolLockGuard::acquire(None, std::slice::from_ref(&f1)).unwrap();
-        let ids = guard.locked_member_identities().to_vec();
-        assert_eq!(ids.len(), 1);
-        assert!(stat_dev_identity(&f1).unwrap().same_target(&ids[0].1));
-        guard.release();
-
-        // Replace `f1` via atomic rename from a distinct inode.
-        let f2 = tmp.path.join("disk_new.img");
-        fs::write(&f2, b"v2").unwrap();
-        fs::rename(&f2, &f1).unwrap();
-        assert!(!stat_dev_identity(&f1).unwrap().same_target(&ids[0].1));
     }
 }

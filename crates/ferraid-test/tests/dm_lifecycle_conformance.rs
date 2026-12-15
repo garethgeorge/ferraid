@@ -53,6 +53,78 @@ use ferraid_test::workload::{self, WorkloadConfig};
 /// Rig pools are always named "rig" (see `ArrayRig`).
 const POOL: &str = "rig";
 
+fn stop_via_events(socket: &Path, timeout_ms: u64) -> Result<()> {
+    let mut cursor = match ipc::request(
+        socket,
+        &RpcRequest::Events {
+            since_seq: None,
+            limit: Some(0),
+            wait_ms: None,
+        },
+    ) {
+        Ok(RpcResponse::Events { latest_seq, .. }) => Some(latest_seq),
+        _ => None,
+    };
+
+    match ipc::request(
+        socket,
+        &RpcRequest::Stop {
+            force: false,
+            timeout_ms,
+        },
+    )
+    .context("stop rpc")?
+    {
+        RpcResponse::Accepted { .. } | RpcResponse::Ok => {}
+        other => anyhow::bail!("stop must be accepted, got {other:?}"),
+    }
+
+    let client = ipc::IpcClient::new(socket);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(5_000));
+    loop {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for StopPhaseKind::Complete on {}",
+            socket.display()
+        );
+        match client.events(cursor, None, Some(250)) {
+            Ok(reply) => {
+                for ev in &reply.events {
+                    match &ev.kind {
+                        ferraid_proto::status::EventKind::StopPhase {
+                            phase: ferraid_proto::status::StopPhaseKind::Complete,
+                            ..
+                        } => return Ok(()),
+                        ferraid_proto::status::EventKind::StopFailed { error } => {
+                            anyhow::bail!("stop failed: {error}");
+                        }
+                        _ => {}
+                    }
+                }
+                let max_seq = reply.events.last().map_or(0, |e| e.seq);
+                cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
+            }
+            Err(e)
+                if e.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+                        matches!(
+                            ioe.kind(),
+                            std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                        )
+                    })
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(e) => anyhow::bail!("poll events during stop failed: {e:#}"),
+        }
+    }
+}
+
 // ===========================================================================
 // Shared plumbing (mirrors dm_soak_conformance / array_conformance; integration
 // test files are separate crates and cannot share helpers, so the kill-safe
@@ -252,12 +324,9 @@ impl DaemonChild {
         cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 
-    /// Clean stop via RPC, then reap the process (bounded).
+    /// Clean stop via single-reply `Stop` + `Events` polling, then reap the process (bounded).
     fn stop(mut self, socket: &Path) -> Result<()> {
-        match ipc::stop_stream(socket, false, 60_000, |_| {}).context("stop rpc")? {
-            ipc::StopClientOutcome::Done { exit_code: 0, .. } => {}
-            other => anyhow::bail!("stop must finish cleanly, got {other:?}"),
-        }
+        stop_via_events(socket, 60_000).context("stop rpc")?;
         self.wait_exit(Duration::from_secs(60))
     }
 
@@ -877,10 +946,7 @@ fn dm_kill9_during_initial_recovery() {
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
         log::info!("stop mid parity resync");
-        match ipc::stop_stream(&socket, false, 60_000, |_| {}).expect("stop rpc") {
-            ipc::StopClientOutcome::Done { exit_code: 0, .. } => {}
-            other => panic!("stop must finish cleanly, got {other:?}"),
-        }
+        stop_via_events(&socket, 60_000).expect("stop rpc");
         rec.wait_exit(Duration::from_secs(60))
             .expect("daemon aborts recovery and exits cleanly");
         drop(rec);

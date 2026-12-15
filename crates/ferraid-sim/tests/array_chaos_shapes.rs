@@ -1196,7 +1196,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             &mut ex,
             ConfigMirror::format(fmt_pairs, None::<NoHost>, init_meta),
         )
-            .expect("coord format config");
+        .expect("coord format config");
         let cfg = CoordinatorConfig::new(mirror, init_disk_entries);
 
         // Format intent logs on parity Partition 2 windows & construct ArrayCore over usable prefixes.
@@ -1674,8 +1674,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
-                    .await
+                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid)).await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-crash config assemble failed: {e}"));
             assert!(reassembled_cfg.seqno() >= cfg.seqno());
@@ -1780,8 +1779,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
-                    .await
+                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid)).await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: mid-lifecycle crash assemble failed: {e}"));
             let adopted = reassembled_cfg.current();

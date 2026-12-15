@@ -284,8 +284,6 @@ pub struct AssembleOptions {
     /// Permit assembling a `PoolLocality::Foreign` pool without prior
     /// `ferraidd import <pool>`. Defaults to `false`.
     pub allow_foreign: bool,
-    /// Trust `HostConfigStore` over `MemberDisk` on equal-seqno divergence.
-    pub trust_host_config: bool,
     /// Optional pool name or 64-hex GUID hint used to resolve the pool from
     /// `HostConfigStore` (or filter multi-pool scans).
     pub pool_hint: Option<String>,
@@ -324,7 +322,6 @@ impl Default for AssembleOptions {
             allow_degraded: false,
             read_only: false,
             allow_foreign: false,
-            trust_host_config: false,
             pool_hint: None,
             host_config_dir: None,
             extra_config_mirrors: Vec::new(),
@@ -397,9 +394,11 @@ pub struct PoolAssembly<D: BlockDev> {
     /// Parity members in role-local config order (`DiskRef::Parity(j)`).
     pub parity: Vec<MemberDisk<D>>,
     /// Unified monomorphized config mirror (`Gpt` uses Partition 2 windows on
-    /// ALL active members — data and parity alike — plus `PosixHostConfigStore`;
+    /// ALL active members — data and parity alike — plus optional `PosixHostConfigStore`;
     /// `External` uses `disks = []` + `PosixHostConfigStore`).
     pub mirror: ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+    /// Disk GUIDs aligned 1:1 with `mirror`'s disk replicas (`Vec::new()` in `External` mode).
+    pub mirror_guids: Vec<Guid>,
     /// Pending grown-device `dev_len_bytes` refreshes (`--allow-grown-disk` in
     /// `External` mode) to commit in `boot.rs` when `!read_only`.
     pub pending_identity_refreshes: Vec<MemberBinding>,
@@ -1337,14 +1336,12 @@ where
         opts.intent_log_dir.as_deref(),
     )?;
 
-    let trust_host = opts.trust_host_config;
     let mirror = opener
         .drive(async move {
-            ConfigMirror::read_agree_with_host(
+            ConfigMirror::read_agree(
                 Vec::<(WindowedDev<D>, MetaGeometry)>::new(),
-                host_store,
+                Some(host_store),
                 Some(&array_guid),
-                trust_host,
             )
             .await
         })?
@@ -1398,6 +1395,7 @@ where
         meta,
         PoolLocality::Local,
         mirror,
+        Vec::new(),
         present,
         pending_identity_refreshes,
         intent_log_dir,
@@ -1500,13 +1498,13 @@ where
     );
 
     let host_store = if locality == PoolLocality::Local || opts.allow_foreign {
-        store_for_pool(
+        Some(store_for_pool(
             opts.host_config_dir.as_deref(),
             array_guid,
             &opts.extra_config_mirrors,
-        )?
+        )?)
     } else {
-        PosixHostConfigStore::disabled()
+        None
     };
 
     let mut mirror_input: Vec<(WindowedDev<D>, MetaGeometry)> =
@@ -1514,16 +1512,9 @@ where
     for (rep, slice) in &opened_meta {
         mirror_input.push((slice.to_window()?, rep.geom));
     }
-    let trust_host = opts.trust_host_config;
     let mut mirror = opener
         .drive(async move {
-            ConfigMirror::read_agree_with_host(
-                mirror_input,
-                host_store,
-                Some(&array_guid),
-                trust_host,
-            )
-            .await
+            ConfigMirror::read_agree(mirror_input, host_store, Some(&array_guid)).await
         })?
         .map_err(|e| anyhow::anyhow!("assemble GPT config: {e}"))?;
     let meta = mirror.current();
@@ -1614,18 +1605,28 @@ where
         .filter(|m| m.state == MemberState::Ok && present.contains_key(&m.guid))
         .map(|m| m.guid)
         .collect();
+    let mirror_guids: Vec<Guid> = opened_meta
+        .iter()
+        .filter(|(rep, _)| active_guids.contains(&rep.anchor.disk_guid))
+        .map(|(rep, _)| rep.anchor.disk_guid)
+        .collect();
     mirror.retain_disks(|i| active_guids.contains(&opened_meta[i].0.anchor.disk_guid));
+    debug_assert_eq!(mirror.disk_count(), mirror_guids.len());
     anyhow::ensure!(
-        !active_guids.is_empty() || mirror.host().is_enabled(),
+        !active_guids.is_empty() || mirror.host().is_some(),
         "no active config replicas remain for pool '{}'",
         meta.array_name
     );
 
-    let intent_log_dir = resolve_intent_log_dir(
-        MetadataMode::Gpt,
-        mirror.host().pool_dir(),
-        opts.intent_log_dir.as_deref(),
-    )?;
+    let intent_log_dir = if let Some(host) = mirror.host() {
+        resolve_intent_log_dir(
+            MetadataMode::Gpt,
+            host.pool_dir(),
+            opts.intent_log_dir.as_deref(),
+        )?
+    } else {
+        opts.intent_log_dir.clone()
+    };
 
     let resume_spare_ctx =
         if !opts.read_only && opts.create_standins && !meta.replacements.is_empty() {
@@ -1643,6 +1644,7 @@ where
         meta,
         locality,
         mirror,
+        mirror_guids,
         present,
         Vec::new(),
         intent_log_dir,
@@ -1663,6 +1665,7 @@ fn finalize_assembly<D, O>(
     meta: ArrayMeta,
     locality: PoolLocality,
     mirror: ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+    mirror_guids: Vec<Guid>,
     mut present: BTreeMap<Guid, ResolvedDisk<D>>,
     pending_identity_refreshes: Vec<MemberBinding>,
     intent_log_dir: Option<PathBuf>,
@@ -1928,6 +1931,7 @@ where
         data,
         parity,
         mirror,
+        mirror_guids,
         pending_identity_refreshes,
         intent_log_dir,
         resume_rebuild,
@@ -2457,7 +2461,7 @@ mod tests {
         meta.validate().unwrap();
 
         let store = PosixHostConfigStore::in_base_dir(host_config_dir, array_guid);
-        smol::block_on(ConfigMirror::format_with_host(mirror_disks, store, meta)).unwrap();
+        smol::block_on(ConfigMirror::format(mirror_disks, Some(store), meta)).unwrap();
         array_guid
     }
 
@@ -2490,8 +2494,12 @@ mod tests {
             let win = WindowedDev::new(dev, p2.start_bytes(512), p2.len_bytes(512)).unwrap();
             let anchor = smol::block_on(probe_anchor(&win)).unwrap().unwrap();
             let geom = geometry_from_anchor(p2.len_bytes(512), &anchor).unwrap();
-            let (mirror, _) =
-                smol::block_on(ConfigMirror::assemble(vec![(win, geom)], None)).unwrap();
+            let (mirror, _) = smol::block_on(ConfigMirror::assemble(
+                vec![(win, geom)],
+                None::<ferraid_core::config_store::NoHost>,
+                Some(&array_guid),
+            ))
+            .unwrap();
             let seq = smol::block_on(mirror.update(|m| {
                 m.array_name = "tank-new".into();
             }))
@@ -2792,6 +2800,7 @@ mod tests {
         meta.validate().unwrap();
         smol::block_on(ConfigMirror::format(
             vec![(dev.clone(), data_geom)],
+            None::<ferraid_core::config_store::NoHost>,
             meta.clone(),
         ))
         .unwrap();

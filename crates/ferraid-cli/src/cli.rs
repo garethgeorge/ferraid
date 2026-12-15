@@ -1075,6 +1075,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     force: plan.force,
                     host_config_dir,
                     meta_dir: intent_log_dir,
+                    run_dir: run_dir.clone(),
                 };
                 crate::cli_offline::cmd_disk_add(
                     &pool,
@@ -1099,6 +1100,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 let opts = ferraid_control::admin::pool_admin::RemoveOptions {
                     host_config_dir,
                     meta_dir: intent_log_dir,
+                    run_dir: run_dir.clone(),
                 };
                 crate::cli_offline::cmd_disk_remove(
                     &pool,

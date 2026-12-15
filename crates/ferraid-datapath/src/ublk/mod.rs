@@ -155,11 +155,7 @@ fn build_ctrl(
         .build()
 }
 
-fn build_ublk_ctrl(
-    name: &'static str,
-    depth: u16,
-    mode: UblkCtrlMode,
-) -> Result<(UblkCtrl, bool)> {
+fn build_ublk_ctrl(name: &'static str, depth: u16, mode: UblkCtrlMode) -> Result<(UblkCtrl, bool)> {
     match mode {
         UblkCtrlMode::FreshBasic => {
             let ctrl = build_ctrl(name, -1, depth, 0, UblkFlags::UBLK_DEV_F_ADD_DEV)
@@ -254,7 +250,7 @@ where
                     let _ = del_dev_async_with_fallback(&ctrl, dev_id);
                 }
                 drop(prepared.guard);
-                run_res.context("run_target")
+                run_res.map(|_| ()).context("run_target")
             })();
             if let Err(e) = res {
                 log::error!("{} device failed: {e:#}", spec.dev_name);
@@ -320,7 +316,14 @@ mod tests {
 
     #[test]
     fn basic_ublk_params_sets_volatile_cache_and_geometry() {
-        let p = basic_ublk_params(16 << 20, 524_288, 9, 12, 12, libublk::sys::UBLK_ATTR_READ_ONLY);
+        let p = basic_ublk_params(
+            16 << 20,
+            524_288,
+            9,
+            12,
+            12,
+            libublk::sys::UBLK_ATTR_READ_ONLY,
+        );
         assert_eq!(p.types, libublk::sys::UBLK_PARAM_TYPE_BASIC);
         assert_eq!(
             p.basic.attrs,

@@ -63,7 +63,7 @@ fn os(s: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(s)
 }
 
-/// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/pool.sock`
+/// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
 /// fits strictly under Linux's 108-byte `SUN_LEN` limit.
 fn short_run_dir() -> tempfile::TempDir {
     tempfile::Builder::new()

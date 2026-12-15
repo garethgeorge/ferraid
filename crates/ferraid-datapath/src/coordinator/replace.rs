@@ -54,7 +54,6 @@ struct PreparedSpare {
     new_identity: Option<DataDiskIdentity>,
     new_io_offset: u64,
     meta_path: Option<PathBuf>,
-    relock_extra: Option<(UringDev, PathBuf)>,
 }
 
 pub(crate) struct ReplaceParams {
@@ -244,7 +243,7 @@ impl ReplaceJob {
             old_io_offset: self.old_member.io_offset,
             old_identity: self.old_member.identity.clone(),
             array_name: self.array_name.clone(),
-            separate_meta_path: self.state.config.meta_path(self.old_guid),
+            separate_meta_path: self.state.meta_path(self.old_guid),
             parity_intent_on_disk,
         };
         let layout = self
@@ -253,7 +252,7 @@ impl ReplaceJob {
             .await
             .map_err(|e| format!("offload spare prep failed: {e}"))??;
 
-        let (member_dev, intent, mut prepared): (Dev, Option<IntentLog<Dev>>, PreparedSpare) =
+        let (member_dev, intent, prepared): (Dev, Option<IntentLog<Dev>>, PreparedSpare) =
             match layout {
                 PreparedSpareLayout::GptSeparateMeta {
                     p2_path,
@@ -290,12 +289,11 @@ impl ReplaceJob {
                     .map_err(|e| format!("write anchor: {e}"))?;
                     let member_dev = self.metered_payload(io_offset, self.required_len)?;
                     let prepared = PreparedSpare {
-                        fanout_meta: Some((UringSlice::whole(p2_dev.clone()), p2_geom)),
+                        fanout_meta: Some((UringSlice::whole(p2_dev), p2_geom)),
                         new_tail_geom: Some(p2_geom),
                         new_identity: identity,
                         new_io_offset: io_offset,
-                        meta_path: Some(p2_path.clone()),
-                        relock_extra: Some((p2_dev, p2_path)),
+                        meta_path: Some(p2_path),
                     };
                     (member_dev, intent, prepared)
                 }
@@ -342,7 +340,6 @@ impl ReplaceJob {
                         new_identity: Some(identity),
                         new_io_offset: 0,
                         meta_path: None,
-                        relock_extra: None,
                     };
                     (member_dev, intent, prepared)
                 }
@@ -365,17 +362,15 @@ impl ReplaceJob {
                         new_identity: Some(identity),
                         new_io_offset,
                         meta_path: None,
-                        relock_extra: None,
                     };
                     (member_dev, intent, prepared)
                 }
             };
 
-        self.state.config.drop_from_fanout(self.old_guid);
+        self.state.config.remove_replica(self.old_guid);
         if !self.resuming {
             self.state
-                .config
-                .commit(|m| {
+                .commit_config(|m| {
                     m.replacements.retain(|r| r.old != self.old_guid);
                     m.replacements.push(ReplacementMeta {
                         old: self.old_guid,
@@ -396,8 +391,7 @@ impl ReplaceJob {
             if !self.resuming
                 && let Err(re) = self
                     .state
-                    .config
-                    .commit(|m| m.replacements.retain(|r| r.new != self.spare_guid))
+                    .commit_config(|m| m.replacements.retain(|r| r.new != self.spare_guid))
                     .await
             {
                 log::error!(
@@ -421,14 +415,6 @@ impl ReplaceJob {
             log::warn!(
                 "could not re-acquire exclusive lock on reattached device {}: {e}",
                 self.spare_path
-            );
-        }
-        if let Some((extra_dev, extra_path)) = prepared.relock_extra.take()
-            && let Err(e) = extra_dev.try_lock_exclusive(&extra_path.display().to_string())
-        {
-            log::warn!(
-                "could not re-acquire exclusive lock on {}: {e}",
-                extra_path.display()
             );
         }
         Ok(prepared)
@@ -525,8 +511,7 @@ impl ReplaceJob {
         let spare_guid = self.spare_guid;
         match self
             .state
-            .config
-            .commit(|m| {
+            .commit_config(|m| {
                 if let Some(r) = m.replacements.iter_mut().find(|r| r.new == spare_guid) {
                     r.cursor_granule = cursor;
                 }
@@ -577,8 +562,6 @@ impl ReplaceJob {
             || self.state.core.cancel_rebuild(),
             |r| LiveJobSnapshot::Rebuild(*r),
             |r| r.progress.done,
-            |_| &[],
-            |_| {},
             |r| {
                 let cursor = r.progress.cursor;
                 let (prev_cursor, prev_at) = last_ckpt.get();
@@ -644,57 +627,69 @@ impl ReplaceJob {
         let spare_inode = dev.dev_inode();
         let (report, error, aborted) = match outcome {
             StepJobOutcome::Done(report) => {
-                if let Some((slice, geom)) = prepared.fanout_meta {
-                    state.config.add_to_fanout(spare_guid, slice, geom);
-                }
-                let new_tail_geom = prepared.new_tail_geom;
-                let new_identity = prepared.new_identity;
-                let new_io_offset = prepared.new_io_offset;
-                let commit = state
-                    .config
-                    .commit(|m| {
-                        if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == old_guid) {
-                            mm.guid = spare_guid;
-                            mm.state = MemberState::Ok;
-                            mm.tail_geom = new_tail_geom;
-                            mm.usable_bytes = required_len;
-                            mm.io_offset = new_io_offset;
-                            mm.identity = new_identity.clone();
-                        }
-                        m.replacements.retain(|r| r.new != spare_guid);
-                    })
-                    .await;
-                let err = match commit {
-                    Ok(seqno) => {
-                        state.config.replace_member_runtime(
-                            old_guid,
-                            spare_guid,
-                            spare_path,
-                            prepared.meta_path,
-                            spare_inode,
-                        );
-                        log::info!("rebuild of {disk} complete (config seqno {seqno})");
-                        None
-                    }
-                    Err(e) => {
-                        // If Phase 2 already committed `spare_guid` on at least
-                        // one replica before returning a non-fatal error, keep
-                        // runtime member metadata aligned with the refreshed cache.
-                        if state.config.current().0.member(spare_guid).is_some() {
-                            state.config.replace_member_runtime(
+                let add_res = if let Some((ref slice, geom)) = prepared.fanout_meta {
+                    state.config.add_replica(spare_guid, slice, geom)
+                } else {
+                    Ok(())
+                };
+                let err = if let Err(e) = add_res {
+                    log::error!(
+                        "rebuild of {disk} complete but adding spare config replica failed: {e}"
+                    );
+                    Some(format!(
+                        "rebuild completed but adding spare config replica failed: {e}"
+                    ))
+                } else {
+                    let new_tail_geom = prepared.new_tail_geom;
+                    let new_identity = prepared.new_identity;
+                    let new_io_offset = prepared.new_io_offset;
+                    let commit = state
+                        .commit_config(|m| {
+                            if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == old_guid) {
+                                mm.guid = spare_guid;
+                                mm.state = MemberState::Ok;
+                                mm.tail_geom = new_tail_geom;
+                                mm.usable_bytes = required_len;
+                                mm.io_offset = new_io_offset;
+                                mm.identity = new_identity.clone();
+                            }
+                            m.replacements.retain(|r| r.new != spare_guid);
+                        })
+                        .await;
+                    match commit {
+                        Ok(seqno) => {
+                            state.replace_member_runtime(
                                 old_guid,
                                 spare_guid,
                                 spare_path,
                                 prepared.meta_path,
                                 spare_inode,
                             );
-                        } else {
-                            state.config.drop_from_fanout(spare_guid);
+                            log::info!("rebuild of {disk} complete (config seqno {seqno})");
+                            None
                         }
-                        log::error!("rebuild of {disk} complete but the config commit failed: {e}");
-                        Some(format!(
-                            "rebuild completed but the config commit failed: {e}"
-                        ))
+                        Err(e) => {
+                            // If Phase 2 already committed `spare_guid` on at least
+                            // one replica before returning a non-fatal error, keep
+                            // runtime member metadata aligned with the refreshed cache.
+                            if state.config.current().0.member(spare_guid).is_some() {
+                                state.replace_member_runtime(
+                                    old_guid,
+                                    spare_guid,
+                                    spare_path,
+                                    prepared.meta_path,
+                                    spare_inode,
+                                );
+                            } else {
+                                state.config.remove_replica(spare_guid);
+                            }
+                            log::error!(
+                                "rebuild of {disk} complete but the config commit failed: {e}"
+                            );
+                            Some(format!(
+                                "rebuild completed but the config commit failed: {e}"
+                            ))
+                        }
                     }
                 };
                 (report, err, false)
@@ -704,8 +699,7 @@ impl ReplaceJob {
                 drop(dev);
                 drop(prepared);
                 if let Err(e) = state
-                    .config
-                    .commit(|m| m.replacements.retain(|r| r.new != spare_guid))
+                    .commit_config(|m| m.replacements.retain(|r| r.new != spare_guid))
                     .await
                 {
                     log::error!(

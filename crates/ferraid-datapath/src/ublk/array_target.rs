@@ -977,9 +977,7 @@ pub fn attach_or_recover_vdevs(
 
     // 4. Each vdev was already recorded into `ublk.json` pre-start; remove any
     //    partial table only if the kernel lacked `UBLK_F_USER_RECOVERY`.
-    if user_recovery_unavailable
-        && let Some(ref path) = ublk_json_path
-    {
+    if user_recovery_unavailable && let Some(ref path) = ublk_json_path {
         let _ = remove_ublk_table_locked(path);
     }
 

@@ -4,7 +4,7 @@
 //! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`/`rename`).
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -33,9 +33,11 @@ use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
-fn fetch_status(socket: &Path) -> Result<StatusInfo> {
-    match ipc::request(socket, &RpcRequest::Status)? {
-        RpcResponse::Status(info) => Ok(info),
+fn fetch_status(admin_sock: &Path, mon_sock: &Path) -> Result<(StatusInfo, PathBuf)> {
+    let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
+    let chosen = client.path().to_path_buf();
+    match client.call(&RpcRequest::Status)? {
+        RpcResponse::Status(info) => Ok((info, chosen)),
         RpcResponse::Conflict(reason) => {
             Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
         }
@@ -44,10 +46,10 @@ fn fetch_status(socket: &Path) -> Result<StatusInfo> {
     }
 }
 
-fn fetch_status_watch(socket: &Path) -> Result<StatusInfo> {
+fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> {
     let deadline = Instant::now() + VANISH_GRACE;
     loop {
-        match ipc::request(socket, &RpcRequest::Status) {
+        match ipc::request_read_only(admin_sock, mon_sock, &RpcRequest::Status) {
             Ok(RpcResponse::Status(info)) => return Ok(info),
             Ok(RpcResponse::Error { message, .. }) => bail!("{message}"),
             Ok(other) => bail!("unexpected response: {other:?}"),
@@ -193,7 +195,7 @@ fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
 
 fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
     if kp.is_live
-        && let Ok(info) = fetch_status(&kp.pool_sock)
+        && let Ok((info, _chosen)) = fetch_status(&kp.admin_sock, &kp.mon_sock)
     {
         let st = &info.status;
         let outcome = render::status_outcome(st);
@@ -366,29 +368,25 @@ fn is_socket_closed_err(err: &anyhow::Error, allow_connect_closed: bool) -> bool
 
 /// Plain-TTY / piped fallback for `ferraid status --watch --plain` and
 /// `ferraid top --plain`.
-#[cfg(test)]
-fn run_watch_plain(sock: &Path, interval_ms: u64, json: bool) -> Result<u8> {
-    let mut out = std::io::stdout();
-    run_watch_plain_with_io(sock, interval_ms, json, &mut out)
-}
-
 fn run_watch_plain_with_io<W: Write>(
-    sock: &Path,
+    admin_sock: &Path,
+    mon_sock: &Path,
     interval_ms: u64,
     json: bool,
     out: &mut W,
 ) -> Result<u8> {
-    run_watch_plain_with_polls(sock, interval_ms, json, None, out)
+    run_watch_plain_with_polls(admin_sock, mon_sock, interval_ms, json, None, out)
 }
 
 fn run_watch_plain_with_polls<W: Write>(
-    sock: &Path,
+    admin_sock: &Path,
+    mon_sock: &Path,
     interval_ms: u64,
     json: bool,
     max_polls: Option<usize>,
     out: &mut W,
 ) -> Result<u8> {
-    let client = IpcClient::new(sock);
+    let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
     let interval = Duration::from_millis(interval_ms.clamp(1_000, 60_000));
     let mut sampler = TelemetrySampler::default();
     let mut polls: usize = 0;
@@ -504,7 +502,7 @@ fn cmd_top_with_io<W: Write>(
     #[cfg(not(feature = "tui"))]
     let _ = (plain, color);
 
-    run_watch_plain_with_io(&target.pool_sock, interval_ms, json, out)
+    run_watch_plain_with_io(&target.admin_sock, &target.mon_sock, interval_ms, json, out)
 }
 
 /// `ferraid status [pool] [-w|--watch] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
@@ -559,12 +557,12 @@ pub fn cmd_status(
         match_pool_in_list(&locals, pool, true)?.clone()
     };
     if target.is_live {
-        let info = fetch_status(&target.pool_sock)?;
+        let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
         if json {
             print_json(&info)?;
             return Ok(render::status_outcome(&info.status).code());
         }
-        return Ok(render::render_status(&info, &target.pool_sock, style).code());
+        return Ok(render::render_status(&info, &chosen_sock, style).code());
     }
 
     // Stopped local (or scanned foreign) pool view.
@@ -641,11 +639,21 @@ fn cmd_events_with_io<W1: Write, W2: Write>(
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
 
     if follow {
-        return cmd_events_follow_with_polls(&target.pool_sock, since, json, style, None, out, err);
+        return cmd_events_follow_with_polls(
+            &target.admin_sock,
+            &target.mon_sock,
+            since,
+            json,
+            style,
+            None,
+            out,
+            err,
+        );
     }
 
-    match ipc::request(
-        &target.pool_sock,
+    match ipc::request_read_only(
+        &target.admin_sock,
+        &target.mon_sock,
         &RpcRequest::Events {
             since_seq: since,
             limit,
@@ -677,8 +685,10 @@ fn cmd_events_with_io<W1: Write, W2: Write>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
-    socket: &Path,
+    admin_sock: &Path,
+    mon_sock: &Path,
     since: Option<u64>,
     json: bool,
     style: RenderStyle,
@@ -686,7 +696,7 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
     out: &mut W1,
     err: &mut W2,
 ) -> Result<u8> {
-    let client = IpcClient::new(socket);
+    let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
     let mut cursor: Option<u64> = since;
     let mut last_boot_id: Option<u64> = None;
     let mut polls: usize = 0;
@@ -750,9 +760,8 @@ pub fn cmd_scrub(
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
-    let socket = &target.pool_sock;
 
-    match ipc::request(socket, &RpcRequest::Scrub { verify_only })? {
+    match ipc::request(&target.admin_sock, &RpcRequest::Scrub { verify_only })? {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
         RpcResponse::Conflict(reason) => {
             return Err(
@@ -796,7 +805,8 @@ pub fn cmd_scrub(
     } else {
         OpKind::Scrub
     };
-    let (completed, _granule_size) = poll_socket_job(socket, op_kind, style, !json)?;
+    let (completed, _granule_size) =
+        poll_socket_job(&target.admin_sock, &target.mon_sock, op_kind, style, !json)?;
     match &completed.outcome {
         JobOutcome::Verify { report } => {
             let code = if report.mismatched_granules > 0 {
@@ -868,7 +878,7 @@ pub fn cmd_job_control(
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
-    match ipc::request(&target.pool_sock, &RpcRequest::JobControl { op, action })? {
+    match ipc::request(&target.admin_sock, &RpcRequest::JobControl { op, action })? {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {
             let action_word = match action {
                 JobAction::Cancel => "cancel",
@@ -904,19 +914,22 @@ pub fn cmd_job_control(
 // ---- Shared socket job polling & online mutations --------------------------
 
 fn poll_socket_job(
-    socket: &Path,
+    admin_sock: &Path,
+    mon_sock: &Path,
     op_kind: OpKind,
     style: RenderStyle,
     emit_progress: bool,
 ) -> Result<(CompletedJob, u64)> {
-    let granule_size = fetch_status_watch(socket)?.status.granule_size;
+    let granule_size = fetch_status_watch(admin_sock, mon_sock)?
+        .status
+        .granule_size;
     let mut reporter =
         emit_progress.then(|| ProgressReporter::with_style(op_kind.name(), granule_size, style));
     let res = ferraid_datapath::ublk::array_target::poll_job_to_completion(
         op_kind,
         poll_interval(),
         || {
-            let info = fetch_status_watch(socket)?;
+            let info = fetch_status_watch(admin_sock, mon_sock)?;
             Ok((
                 info.status.op(op_kind).cloned(),
                 info.status.last_job(op_kind).cloned(),
@@ -935,7 +948,8 @@ fn poll_socket_job(
 }
 
 fn watch_or_detach_rebuild(
-    socket: &Path,
+    admin_sock: &Path,
+    mon_sock: &Path,
     pool_name: &str,
     no_wait: bool,
     style: RenderStyle,
@@ -948,7 +962,8 @@ fn watch_or_detach_rebuild(
         "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
          re-check with `ferraid status {pool_name}`)"
     );
-    let (completed, granule_size) = poll_socket_job(socket, OpKind::Rebuild, style, true)?;
+    let (completed, granule_size) =
+        poll_socket_job(admin_sock, mon_sock, OpKind::Rebuild, style, true)?;
     let JobOutcome::Rebuild {
         disk,
         dev_path,
@@ -1000,7 +1015,7 @@ fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_js
 }
 
 /// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
-/// `pool.sock`. Returns `Ok(true)` if executed, `Ok(false)` if `--dry-run` or
+/// `admin.sock`. Returns `Ok(true)` if executed, `Ok(false)` if `--dry-run` or
 /// user declined interactive confirmation.
 pub fn execute_online_plan(
     socket: &Path,
@@ -1064,8 +1079,13 @@ fn finish_online_rebuild(
             payload["new_dev"] = serde_json::json!(dev.display().to_string());
         }
         if !no_wait {
-            let (summary, granule_size) =
-                poll_socket_job(&target.pool_sock, OpKind::Rebuild, plan_args.style, false)?;
+            let (summary, granule_size) = poll_socket_job(
+                &target.admin_sock,
+                &target.mon_sock,
+                OpKind::Rebuild,
+                plan_args.style,
+                false,
+            )?;
             payload["rebuild"] = rebuild_summary_json(&summary, granule_size);
         }
         print_json(&payload)?;
@@ -1082,7 +1102,8 @@ fn finish_online_rebuild(
             ),
         }
         watch_or_detach_rebuild(
-            &target.pool_sock,
+            &target.admin_sock,
+            &target.mon_sock,
             &target.pool_name,
             no_wait,
             plan_args.style,
@@ -1101,7 +1122,7 @@ pub fn cmd_disk_fail(
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     let ran = execute_online_plan(
-        &target.pool_sock,
+        &target.admin_sock,
         PlanAction::DiskFail {
             disk: disk.to_string(),
         },
@@ -1144,7 +1165,7 @@ pub fn cmd_disk_replace(
         ..Default::default()
     };
     let ran = execute_online_plan(
-        &target.pool_sock,
+        &target.admin_sock,
         PlanAction::DiskReplace {
             disk: old.to_string(),
             new_dev: new_dev.display().to_string(),
@@ -1169,7 +1190,7 @@ pub fn cmd_disk_reattach(
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     let ran = execute_online_plan(
-        &target.pool_sock,
+        &target.admin_sock,
         PlanAction::DiskReattach {
             disk: disk.to_string(),
         },
@@ -1354,7 +1375,7 @@ mod tests {
         fn short() -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let id = N.fetch_add(1, Ordering::Relaxed);
-            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/pool.sock`
+            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/admin.sock`
             // to stay strictly under Linux's 108-byte `SUN_LEN` limit.
             let mut path = PathBuf::from("/tmp");
             path.push(format!("fc{}_{id}", std::process::id()));
@@ -1462,7 +1483,7 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x77; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
         let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
         ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
@@ -1479,10 +1500,7 @@ mod tests {
 
         let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
         let state_bg = Arc::clone(&state_slot);
-        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
-            libc::geteuid()
-        });
-        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+        let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Status => {
                 let st = *state_bg.lock().unwrap();
@@ -1606,7 +1624,7 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x88; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
         let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
         ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
@@ -1621,10 +1639,7 @@ mod tests {
         )
         .unwrap();
 
-        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
-            libc::geteuid()
-        });
-        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+        let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::PreviewPlan { action } => RpcResponse::Plan(ActionPlan {
                 summary: format!("plan {action:?}"),
@@ -1733,7 +1748,7 @@ mod tests {
         std::fs::create_dir_all(&var_dir).unwrap();
 
         let guid = Guid([0x99; 32]);
-        let sock = ferraid_datapath::disk::pool_lock::pool_sock_path(&run_dir, guid);
+        let sock = ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, guid);
         let meta_path = ferraid_datapath::disk::pool_lock::meta_json_path(&run_dir, guid);
         ferraid_datapath::disk::pool_lock::write_runtime_meta(
             &meta_path,
@@ -1748,10 +1763,7 @@ mod tests {
         )
         .unwrap();
 
-        let policy = ferraid_control::control::peer_auth::GroupPolicy::for_test_admin_uid(unsafe {
-            libc::geteuid()
-        });
-        let server = ipc::serve_with_policy(&sock, policy, move |req| match req {
+        let server = ipc::serve_fn(&sock, move |req| match req {
             RpcRequest::Ping => RpcResponse::Pong,
             RpcRequest::Scrub { verify_only: true } => RpcResponse::Accepted {
                 job: Some(OpKind::Verify),
@@ -1885,7 +1897,8 @@ mod tests {
             pool_name: "tank".into(),
             is_live: false,
             runtime_meta: None,
-            pool_sock: PathBuf::from("/run/ferraid/pools/33/pool.sock"),
+            admin_sock: PathBuf::from("/run/ferraid/pools/33/admin.sock"),
+            mon_sock: PathBuf::from("/run/ferraid/pools/33/mon.sock"),
             meta,
             config_seqno: 1,
             locality: PoolLocality::Local,
@@ -1984,7 +1997,8 @@ mod tests {
     }
 
     struct MockUdsPool {
-        sock: PathBuf,
+        admin_sock: PathBuf,
+        mon_sock: PathBuf,
         state: std::sync::Arc<std::sync::Mutex<MockUdsState>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         join: Option<std::thread::JoinHandle<()>>,
@@ -1993,7 +2007,7 @@ mod tests {
     impl MockUdsPool {
         fn start(run_dir: &Path, guid: ferraid_core::meta::Guid, pool_name: &str) -> Self {
             use ferraid_datapath::disk::pool_lock::{
-                RuntimeMeta, meta_json_path, pool_sock_path, write_runtime_meta,
+                RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, write_runtime_meta,
             };
             use ferraid_proto::rpc::{PROTOCOL_VERSION, WireRequest, WireResponse};
             use std::io::{BufRead, BufReader};
@@ -2001,11 +2015,12 @@ mod tests {
             use std::sync::atomic::AtomicBool;
             use std::sync::{Arc, Mutex};
 
-            let sock = pool_sock_path(run_dir, guid);
+            let admin_sock = admin_sock_path(run_dir, guid);
+            let mon_sock = mon_sock_path(run_dir, guid);
             assert!(
-                sock.as_os_str().len() < 100,
+                admin_sock.as_os_str().len() < 100,
                 "socket path too long for SUN_LEN: {}",
-                sock.display()
+                admin_sock.display()
             );
             write_runtime_meta(
                 &meta_json_path(run_dir, guid),
@@ -2020,9 +2035,9 @@ mod tests {
             )
             .unwrap();
 
-            let _ = std::fs::remove_file(&sock);
-            std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-            let listener = UnixListener::bind(&sock).unwrap();
+            let _ = std::fs::remove_file(&mon_sock);
+            std::fs::create_dir_all(mon_sock.parent().unwrap()).unwrap();
+            let listener = UnixListener::bind(&mon_sock).unwrap();
 
             let state = Arc::new(Mutex::new(MockUdsState {
                 default_events: EventsReply {
@@ -2173,7 +2188,8 @@ mod tests {
             });
 
             Self {
-                sock,
+                admin_sock,
+                mon_sock,
                 state,
                 stop,
                 join: Some(join),
@@ -2222,11 +2238,11 @@ mod tests {
     impl Drop for MockUdsPool {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            let _ = std::os::unix::net::UnixStream::connect(&self.sock);
+            let _ = std::os::unix::net::UnixStream::connect(&self.mon_sock);
             if let Some(j) = self.join.take() {
                 let _ = j.join();
             }
-            let _ = std::fs::remove_file(&self.sock);
+            let _ = std::fs::remove_file(&self.mon_sock);
         }
     }
 
@@ -2535,7 +2551,8 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cmd_events_follow_with_polls(
-            &mock.sock,
+            &mock.admin_sock,
+            &mock.mon_sock,
             Some(9),
             false,
             RenderStyle::PLAIN,
@@ -2686,7 +2703,15 @@ mod tests {
         mock.script_statuses([s1.clone(), s2.clone()], false);
 
         let mut out = Vec::new();
-        let code = run_watch_plain_with_polls(&mock.sock, 500, false, Some(2), &mut out).unwrap();
+        let code = run_watch_plain_with_polls(
+            &mock.admin_sock,
+            &mock.mon_sock,
+            500,
+            false,
+            Some(2),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(code, EXIT_OK);
         let out_s = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_s.lines().collect();
@@ -2714,7 +2739,15 @@ mod tests {
         // 2. JSON mode emits NDJSON `StatusInfo` snapshots with sampled `array_totals`.
         mock.script_statuses([s1.clone(), s2.clone()], false);
         let mut out = Vec::new();
-        let code = run_watch_plain_with_polls(&mock.sock, 2_000, true, Some(2), &mut out).unwrap();
+        let code = run_watch_plain_with_polls(
+            &mock.admin_sock,
+            &mock.mon_sock,
+            2_000,
+            true,
+            Some(2),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(code, EXIT_OK);
         let out_s = String::from_utf8(out).unwrap();
         let infos: Vec<StatusInfo> = out_s
@@ -2793,7 +2826,17 @@ mod tests {
         assert_eq!(top_json.lines().count(), 2);
 
         mock.script_statuses([s1.clone()], true);
-        assert_eq!(run_watch_plain(&mock.sock, 1_000, false).unwrap(), EXIT_OK);
+        assert_eq!(
+            run_watch_plain_with_io(
+                &mock.admin_sock,
+                &mock.mon_sock,
+                1_000,
+                false,
+                &mut std::io::stdout()
+            )
+            .unwrap(),
+            EXIT_OK
+        );
 
         mock.script_statuses([s1], true);
         assert_eq!(

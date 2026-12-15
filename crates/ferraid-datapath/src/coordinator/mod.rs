@@ -8,18 +8,21 @@
 //! thread's mailbox — `ferraid-ipc` reads [`PeekHandle`] directly.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_core::array::ArrayCore;
+use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole};
-use ferraid_proto::status::{ArrayState, EventKind, JobOutcome, Severity};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
+use ferraid_proto::status::{
+    ArrayState, EventKind, FailureReason, JobOutcome, MetadataStatus, Severity,
+};
+use ferraid_proto::telemetry::IoClass;
 
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringReactor;
@@ -136,6 +139,30 @@ pub(crate) struct BootContext {
     pub(crate) rebuild_checkpoint_interval: Duration,
 }
 
+/// One config member as the committed document records it (identity + layout +
+/// runtime dev path / failure reason — live health and per-disk metrics are
+/// joined in by [`CoordState::build_snapshot`]).
+pub(super) struct ConfigMember {
+    pub(super) name: String,
+    pub(super) guid: Guid,
+    pub(super) role: MemberRole,
+    pub(super) state: MemberState,
+    pub(super) dref: DiskRef,
+    pub(super) dev_path: String,
+    pub(super) slot: Option<u32>,
+    pub(super) io_offset: u64,
+    pub(super) failure_reason: Option<FailureReason>,
+}
+
+/// Per-member runtime tracking owned by [`CoordState`].
+#[derive(Clone, Default)]
+pub(super) struct MemberRuntime {
+    pub(super) dev_path: String,
+    pub(super) meta_path: Option<PathBuf>,
+    pub(super) dev_inode: Option<(u64, u64)>,
+    pub(super) failure_reason: Option<FailureReason>,
+}
+
 pub(crate) struct CoordState {
     pub(crate) core: Rc<Core>,
     exe: Rc<smol::LocalExecutor<'static>>,
@@ -143,6 +170,7 @@ pub(crate) struct CoordState {
     doorbell: Arc<EventfdDoorbell>,
     inflight: Rc<Cell<usize>>,
     pub(crate) config: Rc<ConfigManager>,
+    pub(super) members: RefCell<BTreeMap<Guid, MemberRuntime>>,
     pub(crate) jobs: JobRegistry,
     pub(crate) transitions: TransitionTracker,
     pub(crate) boot: BootContext,
@@ -154,6 +182,200 @@ pub(crate) struct CoordState {
 }
 
 impl CoordState {
+    pub(super) async fn commit_config(
+        &self,
+        mut edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let _guard = self.config.commit_lock.lock().await;
+        config::drive_commit_retry_loop(
+            |doc| {
+                let health = self.core.health();
+                doc.members_with_refs()
+                    .filter(|(_, dref)| {
+                        health
+                            .iter()
+                            .find(|&&(d, _)| d == *dref)
+                            .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
+                    })
+                    .map(|(m, _)| m.guid)
+                    .collect::<BTreeSet<Guid>>()
+            },
+            || {
+                let m = self.config.take_mirror()?;
+                let g = self.config.mirror_guids_snapshot();
+                Some((m, g))
+            },
+            |m, g, unhealthy| {
+                config::retain_mirror_with_guids(m, g, |guid| !unhealthy.contains(guid));
+                // Keep `self.config.mirror_guids` synced immediately so
+                // `disk_replica_count()` stays accurate during the `.await`.
+                self.config.set_mirror_guids(g.clone());
+            },
+            |m, g| {
+                self.config.restore_mirror_with_guids(m, g);
+            },
+            Some(&self.doorbell),
+            |doc, guids, us, failed_guid| {
+                self.record_config_io_timing(doc, guids, us, failed_guid);
+            },
+            |doc, dead_guid| {
+                if let Some((_, dref)) = doc.members_with_refs().find(|(m, _)| m.guid == dead_guid)
+                {
+                    self.core.fail_disk(dref);
+                }
+            },
+            |doc, seqno| {
+                self.config.refresh_doc_seqno(doc.clone(), seqno);
+                self.prune_members(doc);
+            },
+            |m| edit(m),
+        )
+        .await
+    }
+
+    fn record_config_io_timing(
+        &self,
+        doc: &ArrayMeta,
+        guids: &[Guid],
+        us: u64,
+        failed_guid: Option<Guid>,
+    ) {
+        let telem_map = self.dev_telemetry.borrow();
+        let now = Instant::now();
+        for (m, dref) in doc.members_with_refs() {
+            if guids.contains(&m.guid)
+                && let Some(telem) = telem_map.get(&dref)
+            {
+                telem.record_write_us(IoClass::Config, us);
+                if failed_guid == Some(m.guid) {
+                    telem.record_error(now);
+                }
+            }
+        }
+    }
+
+    fn prune_members(&self, doc: &ArrayMeta) {
+        self.members
+            .borrow_mut()
+            .retain(|g, _| doc.members.iter().any(|m| m.guid == *g));
+    }
+
+    pub(super) fn metadata_status(&self) -> MetadataStatus {
+        let doc = self.config.current().0;
+        config::compute_metadata_status(
+            doc.metadata_mode,
+            self.config.disk_replica_count(),
+            self.config.has_host_store(),
+            self.config.secondary_mirrors(),
+            self.boot.intent_log_dir.as_deref(),
+        )
+    }
+
+    pub(super) fn dev_path(&self, guid: Guid) -> Option<String> {
+        self.members
+            .borrow()
+            .get(&guid)
+            .map(|m| &m.dev_path)
+            .filter(|p| !p.is_empty())
+            .cloned()
+    }
+
+    pub(super) fn meta_path(&self, guid: Guid) -> Option<PathBuf> {
+        self.members
+            .borrow()
+            .get(&guid)
+            .and_then(|m| m.meta_path.clone())
+    }
+
+    pub(super) fn dev_inode(&self, guid: Guid) -> Option<(u64, u64)> {
+        self.members.borrow().get(&guid).and_then(|m| m.dev_inode)
+    }
+
+    pub(super) fn failure_reason(&self, guid: Guid) -> Option<FailureReason> {
+        self.members
+            .borrow()
+            .get(&guid)
+            .and_then(|m| m.failure_reason)
+    }
+
+    pub(super) fn set_failure_reason(&self, guid: Guid, reason: FailureReason) {
+        self.members
+            .borrow_mut()
+            .entry(guid)
+            .or_default()
+            .failure_reason = Some(reason);
+    }
+
+    pub(super) fn replace_member_runtime(
+        &self,
+        old: Guid,
+        new: Guid,
+        dev_path: String,
+        meta_path: Option<PathBuf>,
+        dev_inode: Option<(u64, u64)>,
+    ) {
+        let mut members = self.members.borrow_mut();
+        members.remove(&old);
+        let entry = members.entry(new).or_default();
+        entry.dev_path = dev_path;
+        entry.meta_path = meta_path;
+        entry.dev_inode = dev_inode;
+        entry.failure_reason = None;
+    }
+
+    pub(super) fn resolve(&self, spec: &str) -> Result<(DiskRef, Guid, MemberRole), String> {
+        let (doc, _) = self.config.current();
+        let err = match doc.resolve_member_spec(spec) {
+            Ok(target) => {
+                return doc
+                    .members_with_refs()
+                    .find(|(m, _)| m.guid == target.guid)
+                    .map(|(m, dref)| (dref, m.guid, m.role))
+                    .ok_or_else(|| format!("no such member: {spec}"));
+            }
+            Err(e) => e,
+        };
+        if !spec.is_empty() {
+            let members = self.members.borrow();
+            let path_hits: Vec<_> = doc
+                .members_with_refs()
+                .filter(|(m, _)| members.get(&m.guid).is_some_and(|rt| rt.dev_path == spec))
+                .collect();
+            if path_hits.len() == 1 {
+                let (m, dref) = path_hits[0];
+                return Ok((dref, m.guid, m.role));
+            }
+            if path_hits.len() > 1 {
+                return Err(format!(
+                    "device path '{spec}' matches {} members; address by name or GUID",
+                    path_hits.len()
+                ));
+            }
+        }
+        Err(err)
+    }
+
+    pub(super) fn member_statuses(&self) -> Vec<ConfigMember> {
+        let (doc, _) = self.config.current();
+        let members = self.members.borrow();
+        doc.members_with_refs()
+            .map(|(m, dref)| {
+                let rt = members.get(&m.guid);
+                ConfigMember {
+                    name: m.name.clone(),
+                    guid: m.guid,
+                    role: m.role,
+                    state: m.state,
+                    dref,
+                    dev_path: rt.map(|r| r.dev_path.clone()).unwrap_or_default(),
+                    slot: m.slot,
+                    io_offset: m.io_offset,
+                    failure_reason: rt.and_then(|r| r.failure_reason),
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn spawn(&self, fut: impl std::future::Future<Output = ()> + 'static) {
         self.inflight.set(self.inflight.get() + 1);
         let inflight = self.inflight.clone();
@@ -315,6 +537,13 @@ fn run(
     let resume_rebuild = boot.resume_rebuild;
     let started_at = boot.boot_ctx.started_at;
 
+    let placeholder_metadata = config::compute_metadata_status(
+        boot.info.meta.metadata_mode,
+        boot.config.disk_replica_count(),
+        boot.config.has_host_store(),
+        boot.config.secondary_mirrors(),
+        boot.boot_ctx.intent_log_dir.as_deref(),
+    );
     let peek = PeekHandle::new(CoreSnapshot::placeholder(
         boot.boot_ctx.boot_id,
         started_at,
@@ -324,7 +553,7 @@ fn run(
         granule_size,
         region_size,
         boot.boot_ctx.parity_cover,
-        boot.config.metadata_status(),
+        placeholder_metadata,
         read_only,
     ));
 
@@ -342,6 +571,7 @@ fn run(
         doorbell: channel.doorbell(),
         inflight: Rc::new(Cell::new(0usize)),
         config: boot.config,
+        members: RefCell::new(boot.members),
         jobs: JobRegistry::new(granule_size, region_size),
         transitions,
         boot: boot.boot_ctx,

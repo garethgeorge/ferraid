@@ -1007,8 +1007,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         let mut host_tentative_present = false;
         if let Some(ref host_store) = host {
             if let Some(env) = host_store.read_committed().await?
-                && let Some(doc) =
-                    validate_host_envelope(env, CommitPhase::Committed, expect_guid)
+                && let Some(doc) = validate_host_envelope(env, CommitPhase::Committed, expect_guid)
             {
                 max_epoch = max_epoch.max(doc.epoch);
                 max_observed_seqno = max_observed_seqno.max(doc.seqno);
@@ -1016,8 +1015,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             }
             if let Some(env) = host_store.read_tentative().await? {
                 host_tentative_present = true;
-                if let Some(doc) =
-                    validate_host_envelope(env, CommitPhase::Tentative, expect_guid)
+                if let Some(doc) = validate_host_envelope(env, CommitPhase::Tentative, expect_guid)
                 {
                     max_epoch = max_epoch.max(doc.epoch);
                     max_observed_seqno = max_observed_seqno.max(doc.seqno);
@@ -1456,7 +1454,10 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         // Fail fast before allocating seqno or touching any replica if the
         // serialized document exceeds any disk's config slot capacity.
         for (i, disk) in self.disks.iter().enumerate() {
-            let cap = disk.geom.config_slot_bytes().saturating_sub(PAGE_SIZE as u64);
+            let cap = disk
+                .geom
+                .config_slot_bytes()
+                .saturating_sub(PAGE_SIZE as u64);
             if blob.is_empty() || blob.len() as u64 > cap {
                 return Err((Some(i), ConfigStoreError::TooLarge));
             }
@@ -1468,6 +1469,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             .checked_mul(2)
             .ok_or((None, ConfigStoreError::CounterOverflow))?;
         let seqno = {
+            #[allow(unused_mut)]
             let mut st = self.state.borrow_mut();
             if st.next_epoch.checked_add(epochs_needed).is_none() {
                 return Err((None, ConfigStoreError::CounterOverflow));
@@ -1810,7 +1812,12 @@ mod tests {
             bad_ver.blob_hash,
         );
         assert!(!bad_ver.verify());
-        assert!(bad_ver.verify_detailed().unwrap_err().contains("format_version"));
+        assert!(
+            bad_ver
+                .verify_detailed()
+                .unwrap_err()
+                .contains("format_version")
+        );
 
         // Tampering meta invalidates blob_hash.
         let mut bad = env.clone();

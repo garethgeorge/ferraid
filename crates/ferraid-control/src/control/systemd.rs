@@ -249,11 +249,16 @@ mod tests {
         assert_eq!(recv_msg(&abs_server), "READY=1\nSTATUS=abstract ok");
 
         // 4. Malformed NOTIFY_SOCKET values fail cleanly with descriptive errors.
-        let rel_err = sd_notify_to(Some(OsStr::new("relative/bad.sock")), "WATCHDOG=1").unwrap_err();
+        let rel_err =
+            sd_notify_to(Some(OsStr::new("relative/bad.sock")), "WATCHDOG=1").unwrap_err();
         assert!(rel_err.to_string().contains("must start with '/' or '@'"));
 
         let empty_abs_err = sd_notify_to(Some(OsStr::new("@")), "WATCHDOG=1").unwrap_err();
-        assert!(empty_abs_err.to_string().contains("abstract socket name is empty"));
+        assert!(
+            empty_abs_err
+                .to_string()
+                .contains("abstract socket name is empty")
+        );
 
         let nul_err = sd_notify_to(Some(OsStr::new("/tmp/bad\0.sock")), "WATCHDOG=1").unwrap_err();
         assert!(nul_err.to_string().contains("interior NUL"));

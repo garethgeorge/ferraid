@@ -88,13 +88,13 @@ impl ConfirmModal {
 pub enum TuiAction {
     JobControl {
         pool_idx: usize,
-        pool_sock: PathBuf,
+        admin_sock: PathBuf,
         op: OpKind,
         action: JobAction,
     },
     Scrub {
         pool_idx: usize,
-        pool_sock: PathBuf,
+        admin_sock: PathBuf,
         verify_only: bool,
     },
 }
@@ -104,7 +104,8 @@ pub enum TuiAction {
 pub struct PoolSession {
     pub pool_name: String,
     pub pool_guid: Guid,
-    pub pool_sock: PathBuf,
+    pub admin_sock: PathBuf,
+    pub mon_sock: PathBuf,
     pub snapshot: Option<StatusInfo>,
     pub last_boot_id: Option<u64>,
     pub samples: VecDeque<MetricsSample>,
@@ -117,11 +118,12 @@ pub struct PoolSession {
 }
 
 impl PoolSession {
-    pub fn new(pool_name: String, pool_guid: Guid, pool_sock: PathBuf) -> Self {
+    pub fn new(pool_name: String, pool_guid: Guid, admin_sock: PathBuf, mon_sock: PathBuf) -> Self {
         Self {
             pool_name,
             pool_guid,
-            pool_sock,
+            admin_sock,
+            mon_sock,
             snapshot: None,
             last_boot_id: None,
             samples: VecDeque::with_capacity(MAX_RING_SAMPLES),
@@ -357,7 +359,7 @@ impl AppState {
     }
 
     /// Handle one keyboard event, returning an optional admin [`TuiAction`]
-    /// to dispatch over `pool.sock`.
+    /// to dispatch over `admin.sock`.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         // Ctrl+C always exits cleanly.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -371,12 +373,12 @@ impl AppState {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.modal = None;
                     let pool = self.current_pool()?;
-                    let sock = pool.pool_sock.clone();
+                    let sock = pool.admin_sock.clone();
                     let pool_idx = self.active_pool;
                     return match modal {
                         ConfirmModal::PauseOrResume { op, paused } => Some(TuiAction::JobControl {
                             pool_idx,
-                            pool_sock: sock,
+                            admin_sock: sock,
                             op,
                             action: if paused {
                                 JobAction::Resume
@@ -386,13 +388,13 @@ impl AppState {
                         }),
                         ConfirmModal::Cancel { op } => Some(TuiAction::JobControl {
                             pool_idx,
-                            pool_sock: sock,
+                            admin_sock: sock,
                             op,
                             action: JobAction::Cancel,
                         }),
                         ConfirmModal::ScrubOrVerify { verify_only } => Some(TuiAction::Scrub {
                             pool_idx,
-                            pool_sock: sock,
+                            admin_sock: sock,
                             verify_only,
                         }),
                     };

@@ -115,9 +115,12 @@ fn run_seed(seed: u64) -> Result<(), u64> {
 
     let meta = initial_meta(n_disks, geom);
     let array_guid = meta.array_guid;
-    let mut mirror =
-        block_on(ConfigMirror::format(all_disks.clone(), None::<NoHost>, meta))
-            .expect("format succeeds");
+    let mut mirror = block_on(ConfigMirror::format(
+        all_disks.clone(),
+        None::<NoHost>,
+        meta,
+    ))
+    .expect("format succeeds");
     let mut active: Vec<usize> = (0..n_disks).collect();
     let mut edit_id = 1u64;
 

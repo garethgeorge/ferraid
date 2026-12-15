@@ -25,13 +25,13 @@ use ferraid_proto::status::{
     CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, MemberStatus, Severity,
 };
 
+use super::CoordState;
 use super::jobs::{
     BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
 };
 use super::mailbox::{CoordRpcError, ExecuteOutcome};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
-use super::{CoordState, Core};
 use crate::disk::discovery::MatchedResumeSpare;
 use crate::disk::planner::{
     OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
@@ -166,7 +166,7 @@ impl CoordState {
             reply(Err("array is recovering".into()));
             return;
         }
-        let (dref, guid, _role) = match self.config.resolve(&disk) {
+        let (dref, guid, _role) = match self.resolve(&disk) {
             Ok(r) => r,
             Err(e) => {
                 reply(Err(e));
@@ -181,9 +181,7 @@ impl CoordState {
             .map(|m| m.name.clone())
             .unwrap_or(disk);
         self.core.fail_disk(dref);
-        self.config.drop_from_fanout(guid);
-        self.config
-            .set_failure_reason(guid, FailureReason::AdminFail);
+        self.set_failure_reason(guid, FailureReason::AdminFail);
         self.sync_array_state();
         self.publish_snapshot();
         self.peek.emit_event(
@@ -228,7 +226,7 @@ impl CoordState {
             reply(Err("a replace/rebuild is already running".into()));
             return;
         }
-        let resolved = match self.config.resolve(&disk) {
+        let resolved = match self.resolve(&disk) {
             Ok(r) => r,
             Err(e) => {
                 self.jobs.rebuild.abort();
@@ -258,7 +256,7 @@ impl CoordState {
             reply(Err("a replace/rebuild is already running".into()));
             return;
         }
-        let resolved = match self.config.resolve(&disk) {
+        let resolved = match self.resolve(&disk) {
             Ok(r) => r,
             Err(e) => {
                 self.jobs.rebuild.abort();
@@ -292,7 +290,7 @@ impl CoordState {
             let (_dref, old_guid, role) = resolved;
             let (doc, _) = state.config.current();
             let metadata_mode = doc.metadata_mode;
-            let old_inode = state.config.dev_inode(old_guid);
+            let old_inode = state.dev_inode(old_guid);
             let path_bg = path.clone();
 
             let open_res = state
@@ -434,16 +432,13 @@ impl CoordState {
     }
 
     fn recorded_dev_path(&self, disk: &str) -> Result<PathBuf, String> {
-        let (_dref, guid, _role) = self.config.resolve(disk)?;
-        self.config
-            .dev_path(guid)
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                format!(
-                    "member '{disk}' has no recorded device path (it was assembled with a \
+        let (_dref, guid, _role) = self.resolve(disk)?;
+        self.dev_path(guid).map(PathBuf::from).ok_or_else(|| {
+            format!(
+                "member '{disk}' has no recorded device path (it was assembled with a \
                      stand-in for the missing disk); use `replace` with an explicit device"
-                )
-            })
+            )
+        })
     }
 
     pub(super) fn on_scrub(
@@ -611,13 +606,13 @@ impl CoordState {
 
         let (doc, seqno) = self.config.current();
         let target_member = if let Some(spec) = online_action_target_disk(action) {
-            match self.config.resolve(spec) {
+            match self.resolve(spec) {
                 Ok((_dref, guid, role)) => {
                     let name = doc
                         .member(guid)
                         .map(|m| m.name.clone())
                         .unwrap_or_else(|| spec.to_string());
-                    let rec_path = self.config.dev_path(guid).map(PathBuf::from);
+                    let rec_path = self.dev_path(guid).map(PathBuf::from);
                     Some((name, role, rec_path))
                 }
                 Err(e) => return Err(CoordRpcError::err(RpcErrorCode::NotFound, e)),
@@ -759,7 +754,7 @@ impl CoordState {
                 _ => {
                     let _ = done.send(Err(CoordRpcError::err(
                         RpcErrorCode::InvalidRequest,
-                        "offline actions cannot be planned or executed on pool.sock",
+                        "offline actions cannot be planned or executed on admin.sock",
                     )));
                 }
             }
@@ -796,8 +791,7 @@ impl CoordState {
             .map(|m| m.name.clone())
             .collect();
         let res = self
-            .config
-            .commit(|m| {
+            .commit_config(|m| {
                 for g in &target {
                     if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == *g) {
                         mm.state = MemberState::Failed;
@@ -840,7 +834,6 @@ impl CoordState {
         let health = self.core.health();
         let disk_metrics = self.core.disk_metrics();
         let stale: Vec<(Guid, String, Option<String>)> = self
-            .config
             .member_statuses()
             .into_iter()
             .filter(|m| {
@@ -858,15 +851,15 @@ impl CoordState {
                 (m.guid, m.name, err_str)
             })
             .collect();
-        self.transitions.record_reconciled_failed_count(failed_count);
+        self.transitions
+            .record_reconciled_failed_count(failed_count);
         if stale.is_empty() {
             self.transitions.set_pending_failure_persist(false);
             return;
         }
         for (g, name, err_str) in &stale {
-            self.config.drop_from_fanout(*g);
-            if self.config.failure_reason(*g).is_none() {
-                self.config.set_failure_reason(*g, FailureReason::IoError);
+            if self.failure_reason(*g).is_none() {
+                self.set_failure_reason(*g, FailureReason::IoError);
                 self.peek.emit_event(
                     Severity::Error,
                     EventKind::DiskFailed {
@@ -934,7 +927,7 @@ fn check_online_preconditions(
     if !action.is_online() {
         return Err(CoordRpcError::err(
             RpcErrorCode::InvalidRequest,
-            "offline actions cannot be planned or executed on pool.sock",
+            "offline actions cannot be planned or executed on admin.sock",
         ));
     }
     Ok(())

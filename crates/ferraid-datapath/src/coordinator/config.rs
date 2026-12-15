@@ -1,296 +1,66 @@
-//! The mirrored-config concern, extracted from the coordinator loop into a
-//! single owner: [`ConfigManager`].
+//! Pure config-mirror persistence owned by the coordinator: [`ConfigManager`].
 //!
-//! Bundles:
-//! - the config **mirror** over live member disks + optional offloaded host
-//!   store, serialized via `AsyncMutex` and taken out of its `RefCell` across
-//!   awaits;
-//! - the committed **document + seqno cache** for lock-free snapshot builds
-//!   (kept monotonically aligned even if a Phase-2 commit partially succeeded
-//!   before returning a non-fatal error);
-//! - the live member **runtime table** (`MemberRuntime` keyed by member GUID:
-//!   `dev_path`, `meta_path`, `dev_inode`, mirror `fanout` slice, and `failure_reason`);
-//! - per-member `IoClass::Config` write-latency recording into the member's
-//!   shared `Arc<AtomicDiskTelemetry>`;
-//! - `last_mirror_report()` and `is_single_config_copy()` inspection
-//!   against [`PosixHostConfigStore`].
+//! Holds ONLY:
+//! - the serialized `AsyncMutex` + `ConfigMirror` (taken out of its `RefCell`
+//!   across `.await`s while keeping `mirror_guids` intact and lock-free);
+//! - `mirror_guids` kept 1:1 parallel with `mirror`'s disk vector so
+//!   `retain_replicas` / `add_replica` / `remove_replica` keep surviving
+//!   disks' cached slot states (`disk.slot`) warm across commits;
+//! - optional [`PosixHostConfigStore`] handle (`Arc`-backed cheap reads for
+//!   lock-free `last_mirror_report()` and `is_single_config_copy()`);
+//! - committed `(ArrayMeta, seqno)` cache for lock-free snapshot builds.
+//!
+//! Runtime member tracking and `CoordState::commit_config` live on `CoordState`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::rc::Rc;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use ferraid_core::async_mutex::AsyncMutex;
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_core::dev_adapters::WindowedDev;
-use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode};
+use ferraid_core::meta::{ArrayMeta, Guid, MetadataMode};
 use ferraid_core::meta_region::MetaGeometry;
-use ferraid_proto::status::{FailureReason, MetadataStatus};
-use ferraid_proto::telemetry::IoClass;
+use ferraid_proto::status::MetadataStatus;
 
 use super::mailbox::{EventfdDoorbell, wake_doorbell};
 use crate::disk::discovery::UringSlice;
 use crate::disk::host_config::{MirrorReport, PosixHostConfigStore};
-use crate::io::metered_dev::AtomicDiskTelemetry;
 use crate::io::uring_dev::UringDev;
 
-/// One config member as the committed document records it (identity + layout +
-/// runtime dev path / failure reason — live health and per-disk metrics are
-/// joined in by `CoordState::build_snapshot`).
-pub(crate) struct ConfigMember {
-    pub(crate) name: String,
-    pub(crate) guid: Guid,
-    pub(crate) role: MemberRole,
-    pub(crate) state: MemberState,
-    pub(crate) dref: DiskRef,
-    pub(crate) dev_path: String,
-    pub(crate) slot: Option<u32>,
-    pub(crate) io_offset: u64,
-    pub(crate) failure_reason: Option<FailureReason>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct MemberRuntime {
-    pub(crate) dev_path: String,
-    pub(crate) meta_path: Option<PathBuf>,
-    pub(crate) dev_inode: Option<(u64, u64)>,
-    pub(crate) fanout: Option<(UringSlice, MetaGeometry)>,
-    pub(crate) failure_reason: Option<FailureReason>,
-}
-
-type Mirror = ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>;
-type TelemetryMap = Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>;
+pub(super) type Mirror = ConfigMirror<WindowedDev<UringDev>, PosixHostConfigStore>;
 
 pub(crate) struct ConfigManager {
-    commit_lock: AsyncMutex,
+    pub(super) commit_lock: AsyncMutex,
     mirror: RefCell<Option<Mirror>>,
-    /// Cheap `Arc`-backed clone of the mirror's host store so lock-free
-    /// `last_mirror_report` and `is_single_config_copy` work even while
-    /// `mirror` is taken across an await.
-    host_store: PosixHostConfigStore,
-    /// Optional coordinator doorbell used to bridge offloaded host-config
-    /// worker wakes directly into `UringReactor::submit_and_drain`.
-    doorbell: Option<Arc<EventfdDoorbell>>,
+    /// Kept 1:1 aligned with `mirror`'s disk vector and NEVER taken across
+    /// `.await`, so `disk_replica_count()` stays lock-free and accurate even
+    /// while a commit is in flight.
+    mirror_guids: RefCell<Vec<Guid>>,
+    /// Cheap `Arc`-backed clone of the mirror's host store (when configured) so
+    /// lock-free `last_mirror_report` and `is_single_config_copy` work while
+    /// `mirror` is taken across an `.await`.
+    host_store: Option<PosixHostConfigStore>,
     cache: RefCell<(ArrayMeta, u64)>,
-    members: RefCell<BTreeMap<Guid, MemberRuntime>>,
-    boot_single_config_copy: bool,
-    intent_log_dir: Option<PathBuf>,
-    /// Optional reference to per-member atomic OS telemetry handles so config
-    /// mirror commits record `IoClass::Config` latency and errors.
-    dev_telemetry: RefCell<Option<TelemetryMap>>,
 }
 
 impl ConfigManager {
-    pub(crate) fn new(
-        mirror: Mirror,
-        doc: ArrayMeta,
-        seqno: u64,
-        members: BTreeMap<Guid, MemberRuntime>,
-        boot_single_config_copy: bool,
-        intent_log_dir: Option<PathBuf>,
-        doorbell: Option<Arc<EventfdDoorbell>>,
-    ) -> Self {
-        let host_store = mirror.host().clone();
+    pub(crate) fn new(mirror: Mirror, mirror_guids: Vec<Guid>, doc: ArrayMeta, seqno: u64) -> Self {
+        assert_eq!(
+            mirror.disk_count(),
+            mirror_guids.len(),
+            "ConfigManager::new requires 1:1 mirror disk_count and mirror_guids"
+        );
+        let host_store = mirror.host().cloned();
         Self {
             commit_lock: AsyncMutex::new(),
             mirror: RefCell::new(Some(mirror)),
+            mirror_guids: RefCell::new(mirror_guids),
             host_store,
-            doorbell,
             cache: RefCell::new((doc, seqno)),
-            members: RefCell::new(members),
-            boot_single_config_copy,
-            intent_log_dir,
-            dev_telemetry: RefCell::new(None),
-        }
-    }
-
-    pub(crate) fn attach_telemetry(&self, telemetry: TelemetryMap) {
-        *self.dev_telemetry.borrow_mut() = Some(telemetry);
-    }
-
-    fn record_config_io_timing(&self, guids: &[Guid], us: u64, failed_guid: Option<Guid>) {
-        let Some(ref telem_rc) = *self.dev_telemetry.borrow() else {
-            return;
-        };
-        let doc = self.cache.borrow().0.clone();
-        let telem_map = telem_rc.borrow();
-        let now = Instant::now();
-        for (m, dref) in doc.members_with_refs() {
-            if guids.contains(&m.guid)
-                && let Some(telem) = telem_map.get(&dref)
-            {
-                telem.record_write_us(IoClass::Config, us);
-                if failed_guid == Some(m.guid) {
-                    telem.record_error(now);
-                }
-            }
-        }
-    }
-
-    /// Synchronize the in-RAM cache and runtime member table directly from
-    /// `mirror` whenever `mirror.seqno()` advanced (including on partial
-    /// Phase-2 commits that later return a non-fatal error).
-    fn refresh_from_mirror(&self, mirror: &Mirror) {
-        let doc = mirror.current();
-        let seqno = mirror.seqno();
-        *self.cache.borrow_mut() = (doc.clone(), seqno);
-        let mut members = self.members.borrow_mut();
-        members.retain(|g, _| doc.members.iter().any(|m| m.guid == *g));
-        for m in &doc.members {
-            let entry = members.entry(m.guid).or_default();
-            if m.state == MemberState::Failed {
-                entry.fanout = None;
-            }
-        }
-    }
-
-    /// Commit one config edit through the mirror. Prunes fatally failed member
-    /// replicas from `members` fan-out and retries on remaining replicas;
-    /// records `IoClass::Config` latency for every fanned-out replica.
-    ///
-    /// If Phase 2 already committed on at least one replica before another
-    /// replica returned an error (`mirror.seqno() > cached_seqno`), refreshes
-    /// `cache` and `members` from `mirror` so `CoreSnapshot` never serves a
-    /// stale seqno.
-    pub(crate) async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
-        let _guard = self.commit_lock.lock().await;
-        loop {
-            let Some(mut mirror) = self.mirror.borrow_mut().take() else {
-                return Err("config mirror unavailable (internal error)".into());
-            };
-            let fanout_entries: Vec<(Guid, UringSlice, MetaGeometry)> = self
-                .members
-                .borrow()
-                .iter()
-                .filter_map(|(&g, m)| m.fanout.as_ref().map(|(s, geom)| (g, s.clone(), *geom)))
-                .collect();
-            let fanout_guids: Vec<Guid> = fanout_entries.iter().map(|(g, _, _)| *g).collect();
-            if fanout_entries.is_empty() && !mirror.host().is_enabled() {
-                *self.mirror.borrow_mut() = Some(mirror);
-                return Err("config update failed: no active config replicas remain".into());
-            }
-            let mut disks: Vec<(WindowedDev<UringDev>, MetaGeometry)> =
-                Vec::with_capacity(fanout_entries.len());
-            for (_, slice, geom) in &fanout_entries {
-                match slice.to_window() {
-                    Ok(win) => disks.push((win, *geom)),
-                    Err(e) => {
-                        *self.mirror.borrow_mut() = Some(mirror);
-                        return Err(format!("config window build failed: {e}"));
-                    }
-                }
-            }
-            mirror.set_disks(disks);
-            let t0 = Instant::now();
-            let res = if let Some(ref doorbell) = self.doorbell {
-                wake_doorbell(
-                    Arc::clone(doorbell),
-                    mirror.update_reporting_failed(|m| edit(m)),
-                )
-                .await
-            } else {
-                mirror.update_reporting_failed(|m| edit(m)).await
-            };
-            let us = t0.elapsed().as_micros() as u64;
-            match res {
-                Ok(seqno) => {
-                    self.refresh_from_mirror(&mirror);
-                    *self.mirror.borrow_mut() = Some(mirror);
-                    self.record_config_io_timing(&fanout_guids, us, None);
-                    return Ok(seqno);
-                }
-                Err((Some(idx), ConfigStoreError::Dev(e))) if e.is_fatal() => {
-                    let dead_guid = fanout_entries[idx].0;
-                    log::warn!(
-                        "config commit failed fatally on member {dead_guid}: {e}; \
-                         dropping it from mirror fan-out and retrying"
-                    );
-                    self.drop_from_fanout(dead_guid);
-                    if mirror.seqno() > self.cache.borrow().1 {
-                        self.refresh_from_mirror(&mirror);
-                    }
-                    *self.mirror.borrow_mut() = Some(mirror);
-                    self.record_config_io_timing(&fanout_guids, us, Some(dead_guid));
-                    continue;
-                }
-                Err((_, e)) => {
-                    if mirror.seqno() > self.cache.borrow().1 {
-                        self.refresh_from_mirror(&mirror);
-                    }
-                    *self.mirror.borrow_mut() = Some(mirror);
-                    self.record_config_io_timing(&fanout_guids, us, None);
-                    return Err(format!("config update failed: {e}"));
-                }
-            }
-        }
-    }
-
-    /// Latest secondary-mirror fan-out report from [`PosixHostConfigStore`].
-    pub(crate) fn last_mirror_report(&self) -> MirrorReport {
-        self.host_store.last_mirror_report()
-    }
-
-    /// Lock-free `SingleConfigCopy` check for snapshots.
-    pub(crate) fn is_single_config_copy(&self) -> bool {
-        let doc = &self.cache.borrow().0;
-        if doc.metadata_mode != MetadataMode::External || !self.host_store.is_enabled() {
-            return false;
-        }
-        if self.host_store.secondary_mirrors().is_empty() {
-            return true;
-        }
-        let report = self.host_store.last_mirror_report();
-        if report.configured > 0 {
-            report.reachable == 0
-        } else if self.host_store.has_offload() {
-            self.boot_single_config_copy
-        } else {
-            self.host_store.check_external_redundancy().is_some()
-        }
-    }
-
-    /// Build structured [`MetadataStatus`] for `ArrayStatus::metadata`.
-    pub(crate) fn metadata_status(&self) -> MetadataStatus {
-        let doc = self.cache.borrow().0.clone();
-        let fanout_count = self
-            .members
-            .borrow()
-            .values()
-            .filter(|m| m.fanout.is_some())
-            .count();
-        match doc.metadata_mode {
-            MetadataMode::Gpt => {
-                let host_copy = usize::from(self.host_store.is_enabled());
-                MetadataStatus::Gpt {
-                    copies: fanout_count + host_copy,
-                    intent_dir: self
-                        .intent_log_dir
-                        .as_ref()
-                        .map(|p| p.display().to_string()),
-                }
-            }
-            MetadataMode::External => {
-                let meta_dir = self
-                    .intent_log_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                let backup_paths: Vec<String> = self
-                    .host_store
-                    .secondary_mirrors()
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                let config_copies = 1 + backup_paths.len();
-                MetadataStatus::External {
-                    meta_dir,
-                    config_copies,
-                    backup_paths,
-                }
-            }
         }
     }
 
@@ -303,128 +73,257 @@ impl ConfigManager {
         self.mirror.borrow().is_none()
     }
 
-    pub(crate) fn dev_path(&self, guid: Guid) -> Option<String> {
-        self.members
-            .borrow()
-            .get(&guid)
-            .map(|m| &m.dev_path)
-            .filter(|p| !p.is_empty())
-            .cloned()
+    /// Number of active on-disk config replicas (lock-free).
+    pub(crate) fn disk_replica_count(&self) -> usize {
+        self.mirror_guids.borrow().len()
     }
 
-    pub(crate) fn meta_path(&self, guid: Guid) -> Option<PathBuf> {
-        self.members
-            .borrow()
-            .get(&guid)
-            .and_then(|m| m.meta_path.clone())
+    pub(crate) fn has_host_store(&self) -> bool {
+        self.host_store.is_some()
     }
 
-    pub(crate) fn dev_inode(&self, guid: Guid) -> Option<(u64, u64)> {
-        self.members.borrow().get(&guid).and_then(|m| m.dev_inode)
+    pub(crate) fn secondary_mirrors(&self) -> &[PathBuf] {
+        self.host_store
+            .as_ref()
+            .map(PosixHostConfigStore::secondary_mirrors)
+            .unwrap_or(&[])
     }
 
-    pub(crate) fn failure_reason(&self, guid: Guid) -> Option<FailureReason> {
-        self.members
-            .borrow()
-            .get(&guid)
-            .and_then(|m| m.failure_reason)
+    /// Latest secondary-mirror fan-out report from [`PosixHostConfigStore`].
+    pub(crate) fn last_mirror_report(&self) -> MirrorReport {
+        self.host_store
+            .as_ref()
+            .map(PosixHostConfigStore::last_mirror_report)
+            .unwrap_or_default()
     }
 
-    pub(crate) fn set_failure_reason(&self, guid: Guid, reason: FailureReason) {
-        self.members
-            .borrow_mut()
-            .entry(guid)
-            .or_default()
-            .failure_reason = Some(reason);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn clear_failure_reason(&self, guid: Guid) {
-        if let Some(m) = self.members.borrow_mut().get_mut(&guid) {
-            m.failure_reason = None;
+    /// Lock-free `SingleConfigCopy` check for snapshots.
+    pub(crate) fn is_single_config_copy(&self) -> bool {
+        let doc = &self.cache.borrow().0;
+        if doc.metadata_mode != MetadataMode::External {
+            return false;
         }
-    }
-
-    pub(crate) fn resolve(&self, spec: &str) -> Result<(DiskRef, Guid, MemberRole), String> {
-        let cache = self.cache.borrow();
-        let doc = &cache.0;
-        let err = match doc.resolve_member_spec(spec) {
-            Ok(target) => {
-                return doc
-                    .members_with_refs()
-                    .find(|(m, _)| m.guid == target.guid)
-                    .map(|(m, dref)| (dref, m.guid, m.role))
-                    .ok_or_else(|| format!("no such member: {spec}"));
-            }
-            Err(e) => e,
+        let Some(ref host) = self.host_store else {
+            return false;
         };
-        if !spec.is_empty() {
-            let members = self.members.borrow();
-            let path_hits: Vec<_> = doc
-                .members_with_refs()
-                .filter(|(m, _)| members.get(&m.guid).is_some_and(|rt| rt.dev_path == spec))
-                .collect();
-            if path_hits.len() == 1 {
-                let (m, dref) = path_hits[0];
-                return Ok((dref, m.guid, m.role));
-            }
-            if path_hits.len() > 1 {
-                return Err(format!(
-                    "device path '{spec}' matches {} members; address by name or GUID",
-                    path_hits.len()
-                ));
-            }
+        if host.secondary_mirrors().is_empty() {
+            return true;
         }
-        Err(err)
+        let r = host.last_mirror_report();
+        r.configured > 0 && r.reachable == 0
     }
 
-    pub(crate) fn drop_from_fanout(&self, guid: Guid) {
-        if let Some(m) = self.members.borrow_mut().get_mut(&guid) {
-            m.fanout = None;
-        }
-    }
-
-    pub(crate) fn add_to_fanout(&self, guid: Guid, slice: UringSlice, geom: MetaGeometry) {
-        self.members.borrow_mut().entry(guid).or_default().fanout = Some((slice, geom));
-    }
-
-    pub(crate) fn replace_member_runtime(
+    /// Append a disk replica to `mirror` + `mirror_guids` while preserving
+    /// every surviving disk's cached `slot` state. If `guid` is already present,
+    /// replaces it without disturbing sibling disks.
+    pub(crate) fn add_replica(
         &self,
-        old: Guid,
-        new: Guid,
-        dev_path: String,
-        meta_path: Option<PathBuf>,
-        dev_inode: Option<(u64, u64)>,
-    ) {
-        let mut members = self.members.borrow_mut();
-        members.remove(&old);
-        let entry = members.entry(new).or_default();
-        entry.dev_path = dev_path;
-        entry.meta_path = meta_path;
-        entry.dev_inode = dev_inode;
-        entry.failure_reason = None;
+        guid: Guid,
+        slice: &UringSlice,
+        geom: MetaGeometry,
+    ) -> Result<(), String> {
+        let win = slice
+            .to_window()
+            .map_err(|e| format!("config window build failed: {e}"))?;
+        let mut mirror_slot = self.mirror.borrow_mut();
+        let Some(ref mut mirror) = *mirror_slot else {
+            return Err("config mirror unavailable (commit in flight)".into());
+        };
+        let mut guids = self.mirror_guids.borrow_mut();
+        if guids.contains(&guid) {
+            let flags: Vec<bool> = guids.iter().map(|&g| g != guid).collect();
+            mirror.retain_disks(|i| flags[i]);
+            guids.retain(|&g| g != guid);
+        }
+        mirror.push_disk(win, geom);
+        guids.push(guid);
+        debug_assert_eq!(mirror.disk_count(), guids.len());
+        Ok(())
     }
 
-    pub(crate) fn member_statuses(&self) -> Vec<ConfigMember> {
-        let cache = self.cache.borrow();
-        let doc = &cache.0;
-        let members = self.members.borrow();
-        doc.members_with_refs()
-            .map(|(m, dref)| {
-                let rt = members.get(&m.guid);
-                ConfigMember {
-                    name: m.name.clone(),
-                    guid: m.guid,
-                    role: m.role,
-                    state: m.state,
-                    dref,
-                    dev_path: rt.map(|r| r.dev_path.clone()).unwrap_or_default(),
-                    slot: m.slot,
-                    io_offset: m.io_offset,
-                    failure_reason: rt.and_then(|r| r.failure_reason),
+    /// Remove `guid` from `mirror` + `mirror_guids`, preserving cached `slot`
+    /// state on all surviving disks.
+    pub(crate) fn remove_replica(&self, guid: Guid) {
+        self.retain_replicas(|&g| g != guid);
+    }
+
+    /// Filter `mirror` + `mirror_guids` in lockstep, preserving cached `slot`
+    /// state on all retained disks.
+    pub(crate) fn retain_replicas(&self, mut keep: impl FnMut(&Guid) -> bool) {
+        let mut mirror_slot = self.mirror.borrow_mut();
+        let Some(ref mut mirror) = *mirror_slot else {
+            return;
+        };
+        let mut guids = self.mirror_guids.borrow_mut();
+        retain_mirror_with_guids(mirror, &mut guids, |g| keep(g));
+    }
+
+    // ---- Narrow helpers used only by `CoordState::commit_config` -----------
+
+    pub(super) fn take_mirror(&self) -> Option<Mirror> {
+        self.mirror.borrow_mut().take()
+    }
+
+    pub(super) fn restore_mirror_with_guids(&self, mirror: Mirror, guids: Vec<Guid>) {
+        debug_assert_eq!(mirror.disk_count(), guids.len());
+        *self.mirror_guids.borrow_mut() = guids;
+        *self.mirror.borrow_mut() = Some(mirror);
+    }
+
+    pub(super) fn set_mirror_guids(&self, guids: Vec<Guid>) {
+        *self.mirror_guids.borrow_mut() = guids;
+    }
+
+    pub(super) fn mirror_guids_snapshot(&self) -> Vec<Guid> {
+        self.mirror_guids.borrow().clone()
+    }
+
+    pub(super) fn refresh_doc_seqno(&self, doc: ArrayMeta, seqno: u64) {
+        *self.cache.borrow_mut() = (doc, seqno);
+    }
+}
+
+pub(super) fn retain_mirror_with_guids<D: BlockDev>(
+    mirror: &mut ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+    guids: &mut Vec<Guid>,
+    mut keep: impl FnMut(&Guid) -> bool,
+) {
+    let flags: Vec<bool> = guids.iter().map(&mut keep).collect();
+    mirror.retain_disks(|i| flags[i]);
+    let mut i = 0usize;
+    guids.retain(|_| {
+        let k = flags[i];
+        i += 1;
+        k
+    });
+    debug_assert_eq!(mirror.disk_count(), guids.len());
+}
+
+/// Execute one doorbell-aware `update_reporting_failed` against `mirror`.
+pub(super) async fn commit_mirror_doc<D: BlockDev>(
+    mirror: &mut ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+    doorbell: Option<&Arc<EventfdDoorbell>>,
+    mut edit: impl FnMut(&mut ArrayMeta),
+) -> Result<u64, (Option<usize>, ConfigStoreError)> {
+    match doorbell {
+        Some(db) => {
+            wake_doorbell(Arc::clone(db), mirror.update_reporting_failed(|m| edit(m))).await
+        }
+        None => mirror.update_reporting_failed(|m| edit(m)).await,
+    }
+}
+
+/// Shared retry + Phase-2-partial-commit guard used by [`super::CoordState::commit_config`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
+    mut get_unhealthy: impl FnMut(&ArrayMeta) -> BTreeSet<Guid>,
+    mut take_mirror: impl FnMut() -> Option<(
+        ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+        Vec<Guid>,
+    )>,
+    mut retain_active: impl FnMut(
+        &mut ConfigMirror<WindowedDev<D>, PosixHostConfigStore>,
+        &mut Vec<Guid>,
+        &BTreeSet<Guid>,
+    ),
+    mut restore_mirror: impl FnMut(ConfigMirror<WindowedDev<D>, PosixHostConfigStore>, Vec<Guid>),
+    doorbell: Option<&Arc<EventfdDoorbell>>,
+    mut on_timing: impl FnMut(&ArrayMeta, &[Guid], u64, Option<Guid>),
+    mut on_fatal_disk: impl FnMut(&ArrayMeta, Guid),
+    mut on_committed: impl FnMut(&ArrayMeta, u64),
+    mut edit: impl FnMut(&mut ArrayMeta),
+) -> Result<u64, String> {
+    loop {
+        let Some((mut mirror, mut active_guids)) = take_mirror() else {
+            return Err("config mirror unavailable (internal error)".into());
+        };
+        let doc_snapshot = mirror.current();
+        let unhealthy = get_unhealthy(&doc_snapshot);
+        retain_active(&mut mirror, &mut active_guids, &unhealthy);
+
+        let prev_seqno = mirror.seqno();
+        if active_guids.is_empty() && mirror.host().is_none() {
+            restore_mirror(mirror, active_guids);
+            return Err("config update failed: no active config replicas remain".into());
+        }
+
+        let t0 = Instant::now();
+        let res = commit_mirror_doc(&mut mirror, doorbell, |m| edit(m)).await;
+        let us = t0.elapsed().as_micros() as u64;
+        let failed_guid = res
+            .as_ref()
+            .err()
+            .and_then(|(idx, _)| idx.and_then(|i| active_guids.get(i).copied()));
+        on_timing(&doc_snapshot, &active_guids, us, failed_guid);
+
+        match res {
+            Ok(seqno) => {
+                on_committed(&mirror.current(), seqno);
+                restore_mirror(mirror, active_guids);
+                return Ok(seqno);
+            }
+            Err((Some(idx), ConfigStoreError::Dev(e))) if e.is_fatal() => {
+                let dead_guid = active_guids[idx];
+                on_fatal_disk(&doc_snapshot, dead_guid);
+                retain_mirror_with_guids(&mut mirror, &mut active_guids, |&g| g != dead_guid);
+                if mirror.seqno() > prev_seqno {
+                    let seqno = mirror.seqno();
+                    log::warn!(
+                        "config commit hit fatal error on member {dead_guid} ({e}) after \
+                         Phase 2 committed seqno {seqno}; dropped failed replica without \
+                         re-applying edit"
+                    );
+                    on_committed(&mirror.current(), seqno);
+                    restore_mirror(mirror, active_guids);
+                    return Ok(seqno);
                 }
-            })
-            .collect()
+                log::warn!(
+                    "config commit failed fatally on member {dead_guid} during Phase 1 ({e}); \
+                     dropping failed replica and retrying"
+                );
+                restore_mirror(mirror, active_guids);
+                continue;
+            }
+            Err((_, e)) => {
+                if mirror.seqno() > prev_seqno {
+                    on_committed(&mirror.current(), mirror.seqno());
+                }
+                restore_mirror(mirror, active_guids);
+                return Err(format!("config update failed: {e}"));
+            }
+        }
+    }
+}
+
+/// Shared calculation for [`MetadataStatus`] used by both boot placeholder
+/// snapshots and [`super::CoordState::metadata_status`].
+pub(super) fn compute_metadata_status(
+    mode: MetadataMode,
+    disk_replicas: usize,
+    has_host_store: bool,
+    secondary_mirrors: &[PathBuf],
+    intent_log_dir: Option<&Path>,
+) -> MetadataStatus {
+    match mode {
+        MetadataMode::Gpt => MetadataStatus::Gpt {
+            copies: disk_replicas + usize::from(has_host_store),
+            intent_dir: intent_log_dir.map(|p| p.display().to_string()),
+        },
+        MetadataMode::External => {
+            let meta_dir = intent_log_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let backup_paths: Vec<String> = secondary_mirrors
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let config_copies = usize::from(has_host_store) + backup_paths.len();
+            MetadataStatus::External {
+                meta_dir,
+                config_copies,
+                backup_paths,
+            }
+        }
     }
 }
 
@@ -438,45 +337,64 @@ mod tests {
         geometry_from_anchor, intent_params_with_epoch,
     };
     use crate::io::uring_dev::UringReactor;
-    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta, ParityScheme};
+    use ferraid_core::blockdev::{AlignedBuf, DevError};
+    use ferraid_core::file_dev::FileDev;
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, MemberMeta, MemberRole, MemberState, ParityScheme,
+    };
     use ferraid_core::meta_region::probe_anchor;
+    use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    struct TmpDir {
-        path: PathBuf,
-    }
+    struct TmpDir(PathBuf);
 
     impl TmpDir {
         fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let id = N.fetch_add(1, Ordering::Relaxed);
-            let mut path = std::env::temp_dir();
-            path.push(format!("ferraid_cfg_{}_{}_{tag}", std::process::id(), id));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ferraid_cfg_{}_{}_{}",
+                std::process::id(),
+                n,
+                tag
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
         }
+    }
 
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
+    impl std::ops::Deref for TmpDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
         }
     }
 
     impl Drop for TmpDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn format_gpt_fixture(name: &str, d0: &Path, p0: &Path, host_config_dir: &Path) {
-        let disk_len: u64 = 20 << 20;
-        let granule: u64 = 4096;
-        let region: u64 = 64 << 10;
+    fn make_sparse(path: &Path, len: u64) {
+        let f = std::fs::File::create(path).unwrap();
+        f.set_len(len).unwrap();
+    }
 
+    fn format_gpt_fixture(
+        name: &str,
+        d0: &Path,
+        p0: &Path,
+        host_config_dir: &Path,
+    ) -> (Guid, Guid, Guid) {
+        let file_len = 64u64 << 20;
+        let granule = 4096;
+        let region = 64 << 10;
         for p in [d0, p0] {
-            let f = std::fs::File::create(p).unwrap();
-            f.set_len(disk_len).unwrap();
+            make_sparse(p, file_len);
         }
 
         let array_guid = generate_guid().unwrap();
@@ -561,15 +479,16 @@ mod tests {
         meta.validate().unwrap();
 
         let store = PosixHostConfigStore::in_base_dir(host_config_dir, array_guid);
-        smol::block_on(ConfigMirror::format_with_host(
+        smol::block_on(ConfigMirror::format(
             vec![
                 (d0_fmt.p2_window, d0_fmt.p2_geom),
                 (p0_fmt.p2_window, p0_fmt.p2_geom),
             ],
-            store,
+            Some(store),
             meta,
         ))
         .unwrap();
+        (array_guid, d0_guid, p0_guid)
     }
 
     fn p2_slice(path: &Path, dev: &UringDev) -> UringSlice {
@@ -577,13 +496,39 @@ mod tests {
         UringSlice::new(dev.clone(), layout.p2_start, layout.p2_len)
     }
 
+    async fn test_mgr_commit(
+        mgr: &ConfigManager,
+        mut edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let _guard = mgr.commit_lock.lock().await;
+        drive_commit_retry_loop(
+            |_| BTreeSet::new(),
+            || {
+                let m = mgr.take_mirror()?;
+                let g = mgr.mirror_guids_snapshot();
+                Some((m, g))
+            },
+            |m, g, unhealthy| retain_mirror_with_guids(m, g, |guid| !unhealthy.contains(guid)),
+            |m, g| mgr.restore_mirror_with_guids(m, g),
+            None,
+            |_, _, _, _| {},
+            |_, dead_guid| {
+                // Keep `mgr.mirror_guids` aligned with `drop_from_taken_mirror`.
+                let _ = dead_guid;
+            },
+            |doc, seqno| *mgr.cache.borrow_mut() = (doc.clone(), seqno),
+            |m| edit(m),
+        )
+        .await
+    }
+
     #[test]
-    fn config_manager_serializes_concurrent_commits_without_collision() {
+    fn config_manager_serializes_commits_and_keeps_disk_slots_warm() {
         let dir = TmpDir::new("serial");
         let pools_dir = dir.join("pools");
         let d0 = dir.join("d0.img");
         let p0 = dir.join("p0.img");
-        format_gpt_fixture("tank", &d0, &p0, &pools_dir);
+        let (_, _, _) = format_gpt_fixture("tank", &d0, &p0, &pools_dir);
 
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -594,47 +539,25 @@ mod tests {
         );
         let s0 = p2_slice(&d0, &dev0);
         let s1 = p2_slice(&p0, &dev1);
-        let (mgr, first_guid) = drive_to_completion(&exe, &reactor, async move {
+        let (mgr, first_guid, w0_for_probe) = drive_to_completion(&exe, &reactor, async move {
             let w0 = s0.to_window().unwrap();
             let w1 = s1.to_window().unwrap();
             let a0 = probe_anchor(&w0).await.unwrap().unwrap();
             let a1 = probe_anchor(&w1).await.unwrap().unwrap();
             let g0 = geometry_from_anchor(s0.len, &a0).unwrap();
             let g1 = geometry_from_anchor(s1.len, &a1).unwrap();
-            let (mirror, rep) = ConfigMirror::assemble_with_host(
-                vec![(w0, g0), (w1, g1)],
-                PosixHostConfigStore::disabled(),
-                Some(&a0.array_guid),
-                false,
-            )
-            .await
-            .unwrap();
+            let (mirror, rep) =
+                ConfigMirror::assemble(vec![(w0, g0), (w1, g1)], None, Some(&a0.array_guid))
+                    .await
+                    .unwrap();
             let doc = mirror.current();
-            let mut members = BTreeMap::new();
-            members.insert(
-                a0.disk_guid,
-                MemberRuntime {
-                    fanout: Some((s0, g0)),
-                    ..Default::default()
-                },
-            );
-            members.insert(
-                a1.disk_guid,
-                MemberRuntime {
-                    fanout: Some((s1, g1)),
-                    ..Default::default()
-                },
-            );
             let mgr = Rc::new(ConfigManager::new(
                 mirror,
+                vec![a0.disk_guid, a1.disk_guid],
                 doc,
                 rep.adopted_seqno,
-                members,
-                false,
-                None,
-                None,
             ));
-            (mgr, a0.disk_guid)
+            (mgr, a0.disk_guid, (g0, a0.array_guid))
         })
         .unwrap();
 
@@ -643,22 +566,20 @@ mod tests {
         let exe_inner = exe.clone();
         let (r1, r2) = drive_to_completion(&exe, &reactor, async move {
             let t1 = exe_inner.spawn(async move {
-                mgr_a
-                    .commit(|m| {
-                        m.array_name = "tank-renamed".into();
-                    })
-                    .await
+                test_mgr_commit(&mgr_a, |m| {
+                    m.array_name = "tank-renamed".into();
+                })
+                .await
             });
             let t2 = exe_inner.spawn(async move {
-                mgr_b
-                    .commit(|m| {
-                        for mm in &mut m.members {
-                            if mm.guid == first_guid {
-                                mm.state = MemberState::Failed;
-                            }
+                test_mgr_commit(&mgr_b, |m| {
+                    for mm in &mut m.members {
+                        if mm.guid == first_guid {
+                            mm.state = MemberState::Failed;
                         }
-                    })
-                    .await
+                    }
+                })
+                .await
             });
             (t1.await, t2.await)
         })
@@ -670,9 +591,89 @@ mod tests {
         assert_eq!(s1.min(s2), 2);
         assert_eq!(s1.max(s2), 3);
 
+        // After 2 commits (`seqno 1 -> 2 (slot 0) -> 3 (slot 1)`), cached
+        // `disk.slot` is `Some(committed_slot = 1, seqno = 3)`. Stage a valid
+        // forged seqno-4 (`decoy`) config image into slot 0 of `d0` ONLY (leaving
+        // `p0` at seqno 3).
+        // If `disk_slots` stayed warm (`committed_slot = 1`), committing
+        // `seqno 4` writes straight to `1 - 1 = slot 0` WITHOUT probing slots,
+        // cleanly overwriting the decoy with `"tank-warm"` (`seqno 4`).
+        // Had `set_disks` cleared `disk.slot` to `None`, lazy probing would see
+        // `d0` slot 0 = seqno 4 vs `p0` = seqno 3 and fail (`Diverged`).
+        let (g0_geom, array_guid) = w0_for_probe;
+        let layout0 = find_member_gpt_layout(&d0).unwrap().unwrap();
+        let scratch_path = dir.join("decoy_p2.img");
+        make_sparse(&scratch_path, layout0.p2_len);
+        let scratch_win = WindowedDev::new(
+            FileDev::open(&scratch_path, true).unwrap(),
+            0,
+            layout0.p2_len,
+        )
+        .unwrap();
+        let mut decoy_base = mgr.current().0;
+        decoy_base.array_name = "decoy-pre".into();
+        let decoy_mirror = smol::block_on(ConfigMirror::format(
+            vec![(scratch_win, g0_geom)],
+            None::<ferraid_core::config_store::NoHost>,
+            decoy_base,
+        ))
+        .unwrap();
+        for n in 2..=4 {
+            smol::block_on(decoy_mirror.update(|m| {
+                m.array_name = format!("decoy-{n}");
+            }))
+            .unwrap();
+        }
+        // Copy scratch slot 0 bytes into `d0` slot 0 (`p2_start + slot0_offset`).
+        let slot0_bytes = g0_geom.config_slot_bytes() as usize;
+        let slot0_start_in_p2 = g0_geom.anchor_off() - 2 * (slot0_bytes as u64);
+        let mut decoy_buf = vec![0u8; slot0_bytes];
+        std::os::unix::fs::FileExt::read_exact_at(
+            &std::fs::File::open(&scratch_path).unwrap(),
+            &mut decoy_buf,
+            slot0_start_in_p2,
+        )
+        .unwrap();
+        let d0_rw = std::fs::OpenOptions::new().write(true).open(&d0).unwrap();
+        d0_rw
+            .write_all_at(&decoy_buf, layout0.p2_start + slot0_start_in_p2)
+            .unwrap();
+        d0_rw.sync_all().unwrap();
+
+        let mgr_warm = mgr.clone();
+        let seq4 = drive_to_completion(&exe, &reactor, async move {
+            test_mgr_commit(&mgr_warm, |m| {
+                m.array_name = "tank-warm".into();
+            })
+            .await
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(seq4, 4);
+        assert_eq!(mgr.disk_replica_count(), 2);
+
+        // Verify re-assembling `[d0, p0]` cleanly agrees on `tank-warm` at seqno 4.
+        let (recheck, _) = drive_to_completion(&exe, &reactor, async move {
+            let s0 = p2_slice(&d0, &dev0);
+            let s1 = p2_slice(&p0, &dev1);
+            ConfigMirror::<WindowedDev<UringDev>, PosixHostConfigStore>::assemble(
+                vec![
+                    (s0.to_window().unwrap(), g0_geom),
+                    (s1.to_window().unwrap(), g0_geom),
+                ],
+                None,
+                Some(&array_guid),
+            )
+            .await
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(recheck.seqno(), 4);
+        assert_eq!(recheck.current().array_name, "tank-warm");
+
         let (final_doc, final_seq) = mgr.current();
-        assert_eq!(final_seq, 3);
-        assert_eq!(final_doc.array_name, "tank-renamed");
+        assert_eq!(final_seq, 4);
+        assert_eq!(final_doc.array_name, "tank-warm");
         assert_eq!(
             final_doc
                 .members
@@ -691,7 +692,7 @@ mod tests {
         let p0 = dir.join("p0.img");
         let host_dir = dir.join("host_pool");
         std::fs::create_dir_all(&host_dir).unwrap();
-        format_gpt_fixture("tank", &d0, &p0, &host_dir);
+        let (_, _, _) = format_gpt_fixture("tank", &d0, &p0, &host_dir);
 
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -709,40 +710,16 @@ mod tests {
             let g1 = geometry_from_anchor(s1.len, &a1).unwrap();
             let store = PosixHostConfigStore::in_base_dir(&host_dir, a0.array_guid);
             let pool_dir = store.pool_dir().to_path_buf();
-            let (mirror, rep) = ConfigMirror::assemble_with_host(
-                vec![(w0, g0), (w1, g1)],
-                store,
-                Some(&a0.array_guid),
-                false,
-            )
-            .await
-            .unwrap();
+            let (mirror, rep) =
+                ConfigMirror::assemble(vec![(w0, g0), (w1, g1)], Some(store), Some(&a0.array_guid))
+                    .await
+                    .unwrap();
             let doc = mirror.current();
-            let mut members = BTreeMap::new();
-            members.insert(
-                a0.disk_guid,
-                MemberRuntime {
-                    dev_path: d0.display().to_string(),
-                    fanout: Some((s0, g0)),
-                    ..Default::default()
-                },
-            );
-            members.insert(
-                a1.disk_guid,
-                MemberRuntime {
-                    dev_path: p0.display().to_string(),
-                    fanout: Some((s1, g1)),
-                    ..Default::default()
-                },
-            );
             let mgr = Rc::new(ConfigManager::new(
                 mirror,
+                vec![a0.disk_guid, a1.disk_guid],
                 doc,
                 rep.adopted_seqno,
-                members,
-                false,
-                None,
-                None,
             ));
             (mgr, pool_dir)
         })
@@ -754,11 +731,10 @@ mod tests {
 
         let mgr_c = mgr.clone();
         let res = drive_to_completion(&exe, &reactor, async move {
-            mgr_c
-                .commit(|m| {
-                    m.array_name = "tank-phase2".into();
-                })
-                .await
+            test_mgr_commit(&mgr_c, |m| {
+                m.array_name = "tank-phase2".into();
+            })
+            .await
         })
         .unwrap();
 
@@ -769,5 +745,119 @@ mod tests {
             "cache must advance to seqno 2 after partial Phase-2 disk commit"
         );
         assert_eq!(cached_doc.array_name, "tank-phase2");
+    }
+
+    #[derive(Clone)]
+    struct Phase2FaultDev {
+        inner: FileDev,
+        write_count: Arc<AtomicUsize>,
+        fail_on_write: Option<usize>,
+    }
+
+    impl BlockDev for Phase2FaultDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, offset: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+            self.inner.read_at(offset, buf).await
+        }
+        async fn write_at(&self, offset: u64, buf: &AlignedBuf) -> Result<(), DevError> {
+            let n = self.write_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.fail_on_write == Some(n) {
+                return Err(DevError::Io {
+                    errno: libc::EIO,
+                    transient: false,
+                });
+            }
+            self.inner.write_at(offset, buf).await
+        }
+        async fn flush(&self) -> Result<(), DevError> {
+            self.inner.flush().await
+        }
+    }
+
+    #[test]
+    fn phase2_mid_commit_fatal_disk_error_returns_ok_without_double_applying_edit() {
+        let dir = TmpDir::new("phase2_nodouble");
+        let pools_dir = dir.join("pools");
+        let d0 = dir.join("d0.img");
+        let p0 = dir.join("p0.img");
+        let (array_guid, d0_guid, p0_guid) = format_gpt_fixture("tank", &d0, &p0, &pools_dir);
+
+        let l0 = find_member_gpt_layout(&d0).unwrap().unwrap();
+        let l1 = find_member_gpt_layout(&p0).unwrap().unwrap();
+        let f0 = Phase2FaultDev {
+            inner: FileDev::open(&d0, true).unwrap(),
+            write_count: Arc::new(AtomicUsize::new(0)),
+            fail_on_write: None,
+        };
+        let wc1 = Arc::new(AtomicUsize::new(0));
+        // Phase 1 calls `write_slot_raw` (writes blob pages + header page = 2 writes).
+        // Phase 2 calls `write_slot_header_only` (3rd write -> fatal EIO AFTER replica 0
+        // already committed Phase 2!).
+        let f1 = Phase2FaultDev {
+            inner: FileDev::open(&p0, true).unwrap(),
+            write_count: Arc::clone(&wc1),
+            fail_on_write: Some(3),
+        };
+
+        let w0 = WindowedDev::new(f0, l0.p2_start, l0.p2_len).unwrap();
+        let w1 = WindowedDev::new(f1, l1.p2_start, l1.p2_len).unwrap();
+        let a0 = smol::block_on(probe_anchor(&w0)).unwrap().unwrap();
+        let a1 = smol::block_on(probe_anchor(&w1)).unwrap().unwrap();
+        let g0 = geometry_from_anchor(l0.p2_len, &a0).unwrap();
+        let g1 = geometry_from_anchor(l1.p2_len, &a1).unwrap();
+
+        let (mirror, _) = smol::block_on(ConfigMirror::assemble(
+            vec![(w0, g0), (w1, g1)],
+            None,
+            Some(&array_guid),
+        ))
+        .unwrap();
+
+        wc1.store(0, Ordering::Relaxed);
+        let mirror_cell = RefCell::new(Some(mirror));
+        let guids_cell = RefCell::new(vec![d0_guid, p0_guid]);
+        let failed_disks: RefCell<Vec<Guid>> = RefCell::new(Vec::new());
+        let committed: RefCell<Option<(ArrayMeta, u64)>> = RefCell::new(None);
+        let edit_calls = AtomicUsize::new(0);
+
+        let res = smol::block_on(drive_commit_retry_loop(
+            |_| BTreeSet::new(),
+            || {
+                let m = mirror_cell.borrow_mut().take()?;
+                let g = guids_cell.borrow().clone();
+                Some((m, g))
+            },
+            |m, g, unhealthy| retain_mirror_with_guids(m, g, |guid| !unhealthy.contains(guid)),
+            |m, g| {
+                *guids_cell.borrow_mut() = g;
+                *mirror_cell.borrow_mut() = Some(m);
+            },
+            None,
+            |_, _, _, _| {},
+            |_, dead| failed_disks.borrow_mut().push(dead),
+            |doc, seq| *committed.borrow_mut() = Some((doc.clone(), seq)),
+            |m| {
+                edit_calls.fetch_add(1, Ordering::Relaxed);
+                m.array_name = format!("{}-step", m.array_name);
+            },
+        ));
+
+        let seqno = res.expect("Phase 2 commit on surviving replica must return Ok(seqno)");
+        assert_eq!(seqno, 2);
+        assert_eq!(
+            edit_calls.load(Ordering::Relaxed),
+            1,
+            "edit closure MUST NOT be re-applied after Phase 2 already committed on replica 0"
+        );
+        assert_eq!(*failed_disks.borrow(), vec![p0_guid]);
+        assert_eq!(*guids_cell.borrow(), vec![d0_guid]);
+        let (doc, cseq) = committed.borrow().clone().unwrap();
+        assert_eq!(cseq, 2);
+        assert_eq!(doc.array_name, "tank-step");
     }
 }

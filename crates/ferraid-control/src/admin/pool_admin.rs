@@ -51,8 +51,8 @@ use ferraid_datapath::disk::discovery::{
     scan_gpt_meta_fast_path,
 };
 use ferraid_datapath::disk::host_config::{
-    PosixHostConfigStore, host_pools_dir, matches_pool_selector, matches_pool_selector_hex,
-    resolve_intent_log_dir, scan_host_configs, store_for_pool, write_mirrors_conf,
+    PosixHostConfigStore, host_pools_dir, matches_pool_selector, resolve_intent_log_dir,
+    scan_host_configs, store_for_pool, write_mirrors_conf,
 };
 use ferraid_datapath::disk::member_format::{
     PlannedGptMember, ZeroTouchMember, commit_gpt_member, external_intent_path,
@@ -167,7 +167,6 @@ fn open_pool_internal(
         allow_degraded: true,
         read_only: false,
         allow_foreign: false,
-        trust_host_config: false,
         pool_hint: Some(pool.to_string()),
         host_config_dir: host_config_dir.map(Path::to_path_buf),
         extra_config_mirrors: Vec::new(),
@@ -257,6 +256,82 @@ fn require_ok_members_present(lp: &LocatedPool, skip: Option<Guid>) -> Result<()
     Ok(())
 }
 
+fn resolve_local_pool_guid(pool: &str, host_config_dir: Option<&Path>) -> Option<Guid> {
+    let host_base = host_pools_dir(host_config_dir);
+    scan_host_configs(&host_base)
+        .into_iter()
+        .find(|(_, env)| matches_pool_selector(pool, &env.meta.array_name, &env.meta.array_guid))
+        .map(|(_, env)| env.meta.array_guid)
+}
+
+fn acquire_pool_lock_for(
+    run_dir: Option<&Path>,
+    pool_guid: Guid,
+) -> Result<ferraid_datapath::disk::pool_lock::PoolLockGuard> {
+    let effective = ferraid_datapath::disk::pool_lock::resolve_run_dir(run_dir);
+    let lock_path = ferraid_datapath::disk::pool_lock::pool_lock_path(&effective, pool_guid);
+    ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)
+}
+
+struct LockedPool {
+    lp: LocatedPool,
+    _pool_lock: ferraid_datapath::disk::pool_lock::PoolLockGuard,
+}
+
+fn open_pool_locked(
+    pool: &str,
+    member_devices: &[PathBuf],
+    host_config_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    bind_policy: BindPolicy,
+    allow_bind_errors: bool,
+) -> Result<LockedPool> {
+    let pre_lock = if let Some(guid) = resolve_local_pool_guid(pool, host_config_dir) {
+        Some(acquire_pool_lock_for(run_dir, guid)?)
+    } else {
+        None
+    };
+    let lp = open_pool_internal(
+        pool,
+        member_devices,
+        host_config_dir,
+        bind_policy,
+        allow_bind_errors,
+    )?;
+    let pool_lock = match pre_lock {
+        Some(guard) => guard,
+        None => acquire_pool_lock_for(run_dir, lp.meta.array_guid)?,
+    };
+    Ok(LockedPool {
+        lp,
+        _pool_lock: pool_lock,
+    })
+}
+
+fn commit_offline_update(
+    lp: &mut LocatedPool,
+    exclude: Option<Guid>,
+    extra: Vec<(WindowedDev<FileDev>, MetaGeometry)>,
+    context: &str,
+    edit: impl FnOnce(&mut ArrayMeta),
+) -> Result<(u64, usize)> {
+    let fanout = fanout_disks(lp, exclude, extra)?;
+    let replica_count = fanout.len() + usize::from(lp.mirror.host().is_some());
+    lp.mirror.set_disks(fanout);
+    let seqno =
+        smol::block_on(lp.mirror.update(edit)).map_err(|e| anyhow::anyhow!("{context}: {e}"))?;
+    Ok((seqno, replica_count))
+}
+
+fn host_pool_dir_of(lp: &LocatedPool) -> Result<&Path> {
+    lp.mirror.host().map(|h| h.pool_dir()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "pool '{}' missing local host config store",
+            lp.meta.array_name
+        )
+    })
+}
+
 /// The mirror fan-out set for a commit: every located `state: ok`
 /// config-bearing member, minus `exclude`, plus `extra`.
 fn fanout_disks(
@@ -296,7 +371,7 @@ fn mark_all_parity_dirty(
 
     let external_dir = resolve_intent_log_dir(
         lp.meta.metadata_mode,
-        lp.mirror.host().pool_dir(),
+        host_pool_dir_of(lp)?,
         override_meta_dir.or(lp.intent_log_dir.as_deref()),
     )?;
 
@@ -343,6 +418,7 @@ pub struct AddOptions {
     pub force: bool,
     pub host_config_dir: Option<PathBuf>,
     pub meta_dir: Option<PathBuf>,
+    pub run_dir: Option<PathBuf>,
 }
 
 /// What [`add_data_disks`] / [`add_data_disks_with_options`] did, for the CLI
@@ -383,8 +459,16 @@ pub fn add_data_disks_with_options(
         "--keep-existing-data and --force are mutually exclusive"
     );
 
-    let mut lp = open_pool_in(pool, member_devices, opts.host_config_dir.as_deref())?;
-    require_ok_members_present(&lp, None)?;
+    let mut locked = open_pool_locked(
+        pool,
+        member_devices,
+        opts.host_config_dir.as_deref(),
+        opts.run_dir.as_deref(),
+        BindPolicy::default(),
+        false,
+    )?;
+    let lp = &mut locked.lp;
+    require_ok_members_present(lp, None)?;
 
     if lp.meta.metadata_mode == MetadataMode::Gpt {
         ensure!(
@@ -499,7 +583,7 @@ pub fn add_data_disks_with_options(
                 }
 
                 let parity_cover = compute_and_check_add_parity_cover(
-                    &lp,
+                    lp,
                     &layout,
                     plans.iter().map(|p| p.usable_bytes),
                     io_align,
@@ -561,7 +645,7 @@ pub fn add_data_disks_with_options(
                 }
 
                 let parity_cover = compute_and_check_add_parity_cover(
-                    &lp,
+                    lp,
                     &layout,
                     probes.iter().map(|p| p.usable_bytes),
                     io_align,
@@ -600,15 +684,16 @@ pub fn add_data_disks_with_options(
         };
 
     // Mark ALL Ok parity intent logs ALL-DIRTY BEFORE config commit.
-    let parity_marked = mark_all_parity_dirty(&lp, parity_cover, None, opts.meta_dir.as_deref())?;
+    let parity_marked = mark_all_parity_dirty(lp, parity_cover, None, opts.meta_dir.as_deref())?;
     let regions_to_sync = parity_cover.div_ceil(lp.meta.region_size).max(1);
 
-    let fanout = fanout_disks(&lp, None, extra_mirror_disks)?;
-    lp.mirror.set_disks(fanout);
-    let seqno = smol::block_on(lp.mirror.update(|m| m.members.extend(new_members.clone())))
-        .map_err(|e| anyhow::anyhow!("commit config update: {e}"))?;
+    let (seqno, _) =
+        commit_offline_update(lp, None, extra_mirror_disks, "commit config update", |m| {
+            m.members.extend(new_members.clone())
+        })?;
 
     drop(new_locks);
+    drop(locked);
     if wrote_block_gpt {
         best_effort_udevadm_settle();
     }
@@ -657,6 +742,7 @@ fn compute_and_check_add_parity_cover(
 pub struct RemoveOptions {
     pub host_config_dir: Option<PathBuf>,
     pub meta_dir: Option<PathBuf>,
+    pub run_dir: Option<PathBuf>,
 }
 
 /// What [`remove_disk`] / [`remove_disk_with_options`] did, for the CLI to
@@ -716,7 +802,15 @@ fn remove_disk_inner(
     opts: &RemoveOptions,
     removed_paths_out: &mut Vec<PathBuf>,
 ) -> Result<RemoveReport> {
-    let mut lp = open_pool_in(pool, member_devices, opts.host_config_dir.as_deref())?;
+    let mut locked = open_pool_locked(
+        pool,
+        member_devices,
+        opts.host_config_dir.as_deref(),
+        opts.run_dir.as_deref(),
+        BindPolicy::default(),
+        false,
+    )?;
+    let lp = &mut locked.lp;
     let target = lp
         .meta
         .resolve_member_spec(spec)
@@ -752,7 +846,7 @@ fn remove_disk_inner(
     ensure!(data_after >= 1, "cannot remove the last data member");
     ensure!(parity_after >= 1, "cannot remove the last parity member");
 
-    require_ok_members_present(&lp, Some(target.guid))?;
+    require_ok_members_present(lp, Some(target.guid))?;
 
     let parity_resync = true;
     {
@@ -771,29 +865,32 @@ fn remove_disk_inner(
         .map_err(|e| anyhow::anyhow!("invalid geometry after remove: {e}"))?;
         let parity_cover = layout.required_parity_len_aligned(data_usables, BLOCK_ALIGN as u64);
         mark_all_parity_dirty(
-            &lp,
+            lp,
             parity_cover,
             Some(target.guid),
             opts.meta_dir.as_deref(),
         )?;
     }
 
-    let fanout = fanout_disks(&lp, Some(target.guid), Vec::new())?;
-    lp.mirror.set_disks(fanout);
     let guid = target.guid;
     let metadata_mode = lp.meta.metadata_mode;
-    let seqno = smol::block_on(lp.mirror.update(|m| {
-        m.members.retain(|mm| mm.guid != guid);
-        m.replacements.retain(|r| r.old != guid && r.new != guid);
-    }))
-    .map_err(|e| anyhow::anyhow!("commit config update: {e}"))?;
+    let (seqno, _) = commit_offline_update(
+        lp,
+        Some(target.guid),
+        Vec::new(),
+        "commit config update",
+        |m| {
+            m.members.retain(|mm| mm.guid != guid);
+            m.replacements.retain(|r| r.old != guid && r.new != guid);
+        },
+    )?;
 
     // Remove now-unused trailing external `intent_p{j}.img` files AFTER commit
     // (applies to both `External` and `Gpt` with `--intent-log-dir`).
     if target.role == MemberRole::Parity
         && let Some(meta_dir) = resolve_intent_log_dir(
             metadata_mode,
-            lp.mirror.host().pool_dir(),
+            host_pool_dir_of(lp)?,
             opts.meta_dir.as_deref().or(lp.intent_log_dir.as_deref()),
         )?
     {
@@ -850,14 +947,8 @@ pub fn import_pool(
     assume_clean: bool,
     host_config_dir: Option<&Path>,
     config_mirrors: &[PathBuf],
+    run_dir: Option<&Path>,
 ) -> Result<ImportReport> {
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it before importing",
-            sock.display()
-        );
-    }
-
     let scan_paths: Vec<PathBuf> = if devices.is_empty() {
         scan_default_system_paths()
     } else {
@@ -913,7 +1004,7 @@ pub fn import_pool(
         }
     }
 
-    let (array_guid, probed_meta, reps) = match matched.len() {
+    let (array_guid, _probed_meta, reps) = match matched.len() {
         1 => matched.pop().expect("len checked"),
         0 => bail!(
             "no pool matching '{pool}' found on scanned devices; discovered: {}",
@@ -924,13 +1015,7 @@ pub fn import_pool(
         ),
     };
 
-    if let Some(sock) = pool_daemon_running(&probed_meta.array_name, &[]) {
-        bail!(
-            "pool '{}' is currently running (control socket {}); stop it before importing",
-            probed_meta.array_name,
-            sock.display()
-        );
-    }
+    let _pool_lock = acquire_pool_lock_for(run_dir, array_guid)?;
 
     let host_base = host_pools_dir(host_config_dir);
     let was_foreign = classify_pool_locality(array_guid, &host_base) == PoolLocality::Foreign;
@@ -966,11 +1051,10 @@ pub fn import_pool(
     }
 
     let mut mirror = smol::block_on(
-        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::read_agree_with_host(
+        ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::read_agree(
             replica_windows,
-            host_store,
+            Some(host_store),
             Some(&array_guid),
-            false,
         ),
     )
     .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
@@ -1034,8 +1118,9 @@ pub fn rebind_disks(
     maps: &[(String, PathBuf)],
     host_config_dir: Option<&Path>,
     force: bool,
+    run_dir: Option<&Path>,
 ) -> Result<RebindReport> {
-    rebind_disks_with_devices(pool, &[], maps, host_config_dir, force)
+    rebind_disks_with_devices(pool, &[], maps, host_config_dir, force, run_dir)
 }
 
 /// Like [`rebind_disks`], additionally accepting explicit `member_devices`.
@@ -1045,33 +1130,22 @@ pub fn rebind_disks_with_devices(
     maps: &[(String, PathBuf)],
     host_config_dir: Option<&Path>,
     force: bool,
+    run_dir: Option<&Path>,
 ) -> Result<RebindReport> {
     ensure!(!maps.is_empty(), "at least one --map NAME=PATH is required");
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it before rebinding",
-            sock.display()
-        );
-    }
 
     let map_paths: Vec<PathBuf> = maps.iter().map(|(_, p)| p.clone()).collect();
     dedup_canonical_devices(&map_paths)?;
 
-    let lp = open_pool_internal(
+    let mut locked = open_pool_locked(
         pool,
         member_devices,
         host_config_dir,
+        run_dir,
         BindPolicy { allow_grown: true },
         true,
     )?;
-
-    if let Some(sock) = pool_daemon_running(&lp.meta.array_name, &[]) {
-        bail!(
-            "pool '{}' is currently running (control socket {}); stop it before rebinding",
-            lp.meta.array_name,
-            sock.display()
-        );
-    }
+    let lp = &mut locked.lp;
 
     ensure!(
         lp.meta.metadata_mode == MetadataMode::External,
@@ -1139,19 +1213,24 @@ pub fn rebind_disks_with_devices(
         updates.push((member.guid, member.name, new_path.clone(), fresh_id));
     }
 
-    let seqno = smol::block_on(lp.mirror.update(|m| {
-        for (guid, _, _, fresh_id) in &updates {
-            if let Some(mm) = m.members.iter_mut().find(|x| x.guid == *guid) {
-                mm.identity = Some(fresh_id.clone());
+    let (seqno, _) = commit_offline_update(
+        lp,
+        None,
+        Vec::new(),
+        "commit rebound member identities",
+        |m| {
+            for (guid, _, _, fresh_id) in &updates {
+                if let Some(mm) = m.members.iter_mut().find(|x| x.guid == *guid) {
+                    mm.identity = Some(fresh_id.clone());
+                }
             }
-        }
-    }))
-    .map_err(|e| anyhow::anyhow!("commit rebound member identities: {e}"))?;
+        },
+    )?;
 
     drop(locks);
 
     Ok(RebindReport {
-        array_name: lp.meta.array_name,
+        array_name: lp.meta.array_name.clone(),
         array_guid: lp.meta.array_guid,
         seqno,
         rebound: updates
@@ -1225,17 +1304,20 @@ pub fn rename_pool_offline(
     new_name: &str,
     member_devices: &[PathBuf],
     host_config_dir: Option<&Path>,
+    run_dir: Option<&Path>,
 ) -> Result<RenamePoolReport> {
     ferraid_datapath::disk::pool_lock::validate_safe_name(new_name)
         .context("invalid new pool name")?;
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it with `ferraid down {pool}` first",
-            sock.display()
-        );
-    }
-    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
-    require_ok_members_present(&lp, None)?;
+    let mut locked = open_pool_locked(
+        pool,
+        member_devices,
+        host_config_dir,
+        run_dir,
+        BindPolicy::default(),
+        false,
+    )?;
+    let lp = &mut locked.lp;
+    require_ok_members_present(lp, None)?;
     let old_name = lp.meta.array_name.clone();
     if old_name == new_name {
         return Ok(RenamePoolReport {
@@ -1245,13 +1327,10 @@ pub fn rename_pool_offline(
             seqno: lp.seqno,
         });
     }
-    let fanout = fanout_disks(&lp, None, Vec::new())?;
-    lp.mirror.set_disks(fanout);
     let target = new_name.to_string();
-    let seqno = smol::block_on(lp.mirror.update(|m| {
+    let (seqno, _) = commit_offline_update(lp, None, Vec::new(), "commit pool rename", |m| {
         m.array_name = target.clone();
-    }))
-    .map_err(|e| anyhow::anyhow!("commit pool rename: {e}"))?;
+    })?;
     Ok(RenamePoolReport {
         old_name,
         new_name: new_name.to_string(),
@@ -1278,17 +1357,20 @@ pub fn rename_disk_offline(
     new_name: &str,
     member_devices: &[PathBuf],
     host_config_dir: Option<&Path>,
+    run_dir: Option<&Path>,
 ) -> Result<RenameDiskReport> {
     ferraid_datapath::disk::pool_lock::validate_safe_name(new_name)
         .context("invalid new disk name")?;
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it with `ferraid down {pool}` first",
-            sock.display()
-        );
-    }
-    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
-    require_ok_members_present(&lp, None)?;
+    let mut locked = open_pool_locked(
+        pool,
+        member_devices,
+        host_config_dir,
+        run_dir,
+        BindPolicy::default(),
+        false,
+    )?;
+    let lp = &mut locked.lp;
+    require_ok_members_present(lp, None)?;
     let target = lp
         .meta
         .resolve_member_spec(disk)
@@ -1304,18 +1386,15 @@ pub fn rename_disk_offline(
             lp.meta.array_name
         );
     }
-    let fanout = fanout_disks(&lp, None, Vec::new())?;
-    lp.mirror.set_disks(fanout);
     let mguid = target.guid;
     let new_label = new_name.to_string();
-    let seqno = smol::block_on(lp.mirror.update(|m| {
+    let (seqno, _) = commit_offline_update(lp, None, Vec::new(), "commit disk rename", |m| {
         if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == mguid) {
             mm.name = new_label.clone();
         }
-    }))
-    .map_err(|e| anyhow::anyhow!("commit disk rename: {e}"))?;
+    })?;
     Ok(RenameDiskReport {
-        array_name: lp.meta.array_name,
+        array_name: lp.meta.array_name.clone(),
         array_guid: lp.meta.array_guid,
         old_name: target.name,
         new_name: new_name.to_string(),
@@ -1342,26 +1421,31 @@ pub fn recover_pool_offline(
     pool: &str,
     member_devices: &[PathBuf],
     host_config_dir: Option<&Path>,
+    run_dir: Option<&Path>,
 ) -> Result<RecoverPoolReport> {
-    if let Some(sock) = pool_daemon_running(pool, &[]) {
-        bail!(
-            "pool '{pool}' is currently running (control socket {}); stop it before recovering config",
-            sock.display()
-        );
-    }
-    let mut lp = open_pool_in(pool, member_devices, host_config_dir)?;
+    let mut locked = open_pool_locked(
+        pool,
+        member_devices,
+        host_config_dir,
+        run_dir,
+        BindPolicy::default(),
+        false,
+    )?;
+    let lp = &mut locked.lp;
     let prev_seqno = lp.seqno;
-    let fanout = fanout_disks(&lp, None, Vec::new())?;
-    let replica_count = fanout.len() + 1;
-    lp.mirror.set_disks(fanout);
-    let new_seqno = smol::block_on(lp.mirror.update(|_m| {}))
-        .map_err(|e| anyhow::anyhow!("commit recovered config mirror: {e}"))?;
+    let (new_seqno, replicas_synced) = commit_offline_update(
+        lp,
+        None,
+        Vec::new(),
+        "commit recovered config mirror",
+        |_m| {},
+    )?;
     Ok(RecoverPoolReport {
-        array_name: lp.meta.array_name,
+        array_name: lp.meta.array_name.clone(),
         array_guid: lp.meta.array_guid,
         prev_seqno,
         new_seqno,
-        replicas_synced: replica_count,
+        replicas_synced,
     })
 }
 
@@ -1397,15 +1481,10 @@ pub fn wipe_devices_for_pool(
     );
     dedup_canonical_devices(devices)?;
 
-    let effective_run_dir = ferraid_datapath::disk::pool_lock::resolve_run_dir(run_dir);
-    if let Some(sock) = pool_daemon_running_in(confirm_pool, &effective_run_dir, &[]) {
-        bail!(
-            "pool '{confirm_pool}' is currently running (control socket {}); stop it before wiping disks",
-            sock.display()
-        );
-    }
-
-    let probe_lock = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(None, devices)?;
+    let probe_locks: Vec<File> = devices
+        .iter()
+        .map(|d| open_locked_rw(d))
+        .collect::<Result<Vec<_>>>()?;
     for d in devices {
         check_mounts_and_holders(d)
             .with_context(|| format!("mount/holder check on {}", d.display()))?;
@@ -1471,23 +1550,8 @@ pub fn wipe_devices_for_pool(
     let pool_guid = matched_guid.expect("anchored is non-empty");
     let pool_name = matched_name.unwrap_or_else(|| confirm_pool.to_string());
 
-    if let Some(sock) = pool_daemon_running_in(&pool_guid.to_hex(), &effective_run_dir, &[]) {
-        bail!(
-            "pool '{}' ({}) is currently running (control socket {}); stop it before wiping",
-            pool_name,
-            pool_guid,
-            sock.display()
-        );
-    }
-
-    let _pool_lock = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(
-        Some(&ferraid_datapath::disk::pool_lock::pool_lock_path(
-            &effective_run_dir,
-            pool_guid,
-        )),
-        &[],
-    )?;
-    drop(probe_lock);
+    let _pool_lock = acquire_pool_lock_for(run_dir, pool_guid)?;
+    drop(probe_locks);
 
     let mut wiped_devices = Vec::new();
     for d in devices {
@@ -1505,38 +1569,6 @@ pub fn wipe_devices_for_pool(
         pool_guid,
         wiped_devices,
     })
-}
-
-/// True when a daemon is already serving `pool` on any socket in `run_dir`
-/// (`<run_dir>/pools/*/meta.json` + `pool.sock`), either conventional socket
-/// path, or `extra`.
-pub fn pool_daemon_running_in(pool: &str, run_dir: &Path, extra: &[&Path]) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = extra.iter().map(|p| p.to_path_buf()).collect();
-    if let Ok(live_entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
-        for (dir, meta) in live_entries {
-            if matches_pool_selector_hex(pool, &meta.pool_name, &meta.pool_guid) {
-                candidates.push(dir.join(ferraid_datapath::disk::pool_lock::POOL_SOCK_FILENAME));
-            }
-        }
-    }
-    candidates.extend(ferraid_datapath::disk::pool_lock::candidate_sockets(pool));
-    for sock in candidates {
-        if matches!(
-            crate::control::ipc::request(&sock, &ferraid_proto::rpc::RpcRequest::Ping),
-            Ok(ferraid_proto::rpc::RpcResponse::Pong)
-        ) {
-            return Some(sock);
-        }
-    }
-    None
-}
-
-/// True when a daemon is already serving `pool` on the default runtime dir or
-/// either conventional socket path (offline verbs refuse to run then). `extra`
-/// sockets are checked too.
-pub fn pool_daemon_running(pool: &str, extra: &[&Path]) -> Option<PathBuf> {
-    let run_dir = ferraid_datapath::disk::pool_lock::resolve_run_dir(None);
-    pool_daemon_running_in(pool, &run_dir, extra)
 }
 
 #[cfg(test)]
@@ -1645,6 +1677,7 @@ mod tests {
             &RemoveOptions {
                 host_config_dir: Some(pools_dir),
                 meta_dir: None,
+                run_dir: Some(dir.join("run")),
             },
         )
         .unwrap();
@@ -1727,6 +1760,7 @@ mod tests {
             &RemoveOptions {
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
+                run_dir: Some(dir.join("run")),
             },
         )
         .unwrap();
@@ -1827,6 +1861,7 @@ mod tests {
 
         let opts = AddOptions {
             host_config_dir: Some(pools_dir),
+            run_dir: Some(dir.join("run")),
             ..Default::default()
         };
         let err = add_data_disks_with_options(
@@ -1892,6 +1927,7 @@ mod tests {
         );
         assert!(open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean)).is_err());
 
+        let run_dir = dir.join("run");
         // 1. Import with `--trust-existing-parity` onto `new_host_clean`.
         let rep_clean = import_pool(
             "nomad",
@@ -1899,6 +1935,7 @@ mod tests {
             true,
             Some(&new_host_clean),
             std::slice::from_ref(&mirror_dir),
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep_clean.array_name, "nomad");
@@ -1927,6 +1964,7 @@ mod tests {
             false,
             Some(&new_host_default),
             &[],
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep_def.epochs_bumped, 1);
@@ -1943,6 +1981,7 @@ mod tests {
             false,
             Some(&data_only_host),
             &[],
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep_data.array_guid, created.array_guid);
@@ -1987,11 +2026,13 @@ mod tests {
         )
         .unwrap();
 
+        let run_dir = dir.join("run");
         let err = rebind_disks(
             "extrebind",
             &[("d0".into(), d0_tiny)],
             Some(&pools_dir),
             false,
+            Some(&run_dir),
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("too small"), "got: {err:#}");
@@ -2001,6 +2042,7 @@ mod tests {
             &[("d0".into(), d0_moved.clone())],
             Some(&pools_dir),
             false,
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep.seqno, 2);
@@ -2054,6 +2096,7 @@ mod tests {
         )
         .unwrap();
 
+        let run_dir = dir.join("run");
         let add_rep = add_data_disks_with_options(
             "gptgrow",
             &[d0, p0],
@@ -2063,6 +2106,7 @@ mod tests {
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
+                run_dir: Some(run_dir.clone()),
             },
         )
         .unwrap();
@@ -2110,6 +2154,7 @@ mod tests {
             &RemoveOptions {
                 host_config_dir: Some(pools_dir),
                 meta_dir: None,
+                run_dir: Some(run_dir),
             },
         )
         .unwrap();
@@ -2162,6 +2207,7 @@ mod tests {
             boot.join.join().unwrap().unwrap();
         }
 
+        let run_dir = dir.join("run");
         // Import with `--trust-existing-parity` onto `clean_host`: next boot is CLEAN.
         let rep_clean = import_pool(
             "traveler",
@@ -2169,6 +2215,7 @@ mod tests {
             true,
             Some(&clean_host),
             &[],
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep_clean.epochs_bumped, 0);
@@ -2196,6 +2243,7 @@ mod tests {
             false,
             Some(&fenced_host),
             &[],
+            Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rep_fenced.epochs_bumped, 1);
@@ -2279,6 +2327,7 @@ mod tests {
         )
         .unwrap();
 
+        let run_dir = dir.join("run");
         // 1. Add d1_gpt with DataInitMode::Adopt.
         let rep1 = add_data_disks_with_options(
             "extgrow",
@@ -2289,6 +2338,7 @@ mod tests {
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
+                run_dir: Some(run_dir.clone()),
             },
         )
         .unwrap();
@@ -2329,6 +2379,7 @@ mod tests {
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
+                run_dir: Some(run_dir),
             },
         )
         .unwrap();
@@ -2409,6 +2460,7 @@ mod tests {
                 force: false,
                 host_config_dir: Some(pools_dir.clone()),
                 meta_dir: None,
+                run_dir: Some(dir.join("run")),
             },
         )
         .err()

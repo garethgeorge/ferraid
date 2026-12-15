@@ -290,7 +290,7 @@ impl CoordState {
         let disk_metrics = self.core.disk_metrics();
         let telem_map = self.dev_telemetry.borrow();
 
-        let config_members = self.config.member_statuses();
+        let config_members = self.member_statuses();
         let mut members = Vec::with_capacity(config_members.len());
         let mut disk_telemetry = Vec::with_capacity(config_members.len());
 
@@ -361,7 +361,7 @@ impl CoordState {
             .map(|(_, m)| m.name.clone())
             .collect();
         let intent_degraded = !intent_degraded_members.is_empty();
-        let metadata = self.config.metadata_status();
+        let metadata = self.metadata_status();
 
         let mut warnings = Vec::new();
         if self.config.is_single_config_copy() {

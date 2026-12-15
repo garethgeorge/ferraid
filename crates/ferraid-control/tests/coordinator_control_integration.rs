@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ferraid_control::admin::pool_create::{CreateOptions, format_pool_with_options};
-use ferraid_control::control::ipc::{self, HandlerAction, IpcClient, IpcHandler};
-use ferraid_control::control::peer_auth::{GroupPolicy, PeerAuth};
+use ferraid_control::control::ipc::{self, HandlerAction, IpcClient, IpcHandler, SocketRole};
 use ferraid_control::control::pool_service::build_status_info;
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
@@ -60,7 +59,7 @@ struct PeekCoordIpcHandler {
 }
 
 impl IpcHandler for PeekCoordIpcHandler {
-    fn handle(&self, _peer: PeerAuth, req: RpcRequest) -> HandlerAction {
+    fn handle(&self, _role: SocketRole, req: RpcRequest) -> HandlerAction {
         match req {
             RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
             RpcRequest::Status => {
@@ -304,10 +303,8 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
     let _ = wait_job_done(&boot.handle, OpKind::Recovery);
 
     let sock_dir = ShortSockDir::new("evpoll");
-    let policy = GroupPolicy::for_test_admin_uid(unsafe { libc::geteuid() });
-    let server = ipc::serve(
+    let server = ipc::serve_admin_only(
         sock_dir.sock(),
-        policy,
         PeekCoordIpcHandler {
             peek: boot.peek.clone(),
         },

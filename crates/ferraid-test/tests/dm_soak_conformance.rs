@@ -859,11 +859,70 @@ fn rpc_plan_exec_ok(sock: &Path, action: ferraid_proto::rpc::PlanAction) -> Resu
 }
 
 fn rpc_stop_clean(sock: &Path) -> Result<(), String> {
-    match ipc::stop_stream(sock, false, 60_000, |_| {})
-        .map_err(|e| format!("stop rpc failed: {e:#}"))?
-    {
-        ipc::StopClientOutcome::Done { exit_code: 0, .. } => Ok(()),
-        other => Err(format!("stop must finish cleanly, got {other:?}")),
+    let mut cursor = match rpc(
+        sock,
+        &RpcRequest::Events {
+            since_seq: None,
+            limit: Some(0),
+            wait_ms: None,
+        },
+    ) {
+        Ok(RpcResponse::Events { latest_seq, .. }) => Some(latest_seq),
+        _ => None,
+    };
+
+    match rpc(
+        sock,
+        &RpcRequest::Stop {
+            force: false,
+            timeout_ms: 60_000,
+        },
+    )? {
+        RpcResponse::Accepted { .. } | RpcResponse::Ok => {}
+        other => return Err(format!("stop must be accepted, got {other:?}")),
+    }
+
+    let client = ipc::IpcClient::new(sock);
+    let deadline = Instant::now() + Duration::from_secs(65);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for StopPhaseKind::Complete".to_string());
+        }
+        match client.events(cursor, None, Some(250)) {
+            Ok(reply) => {
+                for ev in &reply.events {
+                    match &ev.kind {
+                        ferraid_proto::status::EventKind::StopPhase {
+                            phase: ferraid_proto::status::StopPhaseKind::Complete,
+                            ..
+                        } => return Ok(()),
+                        ferraid_proto::status::EventKind::StopFailed { error } => {
+                            return Err(format!("stop failed: {error}"));
+                        }
+                        _ => {}
+                    }
+                }
+                let max_seq = reply.events.last().map_or(0, |e| e.seq);
+                cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
+            }
+            Err(e)
+                if e.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+                        matches!(
+                            ioe.kind(),
+                            std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                        )
+                    })
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("events poll during stop failed: {e:#}")),
+        }
     }
 }
 

@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::status::{
     ArrayEvent, ArrayState, ArrayStatus, CompletedJob, EventKind, FailureReason, JobHistory,
     JobOutcome, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning,
-    RECENT_NON_IDLE_CAP, Severity, StatusInfo, StopPhaseKind, VdevMount, VdevStatus,
-    WindowedRate,
+    RECENT_NON_IDLE_CAP, Severity, StatusInfo, StopPhaseKind, VdevMount, VdevStatus, WindowedRate,
 };
 pub use crate::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, LatencyHist};
 use ferraid_core::array::OpKind;
@@ -60,7 +59,7 @@ impl WireRequest {
     }
 }
 
-/// Versioned NDJSON single-reply response envelope returned by `pool.sock`.
+/// Versioned NDJSON single-reply response envelope returned by `admin.sock` / `mon.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireResponse {
     pub protocol_version: u32,
@@ -151,7 +150,7 @@ pub struct PoolCreateSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanAction {
-    // Online (served on pool.sock)
+    // Online (served on admin.sock)
     DiskFail {
         disk: String,
     },
@@ -202,7 +201,7 @@ pub enum PlanAction {
 }
 
 impl PlanAction {
-    /// True for online actions served on `pool.sock`.
+    /// True for online actions served on `admin.sock`.
     pub const fn is_online(&self) -> bool {
         matches!(
             self,
@@ -281,7 +280,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Control-plane requests sent over `pool.sock`.
+/// Control-plane requests sent over `admin.sock` / `mon.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RpcRequest {

@@ -15,30 +15,24 @@
 //!   latest-snapshot background drain loop so `commit()` never blocks on slow
 //!   or wedged secondary targets.
 
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::DevError;
-use ferraid_core::config_store::{
-    CommitPhase, ConfigEnvelope, HostConfigStore, canonical_meta_hash,
-};
+use ferraid_core::config_store::{CommitPhase, ConfigEnvelope, HostConfigStore};
 use ferraid_core::meta::{Guid, MetadataMode};
 
+use crate::disk::fs_atomic::{
+    atomic_write_with_group, ensure_dir_mode_with_group, mon_group_gid, remove_file_synced,
+};
 use crate::offload::{OffloadError, unblock_with_timeout};
 
 /// Production base directory for host-side pool config replicas.
 pub const DEFAULT_POOLS_DIR: &str = "/var/lib/ferraid/pools";
-
-/// Unprivileged monitoring group granted read access (`0640` / `0750`).
-pub const FERRAID_MON_GROUP: &str = "ferraid-mon";
 
 /// Committed `ConfigEnvelope` filename inside a pool directory.
 pub const CONFIG_FILENAME: &str = "config.json";
@@ -63,9 +57,6 @@ pub const DEFAULT_PRIMARY_TTL: Duration = Duration::from_secs(5);
 
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
-
-/// Maximum scratch buffer size for `getgrnam_r` `ERANGE` retries (1 MiB).
-const MAX_GETGRNAM_BUF: usize = 1 << 20;
 
 /// Outcome of the most recent secondary-mirror fan-out performed by
 /// [`PosixHostConfigStore::commit`].
@@ -94,7 +85,6 @@ pub struct MirrorReport {
 /// asynchronously via a coalescing background drain loop.
 #[derive(Debug, Clone)]
 pub struct PosixHostConfigStore {
-    enabled: bool,
     pool_dir: PathBuf,
     secondary_mirrors: Vec<PathBuf>,
     last_mirror_report: Arc<Mutex<MirrorReport>>,
@@ -209,27 +199,6 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl PosixHostConfigStore {
-    /// Construct a disabled no-op host store (`is_enabled() == false`) so
-    /// foreign read-only probes share the exact monomorphized
-    /// `ConfigMirror<WindowedDev<D>, PosixHostConfigStore>` type with
-    /// zero `dyn Trait`.
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            pool_dir: PathBuf::new(),
-            secondary_mirrors: Vec::new(),
-            last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
-            primary_ttl: DEFAULT_PRIMARY_TTL,
-            offload: false,
-            mirrors: MirrorDispatcher::default(),
-        }
-    }
-
-    /// True if this store is active (`false` for [`Self::disabled`]).
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// Construct a store at the default production path
     /// `/var/lib/ferraid/pools/<pool_guid_hex>/`.
     pub fn new(pool_guid: Guid) -> Self {
@@ -245,7 +214,6 @@ impl PosixHostConfigStore {
     /// Construct a store directly from a pool directory path.
     pub fn from_pool_dir(pool_dir: impl Into<PathBuf>) -> Self {
         Self {
-            enabled: true,
             pool_dir: pool_dir.into(),
             secondary_mirrors: Vec::new(),
             last_mirror_report: Arc::new(Mutex::new(MirrorReport::default())),
@@ -328,6 +296,29 @@ impl PosixHostConfigStore {
         lock_unpoisoned(&self.last_mirror_report).clone()
     }
 
+    /// Probe `secondary_mirrors` reachability once at boot and seed
+    /// `last_mirror_report` so status/warnings immediately reflect initial
+    /// secondary mirror health before any runtime commit occurs.
+    pub fn seed_boot_mirror_report(&self) -> MirrorReport {
+        let mut report = MirrorReport {
+            configured: self.secondary_mirrors.len(),
+            reachable: 0,
+            failed: Vec::new(),
+        };
+        for target in &self.secondary_mirrors {
+            if secondary_mirror_is_reachable(target) {
+                report.reachable += 1;
+            } else {
+                report.failed.push((
+                    target.clone(),
+                    "secondary config mirror target unreachable at boot".to_string(),
+                ));
+            }
+        }
+        *lock_unpoisoned(&self.last_mirror_report) = report.clone();
+        report
+    }
+
     /// Check secondary-mirror redundancy for [`MetadataMode::External`] pools:
     /// emits an actionable `SingleConfigCopy` warning if 0 secondary mirror
     /// targets are configured or reachable.
@@ -336,9 +327,6 @@ impl PosixHostConfigStore {
     /// filesystem probes on secondary mirror paths; it reports from the shared
     /// [`MirrorReport`] updated by `commit()`.
     pub fn check_external_redundancy(&self) -> Option<String> {
-        if !self.enabled {
-            return None;
-        }
         if self.secondary_mirrors.is_empty() {
             return Some(
                 "SingleConfigCopy: External pool config has no secondary mirror targets \
@@ -426,32 +414,19 @@ where
 }
 
 impl HostConfigStore for PosixHostConfigStore {
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError> {
-        if !self.enabled {
-            return Ok(None);
-        }
         let path = self.config_path();
         self.run_primary(move || read_envelope_file(&path, CommitPhase::Committed))
             .await
     }
 
     async fn read_tentative(&self) -> Result<Option<ConfigEnvelope>, DevError> {
-        if !self.enabled {
-            return Ok(None);
-        }
         let path = self.tentative_path();
         self.run_primary(move || read_envelope_file(&path, CommitPhase::Tentative))
             .await
     }
 
     async fn write_tentative(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
-        if !self.enabled {
-            return Ok(());
-        }
         let bytes = serialize_envelope_pretty(env)?;
         let pool_dir = self.pool_dir.clone();
         self.run_primary(move || write_tentative_sync(&pool_dir, &bytes))
@@ -459,9 +434,6 @@ impl HostConfigStore for PosixHostConfigStore {
     }
 
     async fn commit(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
-        if !self.enabled {
-            return Ok(());
-        }
         let bytes: Arc<[u8]> = Arc::from(serialize_envelope_pretty(env)?);
         let pool_dir = self.pool_dir.clone();
         let tent = self.tentative_path();
@@ -494,19 +466,17 @@ impl HostConfigStore for PosixHostConfigStore {
     }
 
     async fn discard_tentative(&self) -> Result<(), DevError> {
-        if !self.enabled {
-            return Ok(());
-        }
-        let pool_dir = self.pool_dir.clone();
         let tent = self.tentative_path();
-        self.run_primary(move || discard_tentative_sync(&pool_dir, &tent))
+        self.run_primary(move || discard_tentative_sync(&tent))
             .await
     }
 }
 
 fn write_tentative_sync(pool_dir: &Path, bytes: &[u8]) -> Result<(), DevError> {
-    ensure_dir_mode(pool_dir, DIR_MODE).map_err(map_io_err)?;
-    atomic_write_in_dir(pool_dir, TENTATIVE_FILENAME, bytes).map_err(map_io_err)
+    let gid = mon_group_gid();
+    ensure_dir_mode_with_group(pool_dir, DIR_MODE, gid).map_err(map_anyhow_err)?;
+    atomic_write_with_group(&pool_dir.join(TENTATIVE_FILENAME), bytes, FILE_MODE, gid)
+        .map_err(map_anyhow_err)
 }
 
 fn write_primary_commit_sync(
@@ -514,25 +484,19 @@ fn write_primary_commit_sync(
     tentative_path: &Path,
     bytes: &[u8],
 ) -> Result<(), DevError> {
-    ensure_dir_mode(pool_dir, DIR_MODE).map_err(map_io_err)?;
-    atomic_write_in_dir(pool_dir, CONFIG_FILENAME, bytes).map_err(map_io_err)?;
-
-    // Remove staged tentative file (ignore ENOENT) and durably sync directory.
-    match fs::remove_file(tentative_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(map_io_err(e)),
-    }
-    fsync_dir(pool_dir).map_err(map_io_err)
+    let gid = mon_group_gid();
+    ensure_dir_mode_with_group(pool_dir, DIR_MODE, gid).map_err(map_anyhow_err)?;
+    atomic_write_with_group(&pool_dir.join(CONFIG_FILENAME), bytes, FILE_MODE, gid)
+        .map_err(map_anyhow_err)?;
+    remove_file_synced(tentative_path)
+        .map(|_| ())
+        .map_err(map_anyhow_err)
 }
 
-fn discard_tentative_sync(pool_dir: &Path, tentative_path: &Path) -> Result<(), DevError> {
-    match fs::remove_file(tentative_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(map_io_err(e)),
-    }
-    fsync_dir(pool_dir).map_err(map_io_err)
+fn discard_tentative_sync(tentative_path: &Path) -> Result<(), DevError> {
+    remove_file_synced(tentative_path)
+        .map(|_| ())
+        .map_err(map_anyhow_err)
 }
 
 fn map_offload_err(err: OffloadError) -> DevError {
@@ -616,7 +580,8 @@ pub fn read_meta_dir_link(pool_dir: &Path) -> Result<Option<PathBuf>> {
 /// `--intent-log-dir` (uniformly for both [`MetadataMode::Gpt`] and
 /// [`MetadataMode::External`]).
 pub fn write_meta_dir_link(pool_dir: &Path, meta_dir: &Path) -> Result<()> {
-    ensure_dir_mode(pool_dir, DIR_MODE)
+    let gid = mon_group_gid();
+    ensure_dir_mode_with_group(pool_dir, DIR_MODE, gid)
         .with_context(|| format!("create pool dir {}", pool_dir.display()))?;
     let s = meta_dir.to_str().ok_or_else(|| {
         anyhow::anyhow!("intent-log-dir is not valid UTF-8: {}", meta_dir.display())
@@ -627,8 +592,9 @@ pub fn write_meta_dir_link(pool_dir: &Path, meta_dir: &Path) -> Result<()> {
         "invalid intent-log-dir path: {s:?}"
     );
     let content = format!("{trimmed}\n");
-    atomic_write_in_dir(pool_dir, META_DIR_LINK_FILENAME, content.as_bytes())
-        .with_context(|| format!("write {}", pool_dir.join(META_DIR_LINK_FILENAME).display()))
+    let link_path = pool_dir.join(META_DIR_LINK_FILENAME);
+    atomic_write_with_group(&link_path, content.as_bytes(), FILE_MODE, gid)
+        .with_context(|| format!("write {}", link_path.display()))
 }
 
 /// Resolve the external intent-log directory for `mode`:
@@ -651,18 +617,6 @@ pub fn resolve_intent_log_dir(
         MetadataMode::Gpt => Ok(None),
         MetadataMode::External => Ok(Some(pool_dir.to_path_buf())),
     }
-}
-
-/// Resolve the external metadata directory for intent files:
-/// `override_meta_dir` -> `<pool_dir>/meta_dir.link` -> `pool_dir`.
-pub fn resolve_external_meta_dir(
-    pool_dir: &Path,
-    override_meta_dir: Option<&Path>,
-) -> Result<PathBuf> {
-    if let Some(dir) = override_meta_dir {
-        return Ok(dir.to_path_buf());
-    }
-    Ok(read_meta_dir_link(pool_dir)?.unwrap_or_else(|| pool_dir.to_path_buf()))
 }
 
 fn secondary_mirror_is_reachable(target: &Path) -> bool {
@@ -828,7 +782,8 @@ pub fn read_mirrors_conf(pool_dir: &Path) -> Result<Vec<PathBuf>> {
 /// Atomically persist host-local secondary mirror targets into
 /// `<pool_dir>/mirrors.conf` (`0640`).
 pub fn write_mirrors_conf(pool_dir: &Path, mirrors: &[PathBuf]) -> Result<()> {
-    ensure_dir_mode(pool_dir, DIR_MODE)
+    let gid = mon_group_gid();
+    ensure_dir_mode_with_group(pool_dir, DIR_MODE, gid)
         .with_context(|| format!("create pool dir {}", pool_dir.display()))?;
     let mut buf = String::from("# Ferraid host-local secondary config mirror targets\n");
     for m in mirrors {
@@ -843,8 +798,9 @@ pub fn write_mirrors_conf(pool_dir: &Path, mirrors: &[PathBuf]) -> Result<()> {
         buf.push_str(trimmed);
         buf.push('\n');
     }
-    atomic_write_in_dir(pool_dir, MIRRORS_CONF_FILENAME, buf.as_bytes())
-        .with_context(|| format!("write {}", pool_dir.join(MIRRORS_CONF_FILENAME).display()))
+    let conf_path = pool_dir.join(MIRRORS_CONF_FILENAME);
+    atomic_write_with_group(&conf_path, buf.as_bytes(), FILE_MODE, gid)
+        .with_context(|| format!("write {}", conf_path.display()))
 }
 
 // ---- Low-level POSIX durability & verification helpers -------------------
@@ -852,6 +808,21 @@ pub fn write_mirrors_conf(pool_dir: &Path, mirrors: &[PathBuf]) -> Result<()> {
 fn map_io_err(e: io::Error) -> DevError {
     DevError::Io {
         errno: e.raw_os_error().unwrap_or(libc::EIO),
+        transient: false,
+    }
+}
+
+fn map_anyhow_err(e: anyhow::Error) -> DevError {
+    let errno = e
+        .chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(|io| io.raw_os_error())
+        })
+        .unwrap_or(libc::EIO);
+    DevError::Io {
+        errno,
         transient: false,
     }
 }
@@ -896,124 +867,12 @@ fn read_envelope_file(
         return Ok(None);
     }
 
-    let expected_env_hash = ConfigEnvelope::compute_envelope_hash(
-        env.format_version,
-        env.seqno,
-        env.epoch,
-        env.phase,
-        env.parent_hash,
-        env.blob_hash,
-    );
-    if env.envelope_hash != expected_env_hash {
-        log::error!(
-            "host config {} failed envelope_hash check (stored {}, computed {}); ignoring",
-            path.display(),
-            env.envelope_hash,
-            expected_env_hash
-        );
-        return Ok(None);
-    }
-
-    if env.format_version != env.meta.format_version {
-        log::error!(
-            "host config {} format_version mismatch (envelope {}, meta {}); ignoring",
-            path.display(),
-            env.format_version,
-            env.meta.format_version
-        );
-        return Ok(None);
-    }
-
-    match canonical_meta_hash(&env.meta) {
-        Ok(computed) if computed == env.blob_hash => {}
-        Ok(computed) => {
-            log::error!(
-                "host config {} failed canonical blob_hash check (stored {}, computed {}); ignoring",
-                path.display(),
-                env.blob_hash,
-                computed
-            );
-            return Ok(None);
-        }
-        Err(e) => {
-            log::error!(
-                "host config {} failed canonical meta hashing: {e}; ignoring",
-                path.display()
-            );
-            return Ok(None);
-        }
-    }
-
-    if let Err(e) = env.meta.validate() {
-        log::error!(
-            "host config {} failed ArrayMeta::validate(): {e}; ignoring",
-            path.display()
-        );
+    if let Err(reason) = env.verify_detailed() {
+        log::error!("host config {} invalid: {reason}; ignoring", path.display());
         return Ok(None);
     }
 
     Ok(Some(env))
-}
-
-fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
-    let existed = dir.exists();
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
-    if let Ok(dir_fd) = File::open(dir) {
-        try_fchown_mon_group(dir_fd.as_raw_fd());
-        if !existed {
-            let _ = dir_fd.sync_all();
-        }
-    }
-    if !existed
-        && let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fsync_dir(parent);
-    }
-    Ok(())
-}
-
-fn atomic_write_in_dir(dir: &Path, final_name: &str, bytes: &[u8]) -> io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".{final_name}.tmp.{}.{seq}", std::process::id()));
-    let final_path = dir.join(final_name);
-
-    let write_res: io::Result<()> = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(FILE_MODE)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&tmp_path)?;
-
-        let fd = file.as_raw_fd();
-        // Explicit fchmod overrides any restrictive process umask.
-        // Safety: valid open fd.
-        if unsafe { libc::fchmod(fd, FILE_MODE as libc::mode_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        try_fchown_mon_group(fd);
-
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    fsync_dir(dir)?;
-    Ok(())
 }
 
 /// Write a secondary mirror copy atomically:
@@ -1024,12 +883,14 @@ fn atomic_write_in_dir(dir: &Path, final_name: &str, bytes: &[u8]) -> io::Result
 ///   fails cleanly instead of creating stray local directories) and writes atomically.
 /// - If `target` does not exist and is not a `.json` file path, fails with `NotFound`.
 fn write_secondary_mirror(target: &Path, pool_hex: &str, bytes: &[u8]) -> Result<()> {
+    let gid = mon_group_gid();
     if target.is_dir() {
         let pool_subdir = target.join(pool_hex);
-        ensure_dir_mode(&pool_subdir, DIR_MODE)
+        ensure_dir_mode_with_group(&pool_subdir, DIR_MODE, gid)
             .with_context(|| format!("prepare mirror pool dir {}", pool_subdir.display()))?;
-        atomic_write_in_dir(&pool_subdir, CONFIG_FILENAME, bytes)
-            .with_context(|| format!("atomic write mirror in {}", pool_subdir.display()))?;
+        let mirror_path = pool_subdir.join(CONFIG_FILENAME);
+        atomic_write_with_group(&mirror_path, bytes, FILE_MODE, gid)
+            .with_context(|| format!("atomic write mirror {}", mirror_path.display()))?;
         return Ok(());
     }
 
@@ -1054,72 +915,14 @@ fn write_secondary_mirror(target: &Path, pool_hex: &str, bytes: &[u8]) -> Result
         "mirror parent directory does not exist: {}",
         parent.display()
     );
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid mirror filename: {}", target.display()))?;
-    atomic_write_in_dir(parent, file_name, bytes)
+    ensure!(
+        target.file_name().and_then(|n| n.to_str()).is_some(),
+        "invalid mirror filename: {}",
+        target.display()
+    );
+    atomic_write_with_group(target, bytes, FILE_MODE, gid)
         .with_context(|| format!("atomic write mirror {}", target.display()))?;
     Ok(())
-}
-
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
-    f.sync_all()
-}
-
-fn try_fchown_mon_group(fd: RawFd) {
-    // Only attempt chgrp when running as root; non-fatal in unprivileged tests.
-    // Safety: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
-    let Some(gid) = lookup_group_gid(FERRAID_MON_GROUP) else {
-        return;
-    };
-    // Safety: valid fd; uid = uid_t::MAX (-1) leaves owner unchanged.
-    let rc = unsafe { libc::fchown(fd, libc::uid_t::MAX, gid) };
-    if rc != 0 {
-        log::debug!(
-            "best-effort fchown group '{FERRAID_MON_GROUP}' failed: {}",
-            io::Error::last_os_error()
-        );
-    }
-}
-
-fn lookup_group_gid(name: &str) -> Option<libc::gid_t> {
-    let c_name = CString::new(name).ok()?;
-    let mut buf_len = 4096usize;
-
-    loop {
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        let mut buf = vec![0u8; buf_len];
-
-        // Safety: thread-safe `getgrnam_r` with valid NUL-terminated name and scratch buffer.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                c_name.as_ptr(),
-                &mut grp,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-
-        if rc == 0 {
-            return if result.is_null() {
-                None
-            } else {
-                Some(grp.gr_gid)
-            };
-        }
-        if rc == libc::ERANGE && buf_len < MAX_GETGRNAM_BUF {
-            buf_len = (buf_len * 2).min(MAX_GETGRNAM_BUF);
-            continue;
-        }
-        return None;
-    }
 }
 
 // ---- Tests ---------------------------------------------------------------
@@ -1134,6 +937,8 @@ mod tests {
         MemberState, MetadataMode, ParityScheme,
     };
     use ferraid_core::meta_region::{MetaGeometry, MetaParams};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TmpDir {
         path: PathBuf,
@@ -1236,9 +1041,9 @@ mod tests {
         let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid);
 
         // Format seqno 1 across FileDev + PosixHostConfigStore.
-        let mirror = smol::block_on(ConfigMirror::format_with_host(
+        let mirror = smol::block_on(ConfigMirror::format(
             vec![(dev.clone(), geom)],
-            store.clone(),
+            Some(store.clone()),
             meta.clone(),
         ))
         .unwrap();
@@ -1265,11 +1070,10 @@ mod tests {
         assert!(!store.tentative_path().exists());
 
         // Reassemble cleanly from disk + host store.
-        let (reopened, report) = smol::block_on(ConfigMirror::assemble_with_host(
+        let (reopened, report) = smol::block_on(ConfigMirror::assemble(
             vec![(dev, geom)],
-            store.clone(),
+            Some(store.clone()),
             Some(&pool_guid),
-            false,
         ))
         .unwrap();
         assert_eq!(reopened.seqno(), 2);
@@ -1300,9 +1104,9 @@ mod tests {
         let p0_dev = FileDev::create_sized(&p0_path, part2_len).unwrap();
         let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid);
 
-        let _mirror = smol::block_on(ConfigMirror::format_with_host(
+        let _mirror = smol::block_on(ConfigMirror::format(
             vec![(d0_dev.clone(), d_geom), (p0_dev.clone(), p_geom)],
-            store.clone(),
+            Some(store.clone()),
             meta.clone(),
         ))
         .unwrap();
@@ -1330,11 +1134,10 @@ mod tests {
 
         // Assembly with all members of meta_1 present must discard Tentative(2)
         // and clean up config.tentative.json on roll_forward.
-        let (reopened, report) = smol::block_on(ConfigMirror::assemble_with_host(
+        let (reopened, report) = smol::block_on(ConfigMirror::assemble(
             vec![(d0_dev, d_geom), (p0_dev, p_geom)],
-            store.clone(),
+            Some(store.clone()),
             Some(&pool_guid),
-            false,
         ))
         .unwrap();
         assert_eq!(reopened.seqno(), 1);
@@ -1357,9 +1160,9 @@ mod tests {
 
         let dev = FileDev::create_sized(&p0_path, part2_len).unwrap();
         let store = PosixHostConfigStore::in_base_dir(&pools_base, pool_guid);
-        let _mirror = smol::block_on(ConfigMirror::format_with_host(
+        let _mirror = smol::block_on(ConfigMirror::format(
             vec![(dev.clone(), geom)],
-            store.clone(),
+            Some(store.clone()),
             meta,
         ))
         .unwrap();
@@ -1412,12 +1215,11 @@ mod tests {
         .unwrap();
         assert!(smol::block_on(store.read_committed()).unwrap().is_none());
 
-        // Parity disk takes over during assemble_with_host and repairs config.json!
-        let (reopened, report) = smol::block_on(ConfigMirror::assemble_with_host(
+        // Parity disk takes over during assemble and repairs config.json!
+        let (reopened, report) = smol::block_on(ConfigMirror::assemble(
             vec![(dev, geom)],
-            store.clone(),
+            Some(store.clone()),
             Some(&pool_guid),
-            false,
         ))
         .unwrap();
         assert_eq!(reopened.seqno(), 1);
@@ -1532,20 +1334,24 @@ mod tests {
     }
 
     #[test]
-    fn disabled_host_store_is_noop() {
-        let store = PosixHostConfigStore::disabled();
-        assert!(!store.is_enabled());
-        assert!(!HostConfigStore::is_enabled(&store));
-        assert!(store.check_external_redundancy().is_none());
+    fn seed_boot_mirror_report_checks_reachability_on_demand() {
+        let tmp = TmpDir::new("seed_boot");
+        let pools_base = tmp.path.join("pools");
+        let good_dir = tmp.path.join("backup_ok");
+        fs::create_dir_all(&good_dir).unwrap();
+        let missing_dir = tmp.path.join("missing_backup");
 
-        let pool_guid = guid(21);
-        let (meta, _) = make_v2_parity_meta(pool_guid, "disabled", 256 << 10);
-        let env = ConfigEnvelope::new(1, 1, CommitPhase::Committed, Hash128::ZERO, meta).unwrap();
-        assert!(smol::block_on(store.read_committed()).unwrap().is_none());
-        assert!(smol::block_on(store.read_tentative()).unwrap().is_none());
-        smol::block_on(store.write_tentative(&env)).unwrap();
-        smol::block_on(store.commit(&env)).unwrap();
-        smol::block_on(store.discard_tentative()).unwrap();
+        let store = PosixHostConfigStore::in_base_dir(&pools_base, guid(21))
+            .with_secondary_mirrors(vec![good_dir.clone(), missing_dir.clone()]);
+        // Constructor must NOT probe or populate last_mirror_report.
+        assert_eq!(store.last_mirror_report(), MirrorReport::default());
+
+        let report = store.seed_boot_mirror_report();
+        assert_eq!(report.configured, 2);
+        assert_eq!(report.reachable, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, missing_dir);
+        assert_eq!(store.last_mirror_report(), report);
     }
 
     #[test]
@@ -1635,14 +1441,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_external_meta_dir_honors_override_link_and_pool_dir() {
+    fn resolve_intent_log_dir_honors_override_link_and_pool_dir() {
         let tmp = TmpDir::new("ext_meta_dir");
-        // resolve_external_meta_dir honors override -> meta_dir.link -> pool_dir.
+        // resolve_intent_log_dir honors override -> meta_dir.link -> pool_dir (External) or None (Gpt).
         let pool_dir = tmp.path.join("pool");
         fs::create_dir_all(&pool_dir).unwrap();
         assert_eq!(
-            resolve_external_meta_dir(&pool_dir, None).unwrap(),
-            pool_dir
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, None).unwrap(),
+            Some(pool_dir.clone())
+        );
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::Gpt, &pool_dir, None).unwrap(),
+            None
         );
         let linked = tmp.path.join("external_meta");
         fs::write(
@@ -1650,61 +1460,42 @@ mod tests {
             format!("{}\n", linked.display()),
         )
         .unwrap();
-        assert_eq!(resolve_external_meta_dir(&pool_dir, None).unwrap(), linked);
+        assert_eq!(
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, None).unwrap(),
+            Some(linked)
+        );
         let explicit = tmp.path.join("override_meta");
         assert_eq!(
-            resolve_external_meta_dir(&pool_dir, Some(&explicit)).unwrap(),
-            explicit
+            resolve_intent_log_dir(MetadataMode::External, &pool_dir, Some(&explicit)).unwrap(),
+            Some(explicit)
         );
     }
 
     #[test]
-    fn concurrent_atomic_writes_and_error_cleanup_leave_no_temp_files() {
+    fn concurrent_atomic_writes_preserve_file_mode() {
         let tmp = TmpDir::new("concurrent_atomic");
         let dir = Arc::new(tmp.path.clone());
+        let file_path = dir.join(CONFIG_FILENAME);
 
-        // 1. Concurrent same-process writes to the exact same file never collide.
         let mut threads = Vec::new();
         for t in 0..8usize {
-            let d = Arc::clone(&dir);
+            let p = file_path.clone();
             threads.push(std::thread::spawn(move || {
                 for iter in 0..25usize {
                     let payload = format!("{{\"thread\":{t},\"iter\":{iter}}}\n");
-                    atomic_write_in_dir(&d, CONFIG_FILENAME, payload.as_bytes()).unwrap();
+                    atomic_write_with_group(&p, payload.as_bytes(), FILE_MODE, mon_group_gid())
+                        .unwrap();
                 }
             }));
         }
         for th in threads {
             th.join().unwrap();
         }
-        let final_path = dir.join(CONFIG_FILENAME);
-        let final_bytes = fs::read(&final_path).unwrap();
+        let final_bytes = fs::read(&file_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&final_bytes).unwrap();
         assert!(parsed.get("thread").is_some());
-        let mode = fs::metadata(&final_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, FILE_MODE);
-
-        // 2. Rename error (target is a non-empty directory) cleans up its temp file.
-        let blocking_dir = dir.join("blocked.json");
-        fs::create_dir_all(&blocking_dir).unwrap();
-        fs::write(blocking_dir.join("child"), b"keep").unwrap();
-        assert!(atomic_write_in_dir(&dir, "blocked.json", b"{}\n").is_err());
-
-        // Zero leftover `.tmp.` files in directory.
-        let leftover: Vec<String> = fs::read_dir(&*dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".tmp."))
-            .collect();
-        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
-
-        // 3. lookup_group_gid resolves `root` and returns None for unknown groups.
-        assert_eq!(lookup_group_gid("root"), Some(0));
-        assert_eq!(
-            lookup_group_gid("ferraid_definitely_no_such_group_999"),
-            None
-        );
     }
 
     fn make_committed_env(
