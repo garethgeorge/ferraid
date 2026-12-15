@@ -40,3 +40,4 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 sha2 = "0.10"
 tempfile = "3"
 smol = "2"
+event-listener = "5"

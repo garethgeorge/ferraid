@@ -8,10 +8,10 @@
 //! 2. Unconditional mount (`/proc/self/mountinfo`), sysfs holder
 //!    (`/sys/dev/block/<maj>:<min>/holders/`), `flock(LOCK_EX | LOCK_NB)`, and
 //!    block-device `O_EXCL` exclusivity guards — **never bypassable by `--force`**.
-//! 3. Strictly read-only signature probing (`probe_foreign_signatures` &
-//!    `probe_fs_signature`) covering Ferraid anchors (direct & child GPT
-//!    `FERRAID_META_TYPE_GUID`), Protective/Legacy MBR, Primary/Backup GPT,
-//!    XFS, ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, LVM2 PV, and mdadm.
+//! 3. Strictly read-only signature probing (`probe_foreign_signatures`) covering
+//!    Ferraid anchors (direct & child GPT `FERRAID_META_TYPE_GUID`), Protective/Legacy
+//!    MBR, Primary/Backup GPT, XFS, ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, LVM2 PV,
+//!    and mdadm.
 //! 4. Role × signature enforcement policy matrix.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,13 +23,22 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use ferraid_core::blockdev::BlockDev;
+use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{FsKind, FsSignature, Guid, MemberRole};
-use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
+use ferraid_core::meta_region::probe_anchor;
 
-use crate::disk::gpt::{GPT_SIGNATURE, read_gpt};
-use crate::ublk::passthrough::backing_geometry;
+use crate::disk::device::{
+    collect_related_block_devs_in, rdev_major_minor, read_sysfs_holders_in,
+    resolve_parent_dev_num_in,
+};
+use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, probe_gpt};
+use crate::disk::mountinfo::find_mounts_for_devs;
+#[cfg(test)]
+use crate::disk::mountinfo::parse_mountinfo_for_devs;
+use crate::io::backing_geometry;
 
 // ---- Read-only signature probing -----------------------------------------
 
@@ -117,58 +126,6 @@ impl fmt::Display for ForeignSignature {
             ForeignSignature::Lvm2Pv => f.write_str("LVM2 PV"),
             ForeignSignature::Mdadm { offset } => write!(f, "mdadm superblock @ {offset}"),
         }
-    }
-}
-
-/// Strictly read-only [`BlockDev`] adapter over a borrowed [`File`] slice so
-/// [`probe_foreign_signatures`] can invoke `ferraid_core::meta_region::probe_anchor`
-/// directly without opening a second fd or allowing writes.
-struct ReadOnlyFileSlice<'a> {
-    file: &'a File,
-    base: u64,
-    len: u64,
-}
-
-impl BlockDev for ReadOnlyFileSlice<'_> {
-    fn len_bytes(&self) -> u64 {
-        self.len
-    }
-
-    fn io_align(&self) -> u32 {
-        512
-    }
-
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        if !off.is_multiple_of(512) || !(buf.len() as u64).is_multiple_of(512) {
-            return Err(DevError::InvalidRange);
-        }
-        let end = off
-            .checked_add(buf.len() as u64)
-            .ok_or(DevError::InvalidRange)?;
-        if end > self.len {
-            return Err(DevError::InvalidRange);
-        }
-        let abs = self.base.checked_add(off).ok_or(DevError::InvalidRange)?;
-        self.file
-            .read_exact_at(buf.as_mut_slice(), abs)
-            .map_err(|e| DevError::Io {
-                errno: e.raw_os_error().unwrap_or(libc::EIO),
-                transient: false,
-            })
-    }
-
-    async fn write_at(&self, _off: u64, _buf: &AlignedBuf) -> DevResult<()> {
-        Err(DevError::Io {
-            errno: libc::EROFS,
-            transient: false,
-        })
-    }
-
-    async fn flush(&self) -> DevResult<()> {
-        Err(DevError::Io {
-            errno: libc::EROFS,
-            transient: false,
-        })
     }
 }
 
@@ -349,24 +306,6 @@ fn probe_mbr(file: &File, dev_len: u64) -> Result<Option<bool>> {
     Ok(Some(protective))
 }
 
-fn probe_gpt_raw_presence(file: &File, dev_len: u64, logical_bs: u64) -> Result<(bool, bool)> {
-    if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
-        return Ok((false, false));
-    }
-    let total_lbas = dev_len / logical_bs;
-    if total_lbas < 2 {
-        return Ok((false, false));
-    }
-
-    let mut sig = [0u8; 8];
-    let primary = read_probe_slice(file, 0, dev_len, logical_bs, &mut sig)? && sig == GPT_SIGNATURE;
-    let backup_off = (total_lbas - 1) * logical_bs;
-    let backup = backup_off != logical_bs
-        && read_probe_slice(file, 0, dev_len, backup_off, &mut sig)?
-        && sig == GPT_SIGNATURE;
-    Ok((primary, backup))
-}
-
 fn probe_lvm2(file: &File, dev_len: u64) -> Result<bool> {
     // Primary LVM2 PV label sits at sector 1 (offset 512) with "LABELONE".
     let mut hdr = [0u8; 32];
@@ -416,31 +355,6 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
     Ok(None)
 }
 
-/// Strictly read-only filesystem superblock probe (XFS, ext2/3/4, btrfs, LUKS,
-/// ZFS) within the byte slice `[base, base + len)` of `file`.
-pub fn probe_fs_signature_at_offset(
-    file: &File,
-    base: u64,
-    len: u64,
-) -> Result<Option<FsSignature>> {
-    for probe in FS_PROBES {
-        if let Some(sig) = probe(file, base, len)? {
-            return Ok(Some(sig));
-        }
-    }
-    Ok(None)
-}
-
-/// Strictly read-only filesystem superblock probe (XFS, ext2/3/4, btrfs, LUKS,
-/// ZFS) starting at byte 0 of `file`.
-pub fn probe_fs_signature(
-    file: &File,
-    dev_len: u64,
-    _logical_bs: u64,
-) -> Result<Option<FsSignature>> {
-    probe_fs_signature_at_offset(file, 0, dev_len)
-}
-
 /// Strictly read-only signature probe across fixed small offsets.
 ///
 /// Issues **zero writes** and never mutates the file cursor (uses `pread`).
@@ -450,13 +364,14 @@ pub fn probe_foreign_signatures(
     logical_bs: u64,
 ) -> Result<Vec<ForeignSignature>> {
     let mut sigs = Vec::new();
+    let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let fdev = FileDev::open(&fd_path, false)
+        .with_context(|| format!("open {} for anchor probe", fd_path.display()))?;
 
     // 1. Direct Ferraid anchor at aligned_end - 4096.
-    let slice_dev = ReadOnlyFileSlice {
-        file,
-        base: 0,
-        len: dev_len,
-    };
+    let slice_len = align_down(dev_len, u64::from(fdev.io_align()));
+    let slice_dev = WindowedDev::new(&fdev, 0, slice_len)
+        .map_err(|e| anyhow::anyhow!("probe ferraid anchor: {e}"))?;
     if let Some(anchor) = smol::block_on(probe_anchor(&slice_dev))
         .map_err(|e| anyhow::anyhow!("probe ferraid anchor: {e}"))?
     {
@@ -475,29 +390,21 @@ pub fn probe_foreign_signatures(
     }
 
     // 3. Primary & Backup GPT ("EFI PART") + optional child FERRAID_META_TYPE_GUID anchor.
-    let (primary_raw, backup_raw) = probe_gpt_raw_presence(file, dev_len, logical_bs)?;
-    let parsed_gpt = if (512..=4096).contains(&logical_bs) && logical_bs.is_power_of_two() {
-        read_gpt(file, dev_len, logical_bs)?
-    } else {
-        None
-    };
-    if primary_raw || backup_raw || parsed_gpt.is_some() {
+    let gpt_probe = probe_gpt(file, dev_len, logical_bs)?;
+    if gpt_probe.primary_sig || gpt_probe.backup_sig || gpt_probe.table.is_some() {
         sigs.push(ForeignSignature::Gpt {
-            primary: primary_raw,
-            backup: backup_raw,
-            disk_guid: parsed_gpt.as_ref().map(|g| g.disk_guid_str()),
+            primary: gpt_probe.primary_sig,
+            backup: gpt_probe.backup_sig,
+            disk_guid: gpt_probe.table.as_ref().map(|g| g.disk_guid_str()),
         });
     }
-    if let Some(ref gpt) = parsed_gpt {
+    if let Some(ref gpt) = gpt_probe.table {
         for part in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
             let p_base = part.start_bytes(logical_bs);
             let p_len = part.len_bytes(logical_bs);
-            if p_base.saturating_add(p_len) <= dev_len {
-                let p_dev = ReadOnlyFileSlice {
-                    file,
-                    base: p_base,
-                    len: p_len,
-                };
+            if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len) {
+                let p_dev = WindowedDev::new(&fdev, p_base, p_len)
+                    .map_err(|e| anyhow::anyhow!("probe GPT part {} anchor: {e}", part.part_num))?;
                 if let Some(anchor) = smol::block_on(probe_anchor(&p_dev))
                     .map_err(|e| anyhow::anyhow!("probe GPT part {} anchor: {e}", part.part_num))?
                 {
@@ -605,7 +512,7 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
         let ft = meta.file_type();
         if ft.is_block_device() {
             let (major, minor) = rdev_major_minor(meta.rdev());
-            let parent = resolve_parent_block_dev(sysfs_root, major, minor);
+            let parent = resolve_parent_dev_num_in(sysfs_root, major, minor);
             infos.push(CanonicalDeviceInfo {
                 path: path.clone(),
                 id: CanonicalDevId::Block { major, minor },
@@ -630,131 +537,11 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
     check_canonical_device_conflicts(&infos)
 }
 
-fn rdev_major_minor(rdev: u64) -> (u32, u32) {
-    let raw = rdev as libc::dev_t;
-    (libc::major(raw), libc::minor(raw))
-}
-
-fn parse_maj_min(text: &str) -> Option<(u32, u32)> {
-    let trimmed = text.trim();
-    let (a, b) = trimmed.split_once(':')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
-}
-
-/// If `<sysfs>/dev/block/<maj>:<min>` is a partition (has a `partition` file),
-/// return its parent whole-disk `(major, minor)` from `<parent>/dev`.
-fn resolve_parent_block_dev(sysfs_root: &Path, major: u32, minor: u32) -> Option<(u32, u32)> {
-    let node = sysfs_root
-        .join("dev/block")
-        .join(format!("{major}:{minor}"));
-    if !node.join("partition").exists() {
-        return None;
-    }
-    // Canonicalize symlink first so `.parent()` walks the real sysfs hierarchy
-    // (e.g. `/sys/devices/.../block/sda/sda1` -> `/sys/devices/.../block/sda`).
-    let real_node = fs::canonicalize(&node).unwrap_or(node);
-    let parent_dev_file = real_node.parent()?.join("dev");
-    let raw = fs::read_to_string(parent_dev_file).ok()?;
-    parse_maj_min(&raw)
-}
-
-/// Collect the target `(major, minor)`, its parent whole disk (if target is a
-/// partition), and all of its child partitions (if target is a whole disk).
-fn collect_related_block_devs(sysfs_root: &Path, major: u32, minor: u32) -> BTreeSet<(u32, u32)> {
-    let mut devs = BTreeSet::new();
-    devs.insert((major, minor));
-
-    if let Some(parent) = resolve_parent_block_dev(sysfs_root, major, minor) {
-        devs.insert(parent);
-    }
-
-    let node = sysfs_root
-        .join("dev/block")
-        .join(format!("{major}:{minor}"));
-    if let Ok(entries) = fs::read_dir(&node) {
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if child.is_dir()
-                && child.join("partition").exists()
-                && let Ok(raw) = fs::read_to_string(child.join("dev"))
-                && let Some(cm) = parse_maj_min(&raw)
-            {
-                devs.insert(cm);
-            }
-        }
-    }
-
-    devs
-}
-
 // ---- Unconditional mount & sysfs holder guards ---------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MountConflict {
-    dev: (u32, u32),
-    mount_point: String,
-    mount_source: String,
-}
-
-fn find_mountinfo_conflicts(
-    mountinfo: &str,
-    target_devs: &BTreeSet<(u32, u32)>,
-    resolve_dev_source: impl Fn(&str) -> Option<(u32, u32)>,
-) -> Vec<MountConflict> {
-    let mut conflicts = Vec::new();
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 7 {
-            continue;
-        }
-        let mount_point = fields[4];
-        let sep = fields.iter().position(|&f| f == "-");
-        let mount_source = sep
-            .and_then(|idx| fields.get(idx + 2).copied())
-            .unwrap_or("");
-
-        // Column 3 (index 2): kernel `major:minor` st_dev.
-        if let Some(dev) = parse_maj_min(fields[2])
-            && target_devs.contains(&dev)
-        {
-            conflicts.push(MountConflict {
-                dev,
-                mount_point: mount_point.to_string(),
-                mount_source: mount_source.to_string(),
-            });
-            continue;
-        }
-
-        // Secondary fallback for filesystems with anonymous `0:N` st_dev (e.g. btrfs):
-        // check `mount_source` when it names a `/dev/...` block device.
-        if mount_source.starts_with("/dev/")
-            && let Some(src_dev) = resolve_dev_source(mount_source)
-            && target_devs.contains(&src_dev)
-        {
-            conflicts.push(MountConflict {
-                dev: src_dev,
-                mount_point: mount_point.to_string(),
-                mount_source: mount_source.to_string(),
-            });
-        }
-    }
-    conflicts
-}
 
 fn check_holders_under(sysfs_root: &Path, related_devs: &BTreeSet<(u32, u32)>) -> Result<()> {
     for &(maj, min) in related_devs {
-        let holders_dir = sysfs_root
-            .join("dev/block")
-            .join(format!("{maj}:{min}"))
-            .join("holders");
-        let Ok(entries) = fs::read_dir(&holders_dir) else {
-            continue;
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
+        let names = read_sysfs_holders_in(sysfs_root, maj, min);
         if !names.is_empty() {
             bail!(
                 "block device {maj}:{min} has active kernel holder(s): {} \
@@ -773,18 +560,9 @@ fn check_mounts_and_holders_with_roots(
     sysfs_root: &Path,
     mountinfo_path: &Path,
 ) -> Result<()> {
-    let related = collect_related_block_devs(sysfs_root, major, minor);
+    let related = collect_related_block_devs_in(sysfs_root, major, minor);
 
-    let mountinfo = fs::read_to_string(mountinfo_path)
-        .with_context(|| format!("read {}", mountinfo_path.display()))?;
-    let conflicts = find_mountinfo_conflicts(&mountinfo, &related, |src| {
-        let m = fs::metadata(src).ok()?;
-        if m.file_type().is_block_device() {
-            Some(rdev_major_minor(m.rdev()))
-        } else {
-            None
-        }
-    });
+    let conflicts = find_mounts_for_devs(mountinfo_path, &related)?;
     if let Some(first) = conflicts.first() {
         bail!(
             "target {} (related block node {}:{}) is currently mounted at '{}' (source '{}') \
@@ -792,8 +570,8 @@ fn check_mounts_and_holders_with_roots(
             path.display(),
             first.dev.0,
             first.dev.1,
-            first.mount_point,
-            first.mount_source
+            first.entry.mountpoint,
+            first.entry.source
         );
     }
 
@@ -1109,8 +887,9 @@ pub fn preflight_check_target(
 mod tests {
     use super::*;
     use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
-    use ferraid_core::file_dev::FileDev;
-    use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
+    use ferraid_core::meta_region::{
+        MEMBER_META_TAIL_BYTES, META_FORMAT_VERSION, MetaGeometry, MetaParams,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TmpFile {
@@ -1168,114 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_xfs_ext4_btrfs_luks_zfs_signatures_and_uuids() {
-        let uuid_raw: [u8; 16] = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0x4c, 0xde, 0x8f, 0x10, 0x11, 0x22, 0x33, 0x44,
-            0x55, 0x66,
-        ];
-        let uuid_str = "01234567-89ab-4cde-8f10-112233445566";
-
-        // XFS: "XFSB" @ 0, sb_uuid @ 32..48.
-        {
-            let tmp = TmpFile::new("xfs", 1 << 20);
-            tmp.file.write_all_at(b"XFSB", 0).unwrap();
-            tmp.file.write_all_at(&uuid_raw, 32).unwrap();
-            let fs = probe_fs_signature(&tmp.file, 1 << 20, 512)
-                .unwrap()
-                .expect("xfs detected");
-            assert_eq!(fs.kind, FsKind::Xfs);
-            assert_eq!(fs.uuid, uuid_str);
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
-        }
-
-        // ext4: 0xEF53 LE @ 1080, s_uuid @ 1024 + 104 = 1128..1144.
-        {
-            let tmp = TmpFile::new("ext4", 1 << 20);
-            tmp.file
-                .write_all_at(&0xEF53u16.to_le_bytes(), 1080)
-                .unwrap();
-            tmp.file.write_all_at(&uuid_raw, 1024 + 104).unwrap();
-            let fs = probe_fs_signature(&tmp.file, 1 << 20, 512)
-                .unwrap()
-                .expect("ext4 detected");
-            assert_eq!(fs.kind, FsKind::Ext4);
-            assert_eq!(fs.uuid, uuid_str);
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
-        }
-
-        // btrfs: "_BHRfS_M" @ 65600, fsid @ 65568..65584.
-        {
-            let tmp = TmpFile::new("btrfs", 1 << 20);
-            tmp.file.write_all_at(&uuid_raw, 65568).unwrap();
-            tmp.file.write_all_at(b"_BHRfS_M", 65600).unwrap();
-            let fs = probe_fs_signature(&tmp.file, 1 << 20, 512)
-                .unwrap()
-                .expect("btrfs detected");
-            assert_eq!(fs.kind, FsKind::Btrfs);
-            assert_eq!(fs.uuid, uuid_str);
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
-        }
-
-        // LUKS1/LUKS2: "LUKS\xba\xbe" @ 0, ASCII uuid @ 168..208.
-        {
-            let tmp = TmpFile::new("luks", 1 << 20);
-            tmp.file.write_all_at(b"LUKS\xba\xbe", 0).unwrap();
-            tmp.file.write_all_at(&2u16.to_be_bytes(), 6).unwrap();
-            tmp.file.write_all_at(uuid_str.as_bytes(), 168).unwrap();
-            let fs = probe_fs_signature(&tmp.file, 1 << 20, 512)
-                .unwrap()
-                .expect("luks detected");
-            assert_eq!(fs.kind, FsKind::Luks);
-            assert_eq!(fs.uuid, uuid_str);
-            let sigs = probe_foreign_signatures(&tmp.file, 1 << 20, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
-        }
-
-        // ZFS: uberblock magic 0x00BAB10C @ 128 KiB + 4 KiB.
-        {
-            let tmp = TmpFile::new("zfs", 512 << 10);
-            let ub_off = (128 << 10) + 4096;
-            tmp.file
-                .write_all_at(&0x00BA_B10Cu64.to_le_bytes(), ub_off)
-                .unwrap();
-            tmp.file
-                .write_all_at(&42u64.to_le_bytes(), ub_off + 16)
-                .unwrap();
-            tmp.file
-                .write_all_at(&0xDEAD_BEEF_CAFE_0123u64.to_le_bytes(), ub_off + 24)
-                .unwrap();
-            let fs = probe_fs_signature(&tmp.file, 512 << 10, 512)
-                .unwrap()
-                .expect("zfs detected");
-            assert_eq!(fs.kind, FsKind::Zfs);
-            assert_eq!(fs.uuid, "deadbeefcafe0123");
-            let sigs = probe_foreign_signatures(&tmp.file, 512 << 10, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Filesystem(fs)));
-        }
-
-        // Offset probe (`probe_fs_signature_at_offset`) @ 1 MiB slice base.
-        {
-            let base = 1u64 << 20;
-            let slice_len = 512u64 << 10;
-            let tmp = TmpFile::new("xfs_off", base + slice_len);
-            tmp.file.write_all_at(b"XFSB", base).unwrap();
-            tmp.file.write_all_at(&uuid_raw, base + 32).unwrap();
-            assert_eq!(
-                probe_fs_signature(&tmp.file, base + slice_len, 512).unwrap(),
-                None
-            );
-            let fs = probe_fs_signature_at_offset(&tmp.file, base, slice_len)
-                .unwrap()
-                .expect("offset xfs detected");
-            assert_eq!(fs.kind, FsKind::Xfs);
-            assert_eq!(fs.uuid, uuid_str);
-        }
-    }
-
-    #[test]
     fn probe_mbr_gpt_lvm2_mdadm_and_ferraid_anchors() {
         // Legacy MBR @ 510.
         {
@@ -1297,21 +968,21 @@ mod tests {
             assert!(sigs.contains(&ForeignSignature::Mdadm { offset: 4096 }));
         }
 
-        // Direct v2 dedicated-partition Ferraid anchor at aligned_end - 4096 (e.g. kernel Partition 2).
+        // Direct dedicated-partition Ferraid anchor at aligned_end - 4096 (e.g. kernel Partition 2).
         {
             let len = 1 << 20;
-            let tmp = TmpFile::new("anchor_v2_direct", len);
+            let tmp = TmpFile::new("anchor_direct", len);
             let dev = FileDev::open(&tmp.path, true).unwrap();
             let ag = Guid([0x11; 32]);
             let dg = Guid([0x22; 32]);
-            let geom = MetaGeometry::dedicated_data_partition(
+            let geom = MetaGeometry::for_data(
                 len,
                 MetaParams {
                     config_slot_bytes: 16 << 10,
                 },
             )
             .unwrap();
-            smol::block_on(geom.write_anchor_v2(&dev, ag, dg, MemberRole::Data)).unwrap();
+            smol::block_on(geom.write_anchor(&dev, ag, dg, MemberRole::Data)).unwrap();
 
             let sigs = probe_foreign_signatures(&tmp.file, len, 512).unwrap();
             assert_eq!(
@@ -1320,17 +991,17 @@ mod tests {
                     array_guid: ag,
                     disk_guid: dg,
                     role: MemberRole::Data,
-                    format_version: 2,
+                    format_version: META_FORMAT_VERSION,
                     in_gpt_part: None,
                 }]
             );
         }
 
-        // GPT disk with child FERRAID_META_TYPE_GUID Partition 2 holding a v2 anchor.
+        // GPT disk with child FERRAID_META_TYPE_GUID Partition 2 holding an anchor.
         {
             let dev_len = 32 << 20;
             let lbs = 512u64;
-            let tmp = TmpFile::new("gpt_anchor_v2", dev_len);
+            let tmp = TmpFile::new("gpt_anchor", dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
             let specs = plan_member_gpt(
                 dev_len,
@@ -1348,7 +1019,7 @@ mod tests {
 
             let dev = FileDev::open(&tmp.path, true).unwrap();
             let p2_win = ferraid_core::dev_adapters::WindowedDev::new(dev, p2_off, p2_len).unwrap();
-            let geom = MetaGeometry::dedicated_partition(
+            let geom = MetaGeometry::for_parity(
                 p2_len,
                 table.partition(1).unwrap().len_bytes(lbs),
                 1 << 20,
@@ -1357,7 +1028,7 @@ mod tests {
             .unwrap();
             let ag = Guid([0xAA; 32]);
             let dg = Guid([0xBB; 32]);
-            smol::block_on(geom.write_anchor_v2(&p2_win, ag, dg, MemberRole::Parity)).unwrap();
+            smol::block_on(geom.write_anchor(&p2_win, ag, dg, MemberRole::Parity)).unwrap();
 
             let sigs = probe_foreign_signatures(&tmp.file, dev_len, lbs).unwrap();
             assert!(sigs.contains(&ForeignSignature::Mbr { protective: true }));
@@ -1370,7 +1041,7 @@ mod tests {
                 array_guid: ag,
                 disk_guid: dg,
                 role: MemberRole::Parity,
-                format_version: 2,
+                format_version: META_FORMAT_VERSION,
                 in_gpt_part: Some(2),
             }));
         }
@@ -1531,13 +1202,13 @@ mod tests {
         // btrfs anonymous st_dev (0:55) matched via mount_source resolution.
         let mut target_sdb1 = BTreeSet::new();
         target_sdb1.insert((8, 17));
-        let conflicts = find_mountinfo_conflicts(
+        let conflicts = parse_mountinfo_for_devs(
             "40 29 0:55 / /mnt/btrfs rw - btrfs /dev/sdb1 rw\n",
             &target_sdb1,
             |src| (src == "/dev/sdb1").then_some((8, 17)),
         );
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].mount_point, "/mnt/btrfs");
+        assert_eq!(conflicts[0].entry.mountpoint, "/mnt/btrfs");
     }
 
     #[test]
@@ -1575,14 +1246,14 @@ mod tests {
         let anchored = TmpFile::new("mat_anchor", 1 << 20);
         {
             let dev = FileDev::open(&anchored.path, true).unwrap();
-            let geom = MetaGeometry::dedicated_data_partition(
+            let geom = MetaGeometry::for_data(
                 1 << 20,
                 MetaParams {
                     config_slot_bytes: 16 << 10,
                 },
             )
             .unwrap();
-            smol::block_on(geom.write_anchor_v2(
+            smol::block_on(geom.write_anchor(
                 &dev,
                 Guid([1; 32]),
                 Guid([2; 32]),

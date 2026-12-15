@@ -11,7 +11,7 @@
 //!    `fence_absent_parity_for_rw_degraded` (`p0.state == Failed`,
 //!    `p0.parity_epoch == 1`) -> land fresh guest writes -> replug stale `p0`
 //!    (whose untouched `IntentLog` still claims `clean_shutdown = true, dirty = 0,
-//!    parity_epoch = 0`) -> verify `ConfigMirror::assemble_with_host` adopts `S+1`
+//!    parity_epoch = 0`) -> verify `ConfigMirror::assemble` adopts `S+1`
 //!    keeping `p0` `Failed` AND `IntentParams::matches_expected` rejects stale
 //!    `p0`'s epoch-0 intent log -> rebuild `p0` with fresh ALL-DIRTY `IntentLog`
 //!    at `parity_epoch == 1` -> verify oracle parity consistency + post-rebuild
@@ -64,7 +64,7 @@ const REGION: u64 = 16384;
 type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
 
 fn data_part2_geom() -> MetaGeometry {
-    MetaGeometry::dedicated_data_partition(
+    MetaGeometry::for_data(
         PART2_LEN,
         MetaParams {
             config_slot_bytes: SLOT_BYTES,
@@ -74,7 +74,7 @@ fn data_part2_geom() -> MetaGeometry {
 }
 
 fn part2_geom(parity_len: u64, region_size: u64) -> MetaGeometry {
-    MetaGeometry::dedicated_partition(
+    MetaGeometry::for_parity(
         PART2_LEN,
         parity_len,
         region_size,
@@ -303,14 +303,14 @@ impl GptRig {
         };
         meta.validate().expect("valid Gpt ArrayMeta");
 
-        // Stamp v2 dedicated anchors on EVERY data Partition 2, plus v2 anchors
+        // Stamp dedicated anchors on EVERY data Partition 2, plus anchors
         // and epoch-0 IntentLogs inside each parity Partition 2.
         for (i, dmeta) in data_metas.iter().enumerate() {
             let dm = dmeta.clone();
             let dguid = data_guids[i];
             drive(ex, async move {
                 d2_geom
-                    .write_anchor_v2(&dm, array_guid, dguid, MemberRole::Data)
+                    .write_anchor(&dm, array_guid, dguid, MemberRole::Data)
                     .await
                     .unwrap();
             });
@@ -322,7 +322,7 @@ impl GptRig {
                 IntentParams::new(array_guid.uuid16(), region_size, region_count).with_epoch(0);
             drive(ex, async move {
                 p2_geom
-                    .write_anchor_v2(&pmeta, array_guid, pguid, MemberRole::Parity)
+                    .write_anchor(&pmeta, array_guid, pguid, MemberRole::Parity)
                     .await
                     .unwrap();
                 let win = p2_geom.intent_window(pmeta).unwrap();
@@ -336,7 +336,7 @@ impl GptRig {
         pairs.extend(parity_metas.iter().map(|d| (d.clone(), p2_geom)));
         let h = host.clone();
         let mirror = drive(ex, async move {
-            ConfigMirror::format_with_host(pairs, h, meta).await
+            ConfigMirror::format(pairs, Some(h), meta).await
         })
         .expect("format ConfigMirror");
         assert_eq!(mirror.seqno(), 1);
@@ -526,8 +526,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree_with_host(vec![], h, Some(&ag), false)
-                .await
+            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], Some(h), Some(&ag)).await
         })
         .expect("host-only read_agree for P=1 degraded boot")
     };
@@ -615,9 +614,9 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
         })
-        .expect("assemble_with_host adopts S+1 on stale p0 return")
+        .expect("assemble adopts S+1 on stale p0 return")
     };
     assert_eq!(rep.adopted_seqno, 2);
     assert_eq!(replug_mirror.seqno(), 2);
@@ -759,14 +758,13 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
     let p0_payload_before = rig.parity_payloads[0].durable_snapshot();
 
     // Detach p0 and perform degraded --read-only boot:
-    // - read_agree_with_host ONLY (no fence, no epoch bump, no roll_forward, no updates)
+    // - read_agree ONLY (no fence, no epoch bump, no roll_forward, no updates)
     // - no guest writes, reads verify against oracle
     {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree_with_host(vec![], h, Some(&ag), false)
-                .await
+            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], Some(h), Some(&ag)).await
         })
         .expect("host-only read_agree for RO degraded boot");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -811,7 +809,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
         })
         .expect("clean assemble on p0 replug after RO degraded boot")
     };
@@ -925,7 +923,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             let h = new_host.clone();
             let ag = rig.array_guid;
             drive(&mut ex, async move {
-                ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+                ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
             })
             .expect("assemble foreign disks into new host store")
         };
@@ -1108,7 +1106,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::read_agree_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::read_agree(pairs, Some(h), Some(&ag)).await
         })
         .expect("RO degraded read_agree");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -1137,7 +1135,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
         })
         .expect("degraded survivor assemble")
     };
@@ -1220,9 +1218,9 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
         })
-        .expect("assemble_with_host on replug")
+        .expect("assemble on replug")
     };
     assert_eq!(rep.adopted_seqno, 2);
     let replug_meta = replug_mirror.current();

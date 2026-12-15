@@ -17,7 +17,7 @@
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    ConfigMirror, ConfigStoreError, read_best, read_slot, write_slot,
+    ConfigMirror, ConfigStoreError, NoHost, read_best, read_slot, write_slot,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -31,12 +31,11 @@ use ferraid_core::meta::{
     ParityScheme,
 };
 use ferraid_core::meta_region::{
-    ANCHOR_FLAG_DEDICATED_PARTITION, Anchor, META_FORMAT_VERSION, MetaGeometry, MetaParams,
-    probe_anchor,
+    Anchor, META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor,
 };
 use ferraid_proto::rpc::{
-    ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist, MemberStatus,
-    MetadataStatus, PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, StreamFrame,
+    ArrayEvent, ArrayLiveTotals, ArrayState, ConfirmFlags, DiskLiveRates, JobAction, LatencyHist,
+    MemberStatus, MetadataStatus, PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
     VdevStatus, WireRequest, WireResponse,
 };
 use ferraid_proto::status::ArrayStatus;
@@ -57,7 +56,7 @@ fn sample_guid(seed: u8) -> Guid {
 }
 
 fn sample_geom() -> MetaGeometry {
-    MetaGeometry::dedicated_data_partition(
+    MetaGeometry::for_data(
         16 * PAGE,
         MetaParams {
             config_slot_bytes: 2 * PAGE,
@@ -406,21 +405,20 @@ fn fuzz_anchor_probe_and_decode() {
 
     // Valid anchor baseline page.
     let dev = SimDev::new(4 * PAGE, substream(1, "anchor-fuzz-dev"));
-    let g = MetaGeometry::dedicated_data_partition(
+    let g = MetaGeometry::for_data(
         4 * PAGE,
         MetaParams {
             config_slot_bytes: PAGE,
         },
     )
     .unwrap();
-    let valid_anchor =
-        Anchor::v2_dedicated(array_guid, disk_guid, MemberRole::Data, 4 * PAGE, PAGE);
+    let valid_anchor = Anchor::new(array_guid, disk_guid, MemberRole::Data, 4 * PAGE, PAGE);
     {
         let d = dev.clone();
-        drive(
-            &mut ex,
-            async move { g.write_anchor(&d, &valid_anchor).await },
-        )
+        drive(&mut ex, async move {
+            g.write_anchor(&d, array_guid, disk_guid, MemberRole::Data)
+                .await
+        })
         .unwrap();
     }
     let valid_page = dev.durable_snapshot()[(3 * PAGE) as usize..(4 * PAGE) as usize].to_vec();
@@ -480,7 +478,7 @@ fn fuzz_anchor_probe_and_decode() {
         let meta_len = extreme_meta_lens[(i / 9) % extreme_meta_lens.len()];
         payload[64..72].copy_from_slice(&meta_len.to_le_bytes());
         payload[72] = (i % 2) as u8;
-        payload[73] = ANCHOR_FLAG_DEDICATED_PARTITION;
+        payload[73] = 0;
         payload[76..80].copy_from_slice(&META_FORMAT_VERSION.to_le_bytes());
         payload[80..88].copy_from_slice(&PAGE.to_le_bytes());
 
@@ -488,8 +486,8 @@ fn fuzz_anchor_probe_and_decode() {
         let mut role = PageRole::MetaAnchor;
         let mut expect_none = false;
 
-        match i % 9 {
-            // Truncated payload (< 96 bytes for v2)
+        match i % 10 {
+            // Truncated payload (< 96 bytes)
             0 => {
                 let len = rng.random_range(0..96usize);
                 payload.truncate(len);
@@ -510,7 +508,7 @@ fn fuzz_anchor_probe_and_decode() {
                 let bad_ver: u32 = match i % 3 {
                     0 => 0,
                     1 => META_FORMAT_VERSION + 1,
-                    _ => 1,
+                    _ => u32::MAX,
                 };
                 payload[76..80].copy_from_slice(&bad_ver.to_le_bytes());
                 expect_none = true;
@@ -528,13 +526,18 @@ fn fuzz_anchor_probe_and_decode() {
                 }
                 expect_none = true;
             }
-            // Non-zero reserved bytes [74..76) and [88..96)
+            // Non-zero reserved byte [73] must be rejected
             6 => {
+                payload[73] = rng.random_range(1..=255u8);
+                expect_none = true;
+            }
+            // Non-zero reserved bytes [74..76) and [88..96)
+            7 => {
                 rng.fill(&mut payload[74..76]);
                 rng.fill(&mut payload[88..96]);
             }
             // Random payload of arbitrary length <= PAYLOAD_CAPACITY
-            7 => {
+            8 => {
                 let len = rng.random_range(0..=256usize);
                 payload.resize(len, 0);
                 rng.fill(payload.as_mut_slice());
@@ -558,8 +561,7 @@ fn fuzz_anchor_probe_and_decode() {
         if let Some(a) = anchor_opt {
             // Reconstructing geometry from untrusted anchor `meta_len` must NEVER panic
             // or integer-overflow (even for `meta_len = u64::MAX - 4095`!).
-            let _ =
-                MetaGeometry::from_dedicated_partition(4 * PAGE, a.meta_len, a.config_slot_bytes);
+            let _ = MetaGeometry::from_parts(4 * PAGE, a.meta_len, a.config_slot_bytes);
         }
     }
 }
@@ -780,22 +782,22 @@ fn fuzz_array_meta_json_and_validate() {
     let g_p0 = sample_guid(0x30).to_hex();
 
     let hostile_geoms = [
-        r#"{"aligned_end":0,"meta_len":0,"config_slot_bytes":0}"#,
-        r#"{"aligned_end":4096,"meta_len":4096,"config_slot_bytes":4096}"#,
-        r#"{"aligned_end":1048576,"meta_len":12288,"config_slot_bytes":100}"#,
-        r#"{"aligned_end":1048576,"meta_len":12288,"config_slot_bytes":9223372036854775808}"#, // 1<<63!
-        r#"{"aligned_end":1048576,"meta_len":18446744073709547520,"config_slot_bytes":4096}"#, // u64::MAX - 4095!
-        r#"{"aligned_end":18446744073709551615,"meta_len":18446744073709547520,"config_slot_bytes":4096}"#,
-        r#"{"aligned_end":18446744073709551615,"meta_len":12288,"config_slot_bytes":18446744073709547520}"#,
-        r#"{"aligned_end":1048576,"meta_len":4096,"config_slot_bytes":4096}"#,
-        r#"{"aligned_end":1048577,"meta_len":12288,"config_slot_bytes":4096}"#,
+        r#"{"len":0,"config_slot_bytes":0}"#,
+        r#"{"len":4096,"config_slot_bytes":4096}"#,
+        r#"{"len":12288,"config_slot_bytes":100}"#,
+        r#"{"len":12288,"config_slot_bytes":9223372036854775808}"#, // 1<<63!
+        r#"{"len":18446744073709551615,"config_slot_bytes":4096}"#, // u64::MAX!
+        r#"{"len":18446744073709547520,"config_slot_bytes":18446744073709547520}"#,
+        r#"{"len":8192,"config_slot_bytes":4096}"#,
+        r#"{"len":12289,"config_slot_bytes":4096}"#,
+        r#"{"len":16384,"config_slot_bytes":8192}"#,
     ];
 
     for (idx, geom_json) in hostile_geoms.iter().enumerate() {
         let doc = format!(
             r#"{{"array_guid":"{g_arr}","array_name":"hostile-{idx}","granule_size":4096,"region_size":16384,"members":[
-                {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","geom":{geom_json}}},
-                {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","geom":{geom_json}}}
+                {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{geom_json}}},
+                {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{geom_json}}}
             ]}}"#
         );
         if let Ok(meta) = serde_json::from_str::<ArrayMeta>(&doc) {
@@ -824,12 +826,12 @@ fn fuzz_array_meta_json_and_validate() {
     ];
     for &gs in &[0u64, 1, 511, 512, 4095, 4096, 1 << 63, u64::MAX] {
         for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            let g = r#"{"aligned_end":65536,"meta_len":20480,"config_slot_bytes":8192}"#;
+            let g = r#"{"len":20480,"config_slot_bytes":8192}"#;
             hostile_docs.push(
                 format!(
                     r#"{{"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"members":[
-                        {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","geom":{g}}},
-                        {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","geom":{g}}}
+                        {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{g}}},
+                        {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{g}}}
                     ]}}"#
                 )
                 .into_bytes(),
@@ -931,11 +933,7 @@ fn fuzz_rpc_json_deserialization() {
         RpcRequest::Events {
             since_seq: Some(0),
             limit: Some(16),
-        },
-        RpcRequest::Subscribe {
-            since_event_seq: Some(0),
-            metrics_interval_ms: Some(500),
-            status_interval_ms: Some(10_000),
+            wait_ms: None,
         },
         RpcRequest::Stop {
             force: false,
@@ -975,6 +973,7 @@ fn fuzz_rpc_json_deserialization() {
         pid: 1234,
         boot_id: 99,
         uptime_secs: 42,
+        uptime_ms: 0,
         status: ArrayStatus {
             array_name: "tank".into(),
             array_guid: sample_guid(0xAA),
@@ -1008,7 +1007,6 @@ fn fuzz_rpc_json_deserialization() {
             intent_degraded: false,
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
-            config_redundancy_warning: None,
         },
         array_totals: ArrayLiveTotals::default(),
         disk_os: Vec::new(),
@@ -1020,6 +1018,8 @@ fn fuzz_rpc_json_deserialization() {
             size_bytes: 65536,
             mounts: Vec::new(),
             guest_lat: LatencyHist::default(),
+            guest_read_lat: LatencyHist::default(),
+            guest_write_lat: LatencyHist::default(),
             guest_rates: DiskLiveRates::default(),
         }],
         recent_events: Vec::new(),
@@ -1094,7 +1094,7 @@ fn fuzz_rpc_json_deserialization() {
         let _ = serde_json::from_slice::<RpcResponse>(buf);
         let _ = serde_json::from_slice::<WireRequest>(buf);
         let _ = serde_json::from_slice::<WireResponse>(buf);
-        let _ = serde_json::from_slice::<StreamFrame>(buf);
+        let _ = serde_json::from_slice::<ArrayEvent>(buf);
     }
 }
 
@@ -1184,8 +1184,8 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
         // Hostile JSON with extreme MetaGeometry values inside a valid-hash config blob!
         format!(
             r#"{{"array_guid":"{}","array_name":"bad-geom","granule_size":4096,"region_size":16384,"members":[
-                {{"guid":"{}","name":"d0","role":"data","state":"ok","geom":{{"aligned_end":65536,"meta_len":18446744073709547520,"config_slot_bytes":4096}}}},
-                {{"guid":"{}","name":"p0","role":"parity","state":"ok","geom":{{"aligned_end":65536,"meta_len":20480,"config_slot_bytes":8192}}}}
+                {{"guid":"{}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{{"len":18446744073709551615,"config_slot_bytes":4096}}}},
+                {{"guid":"{}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{{"len":20480,"config_slot_bytes":8192}}}}
             ]}}"#,
             array_guid.to_hex(),
             sample_guid(0x10).to_hex(),
@@ -1271,7 +1271,13 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
             b.as_mut_slice().copy_from_slice(&hdr_page);
             win0.write_at(0, &b).await.unwrap();
             win0.flush().await.unwrap();
-            match ConfigMirror::read_agree(vec![(d, g), (d_stale, g)], Some(&array_guid)).await {
+            match ConfigMirror::read_agree(
+                vec![(d, g), (d_stale, g)],
+                None::<NoHost>,
+                Some(&array_guid),
+            )
+            .await
+            {
                 Ok(m) => {
                     let pre_seq = m.seqno();
                     let rf = m.roll_forward().await;
@@ -1353,7 +1359,12 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
 
             let _ = read_best(&d1, &g, Some(&array_guid)).await;
             let _ = read_best(&d2, &g, Some(&array_guid)).await;
-            let _ = ConfigMirror::read_agree(vec![(d1, g), (d2, g)], Some(&array_guid)).await;
+            let _ = ConfigMirror::read_agree(
+                vec![(d1, g), (d2, g)],
+                None::<NoHost>,
+                Some(&array_guid),
+            )
+            .await;
         });
     }
 }

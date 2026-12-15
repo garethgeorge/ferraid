@@ -290,15 +290,15 @@ fn committed_ops(events: &[Event], ops: &[OpRec]) -> Vec<usize> {
     let mut committed = Vec::new();
     for (idx, ev) in events.iter().enumerate() {
         match *ev {
-            Event::FlushIssued { vdev, fid } => {
-                if events[idx..].contains(&Event::FlushDone { fid }) {
-                    for prior in &events[..idx] {
-                        if let Event::WriteAcked { op } = *prior
-                            && ops[op].vdev == vdev
-                            && !committed.contains(&op)
-                        {
-                            committed.push(op);
-                        }
+            Event::FlushIssued { vdev, fid }
+                if events[idx..].contains(&Event::FlushDone { fid }) =>
+            {
+                for prior in &events[..idx] {
+                    if let Event::WriteAcked { op } = *prior
+                        && ops[op].vdev == vdev
+                        && !committed.contains(&op)
+                    {
+                        committed.push(op);
                     }
                 }
             }

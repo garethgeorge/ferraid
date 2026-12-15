@@ -11,15 +11,15 @@ use std::time::Instant;
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
 use ferraid_proto::rpc::{
-    ActionPlan, ArrayEvent, EventKind, FailureReason, MetricsTick, PlanImpact, Severity,
-    StatusInfo, VdevMount,
+    ActionPlan, ArrayEvent, EventKind, FailureReason, PlanImpact, Severity, StatusInfo, VdevMount,
 };
 use ferraid_proto::status::{
     ArrayState, ArrayStatus, CompletedJob, JobOutcome, MetadataStatus, OpProgress, PoolWarning,
 };
-use ferraid_proto::telemetry::DiskLiveRates;
+use ferraid_proto::telemetry::{ArrayLiveTotals, DiskLiveRates, LatencyHist, RateWindow};
 
 use ferraid_datapath::disk::discovery::PoolLocality;
+use serde::Serialize;
 
 // ---- Color & ASCII fallback discipline -------------------------------------
 
@@ -303,10 +303,6 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn new(header: &[&str], aligns: &[Align]) -> Self {
-        Self::styled(header, aligns, RenderStyle::PLAIN, false)
-    }
-
     pub fn styled(header: &[&str], aligns: &[Align], style: RenderStyle, with_rule: bool) -> Self {
         let mut t = Self {
             aligns: (0..header.len())
@@ -414,43 +410,6 @@ fn bar(pct: u8) -> String {
     progress_bar(pct, 22, RenderStyle::PLAIN)
 }
 
-/// Smoothed throughput from the last few `(Instant, units)` samples.
-pub(crate) struct RateEstimator {
-    samples: std::collections::VecDeque<(Instant, u64)>,
-}
-
-impl RateEstimator {
-    const WINDOW: usize = 8;
-
-    pub(crate) fn new() -> Self {
-        Self {
-            samples: std::collections::VecDeque::new(),
-        }
-    }
-
-    pub(crate) fn observe(&mut self, units: u64) {
-        self.samples.push_back((Instant::now(), units));
-        while self.samples.len() > Self::WINDOW {
-            self.samples.pop_front();
-        }
-    }
-
-    pub(crate) fn per_sec(&self) -> Option<f64> {
-        let (t0, u0) = self.samples.front()?;
-        let (t1, u1) = self.samples.back()?;
-        let dt = t1.duration_since(*t0).as_secs_f64();
-        if dt < 0.5 || u1 <= u0 {
-            return None;
-        }
-        Some((u1 - u0) as f64 / dt)
-    }
-
-    pub(crate) fn eta_ms(&self, remaining_units: u64) -> Option<u64> {
-        let rate = self.per_sec()?;
-        Some(((remaining_units as f64 / rate) * 1000.0) as u64)
-    }
-}
-
 /// One live progress line for a watch loop (`\r` in-place on a TTY, plain
 /// newline-delimited updates when piped).
 pub(crate) struct ProgressReporter {
@@ -458,7 +417,8 @@ pub(crate) struct ProgressReporter {
     unit_bytes: u64,
     tty: bool,
     style: RenderStyle,
-    rate: RateEstimator,
+    rate: RateWindow,
+    started_at: Instant,
     wrote_line: bool,
 }
 
@@ -477,24 +437,27 @@ impl ProgressReporter {
             unit_bytes,
             tty: stdout_is_tty() && style.unicode,
             style,
-            rate: RateEstimator::new(),
+            rate: RateWindow::new(),
+            started_at: Instant::now(),
             wrote_line: false,
         }
     }
 
     pub(crate) fn update(&mut self, p: Progress) {
-        self.rate.observe(p.cursor);
+        let scale = self.unit_bytes.max(1);
+        let cursor_scaled = p.cursor.saturating_mul(scale);
+        let remaining_scaled = p.total.saturating_sub(p.cursor).saturating_mul(scale);
+        let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.rate.observe(cursor_scaled, elapsed_ms);
+        let windowed = self.rate.compute(remaining_scaled);
         let mut tail = String::new();
-        if let Some(ups) = self.rate.per_sec() {
+        if windowed.bytes_per_sec > 0 {
             if self.unit_bytes > 0 {
-                tail.push_str(&format!(
-                    "   {}",
-                    human_rate((ups * self.unit_bytes as f64) as u64, 1000)
-                ));
+                tail.push_str(&format!("   {}/s", human_bytes(windowed.bytes_per_sec)));
             } else {
-                tail.push_str(&format!("   {ups:.0}/s"));
+                tail.push_str(&format!("   {}/s", windowed.bytes_per_sec));
             }
-            if let Some(eta) = self.rate.eta_ms(p.total.saturating_sub(p.cursor)) {
+            if let Some(eta) = windowed.eta_ms {
                 tail.push_str(&format!("   ETA {}", human_duration_ms(eta)));
             }
         }
@@ -629,14 +592,6 @@ pub fn format_event_kind(kind: &EventKind) -> String {
             format!("intent degraded on {disk}: {detail}")
         }
         EventKind::ConfigMirrorDegraded { detail } => format!("config mirror degraded: {detail}"),
-        EventKind::MountChanged { vdev, mounts } => {
-            if mounts.is_empty() {
-                format!("vdev {vdev} unmounted")
-            } else {
-                let mpts: Vec<&str> = mounts.iter().map(|m| m.mountpoint.as_str()).collect();
-                format!("vdev {vdev} mounted at {}", mpts.join(", "))
-            }
-        }
         EventKind::WorkerRecovered { reattached_vdevs } => {
             format!("worker recovered via UBLK_F_USER_RECOVERY ({reattached_vdevs} vdev(s))")
         }
@@ -1059,7 +1014,7 @@ pub fn format_status_styled(
     format_pool_box(&mut out, info, socket, style);
 
     // 2. WARNINGS section
-    if !st.warnings.is_empty() || st.config_redundancy_warning.is_some() {
+    if !st.warnings.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -1096,7 +1051,7 @@ pub fn format_status_styled(
                 PoolWarning::UnverifiedNonraidPool => {
                     let _ = writeln!(
                         out,
-                        "  {} unverified nonraid pool: run `ferraid nonraid verify {}` before R/W mount",
+                        "  {} unverified nonraid pool '{}': R/W mount disabled until parity verification support is available",
                         style.badge_warn(),
                         st.array_name
                     );
@@ -1109,11 +1064,6 @@ pub fn format_status_styled(
                     );
                 }
             }
-        }
-        if st.warnings.is_empty()
-            && let Some(ref warn) = st.config_redundancy_warning
-        {
-            let _ = writeln!(out, "  {} {warn}", style.badge_warn());
         }
     }
 
@@ -1284,10 +1234,24 @@ pub fn format_status_styled(
             bps_to_mib_str(rates.read_bps),
             bps_to_mib_str(rates.write_bps)
         );
-        let p50 = rates.read_p50_us.or(rates.write_p50_us);
-        let p99 = match (rates.read_p99_us, rates.write_p99_us) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        let no_rate_lat = rates.read_p50_us.is_none()
+            && rates.write_p50_us.is_none()
+            && rates.read_p99_us.is_none()
+            && rates.write_p99_us.is_none();
+        let (p50, p99) = if no_rate_lat {
+            let cum = os_snap.map(|os| os.lat.dev_read_hist().merge(&os.lat.dev_write_hist()));
+            (
+                cum.as_ref().and_then(LatencyHist::p50_us),
+                cum.as_ref().and_then(LatencyHist::p99_us),
+            )
+        } else {
+            (
+                rates.read_p50_us.or(rates.write_p50_us),
+                match (rates.read_p99_us, rates.write_p99_us) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+            )
         };
         let lat_col = format!(
             "{} / {}",
@@ -1407,10 +1371,20 @@ pub fn format_status_styled(
             true,
         );
         for v in &info.vdevs {
-            let gp50 = v.guest_rates.read_p50_us.or(v.guest_rates.write_p50_us);
-            let gp99 = match (v.guest_rates.read_p99_us, v.guest_rates.write_p99_us) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
+            let no_guest_rate_lat = v.guest_rates.read_p50_us.is_none()
+                && v.guest_rates.write_p50_us.is_none()
+                && v.guest_rates.read_p99_us.is_none()
+                && v.guest_rates.write_p99_us.is_none();
+            let (gp50, gp99) = if no_guest_rate_lat {
+                (v.guest_lat.p50_us(), v.guest_lat.p99_us())
+            } else {
+                (
+                    v.guest_rates.read_p50_us.or(v.guest_rates.write_p50_us),
+                    match (v.guest_rates.read_p99_us, v.guest_rates.write_p99_us) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
+                )
             };
             let glat = format!(
                 "{} / {} ms",
@@ -1504,11 +1478,6 @@ pub fn format_status_styled(
     (out, outcome)
 }
 
-/// Render online status with plain ASCII style (compatibility helper).
-pub fn format_status(info: &StatusInfo, socket: &Path) -> (String, StatusOutcome) {
-    format_status_styled(info, socket, RenderStyle::PLAIN)
-}
-
 /// Print the online `status <pool>` view and return its [`StatusOutcome`].
 pub fn render_status(info: &StatusInfo, socket: &Path, style: RenderStyle) -> StatusOutcome {
     let (rendered, outcome) = format_status_styled(info, socket, style);
@@ -1516,20 +1485,34 @@ pub fn render_status(info: &StatusInfo, socket: &Path, style: RenderStyle) -> St
     outcome
 }
 
-// ---- Multi-pool POOLS table ------------------------------------------------
+// ---- Multi-pool POOLS table & JSON summary ---------------------------------
 
-/// One row of the `ferraid status --all` / `ferraid pool list` `POOLS` table.
-#[derive(Debug, Clone)]
-pub struct PoolTableRow {
+fn serialize_guid_hex<S>(guid: &Guid, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&guid.to_hex())
+}
+
+/// Unified pool summary powering both the `POOLS` table (`format_pools_table`)
+/// and `--json` (`ferraid status --all --json` / `ferraid pool list --json`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolSummary {
     pub name: String,
+    #[serde(serialize_with = "serialize_guid_hex")]
     pub guid: Guid,
     pub status: String,
+    pub locality: String,
+    #[serde(skip)]
     pub health_kind: PoolHealthBadge,
-    pub health_text: String,
+    pub health: String,
     pub scheme: String,
-    pub meta_mode: String,
+    pub metadata_mode: String,
     pub disks: String,
     pub note: String,
+    pub exit_code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<StatusInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1540,7 +1523,7 @@ pub enum PoolHealthBadge {
     Fail,
 }
 
-pub fn format_pools_table(rows: &[PoolTableRow], style: RenderStyle) -> String {
+pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", style.bold("POOLS"));
     if rows.is_empty() {
@@ -1573,14 +1556,10 @@ pub fn format_pools_table(rows: &[PoolTableRow], style: RenderStyle) -> String {
     );
     for r in rows {
         let health_cell = match r.health_kind {
-            PoolHealthBadge::Ok => format!("{} {}", style.badge_ok(), style.green(&r.health_text)),
-            PoolHealthBadge::Run => format!("{} {}", style.badge_run(), style.cyan(&r.health_text)),
-            PoolHealthBadge::Warn => {
-                format!("{} {}", style.badge_warn(), style.amber(&r.health_text))
-            }
-            PoolHealthBadge::Fail => {
-                format!("{} {}", style.badge_fail(), style.red(&r.health_text))
-            }
+            PoolHealthBadge::Ok => format!("{} {}", style.badge_ok(), style.green(&r.health)),
+            PoolHealthBadge::Run => format!("{} {}", style.badge_run(), style.cyan(&r.health)),
+            PoolHealthBadge::Warn => format!("{} {}", style.badge_warn(), style.amber(&r.health)),
+            PoolHealthBadge::Fail => format!("{} {}", style.badge_fail(), style.red(&r.health)),
         };
         t.row(vec![
             style.bold(&r.name),
@@ -1588,7 +1567,7 @@ pub fn format_pools_table(rows: &[PoolTableRow], style: RenderStyle) -> String {
             r.status.clone(),
             health_cell,
             r.scheme.clone(),
-            r.meta_mode.clone(),
+            r.metadata_mode.clone(),
             r.disks.clone(),
             r.note.clone(),
         ]);
@@ -1758,15 +1737,21 @@ pub fn format_mounted_vdevs_refusal(
 
 // ---- Plain-TTY `--watch --plain` single-line stream ------------------------
 
-pub fn format_watch_plain_line(ts_unix: u64, state: ArrayState, tick: &MetricsTick) -> String {
-    let t = &tick.array_totals;
+pub fn format_watch_plain_line(
+    ts_unix: u64,
+    state: ArrayState,
+    dirty_regions: u64,
+    array_totals: &ArrayLiveTotals,
+    ops: &[OpProgress],
+) -> String {
+    let t = array_totals;
     let amp = match t.write_amp_x100 {
         Some(x) => format!("{:.2}x", x as f64 / 100.0),
         None => "-".into(),
     };
     let gp99 = opt_us_to_ms(t.guest_p99_us, RenderStyle::PLAIN);
     let dp99 = opt_us_to_ms(t.dev_p99_us, RenderStyle::PLAIN);
-    let (job_pct, eta) = match tick.ops.first() {
+    let (job_pct, eta) = match ops.first() {
         Some(op) => {
             let p = op.progress();
             let eta_s = op
@@ -1785,7 +1770,7 @@ pub fn format_watch_plain_line(ts_unix: u64, state: ArrayState, tick: &MetricsTi
         bps_to_mib_str(t.guest_write_bps),
         bps_to_mib_str(t.dev_read_bps),
         bps_to_mib_str(t.dev_write_bps),
-        tick.dirty_regions,
+        dirty_regions,
     )
 }
 
@@ -1981,7 +1966,6 @@ mod tests {
             intent_degraded: false,
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
-            config_redundancy_warning: None,
         }
     }
 
@@ -1991,6 +1975,7 @@ mod tests {
             pid: 4120,
             boot_id: 1,
             uptime_secs: 42,
+            uptime_ms: 42_000,
             status,
             array_totals: ArrayLiveTotals {
                 guest_read_iops: 65,
@@ -2023,6 +2008,8 @@ mod tests {
                     source: "/dev/ublkb0".into(),
                 }],
                 guest_lat: LatencyHist::default(),
+                guest_read_lat: LatencyHist::default(),
+                guest_write_lat: LatencyHist::default(),
                 guest_rates: DiskLiveRates::default(),
             }],
             recent_events: Vec::new(),
@@ -2327,5 +2314,164 @@ mod tests {
         });
         assert!(fancy.contains('\x1b'), "fancy must emit ANSI escapes");
         assert_eq!(strip_ansi(&fancy), text);
+    }
+
+    #[test]
+    fn format_status_falls_back_to_cumulative_histograms_when_rates_are_empty() {
+        use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot, IoClass};
+
+        let mut info = wrap_info(base_status());
+        let mut d0_hist = DevIoClassHist::default();
+        d0_hist.record_read_us(IoClass::Data, 2_000);
+        let mut p0_hist = DevIoClassHist::default();
+        p0_hist.record_write_us(IoClass::Parity, 4_000);
+        info.disk_os = vec![
+            DiskOsSnapshot {
+                lat: d0_hist,
+                ..Default::default()
+            },
+            DiskOsSnapshot {
+                lat: p0_hist,
+                ..Default::default()
+            },
+        ];
+        info.vdevs[0].guest_lat.record_us(6_000);
+
+        let d0_comb = d0_hist.dev_read_hist().merge(&d0_hist.dev_write_hist());
+        let p0_comb = p0_hist.dev_read_hist().merge(&p0_hist.dev_write_hist());
+        let expected_d0 = format!(
+            "{} / {}",
+            opt_us_to_ms(d0_comb.p50_us(), RenderStyle::PLAIN),
+            opt_us_to_ms(d0_comb.p99_us(), RenderStyle::PLAIN)
+        );
+        let expected_p0 = format!(
+            "{} / {}",
+            opt_us_to_ms(p0_comb.p50_us(), RenderStyle::PLAIN),
+            opt_us_to_ms(p0_comb.p99_us(), RenderStyle::PLAIN)
+        );
+        let expected_guest = format!(
+            "{} / {} ms",
+            opt_us_to_ms(info.vdevs[0].guest_lat.p50_us(), RenderStyle::PLAIN),
+            opt_us_to_ms(info.vdevs[0].guest_lat.p99_us(), RenderStyle::PLAIN)
+        );
+
+        let (text, outcome) =
+            format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+        assert_eq!(outcome, StatusOutcome::Healthy);
+        assert!(d0_comb.p50_us().is_some() && p0_comb.p50_us().is_some());
+        assert!(info.vdevs[0].guest_lat.p50_us().is_some());
+        assert!(
+            text.contains(&expected_d0),
+            "expected d0 cumulative latency ({expected_d0}):\n{text}"
+        );
+        assert!(
+            text.contains(&expected_p0),
+            "expected p0 cumulative latency ({expected_p0}):\n{text}"
+        );
+        assert!(
+            text.contains(&expected_guest),
+            "expected guest cumulative latency ({expected_guest}):\n{text}"
+        );
+    }
+
+    #[test]
+    fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
+        use ferraid_core::array::ScrubReport;
+        use ferraid_proto::status::{LiveJobSnapshot, WindowedRate};
+
+        // 1. Empty idle sample on a healthy pool.
+        let empty_totals = ArrayLiveTotals::default();
+        let empty_line =
+            format_watch_plain_line(1_700_000_000, ArrayState::Healthy, 0, &empty_totals, &[]);
+        assert_eq!(
+            empty_line,
+            "ts=1700000000 state=healthy guest_rw_mib_s=0.0/0.0 phys_rw_mib_s=0.0/0.0 amp=- guest_p99_ms=- disk_p99_ms=- dirty=0 job=idle eta=-"
+        );
+        assert!(!empty_line.contains('\x1b'));
+
+        // 2. Active I/O on a healthy pool with active scrub + ETA.
+        let active_totals = ArrayLiveTotals {
+            guest_read_iops: 320,
+            guest_write_iops: 140,
+            guest_read_bps: 26 << 20,
+            guest_write_bps: 12 << 20,
+            dev_read_iops: 400,
+            dev_write_iops: 280,
+            dev_read_bps: 52 << 20,
+            dev_write_bps: 24 << 20,
+            intent_writes_per_sec: 16,
+            intent_bps: 64 << 10,
+            write_amp_x100: Some(200),
+            guest_p50_us: Some(600),
+            guest_p99_us: Some(2_500),
+            dev_p50_us: Some(400),
+            dev_p99_us: Some(1_200),
+        };
+        let scrub_ops = vec![OpProgress {
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor: 5,
+                    total: 10,
+                    done: false,
+                },
+                clean: 5,
+                repaired_parity: 0,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 4_000,
+            rate: WindowedRate {
+                bytes_per_sec: 8 << 20,
+                eta_ms: Some(4_200),
+            },
+            paused: false,
+            cancellable: true,
+        }];
+        let healthy_line = format_watch_plain_line(
+            1_700_000_005,
+            ArrayState::Healthy,
+            7,
+            &active_totals,
+            &scrub_ops,
+        );
+        assert_eq!(
+            healthy_line,
+            "ts=1700000005 state=healthy guest_rw_mib_s=26.0/12.0 phys_rw_mib_s=52.0/24.0 amp=2.00x guest_p99_ms=2.5 disk_p99_ms=1.2 dirty=7 job=scrub:50% eta=4.2s"
+        );
+
+        // 3. Degraded array with rebuild op lacking ETA yet.
+        let degraded_ops = vec![OpProgress {
+            snapshot: LiveJobSnapshot::Rebuild(ferraid_core::array::RebuildReport {
+                target: DiskRef::Data(0),
+                progress: Progress {
+                    kind: OpKind::Rebuild,
+                    unit: OpUnit::Granules,
+                    cursor: 3,
+                    total: 10,
+                    done: false,
+                },
+                read_errors: 0,
+            }),
+            elapsed_ms: 1_000,
+            rate: WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None,
+            },
+            paused: false,
+            cancellable: true,
+        }];
+        let degraded_line = format_watch_plain_line(
+            1_700_000_010,
+            ArrayState::Degraded,
+            12,
+            &active_totals,
+            &degraded_ops,
+        );
+        assert_eq!(
+            degraded_line,
+            "ts=1700000010 state=degraded guest_rw_mib_s=26.0/12.0 phys_rw_mib_s=52.0/24.0 amp=2.00x guest_p99_ms=2.5 disk_p99_ms=1.2 dirty=12 job=rebuild:30% eta=-"
+        );
     }
 }

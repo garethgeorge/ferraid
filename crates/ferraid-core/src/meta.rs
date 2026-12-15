@@ -27,7 +27,7 @@ use crate::layout::{ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, Layo
 use crate::meta_region::MetaGeometry;
 
 /// Current [`ArrayMeta::format_version`] (`MetadataMode::{Gpt, External}`, 2PC lineage).
-pub const ARRAY_META_FORMAT_VERSION: u32 = 2;
+pub const ARRAY_META_FORMAT_VERSION: u32 = 1;
 /// Maximum ancestor entries retained in [`ArrayMeta::lineage`].
 pub const MAX_LINEAGE_ENTRIES: usize = 8;
 
@@ -206,18 +206,16 @@ pub enum MemberState {
 #[serde(rename_all = "snake_case")]
 pub enum MetadataMode {
     /// Symmetric 2-partition GPT on every member disk (data and parity alike):
-    /// Partition 1 = payload (`LINUX_FILESYSTEM` on data, `FERRAID_PARITY` on
-    /// parity, matching usable sizes), Partition 2 = 16 MiB
-    /// `FERRAID_META_TYPE_GUID` carrying Anchor v2 + 2PC `ConfigMirror` on
-    /// every member disk (+ `IntentLog` on parity Partition 2 unless overridden
-    /// externally), paired with local host config store.
+    /// Partition 1 = payload (matching usable sizes), Partition 2 = 16 MiB
+    /// metadata partition carrying Anchor + 2PC `ConfigMirror` on every member
+    /// disk (+ `IntentLog` on parity Partition 2 unless overridden externally),
+    /// paired with local host config store.
     #[default]
     Gpt,
     /// Zero ferraid bytes and zero partition edits on all disks (data and
     /// parity alike; accepts GPT, MBR, or raw whole disks). Config lives in the
     /// host config store (+ optional backup mirrors); intent logs live in the
-    /// configured intent-log directory (defaulting to `<pool_dir>/`) or use
-    /// clean-flag-only tracking.
+    /// configured intent-log directory (defaulting to `<pool_dir>/`).
     External,
 }
 
@@ -305,9 +303,9 @@ pub struct MemberMeta {
     /// degraded R/W writes or foreign import; must match `IntentLog` header.
     #[serde(default)]
     pub parity_epoch: u64,
-    /// Dedicated Partition 2 metadata container geometry (`aligned_end == meta_len`,
-    /// `usable() == 0`): `Some` for every member (data and parity) in
-    /// [`MetadataMode::Gpt`]; `None` for every member in [`MetadataMode::External`].
+    /// Dedicated Partition 2 metadata container geometry: `Some` for every
+    /// member (data and parity) in [`MetadataMode::Gpt`]; `None` for every
+    /// member in [`MetadataMode::External`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_geom: Option<MetaGeometry>,
     /// Hardware + partition binding identity: required (`Some`) for every
@@ -776,7 +774,7 @@ mod tests {
     }
 
     fn geom() -> MetaGeometry {
-        MetaGeometry::dedicated_data_partition(
+        MetaGeometry::for_data(
             3 * 4096,
             MetaParams {
                 config_slot_bytes: 4096,
@@ -841,7 +839,7 @@ mod tests {
         let back: ArrayMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
 
-        let g = r#"{"aligned_end": 12288, "meta_len": 12288, "config_slot_bytes": 4096}"#;
+        let g = r#"{"len": 12288, "config_slot_bytes": 4096}"#;
         let sparse = format!(
             r#"{{"array_guid": "{}", "array_name": "a",
                 "members": [
@@ -1124,9 +1122,8 @@ mod tests {
             file_hint: None,
         };
         let d_p2_geom =
-            MetaGeometry::dedicated_data_partition(MEMBER_META_TAIL_BYTES, MetaParams::default())
-                .unwrap();
-        let p_p2_geom = MetaGeometry::dedicated_partition(
+            MetaGeometry::for_data(MEMBER_META_TAIL_BYTES, MetaParams::default()).unwrap();
+        let p_p2_geom = MetaGeometry::for_parity(
             MEMBER_META_TAIL_BYTES,
             1 << 30,
             1 << 20,
@@ -1199,10 +1196,15 @@ mod tests {
             Err(MetaError::BadMemberGeometry(_))
         ));
 
-        // Unsupported format_version (e.g. retired v1) rejected.
+        // Unsupported format_version rejected.
         let mut bad = gpt.clone();
-        bad.format_version = 1;
-        assert_eq!(bad.validate(), Err(MetaError::UnsupportedFormatVersion(1)));
+        bad.format_version = ARRAY_META_FORMAT_VERSION + 1;
+        assert_eq!(
+            bad.validate(),
+            Err(MetaError::UnsupportedFormatVersion(
+                ARRAY_META_FORMAT_VERSION + 1
+            ))
+        );
 
         // Valid MetadataMode::External + NonraidPq (512-byte aligned, sector-64 io_offset, P+Q slots 0 & 29).
         let nr = ArrayMeta {

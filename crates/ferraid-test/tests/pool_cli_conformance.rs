@@ -1,6 +1,6 @@
 //! VM conformance test for the `ferraid` CLI: drives the REAL `ferraid`
 //! binary end to end with `std::process::Command` — `pool create` (`--mode gpt`,
-//! `--intent-log-dir`, `--no-intent-bitmap`), `pool list` / `status --all`,
+//! `--intent-log-dir`), `pool list` / `status --all`,
 //! `up --foreground --run-dir`, `internal udev-link`, `status` + `--json` +
 //! `--plain` / `--color never` + exit codes (`0`/`2`/`3`), `scrub` /
 //! `--verify-only` / `pause` / `resume` / `cancel` `--json`, `disk fail`/
@@ -1594,14 +1594,12 @@ fn unprivileged_pool_list_and_scan_disks_guard() {
 /// `--mode gpt --intent-log-dir <DIR>` creates `intent_p0.img` inside `<DIR>`,
 /// boots, exercises uniform `--json` job control (`scrub --no-wait --json`,
 /// `pause`/`resume`/`cancel --json`, `scrub --verify-only --json`, `down --json`),
-/// and scrubs cleanly; `--no-intent-bitmap` skips `intent_p0.img` creation and
-/// uses `clean_state.json`.
+/// and scrubs cleanly.
 #[test]
 #[ignore]
-fn gpt_intent_log_dir_no_intent_bitmap_and_job_control_json() {
+fn gpt_intent_log_dir_and_job_control_json() {
     env_logger::try_init().ok();
     const INT_POOL: &str = "intpool";
-    const NB_POOL: &str = "nbpool";
 
     let dir = tempfile::Builder::new()
         .prefix("ferraid-intentdir-")
@@ -1611,15 +1609,13 @@ fn gpt_intent_log_dir_no_intent_bitmap_and_job_control_json() {
     let run_dir = _run_dir_guard.path().to_path_buf();
     let host_dir = dir.path().join("var");
     let intent_dir = dir.path().join("intent_ext");
-    let intent_dir_nb = dir.path().join("intent_nobitmap");
     std::fs::create_dir_all(&host_dir).unwrap();
     std::fs::create_dir_all(&intent_dir).unwrap();
-    std::fs::create_dir_all(&intent_dir_nb).unwrap();
 
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // ---- Part 1: `--mode gpt --intent-log-dir <DIR>` + job control `--json` ----
+    // `--mode gpt --intent-log-dir <DIR>` + job control `--json`
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
@@ -1887,116 +1883,6 @@ fn gpt_intent_log_dir_no_intent_bitmap_and_job_control_json() {
             .wait_exit(Duration::from_secs(30))
             .expect("intpool daemon exits");
     }
-
-    // ---- Part 2: `--mode gpt --intent-log-dir <DIR> --no-intent-bitmap` ----
-    let d0_nb = dir.path().join("d0_nb.img");
-    let p0_nb = dir.path().join("p0_nb.img");
-    create_sized_file(&d0_nb, data_backing_len(DATA_USABLE)).expect("nb data backing");
-    create_sized_file(&p0_nb, parity_backing_len(pcover, RIG_REGION_SIZE))
-        .expect("nb parity backing");
-
-    cli_ok(
-        &binary,
-        &[
-            os("pool"),
-            os("create"),
-            os(NB_POOL),
-            os("--mode"),
-            os("gpt"),
-            os("--intent-log-dir"),
-            intent_dir_nb.as_os_str(),
-            os("--no-intent-bitmap"),
-            os("--region-size"),
-            os(&region),
-            os("--data"),
-            d0_nb.as_os_str(),
-            os("--parity"),
-            p0_nb.as_os_str(),
-            os("--run-dir"),
-            run_dir.as_os_str(),
-            os("--host-config-dir"),
-            host_dir.as_os_str(),
-            os("--yes"),
-        ],
-    );
-    assert!(
-        !intent_dir_nb.join("intent_p0.img").exists(),
-        "`--no-intent-bitmap` must skip intent_p0.img creation"
-    );
-
-    {
-        let devices = [d0_nb.clone(), p0_nb.clone()];
-        let daemon = DaemonChild::spawn_with_args(
-            &binary,
-            NB_POOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            &["--no-intent-bitmap"],
-            1,
-        )
-        .expect("spawn nbpool daemon");
-        let sock = daemon.socket_path.clone().expect("nbpool socket");
-        wait_for_ping(&sock, Duration::from_secs(30)).expect("nbpool answers ping");
-        assert!(
-            !intent_dir_nb.join("intent_p0.img").exists(),
-            "`--no-intent-bitmap` boot must not create intent_p0.img"
-        );
-        assert!(
-            intent_dir_nb
-                .join(ferraid_datapath::disk::host_config::CLEAN_STATE_FILENAME)
-                .is_file(),
-            "`--no-intent-bitmap` boot must track state in clean_state.json"
-        );
-
-        let (vc, vj, vcomb) = cli_run(
-            &binary,
-            &[
-                os("scrub"),
-                os(NB_POOL),
-                os("--verify-only"),
-                os("--json"),
-                os("--run-dir"),
-                run_dir.as_os_str(),
-                os("--host-config-dir"),
-                host_dir.as_os_str(),
-            ],
-        );
-        assert_eq!(vc, Some(0), "nbpool verify-only --json:\n{vcomb}");
-        let vval: serde_json::Value = serde_json::from_str(vj.trim()).expect("parse verify json");
-        assert_eq!(vval["mismatched_granules"], 0);
-
-        let (dc, dj, dcomb) = cli_run(
-            &binary,
-            &[
-                os("down"),
-                os(NB_POOL),
-                os("--json"),
-                os("--run-dir"),
-                run_dir.as_os_str(),
-                os("--host-config-dir"),
-                host_dir.as_os_str(),
-            ],
-        );
-        assert_eq!(dc, Some(0), "nbpool down --json:\n{dcomb}");
-        let dval: serde_json::Value = serde_json::from_str(dj.trim()).expect("parse down json");
-        assert_eq!(dval["status"], "ok");
-        daemon
-            .wait_exit(Duration::from_secs(30))
-            .expect("nbpool daemon exits");
-    }
-
-    assert!(
-        !intent_dir_nb.join("intent_p0.img").exists(),
-        "`--no-intent-bitmap` must still have no intent_p0.img after clean shutdown"
-    );
-    let clean_st = ferraid_datapath::disk::host_config::read_clean_state(&intent_dir_nb)
-        .expect("read clean_state.json")
-        .expect("clean_state.json present");
-    assert!(
-        clean_st.clean,
-        "clean shutdown must mark clean_state.json clean=true"
-    );
 }
 
 fn parse_recovered_regions(line: &str) -> u64 {

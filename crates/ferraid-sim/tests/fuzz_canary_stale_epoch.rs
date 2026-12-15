@@ -38,7 +38,7 @@ const REGION: u64 = 16384;
 type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
 
 fn data_part2_geom() -> MetaGeometry {
-    MetaGeometry::dedicated_data_partition(
+    MetaGeometry::for_data(
         PART2_LEN,
         MetaParams {
             config_slot_bytes: SLOT_BYTES,
@@ -48,7 +48,7 @@ fn data_part2_geom() -> MetaGeometry {
 }
 
 fn part2_geom(parity_len: u64) -> MetaGeometry {
-    MetaGeometry::dedicated_partition(
+    MetaGeometry::for_parity(
         PART2_LEN,
         parity_len,
         REGION,
@@ -205,7 +205,7 @@ impl CanaryRig {
             let dguid = make_guid(0xD0, i as u8, seed);
             drive(ex, async move {
                 d2_geom
-                    .write_anchor_v2(&dm, array_guid, dguid, MemberRole::Data)
+                    .write_anchor(&dm, array_guid, dguid, MemberRole::Data)
                     .await
                     .unwrap();
             });
@@ -214,7 +214,7 @@ impl CanaryRig {
             let pm = p0_meta.clone();
             drive(ex, async move {
                 p2_geom
-                    .write_anchor_v2(&pm, array_guid, p0_guid, MemberRole::Parity)
+                    .write_anchor(&pm, array_guid, p0_guid, MemberRole::Parity)
                     .await
                     .unwrap();
                 let win = p2_geom.intent_window(pm).unwrap();
@@ -227,7 +227,7 @@ impl CanaryRig {
             pairs.push((p0_meta.clone(), p2_geom));
             let h = host.clone();
             let mirror = drive(ex, async move {
-                ConfigMirror::format_with_host(pairs, h, meta).await
+                ConfigMirror::format(pairs, Some(h), meta).await
             })
             .unwrap();
             drop(mirror);
@@ -303,8 +303,7 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree_with_host(vec![], h, Some(&ag), false)
-                .await
+            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], Some(h), Some(&ag)).await
         })
         .unwrap()
     };
@@ -347,7 +346,7 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, h, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(h), Some(&ag)).await
         })
         .unwrap()
     };
@@ -435,7 +434,7 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
         let pairs = rig.all_meta_pairs();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(pairs, new_host, Some(&ag), false).await
+            ConfigMirror::assemble(pairs, Some(new_host), Some(&ag)).await
         })
         .unwrap()
     };

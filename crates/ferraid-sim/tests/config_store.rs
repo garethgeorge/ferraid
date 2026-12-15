@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, SlotDoc, read_best, read_slot, write_next,
+    CommitPhase, ConfigMirror, ConfigStoreError, NoHost, SlotDoc, read_best, read_slot, write_next,
 };
 use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
 use ferraid_core::meta::{
@@ -83,7 +83,7 @@ fn base_meta() -> ArrayMeta {
 /// Sim-scale dedicated Partition 2 geometry (the formula is the contract;
 /// these constants are just scale).
 fn geom() -> MetaGeometry {
-    MetaGeometry::dedicated_data_partition(
+    MetaGeometry::for_data(
         DEV_LEN,
         MetaParams {
             config_slot_bytes: SLOT_BYTES,
@@ -127,7 +127,7 @@ fn slot_roundtrip_and_best_pick() {
     let mirror = Rc::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::format(set, base_meta()).await }
+            async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
         })
         .expect("format succeeds"),
     );
@@ -192,7 +192,7 @@ fn torn_slot_write_falls_back() {
         let mut ex = SimExecutor::from_seed(master);
         let mirror = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::format(set, base_meta()).await }
+            async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
         })
         .expect("format");
         let before = ex.step_count();
@@ -218,7 +218,7 @@ fn torn_slot_write_falls_back() {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, base_meta()).await }
+                async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
             })
             .expect("format");
             let m = Rc::new(mirror);
@@ -241,7 +241,7 @@ fn torn_slot_write_falls_back() {
         let mut ex = SimExecutor::from_seed(seed ^ 0xFF);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::assemble(set, None).await }
+            async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
         })
         .unwrap_or_else(|e| panic!("k={k}: assemble failed: {e}"));
 
@@ -287,7 +287,7 @@ fn roll_forward_of_stale_disk() {
 
     run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, base_meta()).await }
+        async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
     })
     .expect("format");
 
@@ -305,7 +305,7 @@ fn roll_forward_of_stale_disk() {
 
     let (mirror, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .expect("assemble");
 
@@ -336,7 +336,7 @@ fn stale_disk_never_overrides() {
     let mirror = Rc::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs[..2]);
-            async move { ConfigMirror::format(set, base_meta()).await }
+            async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
         })
         .expect("format"),
     );
@@ -363,7 +363,7 @@ fn stale_disk_never_overrides() {
 
     let (mirror, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .expect("assemble");
 
@@ -388,7 +388,7 @@ fn diverged_same_seqno_rejected() {
 
     run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, base_meta()).await }
+        async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
     })
     .expect("format");
 
@@ -405,7 +405,7 @@ fn diverged_same_seqno_rejected() {
 
     let err = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .err()
     .expect("assemble must fail");
@@ -424,7 +424,7 @@ fn no_valid_config_errors() {
 
     let err = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .err()
     .expect("blank disks cannot assemble");
@@ -445,7 +445,7 @@ fn anchor_probe_roundtrip() {
     // Data-member dedicated Partition 2 disk.
     let data_dev = SimDev::new(DEV_LEN, substream(master, "anchor-data"));
     let data_geom = geom();
-    let data_anchor = Anchor::v2_dedicated(
+    let data_anchor = Anchor::new(
         guid(0xAA),
         guid(0x11),
         MemberRole::Data,
@@ -455,7 +455,9 @@ fn anchor_probe_roundtrip() {
     {
         let d = data_dev.clone();
         run_to(&mut ex, async move {
-            data_geom.write_anchor(&d, &data_anchor).await
+            data_geom
+                .write_anchor(&d, guid(0xAA), guid(0x11), MemberRole::Data)
+                .await
         })
         .expect("write data anchor");
     }
@@ -469,7 +471,7 @@ fn anchor_probe_roundtrip() {
 
     // Parity-member dedicated Partition 2 disk (sim-scale MetaParams).
     let parity_dev = SimDev::new(28 * 1024, substream(master, "anchor-parity"));
-    let parity_geom = MetaGeometry::dedicated_partition(
+    let parity_geom = MetaGeometry::for_parity(
         parity_dev.len_bytes(),
         256 * 1024,
         64 * 1024,
@@ -478,7 +480,7 @@ fn anchor_probe_roundtrip() {
         },
     )
     .unwrap();
-    let parity_anchor = Anchor::v2_dedicated(
+    let parity_anchor = Anchor::new(
         guid(0xAA),
         guid(0x22),
         MemberRole::Parity,
@@ -488,7 +490,9 @@ fn anchor_probe_roundtrip() {
     {
         let d = parity_dev.clone();
         run_to(&mut ex, async move {
-            parity_geom.write_anchor(&d, &parity_anchor).await
+            parity_geom
+                .write_anchor(&d, guid(0xAA), guid(0x22), MemberRole::Parity)
+                .await
         })
         .expect("write parity anchor");
     }
@@ -562,7 +566,7 @@ fn update_survives_crash_then_retry() {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, base_meta()).await }
+                async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
             })
             .expect("format");
             let m = Rc::new(mirror);
@@ -585,7 +589,7 @@ fn update_survives_crash_then_retry() {
         let mut ex = SimExecutor::from_seed(seed ^ 0xAB);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::assemble(set, None).await }
+            async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
         })
         .unwrap_or_else(|e| panic!("k={k}: assemble failed: {e}"));
         let adopted = report.adopted_seqno;
@@ -630,7 +634,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 
     let mirror = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, base_meta()).await }
+        async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
     })
     .expect("format");
     assert_eq!(mirror.seqno(), 1);
@@ -683,7 +687,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     // Committed(1) and advances next_seqno past 3.
     let (assembled, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .expect("reopen after partial edit_A + partial edit_B must not return Diverged");
     assert_eq!(report.adopted_seqno, 1);
@@ -723,7 +727,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 
     let (final_m, final_rep) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
+        async move { ConfigMirror::assemble(set, None::<NoHost>, None).await }
     })
     .expect("reopen after dropped disk 0 must not return Diverged");
     assert_eq!(final_rep.adopted_seqno, seq_d);
@@ -745,7 +749,7 @@ fn skipped_seqno_preserves_ab_fallback() {
         let mirror = Rc::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, base_meta()).await }
+                async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
             })
             .expect("format"),
         );
@@ -808,7 +812,7 @@ fn skipped_seqno_preserves_ab_fallback() {
         let mirror = Rc::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, base_meta()).await }
+                async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
             })
             .expect("format"),
         );
@@ -861,7 +865,7 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
 
     let mut mirror = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, base_meta()).await }
+        async move { ConfigMirror::format(set, None::<NoHost>, base_meta()).await }
     })
     .expect("format");
 
@@ -887,7 +891,7 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
     // Phase 1: strictly read-only agreement over all 3 disks.
     let mut agreed = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::read_agree(set, None).await }
+        async move { ConfigMirror::read_agree(set, None::<NoHost>, None).await }
     })
     .expect("read_agree must succeed read-only even with a write-faulted disk");
     assert_eq!(agreed.seqno(), 2);

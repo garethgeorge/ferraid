@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event};
@@ -17,18 +17,23 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse, StreamFrame};
+use ferraid_proto::rpc::{ArrayEvent, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use ferraid_control::control::ipc::{self, IpcClient};
+use ferraid_control::control::ipc::{self, EventsReply, IpcClient};
 use ferraid_control::control::pool_service::KnownPool;
 
 pub use state::{AppState, ConfirmModal, PoolSession, READ_ONLY_NOTICE, TimeWindow, TuiAction};
 pub use ui::{draw, render_dashboard};
 
-enum StreamMsg {
-    Frame(usize, Box<StreamFrame>),
+enum PollMsg {
+    Status(usize, Box<StatusInfo>),
+    Events {
+        pool_idx: usize,
+        events: Vec<ArrayEvent>,
+        missed: u64,
+    },
     Disconnected(usize),
 }
 
@@ -50,77 +55,133 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn subscriber_read_timeout(interval_ms: u64) -> Duration {
-    Duration::from_millis((interval_ms.saturating_mul(2)).max(12_000))
-}
-
-fn update_subscriber_cursor(
-    frame: &StreamFrame,
-    last_boot_id: &mut Option<u64>,
-    last_event_seq: &mut Option<u64>,
-) {
-    match frame {
-        StreamFrame::Snapshot(info) => {
-            if last_boot_id.is_some_and(|prev| prev != info.boot_id) {
-                *last_event_seq = None;
-            }
-            *last_boot_id = Some(info.boot_id);
-        }
-        StreamFrame::Event(ev) => {
-            if last_boot_id.is_some_and(|prev| prev != ev.boot_id) {
-                *last_event_seq = None;
-            }
-            *last_boot_id = Some(ev.boot_id);
-            *last_event_seq = Some(ev.seq);
-        }
-        _ => {}
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let slice = Duration::from_millis(50);
+    let mut slept = Duration::ZERO;
+    while slept < total && !stop.load(Ordering::Acquire) {
+        let step = slice.min(total - slept);
+        std::thread::sleep(step);
+        slept += step;
     }
 }
 
-fn spawn_subscriber_thread(
+fn advance_status_boot_id(boot_id: u64, last_boot_id: &mut Option<u64>, cursor: &mut Option<u64>) {
+    if last_boot_id.is_some_and(|prev| prev != boot_id) {
+        *cursor = None;
+    }
+    *last_boot_id = Some(boot_id);
+}
+
+fn advance_event_cursor(
+    reply: &EventsReply,
+    last_boot_id: &mut Option<u64>,
+    cursor: &mut Option<u64>,
+) -> (bool, bool) {
+    if last_boot_id.is_some_and(|prev| prev != reply.boot_id) {
+        *last_boot_id = Some(reply.boot_id);
+        let had_stale_cursor = cursor.is_some();
+        *cursor = None;
+        if had_stale_cursor {
+            return (true, false);
+        }
+    } else {
+        *last_boot_id = Some(reply.boot_id);
+    }
+    let prev_cursor = *cursor;
+    let max_event_seq = reply.events.last().map_or(0, |e| e.seq);
+    let next_seq = reply.latest_seq.max(max_event_seq);
+    let new_cursor = Some(cursor.unwrap_or(0).max(next_seq));
+    let had_new_events = !reply.events.is_empty() && new_cursor != prev_cursor;
+    *cursor = new_cursor;
+    (false, had_new_events)
+}
+
+fn spawn_poller_thread(
     pool_idx: usize,
     sock: PathBuf,
     interval_ms: u64,
-    tx: mpsc::Sender<StreamMsg>,
+    tx: mpsc::Sender<PollMsg>,
     stop: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
-        .name(format!("ferraid-tui-sub-{pool_idx}"))
+        .name(format!("ferraid-tui-poll-{pool_idx}"))
         .spawn(move || {
             let client = IpcClient::new(sock);
-            let read_timeout = subscriber_read_timeout(interval_ms);
-            let mut last_event_seq: Option<u64> = None;
+            let mut cursor: Option<u64> = None;
             let mut last_boot_id: Option<u64> = None;
             while !stop.load(Ordering::Acquire) {
-                let stop_inner = Arc::clone(&stop);
-                let tx_inner = tx.clone();
-                let res = client.subscribe(
-                    last_event_seq,
-                    Some(interval_ms),
-                    Some(10_000),
-                    Some(read_timeout),
-                    |frame| {
-                        update_subscriber_cursor(&frame, &mut last_boot_id, &mut last_event_seq);
-                        if tx_inner
-                            .send(StreamMsg::Frame(pool_idx, Box::new(frame)))
-                            .is_err()
-                        {
-                            return Ok(false);
+                match client.call(&RpcRequest::Status) {
+                    Ok(RpcResponse::Status(info)) => {
+                        advance_status_boot_id(info.boot_id, &mut last_boot_id, &mut cursor);
+                        if tx.send(PollMsg::Status(pool_idx, Box::new(info))).is_err() {
+                            return;
                         }
-                        Ok(!stop_inner.load(Ordering::Acquire))
-                    },
-                );
-                if stop.load(Ordering::Acquire) {
-                    break;
+                    }
+                    Ok(_) | Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
+                            return;
+                        }
+                        // Wait briefly before reconnecting (handles UBLK_F_USER_RECOVERY restarts).
+                        sleep_interruptible(&stop, Duration::from_millis(500));
+                        continue;
+                    }
                 }
-                let _ = res;
-                let _ = tx.send(StreamMsg::Disconnected(pool_idx));
-                // Wait briefly before reconnecting (handles UBLK_F_USER_RECOVERY restarts).
-                for _ in 0..10 {
+
+                let deadline = Instant::now() + Duration::from_millis(interval_ms);
+                let mut first_wait = true;
+                loop {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    let wait_ms = if first_wait {
+                        first_wait = false;
+                        interval_ms
+                    } else {
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64;
+                        if rem == 0 {
+                            break;
+                        }
+                        rem.min(interval_ms)
+                    };
+                    match client.events(cursor, None, Some(wait_ms)) {
+                        Ok(reply) => {
+                            let (boot_changed, had_new_events) =
+                                advance_event_cursor(&reply, &mut last_boot_id, &mut cursor);
+                            if boot_changed {
+                                break;
+                            }
+                            let is_empty = reply.events.is_empty();
+                            if (!is_empty || reply.missed > 0)
+                                && tx
+                                    .send(PollMsg::Events {
+                                        pool_idx,
+                                        events: reply.events,
+                                        missed: reply.missed,
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if is_empty || !had_new_events {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
+                                return;
+                            }
+                            sleep_interruptible(&stop, Duration::from_millis(500));
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -196,10 +257,10 @@ pub fn run_tui(
         .collect();
     let mut state = AppState::new(sessions, initial_pool, interval_ms).with_color(use_color);
 
-    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    let (tx, rx) = mpsc::channel::<PollMsg>();
     let stop = Arc::new(AtomicBool::new(false));
     for (idx, p) in pools.iter().enumerate() {
-        spawn_subscriber_thread(
+        spawn_poller_thread(
             idx,
             p.pool_sock.clone(),
             interval_ms,
@@ -217,8 +278,13 @@ pub fn run_tui(
     while !state.should_quit {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                StreamMsg::Frame(idx, frame) => state.apply_frame(idx, *frame),
-                StreamMsg::Disconnected(idx) => state.mark_disconnected(idx),
+                PollMsg::Status(idx, info) => state.apply_status(idx, *info),
+                PollMsg::Events {
+                    pool_idx,
+                    events,
+                    missed,
+                } => state.apply_events(pool_idx, events, missed),
+                PollMsg::Disconnected(idx) => state.mark_disconnected(idx),
             }
         }
 
@@ -247,12 +313,12 @@ mod tests {
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
     use ferraid_proto::rpc::{
-        ArrayEvent, ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, DiskTickSample, EventKind,
-        FailureReason, JobAction, LiveJobSnapshot, MemberStatus, MetadataStatus, MetricsTick,
-        OpProgress, Severity, StatusInfo, StreamFrame, VdevMount, VdevStatus, WindowedRate,
+        ArrayEvent, ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, EventKind, FailureReason,
+        JobAction, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, Severity, StatusInfo,
+        VdevMount, VdevStatus, WindowedRate,
     };
     use ferraid_proto::status::{ArrayState, ArrayStatus};
-    use ferraid_proto::telemetry::{DevIoClassHist, LatencyHist};
+    use ferraid_proto::telemetry::{DevIoClassHist, IoClass, LatencyHist};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -294,6 +360,7 @@ mod tests {
             pid: 4120,
             boot_id,
             uptime_secs: 300,
+            uptime_ms: 300_000,
             status: ArrayStatus {
                 array_name: name.into(),
                 array_guid: Guid([0x8f; 32]),
@@ -358,7 +425,6 @@ mod tests {
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
-                config_redundancy_warning: None,
             },
             array_totals: ArrayLiveTotals {
                 guest_read_iops: 65,
@@ -410,6 +476,8 @@ mod tests {
                     source: "/dev/ublkb0".into(),
                 }],
                 guest_lat: LatencyHist::default(),
+                guest_read_lat: LatencyHist::default(),
+                guest_write_lat: LatencyHist::default(),
                 guest_rates: DiskLiveRates::default(),
             }],
             recent_events: vec![
@@ -471,55 +539,54 @@ mod tests {
         let mut state = AppState::new(vec![s1, s2], 0, 500);
         assert_eq!(state.interval_ms, 1_000, "interval_ms floor must be 1000ms");
 
-        state.apply_frame(
-            0,
-            StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 10, true))),
-        );
-        state.apply_frame(
-            1,
-            StreamFrame::Snapshot(Box::new(sample_snapshot("backup", 20, false))),
-        );
+        state.apply_status(0, sample_snapshot("tank", 10, true));
+        state.apply_status(1, sample_snapshot("backup", 20, false));
 
-        // Feed 250 MetricsTicks and verify client ring caps at 240.
-        for i in 0..250u64 {
-            state.apply_frame(
-                0,
-                StreamFrame::MetricsTick(MetricsTick {
-                    uptime_ms: 300_000 + i * 500,
-                    config_seqno: 17,
-                    dirty_regions: 4,
-                    array_totals: ArrayLiveTotals {
-                        dev_read_bps: (100 + (i % 50)) << 20,
-                        dev_write_bps: (40 + (i % 20)) << 20,
-                        guest_read_bps: 25 << 20,
-                        guest_write_bps: 12 << 20,
-                        write_amp_x100: Some(320),
-                        guest_p99_us: Some(4200),
-                        dev_p99_us: Some(2800),
-                        ..Default::default()
+        // Feed 250 StatusInfo polls and verify client ring caps at 240 while
+        // TelemetrySampler populates live throughput, write-amp, and latency.
+        for i in 1..=250u64 {
+            let mut snap = sample_snapshot("tank", 10, true);
+            snap.uptime_ms = 300_000 + i * 1_000;
+            snap.uptime_secs = 300 + i;
+            snap.array_totals = ArrayLiveTotals::default();
+            snap.disk_os[0].rates = DiskLiveRates::default();
+            snap.status.stats.guest_reads = i * 65;
+            snap.status.stats.guest_writes = i * 42;
+            snap.status.stats.guest_read_bytes = i * (25 << 20);
+            snap.status.stats.guest_write_bytes = i * (12 << 20);
+            snap.status.stats.dev_read_bytes = i * (100 << 20);
+            snap.status.stats.dev_write_bytes = i * (40 << 20);
+            snap.status.members[0].metrics.inflight = 3;
+            snap.status.members[0].metrics.dev_reads = 1000 + i * 100;
+            snap.status.members[0].metrics.dev_writes = 2000 + i * 20;
+            snap.status.members[0].metrics.dev_read_bytes = (64 << 20) + i * (50 << 20);
+            snap.status.members[0].metrics.dev_write_bytes = (128 << 20) + i * (10 << 20);
+            for _ in 0..i {
+                snap.disk_os[0].lat.record_read_us(IoClass::Data, 1_100);
+                snap.vdevs[0].guest_read_lat.record_us(2_200);
+                snap.vdevs[0].guest_lat.record_us(2_200);
+            }
+            snap.status.ops[0] = OpProgress {
+                snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 42 + i / 5,
+                        total: 100,
+                        done: false,
                     },
-                    disks: vec![DiskTickSample {
-                        member_idx: 0,
-                        inflight: 3,
-                        rates: DiskLiveRates {
-                            read_iops: 100,
-                            write_iops: 20,
-                            read_bps: 50 << 20,
-                            write_bps: 10 << 20,
-                            ..Default::default()
-                        },
-                        intent_writes_per_sec: 0,
-                        intent_p99_us: None,
-                        read_errors: 0,
-                        write_errors: 0,
-                        intent_errors: 0,
-                    }],
-                    vdevs: Vec::new(),
-                    ops: state.pools[0].snapshot.as_ref().unwrap().status.ops.clone(),
+                    read_errors: 0,
                 }),
-            );
+                elapsed_ms: 60_000 + i * 1_000,
+                rate: WindowedRate::default(),
+                paused: false,
+                cancellable: true,
+            };
+            state.apply_status(0, snap);
         }
-        assert_eq!(state.pools[0].ticks.len(), state::MAX_RING_SAMPLES);
+        assert_eq!(state.pools[0].samples.len(), state::MAX_RING_SAMPLES);
+        assert_eq!(state.pools[0].write_amp_series(10).len(), 10);
 
         let backend = TestBackend::new(120, 36);
         let mut term = Terminal::new(backend).unwrap();
@@ -563,14 +630,30 @@ mod tests {
         term.draw(|f| draw(f, &state)).unwrap();
         let text3 = buffer_text(term.backend());
         assert!(text3.contains("reconnecting to worker"), "got:\n{text3}");
-        assert_eq!(state.pools[0].ticks.len(), state::MAX_RING_SAMPLES);
+        assert_eq!(state.pools[0].samples.len(), state::MAX_RING_SAMPLES);
 
-        state.apply_frame(
-            0,
-            StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 11, true))),
-        );
+        state.apply_status(0, sample_snapshot("tank", 11, true));
         assert!(!state.pools[0].reconnecting);
-        assert_eq!(state.pools[0].ticks.len(), state::MAX_RING_SAMPLES);
+        assert_eq!(state.pools[0].samples.len(), state::MAX_RING_SAMPLES);
+
+        // 3b. Events update via apply_events (including missed counter).
+        state.apply_events(
+            0,
+            vec![ArrayEvent {
+                seq: 3,
+                boot_id: 11,
+                timestamp_unix_ms: 1_700_000_010_000,
+                uptime_ms: 10_000,
+                severity: Severity::Warn,
+                kind: EventKind::ConfigMirrorDegraded {
+                    detail: "mirror offline".into(),
+                },
+            }],
+            2,
+        );
+        assert_eq!(state.pools[0].lagged_skipped, 2);
+        term.draw(|f| draw(f, &state)).unwrap();
+        assert!(buffer_text(term.backend()).contains("mirror offline"));
 
         // 4. [Tab] switches to pool 2 ('backup').
         assert!(state.handle_key(key(KeyCode::Tab)).is_none());
@@ -587,10 +670,7 @@ mod tests {
             PathBuf::from("/tmp/a.sock"),
         );
         let mut state = AppState::new(vec![s1], 0, 500);
-        state.apply_frame(
-            0,
-            StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 1, true))),
-        );
+        state.apply_status(0, sample_snapshot("tank", 1, true));
 
         // Pressing [p] opens Pause confirmation modal; [y] returns JobControl::Pause.
         assert!(state.handle_key(key(KeyCode::Char('p'))).is_none());
@@ -633,67 +713,57 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_read_timeout_and_boot_id_cursor_reset() {
-        assert_eq!(subscriber_read_timeout(500), Duration::from_millis(12_000));
-        assert_eq!(
-            subscriber_read_timeout(3_500),
-            Duration::from_millis(12_000)
-        );
-        assert_eq!(
-            subscriber_read_timeout(5_000),
-            Duration::from_millis(12_000)
-        );
-        assert_eq!(
-            subscriber_read_timeout(10_000),
-            Duration::from_millis(20_000)
-        );
-
+    fn poller_cursor_advances_and_resets_on_boot_id_change() {
         let mut last_boot_id = None;
-        let mut last_event_seq = None;
+        let mut cursor = None;
 
-        // Initial boot_id=10 snapshot + event seq=42.
-        update_subscriber_cursor(
-            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 10, false))),
-            &mut last_boot_id,
-            &mut last_event_seq,
-        );
+        // Initial boot_id=10 Status leaves cursor at None.
+        advance_status_boot_id(10, &mut last_boot_id, &mut cursor);
         assert_eq!(last_boot_id, Some(10));
-        assert_eq!(last_event_seq, None);
+        assert_eq!(cursor, None);
 
-        update_subscriber_cursor(
-            &StreamFrame::Event(ArrayEvent {
+        // Events reply on boot_id=10 advances cursor to seq=42.
+        let reply1 = EventsReply {
+            events: vec![ArrayEvent {
                 seq: 42,
                 boot_id: 10,
                 timestamp_unix_ms: 1_700_000_010_000,
                 uptime_ms: 10_000,
                 severity: Severity::Info,
                 kind: EventKind::JobStarted { op: OpKind::Scrub },
-            }),
-            &mut last_boot_id,
-            &mut last_event_seq,
+            }],
+            latest_seq: 42,
+            missed: 0,
+            boot_id: 10,
+        };
+        assert_eq!(
+            advance_event_cursor(&reply1, &mut last_boot_id, &mut cursor),
+            (false, true)
         );
-        assert_eq!(last_event_seq, Some(42));
+        assert_eq!(cursor, Some(42));
 
-        // Same boot_id snapshot preserves last_event_seq.
-        update_subscriber_cursor(
-            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 10, false))),
-            &mut last_boot_id,
-            &mut last_event_seq,
-        );
-        assert_eq!(last_event_seq, Some(42));
+        // Same boot_id=10 Status preserves cursor=42.
+        advance_status_boot_id(10, &mut last_boot_id, &mut cursor);
+        assert_eq!(cursor, Some(42));
 
-        // Restarted worker (new boot_id=11) resets last_event_seq to None!
-        update_subscriber_cursor(
-            &StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 11, false))),
-            &mut last_boot_id,
-            &mut last_event_seq,
+        // Reboot detected in EventsReply (boot_id=11 while cursor=Some(42)) resets cursor=None
+        // and signals boot_changed=true so poller re-fetches boot 11 cleanly.
+        let reply_reboot = EventsReply {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 11,
+        };
+        assert_eq!(
+            advance_event_cursor(&reply_reboot, &mut last_boot_id, &mut cursor),
+            (true, false)
         );
         assert_eq!(last_boot_id, Some(11));
-        assert_eq!(last_event_seq, None);
+        assert_eq!(cursor, None);
 
-        // New boot's events start at seq=1 cleanly.
-        update_subscriber_cursor(
-            &StreamFrame::Event(ArrayEvent {
+        // Fresh EventsReply for boot_id=11 with cursor=None starts at seq=1 cleanly.
+        let reply_new_boot = EventsReply {
+            events: vec![ArrayEvent {
                 seq: 1,
                 boot_id: 11,
                 timestamp_unix_ms: 1_700_000_020_000,
@@ -702,11 +772,21 @@ mod tests {
                 kind: EventKind::WorkerRecovered {
                     reattached_vdevs: 1,
                 },
-            }),
-            &mut last_boot_id,
-            &mut last_event_seq,
+            }],
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 11,
+        };
+        assert_eq!(
+            advance_event_cursor(&reply_new_boot, &mut last_boot_id, &mut cursor),
+            (false, true)
         );
-        assert_eq!(last_event_seq, Some(1));
+        assert_eq!(cursor, Some(1));
+
+        // Reboot detected on Status (boot_id=12) also resets cursor=None.
+        advance_status_boot_id(12, &mut last_boot_id, &mut cursor);
+        assert_eq!(last_boot_id, Some(12));
+        assert_eq!(cursor, None);
     }
 
     #[test]
@@ -718,10 +798,7 @@ mod tests {
         );
         let mut state = AppState::new(vec![s1], 0, 120_000).with_color(false);
         assert_eq!(state.interval_ms, 60_000);
-        state.apply_frame(
-            0,
-            StreamFrame::Snapshot(Box::new(sample_snapshot("tank", 1, true))),
-        );
+        state.apply_status(0, sample_snapshot("tank", 1, true));
         state.mark_disconnected(0);
 
         let backend = TestBackend::new(120, 36);

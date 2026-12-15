@@ -34,8 +34,8 @@ interface, a format, or add a crate.
 | Tier | Command | Where |
 |------|---------|-------|
 | Host (core + sim) | `cargo test` or `just host-test` | any host, incl. macOS, no VM |
-| VM build/test | `just build` / `just test` / `just ci` | Lima VM |
-| Root conformance | `just conformance` | Lima VM, as root |
+| Full workspace build/test | `just build` / `just test` / `just ci` | Linux host |
+| Root conformance | `just conformance` | Ephemeral NixOS nested VM (`nix/vm.nix`), as root |
 
 Do most development on the host tier — it is seconds-fast and exercises the core
 fully in simulation. `cargo test` covers `ferraid-common` + `ferraid-sim` via the

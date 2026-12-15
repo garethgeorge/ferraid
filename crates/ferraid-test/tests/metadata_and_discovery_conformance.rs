@@ -43,15 +43,14 @@ use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, Guid, MemberMeta, MemberRole,
     MemberState, MetadataMode, ParityScheme,
 };
-use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
-    FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES, MetaGeometry, probe_anchor,
-};
+use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, probe_anchor};
 use ferraid_datapath::coordinator::StartOptions;
 use ferraid_datapath::disk::discovery::{PoolLocality, classify_pool_locality, scan_groups};
 use ferraid_datapath::disk::gpt::{
-    GptPartitionSpec, LINUX_FILESYSTEM_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-    generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, read_gpt_at, write_gpt_layout,
+    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
+    FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID,
+    LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, plan_append_meta_partition,
+    plan_member_gpt, read_gpt_at, write_gpt_layout,
 };
 use ferraid_datapath::disk::host_config::{
     CONFIG_FILENAME, PosixHostConfigStore, read_verified_config_file,
@@ -59,7 +58,7 @@ use ferraid_datapath::disk::host_config::{
 use ferraid_datapath::disk::member_format::{
     data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
     geometry_from_anchor, intent_params_with_epoch, open_parity_intent, parity_meta_geometry,
-    write_member_anchor_v2,
+    write_member_anchor,
 };
 use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
@@ -359,7 +358,7 @@ fn write_and_verify_gpt_file(
     path: &Path,
     dev_len: u64,
     logical_bs: u64,
-    specs: &[ferraid_datapath::disk::gpt::GptPartitionSpec],
+    specs: &[ferraid_datapath::disk::gpt::GptPartition],
 ) -> Result<ferraid_datapath::disk::gpt::GptTable> {
     let file = OpenOptions::new()
         .read(true)
@@ -385,12 +384,12 @@ fn plan_existing_single_part_gpt(
     logical_bs: u64,
     label: &str,
     tail_free_bytes: u64,
-) -> Result<Vec<GptPartitionSpec>> {
+) -> Result<Vec<GptPartition>> {
     let p1_start = 1u64 << 20;
     let backup_end = (dev_len / logical_bs - 34) * logical_bs;
     let p1_end = ((backup_end - tail_free_bytes) / (1 << 20)) * (1 << 20);
     ensure!(p1_end > p1_start, "disk too small for single partition");
-    Ok(vec![GptPartitionSpec {
+    Ok(vec![GptPartition {
         part_num: 1,
         type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
         part_uuid: generate_gpt_uuid()?,
@@ -441,14 +440,14 @@ fn format_gpt_on_p2(
             data_meta_geometry(d.p2_len).map_err(|e| anyhow::anyhow!("data_meta_geometry: {e}"))?;
         let d2_fdev = FileDev::open(&d.p2_dev_path, true)
             .with_context(|| format!("open data P2 {}", d.p2_dev_path.display()))?;
-        block_on(write_member_anchor_v2(
+        block_on(write_member_anchor(
             &d2_fdev,
             &d2_geom,
             array_guid,
             d_guid,
             MemberRole::Data,
         ))
-        .map_err(|e| anyhow::anyhow!("write_member_anchor_v2 (data): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("write_member_anchor (data): {e}"))?;
         p2_pairs.push((d2_fdev, d2_geom));
         members.push(MemberMeta {
             guid: d_guid,
@@ -491,14 +490,14 @@ fn format_gpt_on_p2(
         let iparams = intent_params_with_epoch(array_guid.uuid16(), region_size, parity_cover, 0);
         block_on(format_parity_intent(intent_win, &iparams))
             .map_err(|e| anyhow::anyhow!("format_parity_intent: {e}"))?;
-        block_on(write_member_anchor_v2(
+        block_on(write_member_anchor(
             &p2_fdev,
             &p2_geom,
             array_guid,
             p_guid,
             MemberRole::Parity,
         ))
-        .map_err(|e| anyhow::anyhow!("write_member_anchor_v2 (parity): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("write_member_anchor (parity): {e}"))?;
 
         parity_guids.push(p_guid);
         p2_pairs.push((p2_fdev, p2_geom));
@@ -1798,7 +1797,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
     let degraded_devs = vec![d0_p1.clone(), d0_p2.clone()];
     let cfg_path = pools_dir.join(array_guid.to_hex()).join(CONFIG_FILENAME);
     let wl_v1 = small_workload(0xFE01);
-    let wl_v2 = WorkloadConfig {
+    let wl_post = WorkloadConfig {
         seed: 0xFE02,
         num_files: 12,
         min_file_size: 4096,
@@ -1968,9 +1967,9 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         let mp = tempfile::tempdir().unwrap();
         let mnt = test_fs::mount(&vdev0, mp.path()).expect("mount degraded R/W XFS");
-        let v2_dir = mnt.path().join("after_fence");
-        fs::create_dir_all(&v2_dir).unwrap();
-        workload::run_workload(&v2_dir, &wl_v2).expect("write wl_v2 while p0 absent");
+        let post_dir = mnt.path().join("after_fence");
+        fs::create_dir_all(&post_dir).unwrap();
+        workload::run_workload(&post_dir, &wl_post).expect("write wl_post while p0 absent");
         mnt.unmount().expect("unmount degraded R/W XFS");
         handle.stop().expect("stop degraded R/W");
     }
@@ -2010,7 +2009,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         let rep = handle.wait_rebuild().expect("wait p0 rebuild");
         assert_eq!(rep.error, None);
 
-        // Fail d0 and prove degraded XFS read reconstructs BOTH wl_v1 and wl_v2!
+        // Fail d0 and prove degraded XFS read reconstructs BOTH wl_v1 and wl_post!
         handle.fail("d0").expect("fail d0");
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         flush_bufs(&vdev0).expect("flushbufs vdev0");
@@ -2022,8 +2021,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             wl_v1.num_files
         );
         assert_eq!(
-            workload::verify_workload(&mnt.path().join("after_fence"), &wl_v2).unwrap(),
-            wl_v2.num_files
+            workload::verify_workload(&mnt.path().join("after_fence"), &wl_post).unwrap(),
+            wl_post.num_files
         );
         mnt.unmount().expect("unmount degraded XFS");
         handle.stop().expect("clean stop");
@@ -2171,7 +2170,7 @@ fn doc1_external_secondary_mirror_recovery() {
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         let st = handle.status().unwrap();
         assert_eq!(st.metadata_mode, MetadataMode::External);
-        assert_eq!(st.config_redundancy_warning, None);
+        assert!(st.warnings.is_empty());
         assert!(external_intent_path(&pool_dir, 0).is_file());
 
         write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();

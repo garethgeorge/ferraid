@@ -3,7 +3,7 @@
 //!
 //! Zero filesystem or kernel IO lives in this module: discovery gathers
 //! read-only [`CandidateDevice`] snapshots and passes them here so every
-//! matching rule, size/ambiguity gate, parent/child exclusion rule, and
+//! matching rule, size/ambiguity gate, and
 //! `MetadataMode::Gpt` Partition 2 <-> Partition 1 pairing can be unit-tested
 //! deterministically.
 //!
@@ -25,14 +25,12 @@
 //! 4. **`file_hint`** (`Some`, when no GPT or hardware IDs were recorded):
 //!    exact path match (dev/test image files).
 //!
-//! Three hard safety gates always apply:
+//! Two hard safety gates always apply:
 //! - **Byte-size gate:** shrunk devices (`< required_end` or `< id.dev_len_bytes`)
 //!   are unconditionally fatal; grown devices require [`BindPolicy::allow_grown`].
 //! - **1-to-1 bijection:** `>= 2` candidates matching one member produce
 //!   [`BindError::AmbiguousMember`]; `1` candidate matching `>= 2` members
 //!   produces [`BindError::DuplicateCandidate`].
-//! - **Parent/child exclusion:** [`exclude_parent_child_conflicts`] +
-//!   [`collect_claimed_sets`].
 //!
 //! Unmatched members (e.g. a raw whole disk moved across a USB bridge changing
 //! `hw_ids`, or a `dd` clone with a new `part_uuid`) land in [`BindResult::missing`]
@@ -43,7 +41,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ferraid_core::meta::{ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole};
-use ferraid_core::meta_region::{Anchor, FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID};
+use ferraid_core::meta_region::Anchor;
+
+use crate::disk::gpt::{FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID};
 
 /// Canonical Linux block `(major, minor)` (or deterministic regular-file)
 /// device number pair.
@@ -85,16 +85,6 @@ pub struct BindPolicy {
     pub allow_grown: bool,
 }
 
-/// How a member was matched to a [`CandidateDevice`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindTier {
-    /// Member matched via on-disk dedicated Partition 2 `Anchor::disk_guid`.
-    Anchor,
-    /// Member matched via strict stable-ID (`part_uuid`, whole-disk
-    /// `gpt_disk_guid`, `hw_ids`, or `file_hint`).
-    StableId,
-}
-
 /// A successfully bound member together with any grown-device byte length that
 /// the caller should commit back into `ArrayMeta`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +92,6 @@ pub struct MemberBinding {
     pub member_guid: Guid,
     pub member_name: String,
     pub candidate: CandidateDevice,
-    pub tier: BindTier,
     /// New `dev_len_bytes` when a grown device bound under
     /// [`BindPolicy::allow_grown`].
     pub refresh_dev_len_bytes: Option<u64>,
@@ -312,127 +301,6 @@ impl BindResult {
     }
 }
 
-/// Structured error returned by [`pair_member_meta_partition`] /
-/// [`pair_parity_meta_partition`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParityPairError {
-    /// `meta_cand` is not a `FERRAID_META_TYPE_GUID` partition or lacks a
-    /// parent device `(major, minor)`.
-    InvalidMetaPartition { path: PathBuf, reason: String },
-    /// No sibling payload partition exists on the same parent whole disk.
-    MissingParityPayload {
-        member_guid: Guid,
-        member_name: String,
-        meta_path: PathBuf,
-        parent_dev_num: (u32, u32),
-    },
-    /// Multiple sibling payload partitions exist on the same parent whole disk.
-    AmbiguousParityPayload {
-        member_guid: Guid,
-        member_name: String,
-        meta_path: PathBuf,
-        candidates: Vec<CandidateDevice>,
-    },
-    /// Sibling Partition 1's `part_uuid` disagrees with
-    /// `member.identity.part_uuid`.
-    PartUuidMismatch {
-        member_guid: Guid,
-        member_name: String,
-        expected: String,
-        actual: Option<String>,
-        payload_path: PathBuf,
-    },
-    /// Sibling Partition 1 is smaller than `member.io_offset + effective_usable()`.
-    PayloadTooSmall {
-        member_guid: Guid,
-        member_name: String,
-        required_bytes: u64,
-        actual_bytes: u64,
-        payload_path: PathBuf,
-    },
-}
-
-impl fmt::Display for ParityPairError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ParityPairError::InvalidMetaPartition { path, reason } => {
-                write!(f, "invalid GPT Partition 2 {}: {}", path.display(), reason)
-            }
-            ParityPairError::MissingParityPayload {
-                member_guid,
-                member_name,
-                meta_path,
-                parent_dev_num,
-            } => write!(
-                f,
-                "parity member '{}' ({}) Partition 2 ({}) has no sibling \
-                 FERRAID_PARITY_TYPE_GUID Partition 1 on parent {}:{}",
-                member_name,
-                member_guid,
-                meta_path.display(),
-                parent_dev_num.0,
-                parent_dev_num.1
-            ),
-            ParityPairError::AmbiguousParityPayload {
-                member_guid,
-                member_name,
-                meta_path,
-                candidates,
-            } => {
-                let cands = candidates
-                    .iter()
-                    .map(format_candidate)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(
-                    f,
-                    "parity member '{}' ({}) Partition 2 ({}) has {} sibling \
-                     FERRAID_PARITY_TYPE_GUID partitions on the same parent: [{}]",
-                    member_name,
-                    member_guid,
-                    meta_path.display(),
-                    candidates.len(),
-                    cands
-                )
-            }
-            ParityPairError::PartUuidMismatch {
-                member_guid,
-                member_name,
-                expected,
-                actual,
-                payload_path,
-            } => write!(
-                f,
-                "parity member '{}' ({}) sibling Partition 1 ({}) PARTUUID mismatch: \
-                 expected {}, found {:?}",
-                member_name,
-                member_guid,
-                payload_path.display(),
-                expected,
-                actual
-            ),
-            ParityPairError::PayloadTooSmall {
-                member_guid,
-                member_name,
-                required_bytes,
-                actual_bytes,
-                payload_path,
-            } => write!(
-                f,
-                "parity member '{}' ({}) sibling Partition 1 ({}) is too small: \
-                 need {} bytes, found {} bytes",
-                member_name,
-                member_guid,
-                payload_path.display(),
-                required_bytes,
-                actual_bytes
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ParityPairError {}
-
 // ---- internal matching primitives ------------------------------------------
 
 fn guid_eq(a: &str, b: &str) -> bool {
@@ -614,7 +482,6 @@ pub fn bind_members(
                         member_guid: member.guid,
                         member_name: member.name.clone(),
                         candidate: cand.clone(),
-                        tier: BindTier::Anchor,
                         refresh_dev_len_bytes: None,
                     });
                 }
@@ -623,7 +490,6 @@ pub fn bind_members(
                         member_guid: member.guid,
                         member_name: member.name.clone(),
                         candidate: cand.clone(),
-                        tier: BindTier::StableId,
                         refresh_dev_len_bytes: grown.then_some(cand.dev_len_bytes),
                     });
                 }
@@ -682,30 +548,28 @@ pub fn bind_array_members(
 /// to its sibling payload Partition 1 on the same parent whole disk
 /// (`parent_dev_num`), for EITHER `MemberRole::Data` or `MemberRole::Parity`,
 /// cross-checked against `member.identity.part_uuid` and `member.effective_usable()`.
-#[allow(clippy::result_large_err)]
-pub fn pair_member_meta_partition<'a>(
-    candidates: &'a [CandidateDevice],
+pub fn pair_member_meta_partition(
+    candidates: &[CandidateDevice],
     meta_cand: &CandidateDevice,
     member: &MemberMeta,
-) -> Result<&'a CandidateDevice, ParityPairError> {
+) -> anyhow::Result<CandidateDevice> {
     let is_meta_type = meta_cand
         .gpt_type_guid
         .as_deref()
         .is_some_and(|g| guid_eq(g, FERRAID_META_TYPE_GUID));
     if !is_meta_type {
-        return Err(ParityPairError::InvalidMetaPartition {
-            path: meta_cand.path.clone(),
-            reason: format!(
-                "expected GPT type GUID {}, found {:?}",
-                FERRAID_META_TYPE_GUID, meta_cand.gpt_type_guid
-            ),
-        });
+        anyhow::bail!(
+            "invalid GPT Partition 2 {}: expected GPT type GUID {}, found {:?}",
+            meta_cand.path.display(),
+            FERRAID_META_TYPE_GUID,
+            meta_cand.gpt_type_guid
+        );
     }
     let Some(parent) = meta_cand.parent_dev_num else {
-        return Err(ParityPairError::InvalidMetaPartition {
-            path: meta_cand.path.clone(),
-            reason: "metadata partition has no parent whole-disk (major, minor)".to_string(),
-        });
+        anyhow::bail!(
+            "invalid GPT Partition 2 {}: metadata partition has no parent whole-disk (major, minor)",
+            meta_cand.path.display()
+        );
     };
 
     let mut siblings: Vec<&CandidateDevice> = candidates
@@ -745,21 +609,33 @@ pub fn pair_member_meta_partition<'a>(
 
     let payload = match siblings.len() {
         0 => {
-            return Err(ParityPairError::MissingParityPayload {
-                member_guid: member.guid,
-                member_name: member.name.clone(),
-                meta_path: meta_cand.path.clone(),
-                parent_dev_num: parent,
-            });
+            anyhow::bail!(
+                "parity member '{}' ({}) Partition 2 ({}) has no sibling \
+                 FERRAID_PARITY_TYPE_GUID Partition 1 on parent {}:{}",
+                member.name,
+                member.guid,
+                meta_cand.path.display(),
+                parent.0,
+                parent.1
+            );
         }
         1 => siblings[0],
         _ => {
-            return Err(ParityPairError::AmbiguousParityPayload {
-                member_guid: member.guid,
-                member_name: member.name.clone(),
-                meta_path: meta_cand.path.clone(),
-                candidates: siblings.into_iter().cloned().collect(),
-            });
+            let cands = siblings
+                .iter()
+                .copied()
+                .map(format_candidate)
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "parity member '{}' ({}) Partition 2 ({}) has {} sibling \
+                 FERRAID_PARITY_TYPE_GUID partitions on the same parent: [{}]",
+                member.name,
+                member.guid,
+                meta_cand.path.display(),
+                siblings.len(),
+                cands
+            );
         }
     };
 
@@ -771,92 +647,38 @@ pub fn pair_member_meta_partition<'a>(
         .and_then(|id| id.part_uuid.as_deref())
         && !opt_guid_eq(Some(expected_uuid), payload.part_uuid.as_deref())
     {
-        return Err(ParityPairError::PartUuidMismatch {
-            member_guid: member.guid,
-            member_name: member.name.clone(),
-            expected: expected_uuid.to_string(),
-            actual: payload.part_uuid.clone(),
-            payload_path: payload.path.clone(),
-        });
+        anyhow::bail!(
+            "parity member '{}' ({}) sibling Partition 1 ({}) PARTUUID mismatch: \
+             expected {}, found {:?}",
+            member.name,
+            member.guid,
+            payload.path.display(),
+            expected_uuid,
+            payload.part_uuid
+        );
     }
 
     // Cross-check Partition 1's byte length against `io_offset + usable_bytes`.
     let (required_bytes, end_overflow) =
         member.io_offset.overflowing_add(member.effective_usable());
     if end_overflow || payload.dev_len_bytes < required_bytes {
-        return Err(ParityPairError::PayloadTooSmall {
-            member_guid: member.guid,
-            member_name: member.name.clone(),
-            required_bytes: if end_overflow {
-                u64::MAX
-            } else {
-                required_bytes
-            },
-            actual_bytes: payload.dev_len_bytes,
-            payload_path: payload.path.clone(),
-        });
+        let required_bytes = if end_overflow {
+            u64::MAX
+        } else {
+            required_bytes
+        };
+        anyhow::bail!(
+            "parity member '{}' ({}) sibling Partition 1 ({}) is too small: \
+             need {} bytes, found {} bytes",
+            member.name,
+            member.guid,
+            payload.path.display(),
+            required_bytes,
+            payload.dev_len_bytes
+        );
     }
 
-    Ok(payload)
-}
-
-/// Alias for [`pair_member_meta_partition`] for parity-specific callers.
-#[allow(clippy::result_large_err)]
-pub fn pair_parity_meta_partition<'a>(
-    candidates: &'a [CandidateDevice],
-    meta_cand: &CandidateDevice,
-    member: &MemberMeta,
-) -> Result<&'a CandidateDevice, ParityPairError> {
-    pair_member_meta_partition(candidates, meta_cand, member)
-}
-
-/// Enforce the parent/child device exclusion invariant:
-///
-/// - **Whole-disk owns children:** if a whole disk's `dev_num` is in
-///   `claimed_whole_devs` (e.g. an unpartitioned raw or whole-disk-adopted
-///   device), all of its child partitions (`parent_dev_num == Some(whole)`)
-///   are excluded.
-/// - **Partition owns parent:** if any partition's parent whole-disk `dev_num`
-///   is in `claimed_part_parents` (e.g. a `MetadataMode::Gpt` Partition 1/2
-///   or a bound GPT data partition), that parent whole disk
-///   (`parent_dev_num.is_none()` and `dev_num == parent`) is excluded.
-pub fn exclude_parent_child_conflicts(
-    candidates: &[CandidateDevice],
-    claimed_whole_devs: &BTreeSet<DevNum>,
-    claimed_part_parents: &BTreeSet<DevNum>,
-) -> Vec<CandidateDevice> {
-    candidates
-        .iter()
-        .filter(|c| match c.parent_dev_num {
-            Some(parent) => !claimed_whole_devs.contains(&parent),
-            None => !claimed_part_parents.contains(&c.dev_num),
-        })
-        .cloned()
-        .collect()
-}
-
-/// Split a set of claimed candidate `dev_num`s into
-/// `(claimed_whole_devs, claimed_part_parents)` for
-/// [`exclude_parent_child_conflicts`].
-pub fn collect_claimed_sets(
-    candidates: &[CandidateDevice],
-    claimed_dev_nums: &BTreeSet<DevNum>,
-) -> (BTreeSet<DevNum>, BTreeSet<DevNum>) {
-    let mut claimed_whole_devs = BTreeSet::new();
-    let mut claimed_part_parents = BTreeSet::new();
-    for c in candidates {
-        if claimed_dev_nums.contains(&c.dev_num) {
-            match c.parent_dev_num {
-                Some(parent) => {
-                    claimed_part_parents.insert(parent);
-                }
-                None => {
-                    claimed_whole_devs.insert(c.dev_num);
-                }
-            }
-        }
-    }
-    (claimed_whole_devs, claimed_part_parents)
+    Ok(payload.clone())
 }
 
 #[cfg(test)]
@@ -976,7 +798,6 @@ mod tests {
         assert!(res.missing.is_empty());
         assert_eq!(res.bindings.len(), 4);
         for b in &res.bindings {
-            assert_eq!(b.tier, BindTier::StableId);
             assert!(!b.needs_identity_commit());
         }
         assert_eq!(res.bindings[0].candidate.path, PathBuf::from("/dev/sda1"));
@@ -1027,7 +848,6 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert!(ok.any_refresh_needed());
-        assert_eq!(ok.bindings[0].tier, BindTier::StableId);
         assert_eq!(
             ok.bindings[0].refresh_dev_len_bytes,
             Some(DISK_LEN + (16 << 20))
@@ -1209,7 +1029,7 @@ mod tests {
             identity: None,
         };
         let mut c_anc = cand("/dev/sde2", (8, 66));
-        c_anc.anchor = Some(Anchor::v2_dedicated(
+        c_anc.anchor = Some(Anchor::new(
             guid(0xAA),
             guid(9),
             MemberRole::Data,
@@ -1218,7 +1038,11 @@ mod tests {
         ));
         let res_anc = bind_members(&[m_anc], &[c_anc], BindPolicy::default());
         assert!(res_anc.is_ok());
-        assert_eq!(res_anc.bindings[0].tier, BindTier::Anchor);
+        assert_eq!(res_anc.bindings.len(), 1);
+        assert_eq!(
+            res_anc.bindings[0].candidate.path,
+            PathBuf::from("/dev/sde2")
+        );
 
         // 4. Data member never binds to a FERRAID_PARITY_TYPE_GUID partition.
         let m_data = data_member(
@@ -1240,42 +1064,6 @@ mod tests {
         assert!(res_pt.is_ok());
         assert!(res_pt.bindings.is_empty());
         assert_eq!(res_pt.missing.len(), 1);
-    }
-
-    #[test]
-    fn parent_child_exclusion_enforces_both_directions() {
-        let sda = cand("/dev/sda", (8, 0));
-        let mut sda1 = cand("/dev/sda1", (8, 1));
-        sda1.parent_dev_num = Some((8, 0));
-
-        let sdb = cand("/dev/sdb", (8, 16));
-        let mut sdb1 = cand("/dev/sdb1", (8, 17));
-        sdb1.parent_dev_num = Some((8, 16));
-        let mut sdb2 = cand("/dev/sdb2", (8, 18));
-        sdb2.parent_dev_num = Some((8, 16));
-
-        let sdc = cand("/dev/sdc", (8, 32));
-        let mut sdc1 = cand("/dev/sdc1", (8, 33));
-        sdc1.parent_dev_num = Some((8, 32));
-
-        let all = vec![sda, sda1, sdb, sdb1, sdb2, sdc, sdc1];
-        let claimed: BTreeSet<DevNum> = [(8, 0), (8, 17), (8, 18)].into_iter().collect();
-        let (claimed_whole, claimed_part_parents) = collect_claimed_sets(&all, &claimed);
-        assert_eq!(claimed_whole, [(8, 0)].into_iter().collect());
-        assert_eq!(claimed_part_parents, [(8, 16)].into_iter().collect());
-
-        let filtered = exclude_parent_child_conflicts(&all, &claimed_whole, &claimed_part_parents);
-        let paths: Vec<&str> = filtered.iter().map(|c| c.path.to_str().unwrap()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "/dev/sda",
-                "/dev/sdb1",
-                "/dev/sdb2",
-                "/dev/sdc",
-                "/dev/sdc1"
-            ]
-        );
     }
 
     #[test]
@@ -1316,42 +1104,46 @@ mod tests {
 
         // Happy path.
         let cands = vec![other_p1.clone(), p2.clone(), p1.clone()];
-        let paired = pair_parity_meta_partition(&cands, &p2, &member).unwrap();
+        let paired = pair_member_meta_partition(&cands, &p2, &member).unwrap();
         assert_eq!(paired.path, PathBuf::from("/dev/sda1"));
 
         // Missing sibling.
-        let err = pair_parity_meta_partition(&[other_p1, p2.clone()], &p2, &member).unwrap_err();
-        assert!(matches!(err, ParityPairError::MissingParityPayload { .. }));
+        let err = pair_member_meta_partition(&[other_p1, p2.clone()], &p2, &member).unwrap_err();
+        assert!(err.to_string().contains("has no sibling"), "err: {err}");
 
         // Ambiguous siblings on same parent.
         let mut p1_dup = p1.clone();
         p1_dup.path = PathBuf::from("/dev/sda3");
         p1_dup.dev_num = (8, 3);
-        let err = pair_parity_meta_partition(&[p1.clone(), p1_dup, p2.clone()], &p2, &member)
+        let err = pair_member_meta_partition(&[p1.clone(), p1_dup, p2.clone()], &p2, &member)
             .unwrap_err();
-        assert!(matches!(
-            err,
-            ParityPairError::AmbiguousParityPayload { .. }
-        ));
+        assert!(
+            err.to_string()
+                .contains("sibling FERRAID_PARITY_TYPE_GUID partitions"),
+            "err: {err}"
+        );
 
         // PARTUUID mismatch.
         let mut p1_wrong = p1.clone();
         p1_wrong.part_uuid = Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
-        let err = pair_parity_meta_partition(&[p1_wrong, p2.clone()], &p2, &member).unwrap_err();
-        assert!(matches!(err, ParityPairError::PartUuidMismatch { .. }));
+        let err = pair_member_meta_partition(&[p1_wrong, p2.clone()], &p2, &member).unwrap_err();
+        assert!(err.to_string().contains("PARTUUID mismatch"), "err: {err}");
 
         // Undersized Partition 1.
         let mut p1_small = p1.clone();
         p1_small.dev_len_bytes = DISK_LEN - 4096;
-        let err = pair_parity_meta_partition(&[p1_small, p2.clone()], &p2, &member).unwrap_err();
-        assert!(matches!(err, ParityPairError::PayloadTooSmall { .. }));
+        let err = pair_member_meta_partition(&[p1_small, p2.clone()], &p2, &member).unwrap_err();
+        assert!(err.to_string().contains("is too small"), "err: {err}");
 
         // Wrong GPT type GUID on meta_cand.
         let mut not_meta = p2.clone();
         not_meta.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.into());
         let err =
-            pair_parity_meta_partition(&[p1, not_meta.clone()], &not_meta, &member).unwrap_err();
-        assert!(matches!(err, ParityPairError::InvalidMetaPartition { .. }));
+            pair_member_meta_partition(&[p1, not_meta.clone()], &not_meta, &member).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid GPT Partition 2"),
+            "err: {err}"
+        );
 
         // Data member pairing on multi-partition disk disambiguates by PARTUUID.
         let d1_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";

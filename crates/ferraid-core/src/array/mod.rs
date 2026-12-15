@@ -623,6 +623,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Test/CLI hook: administratively fail a disk.
     pub fn fail_disk(&self, disk: DiskRef) {
         self.member(disk).fail();
+        if let DiskRef::Parity(j) = disk {
+            self.parity[j as usize].drop_intent();
+        }
+    }
+
+    /// Release the opened intent log handle on a failed or absent parity slot so
+    /// its underlying device handle (and any OS `flock`) is closed before a
+    /// replacement opens the same external intent path.
+    pub fn release_failed_parity_intent(&self, parity_idx: usize) {
+        if let Some(p) = self.parity.get(parity_idx)
+            && matches!(p.health(), DiskHealth::Failed | DiskHealth::Absent)
+        {
+            p.drop_intent();
+        }
     }
 
     /// Mark a data member ABSENT (a degraded start where the disk vanished and

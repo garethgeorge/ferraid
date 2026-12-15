@@ -1,5 +1,9 @@
+pub mod device;
 pub mod discovery;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod gpt;
+#[cfg(not(any(test, feature = "test-utils")))]
+mod gpt;
 pub mod host_config;
 pub mod identity_bind;
 pub mod member_format;

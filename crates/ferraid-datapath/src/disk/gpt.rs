@@ -14,20 +14,12 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::MemberRole;
-use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
-    format_gpt_guid,
-};
-
-use crate::disk::discovery::DEFAULT_SCAN_DIR;
-use crate::ublk::passthrough::backing_geometry;
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -54,12 +46,78 @@ pub const GPT_ALIGN_4KIB: u64 = 4096;
 const MAX_ENTRY_ARRAY_BYTES: u64 = 4 << 20;
 
 /// Linux filesystem data GPT partition type GUID (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
+#[cfg(any(test, feature = "test-utils"))]
 pub const LINUX_FILESYSTEM_TYPE_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
 /// Mixed-endian on-disk UEFI GPT bytes for [`LINUX_FILESYSTEM_TYPE_GUID`].
 pub const LINUX_FILESYSTEM_TYPE_GUID_BYTES: [u8; 16] = [
     0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
 ];
+
+/// GPT Partition Type GUID (RFC 4122 v4 / variant 1) for parity Partition 1
+/// (positional parity payload).
+pub const FERRAID_PARITY_TYPE_GUID: &str = "66657272-6169-4470-8000-706172697479";
+
+/// GPT Partition Type GUID (RFC 4122 v4 / variant 1) for dedicated member
+/// Partition 2 (Anchor + Config A/B + optional parity IntentLog).
+pub const FERRAID_META_TYPE_GUID: &str = "66657272-6169-446D-8000-6D6574610001";
+
+/// Mixed-endian on-disk UEFI GPT bytes for [`FERRAID_PARITY_TYPE_GUID`].
+pub const FERRAID_PARITY_TYPE_GUID_BYTES: [u8; 16] = [
+    0x72, 0x72, 0x65, 0x66, 0x69, 0x61, 0x70, 0x44, 0x80, 0x00, 0x70, 0x61, 0x72, 0x69, 0x74, 0x79,
+];
+
+/// Mixed-endian on-disk UEFI GPT bytes for [`FERRAID_META_TYPE_GUID`].
+pub const FERRAID_META_TYPE_GUID_BYTES: [u8; 16] = [
+    0x72, 0x72, 0x65, 0x66, 0x69, 0x61, 0x6D, 0x44, 0x80, 0x00, 0x6D, 0x65, 0x74, 0x61, 0x00, 0x01,
+];
+
+/// Parse a canonical hyphenated GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+/// into its 16-byte UEFI GPT mixed-endian representation (first three groups
+/// little-endian, last two big-endian).
+pub fn parse_gpt_guid(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        Some((nibble(hi)? << 4) | nibble(lo)?)
+    };
+    let mut raw = [0u8; 16];
+    let offsets = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+    for (dst, &off) in raw.iter_mut().zip(offsets.iter()) {
+        *dst = hex_byte(b[off], b[off + 1])?;
+    }
+    // GPT mixed-endian: reverse groups 0..4, 4..6, 6..8; keep 8..16 big-endian.
+    raw[0..4].reverse();
+    raw[4..6].reverse();
+    raw[6..8].reverse();
+    Some(raw)
+}
+
+/// Format a 16-byte UEFI GPT mixed-endian GUID into canonical lowercase
+/// hyphenated form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn format_gpt_guid(bytes: &[u8; 16]) -> String {
+    let mut g = *bytes;
+    g[0..4].reverse();
+    g[4..6].reverse();
+    g[6..8].reverse();
+    let mut out = String::with_capacity(36);
+    for (i, byte) in g.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
+        out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble"));
+    }
+    out
+}
 
 /// Linux `BLKRRPART` ioctl (`_IO(0x12, 95)`): instruct kernel to re-read partition table.
 const BLKRRPART: libc::Ioctl = 0x125f;
@@ -116,7 +174,7 @@ pub fn generate_gpt_uuid() -> Result<[u8; 16]> {
 
 // ---- Public GPT types ----------------------------------------------------
 
-/// One non-empty partition entry parsed from a UEFI GPT table.
+/// One GPT partition entry parsed from or passed to a UEFI GPT table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GptPartition {
     /// 1-based GPT partition slot index (`1..=128` for standard tables).
@@ -131,7 +189,7 @@ pub struct GptPartition {
     pub last_lba: u64,
     /// UEFI partition attribute bitmask (preserved verbatim on table updates).
     pub attributes: u64,
-    /// Decoded UTF-16LE partition name (up to 36 UTF-16 code units).
+    /// Partition name (UTF-16LE encoded, up to 36 UTF-16 code units).
     pub name: String,
 }
 
@@ -159,42 +217,6 @@ impl GptPartition {
     /// Canonical lowercase hyphenated UniquePartitionGUID string.
     pub fn part_uuid_str(&self) -> String {
         format_gpt_guid(&self.part_uuid)
-    }
-}
-
-/// Specification for one partition entry passed to [`write_gpt_layout`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GptPartitionSpec {
-    /// 1-based GPT partition slot number (`1..=128`).
-    pub part_num: u32,
-    /// PartitionTypeGUID in UEFI mixed-endian byte order.
-    pub type_guid: [u8; 16],
-    /// UniquePartitionGUID in UEFI mixed-endian byte order.
-    pub part_uuid: [u8; 16],
-    /// Starting LBA (inclusive).
-    pub first_lba: u64,
-    /// Ending LBA (inclusive).
-    pub last_lba: u64,
-    /// UEFI partition attribute bitmask (normally `0`).
-    pub attributes: u64,
-    /// Partition name (UTF-16LE encoded, truncated to 36 code units).
-    pub name: String,
-}
-
-impl GptPartitionSpec {
-    /// Number of logical blocks spanned by this partition spec.
-    pub fn len_lbas(&self) -> u64 {
-        self.last_lba - self.first_lba + 1
-    }
-
-    /// Byte offset of partition start for `logical_bs`.
-    pub fn start_bytes(&self, logical_bs: u64) -> u64 {
-        self.first_lba * logical_bs
-    }
-
-    /// Exact byte length of this partition spec for `logical_bs`.
-    pub fn len_bytes(&self, logical_bs: u64) -> u64 {
-        self.len_lbas() * logical_bs
     }
 }
 
@@ -263,6 +285,7 @@ fn standard_gpt_bounds(dev_len: u64, logical_bs: u64) -> Result<(u64, u64, u64, 
 }
 
 /// Compute `(first_usable_lba, last_usable_lba)` for a standard 128-entry GPT.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn usable_lba_bounds(dev_len: u64, logical_bs: u64) -> Result<(u64, u64)> {
     let (_, _, first, last) = standard_gpt_bounds(dev_len, logical_bs)?;
     Ok((first, last))
@@ -353,30 +376,36 @@ fn build_gpt_header(
     sector
 }
 
-fn encode_partition_entry(spec: &GptPartitionSpec, dst: &mut [u8]) {
+fn encode_partition_entry(part: &GptPartition, dst: &mut [u8]) {
     debug_assert_eq!(dst.len(), GPT_ENTRY_SIZE as usize);
     dst.fill(0);
-    dst[0..16].copy_from_slice(&spec.type_guid);
-    dst[16..32].copy_from_slice(&spec.part_uuid);
-    dst[32..40].copy_from_slice(&spec.first_lba.to_le_bytes());
-    dst[40..48].copy_from_slice(&spec.last_lba.to_le_bytes());
-    dst[48..56].copy_from_slice(&spec.attributes.to_le_bytes());
-    dst[56..128].copy_from_slice(&encode_gpt_name(&spec.name));
+    dst[0..16].copy_from_slice(&part.type_guid);
+    dst[16..32].copy_from_slice(&part.part_uuid);
+    dst[32..40].copy_from_slice(&part.first_lba.to_le_bytes());
+    dst[40..48].copy_from_slice(&part.last_lba.to_le_bytes());
+    dst[48..56].copy_from_slice(&part.attributes.to_le_bytes());
+    dst[56..128].copy_from_slice(&encode_gpt_name(&part.name));
 }
 
 // ---- Reader / Validator --------------------------------------------------
 
-/// Try to read and fully validate one GPT header + partition entry array at
-/// `header_lba`. Returns `Ok(None)` if no valid GPT is present at `header_lba`
-/// (wrong magic, bad header CRC32, bad array CRC32, or malformed bounds).
-/// Genuine OS IO errors are returned as `Err`.
-pub fn read_gpt_at(
+/// Single-pass GPT header presence and parsed table probe result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptProbe {
+    /// True if `"EFI PART"` signature is present at Primary LBA 1.
+    pub primary_sig: bool,
+    /// True if `"EFI PART"` signature is present at Backup last LBA (`!= 1`).
+    pub backup_sig: bool,
+    /// Validated primary (or fallback backup) GPT table, if any.
+    pub table: Option<GptTable>,
+}
+
+fn read_gpt_header_sector(
     file: &File,
     dev_len: u64,
     logical_bs: u64,
     header_lba: u64,
-) -> Result<Option<GptTable>> {
-    validate_logical_bs(logical_bs)?;
+) -> Result<Option<Vec<u8>>> {
     let total_lbas = dev_len / logical_bs;
     if header_lba >= total_lbas {
         return Ok(None);
@@ -395,6 +424,17 @@ pub fn read_gpt_at(
     if hdr[0..8] != GPT_SIGNATURE {
         return Ok(None);
     }
+    Ok(Some(hdr))
+}
+
+fn parse_gpt_from_header(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    header_lba: u64,
+    hdr: &[u8],
+) -> Result<Option<GptTable>> {
+    let total_lbas = dev_len / logical_bs;
 
     let header_size = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
     if header_size < GPT_HEADER_SIZE || u64::from(header_size) > logical_bs {
@@ -491,6 +531,23 @@ pub fn read_gpt_at(
     }))
 }
 
+/// Try to read and fully validate one GPT header + partition entry array at
+/// `header_lba`. Returns `Ok(None)` if no valid GPT is present at `header_lba`
+/// (wrong magic, bad header CRC32, bad array CRC32, or malformed bounds).
+/// Genuine OS IO errors are returned as `Err`.
+pub fn read_gpt_at(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    header_lba: u64,
+) -> Result<Option<GptTable>> {
+    validate_logical_bs(logical_bs)?;
+    let Some(hdr) = read_gpt_header_sector(file, dev_len, logical_bs, header_lba)? else {
+        return Ok(None);
+    };
+    parse_gpt_from_header(file, dev_len, logical_bs, header_lba, &hdr)
+}
+
 /// Read and validate the UEFI GPT from `file`, validating signature
 /// (`"EFI PART"`), header CRC32, and partition-entry array CRC32.
 ///
@@ -519,6 +576,62 @@ pub fn read_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<Option<Gpt
     Ok(None)
 }
 
+/// Single-pass GPT probe: checks Primary (LBA 1) and Backup (last LBA)
+/// `"EFI PART"` signatures and validates Primary (falling back to Backup)
+/// without re-reading either header sector.
+pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe> {
+    if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
+        return Ok(GptProbe {
+            primary_sig: false,
+            backup_sig: false,
+            table: None,
+        });
+    }
+    let total_lbas = dev_len / logical_bs;
+    if total_lbas < 2 {
+        return Ok(GptProbe {
+            primary_sig: false,
+            backup_sig: false,
+            table: None,
+        });
+    }
+
+    let primary_hdr = read_gpt_header_sector(file, dev_len, logical_bs, 1)?;
+    let primary_sig = primary_hdr.is_some();
+    let mut table = if total_lbas >= 6
+        && let Some(ref hdr) = primary_hdr
+    {
+        parse_gpt_from_header(file, dev_len, logical_bs, 1, hdr)?
+    } else {
+        None
+    };
+
+    let backup_lba = total_lbas - 1;
+    let backup_hdr = if backup_lba != 1 {
+        read_gpt_header_sector(file, dev_len, logical_bs, backup_lba)?
+    } else {
+        None
+    };
+    let backup_sig = backup_hdr.is_some();
+    if table.is_none()
+        && total_lbas >= 6
+        && let Some(ref hdr) = backup_hdr
+    {
+        table = parse_gpt_from_header(file, dev_len, logical_bs, backup_lba, hdr)?;
+        if table.is_some() {
+            log::warn!(
+                "primary GPT at LBA 1 missing or invalid; using valid backup GPT at LBA {backup_lba}"
+            );
+        }
+    }
+
+    Ok(GptProbe {
+        primary_sig,
+        backup_sig,
+        table,
+    })
+}
+
 // ---- Writer --------------------------------------------------------------
 
 /// Write a complete UEFI-compliant Protective MBR (LBA 0), Primary GPT
@@ -528,46 +641,46 @@ pub fn write_gpt_layout(
     dev_len: u64,
     logical_bs: u64,
     disk_guid: [u8; 16],
-    partitions: &[GptPartitionSpec],
+    partitions: &[GptPartition],
 ) -> Result<GptTable> {
     let (total_lbas, array_lbas, first_usable_lba, last_usable_lba) =
         standard_gpt_bounds(dev_len, logical_bs)?;
 
     let mut seen_nums = BTreeSet::new();
     let mut intervals: Vec<(u64, u64, u32)> = Vec::with_capacity(partitions.len());
-    for spec in partitions {
+    for part in partitions {
         ensure!(
-            spec.part_num >= 1 && spec.part_num <= GPT_ENTRY_COUNT,
+            part.part_num >= 1 && part.part_num <= GPT_ENTRY_COUNT,
             "partition number {} out of range 1..={GPT_ENTRY_COUNT}",
-            spec.part_num
+            part.part_num
         );
         ensure!(
-            seen_nums.insert(spec.part_num),
+            seen_nums.insert(part.part_num),
             "duplicate partition number {}",
-            spec.part_num
+            part.part_num
         );
         ensure!(
-            spec.type_guid != [0u8; 16],
+            part.type_guid != [0u8; 16],
             "partition {} has all-zero type GUID",
-            spec.part_num
+            part.part_num
         );
         ensure!(
-            spec.first_lba <= spec.last_lba,
+            part.first_lba <= part.last_lba,
             "partition {} has inverted LBA range {}..={}",
-            spec.part_num,
-            spec.first_lba,
-            spec.last_lba
+            part.part_num,
+            part.first_lba,
+            part.last_lba
         );
         ensure!(
-            spec.first_lba >= first_usable_lba && spec.last_lba <= last_usable_lba,
+            part.first_lba >= first_usable_lba && part.last_lba <= last_usable_lba,
             "partition {} LBA range {}..={} outside usable bounds {}..={}",
-            spec.part_num,
-            spec.first_lba,
-            spec.last_lba,
+            part.part_num,
+            part.first_lba,
+            part.last_lba,
             first_usable_lba,
             last_usable_lba
         );
-        intervals.push((spec.first_lba, spec.last_lba, spec.part_num));
+        intervals.push((part.first_lba, part.last_lba, part.part_num));
     }
     intervals.sort_unstable_by_key(|&(s, _, _)| s);
     for pair in intervals.windows(2) {
@@ -582,9 +695,9 @@ pub fn write_gpt_layout(
     let array_bytes = (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) as usize;
     let mut entries_buf = vec![0u8; array_bytes];
     let esz = GPT_ENTRY_SIZE as usize;
-    for spec in partitions {
-        let slot = (spec.part_num - 1) as usize;
-        encode_partition_entry(spec, &mut entries_buf[slot * esz..(slot + 1) * esz]);
+    for part in partitions {
+        let slot = (part.part_num - 1) as usize;
+        encode_partition_entry(part, &mut entries_buf[slot * esz..(slot + 1) * esz]);
     }
     let entries_crc = crc32_ieee(&entries_buf);
 
@@ -628,17 +741,10 @@ pub fn write_gpt_layout(
 
     let mut out_parts: Vec<GptPartition> = partitions
         .iter()
-        .map(|s| {
-            let name = decode_gpt_name(&encode_gpt_name(&s.name));
-            GptPartition {
-                part_num: s.part_num,
-                type_guid: s.type_guid,
-                part_uuid: s.part_uuid,
-                first_lba: s.first_lba,
-                last_lba: s.last_lba,
-                attributes: s.attributes,
-                name,
-            }
+        .cloned()
+        .map(|mut p| {
+            p.name = decode_gpt_name(&encode_gpt_name(&p.name));
+            p
         })
         .collect();
     out_parts.sort_by_key(|p| p.part_num);
@@ -672,7 +778,7 @@ pub fn plan_member_gpt(
     part1_label: &str,
     pool_name: &str,
     meta_bytes: u64,
-) -> Result<Vec<GptPartitionSpec>> {
+) -> Result<Vec<GptPartition>> {
     let (_, _, first_usable_lba, last_usable_lba) = standard_gpt_bounds(dev_len, logical_bs)?;
     ensure!(
         meta_bytes > 0 && meta_bytes.is_multiple_of(GPT_ALIGN_4KIB),
@@ -705,7 +811,7 @@ pub fn plan_member_gpt(
     };
 
     Ok(vec![
-        GptPartitionSpec {
+        GptPartition {
             part_num: 1,
             type_guid: p1_type,
             part_uuid: generate_gpt_uuid()?,
@@ -714,7 +820,7 @@ pub fn plan_member_gpt(
             attributes: 0,
             name: part1_label.to_string(),
         },
-        GptPartitionSpec {
+        GptPartition {
             part_num: 2,
             type_guid: FERRAID_META_TYPE_GUID_BYTES,
             part_uuid: generate_gpt_uuid()?,
@@ -742,7 +848,7 @@ pub fn plan_append_meta_partition(
     existing: &GptTable,
     meta_bytes: u64,
     pool_name: &str,
-) -> Result<Vec<GptPartitionSpec>> {
+) -> Result<Vec<GptPartition>> {
     validate_logical_bs(existing.logical_bs)?;
     ensure!(
         meta_bytes > 0 && meta_bytes.is_multiple_of(GPT_ALIGN_4KIB),
@@ -752,25 +858,14 @@ pub fn plan_append_meta_partition(
         existing
             .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
             .is_empty(),
-        "disk already contains a ferraid metadata partition ({}); refusing to append another",
-        ferraid_core::meta_region::FERRAID_META_TYPE_GUID
+        "disk already contains a ferraid metadata partition ({FERRAID_META_TYPE_GUID}); refusing to append another"
     );
 
     let mut used_nums: BTreeSet<u32> = BTreeSet::new();
-    let mut specs: Vec<GptPartitionSpec> = Vec::with_capacity(existing.partitions.len() + 1);
     let mut max_last_lba: Option<u64> = None;
     for p in &existing.partitions {
         used_nums.insert(p.part_num);
         max_last_lba = Some(max_last_lba.map_or(p.last_lba, |m| m.max(p.last_lba)));
-        specs.push(GptPartitionSpec {
-            part_num: p.part_num,
-            type_guid: p.type_guid,
-            part_uuid: p.part_uuid,
-            first_lba: p.first_lba,
-            last_lba: p.last_lba,
-            attributes: p.attributes,
-            name: p.name.clone(),
-        });
     }
 
     let next_part_num = (1..=GPT_ENTRY_COUNT)
@@ -824,7 +919,9 @@ pub fn plan_append_meta_partition(
         existing.last_usable_lba
     );
 
-    specs.push(GptPartitionSpec {
+    let mut parts = Vec::with_capacity(existing.partitions.len() + 1);
+    parts.extend_from_slice(&existing.partitions);
+    parts.push(GptPartition {
         part_num: next_part_num,
         type_guid: FERRAID_META_TYPE_GUID_BYTES,
         part_uuid: generate_gpt_uuid()?,
@@ -833,12 +930,9 @@ pub fn plan_append_meta_partition(
         attributes: 0,
         name: format!("ferraid-meta-{pool_name}"),
     });
-    specs.sort_by_key(|s| s.part_num);
-    Ok(specs)
+    parts.sort_by_key(|p| p.part_num);
+    Ok(parts)
 }
-
-/// Default tail metadata size re-exported for callers planning `MetadataMode::Gpt` pools.
-pub const DEFAULT_MEMBER_META_TAIL_BYTES: u64 = MEMBER_META_TAIL_BYTES;
 
 // ---- Kernel partition table reread ---------------------------------------
 
@@ -857,7 +951,7 @@ pub fn reread_partition_table(file: &File) -> Result<()> {
     Ok(())
 }
 
-// ---- Shared block-device / sysfs / GPT probe helpers ---------------------
+// ---- Shared GPT probe helpers --------------------------------------------
 
 /// Read a UEFI GPT table using `logical_bs`, with a 4096 B fallback for
 /// regular `.img` files whose `backing_geometry` defaults to 512 B.
@@ -879,119 +973,12 @@ pub fn try_read_gpt_any_lbs(
     None
 }
 
-/// Parse a Linux sysfs `major:minor` device number string (e.g. `"8:0"`).
-pub fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
-    let (maj, min) = s.trim().split_once(':')?;
-    Some((maj.parse().ok()?, min.parse().ok()?))
-}
-
-/// True if `path` is a Linux kernel block partition node (has
-/// `/sys/dev/block/<maj>:<min>/partition`).
-pub fn is_block_partition(path: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !md.file_type().is_block_device() {
-        return false;
-    }
-    let rdev = md.rdev();
-    let maj = libc::major(rdev);
-    let min = libc::minor(rdev);
-    PathBuf::from(format!("/sys/dev/block/{maj}:{min}/partition")).exists()
-}
-
-/// If `/sys/dev/block/<maj>:<min>` is a partition node, return its parent
-/// whole-disk `(major, minor)`.
-pub fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
-    let sys_node = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
-    if !sys_node.join("partition").exists() {
-        return None;
-    }
-    let real_sys = std::fs::canonicalize(&sys_node).unwrap_or(sys_node);
-    let raw = std::fs::read_to_string(real_sys.parent()?.join("dev")).ok()?;
-    parse_sysfs_dev_num(&raw)
-}
-
-/// Collect sorted, deduplicated `/dev/disk/by-id/*` basenames resolving to
-/// `path`'s `(major, minor)` (empty for non-block devices).
-pub fn collect_hw_ids(path: &Path) -> Vec<String> {
-    let Ok(md) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if !md.file_type().is_block_device() {
-        return Vec::new();
-    }
-    let target_rdev = md.rdev();
-    let Ok(entries) = std::fs::read_dir(DEFAULT_SCAN_DIR) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(canon) = std::fs::canonicalize(entry.path())
-            && let Ok(m) = std::fs::metadata(&canon)
-            && m.file_type().is_block_device()
-            && m.rdev() == target_rdev
-        {
-            ids.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-/// Best-effort lookup of `(part_uuid, gpt_type_guid, gpt_disk_guid)` for a
-/// Linux kernel block partition node by reading its parent whole disk's GPT.
-pub fn lookup_kernel_partition_gpt(
-    maj: u32,
-    min: u32,
-    parent: (u32, u32),
-) -> Option<(String, String, String)> {
-    let part_num: u32 = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let uevent =
-        std::fs::read_to_string(format!("/sys/dev/block/{}:{}/uevent", parent.0, parent.1)).ok()?;
-    let devname = uevent
-        .lines()
-        .find_map(|l| l.strip_prefix("DEVNAME="))?
-        .trim();
-    let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
-    let pgeo = backing_geometry(&parent_file).ok()?;
-    let plbs = 1u64 << pgeo.logical_bs_shift;
-    let gpt = read_gpt(&parent_file, pgeo.size_bytes, plbs).ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((
-        part.part_uuid_str(),
-        part.type_guid_str(),
-        gpt.disk_guid_str(),
-    ))
-}
-
-/// Convenience wrapper around [`lookup_kernel_partition_gpt`] starting from a
-/// device path. Returns `(part_uuid, gpt_type_guid, gpt_disk_guid)`.
-pub fn lookup_kernel_partition_gpt_by_path(path: &Path) -> Option<(String, String, String)> {
-    let md = std::fs::metadata(path).ok()?;
-    if !md.file_type().is_block_device() {
-        return None;
-    }
-    let rdev = md.rdev();
-    let maj = libc::major(rdev);
-    let min = libc::minor(rdev);
-    let parent = resolve_parent_dev_num(maj, min)?;
-    lookup_kernel_partition_gpt(maj, min, parent)
-}
-
 // ---- Tests ---------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::meta_region::{
-        FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID, MetaGeometry, MetaParams, parse_gpt_guid,
-    };
+    use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1056,6 +1043,21 @@ mod tests {
             parse_gpt_guid(FERRAID_META_TYPE_GUID),
             Some(FERRAID_META_TYPE_GUID_BYTES)
         );
+        assert_eq!(
+            format_gpt_guid(&FERRAID_PARITY_TYPE_GUID_BYTES),
+            FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase()
+        );
+        assert_eq!(
+            format_gpt_guid(&FERRAID_META_TYPE_GUID_BYTES),
+            FERRAID_META_TYPE_GUID.to_ascii_lowercase()
+        );
+        // RFC 4122 v4 (nibble 4 in group 3) and variant 1 (0x80 in clock_seq_hi).
+        assert_eq!(FERRAID_PARITY_TYPE_GUID_BYTES[7] >> 4, 4);
+        assert_eq!(FERRAID_PARITY_TYPE_GUID_BYTES[8] >> 6, 2);
+        assert_eq!(FERRAID_META_TYPE_GUID_BYTES[7] >> 4, 4);
+        assert_eq!(FERRAID_META_TYPE_GUID_BYTES[8] >> 6, 2);
+        assert_eq!(parse_gpt_guid("not-a-guid"), None);
+        assert_eq!(parse_gpt_guid("666572726169-4470-8000-706172697479"), None);
     }
 
     #[test]
@@ -1243,10 +1245,8 @@ mod tests {
             assert!(pp2.last_lba <= last_usable);
 
             // Both data and parity Partition 2 satisfy MetaGeometry constructors.
-            let dg =
-                MetaGeometry::dedicated_data_partition(dp2.len_bytes(lbs), MetaParams::default())
-                    .unwrap();
-            let pg = MetaGeometry::dedicated_partition(
+            let dg = MetaGeometry::for_data(dp2.len_bytes(lbs), MetaParams::default()).unwrap();
+            let pg = MetaGeometry::for_parity(
                 pp2.len_bytes(lbs),
                 pp1.len_bytes(lbs),
                 1 << 30,
@@ -1255,7 +1255,6 @@ mod tests {
             .unwrap();
             assert_eq!(dg, pg);
             assert_eq!(pg.meta_len(), MEMBER_META_TAIL_BYTES);
-            assert_eq!(pg.usable(), 0);
         }
     }
 
@@ -1268,7 +1267,7 @@ mod tests {
             let orig_p1_uuid = generate_gpt_uuid().unwrap();
             let p1_first_lba = GPT_ALIGN_1MIB / lbs;
             let p1_last_lba = (40u64 << 20) / lbs - 1; // leaves > 23 MiB at GPT tail
-            let orig_specs = vec![GptPartitionSpec {
+            let orig_specs = vec![GptPartition {
                 part_num: 1,
                 type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
                 part_uuid: orig_p1_uuid,
@@ -1370,7 +1369,7 @@ mod tests {
         let tmp = TmpFile::new("overlap", dev_len);
         let dg = generate_gpt_uuid().unwrap();
         let specs = vec![
-            GptPartitionSpec {
+            GptPartition {
                 part_num: 1,
                 type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
                 part_uuid: generate_gpt_uuid().unwrap(),
@@ -1379,7 +1378,7 @@ mod tests {
                 attributes: 0,
                 name: "p1".into(),
             },
-            GptPartitionSpec {
+            GptPartition {
                 part_num: 2,
                 type_guid: FERRAID_META_TYPE_GUID_BYTES,
                 part_uuid: generate_gpt_uuid().unwrap(),
@@ -1402,7 +1401,7 @@ mod tests {
 
         for &lbs in &[512u64, 4096u64] {
             let dev_len = 64 << 20;
-            let cases: Vec<(&str, Vec<GptPartitionSpec>)> = vec![
+            let cases: Vec<(&str, Vec<GptPartition>)> = vec![
                 (
                     "data",
                     plan_member_gpt(

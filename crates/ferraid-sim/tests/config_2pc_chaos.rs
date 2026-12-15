@@ -8,8 +8,8 @@
 //!    `P ∈ {1, 2, 3}` dedicated-partition parity `SimDev`s + `SimHostStore`
 //!    (including vanish-`p0` + survivor commit + `p0` return).
 //! 3. OS-snapshot rollback (`SimHostStore::snapshot` / `restore`) at `S` vs
-//!    `S+1`/`S+3`, colliding equal-`seqno` edits (`trust_host_config` false &
-//!    true), and cross-`seqno` lineage forks (single-step, multi-step within
+//!    `S+1`/`S+3`, colliding equal-`seqno` edits (disk-authoritative), and
+//!    cross-`seqno` lineage forks (single-step, multi-step within
 //!    8-entry ring, beyond 8-entry window, member vs host).
 //! 4. `P=1` missing-parity degraded boot from `SimHostStore` (both steady-state
 //!    and Phase-2 vanished-parity tentative roll-forward).
@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigEnvelope, ConfigMirror, ConfigStoreError,
+    AssembleReport, CommitPhase, ConfigEnvelope, ConfigMirror, ConfigStoreError, NoHost,
     canonical_meta_hash, read_best, read_both_slots, write_slot_with_phase,
 };
 use ferraid_core::format::svp::PAGE_SIZE;
@@ -31,9 +31,7 @@ use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, Hash128, MAX_LINEAGE_ENTRIES,
     MemberMeta, MemberRole, MemberState, MetadataMode, ParityScheme,
 };
-use ferraid_core::meta_region::{
-    ANCHOR_FLAG_DEDICATED_PARTITION, META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor,
-};
+use ferraid_core::meta_region::{META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{
     FaultAction, HostFaultAction, HostOpKind, OpKind, SimDev, SimExecutor, SimHostStore, substream,
@@ -58,7 +56,7 @@ fn sim_params() -> MetaParams {
 }
 
 fn part2_geom() -> MetaGeometry {
-    MetaGeometry::dedicated_partition(PART2_LEN, USABLE_LEN, REGION, sim_params())
+    MetaGeometry::for_parity(PART2_LEN, USABLE_LEN, REGION, sim_params())
         .expect("valid sim dedicated partition")
 }
 
@@ -203,10 +201,9 @@ fn assemble_host(
     disks: Vec<(SimDev, MetaGeometry)>,
     host: SimHostStore,
     expect_guid: Guid,
-    trust_host: bool,
 ) -> Result<(ConfigMirror<SimDev, SimHostStore>, AssembleReport), ConfigStoreError> {
     drive(ex, async move {
-        ConfigMirror::assemble_with_host(disks, host, Some(&expect_guid), trust_host).await
+        ConfigMirror::assemble(disks, Some(host), Some(&expect_guid)).await
     })
 }
 
@@ -215,10 +212,9 @@ fn read_agree_host(
     disks: Vec<(SimDev, MetaGeometry)>,
     host: SimHostStore,
     expect_guid: Guid,
-    trust_host: bool,
 ) -> Result<ConfigMirror<SimDev, SimHostStore>, ConfigStoreError> {
     drive(ex, async move {
-        ConfigMirror::read_agree_with_host(disks, host, Some(&expect_guid), trust_host).await
+        ConfigMirror::read_agree(disks, Some(host), Some(&expect_guid)).await
     })
 }
 
@@ -228,7 +224,7 @@ fn read_agree_disks(
     expect_guid: Guid,
 ) -> Result<ConfigMirror<SimDev>, ConfigStoreError> {
     drive(ex, async move {
-        ConfigMirror::read_agree(disks, Some(&expect_guid)).await
+        ConfigMirror::read_agree(disks, None::<NoHost>, Some(&expect_guid)).await
     })
 }
 
@@ -249,7 +245,7 @@ fn matrix_row_01_clean_steady_state() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
     let m_rc = Rc::new(mirror);
@@ -266,7 +262,7 @@ fn matrix_row_01_clean_steady_state() {
         arm_disk_write_trap(d);
     }
     let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
             .expect("clean steady assemble must issue zero writes");
     for d in &p_devs {
         assert_eq!(d.fault_fires().fatal_eio, 0);
@@ -301,7 +297,7 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -349,7 +345,7 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
 
     // All members of meta_1 (p0 & p1) are present and none reached Committed(2).
     let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
             .expect("Row 2 discard must succeed");
     assert_eq!(report.adopted_seqno, 1);
     assert!(report.tentative_discarded);
@@ -385,7 +381,7 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -423,7 +419,6 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
         pairs(&p_devs[1..2]),
         host.clone(),
         array_guid,
-        false,
     )
     .expect("survivors assemble");
     assert_eq!(surv.seqno(), 1);
@@ -439,7 +434,7 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
     // p0 returns holding Tentative(2, "branch-A") + Committed(1)!
     // Row 3: Committed(2, "branch-B") strictly outranks Tentative(2, "branch-A")!
     let (rejoined, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
             .expect("Row 3 MUST NOT return Diverged");
     assert_eq!(report.adopted_seqno, 2);
     assert_eq!(rejoined.current().array_name, "branch-B");
@@ -475,7 +470,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -527,7 +522,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
 
     // Assemble adopts Committed(2) and promotes p1 + host.
     let (assembled, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
             .expect("Row 4 assemble");
     assert_eq!(report.adopted_seqno, 2);
     assert_eq!(report.repropagated, vec![1]);
@@ -553,7 +548,7 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -597,7 +592,7 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     drop(assembled);
 
     // Now p0 returns holding Committed(2, "p2-vanish"): all replicas agree cleanly!
-    let (rejoined, rep2) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+    let (rejoined, rep2) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
         .expect("returning p0 agrees cleanly");
     assert_eq!(rep2.adopted_seqno, 2);
     assert!(rep2.repropagated.is_empty());
@@ -620,7 +615,7 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -646,7 +641,6 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
         pairs(&p_devs[0..1]),
         host.clone(),
         array_guid,
-        false,
     )
     .expect("Row 6 roll-forward");
     assert_eq!(report.adopted_seqno, 2);
@@ -655,7 +649,7 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
     drop(assembled);
 
     // Later p1 returns holding Committed(1): rolls forward cleanly to Committed(2)!
-    let (rejoined, rep2) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+    let (rejoined, rep2) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
         .expect("p1 returns and rolls forward");
     assert_eq!(rep2.adopted_seqno, 2);
     assert_eq!(rep2.repropagated, vec![1]);
@@ -676,7 +670,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
     let snap_s1 = host.snapshot();
@@ -694,7 +688,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     assert_eq!(host.durable_committed().unwrap().seqno, 1);
 
     let (assembled, rep) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).expect("Row 7 S+1");
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid).expect("Row 7 S+1");
     assert_eq!(rep.adopted_seqno, 2);
     assert!(rep.repropagated.is_empty());
     assert!(rep.host_repropagated);
@@ -716,7 +710,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     assert_eq!(host.durable_committed().unwrap().seqno, 1);
 
     let (assembled, rep) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).expect("Row 7 S+4");
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid).expect("Row 7 S+4");
     assert_eq!(rep.adopted_seqno, 5);
     assert!(rep.host_repropagated);
     assert_eq!(assembled.current().array_name, "v5");
@@ -724,8 +718,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
 }
 
 /// Row 8: Equal-seqno MemberDisk vs divergent HostReplica (OS rollback +
-/// colliding edit). Default: MemberDisk wins & overwrites HostReplica.
-/// With `trust_host_config = true`: HostReplica wins & overwrites MemberDisks.
+/// colliding edit). MemberDisk always wins & overwrites HostReplica.
 #[test]
 fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     let seed = 0x2001_0008;
@@ -737,7 +730,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
     let snap_s1 = host.snapshot();
@@ -755,7 +748,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     // without parity disks attached (e.g. degraded host-only edit after snapshot restore).
     host.restore(&snap_s1);
     let (host_only, _) =
-        assemble_host(&mut ex, Vec::new(), host.clone(), array_guid, false).unwrap();
+        assemble_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap();
     let h_rc = Rc::new(host_only);
     let h_ref = h_rc.clone();
     drive(&mut ex, async move {
@@ -763,11 +756,10 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     })
     .unwrap();
     drop(h_rc);
-    let diverged_host_snap = host.snapshot();
 
-    // Case A: default (trust_host_config = false) -> MemberDisk wins!
-    let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
-        .expect("Row 8 default: MemberDisk wins");
+    // MemberDisk always wins & overwrites divergent HostReplica!
+    let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
+        .expect("Row 8: MemberDisk wins");
     assert_eq!(rep.adopted_seqno, 2);
     assert!(rep.repropagated.is_empty());
     assert!(rep.host_repropagated);
@@ -776,16 +768,6 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
         host.durable_committed().unwrap().meta.array_name,
         "disk-truth"
     );
-    drop(assembled);
-
-    // Case B: explicit trust_host_config = true -> HostReplica wins & overwrites disks!
-    host.restore(&diverged_host_snap);
-    let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, true)
-        .expect("Row 8 --trust-host-config: HostReplica wins");
-    assert_eq!(rep.adopted_seqno, 2);
-    assert_eq!(rep.repropagated, vec![0, 1]);
-    assert!(!rep.host_repropagated);
-    assert_eq!(assembled.current().array_name, "host-edit");
     for d in &p_devs {
         let best = drive(&mut ex, {
             let dev = d.clone();
@@ -794,7 +776,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(best.meta.array_name, "host-edit");
+        assert_eq!(best.meta.array_name, "disk-truth");
     }
 }
 
@@ -811,7 +793,7 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
 
     drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .unwrap();
 
@@ -836,7 +818,7 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
     for d in &p_devs {
         arm_disk_write_trap(d);
     }
-    let res = read_agree_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false);
+    let res = read_agree_host(&mut ex, pairs(&p_devs), host.clone(), array_guid);
     assert!(
         matches!(res, Err(ConfigStoreError::Diverged { seqno: 2 })),
         "expected Diverged {{ seqno: 2 }}, got {:?}",
@@ -869,7 +851,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         let host = SimHostStore::new(substream(seed, "host-a"));
         drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta.clone()),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta.clone()),
         )
         .unwrap();
 
@@ -946,7 +928,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         let host = SimHostStore::new(substream(seed ^ 1, "host-b"));
         drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta.clone()),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta.clone()),
         )
         .unwrap();
         let snap_s1 = host.snapshot();
@@ -962,7 +944,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         // Host rolls back to S=1 and independently advances 2_H -> 3_H.
         host.restore(&snap_s1);
         let mh =
-            Rc::new(read_agree_host(&mut ex, Vec::new(), host.clone(), array_guid, false).unwrap());
+            Rc::new(read_agree_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap());
         for name in ["2H", "3H"] {
             let r = mh.clone();
             drive(&mut ex, async move {
@@ -973,7 +955,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         drop(mh);
 
         // Older MemberDisk(2M) vs newer forked HostReplica(3H) MUST return LineageDiverged!
-        let res = read_agree_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false);
+        let res = read_agree_host(&mut ex, pairs(&p_devs), host.clone(), array_guid);
         assert!(
             matches!(
                 res,
@@ -998,7 +980,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         drop(md);
 
         let (assembled, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                 .expect("newer MemberDisk must override older forked HostReplica");
         assert_eq!(rep.adopted_seqno, 4);
         assert!(rep.host_repropagated);
@@ -1012,7 +994,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         let host = SimHostStore::new(substream(seed ^ 2, "host-c"));
         let mut m = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
         )
         .unwrap();
         // Drop p1 at seqno 1, advance p0 + host by 11 commits (to seqno 12; lineage holds 4..=11).
@@ -1029,7 +1011,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         assert_eq!(m_rc.current().lineage[0].seqno, 4);
         drop(m_rc);
 
-        let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host, array_guid, false)
+        let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host, array_guid)
             .expect("stale disk older than 8-entry window rolls forward cleanly");
         assert_eq!(rep.adopted_seqno, 12);
         assert_eq!(rep.repropagated, vec![1]);
@@ -1051,7 +1033,7 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format P=1");
     let m_rc = Rc::new(mirror);
@@ -1062,7 +1044,7 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
     .unwrap();
 
     // Sole parity disk p0 dies completely; boot from HostReplica alone!
-    let (degraded, rep) = assemble_host(&mut ex, Vec::new(), host.clone(), array_guid, false)
+    let (degraded, rep) = assemble_host(&mut ex, Vec::new(), host.clone(), array_guid)
         .expect("Row 11: P=1 degraded boot from SimHostStore");
     assert_eq!(rep.adopted_seqno, 2);
     assert_eq!(degraded.current().array_name, "p1-live-v2");
@@ -1088,7 +1070,7 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
     assert_eq!(host.durable_committed().unwrap().seqno, 2);
     assert_eq!(host.durable_tentative().unwrap().seqno, 3);
 
-    let (degraded, rep) = assemble_host(&mut ex, Vec::new(), host.clone(), array_guid, false)
+    let (degraded, rep) = assemble_host(&mut ex, Vec::new(), host.clone(), array_guid)
         .expect("Row 11+5: host rolls Tentative(3) forward when sole parity p0 is absent");
     assert_eq!(rep.adopted_seqno, 3);
     assert!(rep.tentative_rolled_forward);
@@ -1122,7 +1104,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let m = Rc::new(
                 drive(
                     &mut ex,
-                    ConfigMirror::format_with_host(pairs(&p_devs), host, init_meta.clone()),
+                    ConfigMirror::format(pairs(&p_devs), Some(host), init_meta.clone()),
                 )
                 .unwrap(),
             );
@@ -1146,7 +1128,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let m = Rc::new(
                 drive(
                     &mut ex,
-                    ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), init_meta.clone()),
+                    ConfigMirror::format(pairs(&p_devs), Some(host.clone()), init_meta.clone()),
                 )
                 .unwrap(),
             );
@@ -1170,7 +1152,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 
             // Scenario A: Full-set reboot must adopt cleanly (either seqno 1 or 2).
             let (assembled, rep) =
-                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                     .unwrap_or_else(|e| {
                         panic!("P={n_parity} cut={cut}: full assemble failed: {e}")
                     });
@@ -1227,7 +1209,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let m = Rc::new(
                 drive(
                     &mut ex,
-                    ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), init_meta.clone()),
+                    ConfigMirror::format(pairs(&p_devs), Some(host.clone()), init_meta.clone()),
                 )
                 .unwrap(),
             );
@@ -1255,7 +1237,6 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
                 pairs(&p_devs[1..]),
                 host.clone(),
                 array_guid,
-                false,
             )
             .unwrap_or_else(|e| {
                 panic!("P={n_parity} vanish cut={cut}: survivor assemble failed: {e}")
@@ -1273,7 +1254,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 
             // p0 returns! Reassembling ALL replicas MUST succeed cleanly!
             let (rejoined, rep) =
-                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                     .unwrap_or_else(|e| {
                         panic!("P={n_parity} vanish cut={cut}: returning p0 hit error: {e}")
                     });
@@ -1301,7 +1282,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
 
     drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .unwrap();
 
@@ -1310,7 +1291,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
     bad_env.envelope_hash.0[0] ^= 0xFF;
     host.set_durable_committed(Some(bad_env));
 
-    let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+    let (assembled, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
         .expect("corrupt host envelope_hash must fall back to parity disks");
     assert_eq!(rep.adopted_seqno, 1);
     assert!(rep.host_repropagated);
@@ -1322,7 +1303,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
     bad_env.meta.array_name = "hand-mangled".into();
     host.set_durable_committed(Some(bad_env));
 
-    let (_, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+    let (_, rep) = assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
         .expect("tampered host meta must fall back to parity disks and repair");
     assert!(rep.host_repropagated);
     assert_eq!(
@@ -1336,9 +1317,9 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
     let oa_guid = oa_meta.array_guid;
     drive(
         &mut ex,
-        ConfigMirror::format_with_host(
+        ConfigMirror::format(
             Vec::<(SimDev, MetaGeometry)>::new(),
-            oa_host.clone(),
+            Some(oa_host.clone()),
             oa_meta,
         ),
     )
@@ -1346,7 +1327,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_parity_disks() {
     let mut bad_oa = oa_host.durable_committed().unwrap();
     bad_oa.blob_hash.0[3] ^= 0x01;
     oa_host.set_durable_committed(Some(bad_oa));
-    let res = read_agree_host(&mut ex, Vec::new(), oa_host, oa_guid, false);
+    let res = read_agree_host(&mut ex, Vec::new(), oa_host, oa_guid);
     assert!(matches!(res, Err(ConfigStoreError::NoValidConfig)));
 }
 
@@ -1369,7 +1350,7 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), init_meta.clone()),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), init_meta.clone()),
         )
         .unwrap();
 
@@ -1442,7 +1423,7 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
                     host.clear_faults();
 
                     let (reassembled, _) =
-                        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                             .unwrap_or_else(|e| {
                                 panic!("seed {seed} round {round}: post-fault assemble failed: {e}")
                             });
@@ -1487,7 +1468,7 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
                     }
 
                     let (reassembled, _) =
-                        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+                        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                             .unwrap_or_else(|e| {
                                 panic!("seed {seed} round {round}: post-cut assemble failed: {e}")
                             });
@@ -1534,8 +1515,8 @@ fn zero_byte_diff_proof_gpt_and_external() {
 
     // --- Part A: MetadataMode::Gpt ---
     // Partition 1 payloads [d0_p1, d1_p1, p0_p1, p1_p1] MUST experience ZERO
-    // modified bytes across Anchor v2 write, format_with_host, 10 2PC updates,
-    // mid-update crash sweeps, and assemble_with_host on Partition 2s!
+    // modified bytes across Anchor write, format, 10 2PC updates,
+    // mid-update crash sweeps, and assemble on Partition 2s!
     {
         let d0_payload = make_populated_disk("gpt-d0-part1", USABLE_LEN, &mut ex);
         let d1_payload = make_populated_disk("gpt-d1-part1", USABLE_LEN, &mut ex);
@@ -1557,7 +1538,7 @@ fn zero_byte_diff_proof_gpt_and_external() {
         let array_guid = meta.array_guid;
         let g = part2_geom();
 
-        // Stamp symmetric v2 dedicated-partition anchors on Partition 2 of ALL 4 members.
+        // Stamp symmetric dedicated-partition anchors on Partition 2 of ALL 4 members.
         let part2s = vec![
             d0_meta.clone(),
             d1_meta.clone(),
@@ -1569,18 +1550,16 @@ fn zero_byte_diff_proof_gpt_and_external() {
             let disk_guid = meta.members[idx].guid;
             let role = meta.members[idx].role;
             drive(&mut ex, async move {
-                g.write_anchor_v2(&dev, array_guid, disk_guid, role).await
+                g.write_anchor(&dev, array_guid, disk_guid, role).await
             })
-            .expect("write Anchor v2");
+            .expect("write Anchor");
             let probed = drive(&mut ex, {
                 let d = mdev.clone();
                 async move { probe_anchor(&d).await }
             })
             .unwrap()
-            .expect("probe Anchor v2");
+            .expect("probe Anchor");
             assert_eq!(probed.format_version, META_FORMAT_VERSION);
-            assert_eq!(probed.layout_flags, ANCHOR_FLAG_DEDICATED_PARTITION);
-            assert!(probed.is_dedicated_partition());
             assert_eq!(probed.role, role);
             assert_eq!(probed.config_slot_bytes, SLOT_BYTES);
             assert_eq!(probed.meta_len, PART2_LEN);
@@ -1590,7 +1569,7 @@ fn zero_byte_diff_proof_gpt_and_external() {
         let mirror = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format_with_host(pairs(&part2s), host.clone(), meta),
+                ConfigMirror::format(pairs(&part2s), Some(host.clone()), meta),
             )
             .unwrap(),
         );
@@ -1620,7 +1599,7 @@ fn zero_byte_diff_proof_gpt_and_external() {
         host.power_cut();
 
         let (assembled, _) =
-            assemble_host(&mut ex, pairs(&part2s), host.clone(), array_guid, false).unwrap();
+            assemble_host(&mut ex, pairs(&part2s), host.clone(), array_guid).unwrap();
         assert!(assembled.seqno() >= 11);
 
         // ZERO modified bytes on ALL 4 Partition 1 payload windows!
@@ -1677,9 +1656,9 @@ fn zero_byte_diff_proof_gpt_and_external() {
         let mirror = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format_with_host(
+                ConfigMirror::format(
                     Vec::<(SimDev, MetaGeometry)>::new(),
-                    host.clone(),
+                    Some(host.clone()),
                     meta,
                 ),
             )
@@ -1708,7 +1687,7 @@ fn zero_byte_diff_proof_gpt_and_external() {
         host.power_cut();
 
         let (assembled, rep) =
-            assemble_host(&mut ex, Vec::new(), host.clone(), array_guid, false).unwrap();
+            assemble_host(&mut ex, Vec::new(), host.clone(), array_guid).unwrap();
         assert!(assembled.seqno() == 11 || assembled.seqno() == 12);
         assert!(host.durable_tentative().is_none());
         assert_eq!(host.durable_committed().unwrap().seqno, rep.adopted_seqno);
@@ -1784,7 +1763,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
     )
     .expect("format P=3");
     let h1 = mirror.committed_hash();
@@ -1913,7 +1892,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     // Full reload with ALL disks (`p0` at Committed(2), `p1` at Committed(1)+Tentative(2),
     // `p2` & `host` at Committed(4)) MUST succeed with ZERO `LineageDiverged`!
     let (reloaded, report) =
-        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+        assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
             .expect("full reload after Phase-2 partial failure + dropped-disk retries");
     assert_eq!(report.adopted_seqno, 4);
     assert_eq!(report.repropagated, vec![0, 1]);
@@ -1929,7 +1908,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
 /// - Subtest A: First disk (`p0`) fails Phase-2 `write_at`; `p1` & `host` commit;
 ///   drop `p0`, update, full reload.
 /// - Subtest B: `p0` fails Phase-2 `flush()` AFTER `write_at(0)` already landed
-///   `Committed(2)` while `p1` fails Phase-2 `write_at(0)` (disk-only `NoHostStore`);
+///   `Committed(2)` while `p1` fails Phase-2 `write_at(0)` (disk-only `None::<NoHost>`);
 ///   dropping `p0` + updating `p1` + full reload succeeds both with and without `power_cut()`.
 /// - Subtest C: `host.commit()` fails in Phase 2 after parity disks committed;
 ///   RAM advances to 2 so next update preserves v2 and full reload never diverges.
@@ -1951,7 +1930,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         let mirror = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
         )
         .unwrap();
 
@@ -1992,7 +1971,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         drop(m_rc);
 
         let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                 .expect("full reload after p0 Phase-2 fail");
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(rep.repropagated, vec![0]);
@@ -2011,7 +1990,11 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let meta = gpt_doc(seed, 1, 1);
         let array_guid = meta.array_guid;
 
-        let mirror = drive(&mut ex, ConfigMirror::format(pairs(&p_devs), meta)).unwrap();
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format(pairs(&p_devs), None::<NoHost>, meta),
+        )
+        .unwrap();
 
         // Phase 1 issues 1 flush per disk; fail `p0`'s 2nd flush (Phase 2) AFTER `write_at(0)`!
         p_devs[0].push_fault(OpKind::Flush, FaultAction::DelaySteps(0));
@@ -2055,7 +2038,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         // or dropped back to Committed(1) (power cut), BOTH are in seqno 3's lineage!
         let (reloaded, rep) = drive(&mut ex, {
             let disks = pairs(&p_devs);
-            async move { ConfigMirror::assemble(disks, Some(&array_guid)).await }
+            async move { ConfigMirror::assemble(disks, None::<NoHost>, Some(&array_guid)).await }
         })
         .expect("full reload after flush-after-write Phase-2 failure");
         assert_eq!(rep.adopted_seqno, 3);
@@ -2075,7 +2058,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         let mirror = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
         )
         .unwrap();
 
@@ -2117,7 +2100,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         drop(m_rc);
 
         let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false)
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid)
                 .expect("full reload after host.commit() Phase-2 fail");
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(rep.repropagated, vec![0]);
@@ -2140,7 +2123,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         let mirror = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
         )
         .unwrap();
 
@@ -2183,7 +2166,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         drop(m_rc);
 
         let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).unwrap();
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid).unwrap();
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(reloaded.current().array_name, "clean-after-all-fail");
     }
@@ -2199,7 +2182,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         let mirror = drive(
             &mut ex,
-            ConfigMirror::format_with_host(pairs(&p_devs), host.clone(), meta),
+            ConfigMirror::format(pairs(&p_devs), Some(host.clone()), meta),
         )
         .unwrap();
 
@@ -2241,7 +2224,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         drop(m_rc);
 
         let (reloaded, rep) =
-            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid, false).unwrap();
+            assemble_host(&mut ex, pairs(&p_devs), host.clone(), array_guid).unwrap();
         assert_eq!(rep.adopted_seqno, 3);
         assert_eq!(rep.repropagated, vec![1]);
         assert_eq!(reloaded.current().array_name, "after-mixed-drop");

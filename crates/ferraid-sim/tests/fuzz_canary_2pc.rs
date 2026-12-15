@@ -29,7 +29,7 @@ const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
 fn part2_geom() -> MetaGeometry {
-    MetaGeometry::dedicated_partition(
+    MetaGeometry::for_parity(
         PART2_LEN,
         USABLE_LEN,
         REGION,
@@ -115,7 +115,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
 
     let mirror = drive(
         &mut ex,
-        ConfigMirror::format_with_host(pairs_all(&p_devs), host.clone(), meta),
+        ConfigMirror::format(pairs_all(&p_devs), Some(host.clone()), meta),
     )
     .expect("format");
 
@@ -138,7 +138,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
         let surv_disks = pairs_all(&p_devs[1..]);
         let h = host.clone();
         drive(&mut ex, async move {
-            ConfigMirror::assemble_with_host(surv_disks, h, Some(&array_guid), false).await
+            ConfigMirror::assemble(surv_disks, Some(h), Some(&array_guid)).await
         })
         .expect("survivors assemble cleanly")
     };
@@ -155,7 +155,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Committed(2, "branch-B") -> `ConfigStoreError::Diverged { seqno: 2 }`!
     let all_disks = pairs_all(&p_devs);
     match drive(&mut ex, async move {
-        ConfigMirror::assemble_with_host(all_disks, host, Some(&array_guid), false).await
+        ConfigMirror::assemble(all_disks, Some(host), Some(&array_guid)).await
     }) {
         Ok(_) => Ok(()),
         Err(ConfigStoreError::Diverged { seqno }) => Err(seqno),

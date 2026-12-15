@@ -48,43 +48,47 @@ framework) lives in [docs/](docs/README.md).
 ### Requirements
 
 Running ferraid requires **Linux 6.0+** with the `ublk_drv` kernel module.
-Development works from macOS or Linux: the core logic builds and tests
-natively on any host, and everything kernel-facing runs inside a
-[Lima](https://lima-vm.io/) VM driven by [`just`](https://github.com/casey/just).
+Development works on Linux (with Nix + KVM for ephemeral nested-VM conformance
+testing) driven by [`just`](https://github.com/casey/just).
 
-**macOS:**
+### Development shell (Nix)
 
-```sh
-brew install lima just
-```
-
-**Linux (Debian/Ubuntu):**
+Enter a reproducible development environment from the repository root with:
 
 ```sh
-curl -fsSL https://lima-vm.io/install | bash   # Lima
-cargo install just                              # just
+nix-shell
 ```
 
-### Set up the dev VM
+[`shell.nix`](shell.nix) provides:
+
+- **Rust toolchain**: `rustc`, `cargo`, `clippy`, `rustfmt`, `rust-analyzer`, and `RUST_SRC_PATH`.
+- **Linux / bindgen wiring**: `liburing`, `linuxHeaders`, `glibc.dev`, `clang`, `pkg-config`, `LIBCLANG_PATH`, and `BINDGEN_EXTRA_CLANG_ARGS` for Linux UAPI bindings.
+- **Task & coverage tooling**: `just`, `python3`, `cargo-llvm-cov`, and version-matched `llvm-cov` / `llvm-profdata` (`rustc.llvmPackages.llvm`, exported as `LLVM_COV` and `LLVM_PROFDATA`).
+
+### Ephemeral NixOS conformance VM
+
+Root conformance tests (`ferraid-test`) run inside an ephemeral NixOS QEMU VM
+(`nix/vm.nix`) backed by `/dev/kvm` with `ublk_drv`, `dm-flakey`, `dm-dust`,
+`xfsprogs`, `e2fsprogs`, and `dmsetup` preloaded:
 
 ```sh
-just vm-start    # boots Ubuntu 24.04, installs Rust + build tools + ublk_drv
-just vm-shell    # drop into a shell in the VM
+just conformance          # build locally & run conformance tests in ephemeral NixOS VM
+just conformance-faults   # run device-mapper fault conformance tests (dm_*)
+just vm-shell             # boot an interactive root shell in an ephemeral NixOS VM
 ```
 
-The VM mounts your home directory read-write, so edits on the host are
-immediately visible inside. `just vm-stop` / `just vm-delete` manage its
-lifecycle. To verify ublk works: `sudo modprobe ublk_drv && ls /dev/ublk-control`.
+The VM mounts the repository read-write at the same path and discards its disk
+image on exit.
 
 ### Build
 
 ```sh
 cargo build                  # host: core + simulator crates only
-just build                   # VM: the whole workspace, incl. the daemon
+just build                   # whole workspace, incl. the daemon
 just build --release
 ```
 
-The daemon binary is `target/debug/ferraidd` (inside the VM).
+The daemon binary is `target/debug/ferraidd`.
 
 ## Using ferraid
 
@@ -327,7 +331,9 @@ These are real, current limitations — the full list with reasoning is in
   triggers a full parity resync — there is no incremental grow/shrink yet.
 - Discard/TRIM through vdevs is not supported.
 
-## Running the tests
+## Development and testing guide
+
+### Running the tests
 
 Three tiers, from seconds to nightly. The complete inventory and a
 copy-pasteable validation walkthrough live in
@@ -336,13 +342,41 @@ copy-pasteable validation walkthrough live in
 | Command | Where | What |
 |---|---|---|
 | `cargo test` / `just host-test` | any host, seconds | The whole correctness surface under deterministic simulation: unit + property tests, crash-point sweeps, degraded/rebuild/scrub suites, fuzz smoke |
-| `just test` | VM | `cargo test --workspace` (host tests + daemon crates) |
-| `just ci` | VM | fmt + build + test + `clippy -D warnings` |
+| `just test` | Linux host | `cargo test --workspace` (host simulation + daemon crates) |
+| `just ci` | Linux host | fmt + workspace build + test + `clippy --workspace -- -D warnings` |
 | `just conformance` | VM, root | Real filesystems on real ublk devices: mkfs/mount/workload, restart recovery, eject, kill -9 crash recovery, degraded + rebuild, scrub consistency |
 | `just conformance-faults` | VM, root, **nightly** | Device-mapper fault injection (dm-flakey EIO storms, bad-sector tests) |
 | `just fuzz` / `just soak` | host, **nightly** | Deterministic fault-injection fuzzing: random arrays through crash/corrupt/fail-rebuild campaigns with full audits (~200 seeds/s) |
 | `just fuzz-repro <seed>` | host | Bit-identical replay of a failing fuzz seed |
 | `just fuzz-canary` | host | Prove the fuzzer catches a deliberately-introduced write hole |
+
+### Code coverage
+
+Coverage recipes enter [`shell.nix`](shell.nix) automatically so `cargo-llvm-cov`,
+`llvm-cov`, and `llvm-profdata` match the Nix `rustc` LLVM version:
+
+```sh
+just coverage                              # fast host summary (cargo llvm-cov --workspace --summary-only)
+just coverage -p ferraid-core              # host coverage for a single crate
+just coverage --html                       # host HTML report via cargo-llvm-cov
+just coverage-full                         # merged Host + Nested-VM (ublk/dm) coverage report
+just coverage-full --html target/cov-html  # merged Host + Nested-VM HTML report
+```
+
+- `just coverage` runs `nix/run-coverage.sh --host-only`, forwarding extra
+  arguments to `cargo llvm-cov`.
+- `just coverage-full` runs `nix/run-coverage.sh` from your host shell (outside
+  `nix-shell`, so Nix `stdenv` variables do not interfere with `nix-build`/QEMU):
+  it builds an instrumented workspace and `ferraid` binary in `target/cov-target`,
+  runs `cargo test --workspace` on the host, runs every `ferraid-test`
+  conformance binary (`--ignored --test-threads=1`) inside the ephemeral NixOS VM
+  against real kernel `ublk`/`dm` devices, merges the host and VM `.profraw` files
+  with `llvm-profdata`, and prints an `llvm-cov report` across the five
+  production crates (`ferraid-core`, `ferraid-proto`, `ferraid-datapath`,
+  `ferraid-control`, `ferraid-cli`).
+- Pass `--keep` (`just coverage-full --keep`) to preserve `target/cov-target` and
+  `target/cov-data` (including `host.profdata`, `vm.profdata`, and
+  `combined.profdata`); otherwise they are removed on exit.
 
 ## Contributing
 
@@ -370,9 +404,9 @@ House rules (enforced by review and, mostly, by the test suite):
 ```
 ferraid/
 ├── Cargo.toml          # workspace (default-members = core + sim → host `cargo test`)
-├── justfile            # build/test/fuzz recipes (host + Lima VM tiers)
+├── justfile            # build/test/fuzz recipes (host + ephemeral NixOS VM)
 ├── docs/               # engineering docs — source of truth
-├── lima/ferraid.yaml   # dev VM definition
+├── nix/                # ephemeral NixOS nested VM (vm.nix, run-vm.sh, run-conformance.sh)
 └── crates/
     ├── ferraid-common/ # pure core: parity, intent log, array engine
     ├── ferraid-sim/    # deterministic simulator + fault-injection fuzzer

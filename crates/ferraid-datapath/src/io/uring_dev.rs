@@ -124,49 +124,48 @@ impl UringReactor {
     /// drain all CQEs (waking op futures). Returns true if the doorbell
     /// fired (and consumes that flag).
     pub fn submit_and_drain(&self) -> Result<bool> {
-        {
-            let mut inner = self.inner.borrow_mut();
-            submit_and_wait_retry_eintr(&inner.ring, 1).context("submit_and_wait")?;
-            let cqes: Vec<(u64, i32)> = inner
-                .ring
-                .completion()
-                .map(|c| (c.user_data(), c.result()))
-                .collect();
-            for (user_data, res) in cqes {
-                if user_data == CANCEL_USER_DATA {
+        let mut inner = self.inner.borrow_mut();
+        let ReactorInner {
+            ring,
+            ops,
+            free,
+            doorbell_fired,
+        } = &mut *inner;
+        submit_and_wait_retry_eintr(ring, 1).context("submit_and_wait")?;
+        for cqe in ring.completion() {
+            let user_data = cqe.user_data();
+            let res = cqe.result();
+            if user_data == CANCEL_USER_DATA {
+                continue;
+            }
+            if user_data == DOORBELL_USER_DATA {
+                if res == 8 || res == -libc::EINTR {
+                    *doorbell_fired = true;
                     continue;
                 }
-                if user_data == DOORBELL_USER_DATA {
-                    if res == 8 || res == -libc::EINTR {
-                        inner.doorbell_fired = true;
-                        continue;
+                anyhow::bail!("doorbell read failed: {res}");
+            }
+            let slot = user_data as usize;
+            match ops[slot].take() {
+                Some(OpSlot::Submitted(waker)) => {
+                    ops[slot] = Some(OpSlot::Done(res));
+                    if let Some(w) = waker {
+                        w.wake();
                     }
-                    anyhow::bail!("doorbell read failed: {res}");
                 }
-                let slot = user_data as usize;
-                match inner.ops[slot].take() {
-                    Some(OpSlot::Submitted(waker)) => {
-                        inner.ops[slot] = Some(OpSlot::Done(res));
-                        if let Some(w) = waker {
-                            w.wake();
-                        }
-                    }
-                    Some(OpSlot::Orphaned) => {
-                        inner.ops[slot] = None;
-                        inner.free.push(slot);
-                    }
-                    other => panic!("cqe for unexpected slot state: {}", other.is_some()),
+                Some(OpSlot::Orphaned) => {
+                    ops[slot] = None;
+                    free.push(slot);
                 }
+                other => panic!("cqe for unexpected slot state: {}", other.is_some()),
             }
         }
-        let mut inner = self.inner.borrow_mut();
-        Ok(std::mem::take(&mut inner.doorbell_fired))
+        Ok(std::mem::take(doorbell_fired))
     }
 
     /// True if any op is in flight or completed-but-unclaimed.
     pub fn has_inflight(&self) -> bool {
-        let inner = self.inner.borrow();
-        inner.ops.iter().filter(|s| s.is_some()).count() > 0
+        self.inner.borrow().ops.iter().any(Option::is_some)
     }
 
     /// Cancel every in-flight op on the ring and drain all CQEs until the ring
@@ -176,22 +175,23 @@ impl UringReactor {
     pub fn cancel_and_drain(&self) {
         let mut inner = self.inner.borrow_mut();
         let mut to_cancel = Vec::new();
-        let mut to_free = Vec::new();
-        for (slot, entry) in inner.ops.iter_mut().enumerate() {
-            match entry {
-                Some(OpSlot::Submitted(_)) => {
-                    *entry = Some(OpSlot::Orphaned);
-                    to_cancel.push(slot);
+        {
+            let ReactorInner { ops, free, .. } = &mut *inner;
+            for (slot, entry) in ops.iter_mut().enumerate() {
+                match entry {
+                    Some(OpSlot::Submitted(_)) => {
+                        *entry = Some(OpSlot::Orphaned);
+                        to_cancel.push(slot);
+                    }
+                    Some(OpSlot::Done(_)) => {
+                        *entry = None;
+                        free.push(slot);
+                    }
+                    Some(OpSlot::Orphaned) => to_cancel.push(slot),
+                    None => {}
                 }
-                Some(OpSlot::Done(_)) => {
-                    *entry = None;
-                    to_free.push(slot);
-                }
-                Some(OpSlot::Orphaned) => to_cancel.push(slot),
-                None => {}
             }
         }
-        inner.free.extend(to_free);
         for slot in to_cancel {
             let sqe = opcode::AsyncCancel::new(slot as u64)
                 .build()
@@ -200,24 +200,23 @@ impl UringReactor {
                 log::warn!("failed to push AsyncCancel for slot {slot}: {e}");
             }
         }
-        while inner.ops.iter().any(|s| s.is_some()) {
-            if let Err(e) = submit_and_wait_retry_eintr(&inner.ring, 1) {
+        let ReactorInner {
+            ring, ops, free, ..
+        } = &mut *inner;
+        while ops.iter().any(Option::is_some) {
+            if let Err(e) = submit_and_wait_retry_eintr(ring, 1) {
                 log::error!("cancel_and_drain submit_and_wait failed: {e}");
                 break;
             }
-            let cqes: Vec<(u64, i32)> = inner
-                .ring
-                .completion()
-                .map(|c| (c.user_data(), c.result()))
-                .collect();
-            for (user_data, _res) in cqes {
+            for cqe in ring.completion() {
+                let user_data = cqe.user_data();
                 if user_data == DOORBELL_USER_DATA || user_data == CANCEL_USER_DATA {
                     continue;
                 }
                 let slot = user_data as usize;
-                if slot < inner.ops.len() {
-                    inner.ops[slot] = None;
-                    inner.free.push(slot);
+                if slot < ops.len() {
+                    ops[slot] = None;
+                    free.push(slot);
                 }
             }
         }
@@ -276,10 +275,12 @@ impl Drop for OpFuture {
         let mut inner = self.reactor.inner.borrow_mut();
         match inner.ops[self.slot].take() {
             // CQE already arrived: reclaim now.
-            Some(OpSlot::Done(_)) | None => {
+            Some(OpSlot::Done(_)) => {
                 inner.ops[self.slot] = None;
                 inner.free.push(self.slot);
             }
+            // Already reclaimed by `cancel_and_drain` before this future dropped.
+            None => {}
             // Still in flight: the CQE handler frees the slot later. The
             // caller has violated the buffer contract unless this is
             // shutdown-after-quiescence.
@@ -309,27 +310,14 @@ impl UringDev {
     /// (512-truncated) or BLKGETSIZE64; alignment 512 for files, logical block
     /// size for block devices.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
-        Self::open_with_lock(path, reactor, true)
-    }
-
-    /// Open `path` read-write WITHOUT acquiring `flock`. Used ONLY for
-    /// self-replace (`reattach` / replacing a failed member onto its own
-    /// already-opened device) where this very process already owns the
-    /// exclusive lock on the old fd; the caller re-acquires `flock` once the
-    /// old fd is swapped out and dropped.
-    pub fn open_unlocked(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
-        Self::open_with_lock(path, reactor, false)
-    }
-
-    fn open_with_lock(path: &std::path::Path, reactor: UringReactor, lock: bool) -> Result<Self> {
-        let (file, len, io_align) = Self::open_backing(path, lock)?;
+        let (file, len, io_align) = Self::open_backing(path, true)?;
         Ok(Self::from_opened(file, len, io_align, reactor))
     }
 
     /// Blocking half of [`Self::open`]: open `path`, optionally take a
     /// non-blocking exclusive `flock`, and query backing geometry (`ioctl`/stat).
-    /// Returns `Send` values so live disk replacement can run this on
-    /// `OffloadPool` without stalling the coordinator event loop.
+    /// Returns `Send` values so live disk replacement can offload this via
+    /// `smol::unblock` without stalling the coordinator event loop.
     pub fn open_backing(path: &std::path::Path, lock: bool) -> Result<(File, u64, u32)> {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -339,7 +327,7 @@ impl UringDev {
         if lock {
             flock_exclusive(&file, path)?;
         }
-        let geo = crate::ublk::passthrough::backing_geometry(&file)?;
+        let geo = crate::io::backing_geometry(&file)?;
         Ok((file, geo.size_bytes, 1u32 << geo.logical_bs_shift))
     }
 
@@ -470,5 +458,214 @@ impl BlockDev for UringDev {
             })
             .await;
         map_res(res, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    fn drive<T: 'static>(reactor: &UringReactor, fut: impl Future<Output = T> + 'static) -> T {
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let out = Rc::new(RefCell::new(None));
+        let out_c = Rc::clone(&out);
+        exe.spawn(async move {
+            *out_c.borrow_mut() = Some(fut.await);
+        })
+        .detach();
+        loop {
+            while exe.try_tick() {}
+            if let Some(val) = out.borrow_mut().take() {
+                return val;
+            }
+            assert!(
+                reactor.has_inflight(),
+                "reactor stalled with no in-flight IO"
+            );
+            reactor.submit_and_drain().unwrap();
+        }
+    }
+
+    fn new_unset_eventfd() -> OwnedFd {
+        // Safety: fresh blocking eventfd, checked >= 0 before wrapping.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(
+            raw >= 0,
+            "eventfd failed: {}",
+            std::io::Error::last_os_error()
+        );
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+
+    #[test]
+    fn cancel_and_drain_handles_all_slot_states_and_allows_reactor_reuse() {
+        let reactor = UringReactor::new(16).unwrap();
+        let efd = new_unset_eventfd();
+        let efd_raw = efd.as_raw_fd();
+
+        // Keep futures inside an inner scope so they drop after cancel_and_drain
+        // (matching coordinator teardown) before we reuse the reactor.
+        {
+            // 1. OpSlot::Done: submit a fast Nop and pump the ring without polling the future.
+            let done_fut = reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud));
+            let done_slot = done_fut.slot;
+            assert!(!reactor.submit_and_drain().unwrap());
+            assert!(matches!(
+                reactor.inner.borrow().ops[done_slot],
+                Some(OpSlot::Done(0))
+            ));
+
+            // 2. OpSlot::Orphaned: submit a pending PollAdd on the unset eventfd, push
+            //    it to the kernel, then drop the future mid-flight.
+            let orphan_fut = reactor.submit_op(|ud| {
+                opcode::PollAdd::new(types::Fd(efd_raw), libc::POLLIN as u32)
+                    .build()
+                    .user_data(ud)
+            });
+            let orphan_slot = orphan_fut.slot;
+            submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+            drop(orphan_fut);
+            assert!(matches!(
+                reactor.inner.borrow().ops[orphan_slot],
+                Some(OpSlot::Orphaned)
+            ));
+
+            // 3. OpSlot::Submitted: submit a pending PollAdd, poll once to park a
+            //    waker, and submit it to the kernel so it remains in flight.
+            let mut submitted_fut = Box::pin(reactor.submit_op(|ud| {
+                opcode::PollAdd::new(types::Fd(efd_raw), libc::POLLIN as u32)
+                    .build()
+                    .user_data(ud)
+            }));
+            let submitted_slot = submitted_fut.slot;
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                submitted_fut.as_mut().poll(&mut cx),
+                Poll::Pending
+            ));
+            submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+            assert!(matches!(
+                reactor.inner.borrow().ops[submitted_slot],
+                Some(OpSlot::Submitted(Some(_)))
+            ));
+
+            assert!(reactor.has_inflight());
+            reactor.cancel_and_drain();
+
+            assert!(!reactor.has_inflight());
+            let inner = reactor.inner.borrow();
+            assert!(inner.ops.iter().all(Option::is_none));
+            drop(inner);
+            drop(done_fut);
+            drop(submitted_fut);
+        }
+        drop(efd);
+
+        // Verify free-list was reclaimed cleanly with no duplicate slots.
+        {
+            let inner = reactor.inner.borrow();
+            let mut free = inner.free.clone();
+            free.sort_unstable();
+            assert_eq!(free, vec![0, 1, 2]);
+        }
+
+        // Reuse the same reactor for a real UringDev write/flush/read roundtrip
+        // plus concurrent reads across the reclaimed slots.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(16384).unwrap();
+        let dev = UringDev::open(tmp.path(), reactor.clone()).unwrap();
+
+        let dev_io = dev.clone();
+        drive(&reactor, async move {
+            let mut wbuf = AlignedBuf::new(4096);
+            for (i, b) in wbuf.as_mut_slice().iter_mut().enumerate() {
+                *b = ((i * 7 + 13) & 0xFF) as u8;
+            }
+            dev_io.write_at(4096, &wbuf).await.unwrap();
+            dev_io.flush().await.unwrap();
+
+            let mut rbuf1 = AlignedBuf::new(4096);
+            let mut rbuf2 = AlignedBuf::new(4096);
+            let (r1, r2) = smol::future::zip(
+                dev_io.read_at(4096, &mut rbuf1),
+                dev_io.read_at(0, &mut rbuf2),
+            )
+            .await;
+            r1.unwrap();
+            r2.unwrap();
+            assert_eq!(rbuf1.as_slice(), wbuf.as_slice());
+            assert!(rbuf2.as_slice().iter().all(|&b| b == 0));
+        });
+    }
+
+    #[test]
+    fn map_res_maps_errors_and_short_io() {
+        assert_eq!(
+            map_res(-libc::EAGAIN, 4096),
+            Err(DevError::Io {
+                errno: libc::EAGAIN,
+                transient: true,
+            })
+        );
+        assert_eq!(
+            map_res(-libc::EINTR, 4096),
+            Err(DevError::Io {
+                errno: libc::EINTR,
+                transient: true,
+            })
+        );
+        assert_eq!(
+            map_res(-libc::EIO, 4096),
+            Err(DevError::Io {
+                errno: libc::EIO,
+                transient: false,
+            })
+        );
+        assert_eq!(
+            map_res(0, 4096),
+            Err(DevError::Io {
+                errno: libc::EIO,
+                transient: false,
+            })
+        );
+        assert_eq!(
+            map_res(512, 4096),
+            Err(DevError::Io {
+                errno: libc::EIO,
+                transient: false,
+            })
+        );
+        assert_eq!(map_res(4096, 4096), Ok(()));
+        assert_eq!(map_res(0, 0), Ok(()));
+    }
+
+    #[test]
+    fn check_rejects_unaligned_and_out_of_bounds_ranges() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(8192).unwrap();
+        let reactor = UringReactor::new(8).unwrap();
+        let dev = UringDev::open(tmp.path(), reactor).unwrap();
+        assert_eq!(dev.io_align(), 512);
+        assert_eq!(dev.len_bytes(), 8192);
+
+        // Valid aligned in-bounds ranges.
+        assert_eq!(dev.check(0, 512), Ok(()));
+        assert_eq!(dev.check(4096, 4096), Ok(()));
+
+        // Unaligned offset.
+        assert_eq!(dev.check(1, 512), Err(DevError::InvalidRange));
+        assert_eq!(dev.check(511, 512), Err(DevError::InvalidRange));
+
+        // Unaligned length or zero length.
+        assert_eq!(dev.check(0, 0), Err(DevError::InvalidRange));
+        assert_eq!(dev.check(0, 1), Err(DevError::InvalidRange));
+        assert_eq!(dev.check(0, 513), Err(DevError::InvalidRange));
+
+        // Out of bounds / arithmetic overflow.
+        assert_eq!(dev.check(8192, 512), Err(DevError::InvalidRange));
+        assert_eq!(dev.check(4096, 4608), Err(DevError::InvalidRange));
+        assert_eq!(dev.check(u64::MAX - 511, 1024), Err(DevError::InvalidRange));
     }
 }

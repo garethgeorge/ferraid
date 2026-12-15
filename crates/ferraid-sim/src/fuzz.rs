@@ -388,7 +388,7 @@ impl Geometry {
         let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
         let part2 = self.meta_part_bytes();
         let req_intent = device_len_required(self.intent_region_count(pcover));
-        let g = MetaGeometry::dedicated_partition(part2, usable, self.region, self.meta_params())
+        let g = MetaGeometry::for_parity(part2, usable, self.region, self.meta_params())
             .expect("sim parity meta geometry fits");
         assert!(
             g.intent_window_len() >= req_intent,
@@ -404,9 +404,8 @@ impl Geometry {
             .len_bytes()
             .checked_sub(part2)
             .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
-        let _geom =
-            MetaGeometry::dedicated_partition(part2, payload_len, self.region, self.meta_params())
-                .map_err(|e| format!("meta geometry: {e}"))?;
+        let _geom = MetaGeometry::for_parity(part2, payload_len, self.region, self.meta_params())
+            .map_err(|e| format!("meta geometry: {e}"))?;
         WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
     }
 
@@ -416,9 +415,8 @@ impl Geometry {
             .len_bytes()
             .checked_sub(part2)
             .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
-        let geom =
-            MetaGeometry::dedicated_partition(part2, payload_len, self.region, self.meta_params())
-                .map_err(|e| format!("meta geometry: {e}"))?;
+        let geom = MetaGeometry::for_parity(part2, payload_len, self.region, self.meta_params())
+            .map_err(|e| format!("meta geometry: {e}"))?;
         WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
             .map_err(|e| format!("intent window: {e}"))
     }
@@ -6114,13 +6112,8 @@ fn topo_add_data_disk(
             let part2 = h.geo.meta_part_bytes();
             let fits = pdev.len_bytes().checked_sub(part2).is_some_and(|usable| {
                 usable >= new_pcover
-                    && MetaGeometry::dedicated_partition(
-                        part2,
-                        usable,
-                        h.geo.region,
-                        h.geo.meta_params(),
-                    )
-                    .is_ok()
+                    && MetaGeometry::for_parity(part2, usable, h.geo.region, h.geo.meta_params())
+                        .is_ok()
             });
             if !fits {
                 *pdev = SimDev::with_atomic_unit(

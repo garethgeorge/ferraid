@@ -90,8 +90,7 @@ pub fn pcover(data_lens: &[u64], granule: u64) -> u64 {
 pub fn parity_dev_len(pcover: u64, region: u64) -> u64 {
     let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
     assert!(
-        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, usable, region, small_meta())
-            .is_ok(),
+        MetaGeometry::for_parity(SMALL_META_PART_BYTES, usable, region, small_meta()).is_ok(),
         "sim parity pcover={pcover} region={region} exceeds SMALL_META_PART_BYTES"
     );
     usable + SMALL_META_PART_BYTES
@@ -103,9 +102,8 @@ pub fn parity_member(dev: &SimDev, region: u64) -> Result<Wdev, String> {
         .len_bytes()
         .checked_sub(SMALL_META_PART_BYTES)
         .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
-    let _geom =
-        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, payload_len, region, small_meta())
-            .map_err(|e| format!("meta geometry: {e}"))?;
+    let _geom = MetaGeometry::for_parity(SMALL_META_PART_BYTES, payload_len, region, small_meta())
+        .map_err(|e| format!("meta geometry: {e}"))?;
     WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
 }
 
@@ -115,9 +113,8 @@ pub fn parity_intent_window(dev: &SimDev, region: u64) -> Result<Wdev, String> {
         .len_bytes()
         .checked_sub(SMALL_META_PART_BYTES)
         .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
-    let geom =
-        MetaGeometry::dedicated_partition(SMALL_META_PART_BYTES, payload_len, region, small_meta())
-            .map_err(|e| format!("meta geometry: {e}"))?;
+    let geom = MetaGeometry::for_parity(SMALL_META_PART_BYTES, payload_len, region, small_meta())
+        .map_err(|e| format!("meta geometry: {e}"))?;
     WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
         .map_err(|e| format!("intent window: {e}"))
 }

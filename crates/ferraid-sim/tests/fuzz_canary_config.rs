@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, NoHost};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
     ParityScheme,
@@ -98,7 +98,7 @@ fn inject_fault(dev: &SimDev, rng: &mut ChaCha8Rng) {
 fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "config-canary");
     let n_disks = 3 + next_usize(&mut rng, 3); // 3..=5 disks
-    let geom = MetaGeometry::dedicated_data_partition(
+    let geom = MetaGeometry::for_data(
         DEV_LEN,
         MetaParams {
             config_slot_bytes: CFG_SLOT_BYTES,
@@ -116,7 +116,8 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     let meta = initial_meta(n_disks, geom);
     let array_guid = meta.array_guid;
     let mut mirror =
-        block_on(ConfigMirror::format(all_disks.clone(), meta)).expect("format succeeds");
+        block_on(ConfigMirror::format(all_disks.clone(), None::<NoHost>, meta))
+            .expect("format succeeds");
     let mut active: Vec<usize> = (0..n_disks).collect();
     let mut edit_id = 1u64;
 
@@ -172,7 +173,11 @@ fn run_seed(seed: u64) -> Result<(), u64> {
                     dev.power_cut();
                 }
             }
-            match block_on(ConfigMirror::assemble(all_disks.clone(), Some(&array_guid))) {
+            match block_on(ConfigMirror::assemble(
+                all_disks.clone(),
+                None::<NoHost>,
+                Some(&array_guid),
+            )) {
                 Ok((reopened, _report)) => {
                     mirror = reopened;
                     active = (0..n_disks).collect();
@@ -186,7 +191,11 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     for (dev, _) in &all_disks {
         dev.clear_faults();
     }
-    match block_on(ConfigMirror::assemble(all_disks, Some(&array_guid))) {
+    match block_on(ConfigMirror::assemble(
+        all_disks,
+        None::<NoHost>,
+        Some(&array_guid),
+    )) {
         Ok(_) => Ok(()),
         Err(ConfigStoreError::Diverged { seqno }) => Err(seqno),
         Err(other) => panic!("unexpected final assemble error on seed {seed:#x}: {other}"),

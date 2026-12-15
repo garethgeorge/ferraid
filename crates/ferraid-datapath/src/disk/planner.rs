@@ -20,16 +20,17 @@ use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use ferraid_core::meta::{Guid, MemberRole, MetadataMode, ParityScheme};
+use ferraid_core::meta::{Guid, MemberRole, MetadataMode};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
 };
 use sha2::{Digest, Sha256};
 
+use crate::disk::device::{rdev_major_minor, read_sysfs_holders};
 use crate::disk::mountinfo;
 use crate::disk::pool_lock::validate_safe_name;
 use crate::disk::preflight::{ForeignSignature, probe_foreign_signatures};
-use crate::ublk::passthrough::backing_geometry;
+use crate::io::backing_geometry;
 
 /// Read-only probe snapshot of a single target device, contributing both to
 /// [`compute_target_fingerprint`] and to [`PlanImpact`] derivation.
@@ -71,8 +72,8 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
     let ft = md.file_type();
     let is_block = ft.is_block_device();
     let canonical_key = if is_block {
-        let rdev = md.rdev();
-        format!("blk:{}:{}", libc::major(rdev), libc::minor(rdev))
+        let (maj, min) = rdev_major_minor(md.rdev());
+        format!("blk:{maj}:{min}")
     } else {
         format!("file:{}:{}", md.dev(), md.ino())
     };
@@ -91,10 +92,8 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         if let Ok(sigs) = probe_foreign_signatures(&file, len_bytes, logical_bs) {
             for sig in sigs {
                 match &sig {
-                    ForeignSignature::Filesystem(fs) => {
-                        if fs_kind.is_none() {
-                            fs_kind = Some(format!("{:?}", fs.kind).to_ascii_lowercase());
-                        }
+                    ForeignSignature::Filesystem(fs) if fs_kind.is_none() => {
+                        fs_kind = Some(format!("{:?}", fs.kind).to_ascii_lowercase());
                     }
                     ForeignSignature::FerraidAnchor { .. } => {
                         has_ferraid_anchor = true;
@@ -124,17 +123,8 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
     };
 
     let holders = if is_block {
-        let rdev = md.rdev();
-        let maj = libc::major(rdev);
-        let min = libc::minor(rdev);
-        let mut h = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(format!("/sys/dev/block/{maj}:{min}/holders")) {
-            for entry in rd.flatten() {
-                h.push(entry.file_name().to_string_lossy().into_owned());
-            }
-            h.sort();
-        }
-        h
+        let (maj, min) = rdev_major_minor(md.rdev());
+        read_sysfs_holders(maj, min)
     } else {
         Vec::new()
     };
@@ -169,7 +159,7 @@ pub fn compute_target_fingerprint(
     sorted.dedup_by(|a, b| a.canonical_key == b.canonical_key && a.exists == b.exists);
 
     let mut hasher = Sha256::new();
-    hasher.update(b"ferraid-plan-fp-v2\0");
+    hasher.update(b"ferraid-plan-fp\0");
     if let Some(g) = pool_guid {
         hasher.update(g.0);
     } else {
@@ -233,6 +223,36 @@ pub struct DerivedPlan {
     pub target_paths: Vec<PathBuf>,
 }
 
+fn collect_device_impacts(
+    device: &str,
+    probed: &ProbedDevice,
+    allow_adopt: bool,
+    impacts: &mut Vec<PlanImpact>,
+    confirm: &mut ConfirmFlags,
+) {
+    if !probed.mounts.is_empty() {
+        impacts.push(PlanImpact::MountedVdev {
+            vdev: device.to_string(),
+            mounts: probed.mounts.clone(),
+        });
+    }
+    if allow_adopt && probed.fs_kind.is_some() {
+        impacts.push(PlanImpact::AdoptsExistingData {
+            device: device.to_string(),
+            fstype: probed.fs_kind.clone(),
+        });
+        confirm.adopt = true;
+    } else if !probed.signatures.is_empty() {
+        for sig in &probed.signatures {
+            impacts.push(PlanImpact::ForeignSignature {
+                device: device.to_string(),
+                signature: sig.clone(),
+            });
+        }
+        confirm.force = true;
+    }
+}
+
 /// Derive impacts, confirmations, and anti-TOCTOU fingerprint for an online
 /// [`PlanAction`] served on `pool.sock`.
 pub fn derive_online_plan(
@@ -242,6 +262,7 @@ pub fn derive_online_plan(
     let mut impacts = Vec::new();
     let mut confirm = ConfirmFlags::default();
     let mut target_paths = Vec::new();
+    let mut probed_devs = Vec::new();
 
     let summary = match action {
         PlanAction::DiskFail { disk } => {
@@ -250,6 +271,7 @@ pub fn derive_online_plan(
                 .as_ref()
                 .ok_or_else(|| format!("unknown member '{disk}'"))?;
             if let Some(p) = rec_path {
+                probed_devs.push(probe_device(p));
                 target_paths.push(p.clone());
             }
             let remaining_ft = ctx
@@ -266,27 +288,14 @@ pub fn derive_online_plan(
                 .as_ref()
                 .ok_or_else(|| format!("unknown member '{disk}'"))?;
             let path = PathBuf::from(new_dev);
-            target_paths.push(path.clone());
             let probed = probe_device(&path);
             impacts.push(PlanImpact::DestroysData {
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),
             });
-            if !probed.mounts.is_empty() {
-                impacts.push(PlanImpact::MountedVdev {
-                    vdev: new_dev.clone(),
-                    mounts: probed.mounts.clone(),
-                });
-            }
-            if !probed.signatures.is_empty() {
-                for sig in &probed.signatures {
-                    impacts.push(PlanImpact::ForeignSignature {
-                        device: new_dev.clone(),
-                        signature: sig.clone(),
-                    });
-                }
-                confirm.force = true;
-            }
+            collect_device_impacts(new_dev, &probed, false, &mut impacts, &mut confirm);
+            probed_devs.push(probed);
+            target_paths.push(path);
             format!(
                 "replace disk '{name}' with '{new_dev}' in pool '{}'",
                 ctx.pool_name
@@ -302,6 +311,7 @@ pub fn derive_online_plan(
                     "member '{name}' has no recorded device path; use `disk replace` with an explicit device"
                 )
             })?;
+            probed_devs.push(probe_device(&path));
             target_paths.push(path.clone());
             impacts.push(PlanImpact::DestroysData {
                 device: path.display().to_string(),
@@ -318,8 +328,8 @@ pub fn derive_online_plan(
         }
     };
 
-    let (_probed, target_fingerprint) =
-        fingerprint_paths(&target_paths, ctx.config_seqno, Some(ctx.pool_guid));
+    let target_fingerprint =
+        compute_target_fingerprint(&probed_devs, ctx.config_seqno, Some(ctx.pool_guid));
 
     Ok(DerivedPlan {
         plan: ActionPlan {
@@ -345,6 +355,7 @@ pub fn derive_offline_plan(
     let mut impacts = Vec::new();
     let mut confirm = ConfirmFlags::default();
     let mut target_paths = Vec::new();
+    let mut probed_devs = Vec::new();
 
     let summary = match action {
         PlanAction::PoolCreate(spec) => {
@@ -352,54 +363,22 @@ pub fn derive_offline_plan(
             let mut max_data_len = 0u64;
             for d in &spec.data {
                 let p = PathBuf::from(d);
-                target_paths.push(p.clone());
                 let probed = probe_device(&p);
                 max_data_len = max_data_len.max(probed.len_bytes);
-                if !probed.mounts.is_empty() {
-                    impacts.push(PlanImpact::MountedVdev {
-                        vdev: d.clone(),
-                        mounts: probed.mounts.clone(),
-                    });
-                }
-                if probed.fs_kind.is_some() {
-                    impacts.push(PlanImpact::AdoptsExistingData {
-                        device: d.clone(),
-                        fstype: probed.fs_kind.clone(),
-                    });
-                    confirm.adopt = true;
-                } else if !probed.signatures.is_empty() {
-                    for sig in &probed.signatures {
-                        impacts.push(PlanImpact::ForeignSignature {
-                            device: d.clone(),
-                            signature: sig.clone(),
-                        });
-                    }
-                    confirm.force = true;
-                }
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                probed_devs.push(probed);
+                target_paths.push(p);
             }
             for par in &spec.parity {
                 let p = PathBuf::from(par);
-                target_paths.push(p.clone());
                 let probed = probe_device(&p);
                 impacts.push(PlanImpact::DestroysData {
                     device: par.clone(),
                     detail: "parity disk contents will be overwritten".into(),
                 });
-                if !probed.mounts.is_empty() {
-                    impacts.push(PlanImpact::MountedVdev {
-                        vdev: par.clone(),
-                        mounts: probed.mounts.clone(),
-                    });
-                }
-                if !probed.signatures.is_empty() {
-                    for sig in &probed.signatures {
-                        impacts.push(PlanImpact::ForeignSignature {
-                            device: par.clone(),
-                            signature: sig.clone(),
-                        });
-                    }
-                    confirm.force = true;
-                }
+                collect_device_impacts(par, &probed, false, &mut impacts, &mut confirm);
+                probed_devs.push(probed);
+                target_paths.push(p);
             }
             if max_data_len > 0 {
                 impacts.push(PlanImpact::FullParityResync {
@@ -437,38 +416,19 @@ pub fn derive_offline_plan(
             format!("rename stopped pool '{pool}' -> '{new_name}'")
         }
         PlanAction::PoolRecover { pool } => format!("recover config mirror for pool '{pool}'"),
-        PlanAction::DiskAdd {
-            pool,
-            devices,
-            zeroed_slot,
-        } => {
+        PlanAction::DiskAdd { pool, devices } => {
             let mut max_added = 0u64;
             for d in devices {
                 let p = PathBuf::from(d);
-                target_paths.push(p.clone());
                 let probed = probe_device(&p);
                 max_added = max_added.max(probed.len_bytes);
-                if probed.fs_kind.is_some() {
-                    impacts.push(PlanImpact::AdoptsExistingData {
-                        device: d.clone(),
-                        fstype: probed.fs_kind.clone(),
-                    });
-                    confirm.adopt = true;
-                } else if !probed.signatures.is_empty() {
-                    for sig in &probed.signatures {
-                        impacts.push(PlanImpact::ForeignSignature {
-                            device: d.clone(),
-                            signature: sig.clone(),
-                        });
-                    }
-                    confirm.force = true;
-                }
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                probed_devs.push(probed);
+                target_paths.push(p);
             }
-            if zeroed_slot.is_none() {
-                impacts.push(PlanImpact::FullParityResync {
-                    bytes: parity_cover_hint.max(max_added),
-                });
-            }
+            impacts.push(PlanImpact::FullParityResync {
+                bytes: parity_cover_hint.max(max_added),
+            });
             format!("add {} data disk(s) to pool '{pool}'", devices.len())
         }
         PlanAction::DiskRemove { pool, disk, wipe } => {
@@ -487,7 +447,8 @@ pub fn derive_offline_plan(
         PlanAction::DiskWipe { devices } => {
             for d in devices {
                 let p = PathBuf::from(d);
-                target_paths.push(p.clone());
+                probed_devs.push(probe_device(&p));
+                target_paths.push(p);
                 impacts.push(PlanImpact::DestroysData {
                     device: d.clone(),
                     detail: "ferraid metadata anchor and config slots will be erased".into(),
@@ -500,32 +461,21 @@ pub fn derive_offline_plan(
             format!("wipe ferraid metadata from {} device(s)", devices.len())
         }
         PlanAction::DiskRebind { pool, disk, dev } => {
-            target_paths.push(PathBuf::from(dev));
+            let p = PathBuf::from(dev);
+            probed_devs.push(probe_device(&p));
+            target_paths.push(p);
             format!("rebind disk '{disk}' in pool '{pool}' to '{dev}'")
-        }
-        PlanAction::NonraidImport(spec) => {
-            validate_safe_name(&spec.pool).map_err(|e| format!("{e:#}"))?;
-            for (_, dev) in &spec.slots {
-                target_paths.push(PathBuf::from(dev));
-            }
-            if spec.config_backups.is_empty() {
-                impacts.push(PlanImpact::SingleConfigCopyWarning { parity_count: 2 });
-            }
-            format!("import nonraid pool '{}' (external, unverified)", spec.pool)
-        }
-        PlanAction::NonraidConvert { pool } => {
-            impacts.push(PlanImpact::OneWayConversion {
-                from: ParityScheme::NonraidPq,
-                to: ParityScheme::Native,
-            });
-            confirm.force = true;
-            format!("convert nonraid pool '{pool}' to native GPT")
         }
         _ => return Err("action is an online operation and must be planned on pool.sock".into()),
     };
 
-    target_paths.extend(extra_paths.iter().cloned());
-    let (_probed, target_fingerprint) = fingerprint_paths(&target_paths, config_seqno, pool_guid);
+    for p in extra_paths {
+        if !target_paths.contains(p) {
+            probed_devs.push(probe_device(p));
+        }
+        target_paths.push(p.clone());
+    }
+    let target_fingerprint = compute_target_fingerprint(&probed_devs, config_seqno, pool_guid);
     Ok(DerivedPlan {
         plan: ActionPlan {
             summary,

@@ -1,7 +1,6 @@
-//! Control-plane RPC Protocol v2: versioned NDJSON wire envelopes, observer
-//! and admin requests/responses, stateless `PreviewPlan -> Execute` guard
-//! schemas, high-frequency [`MetricsTick`] payloads, and
-//! [`StreamFrame`] streaming frames.
+//! Control-plane RPC protocol: versioned NDJSON wire envelopes, observer
+//! and admin requests/responses, and stateless `PreviewPlan -> Execute` guard
+//! schemas.
 //!
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
@@ -11,14 +10,15 @@ use serde::{Deserialize, Serialize};
 pub use crate::status::{
     ArrayEvent, ArrayState, ArrayStatus, CompletedJob, EventKind, FailureReason, JobHistory,
     JobOutcome, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning,
-    RECENT_NON_IDLE_CAP, Severity, StatusInfo, VdevMount, VdevStatus, WindowedRate,
+    RECENT_NON_IDLE_CAP, Severity, StatusInfo, StopPhaseKind, VdevMount, VdevStatus,
+    WindowedRate,
 };
 pub use crate::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsSnapshot, LatencyHist};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
 
 /// Current control-plane wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Minimal header decoded BEFORE payload deserialization so version mismatches
 /// immediately return [`RpcErrorCode::UnsupportedVersion`] without attempting
@@ -105,17 +105,6 @@ pub enum JobAction {
     Resume,
 }
 
-/// Lifecycle phases streamed during mount-aware phased `Stop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopPhaseKind {
-    DrainingUblk,
-    SettlingParity,
-    SyncingMetadata,
-    RemovingLinks,
-    Complete,
-}
-
 /// Structured conflict reason returned with [`RpcResponse::Conflict`] (CLI exit
 /// code `3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,22 +146,6 @@ pub struct PoolCreateSpec {
     pub region_size: Option<u64>,
 }
 
-/// Specification for offline `PlanAction::NonraidImport`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NonraidImportSpec {
-    pub pool: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub super_path: Option<String>,
-    #[serde(default)]
-    pub from_nmdctl: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slots: Vec<(u32, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub config_backups: Vec<String>,
-}
-
 /// Every destructive, geometry-changing, or potentially surprising action
 /// routed through the stateless `PreviewPlan -> Execute` guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,8 +180,6 @@ pub enum PlanAction {
     DiskAdd {
         pool: String,
         devices: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        zeroed_slot: Option<u32>,
     },
     DiskRemove {
         pool: String,
@@ -227,10 +198,6 @@ pub enum PlanAction {
         pool: String,
         disk: String,
         dev: String,
-    },
-    NonraidImport(NonraidImportSpec),
-    NonraidConvert {
-        pool: String,
     },
 }
 
@@ -310,74 +277,8 @@ pub struct ActionPlan {
     pub required_confirmations: ConfirmFlags,
 }
 
-/// Per-disk telemetry sample carried inside [`MetricsTick`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiskTickSample {
-    /// Index into `StatusInfo.status.members` (stable for a given `config_seqno`).
-    pub member_idx: u16,
-    #[serde(default)]
-    pub inflight: u32,
-    #[serde(default)]
-    pub rates: DiskLiveRates,
-    #[serde(default)]
-    pub intent_writes_per_sec: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_p99_us: Option<u64>,
-    #[serde(default)]
-    pub read_errors: u64,
-    #[serde(default)]
-    pub write_errors: u64,
-    #[serde(default)]
-    pub intent_errors: u64,
-}
-
-/// Per-vdev telemetry sample carried inside [`MetricsTick`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VdevTickSample {
-    /// Index into `StatusInfo.vdevs`.
-    pub vdev_idx: u16,
-    #[serde(default)]
-    pub guest_rates: DiskLiveRates,
-}
-
-/// Real-time telemetry frame emitted at 500–1000 ms cadence on `Subscribe`
-/// streams. Contains zero static strings (device paths, GUIDs, mount tables).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetricsTick {
-    pub uptime_ms: u64,
-    pub config_seqno: u64,
-    #[serde(default)]
-    pub dirty_regions: u64,
-    #[serde(default)]
-    pub array_totals: ArrayLiveTotals,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disks: Vec<DiskTickSample>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vdevs: Vec<VdevTickSample>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ops: Vec<OpProgress>,
-}
-
-/// NDJSON frames emitted on streaming connections (`Subscribe` and phased `Stop`).
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "frame", rename_all = "snake_case")]
-pub enum StreamFrame {
-    Snapshot(Box<StatusInfo>),
-    MetricsTick(MetricsTick),
-    Event(ArrayEvent),
-    StopPhase {
-        phase: StopPhaseKind,
-        detail: String,
-    },
-    Lagged {
-        skipped_events: u64,
-    },
-    Done {
-        exit_code: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Control-plane requests sent over `pool.sock`.
@@ -392,17 +293,10 @@ pub enum RpcRequest {
         since_seq: Option<u64>,
         #[serde(default)]
         limit: Option<usize>,
-    },
-    Subscribe {
-        #[serde(default)]
-        since_event_seq: Option<u64>,
-        /// Compact high-frequency telemetry tick cadence in ms (recommended
-        /// 500..=1000 ms; clamped to >= 1000 ms). `None` disables ticks.
-        #[serde(default)]
-        metrics_interval_ms: Option<u64>,
-        /// Full `StatusInfo` resync cadence in ms (e.g. 5000..=10000 ms).
-        #[serde(default)]
-        status_interval_ms: Option<u64>,
+        /// Optional long-poll timeout in ms: wait up to `wait_ms` (clamped
+        /// server-side) if no events with `seq > since_seq` exist yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
 
     // --- Admin (mutating) ---
@@ -440,10 +334,7 @@ impl RpcRequest {
     pub const fn is_read_only(&self) -> bool {
         matches!(
             self,
-            RpcRequest::Ping
-                | RpcRequest::Status
-                | RpcRequest::Events { .. }
-                | RpcRequest::Subscribe { .. }
+            RpcRequest::Ping | RpcRequest::Status | RpcRequest::Events { .. }
         )
     }
 }
@@ -458,6 +349,10 @@ pub enum RpcResponse {
     Events {
         events: Vec<ArrayEvent>,
         latest_seq: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        missed: u64,
+        #[serde(default)]
+        boot_id: u64,
     },
     Plan(ActionPlan),
     Accepted {
@@ -483,6 +378,7 @@ mod tests {
             pid: 4120,
             boot_id: 1734087325001,
             uptime_secs: 42,
+            uptime_ms: 42_000,
             status: ArrayStatus {
                 array_name: "tank".into(),
                 array_guid: Guid([0xAA; 32]),
@@ -506,7 +402,6 @@ mod tests {
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
-                config_redundancy_warning: None,
             },
             array_totals: ArrayLiveTotals::default(),
             disk_os: Vec::new(),
@@ -523,6 +418,8 @@ mod tests {
                     source: "/dev/ublkb0".into(),
                 }],
                 guest_lat: LatencyHist::default(),
+                guest_read_lat: LatencyHist::default(),
+                guest_write_lat: LatencyHist::default(),
                 guest_rates: DiskLiveRates::default(),
             }],
             recent_events: Vec::new(),
@@ -537,11 +434,7 @@ mod tests {
             RpcRequest::Events {
                 since_seq: Some(10),
                 limit: Some(50),
-            },
-            RpcRequest::Subscribe {
-                since_event_seq: Some(3),
-                metrics_interval_ms: Some(500),
-                status_interval_ms: Some(10_000),
+                wait_ms: Some(15_000),
             },
             RpcRequest::Scrub { verify_only: false },
             RpcRequest::Scrub { verify_only: true },
@@ -579,14 +472,10 @@ mod tests {
                 }),
             },
             RpcRequest::PreviewPlan {
-                action: PlanAction::NonraidImport(NonraidImportSpec {
-                    pool: "media".into(),
-                    super_path: Some("/boot/config/super.dat".into()),
-                    from_nmdctl: false,
-                    slots: vec![(0, "/dev/sda".into()), (1, "/dev/sdb".into())],
-                    meta_dir: None,
-                    config_backups: Vec::new(),
-                }),
+                action: PlanAction::DiskAdd {
+                    pool: "tank".into(),
+                    devices: vec!["/dev/sdc".into()],
+                },
             },
             RpcRequest::Execute {
                 action: PlanAction::DiskFail { disk: "d1".into() },
@@ -619,23 +508,38 @@ mod tests {
     }
 
     #[test]
-    fn wire_response_and_stream_frames_roundtrip() {
+    fn wire_response_roundtrip() {
         let info = sample_status_info();
         let responses = vec![
             RpcResponse::Pong,
-            RpcResponse::Status(info.clone()),
+            RpcResponse::Status(info),
             RpcResponse::Events {
-                events: vec![ArrayEvent {
-                    seq: 1,
-                    boot_id: 100,
-                    timestamp_unix_ms: 200,
-                    uptime_ms: 5,
-                    severity: Severity::Info,
-                    kind: EventKind::WorkerRecovered {
-                        reattached_vdevs: 2,
+                events: vec![
+                    ArrayEvent {
+                        seq: 1,
+                        boot_id: 100,
+                        timestamp_unix_ms: 200,
+                        uptime_ms: 5,
+                        severity: Severity::Info,
+                        kind: EventKind::WorkerRecovered {
+                            reattached_vdevs: 2,
+                        },
                     },
-                }],
-                latest_seq: 1,
+                    ArrayEvent {
+                        seq: 2,
+                        boot_id: 100,
+                        timestamp_unix_ms: 250,
+                        uptime_ms: 55,
+                        severity: Severity::Info,
+                        kind: EventKind::StopPhase {
+                            phase: StopPhaseKind::DrainingUblk,
+                            detail: "draining 2 vdevs".into(),
+                        },
+                    },
+                ],
+                latest_seq: 2,
+                missed: 3,
+                boot_id: 100,
             },
             RpcResponse::Plan(ActionPlan {
                 summary: "replace d1".into(),
@@ -688,53 +592,6 @@ mod tests {
             let parsed: WireResponse = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.protocol_version, PROTOCOL_VERSION);
             assert_eq!(parsed.id, Some(i as u64));
-        }
-
-        let frames = vec![
-            StreamFrame::Snapshot(Box::new(info)),
-            StreamFrame::MetricsTick(MetricsTick {
-                uptime_ms: 5000,
-                config_seqno: 7,
-                dirty_regions: 2,
-                array_totals: ArrayLiveTotals::default(),
-                disks: vec![DiskTickSample {
-                    member_idx: 0,
-                    inflight: 1,
-                    rates: DiskLiveRates::default(),
-                    intent_writes_per_sec: 0,
-                    intent_p99_us: None,
-                    read_errors: 0,
-                    write_errors: 0,
-                    intent_errors: 0,
-                }],
-                vdevs: vec![VdevTickSample {
-                    vdev_idx: 0,
-                    guest_rates: DiskLiveRates::default(),
-                }],
-                ops: Vec::new(),
-            }),
-            StreamFrame::Event(ArrayEvent {
-                seq: 2,
-                boot_id: 100,
-                timestamp_unix_ms: 300,
-                uptime_ms: 50,
-                severity: Severity::Warn,
-                kind: EventKind::JobPaused { op: OpKind::Scrub },
-            }),
-            StreamFrame::StopPhase {
-                phase: StopPhaseKind::DrainingUblk,
-                detail: "draining 2 vdevs".into(),
-            },
-            StreamFrame::Lagged { skipped_events: 14 },
-            StreamFrame::Done {
-                exit_code: 0,
-                message: None,
-            },
-        ];
-
-        for frame in frames {
-            let json = serde_json::to_string(&frame).unwrap();
-            let _parsed: StreamFrame = serde_json::from_str(&json).unwrap();
         }
     }
 }

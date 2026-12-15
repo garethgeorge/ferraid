@@ -2,12 +2,14 @@
 //! target resolution, and structured CLI exit-code classification.
 //!
 //! Runtime isolation & crash-survival contracts:
-//! - **Storage vs. observability split:** Each live pool runs `ferraid-coord`
-//!   (single-threaded `io_uring` storage engine) alongside a dedicated
-//!   `ferraid-obs` thread ([`Observer`]) sitting on top of `PeekHandle`.
-//!   `PoolIpcHandler` routes read-only observability RPCs (`Status`, `Events`,
-//!   `Subscribe`) strictly to `ferraid-obs` while routing mutations and
-//!   watchdog liveness probes to `ferraid-coord`.
+//! - **Storage vs. observability split:** `ferraid-coord` (single-threaded
+//!   `io_uring` storage engine) publishes immutable [`CoreSnapshot`]s,
+//!   lock-free `AtomicDiskTelemetry` / `AtomicIoClassHist` handles, and a
+//!   bounded event ring (`CAP = 256`) into [`PeekHandle`]. `PoolIpcHandler`
+//!   answers read-only observability RPCs (`Status`, stateless long-poll
+//!   `Events`) directly from [`PeekHandle`] + on-demand `/proc/self/mountinfo`
+//!   reads while routing mutations and watchdog liveness probes to
+//!   `ferraid-coord`.
 //! - **Meaningful systemd watchdog (`ferraid-watchdog`):** When systemd
 //!   supervision is active (`$NOTIFY_SOCKET` + `$WATCHDOG_USEC > 0`),
 //!   `WatchdogGuard` sends a lightweight `CoordMsg::Heartbeat` through
@@ -25,45 +27,36 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::File;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
-use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{ConfigEnvelope, read_best};
-use ferraid_core::dev_adapters::WindowedDev;
-use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{ArrayMeta, Guid, MetadataMode, ParityScheme};
-use ferraid_core::meta_region::{FERRAID_META_TYPE_GUID_BYTES, probe_anchor};
 use ferraid_proto::rpc::{
-    ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StopPhaseKind,
-    StreamFrame, VdevMount,
+    ArrayLiveTotals, ConflictReason, DiskLiveRates, DiskOsSnapshot, PROTOCOL_VERSION, RpcErrorCode,
+    RpcRequest, RpcResponse, StatusInfo, StopFrame, StopPhaseKind, VdevMount, VdevStatus,
 };
 
 use crate::admin::pool_create::build_mirror_list;
 use crate::control::ipc::{self, HandlerAction, IpcHandler};
-use crate::control::observer::{Observer, ObserverHandle, SubscriberQueue, SubscriberRegistration};
 use crate::control::peer_auth::{GroupPolicy, PeerAuth};
 use crate::control::systemd::{
     NOTIFY_SOCKET_ENV, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
 };
 use ferraid_datapath::coordinator::{
-    self, CoordHandle, CoordRpcError, ExecuteOutcome, StartOptions,
+    self, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
 use ferraid_datapath::disk::discovery::identity_bind::BindPolicy;
 use ferraid_datapath::disk::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
-use ferraid_datapath::disk::gpt::try_read_gpt_any_lbs;
 use ferraid_datapath::disk::host_config::{
     find_host_pool, host_pools_dir, matches_pool_selector, scan_host_configs, store_for_pool,
 };
-use ferraid_datapath::disk::member_format::geometry_from_anchor;
+use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
     BootIntentErrorPolicy, BootStartHints, DEFAULT_BY_FERRAID_DIR, MemberDevIdentity,
     POOL_SOCK_FILENAME, PoolLockGuard, PoolLockedError, RuntimeMeta, consume_boot_start_hints,
@@ -72,7 +65,6 @@ use ferraid_datapath::disk::pool_lock::{
     resolve_run_dir, scan_runtime_pools, start_opts_json_path, stat_dev_identity, ublk_json_path,
     validate_safe_name, write_boot_start_hints, write_runtime_meta,
 };
-use ferraid_datapath::io::backing_geometry;
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
 // ---- Structured CLI exit codes ---------------------------------------------
@@ -316,92 +308,6 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
     list
 }
 
-/// Supplement a pool map with read-only scanning of GPT `FERRAID_META_TYPE_GUID`
-/// Partition 2 anchors inside whole-disk / regular `.img` files under `dir`.
-pub fn scan_gpt_meta_partitions_into(
-    dir: &Path,
-    run_dir: &Path,
-    host_base: &Path,
-    pools: &mut BTreeMap<Guid, KnownPool>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(canon) = std::fs::canonicalize(entry.path()) else {
-            continue;
-        };
-        let Ok(file) = File::open(&canon) else {
-            continue;
-        };
-        let Ok(md) = file.metadata() else {
-            continue;
-        };
-        let is_block = md.file_type().is_block_device();
-        if !is_block && !md.file_type().is_file() {
-            continue;
-        }
-        let Ok(geo) = backing_geometry(&file) else {
-            continue;
-        };
-        let lbs = 1u64 << geo.logical_bs_shift;
-        let Some(gpt) = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block) else {
-            continue;
-        };
-        let Ok(fdev) = FileDev::open(&canon, false) else {
-            continue;
-        };
-        for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-            let p2_start = p2.start_bytes(gpt.logical_bs);
-            let p2_len = p2.len_bytes(gpt.logical_bs);
-            if p2_start.saturating_add(p2_len) > fdev.len_bytes() {
-                continue;
-            }
-            let Ok(p2_win) = WindowedDev::new(&fdev, p2_start, p2_len) else {
-                continue;
-            };
-            let Ok(Some(anchor)) = smol::block_on(probe_anchor(&p2_win)) else {
-                continue;
-            };
-            if !anchor.is_dedicated_partition() {
-                continue;
-            }
-            let Ok(geom) = geometry_from_anchor(p2_len, &anchor) else {
-                continue;
-            };
-            let guid = anchor.array_guid;
-            let entry = pools.entry(guid).or_insert_with(|| KnownPool {
-                pool_guid: guid,
-                pool_name: String::new(),
-                is_live: false,
-                runtime_meta: None,
-                pool_sock: pool_sock_path(run_dir, guid),
-                meta: None,
-                config_seqno: 0,
-                locality: classify_pool_locality(guid, host_base),
-                member_paths: BTreeMap::new(),
-                raw_anchor_count: 0,
-                config_redundancy_warning: None,
-            });
-            entry.raw_anchor_count += 1;
-            entry
-                .member_paths
-                .entry(anchor.disk_guid)
-                .or_insert_with(|| canon.display().to_string());
-            if let Ok(Some(doc)) =
-                smol::block_on(read_best(&p2_win, &geom, Some(&anchor.array_guid)))
-                && (entry.meta.is_none() || doc.seqno > entry.config_seqno)
-            {
-                entry.config_seqno = doc.seqno;
-                if entry.pool_name.is_empty() || !entry.is_live {
-                    entry.pool_name = doc.meta.array_name.clone();
-                }
-                entry.meta = Some(doc.meta);
-            }
-        }
-    }
-}
-
 /// Discover live, stopped local, and (when `scan_dir` is provided or readable as
 /// root) on-disk foreign pools. Strictly read-only.
 pub fn discover_all_pools(
@@ -458,7 +364,6 @@ pub fn discover_all_pools(
                 entry.meta = Some(meta);
             }
         }
-        scan_gpt_meta_partitions_into(&dir, run_dir, &host_base, &mut pools);
     }
 
     let mut list: Vec<KnownPool> = pools.into_values().collect();
@@ -531,32 +436,24 @@ pub fn match_pool_in_list<'a>(
                 );
             }
 
-            // 2. Exact full GUID match (case-insensitive).
-            let q_lower = trimmed.to_ascii_lowercase();
-            if let Some(hit) = pools.iter().find(|p| p.pool_guid.to_hex() == q_lower) {
-                return Ok(hit);
-            }
-
-            // 3. Unique >=4-char hex GUID prefix match.
-            if trimmed.len() >= 4 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let prefix_matches: Vec<&KnownPool> = pools
-                    .iter()
-                    .filter(|p| p.pool_guid.to_hex().starts_with(&q_lower))
-                    .collect();
-                match prefix_matches.len() {
-                    1 => return Ok(prefix_matches[0]),
-                    n if n > 1 => {
-                        let cands: Vec<String> = prefix_matches
-                            .iter()
-                            .map(|p| format!("{} ({})", p.pool_name, &p.pool_guid.to_hex()[..12]))
-                            .collect();
-                        bail!(
-                            "ambiguous pool GUID prefix '{trimmed}' matches {n} pools: {}",
-                            cands.join(", ")
-                        );
-                    }
-                    _ => {}
+            // 2. Exact full GUID or unique >=4-char hex GUID prefix match.
+            let selector_matches: Vec<&KnownPool> = pools
+                .iter()
+                .filter(|p| matches_pool_selector(trimmed, "", &p.pool_guid))
+                .collect();
+            match selector_matches.len() {
+                1 => return Ok(selector_matches[0]),
+                n if n > 1 => {
+                    let cands: Vec<String> = selector_matches
+                        .iter()
+                        .map(|p| format!("{} ({})", p.pool_name, &p.pool_guid.to_hex()[..12]))
+                        .collect();
+                    bail!(
+                        "ambiguous pool GUID prefix '{trimmed}' matches {n} pools: {}",
+                        cands.join(", ")
+                    );
                 }
+                _ => {}
             }
 
             bail!("pool '{trimmed}' not found");
@@ -609,64 +506,6 @@ pub fn resolve_live_pool(
     Ok(target)
 }
 
-/// Read-only probe of explicit device paths to extract `(pool_guid, array_meta)`
-/// BEFORE acquiring `PoolLockGuard` or spawning the coordinator.
-fn probe_devices_readonly(devices: &[PathBuf]) -> Option<(Guid, ArrayMeta)> {
-    let mut best: Option<(Guid, u64, ArrayMeta)> = None;
-    for path in devices {
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            continue;
-        };
-        let Ok(file) = File::open(&canon) else {
-            continue;
-        };
-        let Ok(md) = file.metadata() else {
-            continue;
-        };
-        let is_block = md.file_type().is_block_device();
-        if !is_block && !md.file_type().is_file() {
-            continue;
-        }
-        let Ok(geo) = backing_geometry(&file) else {
-            continue;
-        };
-        let Ok(fdev) = FileDev::open(&canon, false) else {
-            continue;
-        };
-        // Direct anchor (v2 dedicated Partition 2).
-        if let Ok(Some(anchor)) = smol::block_on(probe_anchor(&fdev))
-            && anchor.is_dedicated_partition()
-            && let Ok(geom) = geometry_from_anchor(geo.size_bytes, &anchor)
-            && let Ok(Some(doc)) = smol::block_on(read_best(&fdev, &geom, Some(&anchor.array_guid)))
-            && best.as_ref().is_none_or(|(_, s, _)| doc.seqno > *s)
-        {
-            best = Some((anchor.array_guid, doc.seqno, doc.meta));
-            continue;
-        }
-        // Whole-disk GPT containing Partition 2.
-        let lbs = 1u64 << geo.logical_bs_shift;
-        if let Some(gpt) = try_read_gpt_any_lbs(&file, geo.size_bytes, lbs, is_block) {
-            for p2 in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-                let p2_start = p2.start_bytes(gpt.logical_bs);
-                let p2_len = p2.len_bytes(gpt.logical_bs);
-                if p2_start.saturating_add(p2_len) > fdev.len_bytes() {
-                    continue;
-                }
-                if let Ok(win) = WindowedDev::new(&fdev, p2_start, p2_len)
-                    && let Ok(Some(anchor)) = smol::block_on(probe_anchor(&win))
-                    && let Ok(geom) = geometry_from_anchor(p2_len, &anchor)
-                    && let Ok(Some(doc)) =
-                        smol::block_on(read_best(&win, &geom, Some(&anchor.array_guid)))
-                    && best.as_ref().is_none_or(|(_, s, _)| doc.seqno > *s)
-                {
-                    best = Some((anchor.array_guid, doc.seqno, doc.meta));
-                }
-            }
-        }
-    }
-    best.map(|(g, _, m)| (g, m))
-}
-
 /// Verify that every probed member path still resolves to the exact
 /// `(is_block, st_rdev, st_dev, st_ino)` captured under `member_probe`
 /// immediately before `coordinator::spawn_with_options`.
@@ -690,15 +529,6 @@ fn verify_probed_member_identities(probed: &[(PathBuf, MemberDevIdentity)]) -> R
     Ok(())
 }
 
-fn match_pool_query_against_meta(query: &str, meta: &ArrayMeta) -> bool {
-    matches_pool_selector(query, &meta.array_name, &meta.array_guid)
-}
-
-fn match_host_config(host_base: &Path, query: &str) -> Result<Option<ConfigEnvelope>> {
-    let envs = scan_host_configs(host_base);
-    Ok(find_host_pool(&envs, query)?.cloned())
-}
-
 // ---- PoolService (shared by `ferraid serve` and `ferraid up --foreground`) --
 
 /// Configuration for [`PoolService::run`].
@@ -714,7 +544,6 @@ pub struct PoolServiceConfig {
     pub allow_degraded: bool,
     pub read_only: bool,
     pub allow_grown_disk: bool,
-    pub no_intent_bitmap: bool,
     pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
@@ -732,7 +561,6 @@ impl PoolServiceConfig {
             allow_degraded: false,
             read_only: false,
             allow_grown_disk: false,
-            no_intent_bitmap: false,
             config_backups: Vec::new(),
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
@@ -747,7 +575,6 @@ impl PoolServiceConfig {
             devices: self.devices.clone(),
             scan_dir: self.scan_dir.clone(),
             intent_log_dir: self.intent_log_dir.clone(),
-            no_intent_bitmap: self.no_intent_bitmap,
             intent_error_policy: match self.external_intent_policy {
                 ExternalIntentErrorPolicy::DegradeIntent => None,
                 ExternalIntentErrorPolicy::FailClosed => Some(BootIntentErrorPolicy::FailWrites),
@@ -759,6 +586,74 @@ impl PoolServiceConfig {
     }
 }
 
+const RECENT_EVENTS_COUNT: usize = 10;
+
+fn live_mounts_for_bdev(bdev_path: &str) -> Vec<VdevMount> {
+    if bdev_path.is_empty() {
+        return Vec::new();
+    }
+    mountinfo::mounts_for_bdev(Path::new(bdev_path))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| VdevMount {
+            mountpoint: m.mountpoint,
+            fstype: m.fstype,
+            read_only: m.read_only,
+            source: m.source,
+        })
+        .collect()
+}
+
+/// Assemble a full Protocol v2 [`StatusInfo`] directly from [`PeekHandle`],
+/// lock-free [`AtomicDiskTelemetry`] / [`AtomicIoClassHist`], and on-demand
+/// `/proc/self/mountinfo` lookups.
+pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
+    let now = Instant::now();
+    let snap = peek.snapshot();
+    let uptime = now.saturating_duration_since(snap.started_at);
+    let uptime_secs = uptime.as_secs();
+    let uptime_ms = u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX);
+
+    let disk_os: Vec<DiskOsSnapshot> = snap
+        .disk_telemetry
+        .iter()
+        .map(|telem| telem.snapshot(now))
+        .collect();
+
+    let vdevs: Vec<VdevStatus> = snap
+        .vdevs
+        .iter()
+        .map(|v| {
+            let hists = v.guest_telemetry.snapshot();
+            VdevStatus {
+                name: v.name.clone(),
+                dev_id: v.dev_id,
+                bdev_path: v.bdev_path.clone(),
+                symlink_path: v.symlink_path.clone(),
+                size_bytes: v.size_bytes,
+                mounts: live_mounts_for_bdev(&v.bdev_path),
+                guest_lat: hists.combined(),
+                guest_read_lat: hists.read,
+                guest_write_lat: hists.write,
+                guest_rates: DiskLiveRates::default(),
+            }
+        })
+        .collect();
+
+    StatusInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        boot_id: snap.boot_id,
+        uptime_secs,
+        uptime_ms,
+        status: snap.status.clone(),
+        array_totals: ArrayLiveTotals::default(),
+        disk_os,
+        vdevs,
+        recent_events: peek.recent_events(RECENT_EVENTS_COUNT),
+    }
+}
+
 fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
     match err {
         CoordRpcError::Conflict(reason) => RpcResponse::Conflict(reason),
@@ -766,27 +661,26 @@ fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
     }
 }
 
-/// Control-socket RPC dispatcher bridging `ferraid-ipc` to `ferraid-obs`
-/// (read-only `Status`/`Events`/`Subscribe`) and `ferraid-coord` (mutations).
+/// Control-socket RPC dispatcher serving read-only `Status`/`Events` directly
+/// from [`PeekHandle`] and routing mutations to `ferraid-coord`.
 struct PoolIpcHandler {
     coord: CoordHandle,
-    obs: ObserverHandle,
+    peek: PeekHandle,
     stop_requested: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
-    stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>>,
-    next_sub_id: AtomicU64,
+    stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StopFrame>>>>,
 }
 
 impl PoolIpcHandler {
     fn broadcast_stop_frame(
-        streams: &Mutex<Vec<smol::channel::Sender<StreamFrame>>>,
-        frame: StreamFrame,
+        streams: &Mutex<Vec<smol::channel::Sender<StopFrame>>>,
+        frame: StopFrame,
     ) {
         let mut guard = streams.lock().unwrap();
         guard.retain(|tx| tx.send_blocking(frame.clone()).is_ok());
     }
 
-    fn close_stop_streams(streams: &Mutex<Vec<smol::channel::Sender<StreamFrame>>>) {
+    fn close_stop_streams(streams: &Mutex<Vec<smol::channel::Sender<StopFrame>>>) {
         streams.lock().unwrap().clear();
     }
 }
@@ -796,12 +690,15 @@ impl IpcHandler for PoolIpcHandler {
         match req {
             RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
             RpcRequest::Stop { force, .. } => {
-                if !force && let Ok(info) = self.obs.status_info() {
-                    let mounted: Vec<_> = info
+                if !force {
+                    let snap = self.peek.snapshot();
+                    let mounted: Vec<(String, Vec<VdevMount>)> = snap
                         .vdevs
-                        .into_iter()
-                        .filter(|v| !v.mounts.is_empty())
-                        .map(|v| (v.name, v.mounts))
+                        .iter()
+                        .filter_map(|v| {
+                            let mounts = live_mounts_for_bdev(&v.bdev_path);
+                            (!mounts.is_empty()).then(|| (v.name.clone(), mounts))
+                        })
                         .collect();
                     if !mounted.is_empty() {
                         return HandlerAction::Reply(RpcResponse::Conflict(
@@ -821,37 +718,32 @@ impl IpcHandler for PoolIpcHandler {
                     message: "daemon is stopping".into(),
                 })
             }
-            RpcRequest::Status => match self.obs.status_info() {
-                Ok(info) => HandlerAction::Reply(RpcResponse::Status(info)),
-                Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::Internal,
-                    message: format!("{e:#}"),
-                }),
-            },
-            RpcRequest::Events { since_seq, limit } => match self.obs.events(since_seq, limit) {
-                Ok((events, latest_seq)) => {
-                    HandlerAction::Reply(RpcResponse::Events { events, latest_seq })
-                }
-                Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::Internal,
-                    message: format!("{e:#}"),
-                }),
-            },
-            RpcRequest::Subscribe {
-                since_event_seq,
-                metrics_interval_ms,
-                status_interval_ms,
+            RpcRequest::Status => {
+                HandlerAction::Reply(RpcResponse::Status(build_status_info(&self.peek)))
+            }
+            RpcRequest::Events {
+                since_seq,
+                limit,
+                wait_ms,
             } => {
-                let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed) + 1;
-                let queue = SubscriberQueue::new();
-                self.obs.register_subscriber(SubscriberRegistration {
-                    id: sub_id,
-                    since_event_seq,
-                    metrics_interval_ms,
-                    status_interval_ms,
-                    queue: queue.clone(),
-                });
-                HandlerAction::Stream { sub_id, queue }
+                if let Some(ms) = wait_ms.filter(|&ms| ms > 0)
+                    && since_seq.is_some()
+                {
+                    HandlerAction::WaitEvents {
+                        peek: self.peek.clone(),
+                        since_seq,
+                        limit,
+                        wait: Duration::from_millis(ms),
+                    }
+                } else {
+                    let (events, latest_seq, missed) = self.peek.events(since_seq, limit);
+                    HandlerAction::Reply(RpcResponse::Events {
+                        events,
+                        latest_seq,
+                        missed,
+                        boot_id: self.peek.boot_id(),
+                    })
+                }
             }
             RpcRequest::Scrub { verify_only } => {
                 match self.coord.scrub_or_verify_rpc(verify_only) {
@@ -899,10 +791,6 @@ impl IpcHandler for PoolIpcHandler {
                 }),
             },
         }
-    }
-
-    fn on_unsubscribe(&self, sub_id: u64) {
-        self.obs.unregister_subscriber(sub_id);
     }
 }
 
@@ -996,7 +884,7 @@ fn watchdog_probe_interval_from(
     watchdog_pid: Option<&str>,
     current_pid: u32,
 ) -> Option<Duration> {
-    if !notify_socket.is_some_and(|s| !s.is_empty()) {
+    if notify_socket.is_none_or(|s| s.is_empty()) {
         return None;
     }
     if let Some(pid_raw) = watchdog_pid.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1060,11 +948,10 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
         return Ok(false);
     };
     log::info!(
-        "applied one-shot boot hints from {} (allow_degraded={}, read_only={}, no_intent_bitmap={})",
+        "applied one-shot boot hints from {} (allow_degraded={}, read_only={})",
         hint_path.display(),
         hint.allow_degraded,
         hint.read_only,
-        hint.no_intent_bitmap
     );
     cfg.allow_degraded |= hint.allow_degraded;
     cfg.read_only |= hint.read_only;
@@ -1077,7 +964,6 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
     if cfg.intent_log_dir.is_none() {
         cfg.intent_log_dir = hint.intent_log_dir;
     }
-    cfg.no_intent_bitmap |= hint.no_intent_bitmap;
     if let Some(policy) = hint.intent_error_policy
         && cfg.external_intent_policy == ExternalIntentErrorPolicy::DegradeIntent
     {
@@ -1147,10 +1033,11 @@ impl PoolService {
 
         // 1. Pre-boot read-only resolution (exact name or unique >=4-char hex
         //    GUID prefix) from host configs or explicit/scanned devices.
-        let matched_host = match_host_config(&host_base, &query)?;
+        let host_envs = scan_host_configs(&host_base);
+        let matched_host = find_host_pool(&host_envs, &query)?.cloned();
 
         let (mut devices, mut scan_dirs, probed_meta) = if !cfg.devices.is_empty() {
-            let probed = probe_devices_readonly(&cfg.devices);
+            let probed = discovery::probe_device_anchors(&cfg.devices);
             (cfg.devices.clone(), None, probed)
         } else if let Some(ref env) = matched_host {
             let sdirs = cfg.scan_dir.clone().map(|d| ScanDirs {
@@ -1199,7 +1086,7 @@ impl PoolService {
                     by_partuuid: None,
                     by_parttypeuuid: None,
                 });
-                let probed = probe_devices_readonly(&located);
+                let probed = discovery::probe_device_anchors(&located);
                 (located, sdirs, probed)
             }
         };
@@ -1218,7 +1105,7 @@ impl PoolService {
             .or_else(|| Guid::parse(&query).ok());
 
         if let Some(meta) = pre_meta {
-            if !match_pool_query_against_meta(&query, meta) {
+            if !matches_pool_selector(&query, &meta.array_name, &meta.array_guid) {
                 bail!(
                     "the given devices belong to pool '{}' ({}), not '{query}'",
                     meta.array_name,
@@ -1307,9 +1194,9 @@ impl PoolService {
         {
             return Err(CliExitError::conflict(
                 format!(
-                    "pool '{}' uses nonraid-compat parity and is unverified; run \
-                     `ferraid nonraid verify {}` or start with `--read-only`",
-                    meta.array_name, meta.array_name
+                    "pool '{}' uses nonraid-compat parity and is unverified; start with `--read-only` \
+                     until parity verification support is available",
+                    meta.array_name
                 ),
                 Some(ConflictReason::UnverifiedNonraidPool),
             )
@@ -1363,7 +1250,6 @@ impl PoolService {
             },
             scan_dirs,
             external_intent_policy: cfg.external_intent_policy,
-            clean_flag_only: cfg.no_intent_bitmap,
             ..Default::default()
         };
 
@@ -1418,7 +1304,7 @@ impl PoolService {
             )
             .into());
         }
-        if !match_pool_query_against_meta(&query, &boot.meta) {
+        if !matches_pool_selector(&query, &boot.meta.array_name, &boot.meta.array_guid) {
             let found = boot.meta.array_name.clone();
             abort_boot(boot);
             bail!("the given devices belong to pool '{found}', not '{query}'");
@@ -1446,8 +1332,8 @@ impl PoolService {
             abort_boot(boot);
             return Err(CliExitError::conflict(
                 format!(
-                    "pool '{name}' uses nonraid-compat parity and is unverified; run \
-                     `ferraid nonraid verify {name}` or start with `--read-only`"
+                    "pool '{name}' uses nonraid-compat parity and is unverified; start with `--read-only` \
+                     until parity verification support is available"
                 ),
                 Some(ConflictReason::UnverifiedNonraidPool),
             )
@@ -1480,17 +1366,9 @@ impl PoolService {
             }
         }
 
-        // 5. Spawn dedicated `ferraid-obs` observer thread on top of `PeekHandle`,
-        //    write atomic `meta.json`, and bind `pool.sock` immediately so
-        //    `status`/`Ping`/`Events`/`Subscribe`/`Stop` work during recovery
-        //    without ever touching `ferraid-coord`'s mailbox.
-        let mut observer = match Observer::spawn(boot.peek.clone()) {
-            Ok(obs) => Some(obs),
-            Err(e) => {
-                abort_boot(boot);
-                return Err(e);
-            }
-        };
+        // 5. Write atomic `meta.json` and bind `pool.sock` immediately so
+        //    `status`/`Ping`/`Events`/`Stop` work during recovery directly via
+        //    `PeekHandle` without ever touching `ferraid-coord`'s mailbox.
         let sock_path = pool_sock_path(&run_dir, array_guid);
         let meta_path = meta_json_path(&run_dir, array_guid);
         let ublk_path = ublk_json_path(&run_dir, array_guid);
@@ -1507,9 +1385,6 @@ impl PoolService {
             started_at_unix,
         };
         if let Err(e) = write_runtime_meta(&meta_path, &rmeta) {
-            if let Some(obs) = observer.take() {
-                obs.shutdown();
-            }
             abort_boot(boot);
             return Err(e);
         }
@@ -1518,26 +1393,22 @@ impl PoolService {
         install_signal_handlers();
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stopping = Arc::new(AtomicBool::new(false));
-        let stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StreamFrame>>>> =
+        let stop_streams: Arc<Mutex<Vec<smol::channel::Sender<StopFrame>>>> =
             Arc::new(Mutex::new(Vec::new()));
 
-        let server = match ipc::serve_v2(
+        let server = match ipc::serve(
             &sock_path,
             GroupPolicy::from_system(),
             PoolIpcHandler {
                 coord: boot.handle.clone(),
-                obs: observer.as_ref().expect("observer spawned").handle(),
+                peek: boot.peek.clone(),
                 stop_requested: stop_requested.clone(),
                 stopping: stopping.clone(),
                 stop_streams: stop_streams.clone(),
-                next_sub_id: AtomicU64::new(0),
             },
         ) {
             Ok(s) => s,
             Err(e) => {
-                if let Some(obs) = observer.take() {
-                    obs.shutdown();
-                }
                 abort_boot(boot);
                 let _ = remove_runtime_meta(&meta_path);
                 return Err(e);
@@ -1584,9 +1455,6 @@ impl PoolService {
                         w.stop();
                     }
                     abort_boot(boot);
-                    if let Some(obs) = observer.take() {
-                        obs.shutdown();
-                    }
                     let _ = server.shutdown();
                     let _ = remove_runtime_meta(&meta_path);
                     drop(pool_lock_guard);
@@ -1603,7 +1471,7 @@ impl PoolService {
                         }
                         PoolIpcHandler::broadcast_stop_frame(
                             &stop_streams,
-                            StreamFrame::StopPhase {
+                            StopFrame::StopPhase {
                                 phase: StopPhaseKind::SyncingMetadata,
                                 detail: "stopping coordinator during recovery".into(),
                             },
@@ -1611,14 +1479,14 @@ impl PoolService {
                         abort_boot(boot);
                         PoolIpcHandler::broadcast_stop_frame(
                             &stop_streams,
-                            StreamFrame::StopPhase {
+                            StopFrame::StopPhase {
                                 phase: StopPhaseKind::Complete,
                                 detail: "stopped cleanly during recovery".into(),
                             },
                         );
                         PoolIpcHandler::broadcast_stop_frame(
                             &stop_streams,
-                            StreamFrame::Done {
+                            StopFrame::Done {
                                 exit_code: 0,
                                 message: Some(
                                     "stopped cleanly (recovery resumes on next start)".into(),
@@ -1626,9 +1494,6 @@ impl PoolService {
                             },
                         );
                         PoolIpcHandler::close_stop_streams(&stop_streams);
-                        if let Some(obs) = observer.take() {
-                            obs.shutdown();
-                        }
                         let _ = server.shutdown();
                         let _ = remove_runtime_meta(&meta_path);
                         drop(pool_lock_guard);
@@ -1668,9 +1533,6 @@ impl PoolService {
                 stopping.store(true, Ordering::Release);
                 if let Some(w) = watchdog.take() {
                     w.stop();
-                }
-                if let Some(obs) = observer.take() {
-                    obs.shutdown();
                 }
                 let _ = server.shutdown();
                 let _ = remove_runtime_meta(&meta_path);
@@ -1724,8 +1586,12 @@ impl PoolService {
                     println!("  {} -> (parity, daemon-internal){at}", m.name);
                 }
             }
-            if let Some(ref warn) = snap.config_redundancy_warning {
-                println!("WARNING: {warn}");
+            for w in &snap.warnings {
+                if let ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count } = w {
+                    println!(
+                        "WARNING: SingleConfigCopy: external metadata with P={parity_count} parity has only 1 config.json copy (configure --config-backup)"
+                    );
+                }
             }
         }
 
@@ -1747,7 +1613,7 @@ impl PoolService {
         let stop_res = handle.stop_with_phases(|phase, detail| {
             PoolIpcHandler::broadcast_stop_frame(
                 &stop_streams,
-                StreamFrame::StopPhase {
+                StopFrame::StopPhase {
                     phase,
                     detail: detail.to_string(),
                 },
@@ -1757,7 +1623,7 @@ impl PoolService {
             Ok(()) => {
                 PoolIpcHandler::broadcast_stop_frame(
                     &stop_streams,
-                    StreamFrame::Done {
+                    StopFrame::Done {
                         exit_code: 0,
                         message: Some("stopped cleanly".into()),
                     },
@@ -1766,7 +1632,7 @@ impl PoolService {
             Err(e) => {
                 PoolIpcHandler::broadcast_stop_frame(
                     &stop_streams,
-                    StreamFrame::Done {
+                    StopFrame::Done {
                         exit_code: 1,
                         message: Some(format!("{e:#}")),
                     },
@@ -1775,12 +1641,8 @@ impl PoolService {
         }
         PoolIpcHandler::close_stop_streams(&stop_streams);
 
-        // STRICTLY AFTER `ArrayHandle::stop()` finishes: shutdown `ferraid-obs`
-        // (closing any active subscriber queues), shutdown IPC reactor
+        // STRICTLY AFTER `ArrayHandle::stop()` finishes: shutdown IPC reactor
         // (unlinking `pool.sock`), unlink `meta.json`, and release `PoolLockGuard`.
-        if let Some(obs) = observer.take() {
-            obs.shutdown();
-        }
         let srv_res = server.shutdown();
         let _ = remove_runtime_meta(&meta_path);
         drop(pool_lock_guard);
@@ -1841,9 +1703,9 @@ where
     {
         return Err(CliExitError::conflict(
             format!(
-                "pool '{}' uses nonraid-compat parity and is unverified; run \
-                 `ferraid nonraid verify {}` or start with `--read-only`",
-                target.pool_name, target.pool_name
+                "pool '{}' uses nonraid-compat parity and is unverified; start with `--read-only` \
+                 until parity verification support is available",
+                target.pool_name
             ),
             Some(ConflictReason::UnverifiedNonraidPool),
         )
@@ -1976,7 +1838,7 @@ where
 
     let timeout_ms = timeout_secs.saturating_mul(1000);
     let outcome = ipc::stop_stream(&target.pool_sock, force, timeout_ms, |frame| {
-        if let StreamFrame::StopPhase { phase, detail } = frame {
+        if let StopFrame::StopPhase { phase, detail } = frame {
             on_phase(phase, &detail);
         }
     })?;
@@ -2059,10 +1921,13 @@ mod tests {
     use crate::admin::pool_admin;
     use crate::admin::pool_create::{self, CreateOptions, DataInitMode};
     use crate::control::peer_auth::PeerPersona;
+    use ferraid_core::dev_adapters::WindowedDev;
+    use ferraid_core::file_dev::FileDev;
     use ferraid_datapath::disk::pool_lock::{
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
     };
     use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
+    use std::fs::File;
     use std::sync::atomic::AtomicU64;
 
     struct TmpDir(PathBuf);
@@ -2352,7 +2217,6 @@ mod tests {
         src.devices = vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")];
         src.scan_dir = Some(PathBuf::from("/tmp/devs"));
         src.intent_log_dir = Some(PathBuf::from("/mnt/nvme/intents"));
-        src.no_intent_bitmap = true;
         src.external_intent_policy = ExternalIntentErrorPolicy::FailClosed;
         src.config_backups = vec![
             PathBuf::from("/mnt/usb"),
@@ -2373,7 +2237,6 @@ mod tests {
         assert_eq!(dst.devices, src.devices);
         assert_eq!(dst.scan_dir, src.scan_dir);
         assert_eq!(dst.intent_log_dir, src.intent_log_dir);
-        assert!(dst.no_intent_bitmap);
         assert_eq!(
             dst.external_intent_policy,
             ExternalIntentErrorPolicy::FailClosed
@@ -2398,7 +2261,7 @@ mod tests {
 
         // Writing default hints clears any stale start_opts.json cleanly.
         let non_default = BootStartHints {
-            no_intent_bitmap: true,
+            allow_degraded: true,
             ..Default::default()
         };
         sync_boot_start_hints(&run_dir, guid, &non_default).unwrap();
@@ -2442,14 +2305,12 @@ mod tests {
         boot.waiter.wait().unwrap();
         assert_eq!(created.array_guid, boot.meta.array_guid);
 
-        let observer = Observer::spawn(boot.peek.clone()).unwrap();
         let handler = PoolIpcHandler {
             coord: boot.handle.clone(),
-            obs: observer.handle(),
+            peek: boot.peek.clone(),
             stop_requested: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             stop_streams: Arc::new(Mutex::new(Vec::new())),
-            next_sub_id: AtomicU64::new(0),
         };
         let admin_peer = PeerAuth {
             pid: std::process::id() as i32,
@@ -2457,6 +2318,48 @@ mod tests {
             gid: 0,
             persona: PeerPersona::Admin,
         };
+
+        // 0. Status and Events route cleanly through PeekHandle.
+        match handler.handle(admin_peer, RpcRequest::Status) {
+            HandlerAction::Reply(RpcResponse::Status(info)) => {
+                assert_eq!(info.boot_id, boot.boot_id);
+                assert_eq!(info.status.array_name, "renpool");
+            }
+            _ => panic!("expected Status reply"),
+        }
+        match handler.handle(
+            admin_peer,
+            RpcRequest::Events {
+                since_seq: None,
+                limit: None,
+                wait_ms: None,
+            },
+        ) {
+            HandlerAction::Reply(RpcResponse::Events { boot_id, .. }) => {
+                assert_eq!(boot_id, boot.boot_id);
+            }
+            _ => panic!("expected immediate Events reply"),
+        }
+        match handler.handle(
+            admin_peer,
+            RpcRequest::Events {
+                since_seq: Some(0),
+                limit: None,
+                wait_ms: Some(1_000),
+            },
+        ) {
+            HandlerAction::WaitEvents {
+                since_seq,
+                limit,
+                wait,
+                ..
+            } => {
+                assert_eq!(since_seq, Some(0));
+                assert_eq!(limit, None);
+                assert_eq!(wait, Duration::from_secs(1));
+            }
+            _ => panic!("expected WaitEvents for wait_ms > 0 with since_seq"),
+        }
 
         // 1. PreviewPlan and Execute strictly reject offline-only DiskRename.
         let rename_action = PlanAction::DiskRename {
@@ -2523,7 +2426,6 @@ mod tests {
         let st = boot.handle.status().unwrap();
         assert_eq!(st.state, ferraid_proto::status::ArrayState::Degraded);
 
-        observer.shutdown();
         boot.handle.settle().unwrap();
         boot.handle.shutdown();
         boot.join.join().unwrap().unwrap();
@@ -2601,5 +2503,364 @@ mod tests {
             format!("{err:#}").contains("changed device identity"),
             "got: {err:#}"
         );
+    }
+
+    struct ShortRunDir(PathBuf);
+    impl ShortRunDir {
+        fn new() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            // Keep run_dir short enough for `<run_dir>/pools/<64-hex-guid>/pool.sock`
+            // to stay strictly under Linux's 108-byte `SUN_LEN` limit.
+            let p = PathBuf::from(format!("/tmp/fps_{}_{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for ShortRunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid, scheme: ParityScheme) {
+        use ferraid_core::config_store::ConfigMirror;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DataDiskIdentity, MemberMeta, MemberRole, MemberState,
+        };
+        use ferraid_datapath::disk::host_config::PosixHostConfigStore;
+
+        let (d_slot, p_slot) = match scheme {
+            ParityScheme::Native => (None, None),
+            ParityScheme::NonraidPq => (Some(1), Some(0)),
+        };
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            metadata_mode: MetadataMode::External,
+            parity_scheme: scheme,
+            array_guid: guid,
+            array_name: name.into(),
+            granule_size: 4096,
+            region_size: 65536,
+            members: vec![
+                MemberMeta {
+                    guid: Guid([guid.0[0].wrapping_add(1); 32]),
+                    name: "d0".into(),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: d_slot,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: 1 << 20,
+                        part_uuid: None,
+                        gpt_disk_guid: None,
+                        hw_ids: Vec::new(),
+                        file_hint: Some("/tmp/fake_d0.img".into()),
+                    }),
+                },
+                MemberMeta {
+                    guid: Guid([guid.0[0].wrapping_add(2); 32]),
+                    name: "p0".into(),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    io_offset: 0,
+                    slot: p_slot,
+                    parity_epoch: 0,
+                    tail_geom: None,
+                    identity: Some(DataDiskIdentity {
+                        dev_len_bytes: 1 << 20,
+                        part_uuid: None,
+                        gpt_disk_guid: None,
+                        hw_ids: Vec::new(),
+                        file_hint: Some("/tmp/fake_p0.img".into()),
+                    }),
+                },
+            ],
+            replacements: Vec::new(),
+            lineage: Vec::new(),
+        };
+        let host_store = store_for_pool(Some(host_dir), guid, &[]).unwrap();
+        smol::block_on(
+            ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format_with_host(
+                Vec::new(),
+                host_store,
+                meta,
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cmd_up_with_outcome_refuses_foreign_pool_before_systemctl() {
+        let dir = TmpDir::new("up_foreign");
+        let scan_dir = dir.path().join("scan");
+        let orig_host = dir.path().join("orig_host");
+        let local_host = dir.path().join("local_host");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::create_dir_all(&orig_host).unwrap();
+        std::fs::create_dir_all(&local_host).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let d0 = scan_dir.join("d0.img");
+        let p0 = scan_dir.join("p0.img");
+        for p in [&d0, &p0] {
+            let f = File::create(p).unwrap();
+            f.set_len(20 << 20).unwrap();
+        }
+        let created = pool_create::format_pool_with_options(
+            "foreignup",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            64 << 10,
+            &CreateOptions {
+                metadata_mode: MetadataMode::Gpt,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(orig_host),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut cfg = PoolServiceConfig::for_pool("foreignup");
+        cfg.run_dir = Some(run_dir);
+        cfg.host_config_dir = Some(local_host);
+        cfg.scan_dir = Some(scan_dir);
+
+        let err =
+            cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+        let cli_err = err
+            .downcast_ref::<CliExitError>()
+            .expect("expected CliExitError");
+        assert_eq!(cli_err.code, EXIT_CONFLICT);
+        assert_eq!(
+            cli_err.conflict,
+            Some(ConflictReason::ForeignPoolNotImported {
+                pool_guid: created.array_guid,
+            })
+        );
+    }
+
+    #[test]
+    fn cmd_up_with_outcome_refuses_unverified_nonraid_rw_before_systemctl() {
+        let dir = TmpDir::new("up_nonraid");
+        let host_dir = dir.path().join("host");
+        let scan_dir = dir.path().join("scan");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let guid = Guid([0x41; 32]);
+        seed_external_host_pool(&host_dir, "nonraidup", guid, ParityScheme::NonraidPq);
+
+        let mut cfg = PoolServiceConfig::for_pool("nonraidup");
+        cfg.read_only = false;
+        cfg.run_dir = Some(run_dir);
+        cfg.host_config_dir = Some(host_dir);
+        cfg.scan_dir = Some(scan_dir);
+
+        let err =
+            cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+        let cli_err = err
+            .downcast_ref::<CliExitError>()
+            .expect("expected CliExitError");
+        assert_eq!(cli_err.code, EXIT_CONFLICT);
+        assert_eq!(
+            cli_err.conflict,
+            Some(ConflictReason::UnverifiedNonraidPool)
+        );
+    }
+
+    #[test]
+    fn cmd_up_with_outcome_refuses_already_live_pool_before_systemctl() {
+        let run_dir_guard = ShortRunDir::new();
+        let dir = TmpDir::new("up_live");
+        let host_dir = dir.path().join("host");
+        let scan_dir = dir.path().join("scan");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&scan_dir).unwrap();
+
+        let guid = Guid([0x61; 32]);
+        seed_external_host_pool(&host_dir, "liveup", guid, ParityScheme::Native);
+
+        let sock = pool_sock_path(run_dir_guard.path(), guid);
+        assert!(
+            sock.as_os_str().len() < 100,
+            "socket path too long: {}",
+            sock.display()
+        );
+        let pid = std::process::id();
+        write_runtime_meta(
+            &meta_json_path(run_dir_guard.path(), guid),
+            &RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "liveup".into(),
+                pid,
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        let policy = GroupPolicy::for_test_admin_uid(unsafe { libc::geteuid() });
+        let server = ipc::serve_with_policy(&sock, policy, |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let mut cfg = PoolServiceConfig::for_pool("liveup");
+        cfg.run_dir = Some(run_dir_guard.path().to_path_buf());
+        cfg.host_config_dir = Some(host_dir);
+        cfg.scan_dir = Some(scan_dir);
+
+        let err =
+            cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+        let cli_err = err
+            .downcast_ref::<CliExitError>()
+            .expect("expected CliExitError");
+        assert_eq!(cli_err.code, EXIT_CONFLICT);
+        assert_eq!(
+            cli_err.conflict,
+            Some(ConflictReason::PoolLocked {
+                holder_pid: Some(pid),
+            })
+        );
+
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn build_status_info_populates_telemetry_guest_hists_and_recent_events() {
+        use ferraid_core::array::{ArrayStats, DiskHealth};
+        use ferraid_core::disk::DiskMetrics;
+        use ferraid_core::disk_ref::DiskRef;
+        use ferraid_core::meta::{MemberRole, MemberState};
+        use ferraid_datapath::coordinator::{AttachedVdevBinding, CoreSnapshot};
+        use ferraid_datapath::io::metered_dev::{AtomicDiskTelemetry, AtomicIoClassHist};
+        use ferraid_proto::status::{
+            ArrayState, ArrayStatus, EventKind, MemberStatus, MetadataStatus, Severity,
+        };
+        use ferraid_proto::telemetry::IoClass;
+
+        let started_at = Instant::now() - Duration::from_millis(250);
+        let d_telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        d_telem.record_read_us(IoClass::Data, 150);
+        d_telem.record_write_us(IoClass::Data, 300);
+
+        let p_telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        p_telem.record_write_us(IoClass::Parity, 400);
+        p_telem.record_write_us(IoClass::Intent, 90);
+        p_telem.record_error(Instant::now());
+
+        let guest_telem = Arc::new(AtomicIoClassHist::new());
+        guest_telem.read.record_us(110);
+        guest_telem.write.record_us(220);
+        guest_telem.flush.record_us(50);
+
+        let snap = CoreSnapshot {
+            snapshot_version: 3,
+            boot_id: 987_654,
+            started_at,
+            status: ArrayStatus {
+                array_name: "peekpool".into(),
+                array_guid: Guid([0x77; 32]),
+                config_seqno: 4,
+                state: ArrayState::Healthy,
+                stats: ArrayStats::default(),
+                dirty_regions: 0,
+                members: vec![
+                    MemberStatus {
+                        name: "d0".into(),
+                        guid: Guid([0x01; 32]),
+                        role: MemberRole::Data,
+                        state: MemberState::Ok,
+                        dref: DiskRef::Data(0),
+                        dev_path: "/dev/null".into(),
+                        health: DiskHealth::Healthy,
+                        size_bytes: 1 << 20,
+                        metrics: DiskMetrics::default(),
+                        slot: None,
+                        io_offset: 0,
+                        failure_reason: None,
+                    },
+                    MemberStatus {
+                        name: "p0".into(),
+                        guid: Guid([0x02; 32]),
+                        role: MemberRole::Parity,
+                        state: MemberState::Ok,
+                        dref: DiskRef::Parity(0),
+                        dev_path: "/dev/null".into(),
+                        health: DiskHealth::Healthy,
+                        size_bytes: 1 << 20,
+                        metrics: DiskMetrics::default(),
+                        slot: None,
+                        io_offset: 0,
+                        failure_reason: None,
+                    },
+                ],
+                ops: Vec::new(),
+                recent_jobs: Vec::new(),
+                granule_size: 4096,
+                region_size: 65536,
+                parity_cover: 1 << 20,
+                metadata_mode: MetadataMode::Gpt,
+                metadata: MetadataStatus::default(),
+                parity_scheme: ParityScheme::Native,
+                read_only: false,
+                intent_degraded: false,
+                intent_degraded_members: Vec::new(),
+                warnings: Vec::new(),
+            },
+            disk_telemetry: vec![d_telem, p_telem],
+            vdevs: vec![AttachedVdevBinding {
+                name: "d0".into(),
+                dev_id: 0,
+                bdev_path: "/dev/null".into(),
+                symlink_path: None,
+                size_bytes: 1 << 20,
+                guest_telemetry: guest_telem,
+            }],
+            user_recovery_unavailable: false,
+        };
+        let peek = PeekHandle::new(snap);
+        for g in 1..=15u64 {
+            peek.emit_event(Severity::Info, EventKind::ScrubRepaired { granule: g });
+        }
+
+        let info = build_status_info(&peek);
+        assert_eq!(info.boot_id, 987_654);
+        assert!(info.uptime_ms >= 200);
+        assert!(info.uptime_secs <= info.uptime_ms / 1000 + 1);
+        assert_eq!(info.array_totals, ArrayLiveTotals::default());
+        assert_eq!(info.disk_os.len(), 2);
+        assert_eq!(info.disk_os[0].lat.class(IoClass::Data).read.count, 1);
+        assert_eq!(info.disk_os[0].lat.class(IoClass::Data).write.count, 1);
+        assert_eq!(info.disk_os[0].last_error_age_ms, None);
+        assert_eq!(info.disk_os[1].lat.class(IoClass::Parity).write.count, 1);
+        assert_eq!(info.disk_os[1].lat.class(IoClass::Intent).write.count, 1);
+        assert!(info.disk_os[1].last_error_age_ms.is_some());
+
+        assert_eq!(info.vdevs.len(), 1);
+        assert!(info.vdevs[0].mounts.is_empty());
+        assert_eq!(info.vdevs[0].guest_read_lat.count, 1);
+        assert_eq!(info.vdevs[0].guest_write_lat.count, 1);
+        assert_eq!(info.vdevs[0].guest_lat.count, 3);
+        assert_eq!(info.vdevs[0].guest_rates, DiskLiveRates::default());
+
+        assert_eq!(info.recent_events.len(), 10);
+        assert_eq!(info.recent_events[0].seq, 6);
+        assert_eq!(info.recent_events[9].seq, 15);
     }
 }

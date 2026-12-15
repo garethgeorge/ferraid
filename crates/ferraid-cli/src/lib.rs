@@ -4,5 +4,6 @@ pub mod cli_daemon;
 pub mod cli_offline;
 pub mod cli_test;
 pub mod render;
+pub mod sampler;
 #[cfg(feature = "tui")]
 pub mod tui;

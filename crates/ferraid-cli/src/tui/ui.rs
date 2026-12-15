@@ -232,7 +232,7 @@ fn render_reconnect_banner(state: &AppState, pool: &PoolSession, area: Rect, buf
     let msg = format!(
         " ▲ reconnecting to worker for pool '{}' (preserving {} samples)...",
         pool.pool_name,
-        pool.ticks.len()
+        pool.samples.len()
     );
     Paragraph::new(Span::styled(
         msg,

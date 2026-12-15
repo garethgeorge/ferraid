@@ -48,7 +48,7 @@ pub fn data_backing_len(usable: u64) -> u64 {
 /// `(pcover, region_size)`.
 pub fn parity_backing_len(pcover: u64, region_size: u64) -> u64 {
     let aligned_cover = align_up(pcover.max(1 << 20), 1 << 20);
-    MetaGeometry::dedicated_partition(
+    MetaGeometry::for_parity(
         MEMBER_META_TAIL_BYTES,
         aligned_cover,
         region_size,

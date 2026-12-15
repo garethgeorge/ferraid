@@ -21,7 +21,9 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, read_best, read_best_with_slot};
+use ferraid_core::config_store::{
+    ConfigMirror, ConfigStoreError, NoHost, read_best, read_best_with_slot,
+};
 use ferraid_core::format::svp::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
@@ -40,7 +42,7 @@ const SLOT_BYTES: u64 = 4 * PAGE;
 const DISK_LEN: u64 = 16 * PAGE;
 
 fn geom() -> MetaGeometry {
-    MetaGeometry::dedicated_data_partition(
+    MetaGeometry::for_data(
         DISK_LEN,
         MetaParams {
             config_slot_bytes: SLOT_BYTES,
@@ -213,7 +215,7 @@ fn multi_seed_config_mirror_chaos() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), init_meta.clone()),
+            ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
         )
         .unwrap_or_else(|e| panic!("seed {seed}: format failed: {e}"));
 
@@ -432,7 +434,7 @@ fn multi_seed_config_mirror_chaos() {
 
                     let all_pairs = pairs_by_indices(&devs, &all_indices);
                     let mut reassembled = drive(&mut ex, async move {
-                        ConfigMirror::read_agree(all_pairs, Some(&array_guid)).await
+                        ConfigMirror::read_agree(all_pairs, None::<NoHost>, Some(&array_guid)).await
                     })
                     .unwrap_or_else(|e| {
                         panic!("seed {seed} round {round}: post-crash read_agree failed: {e}")
@@ -525,7 +527,7 @@ fn multi_seed_config_mirror_chaos() {
         // Final full-set `read_agree` sanity check (including zombies): never Diverged.
         let all_pairs = pairs(&devs);
         let final_agree = drive(&mut ex, async move {
-            ConfigMirror::read_agree(all_pairs, Some(&array_guid)).await
+            ConfigMirror::read_agree(all_pairs, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("seed {seed}: final read_agree failed: {e}"));
         assert_eq!(final_agree.seqno(), committed_seqno);
@@ -563,7 +565,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             let mut ex = SimExecutor::from_seed(seed);
             let mut mirror = drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), init_meta.clone()),
+                ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
             )
             .expect("format");
             let step_start = match mode {
@@ -612,7 +614,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
 
                     let p = pairs(&devs);
                     let assembled = drive(&mut ex, async move {
-                        ConfigMirror::read_agree(p, Some(&array_guid)).await
+                        ConfigMirror::read_agree(p, None::<NoHost>, Some(&array_guid)).await
                     })
                     .expect("read_agree");
                     assert_eq!(assembled.seqno(), 3);
@@ -646,7 +648,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                 let mut ex = SimExecutor::from_seed(seed);
                 let mut mirror = drive(
                     &mut ex,
-                    ConfigMirror::format(pairs(&devs), init_meta.clone()),
+                    ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
                 )
                 .expect("format");
 
@@ -692,7 +694,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
 
                         let p = pairs(&devs);
                         let assembled = drive(&mut ex, async move {
-                            ConfigMirror::read_agree(p, Some(&array_guid)).await
+                            ConfigMirror::read_agree(p, None::<NoHost>, Some(&array_guid)).await
                         })
                         .expect("read_agree");
                         let m_rc = Rc::new(assembled);
@@ -777,7 +779,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), init_meta.clone()),
+            ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
         )
         .expect("format");
 
@@ -865,7 +867,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
 
         let p = pairs_by_indices(&devs, &order);
         let mut assembled = drive(&mut ex, async move {
-            ConfigMirror::read_agree(p, Some(&array_guid)).await
+            ConfigMirror::read_agree(p, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("seed {seed}: read_agree failed: {e}"));
 
@@ -951,19 +953,19 @@ fn split_brain_partitions_detected_as_diverged() {
         let mut ex = SimExecutor::from_seed(seed);
         let _ = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), init_meta.clone()),
+            ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
         )
         .expect("format");
 
         // Partition A = 0..split, Partition B = split..n_disks.
         let pa_disks = pairs(&devs[..split]);
         let part_a = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pa_disks, Some(&array_guid)).await
+            ConfigMirror::read_agree(pa_disks, None::<NoHost>, Some(&array_guid)).await
         })
         .expect("part A agree");
         let pb_disks = pairs(&devs[split..]);
         let part_b = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pb_disks, Some(&array_guid)).await
+            ConfigMirror::read_agree(pb_disks, None::<NoHost>, Some(&array_guid)).await
         })
         .expect("part B agree");
 
@@ -1015,7 +1017,7 @@ fn split_brain_partitions_detected_as_diverged() {
         }
         let all_p = pairs(&devs);
         let res = drive(&mut ex, async move {
-            ConfigMirror::read_agree(all_p, Some(&array_guid)).await
+            ConfigMirror::read_agree(all_p, None::<NoHost>, Some(&array_guid)).await
         });
         match res {
             Err(ConfigStoreError::Diverged { seqno }) => {
@@ -1039,7 +1041,7 @@ fn split_brain_partitions_detected_as_diverged() {
     let mut ex = SimExecutor::from_seed(seed);
     let _ = drive(
         &mut ex,
-        ConfigMirror::format(pairs(&devs), init_meta.clone()),
+        ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
     )
     .expect("format");
 
@@ -1049,14 +1051,14 @@ fn split_brain_partitions_detected_as_diverged() {
     let pa_disks = pairs(&devs[..2]);
     let pa = Rc::new(
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(pa_disks, Some(&array_guid)).await
+            ConfigMirror::read_agree(pa_disks, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap(),
     );
     let pb_disks = pairs(&devs[2..]);
     let pb = Rc::new(
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(pb_disks, Some(&array_guid)).await
+            ConfigMirror::read_agree(pb_disks, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap(),
     );
@@ -1073,7 +1075,7 @@ fn split_brain_partitions_detected_as_diverged() {
 
     let all_p = pairs(&devs);
     let agreed = drive(&mut ex, async move {
-        ConfigMirror::read_agree(all_p, Some(&array_guid)).await
+        ConfigMirror::read_agree(all_p, None::<NoHost>, Some(&array_guid)).await
     })
     .expect("identical content at equal seqno must agree");
     assert_eq!(agreed.seqno(), 2);
@@ -1101,7 +1103,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), init_meta.clone()),
+                ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
             )
             .unwrap(),
         );
@@ -1123,7 +1125,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), init_meta.clone()),
+                ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
             )
             .unwrap(),
         );
@@ -1146,7 +1148,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
 
         let all_p = pairs(&devs);
         let (assembled, report) = drive(&mut ex, async move {
-            ConfigMirror::assemble(all_p, Some(&array_guid)).await
+            ConfigMirror::assemble(all_p, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("mid-update cut {cut}: assemble failed: {e}"));
 
@@ -1193,7 +1195,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let mut ex = SimExecutor::from_seed(run_seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), init_meta.clone()),
+            ConfigMirror::format(pairs(&devs), None::<NoHost>, init_meta.clone()),
         )
         .unwrap();
         // Skip seqno 2 by failing disk 0 on write.
@@ -1228,7 +1230,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let all_p = pairs(&devs);
         let m = Rc::new(
             drive(&mut ex, async move {
-                ConfigMirror::read_agree(all_p, Some(&array_guid)).await
+                ConfigMirror::read_agree(all_p, None::<NoHost>, Some(&array_guid)).await
             })
             .unwrap(),
         );
@@ -1246,7 +1248,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let all_p = pairs(&devs);
         let m = Rc::new(
             drive(&mut ex, async move {
-                ConfigMirror::read_agree(all_p, Some(&array_guid)).await
+                ConfigMirror::read_agree(all_p, None::<NoHost>, Some(&array_guid)).await
             })
             .unwrap(),
         );
@@ -1287,7 +1289,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
 
         let all_p = pairs(&devs);
         let (final_m, _) = drive(&mut ex, async move {
-            ConfigMirror::assemble(all_p, Some(&array_guid)).await
+            ConfigMirror::assemble(all_p, None::<NoHost>, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("rf cut {cut}: recovery reboot failed: {e}"));
         assert_eq!(

@@ -8,9 +8,8 @@
 //! audited [`DoorbellChannel<T>`] primitive, which pairs a `Mutex<VecDeque<T>>`
 //! with an edge-triggered [`EventfdDoorbell`] (`was_empty -> ring()`).
 //!
-//! Read-only observability (`StatusInfo`, `Events`, `Subscribe`) does NOT travel
-//! over this mailbox; those queries are served directly by `ferraid-obs` over
-//! [`PeekHandle`].
+//! Read-only observability (`Status`, `Events`) does NOT travel over this
+//! mailbox; those queries read [`PeekHandle`] directly.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -23,7 +22,7 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_proto::rpc::{
@@ -33,33 +32,15 @@ use ferraid_proto::rpc::{
 use ferraid_proto::status::ArrayStatus;
 
 use super::peek::PeekHandle;
-use crate::io::metered_dev::GuestVdevTelemetry;
+use crate::io::metered_dev::AtomicIoClassHist;
 
-/// `Fail`/`Replace`/`Reattach`/`Scrub`/`PreviewPlan`/`Execute` replies
-/// cost at most a bounded amount of metadata IO (a mirrored-config commit; for
+/// `Fail`/`Replace`/`Reattach`/`Scrub`/`Execute` replies cost at most a
+/// bounded amount of metadata IO (a mirrored-config commit; for
 /// `Replace`/`Reattach` also formatting the spare's intent log and anchor).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// `Settle` flushes every member disk and settles all intent logs behind
 /// whatever guest IO is still draining.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Wait (bounded) for a coordinator round-trip reply; a timeout or a dead
-/// coordinator yields a clear error instead of wedging the caller.
-fn recv_reply<T>(
-    rx: &mpsc::Receiver<Result<T, String>>,
-    timeout: Duration,
-    verb: &str,
-) -> Result<T> {
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res.map_err(|e| anyhow::anyhow!(e)),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
-            "coordinator did not answer {verb} within {timeout:?}"
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err(anyhow::anyhow!("coordinator gone (no reply to {verb})"))
-        }
-    }
-}
 
 /// A single-count wakeup eventfd, wrapping the only `unsafe` this transport
 /// needs: creating the fd and firing it with an 8-byte write.
@@ -179,7 +160,7 @@ impl Wake for DoorbellWaker {
     }
 }
 
-/// Future wrapper that bridges cross-thread completions (`OffloadPool`,
+/// Future wrapper that bridges cross-thread completions (`smol::unblock`,
 /// `smol::Timer`) into `ferraid-coord`'s `io_uring`-backed event loop by
 /// ringing the coordinator's [`EventfdDoorbell`] whenever a worker thread wakes
 /// the task.
@@ -293,7 +274,7 @@ pub struct AttachedVdevBinding {
     pub bdev_path: String,
     pub symlink_path: Option<String>,
     pub size_bytes: u64,
-    pub guest_telemetry: Arc<GuestVdevTelemetry>,
+    pub guest_telemetry: Arc<AtomicIoClassHist>,
 }
 
 /// Structured coordinator error carrying an [`RpcErrorCode`] or
@@ -384,11 +365,6 @@ pub enum CoordMsg {
         action: JobAction,
         done: mpsc::Sender<Result<(), CoordRpcError>>,
     },
-    /// Stateless preview (`ActionPlan`) for an online action.
-    PreviewPlan {
-        action: PlanAction,
-        done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
-    },
     /// Compare-and-swap execution for an online mutation.
     Execute {
         action: PlanAction,
@@ -397,11 +373,7 @@ pub enum CoordMsg {
         confirm: ConfirmFlags,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     },
-    /// Storage-only 1 s housekeeping tick (runtime failure reconciliation,
-    /// dwell-based idle intent clearing, and `CoreStateSnapshot` publication).
-    HousekeepingTick { now_ms: u64 },
-    /// Request a graceful shutdown (wakes any paused background jobs and drains
-    /// pending secondary config mirrors).
+    /// Request a graceful shutdown (wakes any paused background jobs).
     Shutdown,
 }
 
@@ -416,7 +388,7 @@ impl CoordHandle {
         Self { channel, peek }
     }
 
-    /// Lock-free storage inspection handle shared with `ferraid-obs`.
+    /// Lock-free storage inspection handle shared with `ferraid-ipc`.
     pub fn peek(&self) -> &PeekHandle {
         &self.peek
     }
@@ -425,22 +397,50 @@ impl CoordHandle {
         self.channel.push(msg);
     }
 
+    /// Send a one-shot request built around `mpsc::channel` and wait up to
+    /// `timeout` for the raw coordinator reply `R`.
+    fn call_rpc<R>(
+        &self,
+        timeout: Duration,
+        verb: &str,
+        build: impl FnOnce(mpsc::Sender<R>) -> CoordMsg,
+    ) -> Result<R> {
+        let (tx, rx) = mpsc::channel();
+        self.send(build(tx));
+        match rx.recv_timeout(timeout) {
+            Ok(res) => Ok(res),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
+                "coordinator did not answer {verb} within {timeout:?}"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow::anyhow!("coordinator gone (no reply to {verb})"))
+            }
+        }
+    }
+
+    /// Send a request returning `Result<T, String>` and collapse coordinator-side
+    /// errors into `anyhow::Error`.
+    fn call<T>(
+        &self,
+        timeout: Duration,
+        verb: &str,
+        build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> CoordMsg,
+    ) -> Result<T> {
+        self.call_rpc(timeout, verb, build)?
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
     /// Lightweight mailbox liveness probe for systemd `WatchdogSec` petting.
     pub fn heartbeat(&self, timeout: Duration) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Heartbeat { done: tx });
-        rx.recv_timeout(timeout)
-            .context("coordinator heartbeat timed out")
+        self.call_rpc(timeout, "heartbeat", |done| CoordMsg::Heartbeat { done })
     }
 
     pub fn settle(&self) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Settle { done: tx });
-        recv_reply(&rx, SETTLE_TIMEOUT, "settle")
+        self.call(SETTLE_TIMEOUT, "settle", |done| CoordMsg::Settle { done })
     }
 
     /// Read the latest [`ArrayStatus`] directly from the published
-    /// [`CoreStateSnapshot`] without sending a message to `ferraid-coord`.
+    /// [`CoreSnapshot`] without sending a message to `ferraid-coord`.
     pub fn status(&self) -> Result<ArrayStatus> {
         anyhow::ensure!(self.peek.is_alive(), "coordinator not responding (stopped)");
         Ok(self.peek.array_status())
@@ -461,36 +461,33 @@ impl CoordHandle {
         });
     }
 
-    /// Record an operational event directly into the bounded transition ring
-    /// consumed by `ferraid-obs` (zero coordinator mailbox traffic).
+    /// Record an operational event directly into the bounded event ring in
+    /// `PeekHandle` (zero coordinator mailbox traffic).
     pub fn emit_event(&self, severity: Severity, kind: EventKind) {
-        self.peek.record_transition(severity, kind, false);
+        self.peek.emit_event(severity, kind);
     }
 
     /// Administratively fail the member named `disk`.
     pub fn fail(&self, disk: String) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Fail { disk, done: tx });
-        recv_reply(&rx, ADMIN_TIMEOUT, "fail")
+        self.call(ADMIN_TIMEOUT, "fail", |done| CoordMsg::Fail { disk, done })
     }
 
     /// Replace the failed member named `disk` with a fresh backing device at
     /// `path` and start a background rebuild.
     pub fn replace(&self, disk: String, path: PathBuf) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Replace {
+        self.call(ADMIN_TIMEOUT, "replace", |done| CoordMsg::Replace {
             disk,
             path,
-            done: tx,
-        });
-        recv_reply(&rx, ADMIN_TIMEOUT, "replace")
+            done,
+        })
     }
 
     /// Rebuild the failed member named `disk` onto its own recorded device.
     pub fn reattach(&self, disk: String) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Reattach { disk, done: tx });
-        recv_reply(&rx, ADMIN_TIMEOUT, "reattach")
+        self.call(ADMIN_TIMEOUT, "reattach", |done| CoordMsg::Reattach {
+            disk,
+            done,
+        })
     }
 
     /// Start a background scrub (`verify_only = false`).
@@ -502,13 +499,10 @@ impl CoordHandle {
     /// verification (`verify_only = true`), returning the structured
     /// coordinator RPC result.
     pub fn scrub_or_verify_rpc(&self, verify_only: bool) -> Result<Result<OpKind, CoordRpcError>> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Scrub {
+        self.call_rpc(ADMIN_TIMEOUT, "scrub/verify", |done| CoordMsg::Scrub {
             verify_only,
-            done: tx,
-        });
-        rx.recv_timeout(ADMIN_TIMEOUT)
-            .context("coordinator did not answer scrub/verify")
+            done,
+        })
     }
 
     /// Start a background scrub or verify sweep, collapsing errors into `anyhow`.
@@ -523,14 +517,11 @@ impl CoordHandle {
         op: OpKind,
         action: JobAction,
     ) -> Result<Result<(), CoordRpcError>> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::JobControl {
+        self.call_rpc(ADMIN_TIMEOUT, "job_control", |done| CoordMsg::JobControl {
             op,
             action,
-            done: tx,
-        });
-        rx.recv_timeout(ADMIN_TIMEOUT)
-            .context("coordinator did not answer job_control")
+            done,
+        })
     }
 
     /// Cooperatively pause, resume, or cancel a running background job.
@@ -539,15 +530,16 @@ impl CoordHandle {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Stateless preview (`PreviewPlan`) for an online action.
+    /// Stateless preview (`PreviewPlan`) for an online action, computed
+    /// directly from the latest published [`CoreSnapshot`] without entering
+    /// `ferraid-coord`'s mailbox.
     pub fn preview_plan_rpc(
         &self,
         action: PlanAction,
     ) -> Result<Result<ActionPlan, CoordRpcError>> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::PreviewPlan { action, done: tx });
-        rx.recv_timeout(ADMIN_TIMEOUT)
-            .context("coordinator did not answer preview_plan")
+        anyhow::ensure!(self.peek.is_alive(), "coordinator not responding (stopped)");
+        let snap = self.peek.snapshot();
+        Ok(super::admin_ops::preview_online_plan(&snap, &action))
     }
 
     /// Compare-and-swap execution (`Execute`) for an online action.
@@ -558,16 +550,13 @@ impl CoordHandle {
         expected_seqno: u64,
         confirm: ConfirmFlags,
     ) -> Result<Result<ExecuteOutcome, CoordRpcError>> {
-        let (tx, rx) = mpsc::channel();
-        self.send(CoordMsg::Execute {
+        self.call_rpc(ADMIN_TIMEOUT, "execute", |done| CoordMsg::Execute {
             action,
             expected_fingerprint,
             expected_seqno,
             confirm,
-            done: tx,
-        });
-        rx.recv_timeout(ADMIN_TIMEOUT)
-            .context("coordinator did not answer execute")
+            done,
+        })
     }
 
     pub fn shutdown(&self) {

@@ -339,7 +339,7 @@ fn windowed_tail_log_survives_underlying_power_cut() {
     let meta = MetaParams {
         config_slot_bytes: 4096,
     };
-    let geom = MetaGeometry::dedicated_partition(PART2_LEN, usable_u64, REGION, meta).unwrap();
+    let geom = MetaGeometry::for_parity(PART2_LEN, usable_u64, REGION, meta).unwrap();
     let usable = usable_u64 as usize;
     let params = IntentParams::new([0xA5; 16], REGION, 8);
     assert!(geom.intent_window_len() >= params.device_len_required());

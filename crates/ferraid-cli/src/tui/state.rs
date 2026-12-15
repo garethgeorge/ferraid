@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::Guid;
-use ferraid_proto::rpc::{ArrayEvent, JobAction, MetricsTick, Severity, StatusInfo, StreamFrame};
+use ferraid_proto::rpc::{ArrayEvent, JobAction, Severity, StatusInfo};
 
-/// Client-side rolling `MetricsTick` ring capacity (up to 240 s at 1 s).
+use crate::sampler::{MetricsSample, TelemetrySampler};
+
+/// Client-side rolling `MetricsSample` ring capacity (up to 240 s at 1 s).
 pub const MAX_RING_SAMPLES: usize = 240;
 /// Maximum events retained in the TUI live-event panel.
 pub const MAX_EVENT_LOG: usize = 256;
@@ -105,11 +107,13 @@ pub struct PoolSession {
     pub pool_sock: PathBuf,
     pub snapshot: Option<StatusInfo>,
     pub last_boot_id: Option<u64>,
-    pub ticks: VecDeque<MetricsTick>,
+    pub samples: VecDeque<MetricsSample>,
     pub events: VecDeque<ArrayEvent>,
     pub reconnecting: bool,
     pub lagged_skipped: u64,
     pub peer_read_only: bool,
+    sampler: TelemetrySampler,
+    disk_bw_samples: VecDeque<Vec<u64>>,
 }
 
 impl PoolSession {
@@ -120,72 +124,52 @@ impl PoolSession {
             pool_sock,
             snapshot: None,
             last_boot_id: None,
-            ticks: VecDeque::with_capacity(MAX_RING_SAMPLES),
+            samples: VecDeque::with_capacity(MAX_RING_SAMPLES),
             events: VecDeque::with_capacity(MAX_EVENT_LOG),
             reconnecting: false,
             lagged_skipped: 0,
             peer_read_only: false,
+            sampler: TelemetrySampler::new(),
+            disk_bw_samples: VecDeque::with_capacity(MAX_RING_SAMPLES),
         }
     }
 
-    pub fn apply_frame(&mut self, frame: StreamFrame) {
-        match frame {
-            StreamFrame::Snapshot(info) => {
-                let info = *info;
-                self.reconnecting = false;
-                self.pool_name = info.status.array_name.clone();
-                let boot_changed = self.last_boot_id.is_some_and(|prev| prev != info.boot_id);
-                self.last_boot_id = Some(info.boot_id);
-                if self.events.is_empty() || boot_changed {
-                    for ev in &info.recent_events {
-                        self.push_event(ev.clone());
-                    }
-                }
-                self.snapshot = Some(info);
+    pub fn apply_status(&mut self, mut info: StatusInfo) {
+        self.reconnecting = false;
+        self.pool_name = info.status.array_name.clone();
+        let boot_changed = self.last_boot_id.is_some_and(|prev| prev != info.boot_id);
+        self.last_boot_id = Some(info.boot_id);
+        if self.events.is_empty() || boot_changed {
+            for ev in &info.recent_events {
+                self.push_event(ev.clone());
             }
-            StreamFrame::MetricsTick(tick) => {
-                self.reconnecting = false;
-                // Patch cached StatusInfo live fields so tables stay fresh
-                // between 10 s Snapshot resyncs.
-                if let Some(ref mut snap) = self.snapshot {
-                    snap.status.dirty_regions = tick.dirty_regions;
-                    snap.status.ops = tick.ops.clone();
-                    snap.array_totals = tick.array_totals;
-                    for dt in &tick.disks {
-                        let idx = dt.member_idx as usize;
-                        if let Some(m) = snap.status.members.get_mut(idx) {
-                            m.metrics.inflight = dt.inflight;
-                            m.metrics.read_errors = dt.read_errors;
-                            m.metrics.write_errors = dt.write_errors;
-                            m.metrics.intent_errors = dt.intent_errors;
-                        }
-                        if let Some(os) = snap.disk_os.get_mut(idx) {
-                            os.rates = dt.rates;
-                            os.intent_writes_per_sec = dt.intent_writes_per_sec;
-                            os.intent_p99_us = dt.intent_p99_us;
-                        }
-                    }
-                    for vt in &tick.vdevs {
-                        if let Some(v) = snap.vdevs.get_mut(vt.vdev_idx as usize) {
-                            v.guest_rates = vt.guest_rates;
-                        }
-                    }
-                }
-                if self.ticks.len() >= MAX_RING_SAMPLES {
-                    self.ticks.pop_front();
-                }
-                self.ticks.push_back(tick);
-            }
-            StreamFrame::Event(ev) => {
-                self.reconnecting = false;
-                self.push_event(ev);
-            }
-            StreamFrame::Lagged { skipped_events } => {
-                self.lagged_skipped = self.lagged_skipped.saturating_add(skipped_events);
-            }
-            StreamFrame::StopPhase { .. } | StreamFrame::Done { .. } => {
-                self.reconnecting = true;
-            }
+        }
+        let sample = self.sampler.observe(&mut info);
+        if self.samples.len() >= MAX_RING_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+
+        let disk_bw: Vec<u64> = info
+            .disk_os
+            .iter()
+            .map(|os| os.rates.read_bps.saturating_add(os.rates.write_bps) / 1024)
+            .collect();
+        if self.disk_bw_samples.len() >= MAX_RING_SAMPLES {
+            self.disk_bw_samples.pop_front();
+        }
+        self.disk_bw_samples.push_back(disk_bw);
+
+        self.snapshot = Some(info);
+    }
+
+    pub fn apply_events(&mut self, events: Vec<ArrayEvent>, missed: u64) {
+        self.reconnecting = false;
+        if missed > 0 {
+            self.lagged_skipped = self.lagged_skipped.saturating_add(missed);
+        }
+        for ev in events {
+            self.push_event(ev);
         }
     }
 
@@ -215,17 +199,17 @@ impl PoolSession {
         interval_ms: u64,
     ) -> Vec<(f64, f64, f64, f64)> {
         let max_n = window.sample_count(interval_ms);
-        let skip = self.ticks.len().saturating_sub(max_n);
-        let slice_len = self.ticks.len().saturating_sub(skip);
+        let skip = self.samples.len().saturating_sub(max_n);
+        let slice_len = self.samples.len().saturating_sub(skip);
         let dt_s = interval_ms.max(1_000) as f64 / 1000.0;
         let to_mib = |bps: u64| bps as f64 / (1024.0 * 1024.0);
-        self.ticks
+        self.samples
             .iter()
             .skip(skip)
             .enumerate()
-            .map(|(i, tick)| {
+            .map(|(i, sample)| {
                 let x = -((slice_len.saturating_sub(1 + i)) as f64) * dt_s;
-                let t = &tick.array_totals;
+                let t = &sample.array_totals;
                 (
                     x,
                     to_mib(t.dev_read_bps),
@@ -238,28 +222,32 @@ impl PoolSession {
 
     /// Recent per-disk total bandwidth samples (KiB/s) for inline mini sparkline.
     pub fn disk_bw_sparkline(&self, member_idx: usize, max_points: usize) -> Vec<u64> {
-        let skip = self.ticks.len().saturating_sub(max_points);
-        self.ticks
+        let skip = self.disk_bw_samples.len().saturating_sub(max_points);
+        self.disk_bw_samples
             .iter()
             .skip(skip)
-            .map(|tick| {
-                tick.disks
-                    .iter()
-                    .find(|d| d.member_idx as usize == member_idx)
-                    .map(|d| (d.rates.read_bps.saturating_add(d.rates.write_bps)) / 1024)
-                    .unwrap_or(0)
-            })
+            .map(|row| row.get(member_idx).copied().unwrap_or(0))
+            .collect()
+    }
+
+    /// Recent write-amplification values (`write_amp_x100`) for trend sparklines.
+    pub fn write_amp_series(&self, max_points: usize) -> Vec<Option<u32>> {
+        let skip = self.samples.len().saturating_sub(max_points);
+        self.samples
+            .iter()
+            .skip(skip)
+            .map(|sample| sample.array_totals.write_amp_x100)
             .collect()
     }
 
     /// Recent latency p99 values in microseconds (`guest_p99`, `disk_p99`) for sparklines.
     pub fn latency_p99_series(&self, max_points: usize) -> (Vec<u64>, Vec<u64>) {
-        let skip = self.ticks.len().saturating_sub(max_points);
+        let skip = self.samples.len().saturating_sub(max_points);
         let mut guest = Vec::new();
         let mut disk = Vec::new();
-        for tick in self.ticks.iter().skip(skip) {
-            guest.push(tick.array_totals.guest_p99_us.unwrap_or(0));
-            disk.push(tick.array_totals.dev_p99_us.unwrap_or(0));
+        for sample in self.samples.iter().skip(skip) {
+            guest.push(sample.array_totals.guest_p99_us.unwrap_or(0));
+            disk.push(sample.array_totals.dev_p99_us.unwrap_or(0));
         }
         (guest, disk)
     }
@@ -327,12 +315,18 @@ impl AppState {
         self.pools.get_mut(self.active_pool)
     }
 
-    pub fn apply_frame(&mut self, pool_idx: usize, frame: StreamFrame) {
+    pub fn apply_status(&mut self, pool_idx: usize, info: StatusInfo) {
         if let Some(pool) = self.pools.get_mut(pool_idx) {
-            pool.apply_frame(frame);
+            pool.apply_status(info);
             if pool_idx == self.active_pool {
                 self.clamp_selected_disk();
             }
+        }
+    }
+
+    pub fn apply_events(&mut self, pool_idx: usize, events: Vec<ArrayEvent>, missed: u64) {
+        if let Some(pool) = self.pools.get_mut(pool_idx) {
+            pool.apply_events(events, missed);
         }
     }
 
@@ -459,14 +453,12 @@ impl AppState {
                     "events filter: all severities".into()
                 });
             }
-            KeyCode::Tab => {
-                if self.pools.len() > 1 {
-                    self.active_pool = (self.active_pool + 1) % self.pools.len();
-                    self.selected_disk = 0;
-                    self.clamp_selected_disk();
-                    if let Some(p) = self.current_pool() {
-                        self.footer_notice = Some(format!("switched to pool '{}'", p.pool_name));
-                    }
+            KeyCode::Tab if self.pools.len() > 1 => {
+                self.active_pool = (self.active_pool + 1) % self.pools.len();
+                self.selected_disk = 0;
+                self.clamp_selected_disk();
+                if let Some(p) = self.current_pool() {
+                    self.footer_notice = Some(format!("switched to pool '{}'", p.pool_name));
                 }
             }
             KeyCode::Char('p') => {

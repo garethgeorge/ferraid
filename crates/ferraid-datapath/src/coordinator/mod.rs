@@ -1,13 +1,11 @@
 //! The array coordinator (`ferraid-coord`): one thread owning the `ArrayCore`
 //! and all stateful storage mechanics — member-disk io_uring IO wrapped in
 //! [`MeteredUringDev`], per-parity write-intent logs, mirrored config commits
-//! (offloaded onto [`OffloadPool`]), stripe locks, stateless `PreviewPlan ->
+//! (offloaded via `smol::unblock`), stripe locks, stateless `PreviewPlan ->
 //! Execute` mutations, and cooperative background storage jobs.
 //!
-//! All QoL observability (`EventBus`, `SubscriberQueue`, `RateWindow`, rolling
-//! delta calculations, `/proc/self/mountinfo` polling, and `StatusInfo` /
-//! `MetricsTick` assembly) lives off this thread in
-//! `ferraid_control::control::observer`, communicating strictly through [`PeekHandle`].
+//! Read-only observability (`Status`, `Events`) never travels through this
+//! thread's mailbox — `ferraid-ipc` reads [`PeekHandle`] directly.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -21,11 +19,11 @@ use ferraid_core::array::ArrayCore;
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole};
-use ferraid_proto::status::{ArrayState, EventKind, FailureReason, JobOutcome, Severity};
+use ferraid_proto::status::{ArrayState, EventKind, JobOutcome, Severity};
 
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringReactor;
-use crate::offload::{OffloadError, OffloadPool};
+use crate::offload::OffloadError;
 
 mod admin_ops;
 mod boot;
@@ -39,20 +37,17 @@ mod replace;
 mod tests;
 
 pub(crate) use boot::drive_to_completion;
-use boot::{
-    AssembledInfo, DEFAULT_REBUILD_CHECKPOINT_BYTES, DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
-    assemble_core,
-};
-pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions};
+use boot::{AssembledInfo, assemble_core};
+pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevSpec};
 use config::ConfigManager;
-use jobs::{HousekeepingTimer, JobRegistry, run_idle_clear};
+use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
     AttachedVdevBinding, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome, IoReply,
     QueueBridge, VdevOp,
 };
 use mailbox::{DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
-pub use peek::{CoreStateSnapshot, PeekHandle, RawJobProgress, TransitionEvent};
+pub use peek::{CoreSnapshot, PeekHandle};
 
 type Dev = WindowedDev<MeteredUringDev>;
 type Core = ArrayCore<Dev>;
@@ -60,7 +55,7 @@ type Core = ArrayCore<Dev>;
 /// Dwell before an idle dirty region is durably cleared.
 const DWELL_MS: u64 = 10_000;
 /// Fixed storage-only housekeeping cadence (failure reconciliation, idle intent
-/// clearing, and `CoreStateSnapshot` refresh for `ferraid-obs`).
+/// clearing, and [`CoreSnapshot`] refresh).
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---- Public Spawn API ------------------------------------------------------
@@ -111,10 +106,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
                 handle,
                 peek,
                 join,
-                vdev_sizes: info.vdev_sizes,
-                vdev_io_aligns: info.vdev_io_aligns,
-                vdev_names: info.vdev_names,
-                vdev_guids: info.vdev_guids,
+                vdevs: info.vdevs,
                 boot_id: info.boot_id,
                 meta: info.meta,
                 seqno: info.seqno,
@@ -134,13 +126,12 @@ pub(crate) struct BootContext {
     pub(crate) array_guid: Guid,
     pub(crate) boot_id: u64,
     pub(crate) started_at: Instant,
-    pub(crate) vdev_sizes: Vec<u64>,
+    pub(crate) vdevs: Vec<VdevSpec>,
     pub(crate) iparams: ferraid_core::intent::IntentParams,
     pub(crate) parity_cover: u64,
     pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,
     pub(crate) intent_log_dir: Option<PathBuf>,
-    pub(crate) clean_flag_only: bool,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
 }
@@ -150,7 +141,6 @@ pub(crate) struct CoordState {
     exe: Rc<smol::LocalExecutor<'static>>,
     pub(crate) reactor: UringReactor,
     doorbell: Arc<EventfdDoorbell>,
-    pub(crate) offload: OffloadPool,
     inflight: Rc<Cell<usize>>,
     pub(crate) config: Rc<ConfigManager>,
     pub(crate) jobs: JobRegistry,
@@ -158,7 +148,6 @@ pub(crate) struct CoordState {
     pub(crate) boot: BootContext,
     pub(crate) peek: PeekHandle,
     pub(crate) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
-    pub(crate) failure_reasons: Rc<RefCell<BTreeMap<Guid, FailureReason>>>,
     pub(crate) shutdown_flag: Rc<Cell<bool>>,
     pub(crate) attached_vdevs: RefCell<Vec<AttachedVdevBinding>>,
     pub(crate) user_recovery_unavailable: Cell<bool>,
@@ -176,14 +165,22 @@ impl CoordState {
             .detach();
     }
 
-    /// Run a blocking closure on `OffloadPool` while automatically waking the
-    /// coordinator's `io_uring` doorbell upon completion.
+    /// Run a blocking closure via `smol::unblock` with panic containment while
+    /// automatically waking the coordinator's `io_uring` doorbell upon
+    /// completion.
     pub(super) async fn run_offload<F, R>(&self, f: F) -> Result<R, OffloadError>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        wake_doorbell(Arc::clone(&self.doorbell), self.offload.run(f)).await
+        wake_doorbell(
+            Arc::clone(&self.doorbell),
+            smol::unblock(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .map_err(|_| OffloadError::Panicked)
+            }),
+        )
+        .await
     }
 
     fn handle(self: &Rc<Self>, msg: CoordMsg, shutting_down: &mut bool) {
@@ -220,7 +217,6 @@ impl CoordState {
             }
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
-            CoordMsg::PreviewPlan { action, done } => self.on_preview_plan(action, done),
             CoordMsg::Execute {
                 action,
                 expected_fingerprint,
@@ -228,7 +224,6 @@ impl CoordState {
                 confirm,
                 done,
             } => self.on_execute(action, expected_fingerprint, expected_seqno, confirm, done),
-            CoordMsg::HousekeepingTick { now_ms } => self.on_housekeeping_tick(now_ms),
             CoordMsg::Shutdown => {
                 if !*shutting_down {
                     *shutting_down = true;
@@ -248,61 +243,50 @@ impl CoordState {
         *self.attached_vdevs.borrow_mut() = vdevs;
         self.user_recovery_unavailable
             .set(user_recovery_unavailable);
-        self.publish_core_snapshot();
+        self.publish_snapshot();
         if reattached_count > 0 {
-            self.peek.record_transition(
+            self.peek.emit_event(
                 Severity::Info,
                 EventKind::WorkerRecovered {
                     reattached_vdevs: reattached_count,
                 },
-                true,
             );
-        } else {
-            self.peek.notify_snapshot_changed();
         }
     }
 
     /// Storage-only 1 s housekeeping pass: failure reconciliation, dwell-based
-    /// idle intent clearing, and atomic [`CoreStateSnapshot`] publication.
+    /// idle intent clearing, and atomic [`CoreSnapshot`] publication.
     fn on_housekeeping_tick(self: &Rc<Self>, now_ms: u64) {
-        self.check_state_transition();
-        self.check_intent_degraded_transitions();
-        self.check_mirror_degraded();
+        self.sync_array_state();
+        self.sync_intent_degraded();
+        self.sync_mirror_degraded();
 
         if !self.boot.read_only {
             self.reconcile_failed_members();
 
-            if !self.jobs.recovery.running()
-                && !self.boot.clean_flag_only
-                && self.jobs.idle_clear.try_begin()
-            {
+            if !self.jobs.recovery.running() && self.jobs.try_begin_idle_clear() {
                 let state = Rc::clone(self);
                 self.spawn(async move {
-                    let completed =
-                        run_idle_clear(&state.core, &state.jobs.idle_clear, now_ms, DWELL_MS).await;
+                    let completed = run_idle_clear(&state.core, now_ms, DWELL_MS).await;
                     let cleared = match completed.outcome {
                         JobOutcome::IdleClear { cleared_regions } => cleared_regions,
                         _ => 0,
                     };
                     let error = completed.error.clone();
-                    state
-                        .jobs
-                        .finish_job(&state.jobs.idle_clear, Some(completed));
+                    state.jobs.finish_idle_clear(completed);
                     if let Some(msg) = error {
-                        state.peek.record_transition(
-                            Severity::Warn,
-                            EventKind::IdleClearFailed { error: msg },
-                            false,
-                        );
+                        state
+                            .peek
+                            .emit_event(Severity::Warn, EventKind::IdleClearFailed { error: msg });
                     }
                     if cleared > 0 {
-                        state.publish_core_snapshot();
+                        state.publish_snapshot();
                     }
                 });
             }
         }
 
-        self.publish_core_snapshot();
+        self.publish_snapshot();
     }
 }
 
@@ -323,56 +307,24 @@ fn run(
     let exe = Rc::new(smol::LocalExecutor::new());
 
     let boot = assemble_core(&devices, &opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
-    let meta = boot.info.meta.clone();
-    let seqno = boot.info.seqno;
-    let boot_id = boot.info.boot_id;
-    let started_at = boot.started_at;
-    let array_guid = meta.array_guid;
-    let vdev_sizes = boot.info.vdev_sizes.clone();
-    let read_only = boot.read_only;
-    let read_only_was_clean = boot.read_only_was_clean;
-    let n_parity = meta.members_of(MemberRole::Parity).count();
+    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
     let granule_size = boot.core.layout().granule_size();
     let region_size = boot.core.layout().region_size();
+    let read_only = boot.boot_ctx.read_only;
+    let read_only_was_clean = boot.read_only_was_clean;
     let resume_rebuild = boot.resume_rebuild;
+    let started_at = boot.boot_ctx.started_at;
 
-    let dev_telemetry = Rc::new(RefCell::new(boot.dev_telemetry));
-    let doorbell = channel.doorbell();
-    let config = Rc::new(ConfigManager::new(
-        boot.mirror,
-        meta,
-        seqno,
-        boot.fanout,
-        boot.dev_paths,
-        boot.meta_paths,
-        boot.dev_inodes,
-        boot.config_redundancy_warning,
-        boot.intent_log_dir.clone(),
-        Some(Arc::clone(&doorbell)),
-    ));
-    config.set_external_intent_inodes(boot.external_intent_inodes);
-    config.attach_telemetry(Rc::clone(&dev_telemetry));
-
-    let checkpoint_bytes = opts
-        .rebuild_checkpoint_bytes
-        .unwrap_or(DEFAULT_REBUILD_CHECKPOINT_BYTES)
-        .max(granule_size);
-    let checkpoint_interval = Duration::from_secs(
-        opts.rebuild_checkpoint_interval_secs
-            .unwrap_or(DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS)
-            .max(1),
-    );
-
-    let peek = PeekHandle::new(CoreStateSnapshot::placeholder(
-        boot_id,
+    let peek = PeekHandle::new(CoreSnapshot::placeholder(
+        boot.boot_ctx.boot_id,
         started_at,
         &boot.info.meta,
-        seqno,
+        boot.info.seqno,
         boot.core.stats(),
         granule_size,
         region_size,
-        boot.parity_cover,
-        config.metadata_status(),
+        boot.boot_ctx.parity_cover,
+        boot.config.metadata_status(),
         read_only,
     ));
 
@@ -382,52 +334,55 @@ fn run(
         n_parity,
         boot.core.intent_degraded_count(),
     );
-    let boot_ctx = BootContext {
-        array_guid,
-        boot_id,
-        started_at,
-        vdev_sizes,
-        iparams: boot.iparams,
-        parity_cover: boot.parity_cover,
-        scrub_total_granules: boot.scrub_total_granules,
-        read_only,
-        intent_log_dir: boot.intent_log_dir,
-        clean_flag_only: boot.clean_flag_only,
-        rebuild_checkpoint_bytes: checkpoint_bytes,
-        rebuild_checkpoint_interval: checkpoint_interval,
-    };
 
     let state = Rc::new(CoordState {
-        core: boot.core.clone(),
+        core: boot.core,
         exe: Rc::clone(&exe),
         reactor: reactor.clone(),
-        doorbell,
-        offload: boot.offload,
+        doorbell: channel.doorbell(),
         inflight: Rc::new(Cell::new(0usize)),
-        config,
+        config: boot.config,
         jobs: JobRegistry::new(granule_size, region_size),
         transitions,
-        boot: boot_ctx,
+        boot: boot.boot_ctx,
         peek: peek.clone(),
-        dev_telemetry,
-        failure_reasons: Rc::new(RefCell::new(boot.failure_reasons)),
+        dev_telemetry: boot.dev_telemetry,
         shutdown_flag: Rc::new(Cell::new(false)),
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
     });
-    state.publish_core_snapshot();
+    state.publish_snapshot();
 
     let _ = assembled_tx.send(Ok((boot.info, peek.clone())));
 
     let mut shutting_down = false;
     state.start_boot_recovery(read_only, read_only_was_clean, resume_rebuild, ready_tx);
 
-    let _hk_timer =
-        HousekeepingTimer::spawn(Arc::clone(&channel), started_at, HOUSEKEEPING_INTERVAL)?;
+    let mut hk_task = Some(exe.spawn({
+        let state = Rc::clone(&state);
+        let doorbell = channel.doorbell();
+        async move {
+            loop {
+                wake_doorbell(
+                    Arc::clone(&doorbell),
+                    smol::Timer::after(HOUSEKEEPING_INTERVAL),
+                )
+                .await;
+                if state.shutdown_flag.get() {
+                    break;
+                }
+                let now_ms = started_at.elapsed().as_millis() as u64;
+                state.on_housekeeping_tick(now_ms);
+            }
+        }
+    }));
 
     let loop_res = loop {
         for msg in channel.drain() {
             state.handle(msg, &mut shutting_down);
+        }
+        if shutting_down {
+            hk_task.take();
         }
 
         while exe.try_tick() {}
@@ -451,7 +406,7 @@ fn run(
         }
     };
 
-    drop(_hk_timer);
+    drop(hk_task);
     peek.mark_stopped();
     loop_res
 }

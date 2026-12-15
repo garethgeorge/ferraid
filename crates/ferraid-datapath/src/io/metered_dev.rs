@@ -7,19 +7,22 @@
 //!   `Arc<AtomicDiskTelemetry>` and an [`IoClass`] tag so Data, Parity, Intent,
 //!   and Config IO on the same physical disk share one lock-free telemetry
 //!   record without `dyn Trait` and without copying a full histogram struct on
-//!   every IOP (each IOP updates one 8-byte bucket plus count/sum/max via
-//!   `Relaxed` atomics).
-//! - [`AtomicDiskTelemetry`] and [`GuestVdevTelemetry`] are `Send + Sync`,
-//!   allowing `ferraid-obs` to snapshot OS and guest histograms directly from
-//!   its own thread without blocking or interrupting `ferraid-coord`.
+//!   every IOP (each IOP updates one 8-byte bucket plus sum/max via `Relaxed`
+//!   atomics).
+//! - [`AtomicDiskTelemetry`] and [`AtomicIoClassHist`] are `Send + Sync`,
+//!   allowing `ferraid-obs` / `ferraid-control` to snapshot OS and guest
+//!   histograms directly from another thread without blocking or interrupting
+//!   `ferraid-coord`.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevResult};
-use ferraid_proto::telemetry::{ClassLatencyHists, DevIoClassHist, IoClass, LatencyHist};
+use ferraid_proto::telemetry::{
+    ClassLatencyHists, DevIoClassHist, DiskOsSnapshot, IoClass, LatencyHist,
+};
 
 use crate::io::uring_dev::UringDev;
 
@@ -31,7 +34,6 @@ const NO_ERROR_MS: u64 = u64::MAX;
 /// locks).
 pub struct AtomicLatencyHist {
     buckets: [AtomicU64; LatencyHist::NUM_BUCKETS],
-    count: AtomicU64,
     sum_us: AtomicU64,
     max_us: AtomicU64,
 }
@@ -55,19 +57,17 @@ impl AtomicLatencyHist {
     pub const fn new() -> Self {
         Self {
             buckets: [const { AtomicU64::new(0) }; LatencyHist::NUM_BUCKETS],
-            count: AtomicU64::new(0),
             sum_us: AtomicU64::new(0),
             max_us: AtomicU64::new(0),
         }
     }
 
     /// Record one latency observation in microseconds using `Relaxed` atomics
-    /// (touches only 1 bucket slot + count/sum/max).
+    /// (touches only 1 bucket slot + sum/max).
     #[inline]
     pub fn record_us(&self, us: u64) {
         let idx = LatencyHist::bucket_index(us);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
@@ -87,7 +87,6 @@ impl AtomicLatencyHist {
         }
         let sum_us = self.sum_us.load(Ordering::Relaxed);
         let max_us = self.max_us.load(Ordering::Relaxed);
-        let _raw_count = self.count.load(Ordering::Relaxed);
         LatencyHist {
             buckets,
             count,
@@ -97,7 +96,8 @@ impl AtomicLatencyHist {
     }
 }
 
-/// Lock-free read, write, and flush [`AtomicLatencyHist`]s for one [`IoClass`].
+/// Lock-free read, write, and flush [`AtomicLatencyHist`]s for one [`IoClass`]
+/// or one guest ublk vdev.
 #[derive(Debug, Default)]
 pub struct AtomicIoClassHist {
     pub read: AtomicLatencyHist,
@@ -114,6 +114,21 @@ impl AtomicIoClassHist {
         }
     }
 
+    #[inline]
+    pub fn record_read_us(&self, us: u64) {
+        self.read.record_us(us);
+    }
+
+    #[inline]
+    pub fn record_write_us(&self, us: u64) {
+        self.write.record_us(us);
+    }
+
+    #[inline]
+    pub fn record_flush_us(&self, us: u64) {
+        self.flush.record_us(us);
+    }
+
     /// Capture a point-in-time [`ClassLatencyHists`] snapshot.
     pub fn snapshot(&self) -> ClassLatencyHists {
         ClassLatencyHists {
@@ -124,32 +139,9 @@ impl AtomicIoClassHist {
     }
 }
 
-/// Point-in-time value snapshot of one physical disk's [`AtomicDiskTelemetry`],
-/// consumed by `ferraid-obs` to compute rolling rates and build `DiskOsSnapshot`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct DevOsSnapshot {
-    pub hists: DevIoClassHist,
-    pub last_error_age_ms: Option<u64>,
-}
-
-impl DevOsSnapshot {
-    /// Cumulative histogram for `(class, write)` (`false` = read, `true` = write).
-    #[inline]
-    pub const fn hist(&self, class: IoClass, write: bool) -> LatencyHist {
-        let c = self.hists.class(class);
-        if write { c.write } else { c.read }
-    }
-
-    /// Cumulative flush histogram for `class`.
-    #[inline]
-    pub const fn flush_hist(&self, class: IoClass) -> LatencyHist {
-        self.hists.class(class).flush
-    }
-}
-
 /// Lock-free per-physical-disk OS-layer telemetry shared between
 /// [`MeteredUringDev`] handles (Data, Parity, Intent, Config on `ferraid-coord`)
-/// and cross-thread readers (`ferraid-obs`).
+/// and cross-thread readers (`ferraid-control` / `ferraid-obs`).
 #[derive(Debug)]
 pub struct AtomicDiskTelemetry {
     classes: [AtomicIoClassHist; 4],
@@ -176,34 +168,22 @@ impl AtomicDiskTelemetry {
         }
     }
 
-    /// Reference epoch used for [`Self::last_error_age_ms`].
-    #[inline]
-    pub fn started_at(&self) -> Instant {
-        self.started_at
-    }
-
-    /// Access the atomic histograms for `class`.
-    #[inline]
-    pub fn class(&self, class: IoClass) -> &AtomicIoClassHist {
-        &self.classes[class.index()]
-    }
-
     /// Record a read completion duration (microseconds) under `class`.
     #[inline]
     pub fn record_read_us(&self, class: IoClass, us: u64) {
-        self.classes[class.index()].read.record_us(us);
+        self.classes[class.index()].record_read_us(us);
     }
 
     /// Record a write completion duration (microseconds) under `class`.
     #[inline]
     pub fn record_write_us(&self, class: IoClass, us: u64) {
-        self.classes[class.index()].write.record_us(us);
+        self.classes[class.index()].record_write_us(us);
     }
 
     /// Record a flush completion duration (microseconds) under `class`.
     #[inline]
     pub fn record_flush_us(&self, class: IoClass, us: u64) {
-        self.classes[class.index()].flush.record_us(us);
+        self.classes[class.index()].record_flush_us(us);
     }
 
     /// Record the timestamp of an IO error relative to `started_at`.
@@ -241,11 +221,12 @@ impl AtomicDiskTelemetry {
         }
     }
 
-    /// Capture a complete lock-free [`DevOsSnapshot`] at wall-clock `now`.
-    pub fn snapshot(&self, now: Instant) -> DevOsSnapshot {
-        DevOsSnapshot {
-            hists: self.hists_snapshot(),
+    /// Capture a complete lock-free [`DiskOsSnapshot`] at wall-clock `now`.
+    pub fn snapshot(&self, now: Instant) -> DiskOsSnapshot {
+        DiskOsSnapshot {
+            lat: self.hists_snapshot(),
             last_error_age_ms: self.last_error_age_ms(now),
+            ..DiskOsSnapshot::default()
         }
     }
 }
@@ -301,29 +282,20 @@ impl MeteredUringDev {
         &self.telemetry
     }
 
-    /// Capture a point-in-time snapshot of this device's OS telemetry.
-    pub fn telemetry_snapshot(&self, now: Instant) -> DevOsSnapshot {
-        self.telemetry.snapshot(now)
-    }
-
-    /// Logical IO class tag on this handle.
-    pub const fn class(&self) -> IoClass {
-        self.class
-    }
-
-    /// Underlying [`UringDev`].
-    pub fn inner(&self) -> &UringDev {
-        &self.inner
-    }
-
-    /// Forward `UringDev::try_lock_exclusive`.
-    pub fn try_lock_exclusive(&self, label: &str) -> Result<()> {
-        self.inner.try_lock_exclusive(label)
-    }
-
-    /// Forward `UringDev::dev_inode`.
-    pub fn dev_inode(&self) -> Option<(u64, u64)> {
-        self.inner.dev_inode()
+    async fn timed(
+        &self,
+        record: impl FnOnce(&AtomicIoClassHist, u64),
+        fut: impl Future<Output = DevResult<()>>,
+    ) -> DevResult<()> {
+        let t0 = Instant::now();
+        let res = fut.await;
+        let now = Instant::now();
+        let us = now.saturating_duration_since(t0).as_micros() as u64;
+        record(&self.telemetry.classes[self.class.index()], us);
+        if res.is_err() {
+            self.telemetry.record_error(now);
+        }
+        res
     }
 }
 
@@ -337,76 +309,24 @@ impl BlockDev for MeteredUringDev {
     }
 
     async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let t0 = Instant::now();
-        let res = self.inner.read_at(off, buf).await;
-        let now = Instant::now();
-        let us = now.saturating_duration_since(t0).as_micros() as u64;
-        self.telemetry.record_read_us(self.class, us);
-        if res.is_err() {
-            self.telemetry.record_error(now);
-        }
-        res
+        self.timed(
+            AtomicIoClassHist::record_read_us,
+            self.inner.read_at(off, buf),
+        )
+        .await
     }
 
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        let t0 = Instant::now();
-        let res = self.inner.write_at(off, buf).await;
-        let now = Instant::now();
-        let us = now.saturating_duration_since(t0).as_micros() as u64;
-        self.telemetry.record_write_us(self.class, us);
-        if res.is_err() {
-            self.telemetry.record_error(now);
-        }
-        res
+        self.timed(
+            AtomicIoClassHist::record_write_us,
+            self.inner.write_at(off, buf),
+        )
+        .await
     }
 
     async fn flush(&self) -> DevResult<()> {
-        let t0 = Instant::now();
-        let res = self.inner.flush().await;
-        let now = Instant::now();
-        let us = now.saturating_duration_since(t0).as_micros() as u64;
-        self.telemetry.record_flush_us(self.class, us);
-        if res.is_err() {
-            self.telemetry.record_error(now);
-        }
-        res
-    }
-}
-
-/// Lock-free per-vdev guest request latency histograms shared between a ublk
-/// queue thread (writer) and `ferraid-obs` (reader).
-#[derive(Debug, Default)]
-pub struct GuestVdevTelemetry {
-    pub read: AtomicLatencyHist,
-    pub write: AtomicLatencyHist,
-    pub flush: AtomicLatencyHist,
-}
-
-impl GuestVdevTelemetry {
-    pub const fn new() -> Self {
-        Self {
-            read: AtomicLatencyHist::new(),
-            write: AtomicLatencyHist::new(),
-            flush: AtomicLatencyHist::new(),
-        }
-    }
-
-    /// Snapshot cumulative read latency histogram.
-    pub fn read_snapshot(&self) -> LatencyHist {
-        self.read.snapshot()
-    }
-
-    /// Snapshot cumulative write latency histogram.
-    pub fn write_snapshot(&self) -> LatencyHist {
-        self.write.snapshot()
-    }
-
-    /// Snapshot combined read + write + flush guest latency histogram.
-    pub fn combined_snapshot(&self) -> LatencyHist {
-        self.read
-            .snapshot()
-            .merge(&self.write.snapshot())
-            .merge(&self.flush.snapshot())
+        self.timed(AtomicIoClassHist::record_flush_us, self.inner.flush())
+            .await
     }
 }
 
@@ -461,17 +381,17 @@ mod tests {
             // Out-of-range read must record an error timestamp as well as latency.
             assert!(data_dev.read_at(65536, &mut buf).await.is_err());
 
-            data_dev.telemetry_snapshot(Instant::now())
+            data_dev.telemetry().snapshot(Instant::now())
         })
         .unwrap();
 
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(snap.hist(IoClass::Data, false).count, 2); // 1 ok + 1 err
-        assert_eq!(snap.hist(IoClass::Data, true).count, 1);
-        assert_eq!(snap.hist(IoClass::Parity, true).count, 1);
-        assert_eq!(snap.flush_hist(IoClass::Intent).count, 1);
-        assert_eq!(snap.hist(IoClass::Config, false).count, 1);
+        assert_eq!(snap.class_read_lat(IoClass::Data).count, 2); // 1 ok + 1 err
+        assert_eq!(snap.class_write_lat(IoClass::Data).count, 1);
+        assert_eq!(snap.class_write_lat(IoClass::Parity).count, 1);
+        assert_eq!(snap.class_flush_lat(IoClass::Intent).count, 1);
+        assert_eq!(snap.class_read_lat(IoClass::Config).count, 1);
         assert!(snap.last_error_age_ms.is_some());
     }
 
@@ -494,10 +414,10 @@ mod tests {
         th.join().unwrap();
 
         let snap = telem.snapshot(Instant::now());
-        assert_eq!(snap.hist(IoClass::Data, false).count, 200);
-        assert_eq!(snap.hist(IoClass::Parity, true).count, 200);
-        assert_eq!(snap.flush_hist(IoClass::Intent).count, 200);
-        assert_eq!(snap.hist(IoClass::Config, true).count, 200);
+        assert_eq!(snap.class_read_lat(IoClass::Data).count, 200);
+        assert_eq!(snap.class_write_lat(IoClass::Parity).count, 200);
+        assert_eq!(snap.class_flush_lat(IoClass::Intent).count, 200);
+        assert_eq!(snap.class_write_lat(IoClass::Config).count, 200);
         assert!(snap.last_error_age_ms.is_some());
     }
 

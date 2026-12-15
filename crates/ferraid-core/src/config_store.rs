@@ -30,9 +30,9 @@
 //!   `target_slot` with `phase = Committed` and a bumped SVP epoch + `flush()`
 //!   on every member disk, then `host.commit()`.
 //!
-//! # Assembly Resolution (`read_agree_with_host` -> `retain_disks` -> `roll_forward`)
+//! # Assembly Resolution (`read_agree` -> `retain_disks` -> `roll_forward`)
 //!
-//! Assembly is strictly two-phase: `read_agree_with_host()` issues ZERO writes
+//! Assembly is strictly two-phase: `read_agree()` issues ZERO writes
 //! and inspects both slots of every member disk plus `(committed, tentative)`
 //! from `HostConfigStore`:
 //! - `Committed(S+1)` strictly outranks `Tentative(<= S+1)` (zero false
@@ -45,12 +45,10 @@
 //! - Two member disks diverging at equal `Committed` `seqno` -> `Diverged`.
 //! - Cross-`seqno` lineage forks (within the 8-entry `lineage` ring or
 //!   `parent_hash`) -> `LineageDiverged`.
-//! - Divergent `HostReplica` yields to `MemberDisk` unless `trust_host_config`.
+//! - Divergent `HostReplica` yields to `MemberDisk` (disk-authoritative
+//!   whenever disk replicas exist).
 
-use std::cell::RefCell;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
-use std::task::Poll;
+use std::cell::{Cell, RefCell};
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_128;
@@ -62,39 +60,6 @@ use crate::meta::{
     ArrayMeta, Guid, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetadataMode,
 };
 use crate::meta_region::MetaGeometry;
-
-/// Poll a homogeneous `Vec` of futures concurrently to completion in fixed
-/// index order `0..N` (zero `unsafe`, zero `dyn Trait`, 100% deterministic for
-/// `ferraid-sim`).
-pub async fn join_all_vec<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
-    let n = futs.len();
-    let mut pending: Vec<Option<Pin<Box<F>>>> =
-        futs.into_iter().map(|f| Some(Box::pin(f))).collect();
-    let mut outputs: Vec<Option<F::Output>> = (0..n).map(|_| None).collect();
-    let mut remaining = n;
-
-    poll_fn(move |cx| {
-        for i in 0..n {
-            if let Some(fut) = pending[i].as_mut()
-                && let Poll::Ready(out) = fut.as_mut().poll(cx)
-            {
-                pending[i] = None;
-                outputs[i] = Some(out);
-                remaining -= 1;
-            }
-        }
-        if remaining == 0 {
-            let results = outputs
-                .iter_mut()
-                .map(|slot| slot.take().expect("all futures completed"))
-                .collect();
-            Poll::Ready(results)
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
-}
 
 // ---- header payload codec (fixed 96-byte little-endian) -----------------
 //
@@ -204,8 +169,8 @@ impl ConfigEnvelope {
     }
 
     /// Verify `envelope_hash`, `format_version`, canonical `blob_hash`, and
-    /// `meta.validate()`. Returns `false` if any check fails.
-    pub fn verify(&self) -> bool {
+    /// `meta.validate()`, returning a descriptive reason on the first failure.
+    pub fn verify_detailed(&self) -> Result<(), String> {
         let expected_env = Self::compute_envelope_hash(
             self.format_version,
             self.seqno,
@@ -214,16 +179,35 @@ impl ConfigEnvelope {
             self.parent_hash,
             self.blob_hash,
         );
-        if self.envelope_hash != expected_env || self.format_version != self.meta.format_version {
-            return false;
+        if self.envelope_hash != expected_env {
+            return Err(format!(
+                "envelope_hash mismatch (stored {}, computed {expected_env})",
+                self.envelope_hash
+            ));
         }
-        let Ok(computed_blob) = canonical_meta_hash(&self.meta) else {
-            return false;
-        };
+        if self.format_version != self.meta.format_version {
+            return Err(format!(
+                "format_version mismatch (envelope {}, meta {})",
+                self.format_version, self.meta.format_version
+            ));
+        }
+        let computed_blob = canonical_meta_hash(&self.meta)
+            .map_err(|e| format!("canonical meta hashing failed: {e}"))?;
         if computed_blob != self.blob_hash {
-            return false;
+            return Err(format!(
+                "blob_hash mismatch (stored {}, computed {computed_blob})",
+                self.blob_hash
+            ));
         }
-        self.meta.validate().is_ok()
+        self.meta
+            .validate()
+            .map_err(|e| format!("ArrayMeta::validate failed: {e}"))
+    }
+
+    /// Verify `envelope_hash`, `format_version`, canonical `blob_hash`, and
+    /// `meta.validate()`. Returns `false` if any check fails.
+    pub fn verify(&self) -> bool {
+        self.verify_detailed().is_ok()
     }
 
     fn into_slot_doc(self) -> SlotDoc {
@@ -252,12 +236,8 @@ pub fn canonical_meta_hash(meta: &ArrayMeta) -> Result<Hash128, ConfigStoreError
 }
 
 /// Host-side config replica storage abstraction.
-/// Monomorphized into `ConfigMirror<D, H = NoHostStore>` (zero `dyn Trait`).
+/// Monomorphized into `ConfigMirror<D, H = NoHost>` (zero `dyn Trait`).
 pub trait HostConfigStore {
-    /// True if this store is an active host replica (`false` for [`NoHostStore`]).
-    fn is_enabled(&self) -> bool {
-        true
-    }
     /// Read the durable committed envelope (`config.json`), if present and valid.
     async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError>;
     /// Read an in-flight Phase-1 tentative envelope (`config.tentative.json`), if any.
@@ -272,9 +252,6 @@ pub trait HostConfigStore {
 }
 
 impl<H: HostConfigStore> HostConfigStore for &H {
-    fn is_enabled(&self) -> bool {
-        (**self).is_enabled()
-    }
     async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError> {
         (**self).read_committed().await
     }
@@ -292,28 +269,25 @@ impl<H: HostConfigStore> HostConfigStore for &H {
     }
 }
 
-/// Zero-sized no-op host store (default type parameter for legacy/disk-only callers).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoHostStore;
+/// Marker host type for `ConfigMirror<D, NoHost>` when no host config replica is used.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoHost;
 
-impl HostConfigStore for NoHostStore {
-    fn is_enabled(&self) -> bool {
-        false
-    }
+impl HostConfigStore for NoHost {
     async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError> {
-        Ok(None)
+        unreachable!()
     }
     async fn read_tentative(&self) -> Result<Option<ConfigEnvelope>, DevError> {
-        Ok(None)
+        unreachable!()
     }
     async fn write_tentative(&self, _env: &ConfigEnvelope) -> Result<(), DevError> {
-        Ok(())
+        unreachable!()
     }
     async fn commit(&self, _env: &ConfigEnvelope) -> Result<(), DevError> {
-        Ok(())
+        unreachable!()
     }
     async fn discard_tentative(&self) -> Result<(), DevError> {
-        Ok(())
+        unreachable!()
     }
 }
 
@@ -399,8 +373,8 @@ fn encode_header(
     blob_hash: Hash128,
     parent_hash: Hash128,
     phase: CommitPhase,
-) -> Vec<u8> {
-    let mut b = vec![0u8; HDR_LEN];
+) -> [u8; HDR_LEN] {
+    let mut b = [0u8; HDR_LEN];
     b[0..32].copy_from_slice(&guid.0);
     b[32..40].copy_from_slice(&seqno.to_le_bytes());
     b[40..48].copy_from_slice(&blob_len.to_le_bytes());
@@ -592,7 +566,7 @@ async fn write_slot_header_only<D: BlockDev>(
 /// Record the most actionable Phase-2 error across replicas: prefer a fatal
 /// disk error (so callers like `ConfigManager` can drop the dead peer
 /// immediately and retry), otherwise preserve the first error encountered.
-#[cfg(not(feature = "canary-2pc-skip-prepare"))]
+#[cfg_attr(feature = "canary-2pc-skip-prepare", allow(dead_code))]
 fn record_phase2_error(
     slot: &mut Option<(Option<usize>, ConfigStoreError)>,
     idx: Option<usize>,
@@ -748,7 +722,80 @@ pub struct AssembleReport {
 struct DiskSlotState {
     committed_seqno: u64,
     committed_slot: u8,
-    needs_repropagate: bool,
+}
+
+struct MirrorDisk<D> {
+    dev: D,
+    geom: MetaGeometry,
+    slot: Cell<Option<DiskSlotState>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PendingRollForward {
+    host_needs_commit: bool,
+    host_needs_discard_tentative: bool,
+    tentative_discarded: bool,
+    tentative_rolled_forward: bool,
+}
+
+struct MirrorMetaState {
+    pending: PendingRollForward,
+    seqno: u64,
+    committed_hash: Hash128,
+    parent_hash: Hash128,
+    #[cfg_attr(feature = "canary-config-reuse-seqno", allow(dead_code))]
+    next_seqno: u64,
+    next_epoch: u64,
+    current: ArrayMeta,
+}
+
+fn validate_host_envelope(
+    env: ConfigEnvelope,
+    expected_phase: CommitPhase,
+    expect_guid: Option<&Guid>,
+) -> Option<SlotDoc> {
+    let guid_ok = expect_guid.is_none_or(|g| env.meta.array_guid == *g);
+    if env.phase != expected_phase || !guid_ok {
+        log::error!(
+            "host {:?} config failed verification (seqno={}, phase={:?}); ignoring host replica",
+            expected_phase,
+            env.seqno,
+            env.phase
+        );
+        return None;
+    }
+    if let Err(reason) = env.verify_detailed() {
+        log::error!(
+            "host {:?} config failed verification (seqno={}): {reason}; ignoring host replica",
+            expected_phase,
+            env.seqno
+        );
+        return None;
+    }
+    Some(env.into_slot_doc())
+}
+
+/// Pick the highest-epoch disk replica at `seqno`, returning
+/// `Err(Diverged { seqno })` if any disk at `seqno` holds different content.
+fn pick_agreed_disk(
+    docs: &[Option<(SlotDoc, u8)>],
+    seqno: u64,
+) -> Result<Option<SlotDoc>, ConfigStoreError> {
+    let winner = docs
+        .iter()
+        .flatten()
+        .filter(|(d, _)| d.seqno == seqno)
+        .map(|(d, _)| d)
+        .max_by_key(|d| d.epoch)
+        .cloned();
+    if let Some(ref w) = winner {
+        for (d, _) in docs.iter().flatten() {
+            if d.seqno == seqno && d.meta != w.meta {
+                return Err(ConfigStoreError::Diverged { seqno });
+            }
+        }
+    }
+    Ok(winner)
 }
 
 /// Number of member-disk config replicas declared `MemberState::Ok` in `meta`.
@@ -814,78 +861,38 @@ fn push_lineage(lineage: &mut Vec<LineageEntry>, seqno: u64, blob_hash: Hash128)
 }
 
 /// The mirrored-config protocol over the member disks and optional host config
-/// replica (`H = NoHostStore` by default). Every method is an admin-path
-/// operation (never on the hot data IO path).
-pub struct ConfigMirror<D: BlockDev, H: HostConfigStore = NoHostStore> {
-    /// `(disk, its metadata geometry)` for every LIVE config-bearing member.
-    disks: Vec<(D, MetaGeometry)>,
-    /// Parallel to `disks`: per-disk committed `(seqno, committed_slot)` so
-    /// every write targets `1 - committed_slot` and NEVER clobbers the disk's
-    /// prior committed slot.
-    disk_slots: RefCell<Vec<Option<DiskSlotState>>>,
-    /// Optional host-side config replica (`NoHostStore` when disabled).
-    host: H,
-    /// Whether `roll_forward()` must call `host.commit()`.
-    host_needs_commit: RefCell<bool>,
-    /// Whether `roll_forward()` must call `host.discard_tentative()`.
-    host_needs_discard_tentative: RefCell<bool>,
-    /// Assembly metadata remembered between `read_agree_with_host` and `roll_forward`.
-    tentative_discarded: RefCell<bool>,
-    tentative_rolled_forward: RefCell<bool>,
-    /// The latest fully committed `(seqno, blob_hash, parent_hash)`.
-    seqno: RefCell<u64>,
-    committed_hash: RefCell<Hash128>,
-    parent_hash: RefCell<Hash128>,
-    /// Next seqno to allocate on `update()`. Incremented monotonically on
-    /// every ATTEMPT (before Phase-1 IO) so a partially-failed update's
-    /// seqno is NEVER reused for a different `ArrayMeta`.
-    #[cfg_attr(feature = "canary-config-reuse-seqno", allow(dead_code))]
-    next_seqno: RefCell<u64>,
-    /// Monotonic SVP/envelope epoch counter.
-    next_epoch: RefCell<u64>,
-    current: RefCell<ArrayMeta>,
-}
-
-impl<D: BlockDev> ConfigMirror<D, NoHostStore> {
-    /// Format-time (disk-only): write `meta` at seqno 1 (`Committed`) to every
-    /// disk's slot 1 (`1 % 2`), then construct the mirror.
-    pub async fn format(
-        disks: Vec<(D, MetaGeometry)>,
-        meta: ArrayMeta,
-    ) -> Result<Self, ConfigStoreError> {
-        Self::format_with_host(disks, NoHostStore, meta).await
-    }
-
-    /// Phase 1 of assembly (disk-only, strictly READ-ONLY): read both slots of
-    /// every disk, apply the 2PC resolution rules, and error on divergence.
-    pub async fn read_agree(
-        disks: Vec<(D, MetaGeometry)>,
-        expect_guid: Option<&Guid>,
-    ) -> Result<Self, ConfigStoreError> {
-        Self::read_agree_with_host(disks, NoHostStore, expect_guid, false).await
-    }
-
-    /// Assembly-time agreement (disk-only): convenience wrapper over
-    /// [`Self::read_agree`] + [`Self::roll_forward`].
-    pub async fn assemble(
-        disks: Vec<(D, MetaGeometry)>,
-        expect_guid: Option<&Guid>,
-    ) -> Result<(Self, AssembleReport), ConfigStoreError> {
-        Self::assemble_with_host(disks, NoHostStore, expect_guid, false).await
-    }
+/// replica (`H = NoHost` by default). Every method is an admin-path operation
+/// (never on the hot data IO path).
+pub struct ConfigMirror<D: BlockDev, H: HostConfigStore = NoHost> {
+    /// Live config-bearing member disks paired with their cached slot states.
+    disks: Vec<MirrorDisk<D>>,
+    /// Optional host-side config replica (`None` when disabled).
+    host: Option<H>,
+    /// Mutable config/epoch/roll-forward state (`RefCell` never borrowed across `.await`).
+    state: RefCell<MirrorMetaState>,
 }
 
 impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
-    /// Format-time: write `meta` at seqno 1 (`Committed`, `parent_hash = ZERO`)
-    /// to every disk's slot 1 (`1 % 2`) and (if enabled) `host.commit()`, then
-    /// construct the mirror.
-    pub async fn format_with_host(
+    fn alloc_epoch(&self) -> Result<u64, ConfigStoreError> {
+        let mut st = self.state.borrow_mut();
+        let next = st
+            .next_epoch
+            .checked_add(1)
+            .ok_or(ConfigStoreError::CounterOverflow)?;
+        st.next_epoch = next;
+        Ok(next)
+    }
+
+    /// Format-time: write `initial` at seqno 1 (`Committed`, `parent_hash = ZERO`)
+    /// to every disk's slot 1 (`1 % 2`) and (if `host` is `Some`) `host.commit()`,
+    /// then construct the mirror.
+    pub async fn format(
         disks: Vec<(D, MetaGeometry)>,
-        host: H,
-        meta: ArrayMeta,
+        host: Option<H>,
+        initial: ArrayMeta,
     ) -> Result<Self, ConfigStoreError> {
-        meta.validate().map_err(ConfigStoreError::Invalid)?;
-        let blob = canonical_meta_bytes(&meta)?;
+        initial.validate().map_err(ConfigStoreError::Invalid)?;
+        let blob = canonical_meta_bytes(&initial)?;
         let blob_hash = Hash128::from_u128(xxh3_128(&blob));
 
         for (_, geom) in &disks {
@@ -898,7 +905,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             let win = geom.config_slot(dev, 1)?;
             write_slot_raw(
                 &win,
-                &meta.array_guid,
+                &initial.array_guid,
                 1,
                 1,
                 CommitPhase::Committed,
@@ -908,54 +915,56 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             )
             .await?;
         }
-        if host.is_enabled() {
+        if let Some(ref host_store) = host {
             let env = ConfigEnvelope::new_with_hash(
                 1,
                 1,
                 CommitPhase::Committed,
                 Hash128::ZERO,
                 blob_hash,
-                meta.clone(),
+                initial.clone(),
             );
-            host.commit(&env).await?;
+            host_store.commit(&env).await?;
         }
 
-        let slots = vec![
-            Some(DiskSlotState {
-                committed_seqno: 1,
-                committed_slot: 1,
-                needs_repropagate: false,
-            });
-            disks.len()
-        ];
+        let mirror_disks = disks
+            .into_iter()
+            .map(|(dev, geom)| MirrorDisk {
+                dev,
+                geom,
+                slot: Cell::new(Some(DiskSlotState {
+                    committed_seqno: 1,
+                    committed_slot: 1,
+                })),
+            })
+            .collect();
         Ok(Self {
-            disks,
-            disk_slots: RefCell::new(slots),
+            disks: mirror_disks,
             host,
-            host_needs_commit: RefCell::new(false),
-            host_needs_discard_tentative: RefCell::new(false),
-            tentative_discarded: RefCell::new(false),
-            tentative_rolled_forward: RefCell::new(false),
-            seqno: RefCell::new(1),
-            committed_hash: RefCell::new(blob_hash),
-            parent_hash: RefCell::new(Hash128::ZERO),
-            next_seqno: RefCell::new(2),
-            next_epoch: RefCell::new(1),
-            current: RefCell::new(meta),
+            state: RefCell::new(MirrorMetaState {
+                pending: PendingRollForward::default(),
+                seqno: 1,
+                committed_hash: blob_hash,
+                parent_hash: Hash128::ZERO,
+                next_seqno: 2,
+                next_epoch: 1,
+                current: initial,
+            }),
         })
     }
 
     /// Phase 1 of assembly (strictly READ-ONLY): read **both** slots of every
-    /// member disk plus `(committed, tentative)` from `host`, and deterministically
-    /// resolve 2PC phase & lineage agreement.
+    /// member disk plus `(committed, tentative)` from `host` (if `Some`), and
+    /// deterministically resolve 2PC phase & lineage agreement.
     ///
-    /// Issues ZERO writes so callers can classify and drop `Failed`/ejected
-    /// disks (via [`Self::retain_disks`]) before calling [`Self::roll_forward`].
-    pub async fn read_agree_with_host(
+    /// Always disk-authoritative when disk replicas exist; host-only when
+    /// `disks.is_empty()`. Issues ZERO writes so callers can classify and drop
+    /// `Failed`/ejected disks (via [`Self::retain_disks`]) before calling
+    /// [`Self::roll_forward`].
+    pub async fn read_agree(
         disks: Vec<(D, MetaGeometry)>,
-        host: H,
+        host: Option<H>,
         expect_guid: Option<&Guid>,
-        trust_host_config: bool,
     ) -> Result<Self, ConfigStoreError> {
         let mut disk_committed: Vec<Option<(SlotDoc, u8)>> = Vec::with_capacity(disks.len());
         let mut disk_tentative: Vec<Option<(SlotDoc, u8)>> = Vec::with_capacity(disks.len());
@@ -970,23 +979,15 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                 let Some(doc) = doc_opt else { continue };
                 max_epoch = max_epoch.max(doc.epoch);
                 max_observed_seqno = max_observed_seqno.max(doc.seqno);
-                match doc.phase {
-                    CommitPhase::Committed => {
-                        if best_c
-                            .as_ref()
-                            .is_none_or(|(b, _)| (doc.seqno, doc.epoch) > (b.seqno, b.epoch))
-                        {
-                            best_c = Some((doc, slot_idx as u8));
-                        }
-                    }
-                    CommitPhase::Tentative => {
-                        if best_t
-                            .as_ref()
-                            .is_none_or(|(b, _)| (doc.seqno, doc.epoch) > (b.seqno, b.epoch))
-                        {
-                            best_t = Some((doc, slot_idx as u8));
-                        }
-                    }
+                let target = match doc.phase {
+                    CommitPhase::Committed => &mut best_c,
+                    CommitPhase::Tentative => &mut best_t,
+                };
+                if target
+                    .as_ref()
+                    .is_none_or(|(b, _)| (doc.seqno, doc.epoch) > (b.seqno, b.epoch))
+                {
+                    *target = Some((doc, slot_idx as u8));
                 }
             }
             // Keep only a tentative strictly newer than this disk's highest committed slot.
@@ -1004,38 +1005,25 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         let mut host_committed: Option<SlotDoc> = None;
         let mut host_tentative: Option<SlotDoc> = None;
         let mut host_tentative_present = false;
-        if host.is_enabled() {
-            if let Some(env) = host.read_committed().await? {
-                let guid_ok = expect_guid.is_none_or(|g| env.meta.array_guid == *g);
-                if env.phase == CommitPhase::Committed && guid_ok && env.verify() {
-                    max_epoch = max_epoch.max(env.epoch);
-                    max_observed_seqno = max_observed_seqno.max(env.seqno);
-                    host_committed = Some(env.into_slot_doc());
-                } else {
-                    log::error!(
-                        "host committed config failed verification (seqno={}, phase={:?}); \
-                         ignoring corrupt/mismatched host replica",
-                        env.seqno,
-                        env.phase
-                    );
-                }
+        if let Some(ref host_store) = host {
+            if let Some(env) = host_store.read_committed().await?
+                && let Some(doc) =
+                    validate_host_envelope(env, CommitPhase::Committed, expect_guid)
+            {
+                max_epoch = max_epoch.max(doc.epoch);
+                max_observed_seqno = max_observed_seqno.max(doc.seqno);
+                host_committed = Some(doc);
             }
-            if let Some(env) = host.read_tentative().await? {
+            if let Some(env) = host_store.read_tentative().await? {
                 host_tentative_present = true;
-                let guid_ok = expect_guid.is_none_or(|g| env.meta.array_guid == *g);
-                if env.phase == CommitPhase::Tentative && guid_ok && env.verify() {
-                    max_epoch = max_epoch.max(env.epoch);
-                    max_observed_seqno = max_observed_seqno.max(env.seqno);
-                    if host_committed.as_ref().is_none_or(|c| env.seqno > c.seqno) {
-                        host_tentative = Some(env.into_slot_doc());
+                if let Some(doc) =
+                    validate_host_envelope(env, CommitPhase::Tentative, expect_guid)
+                {
+                    max_epoch = max_epoch.max(doc.epoch);
+                    max_observed_seqno = max_observed_seqno.max(doc.seqno);
+                    if host_committed.as_ref().is_none_or(|c| doc.seqno > c.seqno) {
+                        host_tentative = Some(doc);
                     }
-                } else {
-                    log::error!(
-                        "host tentative config failed verification (seqno={}, phase={:?}); \
-                         ignoring and scheduling cleanup",
-                        env.seqno,
-                        env.phase
-                    );
                 }
             }
         }
@@ -1043,57 +1031,26 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         // ---- Step 1: Highest Committed replica (Rows 1, 3, 4, 7, 8, 9, 10, 11) ----
         let max_disk_c_seq = disk_committed.iter().flatten().map(|(d, _)| d.seqno).max();
         let host_c_seq = host_committed.as_ref().map(|d| d.seqno);
-        let max_c_seq = match (max_disk_c_seq, host_c_seq) {
-            (Some(ds), Some(hs)) => Some(ds.max(hs)),
-            (Some(ds), None) => Some(ds),
-            (None, Some(hs)) => Some(hs),
-            (None, None) => None,
-        };
+        let max_c_seq = [max_disk_c_seq, host_c_seq].into_iter().flatten().max();
 
-        let mut force_repropagate_disks = false;
         let mut force_repropagate_host = false;
-        let mut tentative_discarded = false;
-        let mut tentative_rolled_forward = false;
+        let mut pending = PendingRollForward::default();
 
         let adopted: SlotDoc = if let Some(c_seq) = max_c_seq {
             // Row 9: Check all MemberDisks holding Committed(c_seq) agree on content.
-            let disk_winner: Option<SlotDoc> = disk_committed
-                .iter()
-                .flatten()
-                .filter(|(d, _)| d.seqno == c_seq)
-                .map(|(d, _)| d)
-                .max_by_key(|d| d.epoch)
-                .cloned();
-            if let Some(ref dw) = disk_winner {
-                for (doc, _) in disk_committed.iter().flatten() {
-                    if doc.seqno == c_seq && doc.meta != dw.meta {
-                        return Err(ConfigStoreError::Diverged { seqno: c_seq });
-                    }
-                }
-            }
+            let disk_winner = pick_agreed_disk(&disk_committed, c_seq)?;
 
-            // Row 8 & Row 11: Reconcile MemberDisk vs HostReplica at c_seq.
+            // Row 8 & Row 11: Reconcile MemberDisk vs HostReplica at c_seq (always disk-authoritative).
             let (best_committed, best_is_host) = match (disk_winner, host_committed.as_ref()) {
                 (Some(dw), Some(hc)) if hc.seqno == c_seq => {
                     if hc.meta != dw.meta {
-                        if trust_host_config {
-                            log::warn!(
-                                "host config diverges from member disk at seqno {c_seq}; \
-                                 trusting host replica (--trust-host-config) and rolling disks forward"
-                            );
-                            force_repropagate_disks = true;
-                            (hc.clone(), true)
-                        } else {
-                            log::error!(
-                                "host config diverges from member disk at seqno {c_seq}; \
-                                 trusting member disk and overwriting host replica on roll-forward"
-                            );
-                            force_repropagate_host = true;
-                            (dw, false)
-                        }
-                    } else {
-                        (dw, false)
+                        log::error!(
+                            "host config diverges from member disk at seqno {c_seq}; \
+                             trusting member disk and overwriting host replica on roll-forward"
+                        );
+                        force_repropagate_host = true;
                     }
+                    (dw, false)
                 }
                 (Some(dw), _) => (dw, false),
                 (None, Some(hc)) => {
@@ -1144,34 +1101,14 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                 .as_ref()
                 .filter(|t| t.seqno > c_seq)
                 .map(|t| t.seqno);
-            let max_t_seq = match (max_disk_t_seq, host_t_seq) {
-                (Some(ds), Some(hs)) => Some(ds.max(hs)),
-                (Some(ds), None) => Some(ds),
-                (None, Some(hs)) => Some(hs),
-                (None, None) => None,
-            };
+            let max_t_seq = [max_disk_t_seq, host_t_seq].into_iter().flatten().max();
 
             if let Some(t_seq) = max_t_seq {
                 // Check all MemberDisks holding Tentative(t_seq) agree on content
                 // (catches single-writer seqno reuse such as `canary-config-reuse-seqno`
                 // and Phase-1 split brain).
-                let disk_t_winner: Option<SlotDoc> = disk_tentative
-                    .iter()
-                    .flatten()
-                    .filter(|(t, _)| t.seqno == t_seq)
-                    .map(|(t, _)| t)
-                    .max_by_key(|t| t.epoch)
-                    .cloned();
-                if let Some(ref dtw) = disk_t_winner {
-                    for (t, _) in disk_tentative.iter().flatten() {
-                        if t.seqno == t_seq && t.meta != dtw.meta {
-                            return Err(ConfigStoreError::Diverged { seqno: t_seq });
-                        }
-                    }
-                }
-
+                let disk_t_winner = pick_agreed_disk(&disk_tentative, t_seq)?;
                 let best_tentative = match (disk_t_winner, host_tentative.as_ref()) {
-                    (Some(_), Some(ht)) if ht.seqno == t_seq && trust_host_config => ht.clone(),
                     (Some(dtw), _) => dtw,
                     (None, Some(ht)) if ht.seqno == t_seq => ht.clone(),
                     _ => unreachable!("max_t_seq was Some"),
@@ -1195,7 +1132,7 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
 
                 if all_members_of_s_present {
                     // Row 2: Phase-1 crash with all members of meta_S present -> discard Tentative.
-                    tentative_discarded = true;
+                    pending.tentative_discarded = true;
                     best_committed
                 } else if !is_valid_ancestor(&best_tentative, &best_committed) {
                     // An orphaned tentative that does not descend from `best_committed`:
@@ -1206,11 +1143,11 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                             newer_seq: t_seq,
                         });
                     }
-                    tentative_discarded = true;
+                    pending.tentative_discarded = true;
                     best_committed
                 } else {
                     // Rows 5 & 6: Absent member of meta_S -> roll Tentative(t_seq) forward!
-                    tentative_rolled_forward = true;
+                    pending.tentative_rolled_forward = true;
                     best_tentative
                 }
             } else {
@@ -1220,30 +1157,12 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
             // Zero Committed slots anywhere; check if a valid Tentative exists.
             let max_disk_t_seq = disk_tentative.iter().flatten().map(|(t, _)| t.seqno).max();
             let host_t_seq = host_tentative.as_ref().map(|t| t.seqno);
-            let max_t_seq = match (max_disk_t_seq, host_t_seq) {
-                (Some(ds), Some(hs)) => Some(ds.max(hs)),
-                (Some(ds), None) => Some(ds),
-                (None, Some(hs)) => Some(hs),
-                (None, None) => None,
-            };
+            let max_t_seq = [max_disk_t_seq, host_t_seq].into_iter().flatten().max();
             let Some(t_seq) = max_t_seq else {
                 return Err(ConfigStoreError::NoValidConfig);
             };
-            let disk_t_winner = disk_tentative
-                .iter()
-                .flatten()
-                .filter(|(t, _)| t.seqno == t_seq)
-                .map(|(t, _)| t)
-                .max_by_key(|t| t.epoch)
-                .cloned();
-            if let Some(ref dtw) = disk_t_winner {
-                for (t, _) in disk_tentative.iter().flatten() {
-                    if t.seqno == t_seq && t.meta != dtw.meta {
-                        return Err(ConfigStoreError::Diverged { seqno: t_seq });
-                    }
-                }
-            }
-            tentative_rolled_forward = true;
+            let disk_t_winner = pick_agreed_disk(&disk_tentative, t_seq)?;
+            pending.tentative_rolled_forward = true;
             match (disk_t_winner, host_tentative) {
                 (Some(dtw), _) => dtw,
                 (None, Some(ht)) => ht,
@@ -1260,111 +1179,111 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         }
 
         let adopted_seqno = adopted.seqno;
-        let disk_slots: Vec<Option<DiskSlotState>> = disk_committed
+        let mirror_disks: Vec<MirrorDisk<D>> = disks
             .into_iter()
-            .map(|opt| {
-                opt.map(|(d, slot)| DiskSlotState {
+            .zip(disk_committed)
+            .map(|((dev, geom), opt)| MirrorDisk {
+                dev,
+                geom,
+                slot: Cell::new(opt.map(|(d, slot)| DiskSlotState {
                     committed_seqno: d.seqno,
                     committed_slot: slot,
-                    needs_repropagate: force_repropagate_disks || d.seqno < adopted_seqno,
-                })
+                })),
             })
             .collect();
 
-        let host_needs_commit = host.is_enabled()
+        pending.host_needs_commit = host.is_some()
             && (force_repropagate_host
                 || host_committed
                     .as_ref()
                     .is_none_or(|hc| hc.seqno < adopted_seqno || hc.meta != adopted.meta));
-        let host_needs_discard_tentative =
-            host.is_enabled() && !host_needs_commit && host_tentative_present;
+        pending.host_needs_discard_tentative =
+            host.is_some() && !pending.host_needs_commit && host_tentative_present;
 
         Ok(Self {
-            disks,
-            disk_slots: RefCell::new(disk_slots),
+            disks: mirror_disks,
             host,
-            host_needs_commit: RefCell::new(host_needs_commit),
-            host_needs_discard_tentative: RefCell::new(host_needs_discard_tentative),
-            tentative_discarded: RefCell::new(tentative_discarded),
-            tentative_rolled_forward: RefCell::new(tentative_rolled_forward),
-            seqno: RefCell::new(adopted_seqno),
-            committed_hash: RefCell::new(adopted.blob_hash),
-            parent_hash: RefCell::new(adopted.parent_hash),
-            next_seqno: RefCell::new(next_seqno),
-            next_epoch: RefCell::new(max_epoch),
-            current: RefCell::new(adopted.meta),
+            state: RefCell::new(MirrorMetaState {
+                pending,
+                seqno: adopted_seqno,
+                committed_hash: adopted.blob_hash,
+                parent_hash: adopted.parent_hash,
+                next_seqno,
+                next_epoch: max_epoch,
+                current: adopted.meta,
+            }),
         })
     }
 
-    /// Assembly-time agreement with a [`HostConfigStore`]: convenience wrapper
-    /// over [`Self::read_agree_with_host`] + [`Self::roll_forward`].
-    pub async fn assemble_with_host(
+    /// Assembly-time agreement: convenience wrapper over
+    /// [`Self::read_agree`] + [`Self::roll_forward`].
+    pub async fn assemble(
         disks: Vec<(D, MetaGeometry)>,
-        host: H,
+        host: Option<H>,
         expect_guid: Option<&Guid>,
-        trust_host_config: bool,
     ) -> Result<(Self, AssembleReport), ConfigStoreError> {
-        let mirror =
-            Self::read_agree_with_host(disks, host, expect_guid, trust_host_config).await?;
+        let mirror = Self::read_agree(disks, host, expect_guid).await?;
         let report = mirror.roll_forward().await?;
         Ok((mirror, report))
     }
 
     /// Filter the mirror's disk list in place by index, preserving each
     /// retained disk's observed committed slot state. Call between
-    /// [`Self::read_agree_with_host`] and [`Self::roll_forward`] so `Failed`
+    /// [`Self::read_agree`] and [`Self::roll_forward`] so `Failed`
     /// and stale/ejected disks are never written during roll-forward.
     pub fn retain_disks(&mut self, mut keep: impl FnMut(usize) -> bool) {
         let mut idx = 0usize;
-        let mut kept_flags = Vec::with_capacity(self.disks.len());
         self.disks.retain(|_| {
             let k = keep(idx);
-            kept_flags.push(k);
             idx += 1;
             k
         });
-        let mut slots = self.disk_slots.borrow_mut();
-        let mut sidx = 0usize;
-        slots.retain(|_| {
-            let k = kept_flags[sidx];
-            sidx += 1;
-            k
+    }
+
+    /// Append a newly attached config-bearing member disk to the mirror set
+    /// without disturbing surviving disks' cached slot states. Its committed
+    /// slot is probed lazily before its first write.
+    pub fn push_disk(&mut self, dev: D, geom: MetaGeometry) {
+        self.disks.push(MirrorDisk {
+            dev,
+            geom,
+            slot: Cell::new(None),
         });
+    }
+
+    /// Number of active config-bearing disks currently in this mirror set.
+    pub fn disk_count(&self) -> usize {
+        self.disks.len()
     }
 
     /// Phase 2 of assembly: roll the agreed `Committed` document forward onto
     /// every stale active disk (into `1 - committed_slot`) and promote or
     /// discard on `HostConfigStore` as needed.
     pub async fn roll_forward(&self) -> Result<AssembleReport, ConfigStoreError> {
-        let adopted_seqno = *self.seqno.borrow();
-        let adopted_parent = *self.parent_hash.borrow();
-        let meta = self.current.borrow().clone();
-        let host_commit = *self.host_needs_commit.borrow();
-        let host_discard = *self.host_needs_discard_tentative.borrow();
-        let tentative_discarded = *self.tentative_discarded.borrow();
-        let tentative_rolled_forward = *self.tentative_rolled_forward.borrow();
+        let (adopted_seqno, adopted_parent, current_hash, meta, pending, has_stale_disks) = {
+            let st = self.state.borrow();
+            let stale_disks = self
+                .disks
+                .iter()
+                .filter(|d| d.slot.get().is_none_or(|s| s.committed_seqno < st.seqno))
+                .count() as u64;
+            let needed_epochs = stale_disks
+                .checked_add(u64::from(st.pending.host_needs_commit))
+                .ok_or(ConfigStoreError::CounterOverflow)?;
+            if st.next_epoch.checked_add(needed_epochs).is_none() {
+                return Err(ConfigStoreError::CounterOverflow);
+            }
+            (
+                st.seqno,
+                st.parent_hash,
+                st.committed_hash,
+                st.current.clone(),
+                st.pending,
+                stale_disks > 0,
+            )
+        };
 
-        let stale_disks = self
-            .disk_slots
-            .borrow()
-            .iter()
-            .filter(|observed| {
-                observed.is_none_or(|s| s.needs_repropagate || s.committed_seqno < adopted_seqno)
-            })
-            .count() as u64;
-        let needed_epochs = stale_disks
-            .checked_add(u64::from(host_commit))
-            .ok_or(ConfigStoreError::CounterOverflow)?;
-        if self
-            .next_epoch
-            .borrow()
-            .checked_add(needed_epochs)
-            .is_none()
-        {
-            return Err(ConfigStoreError::CounterOverflow);
-        }
-
-        let blob = if stale_disks > 0 || host_commit {
+        let blob = if has_stale_disks || pending.host_needs_commit {
             Some(canonical_meta_bytes(&meta)?)
         } else {
             None
@@ -1372,24 +1291,17 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         let blob_hash = blob
             .as_ref()
             .map(|b| Hash128::from_u128(xxh3_128(b)))
-            .unwrap_or(*self.committed_hash.borrow());
+            .unwrap_or(current_hash);
 
         let mut repropagated = Vec::new();
-        for (i, (dev, geom)) in self.disks.iter().enumerate() {
-            let observed = self.disk_slots.borrow()[i];
-            let stale =
-                observed.is_none_or(|s| s.needs_repropagate || s.committed_seqno < adopted_seqno);
-            if stale {
+        for (i, disk) in self.disks.iter().enumerate() {
+            let observed = disk.slot.get();
+            if observed.is_none_or(|s| s.committed_seqno < adopted_seqno) {
                 let target_slot = observed
                     .map(|s| 1 - s.committed_slot)
                     .unwrap_or((adopted_seqno % 2) as u8);
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    let next = e.checked_add(1).ok_or(ConfigStoreError::CounterOverflow)?;
-                    *e = next;
-                    next
-                };
-                let win = geom.config_slot(dev, target_slot)?;
+                let epoch = self.alloc_epoch()?;
+                let win = disk.geom.config_slot(&disk.dev, target_slot)?;
                 write_slot_raw(
                     &win,
                     &meta.array_guid,
@@ -1401,69 +1313,76 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                     blob_hash,
                 )
                 .await?;
-                self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
+                disk.slot.set(Some(DiskSlotState {
                     committed_seqno: adopted_seqno,
                     committed_slot: target_slot,
-                    needs_repropagate: false,
-                });
+                }));
                 repropagated.push(i);
             }
         }
 
         let mut host_repropagated = false;
-        if host_commit {
-            let epoch = {
-                let mut e = self.next_epoch.borrow_mut();
-                let next = e.checked_add(1).ok_or(ConfigStoreError::CounterOverflow)?;
-                *e = next;
-                next
-            };
-            let env = ConfigEnvelope::new_with_hash(
-                adopted_seqno,
-                epoch,
-                CommitPhase::Committed,
-                adopted_parent,
-                blob_hash,
-                meta,
-            );
-            self.host.commit(&env).await?;
-            *self.host_needs_commit.borrow_mut() = false;
-            *self.host_needs_discard_tentative.borrow_mut() = false;
-            host_repropagated = true;
-        } else if host_discard {
-            self.host.discard_tentative().await?;
-            *self.host_needs_discard_tentative.borrow_mut() = false;
+        if let Some(ref host) = self.host {
+            if pending.host_needs_commit {
+                let epoch = self.alloc_epoch()?;
+                let env = ConfigEnvelope::new_with_hash(
+                    adopted_seqno,
+                    epoch,
+                    CommitPhase::Committed,
+                    adopted_parent,
+                    blob_hash,
+                    meta,
+                );
+                host.commit(&env).await?;
+                let mut st = self.state.borrow_mut();
+                st.pending.host_needs_commit = false;
+                st.pending.host_needs_discard_tentative = false;
+                host_repropagated = true;
+            } else if pending.host_needs_discard_tentative {
+                host.discard_tentative().await?;
+                self.state.borrow_mut().pending.host_needs_discard_tentative = false;
+            }
         }
 
-        if blob.is_some() {
-            *self.committed_hash.borrow_mut() = blob_hash;
+        {
+            let mut st = self.state.borrow_mut();
+            if blob.is_some() {
+                st.committed_hash = blob_hash;
+            }
+            st.pending.tentative_discarded = false;
+            st.pending.tentative_rolled_forward = false;
         }
-        *self.tentative_discarded.borrow_mut() = false;
-        *self.tentative_rolled_forward.borrow_mut() = false;
 
         Ok(AssembleReport {
             adopted_seqno,
-            torn_adopted: !repropagated.is_empty() || host_repropagated || tentative_rolled_forward,
+            torn_adopted: !repropagated.is_empty()
+                || host_repropagated
+                || pending.tentative_rolled_forward,
             repropagated,
             host_repropagated,
-            tentative_discarded,
-            tentative_rolled_forward,
+            tentative_discarded: pending.tentative_discarded,
+            tentative_rolled_forward: pending.tentative_rolled_forward,
         })
     }
 
     /// The current committed document.
     pub fn current(&self) -> ArrayMeta {
-        self.current.borrow().clone()
+        self.state.borrow().current.clone()
     }
 
     /// The canonical XXH3-128 hash of the current committed document.
     pub fn committed_hash(&self) -> Hash128 {
-        *self.committed_hash.borrow()
+        self.state.borrow().committed_hash
     }
 
-    /// Reference to the attached [`HostConfigStore`].
-    pub fn host(&self) -> &H {
-        &self.host
+    /// Reference to the attached [`HostConfigStore`], if any.
+    pub fn host(&self) -> Option<&H> {
+        self.host.as_ref()
+    }
+
+    /// Mutable reference to the attached [`HostConfigStore`], if any.
+    pub fn host_mut(&mut self) -> Option<&mut H> {
+        self.host.as_mut()
     }
 
     /// Replace the mirror's disk set (admin path: a member died or a spare
@@ -1471,19 +1390,24 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
     /// per-disk committed slots are probed lazily before writing so
     /// `1 - committed_slot` alternation is always preserved.
     pub fn set_disks(&mut self, disks: Vec<(D, MetaGeometry)>) {
-        let len = disks.len();
-        self.disks = disks;
-        *self.disk_slots.borrow_mut() = vec![None; len];
+        self.disks = disks
+            .into_iter()
+            .map(|(dev, geom)| MirrorDisk {
+                dev,
+                geom,
+                slot: Cell::new(None),
+            })
+            .collect();
     }
 
     /// The current committed seqno.
     pub fn seqno(&self) -> u64 {
-        *self.seqno.borrow()
+        self.state.borrow().seqno
     }
 
     /// Next monotonic seqno that will be allocated by [`Self::update`].
     pub fn next_seqno(&self) -> u64 {
-        *self.next_seqno.borrow()
+        self.state.borrow().next_seqno
     }
 
     /// Two-phase committed update: apply `edit` to a copy, append lineage,
@@ -1508,11 +1432,14 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         &self,
         edit: F,
     ) -> Result<u64, (Option<usize>, ConfigStoreError)> {
-        let current_seqno = *self.seqno.borrow();
-        let parent_hash = *self.committed_hash.borrow();
-        let (mut next, prev_lineage) = {
-            let cur = self.current.borrow();
-            (cur.clone(), cur.lineage.clone())
+        let (current_seqno, parent_hash, mut next, prev_lineage) = {
+            let st = self.state.borrow();
+            (
+                st.seqno,
+                st.committed_hash,
+                st.current.clone(),
+                st.current.lineage.clone(),
+            )
         };
         edit(&mut next);
 
@@ -1528,68 +1455,63 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
 
         // Fail fast before allocating seqno or touching any replica if the
         // serialized document exceeds any disk's config slot capacity.
-        for (i, (_, geom)) in self.disks.iter().enumerate() {
-            let cap = geom.config_slot_bytes().saturating_sub(PAGE_SIZE as u64);
+        for (i, disk) in self.disks.iter().enumerate() {
+            let cap = disk.geom.config_slot_bytes().saturating_sub(PAGE_SIZE as u64);
             if blob.is_empty() || blob.len() as u64 > cap {
                 return Err((Some(i), ConfigStoreError::TooLarge));
             }
         }
 
         // Pre-check epoch counter for 2 epochs per active replica (Phase 1 + Phase 2).
-        let active_replicas = self.disks.len() + usize::from(self.host.is_enabled());
+        let active_replicas = self.disks.len() + usize::from(self.host.is_some());
         let epochs_needed = (active_replicas as u64)
             .checked_mul(2)
             .ok_or((None, ConfigStoreError::CounterOverflow))?;
-        if self
-            .next_epoch
-            .borrow()
-            .checked_add(epochs_needed)
-            .is_none()
-        {
-            return Err((None, ConfigStoreError::CounterOverflow));
-        }
-
-        // Allocate the seqno monotonically BEFORE touching any replica so a
-        // partial failure followed by a different edit NEVER reuses the same
-        // seqno.
-        #[cfg(not(feature = "canary-config-reuse-seqno"))]
         let seqno = {
-            let mut ns = self.next_seqno.borrow_mut();
-            let s = *ns;
-            let next_after = s
+            let mut st = self.state.borrow_mut();
+            if st.next_epoch.checked_add(epochs_needed).is_none() {
+                return Err((None, ConfigStoreError::CounterOverflow));
+            }
+
+            // Allocate the seqno monotonically BEFORE touching any replica so a
+            // partial failure followed by a different edit NEVER reuses the same
+            // seqno.
+            #[cfg(not(feature = "canary-config-reuse-seqno"))]
+            let seqno = {
+                let s = st.next_seqno;
+                let next_after = s
+                    .checked_add(1)
+                    .ok_or((None, ConfigStoreError::CounterOverflow))?;
+                st.next_seqno = next_after;
+                s
+            };
+            // CANARY: reuses committed `seqno + 1` instead of monotonic `next_seqno`.
+            // Never ships enabled.
+            #[cfg(feature = "canary-config-reuse-seqno")]
+            let seqno = st
+                .seqno
                 .checked_add(1)
+                .filter(|&s| s < u64::MAX)
                 .ok_or((None, ConfigStoreError::CounterOverflow))?;
-            *ns = next_after;
-            s
+            seqno
         };
-        // CANARY: reuses committed `seqno + 1` instead of monotonic `next_seqno`.
-        // Never ships enabled.
-        #[cfg(feature = "canary-config-reuse-seqno")]
-        let seqno = self
-            .seqno
-            .borrow()
-            .checked_add(1)
-            .filter(|&s| s < u64::MAX)
-            .ok_or((None, ConfigStoreError::CounterOverflow))?;
 
         // Resolve per-disk target slots (`1 - committed_slot`), lazily probing
-        // any disk whose slot cache was reset by `set_disks`.
+        // any disk whose slot cache is `None` (e.g. from `push_disk` / `set_disks`).
         let mut target_slots: Vec<u8> = Vec::with_capacity(self.disks.len());
-        for (i, (dev, geom)) in self.disks.iter().enumerate() {
-            let cached = self.disk_slots.borrow()[i];
-            let committed_slot = match cached {
+        for (i, disk) in self.disks.iter().enumerate() {
+            let committed_slot = match disk.slot.get() {
                 Some(st) => Some(st.committed_slot),
                 None => {
-                    let probed = read_best_with_slot(dev, geom, Some(&next.array_guid))
+                    let probed = read_best_with_slot(&disk.dev, &disk.geom, Some(&next.array_guid))
                         .await
                         .map_err(|e| (Some(i), e))?;
                     if let Some((doc, slot)) = probed {
                         if doc.phase == CommitPhase::Committed {
-                            self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
+                            disk.slot.set(Some(DiskSlotState {
                                 committed_seqno: doc.seqno,
                                 committed_slot: slot,
-                                needs_repropagate: false,
-                            });
+                            }));
                         }
                         Some(slot)
                     } else {
@@ -1604,61 +1526,29 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
         #[cfg(not(feature = "canary-2pc-skip-prepare"))]
         {
             // ---- Phase 1: Prepare (`Tentative`) across EVERY active replica ----
-            // `disk_slots[i]` is NOT updated here so `committed_slot` stays intact
+            // `disk.slot` is NOT updated here so `committed_slot` stays intact
             // even if Phase 1 fails partway and a follow-up update retries.
-            let phase1_epochs: Vec<u64> = {
-                let mut e = self.next_epoch.borrow_mut();
-                let mut epochs = Vec::with_capacity(self.disks.len());
-                for _ in 0..self.disks.len() {
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    epochs.push(next_e);
-                }
-                epochs
-            };
-            let array_guid = &next.array_guid;
-            let blob_ref = blob.as_slice();
-            let phase1_futs: Vec<_> = self
-                .disks
-                .iter()
-                .enumerate()
-                .map(|(i, (dev, geom))| {
-                    let target_slot = target_slots[i];
-                    let epoch = phase1_epochs[i];
-                    async move {
-                        let win = geom
-                            .config_slot(dev, target_slot)
-                            .map_err(ConfigStoreError::Dev)?;
-                        write_slot_raw(
-                            &win,
-                            array_guid,
-                            seqno,
-                            epoch,
-                            CommitPhase::Tentative,
-                            parent_hash,
-                            blob_ref,
-                            blob_hash,
-                        )
-                        .await
-                    }
-                })
-                .collect();
-            for (i, res) in join_all_vec(phase1_futs).await.into_iter().enumerate() {
-                if let Err(e) = res {
-                    return Err((Some(i), e));
-                }
+            for (i, disk) in self.disks.iter().enumerate() {
+                let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
+                let win = disk
+                    .geom
+                    .config_slot(&disk.dev, target_slots[i])
+                    .map_err(|e| (Some(i), ConfigStoreError::Dev(e)))?;
+                write_slot_raw(
+                    &win,
+                    &next.array_guid,
+                    seqno,
+                    epoch,
+                    CommitPhase::Tentative,
+                    parent_hash,
+                    &blob,
+                    blob_hash,
+                )
+                .await
+                .map_err(|e| (Some(i), e))?;
             }
-            if self.host.is_enabled() {
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    next_e
-                };
+            if let Some(ref host) = self.host {
+                let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
                 let tentative_env = ConfigEnvelope::new_with_hash(
                     seqno,
                     epoch,
@@ -1667,207 +1557,131 @@ impl<D: BlockDev, H: HostConfigStore> ConfigMirror<D, H> {
                     blob_hash,
                     next.clone(),
                 );
-                self.host
-                    .write_tentative(&tentative_env)
+                host.write_tentative(&tentative_env)
                     .await
                     .map_err(|e| (None, ConfigStoreError::Dev(e)))?;
-            }
-
-            // ---- Phase 2: Commit (`Committed`) — page-0 flip + flush on disks, then host ----
-            // Once Phase 1 has durably prepared every active replica, complete
-            // Phase 2 across ALL remaining non-failed replicas instead of
-            // stopping at the first error so healthy peers and the host are not
-            // left at `Tentative`. If ANY replica wrote `Committed` (even if
-            // another replica failed or `flush()` errored after `write_at(0)`),
-            // advance RAM state (`seqno`, `committed_hash`, `parent_hash`,
-            // `current`) before returning the error so retries / follow-up
-            // updates descend from `(seqno, blob_hash)` without causing
-            // `LineageDiverged`.
-            let mut any_committed = false;
-            let mut phase2_err: Option<(Option<usize>, ConfigStoreError)> = None;
-
-            let phase2_epochs: Option<Vec<u64>> = {
-                let mut e = self.next_epoch.borrow_mut();
-                let n = self.disks.len() as u64;
-                if e.checked_add(n).is_some() {
-                    let mut epochs = Vec::with_capacity(self.disks.len());
-                    for _ in 0..self.disks.len() {
-                        *e += 1;
-                        epochs.push(*e);
-                    }
-                    Some(epochs)
-                } else {
-                    None
-                }
-            };
-            if let Some(phase2_epochs) = phase2_epochs {
-                let blob_len = blob.len() as u64;
-                let phase2_futs: Vec<_> = self
-                    .disks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (dev, geom))| {
-                        let target_slot = target_slots[i];
-                        let epoch = phase2_epochs[i];
-                        async move {
-                            match geom.config_slot(dev, target_slot) {
-                                Ok(win) => {
-                                    write_slot_header_only(
-                                        &win,
-                                        array_guid,
-                                        seqno,
-                                        epoch,
-                                        CommitPhase::Committed,
-                                        blob_len,
-                                        blob_hash,
-                                        parent_hash,
-                                    )
-                                    .await
-                                }
-                                Err(e) => (false, Err(ConfigStoreError::Dev(e))),
-                            }
-                        }
-                    })
-                    .collect();
-                for (i, (header_written, res)) in
-                    join_all_vec(phase2_futs).await.into_iter().enumerate()
-                {
-                    any_committed |= header_written;
-                    match res {
-                        Ok(()) => {
-                            self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
-                                committed_seqno: seqno,
-                                committed_slot: target_slots[i],
-                                needs_repropagate: false,
-                            });
-                        }
-                        Err(e) => {
-                            record_phase2_error(&mut phase2_err, Some(i), e);
-                        }
-                    }
-                }
-            } else {
-                record_phase2_error(&mut phase2_err, None, ConfigStoreError::CounterOverflow);
-            }
-            if self.host.is_enabled() {
-                let epoch_opt = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    e.checked_add(1).inspect(|&next_e| {
-                        *e = next_e;
-                    })
-                };
-                match epoch_opt {
-                    Some(epoch) => {
-                        let committed_env = ConfigEnvelope::new_with_hash(
-                            seqno,
-                            epoch,
-                            CommitPhase::Committed,
-                            parent_hash,
-                            blob_hash,
-                            next.clone(),
-                        );
-                        match self.host.commit(&committed_env).await {
-                            Ok(()) => {
-                                any_committed = true;
-                            }
-                            Err(e) => {
-                                record_phase2_error(
-                                    &mut phase2_err,
-                                    None,
-                                    ConfigStoreError::Dev(e),
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        record_phase2_error(
-                            &mut phase2_err,
-                            None,
-                            ConfigStoreError::CounterOverflow,
-                        );
-                    }
-                }
-            }
-
-            if any_committed || phase2_err.is_none() {
-                // ---- Commit in RAM ----
-                *self.seqno.borrow_mut() = seqno;
-                *self.committed_hash.borrow_mut() = blob_hash;
-                *self.parent_hash.borrow_mut() = parent_hash;
-                *self.current.borrow_mut() = next;
-            }
-            match phase2_err {
-                Some(err) => Err(err),
-                None => Ok(seqno),
             }
         }
 
-        // CANARY: deliberately skips Phase 1 (`Tentative`) and writes `Committed`
-        // directly to every replica. A crash after disk 0 vanishes + survivor
-        // commit at the same seqno + return produces `ConfigStoreError::Diverged`.
-        // Never ships enabled.
-        #[cfg(feature = "canary-2pc-skip-prepare")]
-        {
-            for (i, (dev, geom)) in self.disks.iter().enumerate() {
-                let target_slot = target_slots[i];
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    next_e
-                };
-                let win = geom
-                    .config_slot(dev, target_slot)
-                    .map_err(|e| (Some(i), ConfigStoreError::Dev(e)))?;
-                write_slot_raw(
-                    &win,
-                    &next.array_guid,
-                    seqno,
-                    epoch,
-                    CommitPhase::Committed,
-                    parent_hash,
-                    &blob,
-                    blob_hash,
-                )
-                .await
-                .map_err(|e| (Some(i), e))?;
-                self.disk_slots.borrow_mut()[i] = Some(DiskSlotState {
-                    committed_seqno: seqno,
-                    committed_slot: target_slot,
-                    needs_repropagate: false,
-                });
-            }
-            if self.host.is_enabled() {
-                let epoch = {
-                    let mut e = self.next_epoch.borrow_mut();
-                    let next_e = e
-                        .checked_add(1)
-                        .ok_or((None, ConfigStoreError::CounterOverflow))?;
-                    *e = next_e;
-                    next_e
-                };
-                let committed_env = ConfigEnvelope::new_with_hash(
-                    seqno,
-                    epoch,
-                    CommitPhase::Committed,
-                    parent_hash,
-                    blob_hash,
-                    next.clone(),
-                );
-                self.host
-                    .commit(&committed_env)
-                    .await
-                    .map_err(|e| (None, ConfigStoreError::Dev(e)))?;
-            }
+        // ---- Phase 2: Commit (`Committed`) — page-0 flip + flush on disks, then host ----
+        // Once Phase 1 has durably prepared every active replica, complete
+        // Phase 2 across ALL remaining non-failed replicas instead of stopping at
+        // the first error so healthy peers and the host are not left at `Tentative`.
+        // If ANY replica wrote `Committed` (even if another replica failed or
+        // `flush()` errored after `write_at(0)`), advance RAM state before
+        // returning the error so retries descend from `(seqno, blob_hash)`.
+        //
+        // Under `canary-2pc-skip-prepare` (never ships enabled), Phase 1 was
+        // skipped and Phase 2 writes full `Committed` slots directly, failing
+        // fast on the first replica error to expose the split-brain bug.
+        let mut any_committed = false;
+        let mut phase2_err: Option<(Option<usize>, ConfigStoreError)> = None;
 
+        for (i, disk) in self.disks.iter().enumerate() {
+            let target_slot = target_slots[i];
+            let epoch = match self.alloc_epoch() {
+                Ok(e) => e,
+                Err(e) => {
+                    if cfg!(feature = "canary-2pc-skip-prepare") {
+                        return Err((None, e));
+                    }
+                    record_phase2_error(&mut phase2_err, None, e);
+                    break;
+                }
+            };
+            let win = match disk.geom.config_slot(&disk.dev, target_slot) {
+                Ok(w) => w,
+                Err(e) => {
+                    if cfg!(feature = "canary-2pc-skip-prepare") {
+                        return Err((Some(i), ConfigStoreError::Dev(e)));
+                    }
+                    record_phase2_error(&mut phase2_err, Some(i), ConfigStoreError::Dev(e));
+                    continue;
+                }
+            };
+            #[cfg(not(feature = "canary-2pc-skip-prepare"))]
+            let (header_written, res) = write_slot_header_only(
+                &win,
+                &next.array_guid,
+                seqno,
+                epoch,
+                CommitPhase::Committed,
+                blob.len() as u64,
+                blob_hash,
+                parent_hash,
+            )
+            .await;
+            #[cfg(feature = "canary-2pc-skip-prepare")]
+            let (header_written, res) = match write_slot_raw(
+                &win,
+                &next.array_guid,
+                seqno,
+                epoch,
+                CommitPhase::Committed,
+                parent_hash,
+                &blob,
+                blob_hash,
+            )
+            .await
+            {
+                Ok(()) => (true, Ok(())),
+                Err(e) => return Err((Some(i), e)),
+            };
+
+            any_committed |= header_written;
+            match res {
+                Ok(()) => {
+                    disk.slot.set(Some(DiskSlotState {
+                        committed_seqno: seqno,
+                        committed_slot: target_slot,
+                    }));
+                }
+                Err(e) => record_phase2_error(&mut phase2_err, Some(i), e),
+            }
+        }
+
+        if let Some(ref host) = self.host {
+            match self.alloc_epoch() {
+                Ok(epoch) => {
+                    let committed_env = ConfigEnvelope::new_with_hash(
+                        seqno,
+                        epoch,
+                        CommitPhase::Committed,
+                        parent_hash,
+                        blob_hash,
+                        next.clone(),
+                    );
+                    match host.commit(&committed_env).await {
+                        Ok(()) => any_committed = true,
+                        Err(e) => {
+                            let err = ConfigStoreError::Dev(e);
+                            if cfg!(feature = "canary-2pc-skip-prepare") {
+                                return Err((None, err));
+                            }
+                            record_phase2_error(&mut phase2_err, None, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if cfg!(feature = "canary-2pc-skip-prepare") {
+                        return Err((None, e));
+                    }
+                    record_phase2_error(&mut phase2_err, None, e);
+                }
+            }
+        }
+
+        if any_committed || phase2_err.is_none() {
             // ---- Commit in RAM ----
-            *self.seqno.borrow_mut() = seqno;
-            *self.committed_hash.borrow_mut() = blob_hash;
-            *self.parent_hash.borrow_mut() = parent_hash;
-            *self.current.borrow_mut() = next;
-            Ok(seqno)
+            let mut st = self.state.borrow_mut();
+            st.seqno = seqno;
+            st.committed_hash = blob_hash;
+            st.parent_hash = parent_hash;
+            st.current = next;
+        }
+        match phase2_err {
+            Some(err) => Err(err),
+            None => Ok(seqno),
         }
     }
 }
@@ -1900,7 +1714,7 @@ mod tests {
     }
 
     fn meta() -> ArrayMeta {
-        let g = MetaGeometry::dedicated_data_partition(
+        let g = MetaGeometry::for_data(
             3 * 4096,
             MetaParams {
                 config_slot_bytes: 4096,
@@ -1970,21 +1784,39 @@ mod tests {
         let env = ConfigEnvelope::new(3, 9, CommitPhase::Committed, Hash128([0x11; 16]), m.clone())
             .unwrap();
         assert!(env.verify());
+        assert_eq!(env.verify_detailed(), Ok(()));
         // Pretty-printed JSON preserves exact canonical blob_hash.
         let pretty = serde_json::to_string_pretty(&env).unwrap();
         let parsed: ConfigEnvelope = serde_json::from_str(&pretty).unwrap();
         assert_eq!(parsed, env);
         assert!(parsed.verify());
+        assert_eq!(parsed.verify_detailed(), Ok(()));
 
         // Tampering any header field invalidates envelope_hash.
         let mut bad = env.clone();
         bad.seqno += 1;
         assert!(!bad.verify());
+        assert!(bad.verify_detailed().is_err());
+
+        // Format-version mismatch fails detailed check.
+        let mut bad_ver = env.clone();
+        bad_ver.format_version += 1;
+        bad_ver.envelope_hash = ConfigEnvelope::compute_envelope_hash(
+            bad_ver.format_version,
+            bad_ver.seqno,
+            bad_ver.epoch,
+            bad_ver.phase,
+            bad_ver.parent_hash,
+            bad_ver.blob_hash,
+        );
+        assert!(!bad_ver.verify());
+        assert!(bad_ver.verify_detailed().unwrap_err().contains("format_version"));
 
         // Tampering meta invalidates blob_hash.
         let mut bad = env.clone();
         bad.meta.array_name = "tampered".into();
         assert!(!bad.verify());
+        assert!(bad.verify_detailed().unwrap_err().contains("blob_hash"));
     }
 
     #[test]
@@ -2033,7 +1865,7 @@ mod tests {
     }
 
     fn slot_meta() -> (ArrayMeta, MetaGeometry) {
-        let geom = MetaGeometry::dedicated_data_partition(
+        let geom = MetaGeometry::for_data(
             20 * 4096,
             MetaParams {
                 config_slot_bytes: 8 * 4096,
@@ -2067,7 +1899,13 @@ mod tests {
             // 1. seqno == u64::MAX rejected at read_agree (no panic or wrap).
             let dev = MemDev::new(part_len);
             write_next(&dev, &geom, u64::MAX, 1, &m).await.unwrap();
-            let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
+            let err = match ConfigMirror::read_agree(
+                vec![(dev, geom)],
+                None::<NoHost>,
+                Some(&m.array_guid),
+            )
+            .await
+            {
                 Err(e) => e,
                 Ok(_) => panic!("expected CounterOverflow for seqno == u64::MAX"),
             };
@@ -2076,7 +1914,13 @@ mod tests {
             // 2. epoch == u64::MAX rejected at read_agree.
             let dev = MemDev::new(part_len);
             write_next(&dev, &geom, 1, u64::MAX, &m).await.unwrap();
-            let err = match ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid)).await {
+            let err = match ConfigMirror::read_agree(
+                vec![(dev, geom)],
+                None::<NoHost>,
+                Some(&m.array_guid),
+            )
+            .await
+            {
                 Err(e) => e,
                 Ok(_) => panic!("expected CounterOverflow for epoch == u64::MAX"),
             };
@@ -2086,9 +1930,10 @@ mod tests {
             //    overflowing next_seqno instead of panicking or wrapping.
             let dev = MemDev::new(part_len);
             write_next(&dev, &geom, u64::MAX - 1, 1, &m).await.unwrap();
-            let mirror = ConfigMirror::read_agree(vec![(dev, geom)], Some(&m.array_guid))
-                .await
-                .unwrap();
+            let mirror =
+                ConfigMirror::read_agree(vec![(dev, geom)], None::<NoHost>, Some(&m.array_guid))
+                    .await
+                    .unwrap();
             let err = mirror
                 .update(|doc| doc.array_name = "tank2".into())
                 .await
@@ -2105,6 +1950,7 @@ mod tests {
             write_next(&d2, &geom, 1, 1, &m).await.unwrap();
             let mirror = ConfigMirror::read_agree(
                 vec![(d0, geom), (d1, geom), (d2, geom)],
+                None::<NoHost>,
                 Some(&m.array_guid),
             )
             .await
@@ -2118,10 +1964,13 @@ mod tests {
             let d1 = MemDev::new(part_len);
             write_next(&d0, &geom, 2, u64::MAX - 3, &m).await.unwrap();
             write_next(&d1, &geom, 2, u64::MAX - 3, &m).await.unwrap();
-            let mirror =
-                ConfigMirror::read_agree(vec![(d0, geom), (d1, geom)], Some(&m.array_guid))
-                    .await
-                    .unwrap();
+            let mirror = ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom)],
+                None::<NoHost>,
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
             let err = mirror
                 .update(|doc| doc.array_name = "tank3".into())
                 .await
@@ -2131,39 +1980,484 @@ mod tests {
     }
 
     #[test]
-    fn join_all_vec_polls_deterministically_and_preserves_order() {
+    fn push_disk_and_retain_disks_preserve_slot_cache() {
         smol::block_on(async {
-            // Empty vec resolves immediately.
-            let empty: Vec<std::future::Ready<u32>> = Vec::new();
-            assert!(join_all_vec(empty).await.is_empty());
+            let (m, geom) = slot_meta();
+            let part_len = geom.meta_len() as usize;
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+            let d2 = MemDev::new(part_len);
 
-            // Non-Clone outputs complete in index order regardless of yield counts,
-            // and polling order is strictly deterministic `0..N` each round.
-            struct NonClone(usize);
-            let log = std::rc::Rc::new(RefCell::new(Vec::new()));
-            let yields = [2usize, 0, 1];
-            let futs: Vec<_> = yields
-                .into_iter()
-                .enumerate()
-                .map(|(idx, mut remaining_yields)| {
-                    let log = std::rc::Rc::clone(&log);
-                    poll_fn(move |cx| {
-                        log.borrow_mut().push(idx);
-                        if remaining_yields == 0 {
-                            Poll::Ready(NonClone(idx * 10))
-                        } else {
-                            remaining_yields -= 1;
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                    })
+            // Seed d2 with an initial slot 1 commit so lazy probe finds slot 1 -> targets slot 0.
+            write_next(&d2, &geom, 1, 1, &m).await.unwrap();
+
+            let mut mirror = ConfigMirror::format(
+                vec![(d0.clone(), geom), (d1.clone(), geom)],
+                None::<NoHost>,
+                m.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(mirror.host().is_none());
+            assert!(mirror.host_mut().is_none());
+            assert_eq!(mirror.disk_count(), 2);
+
+            // Commit seqno 2 -> slot 0 on d0 and d1.
+            assert_eq!(
+                mirror
+                    .update(|doc| doc.array_name = "tank-v2".into())
+                    .await
+                    .unwrap(),
+                2
+            );
+
+            // Drop d0, keep d1, push d2 -> d1's slot cache (seqno=2, slot=0) stays intact!
+            mirror.retain_disks(|i| i == 1);
+            assert_eq!(mirror.disk_count(), 1);
+            mirror.push_disk(d2.clone(), geom);
+            assert_eq!(mirror.disk_count(), 2);
+            assert_eq!(
+                mirror.disks[0].slot.get(),
+                Some(DiskSlotState {
+                    committed_seqno: 2,
+                    committed_slot: 0,
                 })
-                .collect();
+            );
+            assert_eq!(mirror.disks[1].slot.get(), None);
 
-            let out: Vec<usize> = join_all_vec(futs).await.into_iter().map(|v| v.0).collect();
-            assert_eq!(out, vec![0, 10, 20]);
-            // Round 1 polls 0, 1 (done), 2; Round 2 polls 0, 2 (done); Round 3 polls 0 (done).
-            assert_eq!(*log.borrow(), vec![0, 1, 2, 0, 2, 0]);
+            // Commit seqno 3 -> d1 lands in slot 1 (preserving slot 0 seqno 2);
+            // d2 lazily probes slot 1 (seqno 1) and lands in slot 0 (preserving slot 1 seqno 1).
+            assert_eq!(
+                mirror
+                    .update(|doc| doc.array_name = "tank-v3".into())
+                    .await
+                    .unwrap(),
+                3
+            );
+            assert_eq!(
+                read_slot(&geom.config_slot(&d1, 0).unwrap(), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seqno,
+                2
+            );
+            assert_eq!(
+                read_slot(&geom.config_slot(&d1, 1).unwrap(), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seqno,
+                3
+            );
+            assert_eq!(
+                read_slot(&geom.config_slot(&d2, 1).unwrap(), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seqno,
+                1
+            );
+            assert_eq!(
+                read_slot(&geom.config_slot(&d2, 0).unwrap(), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seqno,
+                3
+            );
+        });
+    }
+
+    #[derive(Clone)]
+    struct MemHostState {
+        committed: Option<ConfigEnvelope>,
+        tentative: Option<ConfigEnvelope>,
+        discard_calls: usize,
+    }
+
+    #[derive(Clone)]
+    struct MemHostStore {
+        state: std::rc::Rc<RefCell<MemHostState>>,
+    }
+
+    impl MemHostStore {
+        fn new() -> Self {
+            Self {
+                state: std::rc::Rc::new(RefCell::new(MemHostState {
+                    committed: None,
+                    tentative: None,
+                    discard_calls: 0,
+                })),
+            }
+        }
+
+        fn set_committed(&self, env: Option<ConfigEnvelope>) {
+            self.state.borrow_mut().committed = env;
+        }
+
+        fn set_tentative(&self, env: Option<ConfigEnvelope>) {
+            self.state.borrow_mut().tentative = env;
+        }
+
+        fn committed(&self) -> Option<ConfigEnvelope> {
+            self.state.borrow().committed.clone()
+        }
+
+        fn tentative(&self) -> Option<ConfigEnvelope> {
+            self.state.borrow().tentative.clone()
+        }
+
+        fn discard_calls(&self) -> usize {
+            self.state.borrow().discard_calls
+        }
+    }
+
+    impl HostConfigStore for MemHostStore {
+        async fn read_committed(&self) -> Result<Option<ConfigEnvelope>, DevError> {
+            Ok(self.state.borrow().committed.clone())
+        }
+
+        async fn read_tentative(&self) -> Result<Option<ConfigEnvelope>, DevError> {
+            Ok(self.state.borrow().tentative.clone())
+        }
+
+        async fn write_tentative(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
+            self.state.borrow_mut().tentative = Some(env.clone());
+            Ok(())
+        }
+
+        async fn commit(&self, env: &ConfigEnvelope) -> Result<(), DevError> {
+            let mut st = self.state.borrow_mut();
+            st.committed = Some(env.clone());
+            st.tentative = None;
+            Ok(())
+        }
+
+        async fn discard_tentative(&self) -> Result<(), DevError> {
+            let mut st = self.state.borrow_mut();
+            st.tentative = None;
+            st.discard_calls += 1;
+            Ok(())
+        }
+    }
+
+    fn three_member_slot_meta() -> (ArrayMeta, MetaGeometry) {
+        let (mut m, geom) = slot_meta();
+        m.members = vec![
+            member(1, "d0", MemberRole::Data, geom),
+            member(2, "d1", MemberRole::Data, geom),
+            member(3, "p0", MemberRole::Parity, geom),
+        ];
+        (m, geom)
+    }
+
+    #[test]
+    fn zero_committed_with_disk_tentative_rolls_forward() {
+        smol::block_on(async {
+            let (m, geom) = slot_meta();
+            let part_len = geom.meta_len() as usize;
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+
+            // Simulate an initial Phase-1 crash: zero Committed slots anywhere,
+            // only d0 has a durable Tentative(seqno=1).
+            let win0 = geom.config_slot(&d0, 1).unwrap();
+            write_slot_with_phase(&win0, 1, 1, CommitPhase::Tentative, Hash128::ZERO, &m)
+                .await
+                .unwrap();
+
+            let host = MemHostStore::new();
+            let mirror = ConfigMirror::read_agree(
+                vec![(d0.clone(), geom), (d1.clone(), geom)],
+                Some(host.clone()),
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            assert!(mirror.host().is_some());
+            assert_eq!(mirror.seqno(), 1);
+            assert_eq!(mirror.current(), m);
+
+            let report = mirror.roll_forward().await.unwrap();
+            assert!(report.tentative_rolled_forward);
+            assert!(!report.tentative_discarded);
+            assert_eq!(report.adopted_seqno, 1);
+            assert!(report.torn_adopted);
+            assert_eq!(report.repropagated, vec![0, 1]);
+            assert!(report.host_repropagated);
+
+            for dev in [&d0, &d1] {
+                let doc = read_best(dev, &geom, Some(&m.array_guid))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(doc.phase, CommitPhase::Committed);
+                assert_eq!(doc.seqno, 1);
+                assert_eq!(doc.meta, m);
+            }
+            let hc = host.committed().unwrap();
+            assert_eq!(hc.phase, CommitPhase::Committed);
+            assert_eq!(hc.seqno, 1);
+            assert_eq!(hc.meta, m);
+            assert!(host.tentative().is_none());
+        });
+    }
+
+    #[test]
+    fn zero_committed_with_host_only_tentative_rolls_forward() {
+        smol::block_on(async {
+            let (m, geom) = slot_meta();
+            let part_len = geom.meta_len() as usize;
+            let d0 = MemDev::new(part_len); // missing
+            let d1 = MemDev::new(part_len); // corrupt tentative
+
+            let win1 = geom.config_slot(&d1, 1).unwrap();
+            write_slot_with_phase(&win1, 1, 1, CommitPhase::Tentative, Hash128::ZERO, &m)
+                .await
+                .unwrap();
+            let mut corrupt = AlignedBuf::new(PAGE_SIZE);
+            win1.read_at(0, &mut corrupt).await.unwrap();
+            corrupt.as_mut_slice()[100] ^= 0xFF;
+            win1.write_at(0, &corrupt).await.unwrap();
+
+            let host = MemHostStore::new();
+            let t_env = ConfigEnvelope::new(1, 2, CommitPhase::Tentative, Hash128::ZERO, m.clone())
+                .unwrap();
+            host.set_tentative(Some(t_env));
+
+            let (mirror, report) = ConfigMirror::assemble(
+                vec![(d0.clone(), geom), (d1.clone(), geom)],
+                Some(host.clone()),
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+
+            assert!(report.tentative_rolled_forward);
+            assert!(!report.tentative_discarded);
+            assert_eq!(report.adopted_seqno, 1);
+            assert!(report.torn_adopted);
+            assert!(report.host_repropagated);
+            assert_eq!(report.repropagated, vec![0, 1]);
+            assert_eq!(mirror.seqno(), 1);
+            assert_eq!(mirror.current(), m);
+
+            for dev in [&d0, &d1] {
+                let doc = read_best(dev, &geom, Some(&m.array_guid))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(doc.phase, CommitPhase::Committed);
+                assert_eq!(doc.seqno, 1);
+                assert_eq!(doc.meta, m);
+            }
+            let hc = host.committed().unwrap();
+            assert_eq!(hc.phase, CommitPhase::Committed);
+            assert_eq!(hc.seqno, 1);
+            assert_eq!(hc.meta, m);
+            assert!(host.tentative().is_none());
+        });
+    }
+
+    #[test]
+    fn zero_committed_diverged_disk_tentative_errors() {
+        smol::block_on(async {
+            let (m1, geom) = slot_meta();
+            let mut m2 = m1.clone();
+            m2.array_name = "tank-diverged".into();
+            let part_len = geom.meta_len() as usize;
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+
+            write_slot_with_phase(
+                &geom.config_slot(&d0, 1).unwrap(),
+                1,
+                1,
+                CommitPhase::Tentative,
+                Hash128::ZERO,
+                &m1,
+            )
+            .await
+            .unwrap();
+            write_slot_with_phase(
+                &geom.config_slot(&d1, 1).unwrap(),
+                1,
+                1,
+                CommitPhase::Tentative,
+                Hash128::ZERO,
+                &m2,
+            )
+            .await
+            .unwrap();
+
+            let err = match ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom)],
+                None::<NoHost>,
+                Some(&m1.array_guid),
+            )
+            .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected Diverged for diverging disk Tentatives"),
+            };
+            assert!(matches!(err, ConfigStoreError::Diverged { seqno: 1 }));
+        });
+    }
+
+    #[test]
+    fn zero_committed_and_zero_tentative_returns_no_valid_config() {
+        smol::block_on(async {
+            let (m, geom) = slot_meta();
+            let part_len = geom.meta_len() as usize;
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+
+            let err = match ConfigMirror::read_agree(
+                vec![(d0.clone(), geom), (d1.clone(), geom)],
+                Some(MemHostStore::new()),
+                Some(&m.array_guid),
+            )
+            .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected NoValidConfig with empty host store"),
+            };
+            assert!(matches!(err, ConfigStoreError::NoValidConfig));
+
+            let err = match ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom)],
+                None::<NoHost>,
+                Some(&m.array_guid),
+            )
+            .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected NoValidConfig with NoHost"),
+            };
+            assert!(matches!(err, ConfigStoreError::NoValidConfig));
+        });
+    }
+
+    #[test]
+    fn orphaned_tentative_with_absent_member_lineage_diverged_and_host_discard() {
+        smol::block_on(async {
+            let (m1, geom) = three_member_slot_meta();
+            let h1 = canonical_meta_hash(&m1).unwrap();
+
+            // Branch A: seqno 2 committed on d0 (and d1 in host-only subcase).
+            let mut m2a = m1.clone();
+            m2a.array_name = "tank-a".into();
+            push_lineage(&mut m2a.lineage, 1, h1);
+
+            // Branch B: forked seqno 2 -> tentative seqno 3 (does NOT descend from m2a).
+            let mut m2b = m1.clone();
+            m2b.array_name = "tank-b".into();
+            push_lineage(&mut m2b.lineage, 1, h1);
+            let h2b = canonical_meta_hash(&m2b).unwrap();
+
+            let mut m3b = m2b.clone();
+            m3b.array_name = "tank-b-next".into();
+            push_lineage(&mut m3b.lineage, 2, h2b);
+
+            let part_len = geom.meta_len() as usize;
+
+            // 1. Orphaned Tentative(3) from MemberDisk while p0 is absent -> LineageDiverged.
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+            write_slot_with_phase(
+                &geom.config_slot(&d0, 0).unwrap(),
+                2,
+                2,
+                CommitPhase::Committed,
+                h1,
+                &m2a,
+            )
+            .await
+            .unwrap();
+            write_slot_with_phase(
+                &geom.config_slot(&d1, 1).unwrap(),
+                1,
+                1,
+                CommitPhase::Committed,
+                Hash128::ZERO,
+                &m1,
+            )
+            .await
+            .unwrap();
+            write_slot_with_phase(
+                &geom.config_slot(&d1, 0).unwrap(),
+                3,
+                3,
+                CommitPhase::Tentative,
+                h2b,
+                &m3b,
+            )
+            .await
+            .unwrap();
+
+            let err = match ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom)],
+                Some(MemHostStore::new()),
+                Some(&m1.array_guid),
+            )
+            .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected LineageDiverged for orphaned disk Tentative"),
+            };
+            assert!(matches!(
+                err,
+                ConfigStoreError::LineageDiverged {
+                    older_seq: 2,
+                    newer_seq: 3
+                }
+            ));
+
+            // 2. Orphaned Tentative(3) ONLY in HostConfigStore while p0 is absent ->
+            //    discards orphaned host tentative and preserves best_committed (seqno 2).
+            let d0 = MemDev::new(part_len);
+            let d1 = MemDev::new(part_len);
+            for dev in [&d0, &d1] {
+                write_slot_with_phase(
+                    &geom.config_slot(dev, 0).unwrap(),
+                    2,
+                    2,
+                    CommitPhase::Committed,
+                    h1,
+                    &m2a,
+                )
+                .await
+                .unwrap();
+            }
+            let host = MemHostStore::new();
+            host.set_committed(Some(
+                ConfigEnvelope::new(2, 2, CommitPhase::Committed, h1, m2a.clone()).unwrap(),
+            ));
+            host.set_tentative(Some(
+                ConfigEnvelope::new(3, 5, CommitPhase::Tentative, h2b, m3b).unwrap(),
+            ));
+
+            let mirror = ConfigMirror::read_agree(
+                vec![(d0, geom), (d1, geom)],
+                Some(host.clone()),
+                Some(&m1.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mirror.seqno(), 2);
+            assert_eq!(mirror.current(), m2a);
+
+            let report = mirror.roll_forward().await.unwrap();
+            assert_eq!(report.adopted_seqno, 2);
+            assert!(report.tentative_discarded);
+            assert!(!report.tentative_rolled_forward);
+            assert!(report.repropagated.is_empty());
+            assert!(!report.host_repropagated);
+            assert!(!report.torn_adopted);
+            assert_eq!(host.discard_calls(), 1);
+            assert!(host.tentative().is_none());
+            assert_eq!(host.committed().unwrap().meta, m2a);
         });
     }
 }

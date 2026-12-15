@@ -24,7 +24,7 @@ use std::rc::Rc;
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::ConfigMirror;
+use ferraid_core::config_store::{ConfigMirror, NoHost};
 use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::svp::PAGE_SIZE;
@@ -353,7 +353,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     assert_eq!(pc, FULL_LEN);
 
     let parity_len = FULL_LEN + WIDE_PART2_BYTES;
-    let pgeom = MetaGeometry::dedicated_partition(WIDE_PART2_BYTES, FULL_LEN, REGION, wide_meta)
+    let pgeom = MetaGeometry::for_parity(WIDE_PART2_BYTES, FULL_LEN, REGION, wide_meta)
         .expect("wide parity geom");
     assert!(pgeom.intent_window_len() >= device_len_required(REGION_COUNT));
 
@@ -1119,7 +1119,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let mut data_geoms: Vec<MetaGeometry> = Vec::with_capacity(n_data);
         for (i, &ulen) in data_usable_lens.iter().enumerate() {
             let dev_len = ulen + COORD_PART2_BYTES;
-            let g = MetaGeometry::dedicated_data_partition(COORD_PART2_BYTES, mp).unwrap();
+            let g = MetaGeometry::for_data(COORD_PART2_BYTES, mp).unwrap();
             raw_data.push(SimDev::new(dev_len, substream(seed, &format!("cd{i}"))));
             data_geoms.push(g);
         }
@@ -1127,7 +1127,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let mut parity_geoms: Vec<MetaGeometry> = Vec::with_capacity(N_PARITY as usize);
         for j in 0..N_PARITY as usize {
             let dev_len = pc + COORD_PART2_BYTES;
-            let g = MetaGeometry::dedicated_partition(COORD_PART2_BYTES, pc, REGION, mp).unwrap();
+            let g = MetaGeometry::for_parity(COORD_PART2_BYTES, pc, REGION, mp).unwrap();
             raw_parity.push(SimDev::new(dev_len, substream(seed, &format!("cp{j}"))));
             parity_geoms.push(g);
         }
@@ -1192,7 +1192,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .iter()
             .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
             .collect();
-        let mirror = drive(&mut ex, ConfigMirror::format(fmt_pairs, init_meta))
+        let mirror = drive(
+            &mut ex,
+            ConfigMirror::format(fmt_pairs, None::<NoHost>, init_meta),
+        )
             .expect("coord format config");
         let cfg = CoordinatorConfig::new(mirror, init_disk_entries);
 
@@ -1618,7 +1621,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let agreed = drive(&mut ex, async move {
-                ConfigMirror::read_agree(surviving_cfg_disks, Some(&array_guid)).await
+                ConfigMirror::read_agree(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
+                    .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-race read_agree failed: {e}"));
             assert_eq!(agreed.seqno(), cfg.seqno());
@@ -1670,7 +1674,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
+                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
+                    .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-crash config assemble failed: {e}"));
             assert!(reassembled_cfg.seqno() >= cfg.seqno());
@@ -1775,7 +1780,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
+                ConfigMirror::assemble(surviving_cfg_disks, None::<NoHost>, Some(&array_guid))
+                    .await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: mid-lifecycle crash assemble failed: {e}"));
             let adopted = reassembled_cfg.current();

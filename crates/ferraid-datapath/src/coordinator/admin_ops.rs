@@ -2,13 +2,14 @@
 //! cooperative background job control, and runtime member-failure
 //! reconciliation on `ferraid-coord`.
 //!
-//! Blocking spare preflight and device-open syscalls run on `OffloadPool` so
-//! admin commands never stall guest IO or `CoordMsg::Heartbeat`. Every state,
-//! config, or job lifecycle transition publishes a fresh [`CoreStateSnapshot`]
-//! BEFORE sending the RPC reply and emits a rare [`TransitionEvent`] to
-//! `ferraid-obs`.
+//! Blocking spare preflight, device-open syscalls, and `Execute` device
+//! probing run off-loop via `smol::unblock` so admin commands never stall guest
+//! IO or `CoordMsg::Heartbeat`. `PreviewPlan` reads directly from the latest
+//! published [`CoreSnapshot`] without touching `ferraid-coord`'s mailbox. Every
+//! state, config, or job lifecycle transition publishes a fresh
+//! [`CoreSnapshot`] BEFORE sending the RPC reply and emits an [`ArrayEvent`] to
+//! [`PeekHandle`].
 
-use std::cell::Cell;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,157 +22,134 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, Severity,
+    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, MemberStatus, Severity,
 };
 
-use super::boot::PendingResumeRebuild;
-use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, now_unix_ms, run_scrub, run_verify};
+use super::jobs::{
+    BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
+};
 use super::mailbox::{CoordRpcError, ExecuteOutcome};
-use super::replace::ReplaceJob;
+use super::peek::CoreSnapshot;
+use super::replace::{ReplaceJob, ReplaceParams};
 use super::{CoordState, Core};
+use crate::disk::discovery::MatchedResumeSpare;
 use crate::disk::planner::{
-    DerivedPlan, OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
+    OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
 };
 use crate::io::uring_dev::UringDev;
 
-trait SweepSpec: 'static {
-    type Report: std::fmt::Debug + 'static;
-
-    const OP: OpKind;
-    const SELF_RUNNING_MSG: &'static str;
-    const OTHER_RUNNING_MSG: &'static str;
-
-    fn job(jobs: &JobRegistry) -> &BackgroundJob;
-    fn other_running(jobs: &JobRegistry) -> bool;
-    fn empty_report(total: u64) -> Self::Report;
-    fn mark_aborted(report: &mut Self::Report);
-    fn to_snapshot(report: Self::Report) -> LiveJobSnapshot;
-    fn to_outcome(report: Self::Report) -> JobOutcome;
-    fn item_event(granule: u64) -> EventKind;
-    async fn drive(
-        core: &Core,
-        job: &BackgroundJob,
-        shutdown: &Cell<bool>,
-        on_item: impl FnMut(u64),
-    ) -> StepJobOutcome<Self::Report>;
+#[derive(Clone, Copy)]
+enum SweepKind {
+    Scrub,
+    Verify,
 }
 
-struct ScrubSweep;
-
-impl SweepSpec for ScrubSweep {
-    type Report = ScrubReport;
-
-    const OP: OpKind = OpKind::Scrub;
-    const SELF_RUNNING_MSG: &'static str = "a scrub is already running";
-    const OTHER_RUNNING_MSG: &'static str = "a verify sweep is already running";
-
-    fn job(jobs: &JobRegistry) -> &BackgroundJob {
-        &jobs.scrub
-    }
-
-    fn other_running(jobs: &JobRegistry) -> bool {
-        jobs.verify.running()
-    }
-
-    fn empty_report(total: u64) -> Self::Report {
-        ScrubReport {
-            progress: Progress {
-                kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
-                cursor: 0,
-                total,
-                done: false,
-            },
-            clean: 0,
-            repaired_parity: 0,
-            repairs: Default::default(),
-            aborted: false,
+impl SweepKind {
+    fn op(self) -> OpKind {
+        match self {
+            Self::Scrub => OpKind::Scrub,
+            Self::Verify => OpKind::Verify,
         }
     }
 
-    fn mark_aborted(report: &mut Self::Report) {
-        report.aborted = true;
-    }
-
-    fn to_snapshot(report: Self::Report) -> LiveJobSnapshot {
-        LiveJobSnapshot::Scrub(report)
-    }
-
-    fn to_outcome(report: Self::Report) -> JobOutcome {
-        JobOutcome::Scrub { report }
-    }
-
-    fn item_event(granule: u64) -> EventKind {
-        EventKind::ScrubRepaired { granule }
-    }
-
-    async fn drive(
-        core: &Core,
-        job: &BackgroundJob,
-        shutdown: &Cell<bool>,
-        on_item: impl FnMut(u64),
-    ) -> StepJobOutcome<Self::Report> {
-        run_scrub(core, job, shutdown, on_item).await
-    }
-}
-
-struct VerifySweep;
-
-impl SweepSpec for VerifySweep {
-    type Report = VerifyReport;
-
-    const OP: OpKind = OpKind::Verify;
-    const SELF_RUNNING_MSG: &'static str = "a verify sweep is already running";
-    const OTHER_RUNNING_MSG: &'static str = "a scrub is already running";
-
-    fn job(jobs: &JobRegistry) -> &BackgroundJob {
-        &jobs.verify
-    }
-
-    fn other_running(jobs: &JobRegistry) -> bool {
-        jobs.scrub.running()
-    }
-
-    fn empty_report(total: u64) -> Self::Report {
-        VerifyReport {
-            progress: Progress {
-                kind: OpKind::Verify,
-                unit: OpUnit::Granules,
-                cursor: 0,
-                total,
-                done: false,
-            },
-            clean_granules: 0,
-            mismatched_granules: 0,
-            mismatches: Default::default(),
-            aborted: false,
+    fn job(self, jobs: &JobRegistry) -> &BackgroundJob {
+        match self {
+            Self::Scrub => &jobs.scrub,
+            Self::Verify => &jobs.verify,
         }
     }
 
-    fn mark_aborted(report: &mut Self::Report) {
-        report.aborted = true;
+    fn other_running(self, jobs: &JobRegistry) -> bool {
+        match self {
+            Self::Scrub => jobs.verify.running(),
+            Self::Verify => jobs.scrub.running(),
+        }
     }
 
-    fn to_snapshot(report: Self::Report) -> LiveJobSnapshot {
-        LiveJobSnapshot::Verify(report)
+    fn self_running_msg(self) -> &'static str {
+        match self {
+            Self::Scrub => "a scrub is already running",
+            Self::Verify => "a verify sweep is already running",
+        }
     }
 
-    fn to_outcome(report: Self::Report) -> JobOutcome {
-        JobOutcome::Verify { report }
+    fn other_running_msg(self) -> &'static str {
+        match self {
+            Self::Scrub => "a verify sweep is already running",
+            Self::Verify => "a scrub is already running",
+        }
     }
 
-    fn item_event(granule: u64) -> EventKind {
-        EventKind::VerifyMismatch { granule }
+    fn empty_snapshot(self, total: u64) -> LiveJobSnapshot {
+        match self {
+            Self::Scrub => LiveJobSnapshot::Scrub(empty_scrub_report(total)),
+            Self::Verify => LiveJobSnapshot::Verify(empty_verify_report(total)),
+        }
     }
+}
 
-    async fn drive(
-        core: &Core,
-        job: &BackgroundJob,
-        shutdown: &Cell<bool>,
-        on_item: impl FnMut(u64),
-    ) -> StepJobOutcome<Self::Report> {
-        run_verify(core, job, shutdown, on_item).await
+fn empty_scrub_report(total: u64) -> ScrubReport {
+    ScrubReport {
+        progress: Progress {
+            kind: OpKind::Scrub,
+            unit: OpUnit::Granules,
+            cursor: 0,
+            total,
+            done: false,
+        },
+        clean: 0,
+        repaired_parity: 0,
+        repairs: Default::default(),
+        aborted: false,
     }
+}
+
+fn empty_verify_report(total: u64) -> VerifyReport {
+    VerifyReport {
+        progress: Progress {
+            kind: OpKind::Verify,
+            unit: OpUnit::Granules,
+            cursor: 0,
+            total,
+            done: false,
+        },
+        clean_granules: 0,
+        mismatched_granules: 0,
+        mismatches: Default::default(),
+        aborted: false,
+    }
+}
+
+fn resolve_sweep_outcome<R: std::fmt::Debug>(
+    label: &str,
+    outcome: StepJobOutcome<R>,
+    empty: impl FnOnce() -> R,
+    mark_aborted: impl FnOnce(&mut R),
+    to_outcome: impl FnOnce(R) -> JobOutcome,
+) -> (JobOutcome, Option<String>, bool) {
+    let (report, error, aborted) = match outcome {
+        StepJobOutcome::Done(report) => {
+            log::info!("{label} complete: {report:?}");
+            (report, None, false)
+        }
+        StepJobOutcome::Cancelled(last) => {
+            log::info!("{label} cancelled");
+            let mut rep = last.unwrap_or_else(empty);
+            mark_aborted(&mut rep);
+            (rep, None, true)
+        }
+        StepJobOutcome::Interrupted(last) => {
+            log::info!("{label} interrupted by shutdown");
+            let mut rep = last.unwrap_or_else(empty);
+            mark_aborted(&mut rep);
+            (rep, Some(format!("{label} interrupted by shutdown")), true)
+        }
+        StepJobOutcome::Failed(last, e) => {
+            log::error!("{label} failed: {e}");
+            (last.unwrap_or_else(empty), Some(e.to_string()), false)
+        }
+    };
+    (to_outcome(report), error, aborted)
 }
 
 impl CoordState {
@@ -204,46 +182,29 @@ impl CoordState {
             .unwrap_or(disk);
         self.core.fail_disk(dref);
         self.config.drop_from_fanout(guid);
-        self.failure_reasons
-            .borrow_mut()
-            .insert(guid, FailureReason::AdminFail);
-        self.check_state_transition();
-        self.publish_core_snapshot();
-        self.peek.record_transition(
+        self.config
+            .set_failure_reason(guid, FailureReason::AdminFail);
+        self.sync_array_state();
+        self.publish_snapshot();
+        self.peek.emit_event(
             Severity::Warn,
             EventKind::DiskFailed {
-                disk: member_name.clone(),
+                disk: member_name,
                 reason: FailureReason::AdminFail,
                 error: None,
             },
-            true,
         );
 
         let state = Rc::clone(self);
         self.spawn(async move {
-            let res = state
-                .config
-                .commit(|m| {
-                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == guid) {
-                        mm.state = MemberState::Failed;
-                    }
-                })
-                .await;
-            state.publish_core_snapshot();
-            match res {
-                Ok(seqno) => {
-                    state.peek.record_transition(
-                        Severity::Info,
-                        EventKind::FailurePersisted {
-                            disk: member_name,
-                            seqno,
-                        },
-                        true,
-                    );
-                    reply(Ok(()));
+            let res = match state.persist_failed_members(vec![guid], false).await {
+                Ok(_) => Ok(()),
+                Err((_, e)) => {
+                    state.transitions.set_pending_failure_persist(true);
+                    Err(e)
                 }
-                Err(e) => reply(Err(e)),
-            }
+            };
+            reply(res);
         });
     }
 
@@ -317,7 +278,7 @@ impl CoordState {
     }
 
     /// Offload blocking spare preflight, `stat`, and backing-device open +
-    /// `flock` onto `OffloadPool`, then drive [`ReplaceJob::run`] cleanly on
+    /// `flock` via `smol::unblock`, then drive [`ReplaceJob::run`] cleanly on
     /// the coordinator executor.
     fn spawn_replace_with_offloaded_prep(
         self: &Rc<Self>,
@@ -377,16 +338,18 @@ impl CoordState {
             };
 
             let dev = UringDev::from_opened(file, len, io_align, state.reactor.clone());
-            let spare_path = path.display().to_string();
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
-                disk,
-                resolved,
-                spare_guid,
-                dev,
-                path,
-                spare_path,
-                self_replace,
+                ReplaceParams {
+                    disk,
+                    resolved,
+                    spare_guid,
+                    dev,
+                    spare_path_buf: path,
+                    self_replace,
+                    start_granule: 0,
+                    resuming: false,
+                },
             ) {
                 Ok(j) => j,
                 Err(e) => {
@@ -399,7 +362,7 @@ impl CoordState {
         });
     }
 
-    pub(super) fn start_resumed_rebuild(self: &Rc<Self>, plan: PendingResumeRebuild) {
+    pub(super) fn start_resumed_rebuild(self: &Rc<Self>, plan: MatchedResumeSpare) {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
@@ -432,24 +395,35 @@ impl CoordState {
                 }
             };
             let dev = UringDev::from_opened(file, len, io_align, state.reactor.clone());
-            let job = match ReplaceJob::new_resumed(Rc::clone(&state), &plan, dev) {
+            let disk_name = plan.member_name.clone();
+            let spare_display = plan.spare_path.clone();
+            let cursor_granule = plan.cursor_granule;
+            let job = match ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: plan.member_name,
+                    resolved: (plan.dref, plan.old_guid, plan.role),
+                    spare_guid: plan.spare_guid,
+                    dev,
+                    spare_path_buf: plan.spare_path,
+                    self_replace: false,
+                    start_granule: cursor_granule,
+                    resuming: true,
+                },
+            ) {
                 Ok(j) => j,
                 Err(e) => {
                     state.jobs.rebuild.abort();
                     log::error!(
-                        "could not initialize resumed rebuild for {}: {e}",
-                        plan.member_name
+                        "could not initialize resumed rebuild for {disk_name}: {e}"
                     );
                     return;
                 }
             };
             log::info!(
-                "resuming checkpointed rebuild for {} from granule {} onto {}",
-                plan.member_name,
-                plan.cursor_granule,
-                plan.spare_path.display()
+                "resuming checkpointed rebuild for {disk_name} from granule {cursor_granule} onto {}",
+                spare_display.display()
             );
-            let disk_name = plan.member_name;
             job.run(move |res| {
                 if let Err(e) = res {
                     log::error!("resumed rebuild of {disk_name} failed to start: {e}");
@@ -491,32 +465,35 @@ impl CoordState {
             )));
             return;
         }
-        if verify_only {
-            self.start_sweep::<VerifySweep>(done);
+        let kind = if verify_only {
+            SweepKind::Verify
         } else {
-            self.start_sweep::<ScrubSweep>(done);
-        }
+            SweepKind::Scrub
+        };
+        self.start_sweep(kind, done);
     }
 
-    fn start_sweep<S: SweepSpec>(
+    fn start_sweep(
         self: &Rc<Self>,
+        kind: SweepKind,
         done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
     ) {
-        if S::other_running(&self.jobs) {
+        if kind.other_running(&self.jobs) {
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::AlreadyRunning,
-                S::OTHER_RUNNING_MSG,
+                kind.other_running_msg(),
             )));
             return;
         }
-        let job = S::job(&self.jobs);
+        let job = kind.job(&self.jobs);
         if !job.try_begin() {
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::AlreadyRunning,
-                S::SELF_RUNNING_MSG,
+                kind.self_running_msg(),
             )));
             return;
         }
+        let op = kind.op();
         if self
             .core
             .health()
@@ -526,59 +503,63 @@ impl CoordState {
             job.abort();
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::InvalidState,
-                format!("{} requires a healthy array (rebuild first)", S::OP.name()),
+                format!("{} requires a healthy array (rebuild first)", op.name()),
             )));
             return;
         }
         let total = self.boot.scrub_total_granules;
-        job.publish_snapshot(S::to_snapshot(S::empty_report(total)));
-        self.publish_core_snapshot();
+        job.publish_snapshot(kind.empty_snapshot(total));
+        self.publish_snapshot();
         self.peek
-            .record_transition(Severity::Info, EventKind::JobStarted { op: S::OP }, true);
-        let _ = done.send(Ok(S::OP));
+            .emit_event(Severity::Info, EventKind::JobStarted { op });
+        let _ = done.send(Ok(op));
 
         let state = Rc::clone(self);
         self.spawn(async move {
-            let label = S::OP.name();
-            let peek_item = state.peek.clone();
-            let (report, error, aborted) = match S::drive(
-                &state.core,
-                S::job(&state.jobs),
-                &state.shutdown_flag,
-                |granule| {
-                    peek_item.record_transition(Severity::Warn, S::item_event(granule), false);
-                },
-            )
-            .await
-            {
-                StepJobOutcome::Done(report) => {
-                    log::info!("{label} complete: {report:?}");
-                    (report, None, false)
+            let label = op.name();
+            let (outcome, error, aborted) = match kind {
+                SweepKind::Scrub => {
+                    let step_out = drive_step_job_with_hook(
+                        &state.jobs.scrub,
+                        &state.shutdown_flag,
+                        || state.core.scrub_step(32),
+                        || state.core.cancel_scrub(),
+                        |r| LiveJobSnapshot::Scrub(r.clone()),
+                        |r| r.progress.done,
+                        |_| std::future::ready(()),
+                    )
+                    .await;
+                    resolve_sweep_outcome(
+                        label,
+                        step_out,
+                        || empty_scrub_report(total),
+                        |r| r.aborted = true,
+                        |report| JobOutcome::Scrub { report },
+                    )
                 }
-                StepJobOutcome::Cancelled(last) => {
-                    log::info!("{label} cancelled");
-                    let mut rep = last.unwrap_or_else(|| S::empty_report(total));
-                    S::mark_aborted(&mut rep);
-                    (rep, None, true)
-                }
-                StepJobOutcome::Interrupted(last) => {
-                    log::info!("{label} interrupted by shutdown");
-                    let mut rep = last.unwrap_or_else(|| S::empty_report(total));
-                    S::mark_aborted(&mut rep);
-                    (rep, Some(format!("{label} interrupted by shutdown")), true)
-                }
-                StepJobOutcome::Failed(last, e) => {
-                    log::error!("{label} failed: {e}");
-                    (
-                        last.unwrap_or_else(|| S::empty_report(total)),
-                        Some(e.to_string()),
-                        false,
+                SweepKind::Verify => {
+                    let step_out = drive_step_job_with_hook(
+                        &state.jobs.verify,
+                        &state.shutdown_flag,
+                        || state.core.verify_step(32),
+                        || state.core.cancel_verify(),
+                        |r| LiveJobSnapshot::Verify(r.clone()),
+                        |r| r.progress.done,
+                        |_| std::future::ready(()),
+                    )
+                    .await;
+                    resolve_sweep_outcome(
+                        label,
+                        step_out,
+                        || empty_verify_report(total),
+                        |r| r.aborted = true,
+                        |report| JobOutcome::Verify { report },
                     )
                 }
             };
-            let job = S::job(&state.jobs);
+            let job = kind.job(&state.jobs);
             let completed = CompletedJob {
-                outcome: S::to_outcome(report),
+                outcome,
                 duration_ms: job.elapsed_ms(),
                 finished_at_unix_ms: now_unix_ms(),
                 error,
@@ -595,7 +576,7 @@ impl CoordState {
     ) {
         let res = self.jobs.apply_control(op, action, &self.peek);
         if res.is_ok() {
-            self.publish_core_snapshot();
+            self.publish_snapshot();
         }
         let _ = done.send(res);
     }
@@ -604,39 +585,32 @@ impl CoordState {
         &self,
         action: &PlanAction,
     ) -> Result<(), CoordRpcError> {
-        if self.boot.read_only {
-            return Err(CoordRpcError::err(
-                RpcErrorCode::InvalidState,
-                "array is mounted read-only; mutations are disabled",
-            ));
-        }
-        if self.jobs.recovery.running() {
-            return Err(CoordRpcError::err(
-                RpcErrorCode::InvalidState,
-                "array is recovering",
-            ));
-        }
-        if !action.is_online() {
-            return Err(CoordRpcError::err(
-                RpcErrorCode::InvalidRequest,
-                "offline actions cannot be planned or executed on pool.sock",
-            ));
+        check_online_preconditions(self.boot.read_only, self.jobs.recovery.running(), action)
+    }
+
+    fn check_expected_seqno(
+        &self,
+        expected_fingerprint: &str,
+        expected_seqno: u64,
+    ) -> Result<(), CoordRpcError> {
+        let (_doc, live_seqno) = self.config.current();
+        if live_seqno != expected_seqno {
+            return Err(CoordRpcError::Conflict(ConflictReason::StalePlan {
+                expected: format!("{expected_fingerprint} (seqno {expected_seqno})"),
+                current: format!("seqno {live_seqno}"),
+            }));
         }
         Ok(())
     }
 
-    fn derive_live_plan(&self, action: &PlanAction) -> Result<DerivedPlan, CoordRpcError> {
+    fn capture_online_plan_inputs(
+        &self,
+        action: &PlanAction,
+    ) -> Result<OwnedOnlinePlanInputs, CoordRpcError> {
         self.check_online_mutation_preconditions(action)?;
 
         let (doc, seqno) = self.config.current();
-        let target_disk_spec = match action {
-            PlanAction::DiskFail { disk }
-            | PlanAction::DiskReplace { disk, .. }
-            | PlanAction::DiskReattach { disk } => Some(disk.as_str()),
-            _ => None,
-        };
-
-        let target_member = if let Some(spec) = target_disk_spec {
+        let target_member = if let Some(spec) = online_action_target_disk(action) {
             match self.config.resolve(spec) {
                 Ok((_dref, guid, role)) => {
                     let name = doc
@@ -652,36 +626,24 @@ impl CoordState {
             None
         };
 
-        let health = self.core.health();
-        let healthy_parity_count = health
-            .iter()
-            .filter(|&&(d, h)| matches!(d, DiskRef::Parity(_)) && h == DiskHealth::Healthy)
-            .count() as u32;
-        let degraded_member_count = health
-            .iter()
-            .filter(|&&(_, h)| h != DiskHealth::Healthy)
-            .count() as u32;
+        let (healthy_parity_count, degraded_member_count) =
+            count_health_summary(self.core.health().into_iter().map(|(d, h)| {
+                let role = match d {
+                    DiskRef::Parity(_) => MemberRole::Parity,
+                    DiskRef::Data(_) => MemberRole::Data,
+                };
+                (role, h)
+            }));
 
-        let ctx = OnlinePoolContext {
-            pool_name: &doc.array_name,
+        Ok(OwnedOnlinePlanInputs {
+            pool_name: doc.array_name,
             pool_guid: doc.array_guid,
             config_seqno: seqno,
             parity_cover: self.boot.parity_cover,
             healthy_parity_count,
             degraded_member_count,
             target_member,
-        };
-
-        derive_online_plan(action, &ctx)
-            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))
-    }
-
-    pub(super) fn on_preview_plan(
-        &self,
-        action: PlanAction,
-        done: mpsc::Sender<Result<ActionPlan, CoordRpcError>>,
-    ) {
-        let _ = done.send(self.derive_live_plan(&action).map(|d| d.plan));
+        })
     }
 
     pub(super) fn on_execute(
@@ -699,80 +661,179 @@ impl CoordState {
 
         // Check config_seqno before member resolution so a concurrent topology
         // change reliably reports StalePlan rather than NotFound.
-        let (_doc, live_seqno) = self.config.current();
-        if live_seqno != expected_seqno {
-            let _ = done.send(Err(CoordRpcError::Conflict(ConflictReason::StalePlan {
-                expected: format!("{expected_fingerprint} (seqno {expected_seqno})"),
-                current: format!("seqno {live_seqno}"),
-            })));
+        if let Err(err) = self.check_expected_seqno(&expected_fingerprint, expected_seqno) {
+            let _ = done.send(Err(err));
             return;
         }
 
-        let derived = match self.derive_live_plan(&action) {
-            Ok(d) => d,
+        let inputs = match self.capture_online_plan_inputs(&action) {
+            Ok(inputs) => inputs,
             Err(err) => {
                 let _ = done.send(Err(err));
                 return;
             }
         };
 
-        if let Err(err) = verify_stateless_plan(
-            &derived.plan,
-            &expected_fingerprint,
-            expected_seqno,
-            &confirm,
-        ) {
-            let rpc_err = match err {
-                PlanVerifyError::Stale(reason) => CoordRpcError::Conflict(reason),
-                PlanVerifyError::MissingConfirmation(msg) => {
-                    CoordRpcError::err(RpcErrorCode::InvalidRequest, msg)
-                }
-            };
-            let _ = done.send(Err(rpc_err));
-            return;
-        }
+        let state = Rc::clone(self);
+        self.spawn(async move {
+            let action_bg = action.clone();
+            let expected_fp_bg = expected_fingerprint.clone();
+            let verify_res = state
+                .run_offload(move || {
+                    let ctx = OnlinePoolContext {
+                        pool_name: &inputs.pool_name,
+                        pool_guid: inputs.pool_guid,
+                        config_seqno: inputs.config_seqno,
+                        parity_cover: inputs.parity_cover,
+                        healthy_parity_count: inputs.healthy_parity_count,
+                        degraded_member_count: inputs.degraded_member_count,
+                        target_member: inputs.target_member,
+                    };
+                    let derived = derive_online_plan(&action_bg, &ctx)
+                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))?;
+                    verify_stateless_plan(&derived.plan, &expected_fp_bg, expected_seqno, &confirm)
+                        .map_err(|err| match err {
+                            PlanVerifyError::Stale(reason) => CoordRpcError::Conflict(reason),
+                            PlanVerifyError::MissingConfirmation(msg) => {
+                                CoordRpcError::err(RpcErrorCode::InvalidRequest, msg)
+                            }
+                        })
+                })
+                .await;
 
-        match action {
-            PlanAction::DiskFail { disk } => {
-                self.on_disk_fail(disk, move |res| {
-                    let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Ok)
+            match verify_res {
+                Err(offload_err) => {
+                    let _ = done.send(Err(CoordRpcError::err(
+                        RpcErrorCode::Internal,
+                        format!("offload plan verification failed: {offload_err}"),
+                    )));
+                    return;
+                }
+                Ok(Err(rpc_err)) => {
+                    let _ = done.send(Err(rpc_err));
+                    return;
+                }
+                Ok(Ok(())) => {}
+            }
+
+            // Re-check preconditions and config_seqno after offload in case
+            // coordinator state or topology changed while probing target devices.
+            if let Err(err) = state.check_online_mutation_preconditions(&action) {
+                let _ = done.send(Err(err));
+                return;
+            }
+            if let Err(err) = state.check_expected_seqno(&expected_fingerprint, expected_seqno) {
+                let _ = done.send(Err(err));
+                return;
+            }
+
+            match action {
+                PlanAction::DiskFail { disk } => {
+                    state.on_disk_fail(disk, move |res| {
+                        let _ = done.send(
+                            res.map(|()| ExecuteOutcome::Ok)
+                                .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        );
+                    });
+                }
+                PlanAction::DiskReplace { disk, new_dev } => {
+                    state.on_replace(disk, PathBuf::from(new_dev), move |res| {
+                        let _ = done.send(
+                            res.map(|()| ExecuteOutcome::Accepted {
+                                job: Some(OpKind::Rebuild),
+                            })
                             .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        );
+                    });
+                }
+                PlanAction::DiskReattach { disk } => {
+                    state.on_disk_reattach(disk, move |res| {
+                        let _ = done.send(
+                            res.map(|()| ExecuteOutcome::Accepted {
+                                job: Some(OpKind::Rebuild),
+                            })
+                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        );
+                    });
+                }
+                _ => {
+                    let _ = done.send(Err(CoordRpcError::err(
+                        RpcErrorCode::InvalidRequest,
+                        "offline actions cannot be planned or executed on pool.sock",
+                    )));
+                }
+            }
+        });
+    }
+
+    /// Persist `MemberState::Failed` for `guids`, publish a fresh snapshot,
+    /// and emit `EventKind::FailurePersisted` for every persisted member.
+    async fn persist_failed_members(
+        &self,
+        guids: Vec<Guid>,
+        only_if_ok: bool,
+    ) -> Result<Option<(Vec<String>, u64)>, (Vec<String>, String)> {
+        let (doc, _) = self.config.current();
+        let target: Vec<Guid> = if only_if_ok {
+            guids
+                .into_iter()
+                .filter(|g| {
+                    doc.members
+                        .iter()
+                        .any(|m| m.guid == *g && m.state == MemberState::Ok)
+                })
+                .collect()
+        } else {
+            guids
+        };
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let named: Vec<String> = doc
+            .members
+            .iter()
+            .filter(|m| target.contains(&m.guid))
+            .map(|m| m.name.clone())
+            .collect();
+        let res = self
+            .config
+            .commit(|m| {
+                for g in &target {
+                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == *g) {
+                        mm.state = MemberState::Failed;
+                    }
+                }
+            })
+            .await;
+        self.publish_snapshot();
+        match res {
+            Ok(seqno) => {
+                for disk in &named {
+                    self.peek.emit_event(
+                        Severity::Info,
+                        EventKind::FailurePersisted {
+                            disk: disk.clone(),
+                            seqno,
+                        },
                     );
-                });
+                }
+                Ok(Some((named, seqno)))
             }
-            PlanAction::DiskReplace { disk, new_dev } => {
-                self.on_replace(disk, PathBuf::from(new_dev), move |res| {
-                    let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Accepted {
-                            job: Some(OpKind::Rebuild),
-                        })
-                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                    );
-                });
-            }
-            PlanAction::DiskReattach { disk } => {
-                self.on_disk_reattach(disk, move |res| {
-                    let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Accepted {
-                            job: Some(OpKind::Rebuild),
-                        })
-                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                    );
-                });
-            }
-            _ => {
-                let _ = done.send(Err(CoordRpcError::err(
-                    RpcErrorCode::InvalidRequest,
-                    "offline actions cannot be planned or executed on pool.sock",
-                )));
-            }
+            Err(e) => Err((named, e)),
         }
     }
 
     /// Reconcile runtime disk failures detected by `ArrayCore` into durable
     /// `ConfigMirror` `MemberState::Failed` entries.
+    ///
+    /// Gated behind `needs_failure_reconcile` (`failed_count_changed` or a
+    /// pending retry from a failed `config.commit`) so healthy 1 s housekeeping
+    /// ticks perform zero heap allocations.
     pub(super) fn reconcile_failed_members(self: &Rc<Self>) {
+        let failed_count = self.core.failed_disk_count();
+        if !self.transitions.needs_failure_reconcile(failed_count) {
+            return;
+        }
         if self.config.commit_in_flight() {
             return;
         }
@@ -797,77 +858,407 @@ impl CoordState {
                 (m.guid, m.name, err_str)
             })
             .collect();
+        self.transitions.record_reconciled_failed_count(failed_count);
         if stale.is_empty() {
+            self.transitions.set_pending_failure_persist(false);
             return;
         }
         for (g, name, err_str) in &stale {
             self.config.drop_from_fanout(*g);
-            let mut reasons = self.failure_reasons.borrow_mut();
-            if !reasons.contains_key(g) {
-                reasons.insert(*g, FailureReason::IoError);
-                drop(reasons);
-                self.peek.record_transition(
+            if self.config.failure_reason(*g).is_none() {
+                self.config.set_failure_reason(*g, FailureReason::IoError);
+                self.peek.emit_event(
                     Severity::Error,
                     EventKind::DiskFailed {
                         disk: name.clone(),
                         reason: FailureReason::IoError,
                         error: err_str.clone(),
                     },
-                    true,
                 );
             }
         }
         let stale_guids: Vec<Guid> = stale.into_iter().map(|(g, _, _)| g).collect();
+        self.transitions.set_pending_failure_persist(true);
         let state = Rc::clone(self);
         self.spawn(async move {
-            let (doc, _) = state.config.current();
-            let stale: Vec<Guid> = stale_guids
-                .into_iter()
-                .filter(|g| {
-                    doc.members
-                        .iter()
-                        .any(|m| m.guid == *g && m.state == MemberState::Ok)
-                })
-                .collect();
-            if stale.is_empty() {
-                return;
-            }
-            let named: Vec<String> = doc
-                .members
-                .iter()
-                .filter(|m| stale.contains(&m.guid))
-                .map(|m| m.name.clone())
-                .collect();
-            let res = state
-                .config
-                .commit(|m| {
-                    for g in &stale {
-                        if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == *g) {
-                            mm.state = MemberState::Failed;
-                        }
-                    }
-                })
-                .await;
-            state.publish_core_snapshot();
-            match res {
-                Ok(seqno) => {
+            match state.persist_failed_members(stale_guids, true).await {
+                Ok(Some((named, seqno))) => {
+                    state.transitions.set_pending_failure_persist(false);
                     log::warn!(
                         "persisted runtime failure of member(s) {named:?} to the config \
                          (seqno {seqno})"
                     );
-                    for disk in named {
-                        state.peek.record_transition(
-                            Severity::Info,
-                            EventKind::FailurePersisted { disk, seqno },
-                            true,
-                        );
-                    }
                 }
-                Err(e) => log::warn!(
-                    "could not persist runtime failure of member(s) {named:?}: {e} \
-                     (retrying on the next tick)"
-                ),
+                Ok(None) => {
+                    state.transitions.set_pending_failure_persist(false);
+                }
+                Err((named, e)) => {
+                    state.transitions.set_pending_failure_persist(true);
+                    log::warn!(
+                        "could not persist runtime failure of member(s) {named:?}: {e} \
+                         (retrying on the next tick)"
+                    );
+                }
             }
         });
+    }
+}
+
+struct OwnedOnlinePlanInputs {
+    pool_name: String,
+    pool_guid: Guid,
+    config_seqno: u64,
+    parity_cover: u64,
+    healthy_parity_count: u32,
+    degraded_member_count: u32,
+    target_member: Option<(String, MemberRole, Option<PathBuf>)>,
+}
+
+fn check_online_preconditions(
+    read_only: bool,
+    recovering: bool,
+    action: &PlanAction,
+) -> Result<(), CoordRpcError> {
+    if read_only {
+        return Err(CoordRpcError::err(
+            RpcErrorCode::InvalidState,
+            "array is mounted read-only; mutations are disabled",
+        ));
+    }
+    if recovering {
+        return Err(CoordRpcError::err(
+            RpcErrorCode::InvalidState,
+            "array is recovering",
+        ));
+    }
+    if !action.is_online() {
+        return Err(CoordRpcError::err(
+            RpcErrorCode::InvalidRequest,
+            "offline actions cannot be planned or executed on pool.sock",
+        ));
+    }
+    Ok(())
+}
+
+fn online_action_target_disk(action: &PlanAction) -> Option<&str> {
+    match action {
+        PlanAction::DiskFail { disk }
+        | PlanAction::DiskReplace { disk, .. }
+        | PlanAction::DiskReattach { disk } => Some(disk.as_str()),
+        _ => None,
+    }
+}
+
+fn count_health_summary(iter: impl IntoIterator<Item = (MemberRole, DiskHealth)>) -> (u32, u32) {
+    let mut healthy_parity = 0u32;
+    let mut degraded = 0u32;
+    for (role, h) in iter {
+        if role == MemberRole::Parity && h == DiskHealth::Healthy {
+            healthy_parity += 1;
+        }
+        if h != DiskHealth::Healthy {
+            degraded += 1;
+        }
+    }
+    (healthy_parity, degraded)
+}
+
+fn resolve_snapshot_member<'a>(
+    members: &'a [MemberStatus],
+    spec: &str,
+) -> Result<&'a MemberStatus, String> {
+    if let Some(m) = members.iter().find(|m| m.name == spec) {
+        return Ok(m);
+    }
+    let lower = spec.to_ascii_lowercase();
+    if lower.len() >= 8 && lower.len() <= 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let hits: Vec<&MemberStatus> = members
+            .iter()
+            .filter(|m| m.guid.to_hex().starts_with(&lower))
+            .collect();
+        return match hits.len() {
+            1 => Ok(hits[0]),
+            0 => Err(format!("no member with name or guid prefix '{spec}'")),
+            n => Err(format!(
+                "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
+            )),
+        };
+    }
+    if !spec.is_empty() {
+        let path_hits: Vec<&MemberStatus> = members
+            .iter()
+            .filter(|m| !m.dev_path.is_empty() && m.dev_path == spec)
+            .collect();
+        match path_hits.len() {
+            1 => return Ok(path_hits[0]),
+            n if n > 1 => {
+                return Err(format!(
+                    "device path '{spec}' matches {n} members; address by name or GUID"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "no member named '{spec}' (to address by GUID, give at least 8 hex characters of its prefix)"
+    ))
+}
+
+/// Derive a stateless [`ActionPlan`] for an online mutation strictly from the
+/// latest published [`CoreSnapshot`] without touching `ferraid-coord`'s mailbox.
+pub(crate) fn preview_online_plan(
+    snap: &CoreSnapshot,
+    action: &PlanAction,
+) -> Result<ActionPlan, CoordRpcError> {
+    let recovering = snap.status.op(OpKind::Recovery).is_some();
+    check_online_preconditions(snap.status.read_only, recovering, action)?;
+
+    let target_member = if let Some(spec) = online_action_target_disk(action) {
+        let m = resolve_snapshot_member(&snap.status.members, spec)
+            .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
+        let rec_path = (!m.dev_path.is_empty()).then(|| PathBuf::from(&m.dev_path));
+        Some((m.name.clone(), m.role, rec_path))
+    } else {
+        None
+    };
+
+    let (healthy_parity_count, degraded_member_count) =
+        count_health_summary(snap.status.members.iter().map(|m| (m.role, m.health)));
+
+    let ctx = OnlinePoolContext {
+        pool_name: &snap.status.array_name,
+        pool_guid: snap.status.array_guid,
+        config_seqno: snap.status.config_seqno,
+        parity_cover: snap.status.parity_cover,
+        healthy_parity_count,
+        degraded_member_count,
+        target_member,
+    };
+
+    derive_online_plan(action, &ctx)
+        .map(|d| d.plan)
+        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::array::{ArrayStats, RecoveryReport};
+    use ferraid_core::disk::DiskMetrics;
+    use ferraid_core::meta::ParityScheme;
+    use ferraid_proto::status::{
+        ArrayState, ArrayStatus, MetadataStatus, OpProgress, WindowedRate,
+    };
+    use std::time::Instant;
+
+    fn sample_snapshot(read_only: bool, recovering: bool) -> CoreSnapshot {
+        let ops = if recovering {
+            vec![OpProgress {
+                snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 0,
+                        total: 4,
+                        done: false,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 0,
+                    was_clean: false,
+                }),
+                elapsed_ms: 10,
+                rate: WindowedRate::default(),
+                paused: false,
+                cancellable: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        CoreSnapshot {
+            snapshot_version: 1,
+            boot_id: 1,
+            started_at: Instant::now(),
+            status: ArrayStatus {
+                array_name: "tank".into(),
+                array_guid: Guid([0x55; 32]),
+                config_seqno: 7,
+                state: if recovering {
+                    ArrayState::Recovering
+                } else {
+                    ArrayState::Healthy
+                },
+                stats: ArrayStats::default(),
+                dirty_regions: 0,
+                members: vec![
+                    MemberStatus {
+                        name: "d0".into(),
+                        guid: Guid([0xaa; 32]),
+                        role: MemberRole::Data,
+                        state: MemberState::Ok,
+                        dref: DiskRef::Data(0),
+                        dev_path: "/tmp/d0.img".into(),
+                        health: DiskHealth::Healthy,
+                        size_bytes: 1 << 20,
+                        metrics: DiskMetrics::default(),
+                        slot: None,
+                        io_offset: 0,
+                        failure_reason: None,
+                    },
+                    MemberStatus {
+                        name: "d1".into(),
+                        guid: {
+                            let mut b = [0xab; 32];
+                            b[31] = 0x01;
+                            Guid(b)
+                        },
+                        role: MemberRole::Data,
+                        state: MemberState::Ok,
+                        dref: DiskRef::Data(1),
+                        dev_path: "/tmp/d1.img".into(),
+                        health: DiskHealth::Healthy,
+                        size_bytes: 1 << 20,
+                        metrics: DiskMetrics::default(),
+                        slot: None,
+                        io_offset: 0,
+                        failure_reason: None,
+                    },
+                    MemberStatus {
+                        name: "p0".into(),
+                        guid: {
+                            let mut b = [0xab; 32];
+                            b[31] = 0x02;
+                            Guid(b)
+                        },
+                        role: MemberRole::Parity,
+                        state: MemberState::Ok,
+                        dref: DiskRef::Parity(0),
+                        dev_path: String::new(),
+                        health: DiskHealth::Healthy,
+                        size_bytes: 1 << 20,
+                        metrics: DiskMetrics::default(),
+                        slot: None,
+                        io_offset: 0,
+                        failure_reason: None,
+                    },
+                ],
+                ops,
+                recent_jobs: Vec::new(),
+                granule_size: 4096,
+                region_size: 65536,
+                parity_cover: 1 << 20,
+                metadata_mode: MetadataMode::Gpt,
+                metadata: MetadataStatus::default(),
+                parity_scheme: ParityScheme::Native,
+                read_only,
+                intent_degraded: false,
+                intent_degraded_members: Vec::new(),
+                warnings: Vec::new(),
+            },
+            disk_telemetry: Vec::new(),
+            vdevs: Vec::new(),
+            user_recovery_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn preview_online_plan_resolves_name_guid_and_dev_path_and_checks_preconditions() {
+        let snap = sample_snapshot(false, false);
+
+        // Name, 8-hex GUID prefix, full GUID, and dev_path all produce identical plans for d0.
+        let p_name =
+            preview_online_plan(&snap, &PlanAction::DiskFail { disk: "d0".into() }).unwrap();
+        let p_prefix = preview_online_plan(
+            &snap,
+            &PlanAction::DiskFail {
+                disk: "aaaaaaaa".into(),
+            },
+        )
+        .unwrap();
+        let p_full = preview_online_plan(
+            &snap,
+            &PlanAction::DiskFail {
+                disk: Guid([0xaa; 32]).to_hex().to_uppercase(),
+            },
+        )
+        .unwrap();
+        let p_path = preview_online_plan(
+            &snap,
+            &PlanAction::DiskFail {
+                disk: "/tmp/d0.img".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p_name.config_seqno, 7);
+        assert_eq!(p_name.target_fingerprint, p_prefix.target_fingerprint);
+        assert_eq!(p_name.target_fingerprint, p_full.target_fingerprint);
+        assert_eq!(p_name.target_fingerprint, p_path.target_fingerprint);
+
+        // Ambiguous GUID prefix (`abababab`) and unknown member map to NotFound.
+        assert!(matches!(
+            preview_online_plan(
+                &snap,
+                &PlanAction::DiskFail {
+                    disk: "abababab".into()
+                }
+            ),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::NotFound,
+                ..
+            })
+        ));
+        assert!(matches!(
+            preview_online_plan(
+                &snap,
+                &PlanAction::DiskFail {
+                    disk: "missing".into()
+                }
+            ),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::NotFound,
+                ..
+            })
+        ));
+
+        // Reattach without recorded dev_path maps to InvalidRequest.
+        assert!(matches!(
+            preview_online_plan(&snap, &PlanAction::DiskReattach { disk: "p0".into() }),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+
+        // Offline action maps to InvalidRequest.
+        assert!(matches!(
+            preview_online_plan(
+                &snap,
+                &PlanAction::PoolRename {
+                    pool: "tank".into(),
+                    new_name: "vault".into()
+                }
+            ),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+
+        // Read-only and recovering states map to InvalidState.
+        let ro_snap = sample_snapshot(true, false);
+        assert!(matches!(
+            preview_online_plan(&ro_snap, &PlanAction::DiskFail { disk: "d0".into() }),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ));
+        let rec_snap = sample_snapshot(false, true);
+        assert!(matches!(
+            preview_online_plan(&rec_snap, &PlanAction::DiskFail { disk: "d0".into() }),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ));
     }
 }

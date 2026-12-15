@@ -744,6 +744,7 @@ name = "ferraid-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ferraid-control",
  "ferraid-core",
  "ferraid-datapath",
  "ferraid-proto",
@@ -777,6 +778,7 @@ name = "ferraid-datapath"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "event-listener",
  "ferraid-core",
  "ferraid-proto",
  "io-uring",

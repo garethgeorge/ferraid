@@ -1,23 +1,25 @@
 //! Cross-layer integration tests exercising `ferraid-datapath`'s coordinator
-//! (`ferraid-coord`) together with `ferraid-control`'s `Observer`
-//! (`ferraid-obs`) and pool creation (`format_pool_with_options`).
+//! (`ferraid-coord`) together with `ferraid-control`'s [`build_status_info`],
+//! [`PeekHandle`] events, live [`IpcServer`] / [`IpcClient::events`]
+//! long-polling, and pool creation (`format_pool_with_options`).
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferraid_control::admin::pool_create::{CreateOptions, format_pool_with_options};
-use ferraid_control::control::observer::{Observer, SubscriberQueue, SubscriberRegistration};
+use ferraid_control::control::ipc::{self, HandlerAction, IpcClient, IpcHandler};
+use ferraid_control::control::peer_auth::{GroupPolicy, PeerAuth};
+use ferraid_control::control::pool_service::build_status_info;
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_datapath::coordinator::{
-    CoordHandle, CoordMsg, CoordinatorBoot, IoReply, QueueBridge, StartOptions, VdevOp,
+    CoordHandle, CoordMsg, CoordinatorBoot, IoReply, PeekHandle, QueueBridge, StartOptions, VdevOp,
     spawn_with_options,
 };
-use ferraid_proto::rpc::StreamFrame;
+use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
 use ferraid_proto::status::{CompletedJob, EventKind};
-use ferraid_proto::telemetry::IoClass;
+use ferraid_proto::telemetry::{ArrayLiveTotals, IoClass};
 use tempfile::TempDir;
 
 struct PoolFixture {
@@ -26,6 +28,74 @@ struct PoolFixture {
     d0: PathBuf,
     d1: PathBuf,
     p0: PathBuf,
+}
+
+struct ShortSockDir {
+    _dir: TempDir,
+    sock: PathBuf,
+}
+
+impl ShortSockDir {
+    fn new(name: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("fr-ctl-")
+            .tempdir_in("/tmp")
+            .expect("create short socket tempdir in /tmp");
+        let sock = dir.path().join(format!("{name}.sock"));
+        assert!(
+            sock.as_os_str().len() < 100,
+            "socket path {} exceeds safe SUN_LEN bound",
+            sock.display()
+        );
+        Self { _dir: dir, sock }
+    }
+
+    fn sock(&self) -> &Path {
+        &self.sock
+    }
+}
+
+struct PeekCoordIpcHandler {
+    peek: PeekHandle,
+}
+
+impl IpcHandler for PeekCoordIpcHandler {
+    fn handle(&self, _peer: PeerAuth, req: RpcRequest) -> HandlerAction {
+        match req {
+            RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
+            RpcRequest::Status => {
+                HandlerAction::Reply(RpcResponse::Status(build_status_info(&self.peek)))
+            }
+            RpcRequest::Events {
+                since_seq,
+                limit,
+                wait_ms,
+            } => {
+                if let Some(ms) = wait_ms.filter(|&ms| ms > 0)
+                    && since_seq.is_some()
+                {
+                    HandlerAction::WaitEvents {
+                        peek: self.peek.clone(),
+                        since_seq,
+                        limit,
+                        wait: Duration::from_millis(ms),
+                    }
+                } else {
+                    let (events, latest_seq, missed) = self.peek.events(since_seq, limit);
+                    HandlerAction::Reply(RpcResponse::Events {
+                        events,
+                        latest_seq,
+                        missed,
+                        boot_id: self.peek.boot_id(),
+                    })
+                }
+            }
+            other => HandlerAction::Reply(RpcResponse::Error {
+                code: RpcErrorCode::InvalidRequest,
+                message: format!("unsupported test op: {other:?}"),
+            }),
+        }
+    }
 }
 
 fn make_sparse(path: &Path, len: u64) {
@@ -145,21 +215,22 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
         ..Default::default()
     };
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
-    let obs = Observer::spawn(boot.peek.clone()).unwrap();
     boot.waiter.wait().unwrap();
 
     // Heartbeat responds promptly.
     boot.handle.heartbeat(Duration::from_secs(2)).unwrap();
 
-    // Write + read populates MeteredUringDev AtomicDiskTelemetry visible lock-free via ferraid-obs.
+    // Write + read populates MeteredUringDev AtomicDiskTelemetry visible lock-free via build_status_info(&boot.peek).
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x42, 8192), 8192);
     assert_eq!(flush_vdev(&boot.handle, 0), 0);
     let (r, b) = read_vdev(&boot.handle, 0, 0, 8192);
     assert_eq!(r, 8192);
     assert_eq!(b.unwrap(), vec![0x42; 8192]);
 
-    let info = obs.status_info().unwrap();
+    let info = build_status_info(&boot.peek);
     assert_eq!(info.boot_id, boot.boot_id);
+    assert_eq!(info.array_totals, ArrayLiveTotals::default());
+    assert!(info.uptime_ms >= info.uptime_secs * 1000);
     assert_eq!(info.disk_os.len(), 3);
     assert!(
         info.disk_os[0].lat.class(IoClass::Data).write.count > 0,
@@ -174,7 +245,7 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
         "p0 must record Intent write OS latency"
     );
 
-    // Run read-only verify sweep and check CompletedJob + events via ferraid-obs.
+    // Run read-only verify sweep and check CompletedJob + events via boot.peek.
     let op = boot.handle.scrub_or_verify(true).unwrap();
     assert_eq!(op, OpKind::Verify);
     let vs = wait_job_done(&boot.handle, OpKind::Verify);
@@ -191,7 +262,8 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
     assert_eq!(ss.error, None);
     assert!(!ss.scrub_report().unwrap().aborted);
 
-    let (evs, latest_seq) = obs.events(None, None).unwrap();
+    let (evs, latest_seq, missed) = boot.peek.events(None, None);
+    assert_eq!(missed, 0);
     assert!(latest_seq >= 4);
     assert!(evs.iter().any(|e| matches!(
         e.kind,
@@ -207,139 +279,137 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
             ..
         }
     )));
-    obs.shutdown();
+
+    let post = build_status_info(&boot.peek);
+    assert!(post.recent_events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::JobFinished {
+            op: OpKind::Scrub,
+            ..
+        }
+    )));
+
     stop_clean(boot);
 }
 
 #[test]
-fn subscriber_registration_via_observer_delivers_snapshot_and_metrics_ticks() {
-    let fx = create_gpt_fixture("subpool");
+fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
+    let fx = create_gpt_fixture("evpoll");
     let opts = StartOptions {
         host_config_dir: Some(fx.pools_dir.clone()),
         ..Default::default()
     };
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
-    let obs = Observer::spawn(boot.peek.clone()).unwrap();
     boot.waiter.wait().unwrap();
+    let _ = wait_job_done(&boot.handle, OpKind::Recovery);
 
-    let queue = SubscriberQueue::new();
-    // Requesting 250ms is clamped to the >= 1 s observer floor.
-    obs.register_subscriber(SubscriberRegistration {
-        id: 1,
-        since_event_seq: Some(0),
-        metrics_interval_ms: Some(250),
-        status_interval_ms: None,
-        queue: queue.clone(),
-    });
+    let sock_dir = ShortSockDir::new("evpoll");
+    let policy = GroupPolicy::for_test_admin_uid(unsafe { libc::geteuid() });
+    let server = ipc::serve(
+        sock_dir.sock(),
+        policy,
+        PeekCoordIpcHandler {
+            peek: boot.peek.clone(),
+        },
+    )
+    .unwrap();
+    let client = IpcClient::new(sock_dir.sock());
 
-    // Initial Snapshot arrives immediately, followed by replayed events and
-    // a 1 s-floor MetricsTick.
-    let mut saw_snapshot = false;
-    let mut saw_tick = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && (!saw_snapshot || !saw_tick) {
-        if let Some(frame) = queue.try_pop() {
-            match frame {
-                StreamFrame::Snapshot(_) => saw_snapshot = true,
-                StreamFrame::MetricsTick(t) => {
-                    assert_eq!(t.disks.len(), 3);
-                    saw_tick = true;
-                }
-                _ => {}
+    // Live Status over IPC matches build_status_info(&boot.peek).
+    match client.call(&RpcRequest::Status).unwrap() {
+        RpcResponse::Status(info) => {
+            assert_eq!(info.boot_id, boot.boot_id);
+            assert_eq!(info.status.array_name, "evpoll");
+        }
+        other => panic!("expected Status response, got {other:?}"),
+    }
+
+    let initial = client.events(None, None, None).unwrap();
+    assert_eq!(initial.boot_id, boot.boot_id);
+    assert_eq!(initial.missed, 0);
+    let mut cursor = initial.latest_seq;
+
+    // 1. Park a long-poll, start Verify, and assert immediate wakeup through JobFinished.
+    let poll_sock = sock_dir.sock().to_path_buf();
+    let verify_poller = std::thread::spawn(move || {
+        let c = IpcClient::new(&poll_sock);
+        let mut cur = cursor;
+        loop {
+            let t0 = Instant::now();
+            let reply = c.events(Some(cur), None, Some(15_000)).unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "Verify long-poll stalled instead of waking immediately: {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(reply.missed, 0);
+            cur = reply.latest_seq;
+            if reply.events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::JobFinished {
+                        op: OpKind::Verify,
+                        error: None,
+                        aborted: false,
+                    }
+                )
+            }) {
+                return cur;
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(20));
         }
-    }
-    assert!(saw_snapshot, "subscriber must receive initial Snapshot");
-    assert!(
-        saw_tick,
-        "subscriber must receive MetricsTick at >= 1 s floor"
-    );
-
-    obs.unregister_subscriber(1);
-    obs.shutdown();
-    stop_clean(boot);
-}
-
-#[test]
-fn subscriber_receives_immediate_snapshot_when_background_job_finishes() {
-    let fx = create_gpt_fixture("jfsnap");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
-    let obs = Observer::spawn(boot.peek.clone()).unwrap();
-    boot.waiter.wait().unwrap();
-
-    // Register a subscriber with NO periodic metrics/status intervals so any
-    // Snapshot after the initial one must come from an explicit transition push!
-    let queue = SubscriberQueue::new();
-    obs.register_subscriber(SubscriberRegistration {
-        id: 77,
-        since_event_seq: None,
-        metrics_interval_ms: None,
-        status_interval_ms: None,
-        queue: queue.clone(),
     });
-
-    let next_with_timeout = |q: &Arc<SubscriberQueue>| -> Option<StreamFrame> {
-        smol::block_on(smol::future::race(async { q.next_frame().await }, async {
-            smol::Timer::after(Duration::from_secs(3)).await;
-            None
-        }))
-    };
-
-    // Drain initial Snapshot.
-    assert!(matches!(
-        next_with_timeout(&queue),
-        Some(StreamFrame::Snapshot(_))
-    ));
-
-    // 1. Run Verify -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last Verify job.
-    boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap();
-    let _ = wait_job_done(&boot.handle, OpKind::Verify);
-    let mut saw_verify_snap = false;
-    for _ in 0..10 {
-        let Some(frame) = next_with_timeout(&queue) else {
-            break;
-        };
-        if let StreamFrame::Snapshot(info) = frame
-            && info.status.ops.is_empty()
-            && info.status.last_job(OpKind::Verify).is_some()
-        {
-            saw_verify_snap = true;
-            break;
-        }
-    }
-    assert!(
-        saw_verify_snap,
-        "subscriber must receive an immediate Snapshot after verify finishes"
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap(),
+        OpKind::Verify
     );
+    cursor = verify_poller.join().unwrap();
 
-    // 2. Run Scrub -> ferraid-obs must broadcast an immediate Snapshot with ops == [] and last Scrub job.
-    boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap();
-    let _ = wait_job_done(&boot.handle, OpKind::Scrub);
-    let mut saw_scrub_snap = false;
-    for _ in 0..10 {
-        let Some(frame) = next_with_timeout(&queue) else {
-            break;
-        };
-        if let StreamFrame::Snapshot(info) = frame
-            && info.status.ops.is_empty()
-            && info.status.last_job(OpKind::Scrub).is_some()
-        {
-            saw_scrub_snap = true;
-            break;
+    // Publish-before-emit invariant: build_status_info immediately reflects finished Verify.
+    let after_verify = build_status_info(&boot.peek);
+    assert!(after_verify.status.ops.is_empty());
+    assert!(after_verify.status.last_job(OpKind::Verify).is_some());
+
+    // 2. Park a long-poll, start Scrub, and assert immediate wakeup through JobFinished.
+    let poll_sock = sock_dir.sock().to_path_buf();
+    let scrub_poller = std::thread::spawn(move || {
+        let c = IpcClient::new(&poll_sock);
+        let mut cur = cursor;
+        loop {
+            let t0 = Instant::now();
+            let reply = c.events(Some(cur), None, Some(15_000)).unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "Scrub long-poll stalled instead of waking immediately: {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(reply.missed, 0);
+            cur = reply.latest_seq;
+            if reply.events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::JobFinished {
+                        op: OpKind::Scrub,
+                        error: None,
+                        aborted: false,
+                    }
+                )
+            }) {
+                return cur;
+            }
         }
-    }
-    assert!(
-        saw_scrub_snap,
-        "subscriber must receive an immediate Snapshot after scrub finishes"
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap(),
+        OpKind::Scrub
     );
+    let _final_cursor = scrub_poller.join().unwrap();
 
-    obs.unregister_subscriber(77);
-    obs.shutdown();
+    let after_scrub = build_status_info(&boot.peek);
+    assert!(after_scrub.status.ops.is_empty());
+    assert!(after_scrub.status.last_job(OpKind::Scrub).is_some());
+
+    server.shutdown().unwrap();
     stop_clean(boot);
 }

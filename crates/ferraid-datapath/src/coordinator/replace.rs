@@ -2,11 +2,10 @@
 //! checkpointed background rebuild and the completing config commit.
 //!
 //! Contracts & invariants:
-//! - Blocking spare syscalls (spare preflight, `write_gpt_layout`,
-//!   `reread_partition_table`, `/sys/dev/block` + `DEFAULT_SCAN_DIR` hardware-id
-//!   scans, and external intent file sizing)
-//!   all execute on [`OffloadPool`] so live disk replacement never stalls guest
-//!   IO or `CoordMsg::Heartbeat` on `ferraid-coord`.
+//! - Blocking spare syscalls (single-pass spare preparation via
+//!   [`crate::disk::member_format::prepare_spare_disk`] and external intent file
+//!   sizing) all execute via `smol::unblock` so live disk replacement never
+//!   stalls guest IO or `CoordMsg::Heartbeat` on `ferraid-coord`.
 //! - Wraps the replacement device and (for parity) its intent log in
 //!   [`MeteredUringDev`] sharing one `Arc<AtomicDiskTelemetry>` anchored to the
 //!   array's shared `started_at`.
@@ -21,8 +20,7 @@
 //!   boot via `ArrayCore::replace_disk_at_cursor`.
 
 use std::cell::Cell;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,25 +33,17 @@ use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{
     DataDiskIdentity, Guid, MemberMeta, MemberRole, MemberState, MetadataMode, ReplacementMeta,
 };
-use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
-    MetaGeometry, probe_anchor,
-};
+use ferraid_core::meta_region::{MetaGeometry, probe_anchor};
 use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, LiveJobSnapshot, Severity};
 use ferraid_proto::telemetry::IoClass;
 
-use super::boot::{PendingResumeRebuild, make_ephemeral_intent_dev};
 use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
 use super::{CoordState, Dev};
 use crate::disk::discovery::UringSlice;
-use crate::disk::gpt::{
-    GptPartition, GptTable, collect_hw_ids, generate_gpt_uuid, is_block_partition,
-    lookup_kernel_partition_gpt_by_path, plan_member_gpt, reread_partition_table,
-    try_read_gpt_any_lbs, write_gpt_layout,
-};
 use crate::disk::member_format::{
-    data_meta_geometry, ensure_external_intent_file, external_intent_path, format_parity_intent,
-    intent_params_with_epoch, open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
+    PreparedSpareLayout, SparePrepRequest, ensure_external_intent_file, external_intent_path,
+    format_parity_intent, intent_params_with_epoch, open_parity_intent, prepare_spare_disk,
+    write_member_anchor,
 };
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringDev;
@@ -65,7 +55,17 @@ struct PreparedSpare {
     new_io_offset: u64,
     meta_path: Option<PathBuf>,
     relock_extra: Option<(UringDev, PathBuf)>,
-    new_intent_inode: Option<(u16, (u64, u64))>,
+}
+
+pub(crate) struct ReplaceParams {
+    pub(crate) disk: String,
+    pub(crate) resolved: (DiskRef, Guid, MemberRole),
+    pub(crate) spare_guid: Guid,
+    pub(crate) dev: UringDev,
+    pub(crate) spare_path_buf: PathBuf,
+    pub(crate) self_replace: bool,
+    pub(crate) start_granule: u64,
+    pub(crate) resuming: bool,
 }
 
 pub(crate) struct ReplaceJob {
@@ -97,77 +97,21 @@ pub(crate) struct ReplaceJob {
 }
 
 impl ReplaceJob {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        state: Rc<CoordState>,
-        disk: String,
-        resolved: (DiskRef, Guid, MemberRole),
-        spare_guid: Guid,
-        dev: UringDev,
-        spare_path_buf: PathBuf,
-        spare_path: String,
-        self_replace: bool,
-    ) -> Result<Self, String> {
-        Self::with_cursor(
-            state,
-            disk,
-            resolved,
-            spare_guid,
-            dev,
-            spare_path_buf,
-            spare_path,
-            self_replace,
-            0,
-            false,
-        )
-    }
-
-    /// Construct a resumed [`ReplaceJob`] starting at `plan.cursor_granule` for
-    /// an in-flight `ReplacementMeta` whose spare was discovered on boot.
-    pub(crate) fn new_resumed(
-        state: Rc<CoordState>,
-        plan: &PendingResumeRebuild,
-        dev: UringDev,
-    ) -> Result<Self, String> {
-        let spare_path = plan.spare_path.display().to_string();
-        Self::with_cursor(
-            state,
-            plan.member_name.clone(),
-            (plan.dref, plan.old_guid, plan.role),
-            plan.spare_guid,
-            dev,
-            plan.spare_path.clone(),
-            spare_path,
-            false,
-            plan.cursor_granule,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_cursor(
-        state: Rc<CoordState>,
-        disk: String,
-        resolved: (DiskRef, Guid, MemberRole),
-        spare_guid: Guid,
-        dev: UringDev,
-        spare_path_buf: PathBuf,
-        spare_path: String,
-        self_replace: bool,
-        start_granule: u64,
-        resuming: bool,
-    ) -> Result<Self, String> {
-        let (dref, old_guid, role) = resolved;
+    pub(crate) fn new(state: Rc<CoordState>, params: ReplaceParams) -> Result<Self, String> {
+        let spare_path = params.spare_path_buf.display().to_string();
+        let (dref, old_guid, role) = params.resolved;
         let (doc, _) = state.config.current();
-        let old_member = doc
-            .member(old_guid)
-            .cloned()
-            .ok_or_else(|| format!("replace target '{}' ({old_guid}) not in config", disk))?;
+        let old_member = doc.member(old_guid).cloned().ok_or_else(|| {
+            format!(
+                "replace target '{}' ({old_guid}) not in config",
+                params.disk
+            )
+        })?;
         let granule_size = state.core.layout().granule_size();
         let region_size = state.core.layout().region_size();
         let (required_len, total_granules) = match dref {
             DiskRef::Data(i) => {
-                let len = state.boot.vdev_sizes[i as usize];
+                let len = state.boot.vdevs[i as usize].size_bytes;
                 (len, len.div_ceil(granule_size))
             }
             DiskRef::Parity(_) => (
@@ -178,19 +122,19 @@ impl ReplaceJob {
         let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.boot.started_at));
         Ok(Self {
             state,
-            disk,
+            disk: params.disk,
             dref,
             role,
             old_guid,
             old_member,
-            spare_guid,
-            dev,
+            spare_guid: params.spare_guid,
+            dev: params.dev,
             spare_telem,
-            spare_path_buf,
+            spare_path_buf: params.spare_path_buf,
             spare_path,
-            self_replace,
-            start_granule: start_granule.min(total_granules),
-            resuming,
+            self_replace: params.self_replace,
+            start_granule: params.start_granule.min(total_granules),
+            resuming: params.resuming,
             metadata_mode: doc.metadata_mode,
             array_name: doc.array_name,
             granule_size,
@@ -229,9 +173,7 @@ impl ReplaceJob {
         WindowedDev::new(mdev, base, len).map_err(|e| e.to_string())
     }
 
-    /// Validate spare geometry and target health, offloading blocking sysfs /
-    /// GPT inspection onto [`OffloadPool`].
-    pub(crate) async fn validate(&self) -> Result<(), String> {
+    async fn check_target_failed(&self) -> Result<(), String> {
         let health = self
             .state
             .core
@@ -245,49 +187,7 @@ impl ReplaceJob {
                 self.disk
             ));
         }
-
-        let dev_len = self.dev.len_bytes();
-        let lbs = self.spare_logical_bs();
-        let metadata_mode = self.metadata_mode;
-        let role = self.role;
-        let required_len = self.required_len;
-        let region_size = self.region_size;
-        let self_replace = self.self_replace;
-        let resuming = self.resuming;
-        let spare_path_buf = self.spare_path_buf.clone();
-        let old_io_offset = self.old_member.io_offset;
-        let old_part_uuid = self
-            .old_member
-            .identity
-            .as_ref()
-            .and_then(|id| id.part_uuid.clone());
-        let array_name = self.array_name.clone();
-        let has_meta_path = self.state.config.meta_path(self.old_guid).is_some();
-        let parity_intent_on_disk = role == MemberRole::Parity
-            && !self.state.boot.clean_flag_only
-            && self.state.boot.intent_log_dir.is_none();
-
-        self.state
-            .run_offload(move || {
-                validate_spare_geometry_blocking(
-                    metadata_mode,
-                    role,
-                    &spare_path_buf,
-                    dev_len,
-                    lbs,
-                    required_len,
-                    region_size,
-                    self_replace,
-                    resuming,
-                    old_io_offset,
-                    old_part_uuid.as_deref(),
-                    &array_name,
-                    has_meta_path,
-                    parity_intent_on_disk,
-                )
-            })
-            .await
-            .map_err(|e| format!("offload spare validation failed: {e}"))?
+        Ok(())
     }
 
     async fn check_anchor_on<D: BlockDev>(&self, dev: &D) -> Result<(), String> {
@@ -327,12 +227,148 @@ impl ReplaceJob {
     }
 
     async fn prep_and_swap(&self) -> Result<PreparedSpare, String> {
-        self.validate().await?;
+        self.check_target_failed().await?;
+
+        let parity_intent_on_disk =
+            self.role == MemberRole::Parity && self.state.boot.intent_log_dir.is_none();
+        let req = SparePrepRequest {
+            metadata_mode: self.metadata_mode,
+            role: self.role,
+            spare_path: self.spare_path_buf.clone(),
+            dev_len: self.dev.len_bytes(),
+            logical_bs: self.spare_logical_bs(),
+            required_len: self.required_len,
+            region_size: self.region_size,
+            self_replace: self.self_replace,
+            resuming: self.resuming,
+            old_io_offset: self.old_member.io_offset,
+            old_identity: self.old_member.identity.clone(),
+            array_name: self.array_name.clone(),
+            separate_meta_path: self.state.config.meta_path(self.old_guid),
+            parity_intent_on_disk,
+        };
+        let layout = self
+            .state
+            .run_offload(move || prepare_spare_disk(&req))
+            .await
+            .map_err(|e| format!("offload spare prep failed: {e}"))??;
 
         let (member_dev, intent, mut prepared): (Dev, Option<IntentLog<Dev>>, PreparedSpare) =
-            match self.metadata_mode {
-                MetadataMode::Gpt => self.prep_gpt().await?,
-                MetadataMode::External => self.prep_external().await?,
+            match layout {
+                PreparedSpareLayout::GptSeparateMeta {
+                    p2_path,
+                    p2_file,
+                    p2_len,
+                    p2_align,
+                    p2_geom,
+                    io_offset,
+                    identity,
+                } => {
+                    let p2_dev = UringDev::from_opened(
+                        p2_file,
+                        p2_len,
+                        p2_align,
+                        self.state.reactor.clone(),
+                    );
+                    self.check_anchor_on(&p2_dev).await?;
+                    let intent = self
+                        .prepare_gpt_parity_intent(
+                            p2_dev.clone(),
+                            0,
+                            p2_geom.intent_window_len(),
+                            false,
+                        )
+                        .await?;
+                    write_member_anchor(
+                        &p2_dev,
+                        &p2_geom,
+                        self.state.boot.array_guid,
+                        self.spare_guid,
+                        self.role,
+                    )
+                    .await
+                    .map_err(|e| format!("write anchor: {e}"))?;
+                    let member_dev = self.metered_payload(io_offset, self.required_len)?;
+                    let prepared = PreparedSpare {
+                        fanout_meta: Some((UringSlice::whole(p2_dev.clone()), p2_geom)),
+                        new_tail_geom: Some(p2_geom),
+                        new_identity: identity,
+                        new_io_offset: io_offset,
+                        meta_path: Some(p2_path.clone()),
+                        relock_extra: Some((p2_dev, p2_path)),
+                    };
+                    (member_dev, intent, prepared)
+                }
+                PreparedSpareLayout::GptWholeDisk {
+                    reused_existing,
+                    p1_start,
+                    p1_len: _,
+                    p2_start,
+                    p2_len,
+                    p2_geom,
+                    identity,
+                } => {
+                    let p2_win = WindowedDev::new(self.dev.clone(), p2_start, p2_len)
+                        .map_err(|e| format!("member P2 window: {e}"))?;
+                    if reused_existing {
+                        self.check_anchor_on(&p2_win).await?;
+                    }
+                    let intent = self
+                        .prepare_gpt_parity_intent(
+                            self.dev.clone(),
+                            p2_start,
+                            p2_geom.intent_window_len(),
+                            self.resuming,
+                        )
+                        .await?;
+                    if !self.resuming {
+                        write_member_anchor(
+                            &p2_win,
+                            &p2_geom,
+                            self.state.boot.array_guid,
+                            self.spare_guid,
+                            self.role,
+                        )
+                        .await
+                        .map_err(|e| format!("write anchor: {e}"))?;
+                    }
+                    let member_dev = self.metered_payload(p1_start, self.required_len)?;
+                    let prepared = PreparedSpare {
+                        fanout_meta: Some((
+                            UringSlice::new(self.dev.clone(), p2_start, p2_len),
+                            p2_geom,
+                        )),
+                        new_tail_geom: Some(p2_geom),
+                        new_identity: Some(identity),
+                        new_io_offset: 0,
+                        meta_path: None,
+                        relock_extra: None,
+                    };
+                    (member_dev, intent, prepared)
+                }
+                PreparedSpareLayout::External {
+                    payload_offset,
+                    new_io_offset,
+                    identity,
+                } => {
+                    let member_dev = self.metered_payload(payload_offset, self.required_len)?;
+                    let intent = match self.dref {
+                        DiskRef::Data(_) => None,
+                        DiskRef::Parity(j) => {
+                            let member_iparams = self.member_iparams();
+                            Some(self.prepare_external_intent(j, &member_iparams).await?)
+                        }
+                    };
+                    let prepared = PreparedSpare {
+                        fanout_meta: None,
+                        new_tail_geom: None,
+                        new_identity: Some(identity),
+                        new_io_offset,
+                        meta_path: None,
+                        relock_extra: None,
+                    };
+                    (member_dev, intent, prepared)
+                }
             };
 
         self.state.config.drop_from_fanout(self.old_guid);
@@ -395,418 +431,87 @@ impl ReplaceJob {
                 extra_path.display()
             );
         }
-        if let Some((parity_idx, ino)) = prepared.new_intent_inode {
-            self.state
-                .config
-                .set_external_intent_inode(parity_idx, Some(ino));
-        }
         Ok(prepared)
     }
 
-    async fn prepare_external_or_clean_intent(
+    async fn prepare_external_intent(
         &self,
         parity_idx: u32,
         member_iparams: &IntentParams,
-    ) -> Result<
-        (
-            IntentLog<Dev>,
-            Option<(UringDev, PathBuf)>,
-            Option<(u16, (u64, u64))>,
-        ),
-        String,
-    > {
-        let mut relock_extra: Option<(UringDev, PathBuf)> = None;
-        let mut new_intent_inode: Option<(u16, (u64, u64))> = None;
-        let log = if self.state.boot.clean_flag_only {
-            let edev = make_ephemeral_intent_dev(
-                member_iparams.device_len_required(),
-                &self.state.reactor,
-            )
-            .map_err(|e| format!("{e:#}"))?;
-            let elen = edev.len_bytes();
-            let win = self.metered_intent(edev, 0, elen)?;
-            format_parity_intent(win, member_iparams)
-                .await
-                .map_err(|e| format!("format ephemeral clean-flag intent: {e}"))?
-        } else {
-            let meta_dir = self.state.boot.intent_log_dir.as_ref().ok_or_else(|| {
+    ) -> Result<IntentLog<Dev>, String> {
+        let meta_dir =
+            self.state.boot.intent_log_dir.as_ref().ok_or_else(|| {
                 "pool missing external intent_log_dir for parity replace".to_string()
             })?;
-            let intent_path = external_intent_path(meta_dir, parity_idx as usize);
-            let req_intent_len = member_iparams.device_len_required();
-            let owned_inode = self.state.config.external_intent_inode(parity_idx as u16);
-            let intent_path_bg = intent_path.clone();
+        let intent_path = external_intent_path(meta_dir, parity_idx as usize);
+        let req_intent_len = member_iparams.device_len_required();
+        let intent_path_bg = intent_path.clone();
 
-            let (ifile, ilen, ialign, owned_by_self) = self
-                .state
-                .run_offload(move || {
-                    ensure_external_intent_file(&intent_path_bg, req_intent_len)
-                        .map_err(|e| format!("{e:#}"))?;
-                    let path_ino = std::fs::metadata(&intent_path_bg)
-                        .ok()
-                        .map(|m| (m.dev(), m.ino()));
-                    let owned_by_self = path_ino.is_some() && owned_inode == path_ino;
-                    let (f, len, align) =
-                        UringDev::open_backing(&intent_path_bg, !owned_by_self)
-                            .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))?;
-                    Ok::<_, String>((f, len, align, owned_by_self))
-                })
-                .await
-                .map_err(|e| format!("offload external intent open failed: {e}"))??;
+        // Release any open fd + flock held by the failed parity slot before
+        // opening the same external intent file exclusively.
+        self.state
+            .core
+            .release_failed_parity_intent(parity_idx as usize);
 
-            let idev = UringDev::from_opened(ifile, ilen, ialign, self.state.reactor.clone());
-            if owned_by_self {
-                relock_extra = Some((idev.clone(), intent_path.clone()));
-            }
-            if let Some(ino) = idev.dev_inode() {
-                new_intent_inode = Some((parity_idx as u16, ino));
-            }
-            let win = self.metered_intent(idev, 0, ilen)?;
-            format_parity_intent(win, member_iparams)
-                .await
-                .map_err(|e| format!("format external spare intent log: {e}"))?
-        };
-        Ok((log, relock_extra, new_intent_inode))
-    }
-
-    async fn prep_gpt(&self) -> Result<(Dev, Option<IntentLog<Dev>>, PreparedSpare), String> {
-        let dev_len = self.dev.len_bytes();
-        let lbs = self.spare_logical_bs();
-        let parity_intent_on_disk = self.role == MemberRole::Parity
-            && !self.state.boot.clean_flag_only
-            && self.state.boot.intent_log_dir.is_none();
-        let old_part_uuid = self
-            .old_member
-            .identity
-            .as_ref()
-            .and_then(|id| id.part_uuid.clone());
-
-        // Case A: kernel partition-node reattach with a known separate P2 path
-        // (works symmetrically for BOTH data and parity members).
-        if self.self_replace
-            && let Some(p2_path) = self.state.config.meta_path(self.old_guid)
-        {
-            let p2_path_open = p2_path.clone();
-            let (p2_file, p2_len, p2_align) = self
-                .state
-                .run_offload(move || {
-                    UringDev::open_backing(&p2_path_open, false)
-                        .map_err(|e| format!("open Partition 2 {}: {e:#}", p2_path_open.display()))
-                })
-                .await
-                .map_err(|e| format!("offload open Partition 2 failed: {e}"))??;
-            let p2_dev =
-                UringDev::from_opened(p2_file, p2_len, p2_align, self.state.reactor.clone());
-            self.check_anchor_on(&p2_dev).await?;
-            let p2_geom = if parity_intent_on_disk {
-                parity_meta_geometry(p2_len, self.required_len, self.region_size)
-                    .map_err(|e| format!("parity Partition 2 geometry: {e}"))?
-            } else {
-                data_meta_geometry(p2_len)
-                    .map_err(|e| format!("member Partition 2 geometry: {e}"))?
-            };
-
-            let mut new_intent_inode = None;
-            let intent = match self.dref {
-                DiskRef::Data(_) => None,
-                DiskRef::Parity(j) => {
-                    let member_iparams = self.member_iparams();
-                    let log = if parity_intent_on_disk {
-                        let intent_win = self.metered_intent(
-                            p2_dev.clone(),
-                            p2_geom.usable(),
-                            p2_geom.intent_window_len(),
-                        )?;
-                        format_parity_intent(intent_win, &member_iparams)
-                            .await
-                            .map_err(|e| format!("format parity spare intent log: {e}"))?
-                    } else {
-                        let (log, _ext_relock, ino) = self
-                            .prepare_external_or_clean_intent(j, &member_iparams)
-                            .await?;
-                        new_intent_inode = ino;
-                        log
-                    };
-                    Some(log)
-                }
-            };
-
-            write_member_anchor_v2(
-                &p2_dev,
-                &p2_geom,
-                self.state.boot.array_guid,
-                self.spare_guid,
-                self.role,
-            )
-            .await
-            .map_err(|e| format!("write v2 anchor: {e}"))?;
-
-            let member_dev = self.metered_payload(self.old_member.io_offset, self.required_len)?;
-            let prepared = PreparedSpare {
-                fanout_meta: Some((UringSlice::whole(p2_dev.clone()), p2_geom)),
-                new_tail_geom: Some(p2_geom),
-                new_identity: self.old_member.identity.clone(),
-                new_io_offset: self.old_member.io_offset,
-                meta_path: Some(p2_path.clone()),
-                relock_extra: Some((p2_dev, p2_path)),
-                new_intent_inode,
-            };
-            return Ok((member_dev, intent, prepared));
-        }
-
-        // Case B: whole-disk or regular `.img` symmetric GPT spare (Data OR Parity).
-        let spare_path_buf = self.spare_path_buf.clone();
-        let spare_path = self.spare_path.clone();
-        let self_replace = self.self_replace;
-        let resuming = self.resuming;
-        let role = self.role;
-        let required_len = self.required_len;
-        let region_size = self.region_size;
-        let array_name = self.array_name.clone();
-        let old_part_uuid_bg = old_part_uuid.clone();
-
-        let (table, reused_existing) = self
+        let (ifile, ilen, ialign) = self
             .state
             .run_offload(move || {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&spare_path_buf)
-                    .map_err(|e| format!("open spare {spare_path}: {e}"))?;
-
-                let is_block = file
-                    .metadata()
-                    .is_ok_and(|m| m.file_type().is_block_device());
-                let existing_table = if self_replace || resuming {
-                    try_read_gpt_any_lbs(&file, dev_len, lbs, is_block).filter(|t| {
-                        member_gpt_is_reusable(
-                            t,
-                            role,
-                            required_len,
-                            region_size,
-                            parity_intent_on_disk,
-                            old_part_uuid_bg.as_deref(),
-                        )
-                    })
-                } else {
-                    None
-                };
-
-                if let Some(t) = existing_table {
-                    return Ok::<_, String>((t, true));
-                }
-
-                let p1_label = match role {
-                    MemberRole::Data => format!("ferraid-data-{array_name}"),
-                    MemberRole::Parity => format!("ferraid-parity-{array_name}"),
-                };
-                let specs = plan_member_gpt(
-                    dev_len,
-                    lbs,
-                    role,
-                    &p1_label,
-                    &array_name,
-                    MEMBER_META_TAIL_BYTES,
-                )
-                .map_err(|e| {
-                    format!(
-                        "cannot plan symmetric GPT (P1+P2) on spare {spare_path} \
-                         ({dev_len} bytes): {e:#}"
-                    )
-                })?;
-                let p1_len = specs[0].len_bytes(lbs);
-                let p2_len = specs[1].len_bytes(lbs);
-                if p1_len < required_len {
-                    return Err(format!(
-                        "spare {spare_path} too small: GPT Partition 1 is {p1_len} bytes, \
-                         {required_len} required"
-                    ));
-                }
-                let p2_ok = if parity_intent_on_disk {
-                    parity_meta_geometry(p2_len, required_len, region_size).is_ok()
-                } else {
-                    data_meta_geometry(p2_len).is_ok()
-                };
-                if !p2_ok {
-                    return Err(format!(
-                        "spare {spare_path} Partition 2 ({p2_len} bytes) cannot hold metadata"
-                    ));
-                }
-                let disk_guid = generate_gpt_uuid().map_err(|e| format!("{e:#}"))?;
-                let written = write_gpt_layout(&file, dev_len, lbs, disk_guid, &specs)
-                    .map_err(|e| format!("write symmetric GPT: {e:#}"))?;
-                if let Err(e) = reread_partition_table(&file) {
-                    log::debug!("BLKRRPART on spare {spare_path} skipped: {e:#}");
-                }
-                Ok((written, false))
+                ensure_external_intent_file(&intent_path_bg, req_intent_len)
+                    .map_err(|e| format!("{e:#}"))?;
+                UringDev::open_backing(&intent_path_bg, true)
+                    .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))
             })
             .await
-            .map_err(|e| format!("offload GPT spare prep failed: {e}"))??;
+            .map_err(|e| format!("offload external intent open failed: {e}"))??;
 
-        let tl = table.logical_bs;
-        let p1 = select_member_gpt_p1(&table, self.role, old_part_uuid.as_deref())
-            .ok_or_else(|| "spare GPT missing payload Partition 1".to_string())?;
-        let p2 = table
-            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-            .into_iter()
-            .next()
-            .ok_or_else(|| "spare GPT missing metadata Partition 2".to_string())?;
-        let p1_start = p1.start_bytes(tl);
-        let p1_len = p1.len_bytes(tl);
-        let p2_start = p2.start_bytes(tl);
-        let p2_len = p2.len_bytes(tl);
+        let idev = UringDev::from_opened(ifile, ilen, ialign, self.state.reactor.clone());
+        let win = self.metered_intent(idev, 0, ilen)?;
+        format_parity_intent(win, member_iparams)
+            .await
+            .map_err(|e| format!("format external spare intent log: {e}"))
+    }
 
-        if reused_existing {
-            let p2_win = WindowedDev::new(self.dev.clone(), p2_start, p2_len)
-                .map_err(|e| format!("member P2 window: {e}"))?;
-            self.check_anchor_on(&p2_win).await?;
-        }
-
-        let p2_geom = if parity_intent_on_disk {
-            parity_meta_geometry(p2_len, self.required_len, self.region_size)
-                .map_err(|e| format!("parity Partition 2 geometry: {e}"))?
-        } else {
-            data_meta_geometry(p2_len).map_err(|e| format!("member Partition 2 geometry: {e}"))?
+    async fn prepare_gpt_parity_intent(
+        &self,
+        dev: UringDev,
+        intent_start: u64,
+        intent_len: u64,
+        try_reopen: bool,
+    ) -> Result<Option<IntentLog<Dev>>, String> {
+        let DiskRef::Parity(j) = self.dref else {
+            return Ok(None);
         };
-
-        let mut relock_extra: Option<(UringDev, PathBuf)> = None;
-        let mut new_intent_inode: Option<(u16, (u64, u64))> = None;
-        let intent = match self.dref {
-            DiskRef::Data(_) => None,
-            DiskRef::Parity(j) => {
-                let member_iparams = self.member_iparams();
-                let log = if parity_intent_on_disk {
-                    if self.resuming {
-                        let open_win = self.metered_intent(
-                            self.dev.clone(),
-                            p2_start,
-                            p2_geom.intent_window_len(),
-                        )?;
-                        match open_parity_intent(
-                            open_win,
-                            self.state.boot.array_guid.uuid16(),
-                            Some(&member_iparams),
-                        )
-                        .await
-                        .map_err(|e| format!("open resumed parity spare intent log: {e}"))?
-                        {
-                            Some(existing) => existing,
-                            None => {
-                                let fmt_win = self.metered_intent(
-                                    self.dev.clone(),
-                                    p2_start,
-                                    p2_geom.intent_window_len(),
-                                )?;
-                                format_parity_intent(fmt_win, &member_iparams)
-                                    .await
-                                    .map_err(|e| format!("format parity spare intent log: {e}"))?
-                            }
-                        }
-                    } else {
-                        let intent_win = self.metered_intent(
-                            self.dev.clone(),
-                            p2_start,
-                            p2_geom.intent_window_len(),
-                        )?;
-                        format_parity_intent(intent_win, &member_iparams)
+        let member_iparams = self.member_iparams();
+        let parity_intent_on_disk = self.state.boot.intent_log_dir.is_none();
+        let log = if parity_intent_on_disk {
+            if try_reopen {
+                let open_win = self.metered_intent(dev.clone(), intent_start, intent_len)?;
+                match open_parity_intent(
+                    open_win,
+                    self.state.boot.array_guid.uuid16(),
+                    Some(&member_iparams),
+                )
+                .await
+                .map_err(|e| format!("open resumed parity spare intent log: {e}"))?
+                {
+                    Some(existing) => existing,
+                    None => {
+                        let fmt_win = self.metered_intent(dev, intent_start, intent_len)?;
+                        format_parity_intent(fmt_win, &member_iparams)
                             .await
                             .map_err(|e| format!("format parity spare intent log: {e}"))?
                     }
-                } else {
-                    let (log, ext_relock, ino) = self
-                        .prepare_external_or_clean_intent(j, &member_iparams)
-                        .await?;
-                    relock_extra = ext_relock;
-                    new_intent_inode = ino;
-                    log
-                };
-                Some(log)
+                }
+            } else {
+                let intent_win = self.metered_intent(dev, intent_start, intent_len)?;
+                format_parity_intent(intent_win, &member_iparams)
+                    .await
+                    .map_err(|e| format!("format parity spare intent log: {e}"))?
             }
+        } else {
+            self.prepare_external_intent(j, &member_iparams).await?
         };
-
-        if !self.resuming {
-            let p2_win = WindowedDev::new(self.dev.clone(), p2_start, p2_len)
-                .map_err(|e| format!("member P2 window: {e}"))?;
-            write_member_anchor_v2(
-                &p2_win,
-                &p2_geom,
-                self.state.boot.array_guid,
-                self.spare_guid,
-                self.role,
-            )
-            .await
-            .map_err(|e| format!("write v2 anchor: {e}"))?;
-        }
-
-        let member_dev = self.metered_payload(p1_start, self.required_len)?;
-        let identity = DataDiskIdentity {
-            dev_len_bytes: p1_len,
-            part_uuid: Some(p1.part_uuid_str()),
-            gpt_disk_guid: Some(table.disk_guid_str()),
-            hw_ids: Vec::new(),
-            file_hint: None,
-        };
-        let prepared = PreparedSpare {
-            fanout_meta: Some((UringSlice::new(self.dev.clone(), p2_start, p2_len), p2_geom)),
-            new_tail_geom: Some(p2_geom),
-            new_identity: Some(identity),
-            new_io_offset: 0,
-            meta_path: None,
-            relock_extra,
-            new_intent_inode,
-        };
-        Ok((member_dev, intent, prepared))
-    }
-
-    async fn prep_external(&self) -> Result<(Dev, Option<IntentLog<Dev>>, PreparedSpare), String> {
-        let dev_len = self.dev.len_bytes();
-        let lbs = self.spare_logical_bs();
-        let spare_path_buf = self.spare_path_buf.clone();
-        let old_io_offset = self.old_member.io_offset;
-        let required_len = self.required_len;
-        let old_identity = self.old_member.identity.clone();
-
-        let (payload_offset, new_io_offset, identity) = self
-            .state
-            .run_offload(move || {
-                inspect_existing_payload_identity(
-                    &spare_path_buf,
-                    dev_len,
-                    lbs,
-                    old_io_offset,
-                    required_len,
-                    old_identity.as_ref(),
-                )
-            })
-            .await
-            .map_err(|e| format!("offload external identity probe failed: {e}"))??;
-        let member_dev = self.metered_payload(payload_offset, self.required_len)?;
-
-        let mut relock_extra: Option<(UringDev, PathBuf)> = None;
-        let mut new_intent_inode: Option<(u16, (u64, u64))> = None;
-        let intent = match self.dref {
-            DiskRef::Data(_) => None,
-            DiskRef::Parity(j) => {
-                let member_iparams = self.member_iparams();
-                let (log, ext_relock, ino) = self
-                    .prepare_external_or_clean_intent(j, &member_iparams)
-                    .await?;
-                relock_extra = ext_relock;
-                new_intent_inode = ino;
-                Some(log)
-            }
-        };
-
-        let prepared = PreparedSpare {
-            fanout_meta: None,
-            new_tail_geom: None,
-            new_identity: Some(identity),
-            new_io_offset,
-            meta_path: None,
-            relock_extra,
-            new_intent_inode,
-        };
-        Ok((member_dev, intent, prepared))
+        Ok(Some(log))
     }
 
     async fn flush_and_checkpoint(&self, cursor: u64) {
@@ -833,14 +538,14 @@ impl ReplaceJob {
                     "persisted rebuild checkpoint for {} at granule {cursor} (config seqno {seqno})",
                     self.disk
                 );
-                self.state.publish_core_snapshot();
+                self.state.publish_snapshot();
             }
             Err(e) => {
                 log::warn!(
                     "rebuild checkpoint config commit for {} at granule {cursor} failed: {e}",
                     self.disk
                 );
-                self.state.publish_core_snapshot();
+                self.state.publish_snapshot();
             }
         }
     }
@@ -910,14 +615,13 @@ impl ReplaceJob {
                     .jobs
                     .rebuild
                     .publish_snapshot(LiveJobSnapshot::Rebuild(self.initial_report()));
-                self.state.check_state_transition();
-                self.state.publish_core_snapshot();
-                self.state.peek.record_transition(
+                self.state.sync_array_state();
+                self.state.publish_snapshot();
+                self.state.peek.emit_event(
                     Severity::Info,
                     EventKind::JobStarted {
                         op: OpKind::Rebuild,
                     },
-                    true,
                 );
                 on_accept(Ok(()));
                 prepared
@@ -962,30 +666,30 @@ impl ReplaceJob {
                     .await;
                 let err = match commit {
                     Ok(seqno) => {
-                        state.config.replace_dev_path(
+                        state.config.replace_member_runtime(
                             old_guid,
                             spare_guid,
                             spare_path,
                             prepared.meta_path,
                             spare_inode,
                         );
-                        state.failure_reasons.borrow_mut().remove(&old_guid);
                         log::info!("rebuild of {disk} complete (config seqno {seqno})");
                         None
                     }
                     Err(e) => {
                         // If Phase 2 already committed `spare_guid` on at least
                         // one replica before returning a non-fatal error, keep
-                        // `dev_paths` aligned with the refreshed cache.
+                        // runtime member metadata aligned with the refreshed cache.
                         if state.config.current().0.member(spare_guid).is_some() {
-                            state.config.replace_dev_path(
+                            state.config.replace_member_runtime(
                                 old_guid,
                                 spare_guid,
                                 spare_path,
                                 prepared.meta_path,
                                 spare_inode,
                             );
-                            state.failure_reasons.borrow_mut().remove(&old_guid);
+                        } else {
+                            state.config.drop_from_fanout(spare_guid);
                         }
                         log::error!("rebuild of {disk} complete but the config commit failed: {e}");
                         Some(format!(
@@ -1044,255 +748,4 @@ impl ReplaceJob {
         };
         state.finish_job(&state.jobs.rebuild, completed, aborted);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_spare_geometry_blocking(
-    metadata_mode: MetadataMode,
-    role: MemberRole,
-    spare_path_buf: &Path,
-    dev_len: u64,
-    lbs: u64,
-    required_len: u64,
-    region_size: u64,
-    self_replace: bool,
-    resuming: bool,
-    old_io_offset: u64,
-    old_part_uuid: Option<&str>,
-    array_name: &str,
-    has_meta_path: bool,
-    parity_intent_on_disk: bool,
-) -> Result<(), String> {
-    match metadata_mode {
-        MetadataMode::Gpt => {
-            if self_replace && has_meta_path {
-                let avail = dev_len.saturating_sub(old_io_offset);
-                if avail < required_len {
-                    return Err(format!(
-                        "reattach Partition 1 too small: {avail} < {required_len}"
-                    ));
-                }
-                return Ok(());
-            }
-            if (self_replace || resuming)
-                && !is_block_partition(spare_path_buf)
-                && let Ok(f) = std::fs::File::open(spare_path_buf)
-                && let Some(gpt) = try_read_gpt_any_lbs(
-                    &f,
-                    dev_len,
-                    lbs,
-                    f.metadata().is_ok_and(|m| m.file_type().is_block_device()),
-                )
-                && member_gpt_is_reusable(
-                    &gpt,
-                    role,
-                    required_len,
-                    region_size,
-                    parity_intent_on_disk,
-                    old_part_uuid,
-                )
-            {
-                return Ok(());
-            }
-            if is_block_partition(spare_path_buf) {
-                return Err(format!(
-                    "replacement device {} is a partition node; --mode gpt requires a whole disk \
-                     for symmetric Partition 1 + Partition 2",
-                    spare_path_buf.display()
-                ));
-            }
-            let p1_label = match role {
-                MemberRole::Data => format!("ferraid-data-{array_name}"),
-                MemberRole::Parity => format!("ferraid-parity-{array_name}"),
-            };
-            let specs = plan_member_gpt(
-                dev_len,
-                lbs,
-                role,
-                &p1_label,
-                array_name,
-                MEMBER_META_TAIL_BYTES,
-            )
-            .map_err(|e| {
-                format!(
-                    "replacement GPT disk too small ({dev_len} bytes) for Partition 1 \
-                     ({required_len} bytes) + 16 MiB Partition 2 metadata: {e:#}"
-                )
-            })?;
-            let p1_len = specs[0].len_bytes(lbs);
-            let p2_len = specs[1].len_bytes(lbs);
-            if p1_len < required_len {
-                return Err(format!(
-                    "replacement GPT disk too small: Partition 1 is {p1_len} bytes, \
-                     {required_len} required"
-                ));
-            }
-            let p2_ok = if parity_intent_on_disk {
-                parity_meta_geometry(p2_len, required_len, region_size).is_ok()
-            } else {
-                data_meta_geometry(p2_len).is_ok()
-            };
-            if !p2_ok {
-                return Err(format!(
-                    "replacement GPT Partition 2 ({p2_len} bytes) cannot hold metadata"
-                ));
-            }
-        }
-        MetadataMode::External => {
-            let avail = existing_data_usable(spare_path_buf, dev_len, lbs, old_io_offset);
-            if avail < required_len {
-                return Err(format!(
-                    "replacement External device too small: {avail} usable bytes, \
-                     {required_len} required"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn existing_data_usable(path: &Path, dev_len: u64, lbs: u64, io_offset: u64) -> u64 {
-    if io_offset == 0
-        && !is_block_partition(path)
-        && let Ok(f) = std::fs::File::open(path)
-        && let Some(gpt) = try_read_gpt_any_lbs(
-            &f,
-            dev_len,
-            lbs,
-            f.metadata().is_ok_and(|m| m.file_type().is_block_device()),
-        )
-        && let Some(p1) = gpt.partition(1)
-    {
-        return p1.len_bytes(gpt.logical_bs);
-    }
-    dev_len.saturating_sub(io_offset)
-}
-
-fn select_member_gpt_p1<'a>(
-    table: &'a GptTable,
-    role: MemberRole,
-    expected_part_uuid: Option<&str>,
-) -> Option<&'a GptPartition> {
-    if let Some(pu) = expected_part_uuid
-        && let Some(p) = table.partitions.iter().find(|p| {
-            p.type_guid != FERRAID_META_TYPE_GUID_BYTES
-                && p.part_uuid_str().eq_ignore_ascii_case(pu)
-        })
-    {
-        return Some(p);
-    }
-    if role == MemberRole::Parity {
-        let p1s = table.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES);
-        if p1s.len() == 1 {
-            return Some(p1s[0]);
-        }
-    }
-    table
-        .partition(1)
-        .filter(|p| p.type_guid != FERRAID_META_TYPE_GUID_BYTES)
-}
-
-fn member_gpt_is_reusable(
-    table: &GptTable,
-    role: MemberRole,
-    required_len: u64,
-    region_size: u64,
-    parity_intent_on_disk: bool,
-    expected_part_uuid: Option<&str>,
-) -> bool {
-    let Some(p1) = select_member_gpt_p1(table, role, expected_part_uuid) else {
-        return false;
-    };
-    let p2s = table.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
-    if p2s.len() != 1 {
-        return false;
-    }
-    let tl = table.logical_bs;
-    let p2_len = p2s[0].len_bytes(tl);
-    let p2_ok = if parity_intent_on_disk {
-        parity_meta_geometry(p2_len, required_len, region_size).is_ok()
-    } else {
-        data_meta_geometry(p2_len).is_ok()
-    };
-    p1.len_bytes(tl) >= required_len && p2_ok
-}
-
-fn inspect_existing_payload_identity(
-    path: &Path,
-    dev_len: u64,
-    lbs: u64,
-    io_offset: u64,
-    required_len: u64,
-    prior_id: Option<&DataDiskIdentity>,
-) -> Result<(u64, u64, DataDiskIdentity), String> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let file = std::fs::File::open(&canon)
-        .map_err(|e| format!("open spare {} for identity probe: {e}", canon.display()))?;
-    let is_block = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", canon.display()))?
-        .file_type()
-        .is_block_device();
-    let is_part = is_block && is_block_partition(&canon);
-
-    if io_offset == 0
-        && !is_part
-        && let Some(gpt) = try_read_gpt_any_lbs(&file, dev_len, lbs, is_block)
-        && let Some(p1) = gpt.partition(1)
-    {
-        let p1_start = p1.start_bytes(gpt.logical_bs);
-        let p1_len = p1.len_bytes(gpt.logical_bs);
-        if p1_len >= required_len {
-            let id = DataDiskIdentity {
-                dev_len_bytes: p1_len,
-                part_uuid: Some(p1.part_uuid_str()),
-                gpt_disk_guid: Some(gpt.disk_guid_str()),
-                hw_ids: Vec::new(),
-                file_hint: None,
-            };
-            return Ok((p1_start, 0, id));
-        }
-    }
-
-    let end = io_offset
-        .checked_add(required_len)
-        .ok_or_else(|| "spare payload range overflow".to_string())?;
-    if end > dev_len {
-        return Err(format!(
-            "replacement device {} too small: need {end} bytes, have {dev_len}",
-            canon.display()
-        ));
-    }
-
-    let (part_uuid, gpt_disk_guid) = if is_part {
-        match lookup_kernel_partition_gpt_by_path(&canon) {
-            Some((pu, _tg, dg)) => (Some(pu), Some(dg)),
-            None => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-    let hw_ids = if is_block {
-        collect_hw_ids(&canon)
-    } else {
-        Vec::new()
-    };
-
-    let file_hint =
-        if !is_block && part_uuid.is_none() && gpt_disk_guid.is_none() && hw_ids.is_empty() {
-            Some(canon.display().to_string())
-        } else if part_uuid.is_none() && gpt_disk_guid.is_none() && hw_ids.is_empty() {
-            prior_id.and_then(|p| p.file_hint.clone())
-        } else {
-            None
-        };
-
-    let id = DataDiskIdentity {
-        dev_len_bytes: dev_len,
-        part_uuid,
-        gpt_disk_guid,
-        hw_ids,
-        file_hint,
-    };
-    Ok((io_offset, io_offset, id))
 }

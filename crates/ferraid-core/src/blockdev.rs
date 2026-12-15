@@ -293,6 +293,15 @@ impl<'a> PooledBuf<'a> {
         }
     }
 
+    /// Wrap an existing [`AlignedBuf`] so it returns to `pool` automatically
+    /// on drop (unless detached via [`Self::into_inner`]).
+    pub fn from_buf(pool: &'a RefCell<ScratchPool>, buf: AlignedBuf) -> Self {
+        Self {
+            buf: Some(buf),
+            pool,
+        }
+    }
+
     /// Detach and return the underlying [`AlignedBuf`] without returning it to
     /// the pool (e.g. to transfer ownership across threads).
     pub fn into_inner(mut self) -> AlignedBuf {
@@ -416,6 +425,23 @@ mod tests {
         assert_eq!(raw.as_slice()[7], 0xCC);
         drop(raw);
         assert_eq!(pool.borrow().free.len(), 0);
+    }
+
+    #[test]
+    fn pooled_buf_from_buf_recycles_detached_buffer() {
+        let pool = RefCell::new(ScratchPool::new(4));
+        let raw = ScratchPool::take_pooled(&pool, 8192).into_inner();
+        let ptr = raw.as_ptr();
+        assert_eq!(pool.borrow().free.len(), 0);
+
+        {
+            let wrapped = PooledBuf::from_buf(&pool, raw);
+            assert_eq!(wrapped.as_ptr(), ptr);
+            assert_eq!(wrapped.len(), 8192);
+        }
+        assert_eq!(pool.borrow().free.len(), 1);
+        let reused = ScratchPool::take_pooled(&pool, 4096);
+        assert_eq!(reused.as_ptr(), ptr);
     }
 
     #[test]

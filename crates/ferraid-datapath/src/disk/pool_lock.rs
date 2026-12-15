@@ -17,6 +17,10 @@ use ferraid_core::array::ExternalIntentErrorPolicy;
 use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
 
+use crate::disk::device::enumerate_child_partitions;
+#[cfg(test)]
+use crate::disk::device::enumerate_child_partitions_in;
+
 /// Process-local lock serializing atomic read-modify-write updates to
 /// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
 /// mutations (such as online disk renames).
@@ -283,8 +287,6 @@ pub struct BootStartHints {
     #[serde(default)]
     pub intent_log_dir: Option<PathBuf>,
     #[serde(default)]
-    pub no_intent_bitmap: bool,
-    #[serde(default)]
     pub intent_error_policy: Option<BootIntentErrorPolicy>,
     #[serde(default)]
     pub config_backups: Vec<PathBuf>,
@@ -302,7 +304,6 @@ impl BootStartHints {
             && self.devices.is_empty()
             && self.scan_dir.is_none()
             && self.intent_log_dir.is_none()
-            && !self.no_intent_bitmap
             && self.intent_error_policy.is_none()
             && self.config_backups.is_empty()
             && self.by_ferraid_dir.is_none()
@@ -503,7 +504,7 @@ impl PoolLockGuard {
             if is_block {
                 let maj = libc::major(st.st_rdev);
                 let min = libc::minor(st.st_rdev);
-                discover_child_partition_paths(maj, min)
+                enumerate_child_partitions(maj, min)
             } else {
                 Vec::new()
             }
@@ -701,92 +702,6 @@ fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-fn parse_sysfs_maj_min(raw: &str) -> Option<(u32, u32)> {
-    let (maj_s, min_s) = raw.trim().split_once(':')?;
-    let maj = maj_s.trim().parse::<u32>().ok()?;
-    let min = min_s.trim().parse::<u32>().ok()?;
-    Some((maj, min))
-}
-
-fn read_sysfs_devname(dir: &Path) -> Option<String> {
-    let uevent = fs::read_to_string(dir.join("uevent")).ok()?;
-    uevent
-        .lines()
-        .find_map(|line| line.strip_prefix("DEVNAME="))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Discover kernel child partition paths under `<sys_block_root>/<maj>:<min>/`
-/// for a whole block device.
-///
-/// When `<sys_dir>/partition` exists, `(major, minor)` is already a partition
-/// and returns an empty `Vec` so independent pools on sibling partitions do not
-/// block each other.
-fn discover_child_partition_paths_in(
-    sys_block_root: &Path,
-    dev_root: &Path,
-    major: u32,
-    minor: u32,
-) -> Vec<PathBuf> {
-    let sys_dir = sys_block_root.join(format!("{major}:{minor}"));
-    if sys_dir.join("partition").exists() {
-        return Vec::new();
-    }
-    let parent_name = read_sysfs_devname(&sys_dir).or_else(|| {
-        fs::canonicalize(&sys_dir)
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-    });
-    let Ok(entries) = fs::read_dir(&sys_dir) else {
-        return Vec::new();
-    };
-
-    let mut children = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let child_dir = entry.path();
-        let child_entry_name = entry.file_name().to_string_lossy().into_owned();
-        let has_partition_attr = child_dir.join("partition").is_file();
-        let dev_attr = fs::read_to_string(child_dir.join("dev"))
-            .ok()
-            .and_then(|s| parse_sysfs_maj_min(&s));
-        let matches_parent_prefix = parent_name.as_deref().is_some_and(|p| {
-            let p_sys = p.replace('/', "!");
-            child_entry_name.starts_with(&p_sys) && child_entry_name.len() > p_sys.len()
-        });
-
-        if !has_partition_attr && !(matches_parent_prefix && dev_attr.is_some()) {
-            continue;
-        }
-
-        let mut candidates = Vec::with_capacity(3);
-        if let Some(devname) = read_sysfs_devname(&child_dir) {
-            candidates.push(dev_root.join(devname));
-        }
-        candidates.push(dev_root.join(child_entry_name.replace('!', "/")));
-        if let Some((cmaj, cmin)) = dev_attr {
-            candidates.push(dev_root.join("block").join(format!("{cmaj}:{cmin}")));
-        }
-        if let Some(found) = candidates.into_iter().find(|p| fs::metadata(p).is_ok()) {
-            children.push(found);
-        }
-    }
-    children.sort();
-    children.dedup();
-    children
-}
-
-fn discover_child_partition_paths(major: u32, minor: u32) -> Vec<PathBuf> {
-    discover_child_partition_paths_in(Path::new("/sys/dev/block"), Path::new("/dev"), major, minor)
-}
-
 // ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------
 
 /// Compute `<base_dir>/<pool_name>/<member_name>` after validating both names.
@@ -924,43 +839,6 @@ pub fn remove_pool_symlinks(base_dir: &Path, pool_name: &str) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("remove_dir {}", pool_dir.display())),
     }
-}
-
-/// Default-directory wrapper around [`ensure_member_symlink`] using
-/// [`DEFAULT_BY_FERRAID_DIR`].
-pub fn ensure_default_member_symlink(
-    pool_name: &str,
-    member_name: &str,
-    target_bdev: &Path,
-) -> Result<PathBuf> {
-    ensure_member_symlink(
-        Path::new(DEFAULT_BY_FERRAID_DIR),
-        pool_name,
-        member_name,
-        target_bdev,
-    )
-}
-
-/// Default-directory wrapper around [`rotate_pool_symlinks`] using
-/// [`DEFAULT_BY_FERRAID_DIR`].
-pub fn rotate_default_pool_symlinks(old_pool_name: &str, new_pool_name: &str) -> Result<PathBuf> {
-    rotate_pool_symlinks(
-        Path::new(DEFAULT_BY_FERRAID_DIR),
-        old_pool_name,
-        new_pool_name,
-    )
-}
-
-/// Default-directory wrapper around [`remove_member_symlink`] using
-/// [`DEFAULT_BY_FERRAID_DIR`].
-pub fn remove_default_member_symlink(pool_name: &str, member_name: &str) -> Result<()> {
-    remove_member_symlink(Path::new(DEFAULT_BY_FERRAID_DIR), pool_name, member_name)
-}
-
-/// Default-directory wrapper around [`remove_pool_symlinks`] using
-/// [`DEFAULT_BY_FERRAID_DIR`].
-pub fn remove_default_pool_symlinks(pool_name: &str) -> Result<()> {
-    remove_pool_symlinks(Path::new(DEFAULT_BY_FERRAID_DIR), pool_name)
 }
 
 // ---- Low-level POSIX atomic file & directory helpers ---------------------
@@ -1460,7 +1338,6 @@ mod tests {
             devices: vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")],
             scan_dir: Some(PathBuf::from("/tmp/devs")),
             intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
-            no_intent_bitmap: true,
             intent_error_policy: Some(BootIntentErrorPolicy::FailWrites),
             config_backups: vec![PathBuf::from("/mnt/usb/backup.json")],
             by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
@@ -1540,13 +1417,13 @@ mod tests {
             fs::write(p, b"img").unwrap();
         }
 
-        let found_whole = discover_child_partition_paths_in(&sys_block, &dev_root, 7, 0);
+        let found_whole = enumerate_child_partitions_in(&sys_block, &dev_root, 7, 0);
         assert_eq!(
             found_whole,
             vec![dev_p3_blk.clone(), dev_p1.clone(), dev_p2.clone()]
         );
         assert!(
-            discover_child_partition_paths_in(&sys_block, &dev_root, 259, 0).is_empty(),
+            enumerate_child_partitions_in(&sys_block, &dev_root, 259, 0).is_empty(),
             "locking a partition must not expand into sibling partitions or parent"
         );
 

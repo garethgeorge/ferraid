@@ -14,21 +14,15 @@ use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, MemberMeta, MemberState, MetadataMode,
     ParityScheme,
 };
-use ferraid_core::meta_region::{
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, MEMBER_META_TAIL_BYTES,
-    probe_anchor,
-};
+use ferraid_core::meta_region::probe_anchor;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
-use ferraid_proto::status::{CompletedJob, MetadataStatus, PoolWarning};
+use ferraid_proto::status::{CompletedJob, FailureReason, MetadataStatus, PoolWarning};
 
-use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, read_gpt, write_gpt_layout};
-use crate::disk::host_config::{
-    CLEAN_STATE_FILENAME, CleanState, PosixHostConfigStore, read_clean_state,
-    read_verified_config_file,
-};
+use crate::disk::device::open_locked_rw;
+use crate::disk::host_config::{PosixHostConfigStore, read_verified_config_file};
 use crate::disk::member_format::{
-    data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
-    intent_params_with_epoch, open_parity_intent, parity_meta_geometry, write_member_anchor_v2,
+    MemberFormatMode, external_intent_path, find_member_gpt_layout, format_member_disk,
+    generate_guid, intent_params_with_epoch, open_parity_intent, parity_meta_geometry,
 };
 
 struct TmpDir {
@@ -157,7 +151,6 @@ fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
     let d1 = dir.join("d1.img");
     let p0 = dir.join("p0.img");
     let disk_len: u64 = 20 << 20;
-    let lbs: u64 = 512;
     let granule: u64 = 4096;
     let region: u64 = 64 << 10;
 
@@ -170,73 +163,79 @@ fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
     let d1_guid = generate_guid().unwrap();
     let p0_guid = generate_guid().unwrap();
 
-    let mut data_parts = Vec::new();
+    let mut members = Vec::with_capacity(3);
     let mut mirror_disks = Vec::new();
     for (i, (path, mguid)) in [(&d0, d0_guid), (&d1, d1_guid)].iter().enumerate() {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
-        let specs = plan_member_gpt(
-            disk_len,
-            lbs,
+        let lock = open_locked_rw(path).unwrap();
+        let fmt = format_member_disk(
+            path,
+            &lock,
             MemberRole::Data,
-            &format!("ferraid-data-{name}"),
-            name,
-            MEMBER_META_TAIL_BYTES,
+            MemberFormatMode::Gpt {
+                adopt: false,
+                pool_name: name,
+                array_guid,
+                disk_guid: *mguid,
+                intent: None,
+            },
         )
+        .unwrap()
+        .into_gpt()
         .unwrap();
-        let dg = generate_gpt_uuid().unwrap();
-        let tbl = write_gpt_layout(&f, disk_len, lbs, dg, &specs).unwrap();
-        let p1 = tbl.partition(1).unwrap();
-        let p2 = tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
-        let p2_start = p2.start_bytes(lbs);
-        let p2_len = p2.len_bytes(lbs);
-        let p2_geom = data_meta_geometry(p2_len).unwrap();
-        let fdev = FileDev::open(path, true).unwrap();
-        let p2_win = WindowedDev::new(fdev, p2_start, p2_len).unwrap();
-        smol::block_on(write_member_anchor_v2(
-            &p2_win,
-            &p2_geom,
-            array_guid,
-            *mguid,
-            MemberRole::Data,
-        ))
-        .unwrap();
-        mirror_disks.push((p2_win, p2_geom));
-        data_parts.push((
-            format!("d{i}"),
-            p1.start_bytes(lbs),
-            p1.len_bytes(lbs),
-            p1.part_uuid_str(),
-            tbl.disk_guid_str(),
-            p2_geom,
-        ));
+        drop(lock);
+        mirror_disks.push((fmt.p2_window, fmt.p2_geom));
+        members.push(MemberMeta {
+            guid: *mguid,
+            name: format!("d{i}"),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            usable_bytes: fmt.p1_len,
+            io_offset: 0,
+            slot: None,
+            parity_epoch: 0,
+            tail_geom: Some(fmt.p2_geom),
+            identity: Some(fmt.identity),
+        });
     }
 
-    let pf = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
-    let p_specs = plan_member_gpt(
-        disk_len,
-        lbs,
+    let parity_cover = members[0].usable_bytes;
+    let iparams = intent_params_with_epoch(array_guid.uuid16(), region, parity_cover, 0);
+    let p_lock = open_locked_rw(&p0).unwrap();
+    let p_fmt = format_member_disk(
+        &p0,
+        &p_lock,
         MemberRole::Parity,
-        &format!("ferraid-parity-{name}"),
-        name,
-        MEMBER_META_TAIL_BYTES,
+        MemberFormatMode::Gpt {
+            adopt: false,
+            pool_name: name,
+            array_guid,
+            disk_guid: p0_guid,
+            intent: Some(&iparams),
+        },
     )
+    .unwrap()
+    .into_gpt()
     .unwrap();
-    let p_dg = generate_gpt_uuid().unwrap();
-    let p_tbl = write_gpt_layout(&pf, disk_len, lbs, p_dg, &p_specs).unwrap();
-    let p1 = p_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
-    let p2 = p_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
-    let p1_start = p1.start_bytes(lbs);
-    let p1_len = p1.len_bytes(lbs);
-    let p2_start = p2.start_bytes(lbs);
-    let p2_len = p2.len_bytes(lbs);
-    assert_eq!(data_parts[0].2, p1_len);
-    assert_eq!(data_parts[1].2, p1_len);
-
-    let p2_geom = parity_meta_geometry(p2_len, p1_len, region).unwrap();
+    drop(p_lock);
+    assert_eq!(members[0].usable_bytes, p_fmt.p1_len);
+    assert_eq!(members[1].usable_bytes, p_fmt.p1_len);
+    let p1_start = p_fmt.p1_start;
+    let p1_len = p_fmt.p1_len;
+    let p2_start = p_fmt.p2_start;
+    let p2_len = p_fmt.p2_len;
+    mirror_disks.push((p_fmt.p2_window, p_fmt.p2_geom));
+    members.push(MemberMeta {
+        guid: p0_guid,
+        name: "p0".into(),
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        usable_bytes: p1_len,
+        io_offset: 0,
+        slot: None,
+        parity_epoch: 0,
+        tail_geom: Some(p_fmt.p2_geom),
+        identity: Some(p_fmt.identity),
+    });
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
@@ -246,81 +245,11 @@ fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
         array_name: name.to_string(),
         granule_size: granule,
         region_size: region,
-        members: vec![
-            MemberMeta {
-                guid: d0_guid,
-                name: "d0".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: p1_len,
-                io_offset: 0,
-                slot: None,
-                parity_epoch: 0,
-                tail_geom: Some(data_parts[0].5),
-                identity: Some(DataDiskIdentity {
-                    dev_len_bytes: p1_len,
-                    part_uuid: Some(data_parts[0].3.clone()),
-                    gpt_disk_guid: Some(data_parts[0].4.clone()),
-                    hw_ids: Vec::new(),
-                    file_hint: None,
-                }),
-            },
-            MemberMeta {
-                guid: d1_guid,
-                name: "d1".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: p1_len,
-                io_offset: 0,
-                slot: None,
-                parity_epoch: 0,
-                tail_geom: Some(data_parts[1].5),
-                identity: Some(DataDiskIdentity {
-                    dev_len_bytes: p1_len,
-                    part_uuid: Some(data_parts[1].3.clone()),
-                    gpt_disk_guid: Some(data_parts[1].4.clone()),
-                    hw_ids: Vec::new(),
-                    file_hint: None,
-                }),
-            },
-            MemberMeta {
-                guid: p0_guid,
-                name: "p0".into(),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: p1_len,
-                io_offset: 0,
-                slot: None,
-                parity_epoch: 0,
-                tail_geom: Some(p2_geom),
-                identity: Some(DataDiskIdentity {
-                    dev_len_bytes: p1_len,
-                    part_uuid: Some(p1.part_uuid_str()),
-                    gpt_disk_guid: Some(p_tbl.disk_guid_str()),
-                    hw_ids: Vec::new(),
-                    file_hint: None,
-                }),
-            },
-        ],
+        members,
         replacements: Vec::new(),
         lineage: Vec::new(),
     };
     meta.validate().unwrap();
-
-    let p0_fdev = FileDev::open(&p0, true).unwrap();
-    let p2_win = WindowedDev::new(p0_fdev.clone(), p2_start, p2_len).unwrap();
-    let intent_win = WindowedDev::new(p0_fdev, p2_start, p2_geom.intent_window_len()).unwrap();
-    let iparams = intent_params_with_epoch(array_guid.uuid16(), region, p1_len, 0);
-    smol::block_on(format_parity_intent(intent_win, &iparams)).unwrap();
-    smol::block_on(write_member_anchor_v2(
-        &p2_win,
-        &p2_geom,
-        array_guid,
-        p0_guid,
-        MemberRole::Parity,
-    ))
-    .unwrap();
-    mirror_disks.push((p2_win, p2_geom));
 
     let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
     smol::block_on(ConfigMirror::format_with_host(mirror_disks, store, meta)).unwrap();
@@ -434,7 +363,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert_eq!(st.parity_scheme, ParityScheme::Native);
     assert!(!st.read_only);
     assert!(st.intent_degraded_members.is_empty());
-    assert_eq!(st.config_redundancy_warning, None);
+    assert!(st.warnings.is_empty());
     assert_eq!(st.state, ArrayState::Healthy);
 
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0xA5, 8192), 8192);
@@ -515,22 +444,16 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         }
     );
 
-    let spare_file = File::open(&d1_spare).unwrap();
-    let spare_gpt = read_gpt(&spare_file, file_len, 512)
+    let spare_layout = find_member_gpt_layout(&d1_spare)
         .unwrap()
         .expect("GPT on data spare");
-    assert_eq!(spare_gpt.partitions.len(), 2);
-    let spare_p2 = spare_gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
+    assert_eq!(spare_layout.partition_count, 2);
     let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
-    let spare_p2_win = WindowedDev::new(
-        spare_fdev,
-        spare_p2.start_bytes(512),
-        spare_p2.len_bytes(512),
-    )
-    .unwrap();
+    let spare_p2_win =
+        WindowedDev::new(spare_fdev, spare_layout.p2_start, spare_layout.p2_len).unwrap();
     let spare_anchor = smol::block_on(probe_anchor(&spare_p2_win))
         .unwrap()
-        .expect("v2 Data anchor on replaced data spare Partition 2");
+        .expect("Data anchor on replaced data spare Partition 2");
     assert_eq!(spare_anchor.role, MemberRole::Data);
 
     boot2.handle.fail("p0".into()).unwrap();
@@ -853,7 +776,7 @@ fn create_sealable_memfd(name: &str) -> OwnedFd {
 }
 
 #[test]
-fn external_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
+fn external_boot_single_copy_warning_and_intent_degraded() {
     let fx = create_external_fixture("external_all", "extpool");
     let meta_dir = fx.pools_dir.join(fx.array_guid.to_hex());
 
@@ -873,13 +796,6 @@ fn external_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
 
     let st = boot.handle.status().unwrap();
     assert_eq!(st.metadata_mode, MetadataMode::External);
-    assert!(
-        st.config_redundancy_warning
-            .as_deref()
-            .is_some_and(|w| w.contains("SingleConfigCopy")),
-        "expected SingleConfigCopy warning, got {:?}",
-        st.config_redundancy_warning
-    );
     assert!(
         st.warnings
             .contains(&PoolWarning::SingleConfigCopy { parity_count: 1 })
@@ -908,10 +824,7 @@ fn external_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
     let out2 = boot2.waiter.wait().unwrap();
     assert!(out2.was_clean);
     assert_eq!(out2.recovered_regions, 0);
-    assert_eq!(
-        boot2.handle.status().unwrap().config_redundancy_warning,
-        None
-    );
+    assert!(boot2.handle.status().unwrap().warnings.is_empty());
 
     boot2.handle.fail("p0".into()).unwrap();
     let p0_new = fx._dir.join("p0_new.img");
@@ -985,69 +898,6 @@ fn external_boot_single_copy_warning_intent_degraded_and_clean_flag_only() {
         );
         stop_unclean(b);
     }
-
-    let cf_meta_dir = fx._dir.join("clean_flag_meta");
-    fs::create_dir_all(&cf_meta_dir).unwrap();
-    let cf_opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        pool_hint: Some("extpool".into()),
-        intent_log_dir: Some(cf_meta_dir.clone()),
-        clean_flag_only: true,
-        extra_config_mirrors: vec![mirror_dir],
-        ..Default::default()
-    };
-
-    let cf1 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
-        cf_opts.clone(),
-    )
-    .unwrap();
-    let cf1_out = cf1.waiter.wait().unwrap();
-    assert!(!cf1_out.was_clean);
-    assert!(cf1_out.recovered_regions > 0);
-    assert!(
-        !external_intent_path(&cf_meta_dir, 0).exists(),
-        "clean_flag_only must NOT create intent_p0.img"
-    );
-    let mid_state = read_clean_state(&cf_meta_dir).unwrap().unwrap();
-    assert_eq!(
-        mid_state,
-        CleanState {
-            seqno: cf1.seqno,
-            clean: false,
-        }
-    );
-    assert_eq!(write_vdev(&cf1.handle, 1, 0, 0x33, 4096), 4096);
-    assert_eq!(flush_vdev(&cf1.handle, 1), 0);
-    stop_clean(cf1);
-
-    assert!(cf_meta_dir.join(CLEAN_STATE_FILENAME).is_file());
-    let clean_st = read_clean_state(&cf_meta_dir).unwrap().unwrap();
-    assert!(clean_st.clean);
-
-    let cf2 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
-        cf_opts.clone(),
-    )
-    .unwrap();
-    let cf2_out = cf2.waiter.wait().unwrap();
-    assert!(
-        cf2_out.was_clean,
-        "clean_flag_only must restart cleanly after clean stop"
-    );
-    assert_eq!(cf2_out.recovered_regions, 0);
-    assert!(!read_clean_state(&cf_meta_dir).unwrap().unwrap().clean);
-    stop_unclean(cf2);
-
-    assert!(!read_clean_state(&cf_meta_dir).unwrap().unwrap().clean);
-    let cf3 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), p0_new], cf_opts).unwrap();
-    let cf3_out = cf3.waiter.wait().unwrap();
-    assert!(
-        !cf3_out.was_clean,
-        "unclean crash in clean_flag_only must force full resync"
-    );
-    assert!(cf3_out.recovered_regions > 0);
-    stop_clean(cf3);
 }
 
 #[test]
@@ -1359,48 +1209,36 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     let resume_spare = fx._dir.join("p0_resume_spare.img");
     make_sparse(&resume_spare, file_len);
-    let (sp1_start, sp2_start, sp2_len) = {
+    let spare_guid = generate_guid().unwrap();
+    let iparams = intent_params_with_epoch(fx.array_guid.uuid16(), fx.region_size, fx.p1_len, 0);
+    {
+        let lock = open_locked_rw(&resume_spare).unwrap();
+        let fmt = format_member_disk(
+            &resume_spare,
+            &lock,
+            MemberRole::Parity,
+            MemberFormatMode::Gpt {
+                adopt: false,
+                pool_name: "jctlpool",
+                array_guid: fx.array_guid,
+                disk_guid: spare_guid,
+                intent: Some(&iparams),
+            },
+        )
+        .unwrap()
+        .into_gpt()
+        .unwrap();
+        let sp1_start = fmt.p1_start;
+        drop(fmt);
         let sf = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&resume_spare)
             .unwrap();
-        let specs = plan_member_gpt(
-            file_len,
-            512,
-            MemberRole::Parity,
-            "ferraid-parity-jctlpool",
-            "jctlpool",
-            MEMBER_META_TAIL_BYTES,
-        )
-        .unwrap();
-        let dg = generate_gpt_uuid().unwrap();
-        let tbl = write_gpt_layout(&sf, file_len, 512, dg, &specs).unwrap();
-        let p1 = tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
-        let p2 = tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
         let pre_ckpt = read_file_range(&fx.p0, fx.p1_start, 16 * 4096);
-        sf.write_all_at(&pre_ckpt, p1.start_bytes(512)).unwrap();
+        sf.write_all_at(&pre_ckpt, sp1_start).unwrap();
         sf.sync_all().unwrap();
-        (p1.start_bytes(512), p2.start_bytes(512), p2.len_bytes(512))
-    };
-    let _ = sp1_start;
-    let spare_guid = generate_guid().unwrap();
-    let p2_geom = parity_meta_geometry(sp2_len, fx.p1_len, fx.region_size).unwrap();
-    {
-        let sf = FileDev::open(&resume_spare, true).unwrap();
-        let p2_win = WindowedDev::new(sf.clone(), sp2_start, sp2_len).unwrap();
-        let intent_win = WindowedDev::new(sf, sp2_start, p2_geom.intent_window_len()).unwrap();
-        let iparams =
-            intent_params_with_epoch(fx.array_guid.uuid16(), fx.region_size, fx.p1_len, 0);
-        smol::block_on(format_parity_intent(intent_win, &iparams)).unwrap();
-        smol::block_on(write_member_anchor_v2(
-            &p2_win,
-            &p2_geom,
-            fx.array_guid,
-            spare_guid,
-            MemberRole::Parity,
-        ))
-        .unwrap();
+        drop(lock);
     }
     {
         let store = PosixHostConfigStore::in_base_dir(&fx.pools_dir, fx.array_guid);

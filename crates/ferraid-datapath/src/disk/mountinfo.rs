@@ -5,13 +5,17 @@
 //! escaped mountpoint whitespace) with strict kernel `(major, minor)` matching
 //! against `/proc/self/mountinfo`.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::disk::device::{parse_sysfs_dev_num, rdev_major_minor};
 
 /// Path to the kernel mountinfo table for the current process's mount namespace.
 pub const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
@@ -63,23 +67,52 @@ pub fn unescape_mountinfo(raw: &str) -> String {
     }
 }
 
+/// One active mount entry paired with the target `(major, minor)` it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevMountMatch {
+    pub dev: (u32, u32),
+    pub entry: VdevMountEntry,
+}
+
 #[inline]
 fn is_octal_digit(b: u8) -> bool {
     (b'0'..=b'7').contains(&b)
 }
 
-fn parse_maj_min(field: &str) -> Option<(u32, u32)> {
-    let (maj_s, min_s) = field.split_once(':')?;
-    if maj_s.is_empty()
-        || min_s.is_empty()
-        || !maj_s.bytes().all(|b| b.is_ascii_digit())
-        || !min_s.bytes().all(|b| b.is_ascii_digit())
-    {
+fn parse_mountinfo_line(line: &str) -> Option<((u32, u32), VdevMountEntry)> {
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    // Minimum mountinfo line has fields 1..=6, '-', fstype, source (9 tokens).
+    if fields.len() < 9 {
         return None;
     }
-    let maj = maj_s.parse::<u32>().ok()?;
-    let min = min_s.parse::<u32>().ok()?;
-    Some((maj, min))
+
+    // Field 3 (index 2): major:minor
+    let dev = parse_sysfs_dev_num(fields[2])?;
+
+    // Scan optional fields starting at index 6 for the '-' separator token.
+    let rel_sep = fields[6..].iter().position(|&tok| tok == "-")?;
+    let sep_idx = 6 + rel_sep;
+    let (Some(&fstype_raw), Some(&source_raw)) = (fields.get(sep_idx + 1), fields.get(sep_idx + 2))
+    else {
+        return None;
+    };
+
+    // Field 5 (index 4): mountpoint (octal-unescaped).
+    let mountpoint = unescape_mountinfo(fields[4]);
+    // Field 6 (index 5): comma-separated per-mount options.
+    let read_only = fields[5].split(',').any(|opt| opt == "ro");
+    let fstype = unescape_mountinfo(fstype_raw);
+    let source = unescape_mountinfo(source_raw);
+
+    Some((
+        dev,
+        VdevMountEntry {
+            mountpoint,
+            fstype,
+            read_only,
+            source,
+        },
+    ))
 }
 
 /// Pure parser for `/proc/self/mountinfo` contents matching a specific kernel
@@ -88,50 +121,55 @@ fn parse_maj_min(field: &str) -> Option<(u32, u32)> {
 /// Collects every matching entry (covering bind mounts and multi-mounts) in
 /// file order.
 pub fn parse_mountinfo_for_dev(contents: &str, major: u32, minor: u32) -> Vec<VdevMountEntry> {
+    contents
+        .lines()
+        .filter_map(parse_mountinfo_line)
+        .filter_map(|(dev, entry)| (dev == (major, minor)).then_some(entry))
+        .collect()
+}
+
+/// Pure multi-device parser for `/proc/self/mountinfo` contents matching any
+/// `(major, minor)` in `target_devs`, with a secondary `/dev/...` mount-source
+/// fallback for filesystems reporting anonymous `0:N` `st_dev` (e.g. btrfs).
+pub fn parse_mountinfo_for_devs(
+    contents: &str,
+    target_devs: &BTreeSet<(u32, u32)>,
+    resolve_dev_source: impl Fn(&str) -> Option<(u32, u32)>,
+) -> Vec<DevMountMatch> {
     let mut matches = Vec::new();
-
-    for line in contents.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        // Minimum mountinfo line has fields 1..=6, '-', fstype, source (9 tokens).
-        if fields.len() < 9 {
+    for (dev, entry) in contents.lines().filter_map(parse_mountinfo_line) {
+        if target_devs.contains(&dev) {
+            matches.push(DevMountMatch { dev, entry });
             continue;
         }
-
-        // Field 3 (index 2): major:minor
-        let Some((maj, min)) = parse_maj_min(fields[2]) else {
-            continue;
-        };
-        if maj != major || min != minor {
-            continue;
+        if entry.source.starts_with("/dev/")
+            && let Some(src_dev) = resolve_dev_source(&entry.source)
+            && target_devs.contains(&src_dev)
+        {
+            matches.push(DevMountMatch {
+                dev: src_dev,
+                entry,
+            });
         }
-
-        // Scan optional fields starting at index 6 for the '-' separator token.
-        let Some(rel_sep) = fields[6..].iter().position(|&tok| tok == "-") else {
-            continue;
-        };
-        let sep_idx = 6 + rel_sep;
-        let (Some(&fstype_raw), Some(&source_raw)) =
-            (fields.get(sep_idx + 1), fields.get(sep_idx + 2))
-        else {
-            continue;
-        };
-
-        // Field 5 (index 4): mountpoint (octal-unescaped).
-        let mountpoint = unescape_mountinfo(fields[4]);
-        // Field 6 (index 5): comma-separated per-mount options.
-        let read_only = fields[5].split(',').any(|opt| opt == "ro");
-        let fstype = unescape_mountinfo(fstype_raw);
-        let source = unescape_mountinfo(source_raw);
-
-        matches.push(VdevMountEntry {
-            mountpoint,
-            fstype,
-            read_only,
-            source,
-        });
     }
-
     matches
+}
+
+/// Inspect `mountinfo_path` and return every active mount matching any
+/// `(major, minor)` in `target_devs` (or `/dev/...` mount source resolving to
+/// one via `stat(2)`).
+pub fn find_mounts_for_devs(
+    mountinfo_path: &Path,
+    target_devs: &BTreeSet<(u32, u32)>,
+) -> Result<Vec<DevMountMatch>> {
+    let contents = std::fs::read_to_string(mountinfo_path)
+        .with_context(|| format!("read {}", mountinfo_path.display()))?;
+    Ok(parse_mountinfo_for_devs(&contents, target_devs, |src| {
+        let m = std::fs::metadata(src).ok()?;
+        m.file_type()
+            .is_block_device()
+            .then(|| rdev_major_minor(m.rdev()))
+    }))
 }
 
 /// Resolve `path` (following symlinks via `stat(2)`) and return its kernel

@@ -98,6 +98,12 @@ pub struct VdevStatus {
     /// Cumulative end-to-end guest request latency histogram.
     #[serde(default)]
     pub guest_lat: LatencyHist,
+    /// Cumulative end-to-end guest read latency histogram.
+    #[serde(default)]
+    pub guest_read_lat: LatencyHist,
+    /// Cumulative end-to-end guest write latency histogram.
+    #[serde(default)]
+    pub guest_write_lat: LatencyHist,
     /// Rolling 1 s guest IOPS, throughput, and p50/p99 latency.
     #[serde(default)]
     pub guest_rates: DiskLiveRates,
@@ -169,8 +175,19 @@ pub enum FailureReason {
     ConfigFailed,
 }
 
+/// Lifecycle phases emitted during mount-aware phased `Stop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopPhaseKind {
+    DrainingUblk,
+    SettlingParity,
+    SyncingMetadata,
+    RemovingLinks,
+    Complete,
+}
+
 /// Structured event payload stored in the coordinator's bounded ring buffer
-/// (`CAP = 256`) and fanned out over `Subscribe` streams.
+/// (`CAP = 256`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -201,12 +218,6 @@ pub enum EventKind {
         error: Option<String>,
         aborted: bool,
     },
-    ScrubRepaired {
-        granule: u64,
-    },
-    VerifyMismatch {
-        granule: u64,
-    },
     IdleClearFailed {
         error: String,
     },
@@ -217,12 +228,15 @@ pub enum EventKind {
     ConfigMirrorDegraded {
         detail: String,
     },
-    MountChanged {
-        vdev: String,
-        mounts: Vec<VdevMount>,
-    },
     WorkerRecovered {
         reattached_vdevs: usize,
+    },
+    StopPhase {
+        phase: StopPhaseKind,
+        detail: String,
+    },
+    StopFailed {
+        error: String,
     },
 }
 
@@ -618,9 +632,6 @@ pub struct ArrayStatus {
     /// Active structured pool warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<PoolWarning>,
-    /// Non-fatal config redundancy warning string (e.g. `SingleConfigCopy`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_redundancy_warning: Option<String>,
 }
 
 impl ArrayStatus {
@@ -635,10 +646,10 @@ impl ArrayStatus {
     }
 }
 
-/// Complete daemon/pool status snapshot returned by `RpcRequest::Status` and
-/// `StreamFrame::Snapshot`: embeds [`ArrayStatus`] verbatim plus worker
-/// process identity, aggregate live rates, per-member OS latency snapshots,
-/// published vdev status + mounts, and the most recent events.
+/// Complete daemon/pool status snapshot returned by `RpcRequest::Status`:
+/// embeds [`ArrayStatus`] verbatim plus worker process identity, aggregate
+/// live rates, per-member OS latency snapshots, published vdev status + mounts,
+/// and the most recent events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
     /// Daemon binary version.
@@ -651,6 +662,9 @@ pub struct StatusInfo {
     pub boot_id: u64,
     /// Seconds since this worker started.
     pub uptime_secs: u64,
+    /// Milliseconds since this worker started (for client delta rate math).
+    #[serde(default)]
+    pub uptime_ms: u64,
     /// The array-wide status document.
     pub status: ArrayStatus,
     /// Aggregate live guest vs. physical IOPS, bandwidth, intent IO, write-amp,
@@ -704,7 +718,6 @@ mod tests {
         assert!(!st.intent_degraded);
         assert!(st.intent_degraded_members.is_empty());
         assert!(st.warnings.is_empty());
-        assert_eq!(st.config_redundancy_warning, None);
         assert!(st.recent_jobs.is_empty());
         assert_eq!(st.last_job(OpKind::Verify), None);
 
@@ -712,7 +725,6 @@ mod tests {
         let serialized = serde_json::to_value(&st).unwrap();
         assert!(serialized.get("intent_degraded_members").is_none());
         assert!(serialized.get("warnings").is_none());
-        assert!(serialized.get("config_redundancy_warning").is_none());
         assert!(serialized.get("recent_jobs").is_none());
     }
 
@@ -909,7 +921,6 @@ mod tests {
             intent_degraded: false,
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
-            config_redundancy_warning: None,
         };
         assert_eq!(st.last_job(OpKind::Scrub).unwrap().duration_ms, 10);
         assert_eq!(
@@ -960,24 +971,45 @@ mod tests {
 
     #[test]
     fn event_and_warning_roundtrip() {
-        let ev = ArrayEvent {
-            seq: 7,
-            boot_id: 1734087325001,
-            timestamp_unix_ms: 1734087326000,
-            uptime_ms: 999,
-            severity: Severity::Warn,
-            kind: EventKind::MountChanged {
-                vdev: "d0".into(),
-                mounts: vec![VdevMount {
-                    mountpoint: "/mnt/my disk".into(),
-                    fstype: "xfs".into(),
-                    read_only: false,
-                    source: "/dev/disk/by-ferraid/tank/d0".into(),
-                }],
+        let events = vec![
+            ArrayEvent {
+                seq: 7,
+                boot_id: 1734087325001,
+                timestamp_unix_ms: 1734087326000,
+                uptime_ms: 999,
+                severity: Severity::Warn,
+                kind: EventKind::DiskFailed {
+                    disk: "d0".into(),
+                    reason: FailureReason::IoError,
+                    error: Some("EIO".into()),
+                },
             },
-        };
-        let raw = serde_json::to_string(&ev).unwrap();
-        assert_eq!(serde_json::from_str::<ArrayEvent>(&raw).unwrap(), ev);
+            ArrayEvent {
+                seq: 8,
+                boot_id: 1734087325001,
+                timestamp_unix_ms: 1734087326500,
+                uptime_ms: 1499,
+                severity: Severity::Info,
+                kind: EventKind::StopPhase {
+                    phase: StopPhaseKind::DrainingUblk,
+                    detail: "draining 2 vdevs".into(),
+                },
+            },
+            ArrayEvent {
+                seq: 9,
+                boot_id: 1734087325001,
+                timestamp_unix_ms: 1734087327000,
+                uptime_ms: 1999,
+                severity: Severity::Error,
+                kind: EventKind::StopFailed {
+                    error: "device busy".into(),
+                },
+            },
+        ];
+        for ev in &events {
+            let raw = serde_json::to_string(ev).unwrap();
+            assert_eq!(&serde_json::from_str::<ArrayEvent>(&raw).unwrap(), ev);
+        }
 
         let warns = vec![
             PoolWarning::SingleConfigCopy { parity_count: 2 },

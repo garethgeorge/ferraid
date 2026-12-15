@@ -372,6 +372,12 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         self.intent_degraded.set(false);
         true
     }
+
+    /// Release any opened intent log handle so its underlying device (and OS
+    /// `flock`, if any) is closed immediately once a parity disk fails.
+    pub fn drop_intent(&self) {
+        *self.intent.borrow_mut() = None;
+    }
 }
 
 impl<D: BlockDev, M: BlockDev> Deref for ParityDiskManager<D, M> {

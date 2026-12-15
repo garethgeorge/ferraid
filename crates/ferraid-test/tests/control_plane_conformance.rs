@@ -3,20 +3,21 @@
 //! `SO_PEERCRED`/`SO_PEERGROUPS` Authorization, and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
-//! The 5 root VM conformance tests are `#[ignore]` and require Linux root +
+//! The 6 root VM conformance tests are `#[ignore]` and require Linux root +
 //! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance`):
 //!
 //! 1. [`conformance_flock_exclusivity`]
 //! 2. [`conformance_mount_aware_down`]
 //! 3. [`conformance_ublk_user_recovery`]
-//! 4. [`conformance_so_peercred`]
-//! 5. [`conformance_systemd_unit`]
+//! 4. [`conformance_ublk_stale_recovery_fallback`]
+//! 5. [`conformance_so_peercred`]
+//! 6. [`conformance_systemd_unit`]
 //!
 //! Two non-root unit tests exercise the binary locator and short `run_dir`
 //! `SUN_LEN` helpers directly during ordinary `cargo test --workspace`.
 
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -33,9 +34,9 @@ use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, UblkRecoveryTable, read_runtime_meta, read_ublk_table,
 };
 use ferraid_proto::rpc::{
-    PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, StreamFrame, WireRequest,
-    WireResponse,
+    PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, WireRequest, WireResponse,
 };
+use ferraid_proto::status::{ArrayEvent, EventKind};
 use ferraid_test::array_rig::create_sized_file;
 use ferraid_test::fs::{self as test_fs, FsType};
 use ferraid_test::workload::{self, WorkloadConfig};
@@ -575,27 +576,6 @@ fn uds_rpc_sync(sock: &Path, req: RpcRequest) -> Result<WireResponse> {
     Ok(resp)
 }
 
-fn uds_subscribe_first_frame_sync(sock: &Path) -> Result<StreamFrame> {
-    let mut stream =
-        UnixStream::connect(sock).with_context(|| format!("connect UDS {}", sock.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-
-    let mut payload = serde_json::to_vec(&WireRequest::new(RpcRequest::Subscribe {
-        since_event_seq: None,
-        metrics_interval_ms: Some(500),
-        status_interval_ms: Some(5000),
-    }))?;
-    payload.push(b'\n');
-    stream.write_all(&payload)?;
-    stream.flush()?;
-
-    let mut line = String::new();
-    let n = BufReader::new(&mut stream).read_line(&mut line)?;
-    ensure!(n > 0, "UDS closed before first StreamFrame");
-    serde_json::from_str(line.trim_end()).with_context(|| format!("parse StreamFrame: {line}"))
-}
-
 // ---- System Group Helper ---------------------------------------------------
 
 fn ensure_system_group(name: &str) -> Result<u32> {
@@ -711,7 +691,7 @@ fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
 }
 
 // ============================================================================
-// Root VM Conformance Tests (5 `#[ignore]` tests)
+// Root VM Conformance Tests (6 `#[ignore]` tests)
 // ============================================================================
 
 /// Live pool rejects duplicate worker, offline disk action, and an alternate
@@ -1015,6 +995,233 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     Ok(())
 }
 
+/// Ensures any quiesced ublk devices recorded in a captured table are deleted on
+/// early failure even if a restarted worker fails before `attach_or_recover_vdevs`
+/// and removes `meta.json` (which `Doc2PoolFixture::Drop` relies on via `scan_runtime_pools`).
+struct QuiescedVdevsGuard {
+    table: Option<UblkRecoveryTable>,
+}
+
+impl QuiescedVdevsGuard {
+    fn disarm(&mut self) {
+        self.table = None;
+    }
+}
+
+impl Drop for QuiescedVdevsGuard {
+    fn drop(&mut self) {
+        if let Some(ref table) = self.table {
+            let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(table);
+        }
+    }
+}
+
+fn assert_config_mirror_degraded_event(sock: &Path, required_substrings: &[&str]) -> Result<()> {
+    let events: Vec<ArrayEvent> = match uds_rpc_sync(
+        sock,
+        RpcRequest::Events {
+            since_seq: None,
+            limit: None,
+            wait_ms: None,
+        },
+    )?
+    .resp
+    {
+        RpcResponse::Events { events, .. } => events,
+        other => bail!("unexpected Events response: {other:?}"),
+    };
+    let found = events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            EventKind::ConfigMirrorDegraded { detail }
+                if required_substrings.iter().all(|s| detail.contains(s))
+        )
+    });
+    ensure!(
+        found,
+        "expected ConfigMirrorDegraded event containing {required_substrings:?}, got events: {events:?}"
+    );
+    Ok(())
+}
+
+fn verify_vdev_symlinks_rw(pool_name: &str, members: &[&str], salt: u8) -> Result<()> {
+    const PROBE_OFFSET: u64 = 1 << 20;
+    const PROBE_LEN: usize = 4096;
+
+    for (idx, member) in members.iter().enumerate() {
+        let symlink = PathBuf::from(format!("/dev/disk/by-ferraid/{pool_name}/{member}"));
+        ensure!(
+            symlink.exists(),
+            "expected stable symlink {} to exist",
+            symlink.display()
+        );
+
+        let payload: Vec<u8> = (0..PROBE_LEN)
+            .map(|i| (i as u8) ^ salt ^ (idx as u8).wrapping_mul(0x3D))
+            .collect();
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(&symlink)
+                .with_context(|| format!("open {} for probe write", symlink.display()))?;
+            f.seek(SeekFrom::Start(PROBE_OFFSET))?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+        }
+
+        run_cmd_ok(Command::new("blockdev").arg("--flushbufs").arg(&symlink))?;
+
+        let mut got = vec![0u8; PROBE_LEN];
+        {
+            let mut f = fs::File::open(&symlink)
+                .with_context(|| format!("open {} for probe read", symlink.display()))?;
+            f.seek(SeekFrom::Start(PROBE_OFFSET))?;
+            f.read_exact(&mut got)?;
+        }
+        ensure!(
+            got == payload,
+            "vdev probe read-back mismatch on {}",
+            symlink.display()
+        );
+    }
+    Ok(())
+}
+
+fn stop_pool_cleanly(fx: &Doc2PoolFixture, worker: &mut ChildGuard) -> Result<()> {
+    run_cmd_ok(
+        fx.cmd()
+            .args(["down", &fx.pool_name, "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    let status = worker.wait_exit(Duration::from_secs(30))?;
+    ensure!(
+        status.success(),
+        "worker '{}' exited with {status}",
+        worker.label
+    );
+    Ok(())
+}
+
+/// Stale/partial and corrupt `ublk.json` fallback in `UBLK_F_USER_RECOVERY`:
+/// deleting one quiesced vdev out-of-band forces cleanup of the remaining
+/// orphaned quiesced vdev + stale `ublk.json` + `ConfigMirrorDegraded` event
+/// before falling back to fresh vdevs; corrupt `ublk.json` syntax similarly
+/// emits `ConfigMirrorDegraded` and falls back to working fresh vdevs.
+#[test]
+#[ignore]
+fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
+    let fx = Doc2PoolFixture::create("ublkstale", 2, 1, SMALL_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+
+    // 1. Initial serve: wait ready and confirm `ublk.json` records 2 data vdevs.
+    let mut worker1 = fx.spawn_serve()?;
+    let st1 = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    ensure!(
+        st1.vdevs.len() == 2,
+        "expected 2 vdevs on initial serve, got {}",
+        st1.vdevs.len()
+    );
+
+    let ublk_path = fx.pool_run_dir(&guid).join("ublk.json");
+    let tbl: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
+    ensure!(
+        tbl.devices.len() == 2,
+        "expected 2 devices in ublk.json, got {}",
+        tbl.devices.len()
+    );
+
+    // 2. Kill worker1 with SIGKILL so both kernel ublk devices enter `UBLK_S_DEV_QUIESCED`.
+    let mut orphaned_guard = QuiescedVdevsGuard {
+        table: Some(tbl.clone()),
+    };
+    worker1.kill_sigkill_and_wait()?;
+
+    // 3. Delete ONLY the second quiesced vdev (`devices[1]`), leaving `devices[0]`
+    //    quiesced while `ublk.json` on disk still lists both `[devices[0], devices[1]]`.
+    let partial_delete_tbl = UblkRecoveryTable {
+        schema_version: tbl.schema_version,
+        pool_guid: tbl.pool_guid.clone(),
+        recovery_reissue: tbl.recovery_reissue,
+        devices: vec![tbl.devices[1].clone()],
+    };
+    let deleted =
+        ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&partial_delete_tbl);
+    ensure!(
+        deleted == 1,
+        "expected force_delete_quiesced_vdevs to delete 1 quiesced vdev (dev_id={}), got {deleted}",
+        tbl.devices[1].dev_id
+    );
+    ensure!(
+        ublk_path.exists(),
+        "expected stale ublk.json to remain on disk at {}",
+        ublk_path.display()
+    );
+
+    // 4. Restart `ferraid serve` (`worker2`): `probe_quiesced_vdev` fails on the
+    //    missing `devices[1]`, triggering `stale_table_to_clean`, deleting orphaned
+    //    `devices[0]`, removing stale `ublk.json`, emitting `ConfigMirrorDegraded`,
+    //    and falling back to fresh vdevs.
+    let mut worker2 = fx.spawn_serve()?;
+    let st2 = fx.wait_ready(&guid, Duration::from_secs(60))?;
+    orphaned_guard.disarm();
+    ensure!(
+        st2.pid != st1.pid && st2.boot_id != st1.boot_id,
+        "restarted worker2 must have a new pid and boot_id"
+    );
+    ensure!(
+        st2.vdevs.len() == 2,
+        "expected 2 fresh vdevs after stale ublk.json fallback, got {}",
+        st2.vdevs.len()
+    );
+
+    // 5. Verify `ConfigMirrorDegraded` mentions `"stale/partial ublk.json"` and
+    //    cleaned 1 orphaned device, verify refreshed `ublk.json` and `d0`/`d1`,
+    //    and shut down cleanly with `ferraid down`.
+    assert_config_mirror_degraded_event(
+        &fx.pool_sock(&guid),
+        &["stale/partial ublk.json", "cleaned 1 orphaned device(s)"],
+    )?;
+    let tbl2: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected refreshed ublk.json at {}", ublk_path.display()))?;
+    ensure!(
+        tbl2.devices.len() == 2,
+        "expected 2 devices in refreshed ublk.json, got {}",
+        tbl2.devices.len()
+    );
+    verify_vdev_symlinks_rw(&fx.pool_name, &["d0", "d1"], 0x31)?;
+    stop_pool_cleanly(&fx, &mut worker2)?;
+    ensure!(
+        !ublk_path.exists(),
+        "clean ferraid down should remove {}",
+        ublk_path.display()
+    );
+
+    // 6. Write corrupt `ublk.json` syntax while stopped, restart `ferraid serve`
+    //    (`worker3`), assert `ConfigMirrorDegraded` mentions `"corrupt ublk.json"`,
+    //    verify `d0` & `d1` work, and shut down cleanly with `ferraid down`.
+    if let Some(parent) = ublk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&ublk_path, b"{corrupt-json")?;
+
+    let mut worker3 = fx.spawn_serve()?;
+    let st3 = fx.wait_ready(&guid, Duration::from_secs(60))?;
+    ensure!(
+        st3.pid != st2.pid && st3.boot_id != st2.boot_id,
+        "restarted worker3 must have a new pid and boot_id"
+    );
+    ensure!(
+        st3.vdevs.len() == 2,
+        "expected 2 fresh vdevs after corrupt ublk.json fallback, got {}",
+        st3.vdevs.len()
+    );
+    assert_config_mirror_degraded_event(&fx.pool_sock(&guid), &["corrupt ublk.json"])?;
+    verify_vdev_symlinks_rw(&fx.pool_name, &["d0", "d1"], 0x62)?;
+    stop_pool_cleanly(&fx, &mut worker3)?;
+    Ok(())
+}
+
 /// Internal subprocess entrypoint for [`conformance_so_peercred`]; runs as a
 /// dropped-privilege UID/GID set via `pre_exec` so kernel `SO_PEERCRED` +
 /// `SO_PEERGROUPS` are exercised end-to-end with zero external tools.
@@ -1029,17 +1236,25 @@ fn doc2_peercred_probe_helper() -> Result<()> {
 
     match mode.as_str() {
         "observer" => {
-            // Observer persona (`ferraid-mon`): Status & Subscribe succeed.
+            // Observer persona (`ferraid-mon`): Status & Events succeed.
             let st = uds_rpc_sync(&sock, RpcRequest::Status)?;
             ensure!(
                 matches!(st.resp, RpcResponse::Status(_)),
                 "observer Status failed: {:?}",
                 st.resp
             );
-            let frame = uds_subscribe_first_frame_sync(&sock)?;
+            let ev = uds_rpc_sync(
+                &sock,
+                RpcRequest::Events {
+                    since_seq: None,
+                    limit: Some(10),
+                    wait_ms: None,
+                },
+            )?;
             ensure!(
-                matches!(frame, StreamFrame::Snapshot(_)),
-                "observer Subscribe did not yield Snapshot: {frame:?}"
+                matches!(ev.resp, RpcResponse::Events { .. }),
+                "observer Events failed: {:?}",
+                ev.resp
             );
 
             // Mutating RPCs MUST return PermissionDenied for Observer peers.
