@@ -44,7 +44,8 @@ use ferraid_core::meta_region::{Anchor, MetaGeometry, probe_anchor};
 
 use crate::disk::device::{
     DEFAULT_PARTTYPEUUID_DIR, DEFAULT_PARTUUID_DIR, DEFAULT_SCAN_DIR, DeviceKey, device_key_for,
-    lookup_kernel_partition_table, open_locked_ro, open_locked_rw, resolve_parent_dev_num,
+    enumerate_child_partitions, lookup_kernel_partition_table, open_locked_ro, open_locked_rw,
+    resolve_parent_dev_num,
 };
 use crate::disk::gpt::{
     FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID, parse_gpt_guid,
@@ -509,6 +510,61 @@ fn walk_udev_dirs(
     Ok(accs)
 }
 
+fn expand_explicit_input_paths_with<M, P, C>(
+    devices: &[PathBuf],
+    mut inspect_meta: M,
+    mut parent_of: P,
+    mut child_parts: C,
+) -> Vec<PathBuf>
+where
+    M: FnMut(&Path) -> Option<(DeviceKey, (u32, u32), bool)>,
+    P: FnMut(u32, u32) -> Option<(u32, u32)>,
+    C: FnMut(u32, u32) -> Vec<PathBuf>,
+{
+    let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut input_paths: Vec<PathBuf> = Vec::new();
+    let mut push_dedup = |path: PathBuf| -> Option<((u32, u32), bool)> {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let md_info = inspect_meta(&canon);
+        let is_new = match md_info {
+            Some((key, _, _)) => seen_keys.insert(key),
+            None => seen_canon.insert(canon),
+        };
+        if is_new {
+            input_paths.push(path);
+        }
+        md_info.map(|(_, dev_num, is_block)| (dev_num, is_block))
+    };
+
+    for path in devices {
+        if let Some((dev_num, true)) = push_dedup(path.clone())
+            && parent_of(dev_num.0, dev_num.1).is_none()
+        {
+            for child in child_parts(dev_num.0, dev_num.1) {
+                let _ = push_dedup(child);
+            }
+        }
+    }
+    input_paths
+}
+
+/// Deduplicate explicit device arguments and expand any whole block device to
+/// include its kernel child partitions so explicit `--device /dev/loopX` opens
+/// and `flock`s the exact same partition nodes as udev auto-scan.
+fn expand_explicit_input_paths(devices: &[PathBuf]) -> Vec<PathBuf> {
+    expand_explicit_input_paths_with(
+        devices,
+        |canon| {
+            std::fs::metadata(canon)
+                .ok()
+                .and_then(|md| device_key_for(&md))
+        },
+        resolve_parent_dev_num,
+        enumerate_child_partitions,
+    )
+}
+
 fn inspect_paths_core(
     devices: &[PathBuf],
     pre_udev: Option<BTreeMap<DeviceKey, CandidateAcc>>,
@@ -543,10 +599,9 @@ fn inspect_paths_core(
         }
     };
 
-    let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
-    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut input_paths: Vec<PathBuf> = Vec::new();
-    if from_pre_udev || auto_scanned {
+    let input_paths: Vec<PathBuf> = if from_pre_udev || auto_scanned {
+        let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
+        let mut paths = Vec::new();
         for acc in udev_map.values() {
             let key = std::fs::metadata(&acc.path)
                 .ok()
@@ -554,24 +609,13 @@ fn inspect_paths_core(
                 .map(|(k, _, _)| k)
                 .unwrap_or(DeviceKey::File(0, 0));
             if seen_keys.insert(key) {
-                input_paths.push(acc.path.clone());
+                paths.push(acc.path.clone());
             }
         }
+        paths
     } else {
-        for path in devices {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            let is_new = match std::fs::metadata(&canon)
-                .ok()
-                .and_then(|md| device_key_for(&md))
-            {
-                Some((key, _, _)) => seen_keys.insert(key),
-                None => seen_canon.insert(canon),
-            };
-            if is_new {
-                input_paths.push(path.clone());
-            }
-        }
-    }
+        expand_explicit_input_paths(devices)
+    };
 
     // Collect real block parent_dev_nums whose kernel partition nodes are
     // already present in input so we never synthesize duplicate virtual GPT
@@ -3761,5 +3805,46 @@ mod tests {
         assert_eq!(asm.data.len(), 1);
         assert_eq!(asm.data[0].payload_offset, 1 << 20);
         assert_eq!(asm.data[0].payload_len, orig_p1_len);
+    }
+
+    #[test]
+    fn expand_explicit_input_paths_expands_whole_block_children_and_dedups() {
+        let dev0 = PathBuf::from("/dev/loop0");
+        let dev0_alias = PathBuf::from("/dev/disk/by-id/loop0");
+        let dev0p1 = PathBuf::from("/dev/loop0p1");
+        let dev0p2 = PathBuf::from("/dev/loop0p2");
+        let dm0 = PathBuf::from("/dev/dm-0");
+        let img = PathBuf::from("/tmp/disk.img");
+
+        let expanded = expand_explicit_input_paths_with(
+            &[
+                dev0.clone(),
+                dev0p2.clone(),
+                dev0_alias,
+                dm0.clone(),
+                img.clone(),
+            ],
+            |p| match p.to_str() {
+                Some("/dev/loop0") | Some("/dev/disk/by-id/loop0") => {
+                    Some((DeviceKey::Block(7, 0), (7, 0), true))
+                }
+                Some("/dev/loop0p1") => Some((DeviceKey::Block(259, 0), (259, 0), true)),
+                Some("/dev/loop0p2") => Some((DeviceKey::Block(259, 1), (259, 1), true)),
+                Some("/dev/dm-0") => Some((DeviceKey::Block(253, 0), (253, 0), true)),
+                Some("/tmp/disk.img") => Some((DeviceKey::File(1, 42), (1, 42), false)),
+                _ => None,
+            },
+            |maj, min| match (maj, min) {
+                (259, 0) | (259, 1) => Some((7, 0)),
+                _ => None,
+            },
+            |maj, min| match (maj, min) {
+                (7, 0) => vec![dev0p1.clone(), dev0p2.clone()],
+                (253, 0) => Vec::new(),
+                _ => panic!("unexpected child_parts lookup for ({maj}, {min})"),
+            },
+        );
+
+        assert_eq!(expanded, vec![dev0, dev0p1, dev0p2, dm0, img]);
     }
 }

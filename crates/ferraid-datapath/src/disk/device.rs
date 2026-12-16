@@ -350,6 +350,9 @@ pub fn open_locked_rw(path: &Path) -> Result<File> {
         }
     })?;
     flock_exclusive_fd(&file, path)?;
+    if is_block {
+        probe_child_partition_flocks(path)?;
+    }
     Ok(file)
 }
 
@@ -362,7 +365,40 @@ pub fn open_locked_ro(path: &Path) -> Result<File> {
         .open(path)
         .with_context(|| format!("open {} read-only", path.display()))?;
     flock_exclusive_fd(&file, path)?;
+    probe_child_partition_flocks(path)?;
     Ok(file)
+}
+
+fn check_flocks_on_paths(paths: &[PathBuf]) -> Result<()> {
+    for child in paths {
+        let child_file = match OpenOptions::new().read(true).open(child) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("open child partition {} to probe flock", child.display())
+                });
+            }
+        };
+        flock_exclusive_fd(&child_file, child)?;
+    }
+    Ok(())
+}
+
+/// When `path` is a whole block device, verify none of its kernel child
+/// partitions currently hold an exclusive `flock` from another `ferraid`
+/// process (probing briefly with read-only handles and dropping immediately so
+/// later `BLKRRPART`/wipe operations are unblocked).
+pub fn probe_child_partition_flocks(path: &Path) -> Result<()> {
+    let Ok(md) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if !md.file_type().is_block_device() {
+        return Ok(());
+    }
+    let (maj, min) = rdev_major_minor(md.rdev());
+    let children = enumerate_child_partitions(maj, min);
+    check_flocks_on_paths(&children)
 }
 
 #[cfg(test)]
@@ -378,5 +414,25 @@ mod tests {
         assert_eq!(parse_sysfs_dev_num("8:"), None);
         assert_eq!(parse_sysfs_dev_num(":0"), None);
         assert_eq!(parse_sysfs_dev_num("+8:0"), None);
+    }
+
+    #[test]
+    fn check_flocks_on_paths_detects_held_child_lock_and_skips_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("part1");
+        let p2 = dir.path().join("part2");
+        let missing = dir.path().join("gone");
+        fs::write(&p1, b"").unwrap();
+        fs::write(&p2, b"").unwrap();
+
+        check_flocks_on_paths(&[missing.clone(), p1.clone(), p2.clone()]).unwrap();
+
+        let held = open_locked_ro(&p2).unwrap();
+        let err = check_flocks_on_paths(&[missing, p1, p2]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("locked by another running ferraid process"),
+            "unexpected error: {err:#}"
+        );
+        drop(held);
     }
 }

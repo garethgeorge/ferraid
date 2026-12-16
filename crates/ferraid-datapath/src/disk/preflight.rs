@@ -848,6 +848,7 @@ pub fn preflight_check_target(
 
     try_flock_exclusive(&file, path)?;
     if is_block_device {
+        crate::disk::device::probe_child_partition_flocks(path)?;
         probe_block_o_excl(path)?;
     }
 
