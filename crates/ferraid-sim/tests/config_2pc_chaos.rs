@@ -30,9 +30,10 @@ use ferraid_core::format::config_page::{
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MAX_LINEAGE_ENTRIES,
-    MemberMeta, MemberRole, MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -58,6 +59,14 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 fn doc_with_placement(
     seed: u64,
     n_data: usize,
@@ -67,39 +76,25 @@ fn doc_with_placement(
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         let has_config = matches!(placement, ConfigPlacement::All);
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xD0, i as u8, seed),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: USABLE_LEN,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config,
-            meta_part_uuid: if has_config {
-                make_guid(0xF0, i as u8, seed)
-            } else {
-                Guid::ZERO
-            },
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            make_part_uuid(0xD0, i as u8, seed),
+            DataSlot::new(i as u8).expect("valid data slot"),
+            MemberState::Ok,
+            USABLE_LEN,
+            has_config.then(|| make_part_uuid(0xF0, i as u8, seed)),
+        ));
     }
     for j in 0..n_parity {
         let has_config = matches!(placement, ConfigPlacement::All | ConfigPlacement::Parity);
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xE0, j as u8, seed),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: USABLE_LEN,
-            slot: j as u8,
-            parity_epoch: 0,
-            has_config,
-            meta_part_uuid: if has_config {
-                make_guid(0xF1, j as u8, seed)
-            } else {
-                Guid::ZERO
-            },
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_parity(
+            make_part_uuid(0xE0, j as u8, seed),
+            ParityKind::try_from(j as u8).expect("valid parity kind"),
+            MemberState::Ok,
+            USABLE_LEN,
+            0,
+            has_config.then(|| make_part_uuid(0xF1, j as u8, seed)),
+            None,
+        ));
     }
     let prefix = match placement {
         ConfigPlacement::All => "all",
@@ -108,10 +103,12 @@ fn doc_with_placement(
     };
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        array_guid: make_guid(0xAA ^ (placement as u8), 0, seed),
-        array_name: format!("{prefix}-{seed}"),
+        array_guid: make_pool_guid(0xAA ^ (placement as u8), 0, seed),
+        array_name: PoolName::new(format!("{prefix}-{seed}")).expect("valid pool name"),
         granule_size: GRANULE,
         region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         config_placement: placement,
         members,
         lineage: vec![],
@@ -175,7 +172,7 @@ fn assemble_host(
     ex: &mut SimExecutor,
     disks: &[SimDev],
     host: &SimDev,
-    expect_guid: Guid,
+    expect_guid: PoolGuid,
 ) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
     let replicas = disk_and_host(disks, host);
     drive(ex, async move {
@@ -187,7 +184,7 @@ fn read_agree_host(
     ex: &mut SimExecutor,
     disks: &[SimDev],
     host: &SimDev,
-    expect_guid: Guid,
+    expect_guid: PoolGuid,
 ) -> Result<ConfigMirror<SimDev>, ConfigStoreError> {
     let replicas = disk_and_host(disks, host);
     drive(ex, async move {
@@ -198,7 +195,7 @@ fn read_agree_host(
 fn read_agree_disks(
     ex: &mut SimExecutor,
     disks: &[SimDev],
-    expect_guid: Guid,
+    expect_guid: PoolGuid,
 ) -> Result<ConfigMirror<SimDev>, ConfigStoreError> {
     let replicas = disk_only(disks);
     drive(ex, async move {
@@ -229,7 +226,9 @@ fn matrix_row_01_clean_steady_state() {
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
     let s2 = drive(&mut ex, async move {
-        m_ref.update(|m| m.array_name = "steady-v2".into()).await
+        m_ref
+            .update(|m| m.array_name = PoolName::new("steady-v2").expect("valid pool name"))
+            .await
     })
     .expect("update");
     assert_eq!(s2, 2);
@@ -280,7 +279,9 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
     let res = drive(&mut ex, async move {
-        m_ref.update(|m| m.array_name = "aborted-p1".into()).await
+        m_ref
+            .update(|m| m.array_name = PoolName::new("aborted-p1").expect("valid pool name"))
+            .await
     });
     assert!(res.is_err(), "Phase 1 must fail when host write fails");
     drop(m_rc);
@@ -355,7 +356,9 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
     let m_ref = m_rc.clone();
     let next_s = drive(&mut ex, async move {
         m_ref
-            .update(|m| m.array_name = "clean-after-discard".into())
+            .update(|m| {
+                m.array_name = PoolName::new("clean-after-discard").expect("valid pool name")
+            })
             .await
     })
     .expect("follow-up update");
@@ -386,7 +389,9 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
-            m_ref.update(|m| m.array_name = "branch-A".into()).await
+            m_ref
+                .update(|m| m.array_name = PoolName::new("branch-A").expect("valid pool name"))
+                .await
         })
         .is_err()
     );
@@ -414,7 +419,9 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
     let s_rc = Rc::new(surv);
     let s_ref = s_rc.clone();
     let s2 = drive(&mut ex, async move {
-        s_ref.update(|m| m.array_name = "branch-B".into()).await
+        s_ref
+            .update(|m| m.array_name = PoolName::new("branch-B").expect("valid pool name"))
+            .await
     })
     .expect("survivors commit branch-B at seqno 2");
     assert_eq!(s2, 2);
@@ -473,7 +480,9 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
     assert!(
         drive(&mut ex, async move {
             m_ref
-                .update(|m| m.array_name = "phase2-partial".into())
+                .update(|m| {
+                    m.array_name = PoolName::new("phase2-partial").expect("valid pool name")
+                })
                 .await
         })
         .is_err()
@@ -574,7 +583,9 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
-            m_ref.update(|m| m.array_name = "p2-vanish".into()).await
+            m_ref
+                .update(|m| m.array_name = PoolName::new("p2-vanish").expect("valid pool name"))
+                .await
         })
         .is_err()
     );
@@ -637,7 +648,9 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
     assert!(
         drive(&mut ex, async move {
             m_ref
-                .update(|m| m.array_name = "p1-vanish-roll".into())
+                .update(|m| {
+                    m.array_name = PoolName::new("p1-vanish-roll").expect("valid pool name")
+                })
                 .await
         })
         .is_err()
@@ -684,7 +697,9 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
     drive(&mut ex, async move {
-        m_ref.update(|m| m.array_name = "v2".into()).await
+        m_ref
+            .update(|m| m.array_name = PoolName::new("v2").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drop(m_rc);
@@ -715,7 +730,9 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     for v in 3..=5u64 {
         let m_ref = m_rc.clone();
         drive(&mut ex, async move {
-            m_ref.update(|m| m.array_name = format!("v{v}")).await
+            m_ref
+                .update(|m| m.array_name = PoolName::new(format!("v{v}")).expect("valid pool name"))
+                .await
         })
         .unwrap();
     }
@@ -765,7 +782,9 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     let m_rc = Rc::new(mirror);
     let m_ref = m_rc.clone();
     drive(&mut ex, async move {
-        m_ref.update(|m| m.array_name = "disk-truth".into()).await
+        m_ref
+            .update(|m| m.array_name = PoolName::new("disk-truth").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drop(m_rc);
@@ -777,7 +796,9 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     let h_rc = Rc::new(host_only_mirror);
     let h_ref = h_rc.clone();
     drive(&mut ex, async move {
-        h_ref.update(|m| m.array_name = "host-edit".into()).await
+        h_ref
+            .update(|m| m.array_name = PoolName::new("host-edit").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drop(h_rc);
@@ -832,11 +853,13 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
     let r0 = m0_rc.clone();
     let r1 = m1_rc.clone();
     drive(&mut ex, async move {
-        r0.update(|m| m.array_name = "split-A".into()).await
+        r0.update(|m| m.array_name = PoolName::new("split-A").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drive(&mut ex, async move {
-        r1.update(|m| m.array_name = "split-B".into()).await
+        r1.update(|m| m.array_name = PoolName::new("split-B").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drop(m0_rc);
@@ -890,17 +913,20 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         // p0 commits 2_A; p1 commits 2_B -> 3_B.
         let r = ma.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "2A".into()).await
+            r.update(|m| m.array_name = PoolName::new("2A").expect("valid pool name"))
+                .await
         })
         .unwrap();
         let r = mb.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "2B".into()).await
+            r.update(|m| m.array_name = PoolName::new("2B").expect("valid pool name"))
+                .await
         })
         .unwrap();
         let r = mb.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "3B".into()).await
+            r.update(|m| m.array_name = PoolName::new("3B").expect("valid pool name"))
+                .await
         })
         .unwrap();
 
@@ -921,17 +947,20 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         // Multi-step fork: p0 advances to 3A, p1 advances to 4B -> 5B.
         let r = ma.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "3A".into()).await
+            r.update(|m| m.array_name = PoolName::new("3A").expect("valid pool name"))
+                .await
         })
         .unwrap();
         let r = mb.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "4B".into()).await
+            r.update(|m| m.array_name = PoolName::new("4B").expect("valid pool name"))
+                .await
         })
         .unwrap();
         let r = mb.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "5B".into()).await
+            r.update(|m| m.array_name = PoolName::new("5B").expect("valid pool name"))
+                .await
         })
         .unwrap();
         drop(ma);
@@ -967,7 +996,8 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         let md = Rc::new(read_agree_disks(&mut ex, &p_devs, array_guid).unwrap());
         let r = md.clone();
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "2M".into()).await
+            r.update(|m| m.array_name = PoolName::new("2M").expect("valid pool name"))
+                .await
         })
         .unwrap();
 
@@ -977,7 +1007,8 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         for name in ["2H", "3H"] {
             let r = mh.clone();
             drive(&mut ex, async move {
-                r.update(|m| m.array_name = name.into()).await
+                r.update(|m| m.array_name = PoolName::new(name).expect("valid pool name"))
+                    .await
             })
             .unwrap();
         }
@@ -1002,7 +1033,8 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         for name in ["3M", "4M"] {
             let r = md.clone();
             drive(&mut ex, async move {
-                r.update(|m| m.array_name = name.into()).await
+                r.update(|m| m.array_name = PoolName::new(name).expect("valid pool name"))
+                    .await
             })
             .unwrap();
         }
@@ -1038,7 +1070,10 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         for k in 2..=12u64 {
             let r = m_rc.clone();
             drive(&mut ex, async move {
-                r.update(|doc| doc.array_name = format!("seq-{k}")).await
+                r.update(|doc| {
+                    doc.array_name = PoolName::new(format!("seq-{k}")).expect("valid pool name")
+                })
+                .await
             })
             .unwrap();
         }
@@ -1077,7 +1112,8 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
     let m_rc = Rc::new(mirror);
     let r = m_rc.clone();
     drive(&mut ex, async move {
-        r.update(|m| m.array_name = "p1-live-v2".into()).await
+        r.update(|m| m.array_name = PoolName::new("p1-live-v2").expect("valid pool name"))
+            .await
     })
     .unwrap();
 
@@ -1097,7 +1133,8 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
     let r = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
-            r.update(|m| m.array_name = "p1-phase2-vanish".into()).await
+            r.update(|m| m.array_name = PoolName::new("p1-phase2-vanish").expect("valid pool name"))
+                .await
         })
         .is_err()
     );
@@ -1162,7 +1199,8 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
         let array_guid = init_meta.array_guid;
 
         let mut next_meta = init_meta.clone();
-        next_meta.array_name = format!("sweep-p{n_parity}-next-v2");
+        next_meta.array_name =
+            PoolName::new(format!("sweep-p{n_parity}-next-v2")).expect("valid pool name");
 
         // Measure total executor steps for one full 2PC update.
         let total_steps = {
@@ -1309,8 +1347,11 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let s_rc = Rc::new(surv);
             let sr = s_rc.clone();
             let post_seq = drive(&mut ex, async move {
-                sr.update(|m| m.array_name = format!("survivor-edit-cut-{cut}"))
-                    .await
+                sr.update(|m| {
+                    m.array_name =
+                        PoolName::new(format!("survivor-edit-cut-{cut}")).expect("valid pool name")
+                })
+                .await
             })
             .unwrap_or_else(|e| {
                 panic!("P={n_parity} vanish cut={cut}: survivor commit failed: {e}")
@@ -1352,7 +1393,8 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
     let m_rc = Rc::new(mirror);
     let r = m_rc.clone();
     drive(&mut ex, async move {
-        r.update(|m| m.array_name = "v2-truth".into()).await
+        r.update(|m| m.array_name = PoolName::new("v2-truth").expect("valid pool name"))
+            .await
     })
     .unwrap();
     drop(m_rc);
@@ -1524,7 +1566,10 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         for k in 2..=11u64 {
             let r = mirror.clone();
             let s = drive(&mut ex, async move {
-                r.update(|doc| doc.array_name = format!("all-v{k}")).await
+                r.update(|doc| {
+                    doc.array_name = PoolName::new(format!("all-v{k}")).expect("valid pool name")
+                })
+                .await
             })
             .unwrap();
             assert_eq!(s, k);
@@ -1533,7 +1578,11 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         {
             let r = mirror.clone();
             ex.spawn(async move {
-                let _ = r.update(|doc| doc.array_name = "all-crash-12".into()).await;
+                let _ = r
+                    .update(|doc| {
+                        doc.array_name = PoolName::new("all-crash-12").expect("valid pool name")
+                    })
+                    .await;
             });
         }
         for _ in 0..7 {
@@ -1614,7 +1663,10 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         for k in 2..=6u64 {
             let r = mirror.clone();
             drive(&mut ex, async move {
-                r.update(|doc| doc.array_name = format!("par-v{k}")).await
+                r.update(|doc| {
+                    doc.array_name = PoolName::new(format!("par-v{k}")).expect("valid pool name")
+                })
+                .await
             })
             .unwrap();
         }
@@ -1669,7 +1721,10 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         for k in 2..=11u64 {
             let r = mirror.clone();
             let s = drive(&mut ex, async move {
-                r.update(|doc| doc.array_name = format!("host-v{k}")).await
+                r.update(|doc| {
+                    doc.array_name = PoolName::new(format!("host-v{k}")).expect("valid pool name")
+                })
+                .await
             })
             .unwrap();
             assert_eq!(s, k);
@@ -1679,7 +1734,9 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
             let r = mirror.clone();
             ex.spawn(async move {
                 let _ = r
-                    .update(|doc| doc.array_name = "host-crash-12".into())
+                    .update(|doc| {
+                        doc.array_name = PoolName::new("host-crash-12").expect("valid pool name")
+                    })
                     .await;
             });
         }
@@ -1810,8 +1867,10 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     let m_rc = Rc::new(mirror);
     let r = m_rc.clone();
     let res = drive(&mut ex, async move {
-        r.update_reporting_failed(|m| m.array_name = "p2-partial-v2".into())
-            .await
+        r.update_reporting_failed(|m| {
+            m.array_name = PoolName::new("p2-partial-v2").expect("valid pool name")
+        })
+        .await
     });
     let mut mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
     match res {
@@ -1988,8 +2047,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
-            r.update_reporting_failed(|m| m.array_name = "first-disk-p2-fail".into())
-                .await
+            r.update_reporting_failed(|m| {
+                m.array_name = PoolName::new("first-disk-p2-fail").expect("valid pool name")
+            })
+            .await
         });
         let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
         assert!(matches!(
@@ -2063,8 +2124,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
-            r.update_reporting_failed(|m| m.array_name = "flush-after-write".into())
-                .await
+            r.update_reporting_failed(|m| {
+                m.array_name = PoolName::new("flush-after-write").expect("valid pool name")
+            })
+            .await
         });
         let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
         assert!(matches!(
@@ -2089,8 +2152,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
-            r.update(|m| m.array_name = "after-flush-fail-v3".into())
-                .await
+            r.update(|m| {
+                m.array_name = PoolName::new("after-flush-fail-v3").expect("valid pool name")
+            })
+            .await
         })
         .expect("p1 commits seqno 3");
         assert_eq!(seq3, 3);
@@ -2132,8 +2197,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
-            r.update_reporting_failed(|m| m.array_name = "host-commit-fail-v2".into())
-                .await
+            r.update_reporting_failed(|m| {
+                m.array_name = PoolName::new("host-commit-fail-v2").expect("valid pool name")
+            })
+            .await
         });
         let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
         assert!(matches!(
@@ -2214,8 +2281,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
-            r.update_reporting_failed(|m| m.array_name = "all-p2-failed".into())
-                .await
+            r.update_reporting_failed(|m| {
+                m.array_name = PoolName::new("all-p2-failed").expect("valid pool name")
+            })
+            .await
         });
         let mirror = Rc::try_unwrap(m_rc).ok().unwrap();
         assert!(matches!(
@@ -2241,8 +2310,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
-            r.update(|m| m.array_name = "clean-after-all-fail".into())
-                .await
+            r.update(|m| {
+                m.array_name = PoolName::new("clean-after-all-fail").expect("valid pool name")
+            })
+            .await
         })
         .expect("subsequent update succeeds at seqno 3");
         assert_eq!(seq3, 3);
@@ -2277,8 +2348,10 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
-            r.update_reporting_failed(|m| m.array_name = "mixed-p2-err".into())
-                .await
+            r.update_reporting_failed(|m| {
+                m.array_name = PoolName::new("mixed-p2-err").expect("valid pool name")
+            })
+            .await
         });
         let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
         match res {
@@ -2309,7 +2382,8 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let m_rc = Rc::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
-            r.update(|m| m.array_name = "after-mixed-drop".into()).await
+            r.update(|m| m.array_name = PoolName::new("after-mixed-drop").expect("valid pool name"))
+                .await
         })
         .expect("follow-up update on [p0, p2, host]");
         assert_eq!(seq3, 3);

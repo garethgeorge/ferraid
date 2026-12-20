@@ -1731,15 +1731,15 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     for m in &meta.members {
         let found = view
             .member_paths
-            .get(&m.part_uuid)
+            .get(&m.part_uuid.as_guid())
             .cloned()
             .unwrap_or_else(|| "(device not found)".to_string());
         let state_str = match m.state {
             MemberState::Ok => style.green(crate::cli::state_str(m.state)),
             MemberState::Failed => style.red(crate::cli::state_str(m.state)),
         };
-        let epoch_tag = if m.role == MemberRole::Parity {
-            format!(" epoch={}", m.parity_epoch)
+        let epoch_tag = if m.role() == MemberRole::Parity {
+            format!(" epoch={}", m.parity_epoch())
         } else {
             String::new()
         };
@@ -1747,7 +1747,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
             out,
             "  {} [{}] {}{epoch_tag} guid {}  {}",
             m.label(),
-            crate::cli::role_str(m.role),
+            crate::cli::role_str(m.role()),
             state_str,
             crate::cli::guid_short(&m.part_uuid.to_hex()),
             style.dim(&found),
@@ -2104,36 +2104,33 @@ mod tests {
 
     #[test]
     fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
+        use ferraid_core::meta::{DEFAULT_IO_ALIGN, PartUuid, PoolGuid, PoolName};
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid: Guid([0xAA; 16]),
-            array_name: "nomad".into(),
+            array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
+            array_name: PoolName::new("nomad").unwrap(),
             granule_size: 4096,
             region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: Guid([1; 16]),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: Guid([11; 16]),
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: Guid([2; 16]),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 3,
-                    has_config: true,
-                    meta_part_uuid: Guid([22; 16]),
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(Guid([1; 16])).unwrap(),
+                    ferraid_core::parity::DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    Some(PartUuid::try_from(Guid([11; 16])).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(Guid([2; 16])).unwrap(),
+                    ferraid_core::parity::ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    3,
+                    Some(PartUuid::try_from(Guid([22; 16])).unwrap()),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };
@@ -2141,7 +2138,7 @@ mod tests {
         paths.insert(Guid([2; 16]), "/dev/sdb2".to_string());
 
         let text = format_offline_pool(&OfflinePoolView {
-            array_guid: meta.array_guid,
+            array_guid: meta.array_guid.as_guid(),
             meta: &meta,
             seqno: 7,
             locality: PoolLocality::Foreign,
@@ -2156,7 +2153,7 @@ mod tests {
         assert!(text.contains("parity-0 [parity] ok epoch=3"));
 
         let fancy = format_offline_pool(&OfflinePoolView {
-            array_guid: meta.array_guid,
+            array_guid: meta.array_guid.as_guid(),
             meta: &meta,
             seqno: 7,
             locality: PoolLocality::Foreign,

@@ -19,9 +19,10 @@ use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -81,9 +82,17 @@ async fn verify_vdev_against_oracle(
     Ok(())
 }
 
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 struct CanaryRig {
-    array_guid: Guid,
-    p0_guid: Guid,
+    array_guid: PoolGuid,
+    p0_guid: PartUuid,
     data_lens: Vec<u64>,
     parity_len: u64,
     region_count: u64,
@@ -104,8 +113,8 @@ impl CanaryRig {
         let data_lens = vec![disk_len; n_data];
         let parity_len = disk_len;
         let region_count = parity_len.div_ceil(REGION);
-        let array_guid = make_guid(0xAA, 0, seed);
-        let p0_guid = make_guid(0xE0, 0, seed);
+        let array_guid = make_pool_guid(0xAA, 0, seed);
+        let p0_guid = make_part_uuid(0xE0, 0, seed);
 
         let data_devs: Vec<SimDev> = (0..n_data)
             .map(|i| SimDev::with_atomic_unit(disk_len, 4096, substream(seed, &format!("d{i}"))))
@@ -123,44 +132,45 @@ impl CanaryRig {
 
         let mut members = Vec::with_capacity(n_data + 1);
         for i in 0..n_data {
-            members.push(MemberMeta {
-                part_uuid: make_guid(0xD0, i as u8, seed),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: disk_len,
-                slot: i as u8,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: make_guid(0xF0, i as u8, seed),
-                intent_part_uuid: Guid::ZERO,
-            });
+            members.push(MemberMeta::new_data(
+                make_part_uuid(0xD0, i as u8, seed),
+                DataSlot::new(i as u8).expect("valid data slot"),
+                MemberState::Ok,
+                disk_len,
+                Some(make_part_uuid(0xF0, i as u8, seed)),
+            ));
         }
-        members.push(MemberMeta {
-            part_uuid: p0_guid,
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: parity_len,
-            slot: 0,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: make_guid(0xF8, 0, seed),
-            intent_part_uuid: make_guid(0xE8, 0, seed),
-        });
+        members.push(MemberMeta::new_parity(
+            p0_guid,
+            ParityKind::P,
+            MemberState::Ok,
+            parity_len,
+            0,
+            Some(make_part_uuid(0xF8, 0, seed)),
+            Some(make_part_uuid(0xE8, 0, seed)),
+        ));
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
             array_guid,
-            array_name: format!("canary-epoch-{seed:x}"),
+            array_name: PoolName::new(format!("canary-epoch-{seed:x}")).expect("valid pool name"),
             granule_size: GRANULE,
             region_size: REGION,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members,
             lineage: vec![],
         };
         meta.validate().unwrap();
 
-        let expected0 =
-            IntentParams::new(array_guid.0, p0_guid.0, REGION, region_count).with_epoch(0);
+        let expected0 = IntentParams::new(
+            array_guid.as_guid().0,
+            p0_guid.as_guid().0,
+            REGION,
+            region_count,
+        )
+        .with_epoch(0);
         {
             let pi = p0_intent.clone();
             drive(ex, async move {
@@ -302,9 +312,14 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         .current()
         .member(rig.p0_guid)
         .unwrap()
-        .parity_epoch;
-    let expected = IntentParams::new(rig.array_guid.0, rig.p0_guid.0, REGION, rig.region_count)
-        .with_epoch(cfg_epoch);
+        .parity_epoch();
+    let expected = IntentParams::new(
+        rig.array_guid.as_guid().0,
+        rig.p0_guid.as_guid().0,
+        REGION,
+        rig.region_count,
+    )
+    .with_epoch(cfg_epoch);
 
     let pi = rig.p0_intent.clone();
     let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
@@ -396,12 +411,17 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
             .await
     })
     .unwrap();
-    let cfg_epoch = m_rc.current().member(rig.p0_guid).unwrap().parity_epoch;
+    let cfg_epoch = m_rc.current().member(rig.p0_guid).unwrap().parity_epoch();
     assert_eq!(cfg_epoch, 1, "bump_all_parity_epochs incremented to 1");
     drop(m_rc);
 
-    let expected = IntentParams::new(rig.array_guid.0, rig.p0_guid.0, REGION, rig.region_count)
-        .with_epoch(cfg_epoch);
+    let expected = IntentParams::new(
+        rig.array_guid.as_guid().0,
+        rig.p0_guid.as_guid().0,
+        REGION,
+        rig.region_count,
+    )
+    .with_epoch(cfg_epoch);
     let pi = rig.p0_intent.clone();
     let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
     assert_eq!(stale_log.params().parity_epoch(), 0);

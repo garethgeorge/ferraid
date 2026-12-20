@@ -721,7 +721,7 @@ impl ArrayHandle {
             .coord
             .status()
             .map(|s| s.array_name)
-            .unwrap_or_else(|_| self.meta.array_name.clone());
+            .unwrap_or_else(|_| self.meta.array_name.as_str().to_string());
 
         if !self.vdevs.is_empty() {
             on_phase(

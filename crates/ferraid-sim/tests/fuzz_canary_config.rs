@@ -14,9 +14,10 @@ use std::task::{Context, Poll, Waker};
 
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::{FaultAction, OpKind, SimDev, substream};
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
@@ -40,33 +41,47 @@ fn guid(byte: u8) -> Guid {
     Guid([byte; 16])
 }
 
+fn part_uuid(byte: u8) -> PartUuid {
+    PartUuid::try_new(guid(byte)).expect("non-zero part uuid")
+}
+
+fn pool_guid(byte: u8) -> PoolGuid {
+    PoolGuid::try_new(guid(byte)).expect("non-zero pool guid")
+}
+
 fn initial_meta(n_disks: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks {
         let is_parity = i + 1 == n_disks;
-        members.push(MemberMeta {
-            part_uuid: guid((i as u8) + 1),
-            role: if is_parity {
-                MemberRole::Parity
-            } else {
-                MemberRole::Data
-            },
-            state: MemberState::Ok,
-            usable_bytes: 2 << 20,
-            slot: if is_parity { 0 } else { i as u8 },
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: guid((i as u8) + 0x41),
-            intent_part_uuid: Guid::ZERO,
-        });
+        if is_parity {
+            members.push(MemberMeta::new_parity(
+                part_uuid((i as u8) + 1),
+                ParityKind::P,
+                MemberState::Ok,
+                2 << 20,
+                0,
+                Some(part_uuid((i as u8) + 0x41)),
+                None,
+            ));
+        } else {
+            members.push(MemberMeta::new_data(
+                part_uuid((i as u8) + 1),
+                DataSlot::new(i as u8).expect("valid data slot"),
+                MemberState::Ok,
+                2 << 20,
+                Some(part_uuid((i as u8) + 0x41)),
+            ));
+        }
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid: guid(0xC0),
-        array_name: "pool-0".into(),
+        array_guid: pool_guid(0xC0),
+        array_name: PoolName::new("pool-0").expect("valid pool name"),
         granule_size: GRANULE,
         region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: vec![],
     }
@@ -120,7 +135,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
             let tag = edit_id;
             edit_id += 1;
             let res = block_on(mirror.update_reporting_failed(|m| {
-                m.array_name = format!("pool-{tag}");
+                m.array_name = PoolName::new(format!("pool-{tag}")).expect("valid pool name");
             }));
 
             if let Err((
@@ -150,7 +165,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
                 let tag2 = edit_id;
                 edit_id += 1;
                 let _ = block_on(mirror.update_reporting_failed(|m| {
-                    m.array_name = format!("pool-{tag2}");
+                    m.array_name = PoolName::new(format!("pool-{tag2}")).expect("valid pool name");
                     m.members[failed_phys].state = MemberState::Failed;
                 }));
             }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use ferraid_core::config_store::DecodedConfigPage;
-use ferraid_core::meta::{ArrayMeta, Guid};
+use ferraid_core::meta::{ArrayMeta, Guid, PartUuid};
 
 use crate::disk::host_config::{
     host_config_paths_for_pool, normalized_hex_prefix, scan_host_configs_in_dirs,
@@ -163,7 +163,7 @@ pub fn select_pool(
     let mut by_guid: BTreeMap<Guid, DecodedConfigPage> = BTreeMap::new();
     let mut disk_guids: BTreeSet<Guid> = BTreeSet::new();
     let mut consider = |page: &DecodedConfigPage| {
-        let guid = page.meta.array_guid;
+        let guid = page.meta.array_guid.as_guid();
         match by_guid.get(&guid) {
             Some(prev) if (prev.seqno, prev.epoch) >= (page.seqno, page.epoch) => {}
             _ => {
@@ -175,7 +175,7 @@ pub fn select_pool(
     for disk in &disks {
         for cfg in &disk.config_slices {
             if let Some(ref d) = cfg.decoded {
-                disk_guids.insert(d.meta.array_guid);
+                disk_guids.insert(d.meta.array_guid.as_guid());
                 consider(d);
             }
         }
@@ -189,7 +189,10 @@ pub fn select_pool(
         for disk in &disks {
             for cfg in &disk.config_slices {
                 if let Some(ref d) = cfg.decoded {
-                    groups.entry(d.meta.array_guid).or_default().push(&cfg.path);
+                    groups
+                        .entry(d.meta.array_guid.as_guid())
+                        .or_default()
+                        .push(&cfg.path);
                 }
             }
         }
@@ -278,14 +281,13 @@ pub fn select_pool(
     let expected_meta_uuids: BTreeSet<Guid> = best_meta
         .members
         .iter()
-        .filter(|m| m.has_config)
-        .map(|m| m.meta_part_uuid)
+        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
         .collect();
     let disk_config_slices: Vec<ProbedConfigSlice> = disks
         .iter()
         .flat_map(|d| d.config_slices.iter())
         .filter(|cfg| match &cfg.decoded {
-            Some(d) => d.meta.array_guid == array_guid,
+            Some(d) => d.meta.array_guid.as_guid() == array_guid,
             None => cfg
                 .part_uuid
                 .is_some_and(|pu| expected_meta_uuids.contains(&pu)),
@@ -376,8 +378,10 @@ mod tests {
     use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+        PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
     use std::fs::OpenOptions;
 
     fn guid(seed: u8) -> Guid {
@@ -392,33 +396,29 @@ mod tests {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid: pool_guid,
-            array_name: name.into(),
+            array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+            array_name: PoolName::new(name).unwrap(),
             granule_size: 4096,
             region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: guid(1),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: guid(2),
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: guid(3),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: guid(4),
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(guid(1)).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    Some(PartUuid::try_from(guid(2)).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(guid(3)).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    Some(PartUuid::try_from(guid(4)).unwrap()),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         }
@@ -432,15 +432,15 @@ mod tests {
         let mut parts = plan_member_gpt(
             disk_len,
             lbs,
-            m.role,
+            m.role(),
             "ferraid-member",
             &meta.array_name,
             true,
             0,
         )
         .unwrap();
-        parts[0].part_uuid = m.part_uuid.0;
-        parts[1].part_uuid = m.meta_part_uuid.0;
+        parts[0].part_uuid = *m.part_uuid.as_bytes();
+        parts[1].part_uuid = *m.meta_part_uuid.unwrap().as_bytes();
         let p2_off = parts[1].start_bytes(lbs);
         let p2_len = parts[1].len_bytes(lbs);
         let f = OpenOptions::new()

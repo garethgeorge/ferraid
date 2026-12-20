@@ -27,10 +27,10 @@ use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
-use ferraid_core::parity::{MAX_DATA_DISKS, MAX_PARITY};
+use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
 use ferraid_datapath::disk::device::{
     AccessMode, ExclusiveBacking, is_block_partition, open_exclusive_backing,
@@ -303,6 +303,9 @@ pub fn format_pool_with_options(
 
     // ---- 3. Commit member GPT layouts & collect replica handles ----
     let array_guid = generate_guid()?;
+    let pool_guid =
+        PoolGuid::try_from(array_guid).context("generated pool GUID must be non-zero")?;
+    let pool_name = PoolName::new(name).context("invalid pool name")?;
     let region_count = parity_cover.div_ceil(region_size).max(1);
 
     let mut members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
@@ -330,16 +333,32 @@ pub fn format_pool_with_options(
                     usable_bytes: fmt.usable_bytes,
                     meta_bytes,
                 });
-                members.push(MemberMeta {
-                    part_uuid: fmt.part_uuid,
-                    role,
-                    state: MemberState::Ok,
-                    usable_bytes: fmt.usable_bytes,
-                    slot: idx as u8,
-                    parity_epoch: 0,
-                    has_config: fmt.has_config,
-                    meta_part_uuid: fmt.meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
+                let part_uuid = PartUuid::try_from(fmt.part_uuid)
+                    .context("member partition GUID must be non-zero")?;
+                let meta_part_uuid = fmt
+                    .has_config
+                    .then(|| PartUuid::try_from(fmt.meta_part_uuid))
+                    .transpose()
+                    .context("member meta partition GUID must be non-zero")?;
+                members.push(match role {
+                    MemberRole::Data => MemberMeta::new_data(
+                        part_uuid,
+                        DataSlot::new(idx as u8)
+                            .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
+                        MemberState::Ok,
+                        fmt.usable_bytes,
+                        meta_part_uuid,
+                    ),
+                    MemberRole::Parity => MemberMeta::new_parity(
+                        part_uuid,
+                        ParityKind::try_from(idx as u8)
+                            .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
+                        MemberState::Ok,
+                        fmt.usable_bytes,
+                        0,
+                        meta_part_uuid,
+                        None,
+                    ),
                 });
                 if let Some(p2_slice) = fmt.p2_slice {
                     mirror_replicas.push((p2_slice, ReplicaOrigin::Disk));
@@ -355,16 +374,27 @@ pub fn format_pool_with_options(
                     usable_bytes: probed.usable_bytes,
                     meta_bytes: 0,
                 });
-                members.push(MemberMeta {
-                    part_uuid: probed.part_uuid,
-                    role,
-                    state: MemberState::Ok,
-                    usable_bytes: probed.usable_bytes,
-                    slot: idx as u8,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
+                let part_uuid = PartUuid::try_from(probed.part_uuid)
+                    .context("member partition GUID must be non-zero")?;
+                members.push(match role {
+                    MemberRole::Data => MemberMeta::new_data(
+                        part_uuid,
+                        DataSlot::new(idx as u8)
+                            .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
+                        MemberState::Ok,
+                        probed.usable_bytes,
+                        None,
+                    ),
+                    MemberRole::Parity => MemberMeta::new_parity(
+                        part_uuid,
+                        ParityKind::try_from(idx as u8)
+                            .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
+                        MemberState::Ok,
+                        probed.usable_bytes,
+                        0,
+                        None,
+                        None,
+                    ),
                 });
                 held_locks.push(_lock);
             }
@@ -374,10 +404,12 @@ pub fn format_pool_with_options(
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: opts.config_placement,
-        array_guid,
-        array_name: name.to_string(),
+        array_guid: pool_guid,
+        array_name: pool_name,
         granule_size,
         region_size,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: Vec::new(),
     };
@@ -400,7 +432,7 @@ pub fn format_pool_with_options(
     for m in meta.members_of(MemberRole::Parity) {
         let iparams = intent_params_with_epoch(
             *array_guid.as_bytes(),
-            m.part_uuid.0,
+            *m.part_uuid.as_bytes(),
             region_size,
             parity_cover,
             0,
@@ -570,7 +602,7 @@ mod tests {
         assert_eq!(meta.format_version, ARRAY_META_FORMAT_VERSION);
         assert_eq!(meta.config_placement, ConfigPlacement::All);
         assert_eq!(meta.members.len(), 3);
-        assert!(meta.members.iter().all(|m| m.has_config));
+        assert!(meta.members.iter().all(|m| m.has_config()));
 
         // Verify parity host intent file carries ALL-DIRTY epoch-0 intent log.
         let p0_guid = rep.disks[2].guid;
@@ -1031,12 +1063,12 @@ mod tests {
         let d_slots: Vec<u8> = cfg
             .meta
             .members_of(MemberRole::Data)
-            .map(|m| m.slot)
+            .map(|m| m.slot())
             .collect();
         let p_slots: Vec<u8> = cfg
             .meta
             .members_of(MemberRole::Parity)
-            .map(|m| m.slot)
+            .map(|m| m.slot())
             .collect();
         assert_eq!(d_slots, vec![0, 1]);
         assert_eq!(p_slots, vec![0, 1, 2]);

@@ -232,7 +232,7 @@ pub fn scan_host_configs(base_dir: &Path) -> Vec<(PathBuf, DecodedConfigPage)> {
 pub fn scan_host_configs_in_dirs(dirs: &[PathBuf]) -> Vec<(PathBuf, DecodedConfigPage)> {
     let mut best_by_guid: BTreeMap<Guid, (PathBuf, DecodedConfigPage)> = BTreeMap::new();
     let mut consider = |cfg_path: PathBuf, page: DecodedConfigPage| {
-        let guid = page.meta.array_guid;
+        let guid = page.meta.array_guid.as_guid();
         match best_by_guid.get(&guid) {
             Some((_, prev)) if (prev.seqno, prev.epoch) >= (page.seqno, page.epoch) => {}
             _ => {
@@ -428,8 +428,10 @@ mod tests {
     use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+        MemberState, PartUuid, PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
 
     fn guid(seed: u8) -> Guid {
         let mut b = [0u8; 16];
@@ -445,33 +447,29 @@ mod tests {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: placement,
-            array_guid: pool_guid,
-            array_name: pool_name.to_string(),
+            array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+            array_name: PoolName::new(pool_name).unwrap(),
             granule_size: 64 << 10,
             region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: guid(10),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: d_has_cfg,
-                    meta_part_uuid: if d_has_cfg { guid(11) } else { Guid::ZERO },
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: guid(20),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: p_has_cfg,
-                    meta_part_uuid: if p_has_cfg { guid(21) } else { Guid::ZERO },
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(guid(10)).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    d_has_cfg.then(|| PartUuid::try_from(guid(11)).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(guid(20)).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    p_has_cfg.then(|| PartUuid::try_from(guid(21)).unwrap()),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         }
@@ -545,7 +543,7 @@ mod tests {
                 .unwrap();
             let s2 = mirror
                 .update(|m| {
-                    m.array_name = "alpha-renamed".into();
+                    m.array_name = PoolName::new("alpha-renamed").unwrap();
                 })
                 .await
                 .unwrap();
@@ -589,9 +587,10 @@ mod tests {
         fs::write(&host_cfg, vec![0xDEu8; CONFIG_IMG_BYTES as usize]).unwrap();
         assert!(read_verified_config_img(&host_cfg).is_none());
 
+        let expected_guid = PoolGuid::try_from(pool_guid).unwrap();
         let (reopened, report) = smol::block_on(ConfigMirror::assemble(
             vec![(p0_dev, ReplicaOrigin::Disk), (h_dev, ReplicaOrigin::Host)],
-            Some(&pool_guid),
+            Some(&expected_guid),
         ))
         .unwrap();
         assert_eq!(reopened.seqno(), 1);
@@ -630,14 +629,15 @@ mod tests {
         assert_eq!(m1_mirror.seqno(), 1);
         drop(m1_mirror);
 
+        let expected_g1 = PoolGuid::try_from(g1).unwrap();
         let dir_b_mirror = smol::block_on(ConfigMirror::assemble(
             vec![(FileDev::open(&p1_b, true).unwrap(), ReplicaOrigin::Host)],
-            Some(&g1),
+            Some(&expected_g1),
         ))
         .unwrap()
         .0;
         smol::block_on(dir_b_mirror.update(|m| {
-            m.array_name = "pool-one-new".into();
+            m.array_name = PoolName::new("pool-one-new").unwrap();
         }))
         .unwrap();
 
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         let found_g1 = found
             .iter()
-            .find(|(_, p)| p.meta.array_guid == g1)
+            .find(|(_, p)| p.meta.array_guid.as_guid() == g1)
             .expect("g1 discovered");
         assert_eq!(found_g1.0, p1_b);
         assert_eq!(found_g1.1.seqno, 2);
@@ -669,7 +669,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .meta
-                .array_guid,
+                .array_guid
+                .as_guid(),
             g2
         );
         assert_eq!(
@@ -685,7 +686,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .meta
-                .array_guid,
+                .array_guid
+                .as_guid(),
             g1
         );
 
@@ -735,7 +737,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .meta
-                .array_guid,
+                .array_guid
+                .as_guid(),
             g_b
         );
         // Tier 2: exact full GUID (dashed or hex, case-insensitive).
@@ -744,7 +747,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .meta
-                .array_guid,
+                .array_guid
+                .as_guid(),
             g_a
         );
         // Tier 3: ambiguous prefix errors.

@@ -74,8 +74,8 @@ impl CoreSnapshot {
             boot_id,
             started_at,
             status: ArrayStatus {
-                array_name: meta.array_name.clone(),
-                array_guid: meta.array_guid,
+                array_name: meta.array_name.to_string(),
+                array_guid: meta.array_guid.as_guid(),
                 config_seqno,
                 state: ArrayState::Recovering,
                 stats,
@@ -387,8 +387,8 @@ impl CoordState {
             boot_id: self.boot.boot_id,
             started_at: self.boot.started_at,
             status: ArrayStatus {
-                array_name: doc.array_name.clone(),
-                array_guid: doc.array_guid,
+                array_name: doc.array_name.to_string(),
+                array_guid: doc.array_guid.as_guid(),
                 config_seqno: seqno,
                 state,
                 stats: self.core.stats(),

@@ -12,9 +12,10 @@ use std::rc::Rc;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaOrigin};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -34,38 +35,42 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 fn gpt_meta(seed: u64, n_parity: usize) -> ArrayMeta {
-    let mut members = vec![MemberMeta {
-        part_uuid: make_guid(0xD0, 0, seed),
-        role: MemberRole::Data,
-        state: MemberState::Ok,
-        usable_bytes: USABLE_LEN,
-        slot: 0,
-        parity_epoch: 0,
-        has_config: true,
-        meta_part_uuid: make_guid(0xF0, 0, seed),
-        intent_part_uuid: Guid::ZERO,
-    }];
+    let mut members = vec![MemberMeta::new_data(
+        make_part_uuid(0xD0, 0, seed),
+        DataSlot::new(0).expect("valid data slot"),
+        MemberState::Ok,
+        USABLE_LEN,
+        Some(make_part_uuid(0xF0, 0, seed)),
+    )];
     for j in 0..n_parity {
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xE0, j as u8, seed),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: USABLE_LEN,
-            slot: j as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: make_guid(0xF8, j as u8, seed),
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_parity(
+            make_part_uuid(0xE0, j as u8, seed),
+            ParityKind::try_from(j as u8).expect("valid parity kind"),
+            MemberState::Ok,
+            USABLE_LEN,
+            0,
+            Some(make_part_uuid(0xF8, j as u8, seed)),
+            None,
+        ));
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid: make_guid(0xAA, 0, seed),
-        array_name: format!("canary-2pc-{seed}"),
+        array_guid: make_pool_guid(0xAA, 0, seed),
+        array_name: PoolName::new(format!("canary-2pc-{seed}")).expect("valid pool name"),
         granule_size: GRANULE,
         region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: vec![],
     }
@@ -101,7 +106,8 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     let m_rc = Rc::new(mirror);
     let r = m_rc.clone();
     let _ = drive(&mut ex, async move {
-        r.update(|m| m.array_name = "branch-A".into()).await
+        r.update(|m| m.array_name = PoolName::new("branch-A").expect("valid pool name"))
+            .await
     });
     drop(m_rc);
     p_devs[1].clear_faults();
@@ -118,7 +124,8 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     let s_rc = Rc::new(surv);
     let sr = s_rc.clone();
     drive(&mut ex, async move {
-        sr.update(|m| m.array_name = "branch-B".into()).await
+        sr.update(|m| m.array_name = PoolName::new("branch-B").expect("valid pool name"))
+            .await
     })
     .expect("survivors commit branch-B");
     drop(s_rc);

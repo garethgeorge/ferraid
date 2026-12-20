@@ -27,9 +27,10 @@ use ferraid_core::intent::{
     IntentBitmapPage, IntentHeaderPage, IntentLog, IntentParams, REGIONS_PER_PAGE,
 };
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
+    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
 use ferraid_proto::rpc::{
     ArrayEvent, ConfirmFlags, JobAction, LatencyHist, PlanAction, RpcErrorCode, RpcRequest,
@@ -103,48 +104,44 @@ fn sample_guid(seed: u8) -> Guid {
     Guid(b)
 }
 
+fn sample_part_uuid(seed: u8) -> PartUuid {
+    PartUuid::try_new(sample_guid(seed)).expect("non-zero part uuid")
+}
+
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid: sample_guid(0xAA),
-        array_name: "tank".into(),
+        array_guid: PoolGuid::try_new(sample_guid(0xAA)).expect("non-zero pool guid"),
+        array_name: PoolName::new("tank").expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members: vec![
-            MemberMeta {
-                part_uuid: sample_guid(0x10),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 0,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x50),
-                intent_part_uuid: Guid::ZERO,
-            },
-            MemberMeta {
-                part_uuid: sample_guid(0x20),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 1,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x60),
-                intent_part_uuid: Guid::ZERO,
-            },
-            MemberMeta {
-                part_uuid: sample_guid(0x30),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 0,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x70),
-                intent_part_uuid: sample_guid(0x80),
-            },
+            MemberMeta::new_data(
+                sample_part_uuid(0x10),
+                DataSlot::new(0).expect("valid data slot"),
+                MemberState::Ok,
+                1 << 20,
+                Some(sample_part_uuid(0x50)),
+            ),
+            MemberMeta::new_data(
+                sample_part_uuid(0x20),
+                DataSlot::new(1).expect("valid data slot"),
+                MemberState::Ok,
+                1 << 20,
+                Some(sample_part_uuid(0x60)),
+            ),
+            MemberMeta::new_parity(
+                sample_part_uuid(0x30),
+                ParityKind::P,
+                MemberState::Ok,
+                1 << 20,
+                0,
+                Some(sample_part_uuid(0x70)),
+                Some(sample_part_uuid(0x80)),
+            ),
         ],
         lineage: vec![],
     }
@@ -167,7 +164,8 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
 
     if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
         let _ = cp.decode_and_verify(None);
-        let _ = cp.decode_and_verify(Some(&Guid(DEFAULT_UUID)));
+        let default_pool = PoolGuid::try_new(Guid(DEFAULT_UUID)).expect("non-zero pool guid");
+        let _ = cp.decode_and_verify(Some(&default_pool));
     }
     let _ = SealedPage::open::<IntentHeaderPage>(&page);
     let _ = SealedPage::open::<IntentBitmapPage>(&page);
@@ -220,8 +218,9 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
                 Some(decoded.payload_hash)
             );
         }
-        let guid = Guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&guid));
+        if let Some(guid) = PoolGuid::try_new(Guid(cp.header.array_guid)) {
+            let _ = cp.decode_and_verify(Some(&guid));
+        }
     }
 
     // 4. Drive `inspect_config_device` on a 2-page SimDev.
@@ -670,7 +669,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             .expect("encode sample config page")
             .to_vec();
     let valid_rebuild_page = RebuildState {
-        array_guid: meta.array_guid,
+        array_guid: meta.array_guid.as_guid(),
         member_role: MemberRole::Parity,
         clean_pause: true,
         old_part_uuid: sample_guid(0x30),

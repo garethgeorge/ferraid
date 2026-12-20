@@ -26,9 +26,11 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_LINEAGE_ENTRIES, MemberMeta,
-    MemberRole, MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PartUuid, PoolGuid,
+    PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -49,41 +51,45 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xD0, i as u8, seed),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: 1 << 20,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: make_guid(0xF0, i as u8, seed),
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            make_part_uuid(0xD0, i as u8, seed),
+            DataSlot::new(i as u8).expect("valid data slot"),
+            MemberState::Ok,
+            1 << 20,
+            Some(make_part_uuid(0xF0, i as u8, seed)),
+        ));
     }
     for j in 0..n_parity {
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xE0, j as u8, seed),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: 1 << 20,
-            slot: j as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: make_guid(0xF8, j as u8, seed),
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_parity(
+            make_part_uuid(0xE0, j as u8, seed),
+            ParityKind::try_from(j as u8).expect("valid parity kind"),
+            MemberState::Ok,
+            1 << 20,
+            0,
+            Some(make_part_uuid(0xF8, j as u8, seed)),
+            None,
+        ));
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid: make_guid(0xAA, 0, seed),
-        array_name: format!("pool-s{seed}-init"),
+        array_guid: make_pool_guid(0xAA, 0, seed),
+        array_name: PoolName::new(format!("pool-s{seed}-init")).expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: Vec::new(),
     }
@@ -119,7 +125,8 @@ fn apply_random_edit(meta: &mut ArrayMeta, rng: &mut ChaCha8Rng, edit_id: u64) {
     let kind: u8 = rng.random_range(0..5);
     match kind {
         0 => {
-            meta.array_name = format!("pool-e{edit_id}-{}", rng.random::<u32>());
+            meta.array_name = PoolName::new(format!("pool-e{edit_id}-{}", rng.random::<u32>()))
+                .expect("valid pool name");
         }
         1 => {
             let fill = (b'a' + (edit_id % 26) as u8) as char;
@@ -127,7 +134,7 @@ fn apply_random_edit(meta: &mut ArrayMeta, rng: &mut ChaCha8Rng, edit_id: u64) {
             let pad_len = (64 - prefix.len()).min(32);
             let mut name = prefix;
             name.extend(std::iter::repeat_n(fill, pad_len));
-            meta.array_name = name;
+            meta.array_name = PoolName::new(name).expect("valid pool name");
         }
         2 => {
             let idx = rng.random_range(0..meta.members.len());
@@ -135,24 +142,29 @@ fn apply_random_edit(meta: &mut ArrayMeta, rng: &mut ChaCha8Rng, edit_id: u64) {
                 MemberState::Ok => MemberState::Failed,
                 MemberState::Failed => MemberState::Ok,
             };
-            meta.array_name = format!("state-e{edit_id}-m{idx}");
+            meta.array_name =
+                PoolName::new(format!("state-e{edit_id}-m{idx}")).expect("valid pool name");
         }
         3 => {
             let parity_indices: Vec<usize> = meta
                 .members
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.role == MemberRole::Parity)
+                .filter(|(_, m)| m.role() == MemberRole::Parity)
                 .map(|(idx, _)| idx)
                 .collect();
             let idx = parity_indices[rng.random_range(0..parity_indices.len())];
-            meta.members[idx].parity_epoch += 1;
-            meta.array_name = format!("epoch-e{edit_id}-m{idx}");
+            if let MemberRoleSpec::Parity { parity_epoch, .. } = &mut meta.members[idx].role_spec {
+                *parity_epoch += 1;
+            }
+            meta.array_name =
+                PoolName::new(format!("epoch-e{edit_id}-m{idx}")).expect("valid pool name");
         }
         _ => {
             let idx = rng.random_range(0..meta.members.len());
             meta.members[idx].usable_bytes += 4096;
-            meta.array_name = format!("grow-e{edit_id}-m{idx}");
+            meta.array_name =
+                PoolName::new(format!("grow-e{edit_id}-m{idx}")).expect("valid pool name");
         }
     }
     debug_assert_eq!(meta.validate(), Ok(()));
@@ -531,7 +543,8 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
         let array_guid = init_meta.array_guid;
 
         let mut new_meta = init_meta.clone();
-        new_meta.array_name = format!("seq3-{}", "Z".repeat(32));
+        new_meta.array_name =
+            PoolName::new(format!("seq3-{}", "Z".repeat(32))).expect("valid pool name");
 
         // First measure total steps of the target operation in a clean baseline run.
         let total_steps = {
@@ -548,7 +561,12 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
                     let err = drive(&mut ex, async move {
-                        m_ref.update(|m| m.array_name = "failed-seq2".into()).await
+                        m_ref
+                            .update(|m| {
+                                m.array_name =
+                                    PoolName::new("failed-seq2").expect("valid pool name")
+                            })
+                            .await
                     });
                     assert!(err.is_err());
                     mirror = Rc::try_unwrap(m_rc).ok().unwrap();
@@ -570,7 +588,12 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
                     let _ = drive(&mut ex, async move {
-                        m_ref.update(|m| m.array_name = "partial-seq2".into()).await
+                        m_ref
+                            .update(|m| {
+                                m.array_name =
+                                    PoolName::new("partial-seq2").expect("valid pool name")
+                            })
+                            .await
                     });
                     mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                     mirror.retain_replicas(|i| i == 0);
@@ -631,7 +654,12 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
                         let _ = drive(&mut ex, async move {
-                            m_ref.update(|m| m.array_name = "failed-seq2".into()).await
+                            m_ref
+                                .update(|m| {
+                                    m.array_name =
+                                        PoolName::new("failed-seq2").expect("valid pool name")
+                                })
+                                .await
                         });
                         mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                         if mode == 1 {
@@ -650,7 +678,12 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
                         let _ = drive(&mut ex, async move {
-                            m_ref.update(|m| m.array_name = "partial-seq2".into()).await
+                            m_ref
+                                .update(|m| {
+                                    m.array_name =
+                                        PoolName::new("partial-seq2").expect("valid pool name")
+                                })
+                                .await
                         });
                         mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                         mirror.retain_replicas(|i| i == 0);
@@ -764,7 +797,8 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
             for _ in 0..bumps {
                 edit_id += 1;
                 let mut next = mirror.current();
-                next.array_name = format!("pool-z{z_step}-e{edit_id}");
+                next.array_name =
+                    PoolName::new(format!("pool-z{z_step}-e{edit_id}")).expect("valid pool name");
                 let m_rc = Rc::new(mirror);
                 let m_ref = m_rc.clone();
                 drive(&mut ex, async move { m_ref.update(|m| *m = next).await }).expect("update");
@@ -787,7 +821,8 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
                         {
                             mm.state = MemberState::Failed;
                         }
-                        m.array_name = format!("after-eject-{z_step}");
+                        m.array_name = PoolName::new(format!("after-eject-{z_step}"))
+                            .expect("valid pool name");
                     })
                     .await
             })
@@ -803,7 +838,9 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
             let m_ref = m_rc.clone();
             drive(&mut ex, async move {
                 m_ref
-                    .update(|m| m.array_name = "torn-live-final".into())
+                    .update(|m| {
+                        m.array_name = PoolName::new("torn-live-final").expect("valid pool name")
+                    })
                     .await
             })
             .expect("commit on live[0..len-1]");
@@ -882,7 +919,9 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         let m_ref = m_rc.clone();
         let post_seq = drive(&mut ex, async move {
             m_ref
-                .update(|m| m.array_name = "post-assembly-ok".into())
+                .update(|m| {
+                    m.array_name = PoolName::new("post-assembly-ok").expect("valid pool name")
+                })
                 .await
         })
         .expect("post-assembly update");
@@ -946,8 +985,10 @@ fn split_brain_partitions_detected_as_diverged() {
             let mut meta_b = b_rc.current();
             match (seed + k as u64) % 3 {
                 0 => {
-                    meta_a.array_name = format!("brain-A-{seed}-{k}");
-                    meta_b.array_name = format!("brain-B-{seed}-{k}");
+                    meta_a.array_name =
+                        PoolName::new(format!("brain-A-{seed}-{k}")).expect("valid pool name");
+                    meta_b.array_name =
+                        PoolName::new(format!("brain-B-{seed}-{k}")).expect("valid pool name");
                 }
                 1 => {
                     meta_a.members[0].state = MemberState::Failed;
@@ -1004,7 +1045,7 @@ fn split_brain_partitions_detected_as_diverged() {
     .expect("format");
 
     let mut same_next = init_meta;
-    same_next.array_name = "identical-content".into();
+    same_next.array_name = PoolName::new("identical-content").expect("valid pool name");
 
     let pa_reps = replicas(&devs[..2]);
     let pa = Rc::new(
@@ -1049,7 +1090,8 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     let array_guid = init_meta.array_guid;
 
     let mut next_meta = init_meta.clone();
-    next_meta.array_name = format!("sweep-{}", "Q".repeat(32));
+    next_meta.array_name =
+        PoolName::new(format!("sweep-{}", "Q".repeat(32))).expect("valid pool name");
 
     // --- Part A: Exhaustive mid-update() crash sweep ---
     let update_steps = {
@@ -1157,7 +1199,8 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m2 = m.clone();
         assert!(
             drive(&mut ex, async move {
-                m2.update(|x| x.array_name = "skipped-2".into()).await
+                m2.update(|x| x.array_name = PoolName::new("skipped-2").expect("valid pool name"))
+                    .await
             })
             .is_err()
         );

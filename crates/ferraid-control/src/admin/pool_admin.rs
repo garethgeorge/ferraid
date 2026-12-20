@@ -29,8 +29,11 @@ use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState};
-use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT};
+use ferraid_core::meta::{
+    ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid,
+    PoolName,
+};
+use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT};
 
 use crate::admin::pool_create::{DataInitMode, best_effort_udevadm_settle};
 use ferraid_datapath::disk::assemble::{MirrorReplicaTag, OpenPoolOptions, open_offline_pool};
@@ -174,10 +177,10 @@ pub fn open_pool_in(
 /// be among the located disks.
 fn require_ok_members_present(lp: &LocatedPool, skip: Option<Guid>) -> Result<()> {
     for m in &lp.meta.members {
-        if m.state != MemberState::Ok || Some(m.part_uuid) == skip {
+        if m.state != MemberState::Ok || Some(m.part_uuid.as_guid()) == skip {
             continue;
         }
-        if m.has_config && !lp.disks.contains_key(&m.part_uuid) {
+        if m.has_config() && !lp.disks.contains_key(&m.part_uuid.as_guid()) {
             bail!(
                 "member {} ({}) is not among the given/scanned devices; every ok config-bearing \
                  member must be attached for offline pool changes",
@@ -193,7 +196,7 @@ fn resolve_local_pool_guid(pool: &str, host_config_dirs: &[PathBuf]) -> Option<G
     lookup_host_pool(pool, host_config_dirs)
         .ok()
         .flatten()
-        .map(|env| env.meta.array_guid)
+        .map(|env| env.meta.array_guid.as_guid())
 }
 
 fn acquire_pool_lock_for(
@@ -225,7 +228,7 @@ fn open_pool_locked(
     let lp = open_pool_internal(pool, member_devices, host_config_dirs, allow_bind_errors)?;
     let pool_lock = match pre_lock {
         Some(guard) => guard,
-        None => acquire_pool_lock_for(run_dir, lp.meta.array_guid)?,
+        None => acquire_pool_lock_for(run_dir, lp.meta.array_guid.as_guid())?,
     };
     Ok(LockedPool {
         lp,
@@ -249,10 +252,11 @@ fn sync_and_commit_offline_update(
             MirrorReplicaTag::Disk(g) => {
                 Some(*g) != exclude
                     && !extra_guids.contains(g)
-                    && lp
-                        .meta
-                        .member(*g)
-                        .is_some_and(|m| m.state == MemberState::Ok && m.has_config)
+                    && PartUuid::try_from(*g).ok().is_some_and(|pg| {
+                        lp.meta
+                            .member(pg)
+                            .is_some_and(|m| m.state == MemberState::Ok && m.has_config())
+                    })
             }
         })
         .collect();
@@ -296,18 +300,18 @@ fn mark_all_parity_dirty(
         .unwrap_or_else(|| lp.intent_log_dir.clone());
 
     for m in lp.meta.members_of(MemberRole::Parity) {
-        if m.state != MemberState::Ok || Some(m.part_uuid) == exclude {
+        if m.state != MemberState::Ok || Some(m.part_uuid.as_guid()) == exclude {
             continue;
         }
         let iparams = intent_params_with_epoch(
             uuid,
-            m.part_uuid.0,
+            *m.part_uuid.as_bytes(),
             region_size,
             parity_cover,
-            m.parity_epoch,
+            m.parity_epoch(),
         );
-        if !m.intent_part_uuid.is_zero() {
-            let Some(d) = lp.disks.get(&m.part_uuid) else {
+        if m.intent_part_uuid().is_some() {
+            let Some(d) = lp.disks.get(&m.part_uuid.as_guid()) else {
                 bail!(
                     "parity member {} dedicated intent partition device must be present",
                     m.label()
@@ -397,7 +401,7 @@ pub fn add_data_disks_with_options(
     require_ok_members_present(lp, None)?;
 
     for m in &lp.meta.members {
-        if m.role == MemberRole::Data && m.state == MemberState::Failed {
+        if m.role() == MemberRole::Data && m.state == MemberState::Failed {
             bail!(
                 "data member {} ({}) is marked failed; replace or remove it before \
                  growing the array",
@@ -516,32 +520,35 @@ pub fn add_data_disks_with_options(
                     extra_mirror_disks.push((fmt.part_uuid, p2_slice));
                 }
                 added.push((label, fmt.part_uuid, path.clone()));
-                new_members.push(MemberMeta {
-                    part_uuid: fmt.part_uuid,
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: fmt.usable_bytes,
-                    slot,
-                    parity_epoch: 0,
-                    has_config: fmt.has_config,
-                    meta_part_uuid: fmt.meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
-                });
+                let part_uuid = PartUuid::try_from(fmt.part_uuid)
+                    .context("added disk partition GUID must be non-zero")?;
+                let meta_part_uuid = fmt
+                    .has_config
+                    .then(|| PartUuid::try_from(fmt.meta_part_uuid))
+                    .transpose()
+                    .context("added disk meta partition GUID must be non-zero")?;
+                new_members.push(MemberMeta::new_data(
+                    part_uuid,
+                    DataSlot::new(slot)
+                        .map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
+                    MemberState::Ok,
+                    fmt.usable_bytes,
+                    meta_part_uuid,
+                ));
                 held_locks.push(lock);
             }
             PlannedAddDisk::ZeroTouch { _lock, probed } => {
                 added.push((label, probed.part_uuid, path.clone()));
-                new_members.push(MemberMeta {
-                    part_uuid: probed.part_uuid,
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: probed.usable_bytes,
-                    slot,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                });
+                let part_uuid = PartUuid::try_from(probed.part_uuid)
+                    .context("added disk partition GUID must be non-zero")?;
+                new_members.push(MemberMeta::new_data(
+                    part_uuid,
+                    DataSlot::new(slot)
+                        .map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
+                    MemberState::Ok,
+                    probed.usable_bytes,
+                    None,
+                ));
                 held_locks.push(_lock);
             }
         }
@@ -637,7 +644,7 @@ pub fn remove_disk_with_wipe(
 ) -> Result<RemoveReport> {
     let mut removed_paths: Vec<PathBuf> = Vec::new();
     let report = remove_disk_inner(pool, member_devices, spec, opts, &mut removed_paths)?;
-    if wipe && report.removed.has_config {
+    if wipe && report.removed.has_config() {
         for p in &removed_paths {
             let _ = wipe_member_metadata_at(p)
                 .with_context(|| format!("wipe metadata on removed disk {}", p.display()))?;
@@ -677,7 +684,7 @@ fn remove_disk_inner(
         .meta
         .resolve_member_spec(spec)
         .map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(d) = lp.disks.get(&target.part_uuid) {
+    if let Some(d) = lp.disks.get(&target.part_uuid.as_guid()) {
         removed_paths_out.push(d.path.clone());
         if let Some(ref mp) = d.meta_path
             && mp != &d.path
@@ -686,7 +693,7 @@ fn remove_disk_inner(
         }
     }
 
-    if target.role == MemberRole::Data && target.state == MemberState::Ok {
+    if target.role() == MemberRole::Data && target.state == MemberState::Ok {
         bail!(
             "member {} is an ok data member: removing it would orphan its data and \
              change the array geometry; only parity members or failed members may be \
@@ -707,7 +714,7 @@ fn remove_disk_inner(
     ensure!(data_after >= 1, "cannot remove the last data member");
     ensure!(parity_after >= 1, "cannot remove the last parity member");
 
-    require_ok_members_present(lp, Some(target.part_uuid))?;
+    require_ok_members_present(lp, Some(target.part_uuid.as_guid()))?;
 
     let parity_resync = true;
     {
@@ -728,7 +735,7 @@ fn remove_disk_inner(
         mark_all_parity_dirty(
             lp,
             parity_cover,
-            Some(target.part_uuid),
+            Some(target.part_uuid.as_guid()),
             opts.intent_log_dir.as_deref(),
         )?;
     }
@@ -738,7 +745,7 @@ fn remove_disk_inner(
     let config_placement = lp.meta.config_placement;
     let (seqno, _) = sync_and_commit_offline_update(
         lp,
-        Some(target.part_uuid),
+        Some(target.part_uuid.as_guid()),
         Vec::new(),
         "commit config update",
         |m| {
@@ -757,7 +764,7 @@ fn remove_disk_inner(
         let _ = remove_rebuild_state(&rstate_path);
     }
 
-    if target.role == MemberRole::Parity && target.intent_part_uuid.is_zero() {
+    if target.role() == MemberRole::Parity && target.intent_part_uuid().is_none() {
         let ipath = pool_intent_path(&intent_dir, &pool_id, &target_uuid.to_hex());
         match std::fs::remove_file(&ipath) {
             Ok(()) => {}
@@ -782,7 +789,7 @@ fn remove_disk_inner(
 fn allocate_data_slots(meta: &ArrayMeta, count: usize) -> Result<Vec<u8>> {
     let mut used = [false; 256];
     for m in meta.members_of(MemberRole::Data) {
-        used[m.slot as usize] = true;
+        used[m.slot() as usize] = true;
     }
     let mut out = Vec::with_capacity(count);
     for slot in 0..=MAX_DATA_SLOT {
@@ -894,15 +901,16 @@ pub fn import_pool(
         replica_meta_uuids.push(None);
     }
 
-    let mut mirror = smol::block_on(ConfigMirror::read_agree(replica_inputs, Some(&array_guid)))
+    let pool_guid = PoolGuid::try_from(array_guid).context("pool GUID must be non-zero")?;
+    let mut mirror = smol::block_on(ConfigMirror::read_agree(replica_inputs, Some(&pool_guid)))
         .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
 
     let agreed = mirror.current();
     let active_meta_uuids: BTreeSet<Guid> = agreed
         .members
         .iter()
-        .filter(|m| m.state == MemberState::Ok && m.has_config && !m.meta_part_uuid.is_zero())
-        .map(|m| m.meta_part_uuid)
+        .filter(|m| m.state == MemberState::Ok)
+        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
         .collect();
     mirror.retain_replicas(|idx| match replica_meta_uuids.get(idx).copied().flatten() {
         Some(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
@@ -939,17 +947,17 @@ pub fn import_pool(
         let parity_cover = layout.required_parity_len_aligned(data_usables, BLOCK_ALIGN as u64);
         let pool_id = final_meta.array_guid.to_hex();
         for m in final_meta.members_of(MemberRole::Parity) {
-            if m.state != MemberState::Ok || !m.intent_part_uuid.is_zero() {
+            if m.state != MemberState::Ok || m.intent_part_uuid().is_some() {
                 continue;
             }
             let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
             if !ipath.exists() {
                 let iparams = intent_params_with_epoch(
                     *final_meta.array_guid.as_bytes(),
-                    m.part_uuid.0,
+                    *m.part_uuid.as_bytes(),
                     final_meta.region_size,
                     parity_cover,
-                    m.parity_epoch,
+                    m.parity_epoch(),
                 );
                 ensure_external_intent_file(&ipath, iparams.device_len_required())?;
                 let idev = open_exclusive_backing(&ipath, AccessMode::ReadWrite)
@@ -964,8 +972,8 @@ pub fn import_pool(
     }
 
     Ok(ImportReport {
-        array_name: final_meta.array_name,
-        array_guid: final_meta.array_guid,
+        array_name: final_meta.array_name.into_string(),
+        array_guid: final_meta.array_guid.as_guid(),
         config_placement: final_meta.config_placement,
         seqno,
         assumed_clean: assume_clean,
@@ -1020,7 +1028,7 @@ pub fn rebind_disks_with_devices(
     let lp = &mut locked.lp;
 
     let mut seen_guids = BTreeSet::new();
-    let mut updates: Vec<(Guid, Guid, String, PathBuf)> = Vec::with_capacity(maps.len());
+    let mut updates: Vec<(PartUuid, PartUuid, String, PathBuf)> = Vec::with_capacity(maps.len());
     let mut locks: Vec<ExclusiveBacking> = Vec::with_capacity(maps.len());
 
     for (spec, new_path) in maps {
@@ -1029,14 +1037,14 @@ pub fn rebind_disks_with_devices(
             .resolve_member_spec(spec)
             .map_err(|e| anyhow::anyhow!(e))?;
         ensure!(
-            !member.has_config,
+            !member.has_config(),
             "member '{}' carries Partition 2 config metadata; rebind applies only to members \
              without on-disk config replicas (`--config-placement host` or data members under \
              `--config-placement parity`)",
             member.label()
         );
         ensure!(
-            seen_guids.insert(member.part_uuid),
+            seen_guids.insert(member.part_uuid.as_guid()),
             "duplicate member '{}' ({}) in --map list",
             member.label(),
             member.part_uuid
@@ -1068,7 +1076,8 @@ pub fn rebind_disks_with_devices(
 
         updates.push((
             member.part_uuid,
-            probed.part_uuid,
+            PartUuid::try_from(probed.part_uuid)
+                .context("rebind target partition GUID must be non-zero")?,
             member.label(),
             new_path.clone(),
         ));
@@ -1091,12 +1100,12 @@ pub fn rebind_disks_with_devices(
     drop(locks);
 
     Ok(RebindReport {
-        array_name: lp.meta.array_name.clone(),
-        array_guid: lp.meta.array_guid,
+        array_name: lp.meta.array_name.to_string(),
+        array_guid: lp.meta.array_guid.as_guid(),
         seqno,
         rebound: updates
             .into_iter()
-            .map(|(_, new_uuid, label, path)| (label, new_uuid, path))
+            .map(|(_, new_uuid, label, path)| (label, new_uuid.as_guid(), path))
             .collect(),
     })
 }
@@ -1123,16 +1132,16 @@ pub fn rename_pool_offline(
     let mut locked = open_pool_locked(pool, member_devices, host_config_dirs, run_dir, false)?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
-    let old_name = lp.meta.array_name.clone();
+    let old_name = lp.meta.array_name.to_string();
     if old_name == new_name {
         return Ok(RenamePoolReport {
             old_name,
             new_name: new_name.to_string(),
-            array_guid: lp.meta.array_guid,
+            array_guid: lp.meta.array_guid.as_guid(),
             seqno: lp.seqno,
         });
     }
-    let target = new_name.to_string();
+    let target = PoolName::new(new_name).context("invalid new pool name")?;
     let (seqno, _) =
         sync_and_commit_offline_update(lp, None, Vec::new(), "commit pool rename", |m| {
             m.array_name = target.clone();
@@ -1140,7 +1149,7 @@ pub fn rename_pool_offline(
     Ok(RenamePoolReport {
         old_name,
         new_name: new_name.to_string(),
-        array_guid: lp.meta.array_guid,
+        array_guid: lp.meta.array_guid.as_guid(),
         seqno,
     })
 }
@@ -1176,8 +1185,8 @@ pub fn recover_pool_offline(
         |_m| {},
     )?;
     Ok(RecoverPoolReport {
-        array_name: lp.meta.array_name.clone(),
-        array_guid: lp.meta.array_guid,
+        array_name: lp.meta.array_name.to_string(),
+        array_guid: lp.meta.array_guid.as_guid(),
         prev_seqno,
         new_seqno,
         replicas_synced,
@@ -1250,9 +1259,9 @@ pub fn wipe_devices_for_pool(
     let host_dirs = resolve_host_config_dirs(host_config_dirs);
     let host_name = scan_host_configs_in_dirs(&host_dirs)
         .into_iter()
-        .find(|(_, page)| page.meta.array_guid == pool_guid)
-        .map(|(_, page)| page.meta.array_name);
-    let pool_name = host_name.unwrap_or(probed_pool.meta.array_name);
+        .find(|(_, page)| page.meta.array_guid.as_guid() == pool_guid)
+        .map(|(_, page)| page.meta.array_name.into_string());
+    let pool_name = host_name.unwrap_or_else(|| probed_pool.meta.array_name.into_string());
     ensure!(
         matches_pool_selector(confirm_pool, &pool_name, &pool_guid),
         "the given devices belong to pool '{pool_name}' ({pool_guid}), not '{confirm_pool}'"
@@ -1491,7 +1500,7 @@ mod tests {
                 .part_uuid;
             let (seq, _) = sync_and_commit_offline_update(
                 &mut lp,
-                Some(d1_guid),
+                Some(d1_guid.as_guid()),
                 Vec::new(),
                 "mark d1 failed",
                 |m| {
@@ -1516,9 +1525,12 @@ mod tests {
         drop(lp);
 
         let p2_slice = open_p2_slice(&d1, false);
-        let doc = smol::block_on(read_best(&p2_slice, Some(&created.array_guid)))
-            .unwrap()
-            .expect("d1 Partition 2 config still readable");
+        let doc = smol::block_on(read_best(
+            &p2_slice,
+            Some(&PoolGuid::try_from(created.array_guid).unwrap()),
+        ))
+        .unwrap()
+        .expect("d1 Partition 2 config still readable");
         assert_eq!(
             doc.seqno, 1,
             "Failed member data-1 must NOT be rolled forward during open_pool"
@@ -1642,7 +1654,7 @@ mod tests {
         assert_eq!(rep_clean.seqno, 2);
         assert_eq!(rep_clean.config_paths.len(), 2);
         let env_clean = read_verified_config_img(&rep_clean.config_paths[0]).unwrap();
-        assert_eq!(env_clean.meta.members[1].parity_epoch, 0);
+        assert_eq!(env_clean.meta.members[1].parity_epoch(), 0);
         assert!(
             read_verified_config_img(
                 &mirror_dir
@@ -1665,7 +1677,7 @@ mod tests {
         assert_eq!(rep_def.epochs_bumped, 1);
         assert_eq!(rep_def.seqno, 3);
         let env_def = read_verified_config_img(&rep_def.config_paths[0]).unwrap();
-        assert_eq!(env_def.meta.members[1].parity_epoch, 1);
+        assert_eq!(env_def.meta.members[1].parity_epoch(), 1);
 
         // 3. Import from DATA DISK ALONE (parity lost + no host config)!
         let rep_data = import_pool(
@@ -1802,7 +1814,7 @@ mod tests {
         let rep = smol::block_on(inspect_config_device(&d1_p2)).unwrap();
         assert!(matches!(
             rep.active_slot.map(|i| &rep.slots[i]),
-            Some(SlotInspectStatus::Valid(d)) if d.seqno == 2 && d.meta.members.len() == 3 && d.meta.array_guid == created.array_guid
+            Some(SlotInspectStatus::Valid(d)) if d.seqno == 2 && d.meta.members.len() == 3 && d.meta.array_guid.as_guid() == created.array_guid
         ));
 
         // 2. Host-placement P=2 -> remove parity-1 cleans up obsolete host intent file.
@@ -2041,7 +2053,7 @@ mod tests {
             .iter()
             .find(|m| m.label() == "data-1")
             .unwrap();
-        assert!(!d1_meta.has_config);
+        assert!(!d1_meta.has_config());
         assert_eq!(d1_meta.usable_bytes, p1_len);
         assert_eq!(d1_meta.part_uuid.to_string(), p1_uuid_str);
 
@@ -2170,25 +2182,38 @@ mod tests {
 
     #[test]
     fn allocate_data_slots_picks_lowest_unused_in_range() {
-        use ferraid_core::meta::ARRAY_META_FORMAT_VERSION;
-        let mk = |role: MemberRole, slot: u8, seed: u8| MemberMeta {
-            part_uuid: Guid([seed; 16]),
-            role,
-            state: MemberState::Ok,
-            usable_bytes: 1 << 20,
-            slot,
-            parity_epoch: 0,
-            has_config: false,
-            meta_part_uuid: Guid::ZERO,
-            intent_part_uuid: Guid::ZERO,
+        use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN};
+        use ferraid_core::parity::ParityKind;
+        let mk = |role: MemberRole, slot: u8, seed: u8| {
+            let pu = PartUuid::try_from(Guid([seed; 16])).unwrap();
+            match role {
+                MemberRole::Data => MemberMeta::new_data(
+                    pu,
+                    DataSlot::new(slot).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberRole::Parity => MemberMeta::new_parity(
+                    pu,
+                    ParityKind::try_from(slot).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            }
         };
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::Host,
-            array_guid: Guid([0xAA; 16]),
-            array_name: "slots".into(),
+            array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
+            array_name: PoolName::new("slots").unwrap(),
             granule_size: 4096,
             region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
                 mk(MemberRole::Data, 0, 1),
                 mk(MemberRole::Data, 2, 2),

@@ -1682,7 +1682,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
         .meta
         .members
         .iter()
-        .find(|m| m.role == MemberRole::Parity)
+        .find(|m| m.role() == MemberRole::Parity)
         .expect("parity member in config")
         .part_uuid
         .to_hex();

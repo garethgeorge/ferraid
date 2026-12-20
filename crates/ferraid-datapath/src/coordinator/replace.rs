@@ -30,7 +30,9 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::{IntentLog, IntentParams};
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState};
+use ferraid_core::meta::{
+    ConfigPlacement, Guid, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PartUuid,
+};
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, LiveJobSnapshot, Severity};
 use ferraid_proto::telemetry::IoClass;
@@ -111,12 +113,15 @@ impl ReplaceJob {
         let spare_path = params.spare_path_buf.display().to_string();
         let (dref, old_guid, role) = params.resolved;
         let (doc, _) = state.config.current();
-        let old_member = doc.member(old_guid).cloned().ok_or_else(|| {
-            format!(
-                "replace target '{}' ({old_guid}) not in config",
-                params.disk
-            )
-        })?;
+        let old_member = PartUuid::try_new(old_guid)
+            .and_then(|p| doc.member(p))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "replace target '{}' ({old_guid}) not in config",
+                    params.disk
+                )
+            })?;
         let granule_size = state.core.layout().granule_size();
         let (required_len, total_granules) = match dref {
             DiskRef::Data(i) => {
@@ -149,7 +154,7 @@ impl ReplaceJob {
             target_intent_part_uuid: params.target_intent_part_uuid,
             resuming: params.resuming,
             config_placement: doc.config_placement,
-            array_name: doc.array_name,
+            array_name: doc.array_name.into_string(),
             granule_size,
             required_len,
             total_granules,
@@ -163,7 +168,7 @@ impl ReplaceJob {
             parity_part_uuid.0,
             self.state.boot.region_size,
             self.state.boot.parity_cover,
-            self.old_member.parity_epoch,
+            self.old_member.parity_epoch(),
         )
     }
 
@@ -210,7 +215,7 @@ impl ReplaceJob {
             new_meta_part_uuid,
             new_intent_part_uuid,
             cursor_granule,
-            parity_epoch: self.old_member.parity_epoch,
+            parity_epoch: self.old_member.parity_epoch(),
         }
     }
 
@@ -245,7 +250,7 @@ impl ReplaceJob {
             .map_err(|e| format!("probe replacement config partition: {e}"))?;
         for slot in &rep.slots {
             if let SlotInspectStatus::Valid(decoded) = slot
-                && decoded.meta.array_guid != self.state.boot.array_guid
+                && decoded.meta.array_guid.as_guid() != self.state.boot.array_guid
             {
                 return Err(format!(
                     "replacement device {} already carries ferraid config metadata for another pool \
@@ -266,7 +271,9 @@ impl ReplaceJob {
         let desired_uuid = if self.resuming {
             self.target_intent_part_uuid
         } else if self.self_replace {
-            self.old_member.intent_part_uuid
+            self.old_member
+                .intent_part_uuid()
+                .map_or(Guid::ZERO, PartUuid::as_guid)
         } else {
             Guid::ZERO
         };
@@ -452,8 +459,11 @@ impl ReplaceJob {
             reserve_tail_bytes,
             self_replace: self.self_replace,
             resuming: self.resuming,
-            old_part_uuid: self.old_member.part_uuid,
-            old_meta_part_uuid: self.old_member.meta_part_uuid,
+            old_part_uuid: self.old_member.part_uuid.as_guid(),
+            old_meta_part_uuid: self
+                .old_member
+                .meta_part_uuid
+                .map_or(Guid::ZERO, PartUuid::as_guid),
             array_name: self.array_name.clone(),
             separate_meta_path: self.state.meta_path(self.old_guid),
         };
@@ -792,20 +802,46 @@ impl ReplaceJob {
                     ))
                 } else {
                     let _ = spare_guid;
-                    let commit = state
-                        .commit_config(|m| {
-                            if let Some(mm) =
-                                m.members.iter_mut().find(|mm| mm.part_uuid == old_guid)
-                            {
-                                mm.part_uuid = new_part_uuid;
-                                mm.state = MemberState::Ok;
-                                mm.usable_bytes = required_len;
-                                mm.has_config = has_config;
-                                mm.meta_part_uuid = new_meta_part_uuid;
-                                mm.intent_part_uuid = new_intent_part_uuid;
-                            }
-                        })
-                        .await;
+                    let new_part_res = PartUuid::try_from(new_part_uuid)
+                        .map_err(|e| format!("invalid replacement part_uuid {new_part_uuid}: {e}"));
+                    let new_meta_res = if has_config {
+                        PartUuid::try_from(new_meta_part_uuid)
+                            .map(Some)
+                            .map_err(|e| {
+                                format!(
+                                    "invalid replacement meta_part_uuid {new_meta_part_uuid}: {e}"
+                                )
+                            })
+                    } else {
+                        Ok(None)
+                    };
+                    let new_intent_part = PartUuid::try_new(new_intent_part_uuid);
+                    let commit = match (new_part_res, new_meta_res) {
+                        (Ok(new_part_typed), Ok(new_meta_typed)) => {
+                            state
+                                .commit_config(|m| {
+                                    if let Some(mm) = m
+                                        .members
+                                        .iter_mut()
+                                        .find(|mm| mm.part_uuid.as_guid() == old_guid)
+                                    {
+                                        mm.part_uuid = new_part_typed;
+                                        mm.state = MemberState::Ok;
+                                        mm.usable_bytes = required_len;
+                                        mm.meta_part_uuid = new_meta_typed;
+                                        if let MemberRoleSpec::Parity {
+                                            ref mut intent_part_uuid,
+                                            ..
+                                        } = mm.role_spec
+                                        {
+                                            *intent_part_uuid = new_intent_part;
+                                        }
+                                    }
+                                })
+                                .await
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    };
                     match commit {
                         Ok(seqno) => {
                             state.replace_member_runtime(
@@ -838,7 +874,9 @@ impl ReplaceJob {
                             None
                         }
                         Err(e) => {
-                            if state.config.current().0.member(new_part_uuid).is_some() {
+                            if PartUuid::try_new(new_part_uuid)
+                                .is_some_and(|p| state.config.current().0.member(p).is_some())
+                            {
                                 state.replace_member_runtime(
                                     old_guid,
                                     new_part_uuid,

@@ -14,8 +14,10 @@ use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+    MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
 use ferraid_proto::status::{CompletedJob, FailureReason, MetadataStatus, PoolWarning};
@@ -145,17 +147,14 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         let p2_slice = fmt.p2_slice.unwrap();
         mirror_replicas.push((p2_slice, ReplicaOrigin::Disk));
-        members.push(MemberMeta {
-            part_uuid: fmt.part_uuid,
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: fmt.usable_bytes,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config: fmt.has_config,
-            meta_part_uuid: fmt.meta_part_uuid,
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            PartUuid::try_from(fmt.part_uuid).unwrap(),
+            DataSlot::new(i as u8).unwrap(),
+            MemberState::Ok,
+            fmt.usable_bytes,
+            fmt.has_config
+                .then(|| PartUuid::try_from(fmt.meta_part_uuid).unwrap()),
+        ));
     }
 
     let parity_cover = members[0].usable_bytes;
@@ -185,25 +184,27 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     let p1_start = p_fmt.p1_start;
     let p1_len = p_fmt.usable_bytes;
     mirror_replicas.push((p_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
-    members.push(MemberMeta {
-        part_uuid: p0_guid,
-        role: MemberRole::Parity,
-        state: MemberState::Ok,
-        usable_bytes: p1_len,
-        slot: 0,
-        parity_epoch: 0,
-        has_config: p_fmt.has_config,
-        meta_part_uuid: p_fmt.meta_part_uuid,
-        intent_part_uuid: Guid::ZERO,
-    });
+    members.push(MemberMeta::new_parity(
+        PartUuid::try_from(p0_guid).unwrap(),
+        ParityKind::P,
+        MemberState::Ok,
+        p1_len,
+        0,
+        p_fmt
+            .has_config
+            .then(|| PartUuid::try_from(p_fmt.meta_part_uuid).unwrap()),
+        None,
+    ));
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid,
-        array_name: name.to_string(),
+        array_guid: PoolGuid::try_from(array_guid).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
         granule_size: granule,
         region_size: region,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: Vec::new(),
     };
@@ -427,7 +428,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert!(
         spare_rep.slots.iter().any(|s| matches!(
             s,
-            SlotInspectStatus::Valid(d) if d.meta.array_guid == fx.array_guid
+            SlotInspectStatus::Valid(d) if d.meta.array_guid.as_guid() == fx.array_guid
         )),
         "expected valid ConfigPage on replaced data spare Partition 2: {spare_rep:?}"
     );
@@ -557,7 +558,7 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
         .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(host_p0.state, MemberState::Ok);
-    assert_eq!(host_p0.parity_epoch, 0);
+    assert_eq!(host_p0.parity_epoch(), 0);
 
     let rejoin_boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -592,7 +593,7 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
         .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(fenced_p0.state, MemberState::Failed);
-    assert_eq!(fenced_p0.parity_epoch, 1);
+    assert_eq!(fenced_p0.parity_epoch(), 1);
 
     assert_eq!(write_vdev(&rw_deg.handle, 0, 0, 0x22, 8192), 8192);
     assert_eq!(flush_vdev(&rw_deg.handle, 0), 0);
@@ -708,25 +709,37 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     let p0 = fs::canonicalize(&p0).unwrap();
 
     let array_guid = generate_guid().unwrap();
-    let make_member = |role: MemberRole, slot: u8, tbl: &crate::disk::gpt::GptTable| MemberMeta {
-        part_uuid: tbl.partition(1).unwrap().part_uuid_guid(),
-        role,
-        state: MemberState::Ok,
-        usable_bytes: usable_len,
-        slot,
-        parity_epoch: 0,
-        has_config: false,
-        meta_part_uuid: Guid::ZERO,
-        intent_part_uuid: Guid::ZERO,
+    let make_member = |role: MemberRole, slot: u8, tbl: &crate::disk::gpt::GptTable| {
+        let part_uuid = PartUuid::try_from(tbl.partition(1).unwrap().part_uuid_guid()).unwrap();
+        match role {
+            MemberRole::Data => MemberMeta::new_data(
+                part_uuid,
+                DataSlot::new(slot).unwrap(),
+                MemberState::Ok,
+                usable_len,
+                None,
+            ),
+            MemberRole::Parity => MemberMeta::new_parity(
+                part_uuid,
+                ParityKind::try_from(slot).unwrap(),
+                MemberState::Ok,
+                usable_len,
+                0,
+                None,
+                None,
+            ),
+        }
     };
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::Host,
-        array_guid,
-        array_name: name.to_string(),
+        array_guid: PoolGuid::try_from(array_guid).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
         granule_size: 4096,
         region_size: 64 << 10,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members: vec![
             make_member(MemberRole::Data, 0, &d0_tbl),
             make_member(MemberRole::Data, 1, &d1_tbl),
@@ -1325,7 +1338,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                 new_meta_part_uuid,
                 new_intent_part_uuid: Guid::ZERO,
                 cursor_granule: 16,
-                parity_epoch: p0_m.parity_epoch,
+                parity_epoch: p0_m.parity_epoch(),
             },
         )
         .unwrap();
@@ -1441,7 +1454,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                 new_meta_part_uuid: ep_meta_part_uuid,
                 new_intent_part_uuid: Guid::ZERO,
                 cursor_granule: 16,
-                parity_epoch: p0_m.parity_epoch + 99,
+                parity_epoch: p0_m.parity_epoch() + 99,
             },
         )
         .unwrap();
@@ -1500,17 +1513,14 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         mirror_replicas.push((fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
-        members.push(MemberMeta {
-            part_uuid: fmt.part_uuid,
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: fmt.usable_bytes,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config: fmt.has_config,
-            meta_part_uuid: fmt.meta_part_uuid,
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            PartUuid::try_from(fmt.part_uuid).unwrap(),
+            DataSlot::new(i as u8).unwrap(),
+            MemberState::Ok,
+            fmt.usable_bytes,
+            fmt.has_config
+                .then(|| PartUuid::try_from(fmt.meta_part_uuid).unwrap()),
+        ));
     }
     let usable = members[0].usable_bytes;
 
@@ -1577,17 +1587,15 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     ))
     .unwrap();
     mirror_replicas.push((p0_p2_slice, ReplicaOrigin::Disk));
-    members.push(MemberMeta {
-        part_uuid: p0_p1.part_uuid_guid(),
-        role: MemberRole::Parity,
-        state: MemberState::Ok,
-        usable_bytes: p0_p1.len_bytes(lbs),
-        slot: 0,
-        parity_epoch: 0,
-        has_config: true,
-        meta_part_uuid: p0_p2.part_uuid_guid(),
-        intent_part_uuid: p0_p3.part_uuid_guid(),
-    });
+    members.push(MemberMeta::new_parity(
+        PartUuid::try_from(p0_p1.part_uuid_guid()).unwrap(),
+        ParityKind::P,
+        MemberState::Ok,
+        p0_p1.len_bytes(lbs),
+        0,
+        Some(PartUuid::try_from(p0_p2.part_uuid_guid()).unwrap()),
+        Some(PartUuid::try_from(p0_p3.part_uuid_guid()).unwrap()),
+    ));
 
     // Format q0 with standard GPT P1+P2, and dedicated FERRAID_INTENT_TYPE_GUID on nvme_intent.img (External).
     let q0_lock = open_exclusive_backing(&q0, AccessMode::ReadWrite).unwrap();
@@ -1644,25 +1652,27 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     ))
     .unwrap();
     mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
-    members.push(MemberMeta {
-        part_uuid: q0_fmt.part_uuid,
-        role: MemberRole::Parity,
-        state: MemberState::Ok,
-        usable_bytes: q0_fmt.usable_bytes,
-        slot: 1,
-        parity_epoch: 0,
-        has_config: q0_fmt.has_config,
-        meta_part_uuid: q0_fmt.meta_part_uuid,
-        intent_part_uuid: nvme_p1.part_uuid_guid(),
-    });
+    members.push(MemberMeta::new_parity(
+        PartUuid::try_from(q0_fmt.part_uuid).unwrap(),
+        ParityKind::Q,
+        MemberState::Ok,
+        q0_fmt.usable_bytes,
+        0,
+        q0_fmt
+            .has_config
+            .then(|| PartUuid::try_from(q0_fmt.meta_part_uuid).unwrap()),
+        Some(PartUuid::try_from(nvme_p1.part_uuid_guid()).unwrap()),
+    ));
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid,
-        array_name: "p2intent".into(),
+        array_guid: PoolGuid::try_from(array_guid).unwrap(),
+        array_name: PoolName::new("p2intent").unwrap(),
         granule_size: 4096,
         region_size: region,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: Vec::new(),
     };
@@ -1735,7 +1745,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
             new_meta_part_uuid: sp_meta_part_uuid,
             new_intent_part_uuid: Guid::ZERO,
             cursor_granule: 16,
-            parity_epoch: p0_m.parity_epoch,
+            parity_epoch: p0_m.parity_epoch(),
         },
     )
     .unwrap();

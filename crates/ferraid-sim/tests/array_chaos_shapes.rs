@@ -32,8 +32,8 @@ use ferraid_core::intent::{
 };
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_core::rebuild_state::RebuildState;
@@ -917,20 +917,28 @@ fn coord_guid(seed: u64, tag: u8, idx: u8) -> Guid {
     Guid(b)
 }
 
+fn coord_part_uuid(seed: u64, tag: u8, idx: u8) -> PartUuid {
+    PartUuid::try_new(coord_guid(seed, tag, idx)).expect("non-zero part uuid")
+}
+
+fn coord_pool_guid(seed: u64, tag: u8, idx: u8) -> PoolGuid {
+    PoolGuid::try_new(coord_guid(seed, tag, idx)).expect("non-zero pool guid")
+}
+
 /// RefCell-await-safe `CoordinatorConfig` storing `Rc<ConfigMirror<SimDev>>` behind
 /// an `AsyncMutex` (simulating the coordinator's `ConfigManager` + `reconcile_failed_members`),
 /// so no `RefCell` borrow is ever held across an `.await`.
 struct CoordinatorConfig {
     lock: AsyncMutex,
     mirror: RefCell<Rc<ConfigMirror<SimDev>>>,
-    fanout_guids: RefCell<Vec<Guid>>,
-    all_disks: RefCell<Vec<(Guid, SimDev, u64)>>,
+    fanout_guids: RefCell<Vec<PartUuid>>,
+    all_disks: RefCell<Vec<(PartUuid, SimDev, u64)>>,
     commits: Cell<u64>,
 }
 
 impl CoordinatorConfig {
-    fn new(mirror: ConfigMirror<SimDev>, initial_disks: Vec<(Guid, SimDev, u64)>) -> Rc<Self> {
-        let guids: Vec<Guid> = initial_disks.iter().map(|(g, _, _)| *g).collect();
+    fn new(mirror: ConfigMirror<SimDev>, initial_disks: Vec<(PartUuid, SimDev, u64)>) -> Rc<Self> {
+        let guids: Vec<PartUuid> = initial_disks.iter().map(|(g, _, _)| *g).collect();
         Rc::new(Self {
             lock: AsyncMutex::new(),
             mirror: RefCell::new(Rc::new(mirror)),
@@ -995,7 +1003,7 @@ impl CoordinatorConfig {
     /// record it in `all_disks` for post-run audits.
     async fn add_peer_and_commit(
         &self,
-        new_guid: Guid,
+        new_guid: PartUuid,
         new_dev: SimDev,
         new_usable: u64,
         edit: impl FnMut(&mut ArrayMeta),
@@ -1031,9 +1039,9 @@ impl CoordinatorConfig {
     async fn reconcile_failed_members(
         &self,
         core: &ArrayCore<SimDev>,
-        slot_guids: &RefCell<BTreeMap<DiskRef, Guid>>,
+        slot_guids: &RefCell<BTreeMap<DiskRef, PartUuid>>,
     ) -> Result<(), String> {
-        let failed_guids: Vec<Guid> = {
+        let failed_guids: Vec<PartUuid> = {
             let sg = slot_guids.borrow();
             let cur = self.current();
             core.health()
@@ -1075,8 +1083,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .map(|i| (8 + (i as u64) * 2) * GRANULE) // ragged: 32, 40, 48 (, 56) KiB
             .collect();
         let pc = pcover(&data_usable_lens, GRANULE);
-        let array_guid = coord_guid(seed, 0xAA, 0);
-        let uuid = array_guid.0;
+        let array_guid = coord_pool_guid(seed, 0xAA, 0);
+        let uuid = array_guid.as_guid().0;
 
         let mut ex = SimExecutor::from_seed(seed);
 
@@ -1097,38 +1105,32 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
         // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 slices.
         let mut members = Vec::with_capacity(n_data + N_PARITY as usize);
-        let mut slot_guids_map: BTreeMap<DiskRef, Guid> = BTreeMap::new();
-        let mut init_disk_entries: Vec<(Guid, SimDev, u64)> = Vec::new();
+        let mut slot_guids_map: BTreeMap<DiskRef, PartUuid> = BTreeMap::new();
+        let mut init_disk_entries: Vec<(PartUuid, SimDev, u64)> = Vec::new();
         for i in 0..n_data {
-            let guid = coord_guid(seed, 0xD0, i as u8);
+            let guid = coord_part_uuid(seed, 0xD0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
-            members.push(MemberMeta {
-                part_uuid: guid,
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: data_usable_lens[i],
-                slot: i as u8,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: coord_guid(seed, 0xA0, i as u8),
-                intent_part_uuid: Guid::ZERO,
-            });
+            members.push(MemberMeta::new_data(
+                guid,
+                DataSlot::new(i as u8).expect("valid data slot"),
+                MemberState::Ok,
+                data_usable_lens[i],
+                Some(coord_part_uuid(seed, 0xA0, i as u8)),
+            ));
             init_disk_entries.push((guid, raw_data[i].clone(), data_usable_lens[i]));
         }
         for (j, p_dev) in raw_parity.iter().enumerate().take(N_PARITY as usize) {
-            let guid = coord_guid(seed, 0xE0, j as u8);
+            let guid = coord_part_uuid(seed, 0xE0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
-            members.push(MemberMeta {
-                part_uuid: guid,
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: pc,
-                slot: j as u8,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: coord_guid(seed, 0xB0, j as u8),
-                intent_part_uuid: Guid::ZERO,
-            });
+            members.push(MemberMeta::new_parity(
+                guid,
+                ParityKind::try_from(j as u8).expect("valid parity kind"),
+                MemberState::Ok,
+                pc,
+                0,
+                Some(coord_part_uuid(seed, 0xB0, j as u8)),
+                None,
+            ));
             init_disk_entries.push((guid, p_dev.clone(), pc));
         }
 
@@ -1136,9 +1138,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
             array_guid,
-            array_name: format!("race-pool-{seed}"),
+            array_name: PoolName::new(format!("race-pool-{seed}")).expect("valid pool name"),
             granule_size: GRANULE,
             region_size: REGION,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members,
             lineage: vec![],
         };
@@ -1182,7 +1186,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let live_parity: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_parity));
         let live_intents: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_intents));
         let rebuild_state_page: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
-        let slot_guids: Rc<RefCell<BTreeMap<DiskRef, Guid>>> =
+        let slot_guids: Rc<RefCell<BTreeMap<DiskRef, PartUuid>>> =
             Rc::new(RefCell::new(slot_guids_map));
         let stop_flag = Rc::new(Cell::new(false));
         let lifecycle_done = Rc::new(Cell::new(false));
@@ -1339,10 +1343,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Parity(_) => MemberRole::Parity,
                 };
                 let rs1 = RebuildState {
-                    array_guid,
+                    array_guid: array_guid.as_guid(),
                     member_role: target_role,
                     clean_pause: false,
-                    old_part_uuid: old_guid,
+                    old_part_uuid: old_guid.as_guid(),
                     new_part_uuid: spare1_guid,
                     new_meta_part_uuid: spare1_guid,
                     new_intent_part_uuid: Guid::ZERO,
@@ -1406,7 +1410,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     .expect("reconcile second failure");
 
                 // Replace `first_target` with spare #2 and drive rebuild to completion!
-                let spare2_guid = coord_guid(seed, 0xF2, 2);
+                let spare2_guid = coord_part_uuid(seed, 0xF2, 2);
                 let (spare2, spare2_usable) = match first_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
@@ -1465,7 +1469,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 sg.borrow_mut().insert(first_target, spare2_guid);
 
                 // Replace & rebuild `second_target` with spare #3 as well!
-                let spare3_guid = coord_guid(seed, 0xF3, 3);
+                let spare3_guid = coord_part_uuid(seed, 0xF3, 3);
                 let old2_guid = sg.borrow()[&second_target];
                 let (spare3, spare3_usable) = match second_target {
                     DiskRef::Data(i) => (

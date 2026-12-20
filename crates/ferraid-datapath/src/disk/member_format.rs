@@ -1072,7 +1072,11 @@ mod tests {
     use crate::test_support::temp_disk;
     use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
     use ferraid_core::file_dev::FileDev;
-    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, ArrayMeta, MemberMeta, MemberState};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, MemberMeta, MemberState, PartUuid,
+        PoolGuid, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
 
     const REGION: u64 = 16384;
 
@@ -1190,33 +1194,29 @@ mod tests {
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid,
-            array_name: "tank".into(),
+            array_guid: PoolGuid::try_from(array_guid).unwrap(),
+            array_name: PoolName::new("tank").unwrap(),
             granule_size: 4096,
             region_size: REGION,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: Guid([0x02; 16]),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: res.usable_bytes,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: res.part_uuid,
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: res.usable_bytes,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: res.meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::from_bytes([0x02; 16]).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    res.usable_bytes,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(res.part_uuid).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    res.usable_bytes,
+                    0,
+                    Some(PartUuid::try_from(res.meta_part_uuid).unwrap()),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };

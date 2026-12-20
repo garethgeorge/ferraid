@@ -19,7 +19,7 @@ use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
 use ferraid_core::config_store::{ConfigStoreError, FailedReplica, ReplicaOrigin};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildResumeDecision, compute_resume_plan};
 use ferraid_proto::status::FailureReason;
@@ -295,7 +295,7 @@ pub(super) fn assemble_core(
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.
-    let absent_ok_parity: Vec<Guid> = if opts.allow_degraded {
+    let absent_ok_parity: Vec<PartUuid> = if opts.allow_degraded {
         assembly
             .parity
             .iter()
@@ -394,7 +394,7 @@ pub(super) fn assemble_core(
     let layout = meta
         .to_layout()
         .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
-    let array_guid = meta.array_guid;
+    let array_guid = meta.array_guid.as_guid();
     let uuid = *array_guid.as_bytes();
 
     // Per-member lock-free OS latency blocks (keyed by DiskRef, shared across
@@ -482,10 +482,10 @@ pub(super) fn assemble_core(
         let label = md.member.label();
         let expected = intent_params_with_epoch(
             uuid,
-            md.member.part_uuid.0,
+            *md.member.part_uuid.as_bytes(),
             layout.region_size(),
             parity_cover,
-            md.member.parity_epoch,
+            md.member.parity_epoch(),
         );
         if md.member.state == MemberState::Failed || md.dev.is_none() {
             plans.push(ParityIntentPlan {
@@ -501,7 +501,7 @@ pub(super) fn assemble_core(
             });
             continue;
         }
-        let target = if !md.member.intent_part_uuid.is_zero() {
+        let target = if md.member.intent_part_uuid().is_some() {
             md.intent_part
                 .as_ref()
                 .map(|(dev, loc)| ParityIntentTarget::Partition {
@@ -662,16 +662,17 @@ pub(super) fn assemble_core(
         .data
         .iter()
         .map(|md| {
-            DataSlot::new(md.member.slot)
-                .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot))
+            DataSlot::new(md.member.slot())
+                .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let parity_kinds: Vec<ParityKind> = assembly
         .parity
         .iter()
         .map(|md| {
-            ParityKind::try_from(md.member.slot)
-                .map_err(|e| anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot))
+            ParityKind::try_from(md.member.slot()).map_err(|e| {
+                anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot())
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let core: Rc<Core> =
@@ -691,7 +692,7 @@ pub(super) fn assemble_core(
         .chain(assembly.parity.iter())
         .map(|md| {
             (
-                md.member.part_uuid,
+                md.member.part_uuid.as_guid(),
                 MemberRuntime {
                     dev_path: md.path.display().to_string(),
                     meta_path: md.meta_path.clone(),
@@ -711,7 +712,7 @@ pub(super) fn assemble_core(
                 md.member.label()
             );
             core.mark_absent(dref);
-            if let Some(rt) = members.get_mut(&md.member.part_uuid) {
+            if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::AbsentOnBoot);
             }
         } else if md.member.state == MemberState::Failed {
@@ -725,7 +726,7 @@ pub(super) fn assemble_core(
             } else {
                 core.fail_disk_for_recovery(dref);
             }
-            if let Some(rt) = members.get_mut(&md.member.part_uuid) {
+            if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::ConfigFailed);
             }
         }
@@ -735,7 +736,7 @@ pub(super) fn assemble_core(
         let is_absent = md.dev.is_none();
         if is_absent && md.member.state == MemberState::Ok && opts.read_only {
             core.mark_absent(dref);
-            if let Some(rt) = members.get_mut(&md.member.part_uuid) {
+            if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::AbsentOnBoot);
             }
         } else if md.member.state == MemberState::Failed || is_absent || intent_missing[j] {
@@ -745,7 +746,7 @@ pub(super) fn assemble_core(
             } else {
                 FailureReason::ConfigFailed
             };
-            if let Some(rt) = members.get_mut(&md.member.part_uuid) {
+            if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(reason);
             }
         }
@@ -783,7 +784,7 @@ pub(super) fn assemble_core(
         .enumerate()
         .map(|(i, md)| VdevSpec {
             label: md.member.label(),
-            guid: md.member.part_uuid,
+            guid: md.member.part_uuid.as_guid(),
             size_bytes: vdev_sizes[i],
             io_align: core.vdev_io_align(i).unwrap_or(512),
         })
@@ -856,7 +857,7 @@ fn resolve_resume_plan(
     let Some(rstate) = read_rebuild_state(&rstate_path)? else {
         return Ok(None);
     };
-    if rstate.array_guid != meta.array_guid {
+    if rstate.array_guid != meta.array_guid.as_guid() {
         log::warn!(
             "discarding rebuild checkpoint {} with mismatched array_guid",
             rstate_path.display()
@@ -878,9 +879,9 @@ fn resolve_resume_plan(
 
     let decision = compute_resume_plan(
         &rstate,
-        old_m.role,
+        old_m.role(),
         old_m.state == MemberState::Failed,
-        old_m.parity_epoch,
+        old_m.parity_epoch(),
         boot_dirty_regions,
         granules_per_region,
     );
@@ -928,8 +929,8 @@ fn resolve_resume_plan(
         return Ok(Some(MatchedResumeSpare {
             member_label: old_label,
             dref,
-            role: old_m.role,
-            old_guid: old_m.part_uuid,
+            role: old_m.role(),
+            old_guid: old_m.part_uuid.as_guid(),
             spare_guid,
             cursor_granule,
             recompute_regions,
@@ -953,8 +954,8 @@ fn resolve_resume_plan(
             return Ok(Some(MatchedResumeSpare {
                 member_label: old_label,
                 dref,
-                role: old_m.role,
-                old_guid: old_m.part_uuid,
+                role: old_m.role(),
+                old_guid: old_m.part_uuid.as_guid(),
                 spare_guid: generate_guid()?,
                 cursor_granule,
                 recompute_regions,

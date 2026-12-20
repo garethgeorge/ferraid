@@ -318,7 +318,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
 
     // 1. Local stopped / registered host configs (`<dir>/*/config.img`).
     for (_path, env) in scan_host_configs_in_dirs(&host_dirs) {
-        let guid = env.meta.array_guid;
+        let guid = env.meta.array_guid.as_guid();
         let redundancy_warning = if env.meta.config_placement == ConfigPlacement::Host {
             let paths = host_config_paths_for_pool(&host_dirs, guid);
             let copies = paths.iter().filter(|p| p.is_file()).count();
@@ -342,7 +342,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
                 st.array_guid == guid
                     && env.meta.members.iter().any(|m| {
                         m.state == MemberState::Failed
-                            && m.role == st.member_role
+                            && m.role() == st.member_role
                             && member_matches_part_uuid(m, st.old_part_uuid)
                     })
             });
@@ -350,7 +350,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
             guid,
             KnownPool {
                 pool_guid: guid,
-                pool_name: env.meta.array_name.clone(),
+                pool_name: env.meta.array_name.to_string(),
                 is_live: false,
                 runtime_meta: None,
                 admin_sock,
@@ -458,7 +458,7 @@ pub fn discover_all_pools(
             if entry.meta.is_none() || group.seqno > entry.config_seqno {
                 entry.config_seqno = group.seqno;
                 if entry.pool_name.is_empty() || !entry.is_live {
-                    entry.pool_name = group.meta.array_name.clone();
+                    entry.pool_name = group.meta.array_name.to_string();
                 }
                 entry.meta = Some(group.meta);
             }
@@ -469,11 +469,11 @@ pub fn discover_all_pools(
                         && let Some(m) = meta
                             .members
                             .iter()
-                            .find(|m| m.has_config && m.meta_part_uuid == mpu)
+                            .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
                     {
                         entry
                             .member_paths
-                            .insert(m.part_uuid, p.display().to_string());
+                            .insert(m.part_uuid.as_guid(), p.display().to_string());
                     }
                 }
             }
@@ -1162,7 +1162,7 @@ impl PoolService {
             (
                 Vec::new(),
                 cfg.scan_dir.clone(),
-                Some((env.meta.array_guid, env.meta.clone())),
+                Some((env.meta.array_guid.as_guid(), env.meta.clone())),
             )
         } else {
             // Single read-only scan across host configs and explicit `--scan-dir`
@@ -1197,11 +1197,11 @@ impl PoolService {
             .or_else(|| probed_meta.as_ref().map(|(_, m)| m));
 
         let known_guid: Option<Guid> = pre_meta
-            .map(|m| m.array_guid)
+            .map(|m| m.array_guid.as_guid())
             .or_else(|| Guid::parse(&query).ok());
 
         if let Some(meta) = pre_meta {
-            if !matches_pool_selector(&query, &meta.array_name, &meta.array_guid) {
+            if !matches_pool_selector(&query, &meta.array_name, &meta.array_guid.as_guid()) {
                 bail!(
                     "the given devices belong to pool '{}' ({}), not '{query}'",
                     meta.array_name,
@@ -1209,8 +1209,10 @@ impl PoolService {
                 );
             }
             validate_safe_name(&meta.array_name).context("invalid pool name in config")?;
-            if classify_pool_locality(meta.array_guid, &host_dirs) == PoolLocality::Foreign {
-                let g = meta.array_guid;
+            if classify_pool_locality(meta.array_guid.as_guid(), &host_dirs)
+                == PoolLocality::Foreign
+            {
+                let g = meta.array_guid.as_guid();
                 return Err(CliExitError::conflict(
                     format!(
                         "pool '{}' ({}) is a foreign pool (not imported on this host); \
@@ -1300,9 +1302,9 @@ impl PoolService {
         // Post-open verification under `pool.lock` + `UringDev` exclusive `flock`s:
         // reject any GUID drift or foreign-pool substitution.
         if let Some(expected_guid) = known_guid
-            && boot.meta.array_guid != expected_guid
+            && boot.meta.array_guid.as_guid() != expected_guid
         {
-            let got = boot.meta.array_guid;
+            let got = boot.meta.array_guid.as_guid();
             abort_boot(boot);
             bail!(
                 "assembled pool GUID {} does not match pre-locked pool GUID {}; \
@@ -1311,9 +1313,11 @@ impl PoolService {
                 &expected_guid.to_hex()[..12]
             );
         }
-        if classify_pool_locality(boot.meta.array_guid, &host_dirs) == PoolLocality::Foreign {
-            let g = boot.meta.array_guid;
-            let name = boot.meta.array_name.clone();
+        if classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs)
+            == PoolLocality::Foreign
+        {
+            let g = boot.meta.array_guid.as_guid();
+            let name = boot.meta.array_name.to_string();
             abort_boot(boot);
             return Err(CliExitError::conflict(
                 format!(
@@ -1327,8 +1331,12 @@ impl PoolService {
             )
             .into());
         }
-        if !matches_pool_selector(&query, &boot.meta.array_name, &boot.meta.array_guid) {
-            let found = boot.meta.array_name.clone();
+        if !matches_pool_selector(
+            &query,
+            &boot.meta.array_name,
+            &boot.meta.array_guid.as_guid(),
+        ) {
+            let found = boot.meta.array_name.to_string();
             abort_boot(boot);
             bail!("the given devices belong to pool '{found}', not '{query}'");
         }
@@ -1337,8 +1345,8 @@ impl PoolService {
             return Err(e.context("invalid pool name in assembled config"));
         }
 
-        let array_name = boot.meta.array_name.clone();
-        let array_guid = boot.meta.array_guid;
+        let array_name = boot.meta.array_name.to_string();
+        let array_guid = boot.meta.array_guid.as_guid();
         let boot_id = boot.boot_id;
 
         if known_guid.is_none() {
@@ -2268,7 +2276,7 @@ mod tests {
         opts.host_config_dirs = vec![host_dir];
         let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
         boot.waiter.wait().unwrap();
-        assert_eq!(created.array_guid, boot.meta.array_guid);
+        assert_eq!(created.array_guid, boot.meta.array_guid.as_guid());
 
         let handler = PoolIpcHandler {
             coord: boot.handle.clone(),
@@ -2457,40 +2465,37 @@ mod tests {
     fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
         use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
         use ferraid_core::meta::{
-            ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+            PartUuid, PoolGuid, PoolName,
         };
         use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::Host,
-            array_guid: guid,
-            array_name: name.into(),
+            array_guid: PoolGuid::try_from(guid).unwrap(),
+            array_name: PoolName::new(name).unwrap(),
             granule_size: 4096,
             region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: Guid([guid.0[0].wrapping_add(1); 16]),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: Guid([guid.0[0].wrapping_add(2); 16]),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(Guid([guid.0[0].wrapping_add(1); 16])).unwrap(),
+                    ferraid_core::parity::DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(Guid([guid.0[0].wrapping_add(2); 16])).unwrap(),
+                    ferraid_core::parity::ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    None,
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };

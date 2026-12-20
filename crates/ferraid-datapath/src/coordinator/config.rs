@@ -411,8 +411,10 @@ mod tests {
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::sealed::PAGE_SIZE;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
+        MemberState, PartUuid, PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -454,37 +456,33 @@ mod tests {
         let fmt0 = commit_gpt_member(d0_path, &f0, &plan0).unwrap();
         let fmt1 = commit_gpt_member(p0_path, &f1, &plan1).unwrap();
 
-        let array_guid = Guid([0xA1; 16]);
+        let array_guid = PoolGuid::from_bytes([0xA1; 16]).unwrap();
         let doc = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
             array_guid,
-            array_name: pool_name.into(),
+            array_name: PoolName::new(pool_name).unwrap(),
             granule_size: 4096,
             region_size: 64 * 4096,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: fmt0.part_uuid,
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: fmt0.usable_bytes.min(fmt1.usable_bytes),
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: fmt0.meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: fmt1.part_uuid,
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: fmt0.usable_bytes.min(fmt1.usable_bytes),
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: fmt1.meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(fmt0.part_uuid).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    fmt0.usable_bytes.min(fmt1.usable_bytes),
+                    PartUuid::try_new(fmt0.meta_part_uuid),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(fmt1.part_uuid).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    fmt0.usable_bytes.min(fmt1.usable_bytes),
+                    0,
+                    PartUuid::try_new(fmt1.meta_part_uuid),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };
@@ -591,8 +589,12 @@ mod tests {
         let (r1, r2) = drive_to_completion(&exe, &reactor, async move {
             let t1 = exe2.spawn(async move {
                 test_mgr_commit(&m1, |m| {
-                    m.array_name = "tank-2".into();
-                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid == first_guid) {
+                    m.array_name = PoolName::new("tank-2").unwrap();
+                    if let Some(mm) = m
+                        .members
+                        .iter_mut()
+                        .find(|mm| mm.part_uuid.as_guid() == first_guid)
+                    {
                         mm.state = MemberState::Failed;
                     }
                 })
@@ -600,7 +602,7 @@ mod tests {
             });
             let t2 = exe2.spawn(async move {
                 test_mgr_commit(&m2, |m| {
-                    m.array_name = "tank-3".into();
+                    m.array_name = PoolName::new("tank-3").unwrap();
                 })
                 .await
             });
@@ -625,7 +627,7 @@ mod tests {
         make_sparse(&scratch_path, p2_len0);
         let scratch_dev = FileDev::open(&scratch_path, true).unwrap();
         let mut decoy_base = mgr.current().0;
-        decoy_base.array_name = "decoy-pre".into();
+        decoy_base.array_name = PoolName::new("decoy-pre").unwrap();
         let decoy_mirror = smol::block_on(ConfigMirror::format(
             vec![(scratch_dev, ReplicaOrigin::Disk)],
             decoy_base,
@@ -633,7 +635,7 @@ mod tests {
         .unwrap();
         for n in 2..=4 {
             smol::block_on(decoy_mirror.update(|m| {
-                m.array_name = format!("decoy-{n}");
+                m.array_name = PoolName::new(format!("decoy-{n}")).unwrap();
             }))
             .unwrap();
         }
@@ -656,7 +658,7 @@ mod tests {
         let mgr_warm = mgr.clone();
         let seq4 = drive_to_completion(&exe, &reactor, async move {
             test_mgr_commit(&mgr_warm, |m| {
-                m.array_name = "tank-warm".into();
+                m.array_name = PoolName::new("tank-warm").unwrap();
             })
             .await
         })
@@ -687,7 +689,7 @@ mod tests {
             final_doc
                 .members
                 .iter()
-                .find(|m| m.part_uuid == first_guid)
+                .find(|m| m.part_uuid.as_guid() == first_guid)
                 .unwrap()
                 .state,
             MemberState::Failed
@@ -809,7 +811,7 @@ mod tests {
             },
             |tags| *slot_tags.borrow_mut() = tags.to_vec(),
             |m| {
-                m.array_name = "tank-phase2".into();
+                m.array_name = PoolName::new("tank-phase2").unwrap();
             },
         ));
 
@@ -837,44 +839,40 @@ mod tests {
     fn peer_host_failure_mid_commit_survives_emits_degraded_and_flips_single_copy() {
         use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
         use ferraid_core::array::ArrayStats;
-        use ferraid_core::meta::{MemberMeta, MemberRole};
+        use ferraid_core::meta::MemberMeta;
         use ferraid_proto::rpc::EventKind;
         use ferraid_proto::status::ArrayState;
 
         let dir = tempdir();
-        let array_guid = Guid([0xB2; 16]);
+        let array_guid = PoolGuid::from_bytes([0xB2; 16]).unwrap();
         let g0 = Guid([0x01; 16]);
         let g1 = Guid([0x02; 16]);
         let doc = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::Host,
             array_guid,
-            array_name: "ext-peer".into(),
+            array_name: PoolName::new("ext-peer").unwrap(),
             granule_size: 4096,
             region_size: 64 * 4096,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: g0,
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: g1,
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(g0).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(g1).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    None,
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };
@@ -973,7 +971,7 @@ mod tests {
             },
             |tags| *tags_ref.borrow_mut() = tags.to_vec(),
             |m| {
-                m.array_name = "ext-peer-surviving".into();
+                m.array_name = PoolName::new("ext-peer-surviving").unwrap();
             },
         ));
         assert_eq!(res, Ok(3));
@@ -1066,7 +1064,7 @@ mod tests {
             |tags| *slot_tags.borrow_mut() = tags.to_vec(),
             |m| {
                 apply_count.fetch_add(1, Ordering::Relaxed);
-                m.array_name = "tank-phase2".into();
+                m.array_name = PoolName::new("tank-phase2").unwrap();
             },
         ));
 

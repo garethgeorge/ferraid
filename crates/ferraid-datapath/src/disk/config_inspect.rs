@@ -246,8 +246,10 @@ mod tests {
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::config_page::SlotInspectStatus;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+        MemberState, PartUuid, PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
 
     use crate::disk::host_config::{CONFIG_IMG_BYTES, create_or_ensure_config_img};
     use crate::test_support::tempdir;
@@ -264,33 +266,29 @@ mod tests {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::Host,
-            array_guid: pool_guid,
-            array_name: pool_name.to_string(),
+            array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+            array_name: PoolName::new(pool_name).unwrap(),
             granule_size: 64 << 10,
             region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: guid(10),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: guid(20),
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(guid(10)).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(guid(20)).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    None,
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         }

@@ -209,7 +209,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice) -> PairEval {
         if guid_eq(tg, FERRAID_META_TYPE_GUID) || guid_eq(tg, FERRAID_INTENT_TYPE_GUID) {
             return PairEval::NoMatch;
         }
-        if member.role == MemberRole::Data && guid_eq(tg, FERRAID_PARITY_TYPE_GUID) {
+        if member.role() == MemberRole::Data && guid_eq(tg, FERRAID_PARITY_TYPE_GUID) {
             return PairEval::NoMatch;
         }
     }
@@ -218,7 +218,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice) -> PairEval {
         return PairEval::NoMatch;
     };
 
-    if cand_guid != member.part_uuid {
+    if cand_guid != member.part_uuid.as_guid() {
         return PairEval::NoMatch;
     }
 
@@ -265,7 +265,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
                 candidate: candidates[ci].clone(),
                 members: mis
                     .iter()
-                    .map(|&mi| (members[mi].part_uuid, members[mi].label()))
+                    .map(|&mi| (members[mi].part_uuid.as_guid(), members[mi].label()))
                     .collect(),
             });
         }
@@ -282,7 +282,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
         // Hard Gate 2b: >= 2 candidates matching 1 member is an unconditional error.
         if matches.len() >= 2 {
             errors.push(BindError::AmbiguousMember {
-                member_guid: member.part_uuid,
+                member_guid: member.part_uuid.as_guid(),
                 member_label: label,
                 candidates: matches.iter().map(|&ci| candidates[ci].clone()).collect(),
             });
@@ -291,7 +291,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
 
         if let Some(&ci) = matches.first() {
             bindings.push(MemberBinding {
-                member_guid: member.part_uuid,
+                member_guid: member.part_uuid.as_guid(),
                 member_label: label,
                 candidate: candidates[ci].clone(),
             });
@@ -301,7 +301,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
         if !size_rejects[mi].is_empty() {
             for &(ci, required_end) in &size_rejects[mi] {
                 errors.push(BindError::SizeMismatch {
-                    member_guid: member.part_uuid,
+                    member_guid: member.part_uuid.as_guid(),
                     member_label: label.clone(),
                     required_end,
                     candidate: candidates[ci].clone(),
@@ -310,7 +310,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
             continue;
         }
 
-        missing.push((member.part_uuid, label));
+        missing.push((member.part_uuid.as_guid(), label));
     }
 
     BindResult {
@@ -328,7 +328,8 @@ pub fn bind_array_members(meta: &ArrayMeta, candidates: &[CandidateDevice]) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::meta::{MemberRole, MemberState};
+    use ferraid_core::meta::{MemberState, PartUuid};
+    use ferraid_core::parity::DataSlot;
 
     const DISK_LEN: u64 = 100 << 20;
 
@@ -341,17 +342,13 @@ mod tests {
     }
 
     fn data_member(slot: u8, part_uuid: Guid) -> MemberMeta {
-        MemberMeta {
-            part_uuid,
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: DISK_LEN,
-            slot,
-            parity_epoch: 0,
-            has_config: false,
-            meta_part_uuid: Guid::ZERO,
-            intent_part_uuid: Guid::ZERO,
-        }
+        MemberMeta::new_data(
+            PartUuid::try_from(part_uuid).unwrap(),
+            DataSlot::new(slot).unwrap(),
+            MemberState::Ok,
+            DISK_LEN,
+            None,
+        )
     }
 
     fn cand(path: &str, dev_num: DevNum) -> CandidateDevice {
@@ -435,8 +432,8 @@ mod tests {
         assert_eq!(
             res.missing,
             vec![
-                (m0.part_uuid, "data-0".to_string()),
-                (m1.part_uuid, "data-1".to_string()),
+                (m0.part_uuid.as_guid(), "data-0".to_string()),
+                (m1.part_uuid.as_guid(), "data-1".to_string()),
             ]
         );
     }

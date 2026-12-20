@@ -159,28 +159,26 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
     }
     let _ = writeln!(out, "    members ({}):", meta.members.len());
     for m in &meta.members {
-        let epoch_s = if m.role == MemberRole::Parity {
-            format!(" parity_epoch={}", m.parity_epoch)
+        let epoch_s = if m.role() == MemberRole::Parity {
+            format!(" parity_epoch={}", m.parity_epoch())
         } else {
             String::new()
         };
-        let meta_s = if m.has_config {
-            format!(" meta_part_uuid={}", m.meta_part_uuid)
-        } else {
-            " has_config=false".to_string()
+        let meta_s = match m.meta_part_uuid {
+            Some(mpu) => format!(" meta_part_uuid={mpu}"),
+            None => " has_config=false".to_string(),
         };
-        let intent_s = if !m.intent_part_uuid.is_zero() {
-            format!(" intent_part_uuid={}", m.intent_part_uuid)
-        } else {
-            String::new()
+        let intent_s = match m.intent_part_uuid() {
+            Some(ipu) => format!(" intent_part_uuid={ipu}"),
+            None => String::new(),
         };
         let _ = writeln!(
             out,
             "      {} [{}] {:?} slot={} usable={} ({}) part_uuid={}{}{}{}",
             m.label(),
-            role_str(m.role),
+            role_str(m.role()),
             m.state,
-            m.slot,
+            m.slot(),
             m.usable_bytes,
             human_bytes(m.usable_bytes),
             m.part_uuid,

@@ -41,8 +41,8 @@ use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
-    MemberState, MetaError,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberRole, MemberRoleSpec, MemberState, MetaError, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::drive;
@@ -169,8 +169,16 @@ async fn verify_all_against_oracle(
 /// Self-contained symmetric array rig with 8 KiB Partition 2 config devs
 /// on EVERY member (data + parity), payload `SimDev`s, host 8 KiB `SimDev`, and
 /// a byte-for-byte data oracle.
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 struct GptRig {
-    array_guid: Guid,
+    array_guid: PoolGuid,
     data_lens: Vec<u64>,
     parity_len: u64,
     granule_size: u64,
@@ -181,7 +189,7 @@ struct GptRig {
     parity_payloads: Vec<SimDev>,
     parity_metas: Vec<SimDev>,
     parity_intents: Vec<SimDev>,
-    parity_guids: Vec<Guid>,
+    parity_guids: Vec<PartUuid>,
     host: SimDev,
     oracle: Vec<Vec<u8>>,
 }
@@ -204,7 +212,7 @@ impl GptRig {
         .expect("valid layout");
         let parity_len = layout.required_parity_len_aligned(data_lens.iter().copied(), 4096);
         let region_count = parity_len.div_ceil(region_size).max(1);
-        let array_guid = make_guid(0xAA, 0, seed);
+        let array_guid = make_pool_guid(0xAA, 0, seed);
 
         let data_devs: Vec<SimDev> = data_lens
             .iter()
@@ -233,44 +241,40 @@ impl GptRig {
         let mut members = Vec::with_capacity(data_lens.len() + n_parity);
         let mut data_guids = Vec::with_capacity(data_lens.len());
         for (i, &len) in data_lens.iter().enumerate() {
-            let dguid = make_guid(0xD0, i as u8, seed);
+            let dguid = make_part_uuid(0xD0, i as u8, seed);
             data_guids.push(dguid);
-            members.push(MemberMeta {
-                part_uuid: dguid,
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: len,
-                slot: i as u8,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: make_guid(0xF0, i as u8, seed),
-                intent_part_uuid: Guid::ZERO,
-            });
+            members.push(MemberMeta::new_data(
+                dguid,
+                DataSlot::new(i as u8).expect("valid data slot"),
+                MemberState::Ok,
+                len,
+                Some(make_part_uuid(0xF0, i as u8, seed)),
+            ));
         }
         let mut parity_guids = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
-            let pguid = make_guid(0xE0, j as u8, seed);
+            let pguid = make_part_uuid(0xE0, j as u8, seed);
             parity_guids.push(pguid);
-            members.push(MemberMeta {
-                part_uuid: pguid,
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: parity_len,
-                slot: j as u8,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: make_guid(0xF8, j as u8, seed),
-                intent_part_uuid: make_guid(0xE8, j as u8, seed),
-            });
+            members.push(MemberMeta::new_parity(
+                pguid,
+                ParityKind::try_from(j as u8).expect("valid parity kind"),
+                MemberState::Ok,
+                parity_len,
+                0,
+                Some(make_part_uuid(0xF8, j as u8, seed)),
+                Some(make_part_uuid(0xE8, j as u8, seed)),
+            ));
         }
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
             array_guid,
-            array_name: format!("epoch-pool-{seed:x}"),
+            array_name: PoolName::new(format!("epoch-pool-{seed:x}")).expect("valid pool name"),
             granule_size,
             region_size,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members,
             lineage: vec![],
         };
@@ -280,9 +284,13 @@ impl GptRig {
         // Stamp epoch-0 IntentLogs on each parity member's intent store.
         for (j, pint) in parity_intents.iter().take(n_parity).enumerate() {
             let pintent = pint.clone();
-            let expected0 =
-                IntentParams::new(array_guid.0, parity_guids[j].0, region_size, region_count)
-                    .with_epoch(0);
+            let expected0 = IntentParams::new(
+                array_guid.as_guid().0,
+                parity_guids[j].as_guid().0,
+                region_size,
+                region_count,
+            )
+            .with_epoch(0);
             drive(ex, async move {
                 IntentLog::create(pintent, expected0).await.unwrap();
             });
@@ -343,8 +351,8 @@ impl GptRig {
 
     fn expected_intent_for(&self, p_idx: usize, epoch: u64) -> IntentParams {
         IntentParams::new(
-            self.array_guid.0,
-            self.parity_guids[p_idx].0,
+            self.array_guid.as_guid().0,
+            self.parity_guids[p_idx].as_guid().0,
             self.region_size,
             self.region_count,
         )
@@ -519,7 +527,8 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     let fenced_p0 = fenced_meta.member(p0_guid).expect("p0 in config");
     assert_eq!(fenced_p0.state, MemberState::Failed);
     assert_eq!(
-        fenced_p0.parity_epoch, 1,
+        fenced_p0.parity_epoch(),
+        1,
         "degraded R/W fence MUST bump parity_epoch 0 -> 1"
     );
     drop(m_rc);
@@ -594,9 +603,9 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         MemberState::Failed,
         "stale p0 must stay Failed after replug"
     );
-    assert_eq!(replug_p0.parity_epoch, 1);
+    assert_eq!(replug_p0.parity_epoch(), 1);
 
-    let expected_epoch_1 = rig.expected_intent(replug_p0.parity_epoch);
+    let expected_epoch_1 = rig.expected_intent(replug_p0.parity_epoch());
     let stale_log = rig.open_intent(&mut ex, 0);
     assert!(
         stale_log.was_clean_shutdown(),
@@ -614,7 +623,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     drop(stale_log);
 
     // Step 5: Reattach & rebuild p0 with a fresh ALL-DIRTY IntentLog at parity_epoch == 1.
-    let fresh_log_epoch_1 = rig.create_all_dirty_intent(&mut ex, 0, replug_p0.parity_epoch);
+    let fresh_log_epoch_1 = rig.create_all_dirty_intent(&mut ex, 0, replug_p0.parity_epoch());
     assert_eq!(fresh_log_epoch_1.params().parity_epoch(), 1);
     assert_eq!(
         fresh_log_epoch_1.dirty_regions().len(),
@@ -672,7 +681,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     })
     .unwrap();
     assert_eq!(seq3, 3);
-    assert_eq!(m_rc.current().member(p0_guid).unwrap().parity_epoch, 1);
+    assert_eq!(m_rc.current().member(p0_guid).unwrap().parity_epoch(), 1);
     drop(m_rc);
 
     // Verify full parity consistency against oracle across every stripe.
@@ -742,7 +751,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         assert_eq!(ro_mirror.seqno(), 1);
         let p0_cfg = ro_mirror.current().member(p0_guid).unwrap().clone();
         assert_eq!(p0_cfg.state, MemberState::Ok);
-        assert_eq!(p0_cfg.parity_epoch, 0);
+        assert_eq!(p0_cfg.parity_epoch(), 0);
 
         let standin_p0 = SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "ro-st"));
         let ro_core = ArrayCore::new_with_optional_intents(
@@ -784,9 +793,9 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
     assert!(rep.repropagated.is_empty());
     let p0_after = replug_mirror.current().member(p0_guid).unwrap().clone();
     assert_eq!(p0_after.state, MemberState::Ok);
-    assert_eq!(p0_after.parity_epoch, 0);
+    assert_eq!(p0_after.parity_epoch(), 0);
 
-    let expected_epoch_0 = rig.expected_intent(p0_after.parity_epoch);
+    let expected_epoch_0 = rig.expected_intent(p0_after.parity_epoch());
     let reopened_log = rig.open_intent(&mut ex, 0);
     assert!(reopened_log.was_clean_shutdown());
     assert!(reopened_log.dirty_regions().is_empty());
@@ -909,11 +918,11 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
 
         let imported_meta = m_rc.current();
         for m in imported_meta.members_of(MemberRole::Data) {
-            assert_eq!(m.parity_epoch, 0, "data members keep parity_epoch == 0");
+            assert_eq!(m.parity_epoch(), 0, "data members keep parity_epoch == 0");
         }
         for &pg in &rig.parity_guids {
             assert_eq!(
-                imported_meta.member(pg).unwrap().parity_epoch,
+                imported_meta.member(pg).unwrap().parity_epoch(),
                 1,
                 "every parity member must be bumped to epoch 1 on foreign import"
             );
@@ -923,18 +932,22 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
         {
             let mut ov = imported_meta.clone();
             let last_pg = *rig.parity_guids.last().unwrap();
-            ov.members
+            if let MemberRoleSpec::Parity { parity_epoch, .. } = &mut ov
+                .members
                 .iter_mut()
                 .find(|x| x.part_uuid == last_pg)
                 .unwrap()
-                .parity_epoch = u64::MAX;
+                .role_spec
+            {
+                *parity_epoch = u64::MAX;
+            }
             let err = ov
                 .bump_all_parity_epochs()
                 .expect_err("u64::MAX must overflow");
             assert_eq!(err, MetaError::ParityEpochOverflow(last_pg));
             if n_parity > 1 {
                 assert_eq!(
-                    ov.member(rig.parity_guids[0]).unwrap().parity_epoch,
+                    ov.member(rig.parity_guids[0]).unwrap().parity_epoch(),
                     1,
                     "overflow must not partially mutate earlier parity members"
                 );
@@ -1065,7 +1078,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     let surviving_indices: Vec<usize> = (0..n_parity)
         .filter(|j| !absent_indices.contains(j))
         .collect();
-    let absent_guids: Vec<Guid> = absent_indices
+    let absent_guids: Vec<PartUuid> = absent_indices
         .iter()
         .map(|&j| rig.parity_guids[j])
         .collect();
@@ -1082,7 +1095,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         .expect("RO degraded read_agree");
         assert_eq!(ro_mirror.seqno(), 1);
         for &pg in &rig.parity_guids {
-            assert_eq!(ro_mirror.current().member(pg).unwrap().parity_epoch, 0);
+            assert_eq!(ro_mirror.current().member(pg).unwrap().parity_epoch(), 0);
             assert_eq!(
                 ro_mirror.current().member(pg).unwrap().state,
                 MemberState::Ok
@@ -1128,12 +1141,12 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     for &j in &absent_indices {
         let pm = fenced_meta.member(rig.parity_guids[j]).unwrap();
         assert_eq!(pm.state, MemberState::Failed);
-        assert_eq!(pm.parity_epoch, 1);
+        assert_eq!(pm.parity_epoch(), 1);
     }
     for &j in &surviving_indices {
         let pm = fenced_meta.member(rig.parity_guids[j]).unwrap();
         assert_eq!(pm.state, MemberState::Ok);
-        assert_eq!(pm.parity_epoch, 0, "surviving parity must keep epoch 0");
+        assert_eq!(pm.parity_epoch(), 0, "surviving parity must keep epoch 0");
     }
     drop(m_rc);
 
@@ -1198,7 +1211,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     for &j in &absent_indices {
         let pm = replug_meta.member(rig.parity_guids[j]).unwrap();
         assert_eq!(pm.state, MemberState::Failed);
-        assert_eq!(pm.parity_epoch, 1);
+        assert_eq!(pm.parity_epoch(), 1);
         let stale_log = rig.open_intent(&mut ex, j);
         assert!(stale_log.was_clean_shutdown());
         assert!(stale_log.dirty_regions().is_empty());
@@ -1211,7 +1224,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     for &j in &surviving_indices {
         let pm = replug_meta.member(rig.parity_guids[j]).unwrap();
         assert_eq!(pm.state, MemberState::Ok);
-        assert_eq!(pm.parity_epoch, 0);
+        assert_eq!(pm.parity_epoch(), 0);
         let ok_log = rig.open_intent(&mut ex, j);
         assert!(ok_log.was_clean_shutdown());
         assert!(

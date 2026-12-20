@@ -380,7 +380,10 @@ fn probe_sealed_config_or_intent(
         && let Ok(slice) = fdev.slice(base, CONFIG_MIN_BYTES)
         && let Ok(Some(decoded)) = smol::block_on(read_best(&slice, None))
     {
-        return Some((FerraidMetaKind::Config, Some(decoded.meta.array_guid)));
+        return Some((
+            FerraidMetaKind::Config,
+            Some(decoded.meta.array_guid.as_guid()),
+        ));
     }
     let slots = if len >= (PAGE_SIZE * 2) as u64 {
         2
@@ -881,41 +884,39 @@ mod tests {
     use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
     use ferraid_core::intent::{IntentLog, IntentParams};
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+        MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
     use std::os::unix::fs::FileExt;
 
     fn sample_meta(array_guid: Guid, part_uuid: Guid, meta_part_uuid: Guid) -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid,
-            array_name: "poolx".into(),
+            array_guid: PoolGuid::try_from(array_guid).unwrap(),
+            array_name: PoolName::new("poolx").unwrap(),
             granule_size: 4096,
             region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: Guid([0xD0; 16]),
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: false,
-                    meta_part_uuid: Guid::ZERO,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid,
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 1 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: !meta_part_uuid.is_zero(),
-                    meta_part_uuid,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::from_bytes([0xD0; 16]).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(part_uuid).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    PartUuid::try_new(meta_part_uuid),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         }

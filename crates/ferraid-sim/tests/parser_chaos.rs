@@ -33,9 +33,11 @@ use ferraid_core::intent::{
     IntentBitmapPage, IntentError, IntentHeaderPage, IntentLog, IntentParams, REGIONS_PER_PAGE,
 };
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MAX_ARRAY_NAME_LEN,
-    MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole, MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
+    MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole, MemberState,
+    PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
 use ferraid_proto::rpc::{
     ArrayEvent, ConfirmFlags, JobAction, LatencyHist, PlanAction, RpcErrorCode, RpcRequest,
@@ -59,48 +61,44 @@ fn sample_guid(seed: u8) -> Guid {
     Guid(b)
 }
 
+fn sample_part_uuid(seed: u8) -> PartUuid {
+    PartUuid::try_new(sample_guid(seed)).expect("non-zero part uuid")
+}
+
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        array_guid: sample_guid(0xAA),
-        array_name: "tank".into(),
+        array_guid: PoolGuid::try_new(sample_guid(0xAA)).expect("non-zero pool guid"),
+        array_name: PoolName::new("tank").expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         config_placement: ConfigPlacement::All,
         members: vec![
-            MemberMeta {
-                part_uuid: sample_guid(0x10),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 0,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x11),
-                intent_part_uuid: Guid::ZERO,
-            },
-            MemberMeta {
-                part_uuid: sample_guid(0x20),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 1,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x21),
-                intent_part_uuid: Guid::ZERO,
-            },
-            MemberMeta {
-                part_uuid: sample_guid(0x30),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: 1 << 20,
-                slot: 0,
-                parity_epoch: 0,
-                has_config: true,
-                meta_part_uuid: sample_guid(0x31),
-                intent_part_uuid: Guid::ZERO,
-            },
+            MemberMeta::new_data(
+                sample_part_uuid(0x10),
+                DataSlot::new(0).expect("valid data slot"),
+                MemberState::Ok,
+                1 << 20,
+                Some(sample_part_uuid(0x11)),
+            ),
+            MemberMeta::new_data(
+                sample_part_uuid(0x20),
+                DataSlot::new(1).expect("valid data slot"),
+                MemberState::Ok,
+                1 << 20,
+                Some(sample_part_uuid(0x21)),
+            ),
+            MemberMeta::new_parity(
+                sample_part_uuid(0x30),
+                ParityKind::P,
+                MemberState::Ok,
+                1 << 20,
+                0,
+                Some(sample_part_uuid(0x31)),
+                None,
+            ),
         ],
         lineage: vec![],
     }
@@ -212,16 +210,20 @@ fn fuzz_sealed_page_parser() {
     let mut rng = substream(0x5F90_0001, "parser_chaos.sealed");
     let meta = sample_meta();
     let guid = meta.array_guid;
-    let other_guid = sample_guid(0xBB);
+    let other_guid = PoolGuid::try_new(sample_guid(0xBB)).expect("non-zero pool guid");
 
     let cfg_page =
         ConfigPage::try_from_meta(&meta, 7, 11, CommitPhase::Committed, Hash128::ZERO).unwrap();
     let valid_cfg_bytes = SealedPage::seal_to_bytes(&cfg_page);
 
-    let hdr_page = IntentHeaderPage::new(&IntentParams::new(guid.0, [0x77; 16], 4096, 64), 5, true);
+    let hdr_page = IntentHeaderPage::new(
+        &IntentParams::new(guid.as_guid().0, [0x77; 16], 4096, 64),
+        5,
+        true,
+    );
     let valid_hdr_bytes = SealedPage::seal_to_bytes(&hdr_page);
 
-    let bm_page = IntentBitmapPage::new(guid.0, 5, &[0x5A; 16]);
+    let bm_page = IntentBitmapPage::new(guid.as_guid().0, 5, &[0x5A; 16]);
     let valid_bm_bytes = SealedPage::seal_to_bytes(&bm_page);
 
     let valid_rb_bytes = sample_rebuild_state().encode_page();
@@ -353,7 +355,7 @@ fn fuzz_sealed_page_parser() {
         ];
         page[12] = roles[i % roles.len()];
         if i % 2 == 0 {
-            page[16..32].copy_from_slice(&guid.0);
+            page[16..32].copy_from_slice(&guid.as_guid().0);
         }
         stamp_sealed_trailer(&mut page);
 
@@ -773,8 +775,8 @@ fn fuzz_array_meta_json_and_validate() {
             hostile_docs.push(
                 format!(
                     r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"config_placement":"all","members":[
-                        {{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},
-                        {{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}
+                        {{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},
+                        {{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}
                     ]}}"#
                 )
                 .into_bytes(),
@@ -1174,7 +1176,12 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
                     let rf = m.roll_forward().await;
                     let mut upd = Ok(pre_seq);
                     for _ in 0..2 {
-                        match m.update(|mm| mm.array_name = "bump".into()).await {
+                        match m
+                            .update(|mm| {
+                                mm.array_name = PoolName::new("bump").expect("valid pool name")
+                            })
+                            .await
+                        {
                             Ok(next_s) => {
                                 assert!(
                                     next_s > pre_seq,

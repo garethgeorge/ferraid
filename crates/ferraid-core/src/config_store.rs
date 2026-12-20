@@ -49,7 +49,7 @@ pub use crate::format::config_page::{
 };
 use crate::format::sealed::{PAGE_SIZE, SealedPage};
 use crate::meta::{
-    ArrayMeta, Guid, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetaError,
+    ArrayMeta, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetaError, PoolGuid,
 };
 
 /// Whether a config replica lives on a member disk's GPT Partition 2 or on
@@ -127,7 +127,7 @@ impl From<DevError> for ConfigStoreError {
 /// slot position; device IO errors propagate.
 pub async fn read_both_slots<D: BlockDev>(
     dev: &D,
-    expect_guid: Option<&Guid>,
+    expect_guid: Option<&PoolGuid>,
 ) -> Result<[Option<DecodedConfigPage>; 2], ConfigStoreError> {
     let [raw0, raw1] = AbPair::read_slots::<ConfigPage, D>(dev, 0, 1).await?;
     Ok([
@@ -141,7 +141,7 @@ pub async fn read_both_slots<D: BlockDev>(
 /// both the decoded document and the slot index (`0` or `1`).
 pub async fn read_best_with_slot<D: BlockDev>(
     dev: &D,
-    expect_guid: Option<&Guid>,
+    expect_guid: Option<&PoolGuid>,
 ) -> Result<Option<(DecodedConfigPage, u8)>, ConfigStoreError> {
     let slots = read_both_slots(dev, expect_guid).await?;
     let mut best: Option<(DecodedConfigPage, u8)> = None;
@@ -161,7 +161,7 @@ pub async fn read_best_with_slot<D: BlockDev>(
 /// over `Tentative`).
 pub async fn read_best<D: BlockDev>(
     dev: &D,
-    expect_guid: Option<&Guid>,
+    expect_guid: Option<&PoolGuid>,
 ) -> Result<Option<DecodedConfigPage>, ConfigStoreError> {
     Ok(read_best_with_slot(dev, expect_guid)
         .await?
@@ -349,7 +349,7 @@ fn pick_agreed(
 fn expected_disk_replicas(meta: &ArrayMeta) -> usize {
     meta.members
         .iter()
-        .filter(|m| m.state == MemberState::Ok && m.has_config)
+        .filter(|m| m.state == MemberState::Ok && m.has_config())
         .count()
 }
 
@@ -473,7 +473,7 @@ impl<D: BlockDev> ConfigMirror<D> {
     /// [`Self::retain_replicas`]) before calling [`Self::roll_forward`].
     pub async fn read_agree(
         replicas: Vec<(D, ReplicaOrigin)>,
-        expect_guid: Option<&Guid>,
+        expect_guid: Option<&PoolGuid>,
     ) -> Result<Self, ConfigStoreError> {
         if replicas.is_empty() {
             return Err(ConfigStoreError::NoValidConfig);
@@ -777,7 +777,7 @@ impl<D: BlockDev> ConfigMirror<D> {
     /// [`Self::read_agree`] + [`Self::roll_forward`].
     pub async fn assemble(
         replicas: Vec<(D, ReplicaOrigin)>,
-        expect_guid: Option<&Guid>,
+        expect_guid: Option<&PoolGuid>,
     ) -> Result<(Self, AssembleReport), ConfigStoreError> {
         let mirror = Self::read_agree(replicas, expect_guid).await?;
         let report = mirror.roll_forward().await?;
@@ -1299,39 +1299,61 @@ impl<D: BlockDev> ConfigMirror<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::{ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole};
+    use crate::meta::{
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, PartUuid,
+        PoolName,
+    };
+    use crate::parity::{DataSlot, ParityKind};
     use crate::test_support::{MemDev, block_on};
 
-    fn guid(seed: u8) -> Guid {
-        Guid([seed; 16])
+    fn pool_guid(seed: u8) -> PoolGuid {
+        PoolGuid::from_bytes([seed; 16]).unwrap()
     }
 
-    fn member(seed: u8, role: MemberRole, slot: u8) -> MemberMeta {
-        MemberMeta {
-            part_uuid: guid(seed),
-            role,
-            state: MemberState::Ok,
-            usable_bytes: 1 << 20,
-            slot,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: guid(seed.wrapping_add(0x80)),
-            intent_part_uuid: Guid::ZERO,
-        }
+    fn part_uuid(seed: u8) -> PartUuid {
+        PartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn pool_name(s: &str) -> PoolName {
+        PoolName::parse(s).unwrap()
+    }
+
+    fn data_member(seed: u8, slot: u8) -> MemberMeta {
+        MemberMeta::new_data(
+            part_uuid(seed),
+            DataSlot::new(slot).unwrap(),
+            MemberState::Ok,
+            1 << 20,
+            Some(part_uuid(seed.wrapping_add(0x80))),
+        )
+    }
+
+    fn parity_member(seed: u8, kind: ParityKind) -> MemberMeta {
+        MemberMeta::new_parity(
+            part_uuid(seed),
+            kind,
+            MemberState::Ok,
+            1 << 20,
+            0,
+            Some(part_uuid(seed.wrapping_add(0x80))),
+            None,
+        )
     }
 
     fn meta() -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid: guid(0xAA),
-            array_name: "tank".into(),
+            array_guid: pool_guid(0xAA),
+            array_name: pool_name("tank"),
             granule_size: 4096,
             region_size: 16384,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                member(1, MemberRole::Data, 0),
-                member(2, MemberRole::Data, 1),
-                member(3, MemberRole::Parity, 0),
+                data_member(1, 0),
+                data_member(2, 1),
+                parity_member(3, ParityKind::P),
             ],
             lineage: vec![],
         }
@@ -1376,7 +1398,7 @@ mod tests {
             // Update 2 -> lands in slot 0 (1 - live_slot=1); slot 1 retains seqno 1!
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "tank-v2".into())
+                    .update(|doc| doc.array_name = pool_name("tank-v2"))
                     .await
                     .unwrap(),
                 2
@@ -1384,7 +1406,7 @@ mod tests {
             // Update 3 -> lands in slot 1; slot 0 retains seqno 2!
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "tank-v3".into())
+                    .update(|doc| doc.array_name = pool_name("tank-v3"))
                     .await
                     .unwrap(),
                 3
@@ -1461,7 +1483,7 @@ mod tests {
                     .await
                     .unwrap();
             let err = mirror
-                .update(|doc| doc.array_name = "tank2".into())
+                .update(|doc| doc.array_name = pool_name("tank2"))
                 .await
                 .unwrap_err();
             assert!(matches!(err, ConfigStoreError::CounterOverflow));
@@ -1532,7 +1554,7 @@ mod tests {
             .await
             .unwrap();
             let err = mirror
-                .update(|doc| doc.array_name = "tank3".into())
+                .update(|doc| doc.array_name = pool_name("tank3"))
                 .await
                 .unwrap_err();
             assert!(matches!(err, ConfigStoreError::CounterOverflow));
@@ -1564,7 +1586,7 @@ mod tests {
 
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "tank-v2".into())
+                    .update(|doc| doc.array_name = pool_name("tank-v2"))
                     .await
                     .unwrap(),
                 2
@@ -1580,7 +1602,7 @@ mod tests {
 
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "tank-v3".into())
+                    .update(|doc| doc.array_name = pool_name("tank-v3"))
                     .await
                     .unwrap(),
                 3
@@ -1622,7 +1644,7 @@ mod tests {
                 transient: false,
             }));
             let res = mirror
-                .update_reporting_failed(|doc| doc.array_name = "aborted".into())
+                .update_reporting_failed(|doc| doc.array_name = pool_name("aborted"))
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1636,7 +1658,7 @@ mod tests {
 
             // Also stamp Tentative(2) onto h0's slot 0 to prove host scrubbing too.
             let mut m2 = m.clone();
-            m2.array_name = "aborted".into();
+            m2.array_name = pool_name("aborted");
             write_slot(
                 &h0,
                 0,
@@ -1729,16 +1751,16 @@ mod tests {
             let h1 = canonical_meta_hash(&m1).unwrap();
 
             let mut m2a = m1.clone();
-            m2a.array_name = "tank-a".into();
+            m2a.array_name = pool_name("tank-a");
             push_lineage(&mut m2a.lineage, 1, h1);
 
             let mut m2b = m1.clone();
-            m2b.array_name = "tank-b".into();
+            m2b.array_name = pool_name("tank-b");
             push_lineage(&mut m2b.lineage, 1, h1);
             let h2b = canonical_meta_hash(&m2b).unwrap();
 
             let mut m3b = m2b.clone();
-            m3b.array_name = "tank-b-next".into();
+            m3b.array_name = pool_name("tank-b-next");
             push_lineage(&mut m3b.lineage, 2, h2b);
 
             // 1. Orphaned Tentative(3) from Disk while d2 is absent -> LineageDiverged.
@@ -1820,8 +1842,7 @@ mod tests {
             let mut m = meta();
             m.config_placement = ConfigPlacement::Host;
             for mem in &mut m.members {
-                mem.has_config = false;
-                mem.meta_part_uuid = Guid::ZERO;
+                mem.meta_part_uuid = None;
             }
 
             let h0 = cfg_dev();
@@ -1842,7 +1863,7 @@ mod tests {
 
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "tank-v2".into())
+                    .update(|doc| doc.array_name = pool_name("tank-v2"))
                     .await
                     .unwrap(),
                 2
@@ -1897,7 +1918,7 @@ mod tests {
                 transient: false,
             }));
             let err = mirror
-                .update_reporting_failed(|doc| doc.array_name = "p1-fail".into())
+                .update_reporting_failed(|doc| doc.array_name = pool_name("p1-fail"))
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1921,7 +1942,7 @@ mod tests {
                 },
             );
             let err = mirror
-                .update_reporting_failed(|doc| doc.array_name = "p2-fail".into())
+                .update_reporting_failed(|doc| doc.array_name = pool_name("p2-fail"))
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1938,7 +1959,7 @@ mod tests {
             assert_eq!(mirror.host_count(), 2);
             assert_eq!(
                 mirror
-                    .update(|doc| doc.array_name = "p2-recovered".into())
+                    .update(|doc| doc.array_name = pool_name("p2-recovered"))
                     .await
                     .unwrap(),
                 5
@@ -1991,7 +2012,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 formatted
-                    .update(|doc| doc.array_name = "v2".into())
+                    .update(|doc| doc.array_name = pool_name("v2"))
                     .await
                     .unwrap(),
                 2

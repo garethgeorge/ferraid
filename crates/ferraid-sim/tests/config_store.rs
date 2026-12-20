@@ -22,9 +22,10 @@ use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device
 use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
 use ferraid_core::intent::{IntentHeaderPage, IntentParams};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
+    MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 
@@ -38,40 +39,44 @@ fn guid(seed: u8) -> Guid {
     Guid([seed; 16])
 }
 
+fn part_uuid(seed: u8) -> PartUuid {
+    PartUuid::try_new(guid(seed)).expect("non-zero part uuid")
+}
+
+fn pool_guid(seed: u8) -> PoolGuid {
+    PoolGuid::try_new(guid(seed)).expect("non-zero pool guid")
+}
+
 fn meta_with_members(n_disks: usize) -> ArrayMeta {
     assert!(n_disks >= 2);
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks - 1 {
-        members.push(MemberMeta {
-            part_uuid: guid((i as u8) + 1),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: 2 << 20,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: guid((i as u8) + 0x41),
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            part_uuid((i as u8) + 1),
+            DataSlot::new(i as u8).expect("valid data slot"),
+            MemberState::Ok,
+            2 << 20,
+            Some(part_uuid((i as u8) + 0x41)),
+        ));
     }
-    members.push(MemberMeta {
-        part_uuid: guid(n_disks as u8),
-        role: MemberRole::Parity,
-        state: MemberState::Ok,
-        usable_bytes: 2 << 20,
-        slot: 0,
-        parity_epoch: 0,
-        has_config: true,
-        meta_part_uuid: guid((n_disks as u8) + 0x40),
-        intent_part_uuid: Guid::ZERO,
-    });
+    members.push(MemberMeta::new_parity(
+        part_uuid(n_disks as u8),
+        ParityKind::P,
+        MemberState::Ok,
+        2 << 20,
+        0,
+        Some(part_uuid((n_disks as u8) + 0x40)),
+        None,
+    ));
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid: guid(0xAA),
-        array_name: "tank".into(),
+        array_guid: pool_guid(0xAA),
+        array_name: PoolName::new("tank").expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: vec![],
     }
@@ -131,7 +136,8 @@ fn slot_roundtrip_and_best_pick() {
     {
         let m = mirror.clone();
         let s = run_to(&mut ex, async move {
-            m.update(|d| d.array_name = "tank-v2".into()).await
+            m.update(|d| d.array_name = PoolName::new("tank-v2").expect("valid pool name"))
+                .await
         })
         .expect("update to 2");
         assert_eq!(s, 2);
@@ -139,7 +145,8 @@ fn slot_roundtrip_and_best_pick() {
     {
         let m = mirror.clone();
         let s = run_to(&mut ex, async move {
-            m.update(|d| d.array_name = "tank-v3".into()).await
+            m.update(|d| d.array_name = PoolName::new("tank-v3").expect("valid pool name"))
+                .await
         })
         .expect("update to 3");
         assert_eq!(s, 3);
@@ -185,7 +192,9 @@ fn torn_slot_write_falls_back() {
         let before = ex.step_count();
         let m = Rc::new(mirror);
         run_to(&mut ex, async move {
-            m.update(|d| d.array_name = "renamed".into()).await.unwrap();
+            m.update(|d| d.array_name = PoolName::new("renamed").expect("valid pool name"))
+                .await
+                .unwrap();
         });
         (ex.step_count() - before) as usize
     };
@@ -210,7 +219,9 @@ fn torn_slot_write_falls_back() {
             .expect("format");
             let m = Rc::new(mirror);
             ex.spawn(async move {
-                let _ = m.update(|d| d.array_name = "renamed".into()).await;
+                let _ = m
+                    .update(|d| d.array_name = PoolName::new("renamed").expect("valid pool name"))
+                    .await;
             });
             for _ in 0..k {
                 if ex.is_idle() {
@@ -244,7 +255,11 @@ fn torn_slot_write_falls_back() {
             }
             s => panic!("k={k}: impossible adopted seqno {s}"),
         }
-        assert_eq!(adopted.array_guid, guid(0xAA), "k={k}: never a foreign doc");
+        assert_eq!(
+            adopted.array_guid,
+            pool_guid(0xAA),
+            "k={k}: never a foreign doc"
+        );
 
         // After assemble (roll-forward), every disk agrees on the adopted doc.
         for (i, dev) in devs.iter().enumerate() {
@@ -282,7 +297,7 @@ fn roll_forward_of_stale_disk() {
     .expect("format");
 
     let mut edited = init;
-    edited.array_name = "tank-v2".into();
+    edited.array_name = PoolName::new("tank-v2").expect("valid pool name");
     for (i, dev) in devs.iter().take(2).enumerate() {
         let d = dev.clone();
         let m = edited.clone();
@@ -343,7 +358,10 @@ fn stale_disk_never_overrides() {
     for v in 2..=5u64 {
         let m = mirror.clone();
         let s = run_to(&mut ex, async move {
-            m.update(|d| d.array_name = format!("tank-v{v}")).await
+            m.update(|d| {
+                d.array_name = PoolName::new(format!("tank-v{v}")).expect("valid pool name")
+            })
+            .await
         })
         .expect("update");
         assert_eq!(s, v);
@@ -396,7 +414,7 @@ fn diverged_same_seqno_rejected() {
 
     for (i, dev) in devs.iter().enumerate() {
         let mut m = init.clone();
-        m.array_name = format!("brain-{i}");
+        m.array_name = PoolName::new(format!("brain-{i}")).expect("valid pool name");
         let d = dev.clone();
         run_to(&mut ex, async move {
             write_slot(
@@ -549,7 +567,11 @@ fn update_survives_crash_then_retry() {
             .expect("format");
             let m = Rc::new(mirror);
             ex.spawn(async move {
-                let _ = m.update(|d| d.array_name = "crashed-edit".into()).await;
+                let _ = m
+                    .update(|d| {
+                        d.array_name = PoolName::new("crashed-edit").expect("valid pool name")
+                    })
+                    .await;
             });
             for _ in 0..k {
                 if ex.is_idle() {
@@ -581,7 +603,8 @@ fn update_survives_crash_then_retry() {
         let new_seq = {
             let m = mirror.clone();
             run_to(&mut ex, async move {
-                m.update(|d| d.array_name = "post-crash".into()).await
+                m.update(|d| d.array_name = PoolName::new("post-crash").expect("valid pool name"))
+                    .await
             })
             .unwrap_or_else(|e| panic!("k={k}: retry update failed: {e}"))
         };
@@ -623,7 +646,9 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     // disk 1 mid-update (simulating crash/IO failure before disk 1 is updated).
     devs[2].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     let (mut mirror, res) = run_to(&mut ex, async move {
-        let r = mirror.update(|d| d.array_name = "edit-A".into()).await;
+        let r = mirror
+            .update(|d| d.array_name = PoolName::new("edit-A").expect("valid pool name"))
+            .await;
         (mirror, r)
     });
     assert!(res.is_err(), "edit_A must fail on disk 2");
@@ -634,7 +659,9 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     mirror.set_replicas(mirror_set(&devs[0..2]));
     devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     let (_mirror, res) = run_to(&mut ex, async move {
-        let r = mirror.update(|d| d.array_name = "edit-B".into()).await;
+        let r = mirror
+            .update(|d| d.array_name = PoolName::new("edit-B").expect("valid pool name"))
+            .await;
         (mirror, r)
     });
     assert!(res.is_err(), "edit_B must fail on disk 1");
@@ -686,7 +713,9 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     let base_seq = mirror.seqno();
     devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     let (mut mirror, res) = run_to(&mut ex, async move {
-        let r = mirror.update(|d| d.array_name = "edit-C".into()).await;
+        let r = mirror
+            .update(|d| d.array_name = PoolName::new("edit-C").expect("valid pool name"))
+            .await;
         (mirror, r)
     });
     assert!(res.is_err(), "edit_C must fail on disk 1");
@@ -694,7 +723,9 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 
     mirror.set_replicas(mirror_set(&devs[1..3]));
     let seq_d = run_to(&mut ex, async move {
-        mirror.update(|d| d.array_name = "edit-D".into()).await
+        mirror
+            .update(|d| d.array_name = PoolName::new("edit-D").expect("valid pool name"))
+            .await
     })
     .expect("edit_D succeeds on [disk 1, disk 2]");
     assert!(
@@ -737,7 +768,8 @@ fn skipped_seqno_preserves_ab_fallback() {
         {
             let m = mirror.clone();
             let res = run_to(&mut ex, async move {
-                m.update(|d| d.array_name = "burned-seq2".into()).await
+                m.update(|d| d.array_name = PoolName::new("burned-seq2").expect("valid pool name"))
+                    .await
             });
             assert!(res.is_err());
         }
@@ -747,7 +779,8 @@ fn skipped_seqno_preserves_ab_fallback() {
         let seq = {
             let m = mirror.clone();
             run_to(&mut ex, async move {
-                m.update(|d| d.array_name = "seq3-safe".into()).await
+                m.update(|d| d.array_name = PoolName::new("seq3-safe").expect("valid pool name"))
+                    .await
             })
             .expect("retry update succeeds")
         };
@@ -789,14 +822,17 @@ fn skipped_seqno_preserves_ab_fallback() {
         {
             let m = mirror.clone();
             let _ = run_to(&mut ex, async move {
-                m.update(|d| d.array_name = "burned-seq2".into()).await
+                m.update(|d| d.array_name = PoolName::new("burned-seq2").expect("valid pool name"))
+                    .await
             });
         }
         devs[1].clear_fault_all(OpKind::Write);
 
         let m = mirror.clone();
         ex.spawn(async move {
-            let _ = m.update(|d| d.array_name = "seq3-torn".into()).await;
+            let _ = m
+                .update(|d| d.array_name = PoolName::new("seq3-torn").expect("valid pool name"))
+                .await;
         });
         for _ in 0..k {
             if ex.is_idle() {
@@ -844,7 +880,7 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
     let seq2 = run_to(&mut ex, async move {
         mirror
             .update(|d| {
-                d.array_name = "degraded-v2".into();
+                d.array_name = PoolName::new("degraded-v2").expect("valid pool name");
                 d.members[1].state = MemberState::Failed;
             })
             .await

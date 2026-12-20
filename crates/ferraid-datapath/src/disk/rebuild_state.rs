@@ -19,12 +19,12 @@ const FILE_MODE: u32 = 0o640;
 /// Return the canonical partition UUID for a config member when
 /// recording/matching `rebuild.state`.
 pub fn member_part_uuid(m: &MemberMeta) -> Guid {
-    m.part_uuid
+    m.part_uuid.as_guid()
 }
 
 /// Check whether `m` matches a partition UUID stored in `rebuild.state`.
 pub fn member_matches_part_uuid(m: &MemberMeta, uuid: Guid) -> bool {
-    m.part_uuid == uuid
+    m.part_uuid.as_guid() == uuid
 }
 
 /// Path to a pool's off-array rebuild checkpoint file:

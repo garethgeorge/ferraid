@@ -86,11 +86,11 @@ fn lookup_host_pool_hint(pool: &str, host_config_dirs: &[PathBuf]) -> (Option<Gu
         .meta
         .members
         .iter()
-        .filter(|m| m.role == MemberRole::Data)
+        .filter(|m| m.role() == MemberRole::Data)
         .map(|m| m.usable_bytes)
         .max()
         .unwrap_or(0);
-    (Some(env.meta.array_guid), env.seqno, pcover)
+    (Some(env.meta.array_guid.as_guid()), env.seqno, pcover)
 }
 
 fn locate_offline_members(
@@ -557,7 +557,7 @@ pub fn cmd_disk_remove(
             "removed": {
                 "label": report.removed.label(),
                 "guid": report.removed.part_uuid.to_hex(),
-                "role": role_str(report.removed.role),
+                "role": role_str(report.removed.role()),
             },
             "wiped": wipe,
             "parity_resync": report.parity_resync,
@@ -566,14 +566,14 @@ pub fn cmd_disk_remove(
     }
     println!(
         "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
-        role_str(report.removed.role),
+        role_str(report.removed.role()),
         report.removed.label(),
         guid_short(&report.removed.part_uuid.to_hex()),
         report.seqno
     );
     if wipe {
         println!("  ferraid metadata on removed member wiped");
-    } else if report.removed.has_config {
+    } else if report.removed.has_config() {
         println!(
             "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
              Run `ferraid disk wipe` before reusing it elsewhere."
@@ -1199,14 +1199,14 @@ mod tests {
             let configs = scan_host_configs(&local_host);
             assert_eq!(configs.len(), 1);
             let env = &configs[0].1;
-            assert_eq!(env.meta.array_guid, created.array_guid);
+            assert_eq!(env.meta.array_guid.as_guid(), created.array_guid);
             assert!(env.seqno > 1);
             let parity_epoch = env
                 .meta
                 .members_of(MemberRole::Parity)
                 .next()
                 .unwrap()
-                .parity_epoch;
+                .parity_epoch();
             assert_eq!(parity_epoch, 1);
         }
 
@@ -1265,7 +1265,7 @@ mod tests {
 
             let configs = scan_host_configs(&local_host);
             assert_eq!(configs.len(), 1);
-            assert_eq!(configs[0].1.meta.array_guid, created.array_guid);
+            assert_eq!(configs[0].1.meta.array_guid.as_guid(), created.array_guid);
             assert_eq!(
                 configs[0]
                     .1
@@ -1273,7 +1273,7 @@ mod tests {
                     .members_of(MemberRole::Parity)
                     .next()
                     .unwrap()
-                    .parity_epoch,
+                    .parity_epoch(),
                 0
             );
         }
@@ -1325,7 +1325,7 @@ mod tests {
 
             let configs = scan_host_configs(&local_host);
             assert_eq!(configs.len(), 1);
-            assert_eq!(configs[0].1.meta.array_guid, created.array_guid);
+            assert_eq!(configs[0].1.meta.array_guid.as_guid(), created.array_guid);
             assert_eq!(configs[0].1.meta.array_name, "imp_scan");
         }
     }
@@ -1417,7 +1417,13 @@ mod tests {
         let after_dry = scan_host_configs(&host_dir);
         assert_eq!(after_dry[0].1.seqno, 1);
         assert_eq!(
-            after_dry[0].1.meta.member(d0_guid).unwrap().part_uuid,
+            after_dry[0]
+                .1
+                .meta
+                .member(ferraid_core::meta::PartUuid::try_from(d0_guid).unwrap())
+                .unwrap()
+                .part_uuid
+                .as_guid(),
             d0_orig_p1
         );
 
@@ -1447,7 +1453,13 @@ mod tests {
 
         let after_human = scan_host_configs(&host_dir);
         assert_eq!(after_human[0].1.seqno, 2);
-        assert!(after_human[0].1.meta.member(d0_new_p1).is_some());
+        assert!(
+            after_human[0]
+                .1
+                .meta
+                .member(ferraid_core::meta::PartUuid::try_from(d0_new_p1).unwrap())
+                .is_some()
+        );
         let lp = pool_admin::open_pool_in(
             "extrebind",
             &[d0_new.clone(), p0.clone()],

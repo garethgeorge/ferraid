@@ -457,7 +457,7 @@ pub fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedPool> {
             let Some(ref decoded) = cfg.decoded else {
                 continue;
             };
-            let guid = decoded.meta.array_guid;
+            let guid = decoded.meta.array_guid.as_guid();
             let entry = pools.entry(guid).or_insert_with(|| ProbedPool {
                 array_guid: guid,
                 meta: decoded.meta.clone(),
@@ -519,8 +519,10 @@ mod tests {
     use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
-        ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
+        MemberState, PartUuid, PoolGuid, PoolName,
     };
+    use ferraid_core::parity::{DataSlot, ParityKind};
     use std::fs::OpenOptions;
 
     fn guid(seed: u8) -> Guid {
@@ -578,33 +580,29 @@ mod tests {
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
-            array_guid: pool_guid,
-            array_name: "tank".into(),
+            array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+            array_name: PoolName::new("tank").unwrap(),
             granule_size: 4096,
             region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
             members: vec![
-                MemberMeta {
-                    part_uuid: d0_pu,
-                    role: MemberRole::Data,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: d0_mu,
-                    intent_part_uuid: Guid::ZERO,
-                },
-                MemberMeta {
-                    part_uuid: p0_pu,
-                    role: MemberRole::Parity,
-                    state: MemberState::Ok,
-                    usable_bytes: 16 << 20,
-                    slot: 0,
-                    parity_epoch: 0,
-                    has_config: true,
-                    meta_part_uuid: p0_mu,
-                    intent_part_uuid: Guid::ZERO,
-                },
+                MemberMeta::new_data(
+                    PartUuid::try_from(d0_pu).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    Some(PartUuid::try_from(d0_mu).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(p0_pu).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    Some(PartUuid::try_from(p0_mu).unwrap()),
+                    None,
+                ),
             ],
             lineage: Vec::new(),
         };

@@ -186,7 +186,7 @@ impl CoordState {
                             .find(|&&(d, _)| d == *dref)
                             .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
                     })
-                    .map(|(m, _)| m.part_uuid)
+                    .map(|(m, _)| m.part_uuid.as_guid())
                     .collect::<BTreeSet<Guid>>()
             },
             || {
@@ -213,7 +213,7 @@ impl CoordState {
             |doc, dead_guid| {
                 if let Some((_, dref)) = doc
                     .members_with_refs()
-                    .find(|(m, _)| m.part_uuid == dead_guid)
+                    .find(|(m, _)| m.part_uuid.as_guid() == dead_guid)
                 {
                     self.core.fail_disk(dref);
                 }
@@ -244,11 +244,11 @@ impl CoordState {
         let telem_map = self.dev_telemetry.borrow();
         let now = Instant::now();
         for (m, dref) in doc.members_with_refs() {
-            if guids.contains(&m.part_uuid)
+            if guids.contains(&m.part_uuid.as_guid())
                 && let Some(telem) = telem_map.get(&dref)
             {
                 telem.record_write_us(IoClass::Config, us);
-                if failed_guid == Some(m.part_uuid) {
+                if failed_guid == Some(m.part_uuid.as_guid()) {
                     telem.record_error(now);
                 }
             }
@@ -258,7 +258,7 @@ impl CoordState {
     fn prune_members(&self, doc: &ArrayMeta) {
         self.members
             .borrow_mut()
-            .retain(|g, _| doc.members.iter().any(|m| m.part_uuid == *g));
+            .retain(|g, _| doc.members.iter().any(|m| m.part_uuid.as_guid() == *g));
     }
 
     pub(super) fn metadata_status(&self) -> MetadataStatus {
@@ -331,7 +331,7 @@ impl CoordState {
                 return doc
                     .members_with_refs()
                     .find(|(m, _)| m.part_uuid == target.part_uuid)
-                    .map(|(m, dref)| (dref, m.part_uuid, m.role))
+                    .map(|(m, dref)| (dref, m.part_uuid.as_guid(), m.role()))
                     .ok_or_else(|| format!("no such member: {spec}"));
             }
             Err(e) => e,
@@ -342,13 +342,13 @@ impl CoordState {
                 .members_with_refs()
                 .filter(|(m, _)| {
                     members
-                        .get(&m.part_uuid)
+                        .get(&m.part_uuid.as_guid())
                         .is_some_and(|rt| rt.dev_path == spec)
                 })
                 .collect();
             if path_hits.len() == 1 {
                 let (m, dref) = path_hits[0];
-                return Ok((dref, m.part_uuid, m.role));
+                return Ok((dref, m.part_uuid.as_guid(), m.role()));
             }
             if path_hits.len() > 1 {
                 return Err(format!(
@@ -365,14 +365,14 @@ impl CoordState {
         let members = self.members.borrow();
         doc.members_with_refs()
             .map(|(m, dref)| {
-                let rt = members.get(&m.part_uuid);
+                let rt = members.get(&m.part_uuid.as_guid());
                 ConfigMember {
-                    guid: m.part_uuid,
-                    role: m.role,
+                    guid: m.part_uuid.as_guid(),
+                    role: m.role(),
                     state: m.state,
                     dref,
                     dev_path: rt.map(|r| r.dev_path.clone()).unwrap_or_default(),
-                    slot: m.slot,
+                    slot: m.slot(),
                     failure_reason: rt.and_then(|r| r.failure_reason),
                 }
             })

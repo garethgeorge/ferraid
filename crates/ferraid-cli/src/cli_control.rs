@@ -195,7 +195,7 @@ fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
         let parity = meta
             .members
             .iter()
-            .filter(|m| m.role == MemberRole::Parity)
+            .filter(|m| m.role() == MemberRole::Parity)
             .count();
         return OfflineHealth::Degraded { failed, parity };
     }
@@ -268,7 +268,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
         let d = meta
             .members
             .iter()
-            .filter(|m| m.role == MemberRole::Data)
+            .filter(|m| m.role() == MemberRole::Data)
             .count();
         let p = meta.members.len().saturating_sub(d);
         (
@@ -1724,7 +1724,10 @@ mod tests {
 
     #[test]
     fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
-        use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta};
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, Guid, MemberMeta, PartUuid,
+            PoolGuid, PoolName,
+        };
         use std::collections::BTreeMap;
 
         // Root gating on `--scan-disks`.
@@ -1737,41 +1740,31 @@ mod tests {
             |placement: ConfigPlacement, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
                 format_version: ARRAY_META_FORMAT_VERSION,
                 config_placement: placement,
-                array_guid: Guid([0x33; 16]),
-                array_name: "tank".into(),
+                array_guid: PoolGuid::try_from(Guid([0x33; 16])).unwrap(),
+                array_name: PoolName::new("tank").unwrap(),
                 granule_size: 4096,
                 region_size: 65536,
+                io_align: DEFAULT_IO_ALIGN,
+                expected_host_replicas: 0,
                 members: vec![
-                    MemberMeta {
-                        part_uuid: Guid([1; 16]),
-                        role: MemberRole::Data,
-                        state: d0_st,
-                        usable_bytes: 1 << 20,
-                        slot: 0,
-                        parity_epoch: 0,
-                        has_config: placement == ConfigPlacement::All,
-                        meta_part_uuid: if placement == ConfigPlacement::All {
-                            Guid([11; 16])
-                        } else {
-                            Guid::ZERO
-                        },
-                        intent_part_uuid: Guid::ZERO,
-                    },
-                    MemberMeta {
-                        part_uuid: Guid([2; 16]),
-                        role: MemberRole::Parity,
-                        state: p0_st,
-                        usable_bytes: 1 << 20,
-                        slot: 0,
-                        parity_epoch: 0,
-                        has_config: placement != ConfigPlacement::Host,
-                        meta_part_uuid: if placement != ConfigPlacement::Host {
-                            Guid([22; 16])
-                        } else {
-                            Guid::ZERO
-                        },
-                        intent_part_uuid: Guid::ZERO,
-                    },
+                    MemberMeta::new_data(
+                        PartUuid::try_from(Guid([1; 16])).unwrap(),
+                        ferraid_core::parity::DataSlot::new(0).unwrap(),
+                        d0_st,
+                        1 << 20,
+                        (placement == ConfigPlacement::All)
+                            .then(|| PartUuid::try_from(Guid([11; 16])).unwrap()),
+                    ),
+                    MemberMeta::new_parity(
+                        PartUuid::try_from(Guid([2; 16])).unwrap(),
+                        ferraid_core::parity::ParityKind::P,
+                        p0_st,
+                        1 << 20,
+                        0,
+                        (placement != ConfigPlacement::Host)
+                            .then(|| PartUuid::try_from(Guid([22; 16])).unwrap()),
+                        None,
+                    ),
                 ],
                 lineage: Vec::new(),
             };

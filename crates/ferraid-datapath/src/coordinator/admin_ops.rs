@@ -17,7 +17,7 @@ use std::sync::mpsc;
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState};
+use ferraid_core::meta::{Guid, MemberRole, MemberState, PartUuid};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -174,12 +174,11 @@ impl CoordState {
                 return;
             }
         };
-        let member_name = self
-            .config
-            .current()
-            .0
-            .member(guid)
-            .map(|m| m.label())
+        let member_name = PartUuid::try_new(guid)
+            .and_then(|p| {
+                let doc = self.config.current().0;
+                doc.member(p).map(|m| m.label())
+            })
             .unwrap_or(disk);
         self.core.fail_disk(dref);
         self.set_failure_reason(guid, FailureReason::AdminFail);
@@ -625,8 +624,8 @@ impl CoordState {
         let target_member = if let Some(spec) = online_action_target_disk(action) {
             match self.resolve(spec) {
                 Ok((_dref, guid, role)) => {
-                    let name = doc
-                        .member(guid)
+                    let name = PartUuid::try_new(guid)
+                        .and_then(|p| doc.member(p))
                         .map(|m| m.label())
                         .unwrap_or_else(|| spec.to_string());
                     let rec_path = self.dev_path(guid).map(PathBuf::from);
@@ -648,8 +647,8 @@ impl CoordState {
             }));
 
         Ok(OwnedOnlinePlanInputs {
-            pool_name: doc.array_name,
-            pool_guid: doc.array_guid,
+            pool_name: doc.array_name.into_string(),
+            pool_guid: doc.array_guid.as_guid(),
             config_seqno: seqno,
             parity_cover: self.boot.parity_cover,
             healthy_parity_count,
@@ -792,7 +791,7 @@ impl CoordState {
                 .filter(|g| {
                     doc.members
                         .iter()
-                        .any(|m| m.part_uuid == *g && m.state == MemberState::Ok)
+                        .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
                 })
                 .collect()
         } else {
@@ -804,13 +803,13 @@ impl CoordState {
         let named: Vec<String> = doc
             .members
             .iter()
-            .filter(|m| target.contains(&m.part_uuid))
+            .filter(|m| target.contains(&m.part_uuid.as_guid()))
             .map(|m| m.label())
             .collect();
         let res = self
             .commit_config(|m| {
                 for g in &target {
-                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid == *g) {
+                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid.as_guid() == *g) {
                         mm.state = MemberState::Failed;
                     }
                 }

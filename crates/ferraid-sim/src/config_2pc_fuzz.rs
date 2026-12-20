@@ -15,9 +15,10 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_LINEAGE_ENTRIES, MemberMeta,
-    MemberRole, MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -64,47 +65,41 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
+fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
+    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+}
+
+fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
 fn make_doc(seed: u64, n_data: usize, n_parity: usize, placement: ConfigPlacement) -> ArrayMeta {
     let has_config = matches!(placement, ConfigPlacement::All);
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xD0, i as u8, seed),
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: USABLE_LEN,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config,
-            meta_part_uuid: if has_config {
-                make_guid(0xF0, i as u8, seed)
-            } else {
-                Guid::ZERO
-            },
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            make_part_uuid(0xD0, i as u8, seed),
+            DataSlot::new(i as u8).expect("valid data slot"),
+            MemberState::Ok,
+            USABLE_LEN,
+            has_config.then(|| make_part_uuid(0xF0, i as u8, seed)),
+        ));
     }
     for j in 0..n_parity {
-        members.push(MemberMeta {
-            part_uuid: make_guid(0xE0, j as u8, seed),
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: USABLE_LEN,
-            slot: j as u8,
-            parity_epoch: 0,
-            has_config,
-            meta_part_uuid: if has_config {
-                make_guid(0xF8, j as u8, seed)
-            } else {
-                Guid::ZERO
-            },
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_parity(
+            make_part_uuid(0xE0, j as u8, seed),
+            ParityKind::try_from(j as u8).expect("valid parity kind"),
+            MemberState::Ok,
+            USABLE_LEN,
+            0,
+            has_config.then(|| make_part_uuid(0xF8, j as u8, seed)),
+            None,
+        ));
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: placement,
-        array_guid: make_guid(
+        array_guid: make_pool_guid(
             match placement {
                 ConfigPlacement::All => 0xAA,
                 ConfigPlacement::Parity => 0xAB,
@@ -113,16 +108,19 @@ fn make_doc(seed: u64, n_data: usize, n_parity: usize, placement: ConfigPlacemen
             0,
             seed,
         ),
-        array_name: format!(
+        array_name: PoolName::new(format!(
             "{}-{seed}",
             match placement {
                 ConfigPlacement::All => "all",
                 ConfigPlacement::Parity => "par",
                 ConfigPlacement::Host => "host",
             }
-        ),
+        ))
+        .expect("valid pool name"),
         granule_size: GRANULE,
         region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: vec![],
     }
@@ -146,7 +144,7 @@ fn assemble_all(
     ex: &mut SimExecutor,
     disks: &[SimDev],
     hosts: &[SimDev],
-    expect_guid: Guid,
+    expect_guid: PoolGuid,
 ) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
     let replicas = tagged_replicas(disks, hosts);
     drive(ex, async move {
@@ -156,10 +154,10 @@ fn assemble_all(
 
 struct VerifyTarget<'a> {
     seed: u64,
-    array_guid: Guid,
+    array_guid: PoolGuid,
     disks: &'a [SimDev],
     hosts: &'a [SimDev],
-    model: &'a BTreeMap<u64, String>,
+    model: &'a BTreeMap<u64, PoolName>,
 }
 
 fn verify_converged_state(
@@ -298,7 +296,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
         context: format!("initial format failed: {e}"),
     })?;
 
-    let mut model: BTreeMap<u64, String> = BTreeMap::new();
+    let mut model: BTreeMap<u64, PoolName> = BTreeMap::new();
     model.insert(1, init_meta.array_name.clone());
     let mut committed_seqno = 1u64;
     let mut saved_os_snaps: Vec<SimDevSnapshot> = hosts.iter().map(|h| h.snapshot()).collect();
@@ -312,7 +310,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
             0..=3 => {
                 summary.commits += 1;
                 edit_id += 1;
-                let name = format!("s{seed}-r{round}-e{edit_id}");
+                let name =
+                    PoolName::new(format!("s{seed}-r{round}-e{edit_id}")).expect("valid pool name");
                 let m_rc = Rc::new(mirror);
                 let r = m_rc.clone();
                 let n = name.clone();
@@ -356,7 +355,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
             4..=6 => {
                 summary.fault_rounds += 1;
                 edit_id += 1;
-                let name = format!("fault-s{seed}-r{round}-e{edit_id}");
+                let name = PoolName::new(format!("fault-s{seed}-r{round}-e{edit_id}"))
+                    .expect("valid pool name");
                 let alloc_seq = mirror.next_seqno();
                 model.insert(alloc_seq, name.clone());
 
@@ -444,7 +444,9 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     }
                     if dropped_any {
                         edit_id += 1;
-                        let retry_name = format!("retry-s{seed}-r{round}-e{edit_id}");
+                        let retry_name =
+                            PoolName::new(format!("retry-s{seed}-r{round}-e{edit_id}"))
+                                .expect("valid pool name");
                         let m_rc = Rc::new(surviving);
                         let r = m_rc.clone();
                         let rn = retry_name.clone();
@@ -539,7 +541,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
             _ => {
                 summary.power_cuts += 1;
                 edit_id += 1;
-                let name = format!("cut-s{seed}-r{round}-e{edit_id}");
+                let name = PoolName::new(format!("cut-s{seed}-r{round}-e{edit_id}"))
+                    .expect("valid pool name");
                 let alloc_seq = mirror.next_seqno();
                 model.insert(alloc_seq, name.clone());
 

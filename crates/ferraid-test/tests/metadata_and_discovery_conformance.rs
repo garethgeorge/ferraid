@@ -40,9 +40,10 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, FsKind, Guid, MemberMeta, MemberRole,
-    MemberState,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, FsKind, Guid,
+    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_datapath::coordinator::StartOptions;
 use ferraid_datapath::disk::gpt::{
     DEFAULT_META_PARTITION_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
@@ -447,17 +448,16 @@ fn format_gpt_on_p2(
         let d2_fdev = FileDev::open(&d.p2_dev_path, true)
             .with_context(|| format!("open data P2 {}", d.p2_dev_path.display()))?;
         replicas.push((d2_fdev, ReplicaOrigin::Disk));
-        members.push(MemberMeta {
-            part_uuid: d.part_uuid,
-            role: MemberRole::Data,
-            state: MemberState::Ok,
-            usable_bytes: d.p1_len,
-            slot: i as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: d.meta_part_uuid,
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_data(
+            PartUuid::try_new(d.part_uuid).context("data part_uuid must be non-zero")?,
+            DataSlot::new(i as u8).map_err(|e| anyhow::anyhow!("invalid data slot: {e}"))?,
+            MemberState::Ok,
+            d.p1_len,
+            Some(
+                PartUuid::try_new(d.meta_part_uuid)
+                    .context("data meta_part_uuid must be non-zero")?,
+            ),
+        ));
     }
 
     let mut parity_guids = Vec::with_capacity(parity_specs.len());
@@ -475,26 +475,31 @@ fn format_gpt_on_p2(
 
         parity_guids.push(p.part_uuid);
         replicas.push((p2_fdev, ReplicaOrigin::Disk));
-        members.push(MemberMeta {
-            part_uuid: p.part_uuid,
-            role: MemberRole::Parity,
-            state: MemberState::Ok,
-            usable_bytes: p.p1_len,
-            slot: j as u8,
-            parity_epoch: 0,
-            has_config: true,
-            meta_part_uuid: p.meta_part_uuid,
-            intent_part_uuid: Guid::ZERO,
-        });
+        members.push(MemberMeta::new_parity(
+            PartUuid::try_new(p.part_uuid).context("parity part_uuid must be non-zero")?,
+            ParityKind::try_from(j as u8)
+                .map_err(|e| anyhow::anyhow!("invalid parity kind: {e}"))?,
+            MemberState::Ok,
+            p.p1_len,
+            0,
+            Some(
+                PartUuid::try_new(p.meta_part_uuid)
+                    .context("parity meta_part_uuid must be non-zero")?,
+            ),
+            None,
+        ));
     }
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: ConfigPlacement::All,
-        array_guid,
-        array_name: pool_name.to_string(),
+        array_guid: PoolGuid::try_new(array_guid).context("array_guid must be non-zero")?,
+        array_name: PoolName::new(pool_name)
+            .map_err(|e| anyhow::anyhow!("invalid pool name: {e}"))?,
         granule_size: DEFAULT_GRANULE_SIZE,
         region_size,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
         members,
         lineage: Vec::new(),
     };
@@ -615,7 +620,8 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         let p2 = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
         let fdev = FileDev::open(path, false).unwrap();
         let p2_win = fdev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
-        let doc = block_on(read_best(&p2_win, Some(&report.array_guid)))
+        let expect_guid = PoolGuid::try_new(report.array_guid).unwrap();
+        let doc = block_on(read_best(&p2_win, Some(&expect_guid)))
             .unwrap()
             .expect("Partition 2 config missing");
         assert_eq!(doc.meta.array_name, "sym-nonroot");
@@ -822,8 +828,9 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         .iter()
         .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
         .collect();
+    let expect_guid = PoolGuid::try_new(array_guid).unwrap();
     let (mirror, assemble_report) =
-        block_on(ConfigMirror::assemble(host_devs, Some(&array_guid))).unwrap();
+        block_on(ConfigMirror::assemble(host_devs, Some(&expect_guid))).unwrap();
     assert_eq!(mirror.current(), doc_a.meta);
     assert_eq!(mirror.seqno(), 1);
     assert_eq!(assemble_report.repropagated, vec![0]);
@@ -847,7 +854,7 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
         .collect();
     let (mirror2, assemble_report2) =
-        block_on(ConfigMirror::assemble(host_devs2, Some(&array_guid))).unwrap();
+        block_on(ConfigMirror::assemble(host_devs2, Some(&expect_guid))).unwrap();
     assert_eq!(mirror2.current(), doc_a.meta);
     assert_eq!(assemble_report2.repropagated, vec![0]);
     assert!(read_verified_config_img(cfg_a).is_some());
@@ -952,7 +959,8 @@ fn doc1_gpt_symmetric_partition_verification() {
     ] {
         let p2_fdev = FileDev::open(p2_dev, false).unwrap();
         assert_eq!(p2_fdev.len_bytes(), DEFAULT_META_PARTITION_BYTES);
-        let doc = block_on(read_best(&p2_fdev, Some(&report.array_guid)))
+        let expect_guid = PoolGuid::try_new(report.array_guid).unwrap();
+        let doc = block_on(read_best(&p2_fdev, Some(&expect_guid)))
             .unwrap()
             .expect("Partition 2 ConfigMirror doc missing");
         assert_eq!(doc.meta.array_name, "sympool");
@@ -962,7 +970,7 @@ fn doc1_gpt_symmetric_partition_verification() {
             doc.meta
                 .members
                 .iter()
-                .any(|m| m.role == expected_role && m.has_config)
+                .any(|m| m.role() == expected_role && m.has_config())
         );
     }
 
@@ -1171,31 +1179,32 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         sha_p1_before,
         "Partition 1 bytes MUST be bit-for-bit identical after --keep-existing-data"
     );
+    let expect_guid = PoolGuid::try_new(report.array_guid).unwrap();
     assert!(
         block_on(read_best(
             &FileDev::open(&d_p2_dev, false).unwrap(),
-            Some(&report.array_guid)
+            Some(&expect_guid)
         ))
         .unwrap()
         .is_some_and(|doc| {
             doc.meta
                 .members
                 .iter()
-                .any(|m| m.role == MemberRole::Data && m.has_config)
+                .any(|m| m.role() == MemberRole::Data && m.has_config())
         }),
         "adopted data disk must carry Partition 2 ConfigPage"
     );
     assert!(
         block_on(read_best(
             &FileDev::open(&p_p2_dev, false).unwrap(),
-            Some(&report.array_guid)
+            Some(&expect_guid)
         ))
         .unwrap()
         .is_some_and(|doc| {
             doc.meta
                 .members
                 .iter()
-                .any(|m| m.role == MemberRole::Parity && m.has_config)
+                .any(|m| m.role() == MemberRole::Parity && m.has_config())
         }),
         "parity disk must carry Partition 2 ConfigPage"
     );
@@ -1631,6 +1640,7 @@ fn doc1_foreign_import_roundtrip() {
         let d1_p2_fdev = FileDev::open(&d1_p2, true).unwrap();
         let p0_p2_fdev = FileDev::open(&p0_p2, true).unwrap();
         let host_fdev = FileDev::open(&host_cfg, true).unwrap();
+        let expect_guid = PoolGuid::try_new(array_guid).unwrap();
         let (mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
                 (d0_p2_fdev, ReplicaOrigin::Disk),
@@ -1638,7 +1648,7 @@ fn doc1_foreign_import_roundtrip() {
                 (p0_p2_fdev, ReplicaOrigin::Disk),
                 (host_fdev, ReplicaOrigin::Host),
             ],
-            Some(&array_guid),
+            Some(&expect_guid),
         ))
         .expect("assemble foreign Partition 2s into host config.img");
         let seq = block_on(mirror.update(|m| {
@@ -1663,7 +1673,7 @@ fn doc1_foreign_import_roundtrip() {
             .iter()
             .find(|m| m.label() == "parity-0")
             .unwrap()
-            .parity_epoch,
+            .parity_epoch(),
         1
     );
 
@@ -1849,7 +1859,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(base_p0.state, MemberState::Ok);
-    assert_eq!(base_p0.parity_epoch, 0);
+    assert_eq!(base_p0.parity_epoch(), 0);
 
     // ---- Part A: Degraded `--read-only` boot with sole parity parity-0 ABSENT ----
     {
@@ -1911,7 +1921,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(ro_p0.state, MemberState::Ok);
-    assert_eq!(ro_p0.parity_epoch, 0);
+    assert_eq!(ro_p0.parity_epoch(), 0);
 
     // Replug p0 after RO degraded boot -> ZERO resync!
     {
@@ -1944,7 +1954,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             .find(|m| m.label() == "parity-0")
             .unwrap();
         assert_eq!(fenced_p0.state, MemberState::Failed);
-        assert_eq!(fenced_p0.parity_epoch, 1);
+        assert_eq!(fenced_p0.parity_epoch(), 1);
 
         // Land fresh guest XFS writes while p0 is absent (making stale p0 obsolete).
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
@@ -2109,7 +2119,7 @@ fn doc1_external_secondary_mirror_recovery() {
         .meta
         .members
         .iter()
-        .find(|m| m.role == MemberRole::Parity)
+        .find(|m| m.role() == MemberRole::Parity)
         .expect("parity member")
         .part_uuid
         .to_hex();
