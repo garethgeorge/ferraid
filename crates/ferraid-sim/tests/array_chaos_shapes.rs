@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
-use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
@@ -37,6 +36,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_core::rebuild_state::RebuildState;
+use ferraid_core::sync::AsyncMutex;
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, max_io_align,
     open_sim_core, parity_dev_len, parity_inits, pcover, verify_all,

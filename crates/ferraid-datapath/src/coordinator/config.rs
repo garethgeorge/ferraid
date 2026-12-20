@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, PartUuid};
+use ferraid_core::sync::AsyncMutex;
 use ferraid_proto::status::MetadataStatus;
 
 use super::mailbox::{EventfdDoorbell, wake_doorbell};

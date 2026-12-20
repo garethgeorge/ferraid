@@ -59,7 +59,7 @@ use crate::parity::{
     DataShard, DataSlot, ParityCode, ParityError, ParityKind, ParityShardMut, Shard, ShardId,
     ShardMut,
 };
-use crate::range_lock::RangeLockTable;
+use crate::sync::range_lock::RangeLockTable;
 
 #[derive(Debug)]
 pub enum ArrayError {

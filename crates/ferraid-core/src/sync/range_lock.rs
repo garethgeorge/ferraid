@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::waiters::WaitCell;
+use super::waiters::WaitCell;
 
 pub struct RangeLockTable {
     inner: WaitCell<LockedRanges>,

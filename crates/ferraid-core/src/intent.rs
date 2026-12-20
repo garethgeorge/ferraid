@@ -46,7 +46,7 @@
 //!
 //! - `Clean`          — bit unset, and no persist batch is in flight.
 //! - `MarkingInFlight`— bit unset while a persist batch (this region's or any
-//!   other's) holds the [`crate::async_mutex::AsyncMutex`]. A caller here
+//!   other's) holds the [`crate::sync::AsyncMutex`]. A caller here
 //!   *waits* on that mutex; it can never observe a premature bit.
 //! - `DirtyDurable`   — bit set (post-flush). Re-marking skips, zero IO.
 //!
@@ -98,7 +98,6 @@ use std::ops::Range;
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::async_mutex::AsyncMutex;
 use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError};
 use crate::format::ab_pair::AbPair;
@@ -106,6 +105,7 @@ use crate::format::sealed::{
     EpochSealedRecord, FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN,
     SealedPage, SealedRecord, check_common_header, is_all_zero,
 };
+use crate::sync::AsyncMutex;
 
 /// Bitmap bytes covered by one [`IntentBitmapPage`].
 const PAIR_BYTES: u64 = 4040;
@@ -512,12 +512,12 @@ enum BitOp {
 
 /// RAII guard returning checked-out `AlignedBuf`s to `BufPool` on completion,
 /// early error, or future drop.
-struct JobBufs<'a> {
+struct PersistJobGuard<'a> {
     pool: &'a RefCell<BufPool>,
     jobs: Vec<(u64, AlignedBuf)>,
 }
 
-impl Drop for JobBufs<'_> {
+impl Drop for PersistJobGuard<'_> {
     fn drop(&mut self) {
         let mut pool = self.pool.borrow_mut();
         for (_, buf) in self.jobs.drain(..) {
@@ -995,7 +995,7 @@ impl<D: BlockDev> IntentLog<D> {
             }
         };
 
-        let jobs = JobBufs {
+        let jobs = PersistJobGuard {
             pool: &self.bufs,
             jobs,
         };

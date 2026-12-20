@@ -4,7 +4,7 @@
 //! mutex and wakes the next waiter. Unlike `std::sync::Mutex<T>` it carries no
 //! data — it provides mutual exclusion over a *critical section*, the way
 //! `tokio::sync::Mutex<()>` is sometimes used (and the way this crate's
-//! [`crate::range_lock`] provides exclusion without owning what it protects).
+//! [`crate::sync::range_lock`] provides exclusion without owning what it protects).
 //!
 //! The intent log uses it to serialize every bitmap/header persist so that
 //! concurrent read-modify-writes of the same page cannot clobber each other,
@@ -32,7 +32,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::waiters::WaitCell;
+use super::waiters::WaitCell;
 
 pub struct AsyncMutex {
     /// True while the mutex is locked.

@@ -20,9 +20,9 @@
 
 use std::cell::RefCell;
 
-use crate::async_mutex::{AsyncMutex, AsyncMutexGuard};
 use crate::blockdev::{AlignedBuf, BlockDev};
 use crate::parity::{DataShard, ParityShard};
+use crate::sync::{AsyncMutex, AsyncMutexGuard};
 
 use super::status::Progress;
 use super::{ArrayCore, ArrayError};

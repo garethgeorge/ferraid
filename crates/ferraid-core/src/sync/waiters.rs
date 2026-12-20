@@ -1,5 +1,5 @@
 //! Shared waiter-parking machinery for this crate's cooperative async
-//! synchronization primitives ([`crate::async_mutex`], [`crate::range_lock`]).
+//! synchronization primitives ([`crate::sync::async_mutex`], [`crate::sync::range_lock`]).
 //!
 //! Every such primitive needs the same bookkeeping: park a task's waker while
 //! it waits, hand each parked future a stable id so a *cancelled* (dropped)
@@ -17,7 +17,7 @@
 //! ## Why release wakes *all* waiters
 //!
 //! Waking every waiter (and letting the losers re-park) is a **liveness
-//! requirement** for a multi-successor primitive like [`crate::range_lock`]:
+//! requirement** for a multi-successor primitive like [`crate::sync::range_lock`]:
 //! releasing one range can make several *disjoint* waiters eligible at once,
 //! and which ones depends on each waiter's range — information this set does
 //! not track — so waking only one could leave a genuinely-free waiter asleep
