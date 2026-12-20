@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, power_cut_all};
+use ferraid_sim::testkit::{self, RigParams, SimRig, power_cut_all};
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -215,10 +215,11 @@ fn committed_ops(events: &[Event], ops: &[OpRec]) -> Vec<usize> {
 async fn reopen_core(
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
+    intents: Vec<SimDev>,
     data_lens: &[u64],
     n_parity: u32,
-) -> Rc<ArrayCore<Wdev>> {
-    SimRig::reopen(data, parity, data_lens, n_parity, params())
+) -> Rc<ArrayCore<SimDev>> {
+    SimRig::reopen(data, parity, intents, data_lens, n_parity, params())
         .await
         .expect("reopen")
         .core
@@ -232,10 +233,11 @@ fn reopen_and_recover(seed: u64, rig: &SimRig, data_lens: &[u64], n_parity: u32)
     {
         let data = rig.data.clone();
         let parity = rig.parity.clone();
+        let intents = rig.intents.clone();
         let dl = data_lens.to_vec();
         let out = out.clone();
         exe.spawn(async move {
-            let core = reopen_core(data, parity, &dl, n_parity).await;
+            let core = reopen_core(data, parity, intents, &dl, n_parity).await;
             core.recover().await.expect("recover");
             *out.borrow_mut() = Some(());
         });
@@ -331,9 +333,10 @@ fn crash_at(
         {
             let data = st.rig.data.clone();
             let parity = st.rig.parity.clone();
+            let intents = st.rig.intents.clone();
             let dl = data_lens.to_vec();
             exe.spawn(async move {
-                let core = reopen_core(data, parity, &dl, n_parity).await;
+                let core = reopen_core(data, parity, intents, &dl, n_parity).await;
                 core.recover().await.expect("recover");
             });
         }

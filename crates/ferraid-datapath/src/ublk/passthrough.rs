@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread::JoinHandle;
 
+use crate::disk::device::{AccessMode, open_exclusive_backing};
 use crate::io::backing_geometry;
 
 /// Fixed-file slot of the backing store on the queue ring. Slot 0 is always
@@ -125,15 +126,25 @@ impl PassthroughDevice {
         let ((dev_id, _), thread) = super::spawn_ublk_device(
             spec,
             move || {
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true).write(true);
-                if config.direct_io {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_DIRECT);
-                }
-                let backing = opts.open(&config.backing_path).with_context(|| {
-                    format!("open backing store {}", config.backing_path.display())
-                })?;
+                let backing = if config.direct_io {
+                    open_exclusive_backing(&config.backing_path, AccessMode::ReadWrite)
+                        .with_context(|| {
+                            format!("open backing store {}", config.backing_path.display())
+                        })?
+                        .into_file()
+                } else {
+                    // Explicit buffered-IO mode (`--buffered`): test/benchmark-only path.
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&config.backing_path)
+                        .with_context(|| {
+                            format!(
+                                "open buffered backing store {}",
+                                config.backing_path.display()
+                            )
+                        })?
+                };
 
                 let geo = backing_geometry(&backing)?;
                 anyhow::ensure!(

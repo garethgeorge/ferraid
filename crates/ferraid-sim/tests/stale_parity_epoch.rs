@@ -2,8 +2,7 @@
 //!
 //! Exercises both defense-in-depth layers against stale parity re-arrival
 //! deterministically with `SimDev`, `SimExecutor`,
-//! `SimHostStore`, `ConfigMirror<SimDev, SimHostStore>`, `IntentLog`, and
-//! `ArrayCore`:
+//! `ConfigMirror<SimDev>`, `IntentLog`, and `ArrayCore`:
 //!
 //! 1. `p1_rw_degraded_boot_fences_stale_parity_and_rebuilds`:
 //!    Healthy `P=1` `Gpt` array -> clean shutdown (`parity_epoch == 0`,
@@ -36,57 +35,30 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::ConfigMirror;
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::svp::PAGE_SIZE;
-use ferraid_core::intent::{IntentLog, IntentParams};
+use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
-    MemberState, MetaError, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
+    MemberState, MetaError,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
-use ferraid_core::parity::ParityCode;
+use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::drive;
-use ferraid_sim::{SimDev, SimExecutor, SimHostStore, substream};
+use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-/// Sim-scale dedicated Partition 2 config slot: 1 header + 7 blob pages (32 KiB).
-const SLOT_BYTES: u64 = 8 * PAGE;
-/// Dedicated Partition 2 size: anchor (1) + 2 slots (16) + intent window (4) = 21 pages.
-const PART2_LEN: u64 = 21 * PAGE;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
-type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
-
-fn data_part2_geom() -> MetaGeometry {
-    MetaGeometry::for_data(
-        PART2_LEN,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim dedicated data Partition 2 geometry")
-}
-
-fn part2_geom(parity_len: u64, region_size: u64) -> MetaGeometry {
-    MetaGeometry::for_parity(
-        PART2_LEN,
-        parity_len,
-        region_size,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim dedicated Partition 2 geometry")
-}
+type SimCore = ArrayCore<SimDev>;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&salt.to_le_bytes());
@@ -94,10 +66,6 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
         *byte = tag.wrapping_mul(29).wrapping_add(idx).wrapping_add(k as u8);
     }
     Guid(b)
-}
-
-fn make_identity(tag: &str, _len: u64) -> DataDiskIdentity {
-    DataDiskIdentity::from_part_uuid(format!("00000000-0000-4000-8000-{tag:0>12}"))
 }
 
 fn make_buf(len: usize, rng: &mut ChaCha8Rng) -> AlignedBuf {
@@ -133,7 +101,7 @@ fn check_parity_exact(
     let n_parity = parity.len();
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live_parity.unwrap_or(&all);
-    let mut code = ParityCode::new(data_lens.len(), n_parity).unwrap();
+    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
 
     for gpos in 0..parity_cover.div_ceil(granule) {
         let gs = (gpos * granule) as usize;
@@ -149,10 +117,20 @@ fn check_parity_exact(
                 v
             })
             .collect();
-        let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
+        let data_shards: Vec<DataShard<'_>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
         let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
+        let mut par_shards: Vec<ParityShardMut<'_>> = pout
+            .iter_mut()
+            .enumerate()
+            .map(|(j, v)| {
+                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+            })
+            .collect();
+        code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
             if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
                 return Err(format!(
@@ -188,8 +166,8 @@ async fn verify_all_against_oracle(
     Ok(())
 }
 
-/// Self-contained symmetric `Gpt` array rig with dedicated Partition 2 meta
-/// devs on EVERY member (data + parity), payload `SimDev`s, `SimHostStore`, and
+/// Self-contained symmetric array rig with 8 KiB Partition 2 config devs
+/// on EVERY member (data + parity), payload `SimDev`s, host 8 KiB `SimDev`, and
 /// a byte-for-byte data oracle.
 struct GptRig {
     array_guid: Guid,
@@ -198,14 +176,13 @@ struct GptRig {
     granule_size: u64,
     region_size: u64,
     region_count: u64,
-    d2_geom: MetaGeometry,
-    p2_geom: MetaGeometry,
     data_devs: Vec<SimDev>,
     data_metas: Vec<SimDev>,
     parity_payloads: Vec<SimDev>,
     parity_metas: Vec<SimDev>,
+    parity_intents: Vec<SimDev>,
     parity_guids: Vec<Guid>,
-    host: SimHostStore,
+    host: SimDev,
     oracle: Vec<Vec<u8>>,
 }
 
@@ -227,8 +204,6 @@ impl GptRig {
         .expect("valid layout");
         let parity_len = layout.required_parity_len_aligned(data_lens.iter().copied(), 4096);
         let region_count = parity_len.div_ceil(region_size).max(1);
-        let d2_geom = data_part2_geom();
-        let p2_geom = part2_geom(parity_len, region_size);
         let array_guid = make_guid(0xAA, 0, seed);
 
         let data_devs: Vec<SimDev> = data_lens
@@ -237,15 +212,23 @@ impl GptRig {
             .map(|(i, &len)| SimDev::with_atomic_unit(len, 4096, substream(seed, &format!("d{i}"))))
             .collect();
         let data_metas: Vec<SimDev> = (0..data_lens.len())
-            .map(|i| SimDev::new(PART2_LEN, substream(seed, &format!("dmeta{i}"))))
+            .map(|i| SimDev::new(CONFIG_DEV_BYTES, substream(seed, &format!("dmeta{i}"))))
             .collect();
         let parity_payloads: Vec<SimDev> = (0..n_parity)
             .map(|j| SimDev::with_atomic_unit(parity_len, 4096, substream(seed, &format!("p{j}"))))
             .collect();
         let parity_metas: Vec<SimDev> = (0..n_parity)
-            .map(|j| SimDev::new(PART2_LEN, substream(seed, &format!("pmeta{j}"))))
+            .map(|j| SimDev::new(CONFIG_DEV_BYTES, substream(seed, &format!("pmeta{j}"))))
             .collect();
-        let host = SimHostStore::new(substream(seed, "host"));
+        let parity_intents: Vec<SimDev> = (0..n_parity)
+            .map(|j| {
+                SimDev::new(
+                    device_len_required(region_count),
+                    substream(seed, &format!("pintent{j}")),
+                )
+            })
+            .collect();
+        let host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "host"));
 
         let mut members = Vec::with_capacity(data_lens.len() + n_parity);
         let mut data_guids = Vec::with_capacity(data_lens.len());
@@ -253,16 +236,15 @@ impl GptRig {
             let dguid = make_guid(0xD0, i as u8, seed);
             data_guids.push(dguid);
             members.push(MemberMeta {
-                guid: dguid,
-                name: format!("d{i}"),
+                part_uuid: dguid,
                 role: MemberRole::Data,
                 state: MemberState::Ok,
                 usable_bytes: len,
-                io_offset: 0,
-                slot: None,
+                slot: i as u8,
                 parity_epoch: 0,
-                tail_geom: Some(d2_geom),
-                identity: Some(make_identity(&format!("d{seed:x}{i}"), len)),
+                has_config: true,
+                meta_part_uuid: make_guid(0xF0, i as u8, seed),
+                intent_part_uuid: Guid::ZERO,
             });
         }
         let mut parity_guids = Vec::with_capacity(n_parity);
@@ -270,68 +252,56 @@ impl GptRig {
             let pguid = make_guid(0xE0, j as u8, seed);
             parity_guids.push(pguid);
             members.push(MemberMeta {
-                guid: pguid,
-                name: format!("p{j}"),
+                part_uuid: pguid,
                 role: MemberRole::Parity,
                 state: MemberState::Ok,
                 usable_bytes: parity_len,
-                io_offset: 0,
-                slot: None,
+                slot: j as u8,
                 parity_epoch: 0,
-                tail_geom: Some(p2_geom),
-                identity: Some(make_identity(&format!("p{seed:x}{j}"), parity_len)),
+                has_config: true,
+                meta_part_uuid: make_guid(0xF8, j as u8, seed),
+                intent_part_uuid: make_guid(0xE8, j as u8, seed),
             });
         }
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: MetadataMode::Gpt,
-            parity_scheme: ParityScheme::Native,
+            config_placement: ConfigPlacement::All,
             array_guid,
             array_name: format!("epoch-pool-{seed:x}"),
             granule_size,
             region_size,
             members,
-            replacements: vec![],
             lineage: vec![],
         };
-        meta.validate().expect("valid Gpt ArrayMeta");
+        meta.validate()
+            .expect("valid ConfigPlacement::All ArrayMeta");
 
-        // Stamp dedicated anchors on EVERY data Partition 2, plus anchors
-        // and epoch-0 IntentLogs inside each parity Partition 2.
-        for (i, dmeta) in data_metas.iter().enumerate() {
-            let dm = dmeta.clone();
-            let dguid = data_guids[i];
-            drive(ex, async move {
-                d2_geom
-                    .write_anchor(&dm, array_guid, dguid, MemberRole::Data)
-                    .await
-                    .unwrap();
-            });
-        }
-        for j in 0..n_parity {
-            let pmeta = parity_metas[j].clone();
-            let pguid = parity_guids[j];
+        // Stamp epoch-0 IntentLogs on each parity member's intent store.
+        for pint in parity_intents.iter().take(n_parity) {
+            let pintent = pint.clone();
             let expected0 =
-                IntentParams::new(array_guid.uuid16(), region_size, region_count).with_epoch(0);
+                IntentParams::new(array_guid.0, region_size, region_count).with_epoch(0);
             drive(ex, async move {
-                p2_geom
-                    .write_anchor(&pmeta, array_guid, pguid, MemberRole::Parity)
-                    .await
-                    .unwrap();
-                let win = p2_geom.intent_window(pmeta).unwrap();
-                IntentLog::create(win, expected0).await.unwrap();
+                IntentLog::create(pintent, expected0).await.unwrap();
             });
         }
 
-        // Format initial config (seqno == 1) across ALL member Partition 2s + SimHostStore.
-        let mut pairs: Vec<(SimDev, MetaGeometry)> =
-            data_metas.iter().map(|d| (d.clone(), d2_geom)).collect();
-        pairs.extend(parity_metas.iter().map(|d| (d.clone(), p2_geom)));
-        let h = host.clone();
-        let mirror = drive(ex, async move {
-            ConfigMirror::format(pairs, vec![h], meta).await
-        })
+        // Format initial config (seqno == 1) across ALL member 8 KiB Partition 2s + host replica.
+        let mut replicas: Vec<(SimDev, ReplicaOrigin)> = data_metas
+            .iter()
+            .map(|d| (d.clone(), ReplicaOrigin::Disk))
+            .collect();
+        replicas.extend(
+            parity_metas
+                .iter()
+                .map(|d| (d.clone(), ReplicaOrigin::Disk)),
+        );
+        replicas.push((host.clone(), ReplicaOrigin::Host));
+        let mirror = drive(
+            ex,
+            async move { ConfigMirror::format(replicas, meta).await },
+        )
         .expect("format ConfigMirror");
         assert_eq!(mirror.seqno(), 1);
         drop(mirror);
@@ -345,12 +315,11 @@ impl GptRig {
             granule_size,
             region_size,
             region_count,
-            d2_geom,
-            p2_geom,
             data_devs,
             data_metas,
             parity_payloads,
             parity_metas,
+            parity_intents,
             parity_guids,
             host,
             oracle,
@@ -368,34 +337,31 @@ impl GptRig {
     }
 
     fn expected_intent(&self, epoch: u64) -> IntentParams {
-        IntentParams::new(
-            self.array_guid.uuid16(),
-            self.region_size,
-            self.region_count,
-        )
-        .with_epoch(epoch)
+        IntentParams::new(self.array_guid.0, self.region_size, self.region_count).with_epoch(epoch)
     }
 
-    fn meta_pairs(&self, parity_indices: &[usize]) -> Vec<(SimDev, MetaGeometry)> {
-        let mut out: Vec<(SimDev, MetaGeometry)> = self
+    fn meta_replicas(
+        &self,
+        parity_indices: &[usize],
+        host: &SimDev,
+    ) -> Vec<(SimDev, ReplicaOrigin)> {
+        let mut out: Vec<(SimDev, ReplicaOrigin)> = self
             .data_metas
             .iter()
-            .map(|d| (d.clone(), self.d2_geom))
+            .map(|d| (d.clone(), ReplicaOrigin::Disk))
             .collect();
         out.extend(
             parity_indices
                 .iter()
-                .map(|&j| (self.parity_metas[j].clone(), self.p2_geom)),
+                .map(|&j| (self.parity_metas[j].clone(), ReplicaOrigin::Disk)),
         );
+        out.push((host.clone(), ReplicaOrigin::Host));
         out
     }
 
-    fn open_intent(&self, ex: &mut SimExecutor, p_idx: usize) -> IntentLog<WindowedDev<SimDev>> {
-        let win = self
-            .p2_geom
-            .intent_window(self.parity_metas[p_idx].clone())
-            .unwrap();
-        drive(ex, async move { IntentLog::open(win).await }).expect("open intent log")
+    fn open_intent(&self, ex: &mut SimExecutor, p_idx: usize) -> IntentLog<SimDev> {
+        let dev = self.parity_intents[p_idx].clone();
+        drive(ex, async move { IntentLog::open(dev).await }).expect("open intent log")
     }
 
     fn create_all_dirty_intent(
@@ -403,15 +369,12 @@ impl GptRig {
         ex: &mut SimExecutor,
         p_idx: usize,
         epoch: u64,
-    ) -> IntentLog<WindowedDev<SimDev>> {
-        let win = self
-            .p2_geom
-            .intent_window(self.parity_metas[p_idx].clone())
-            .unwrap();
+    ) -> IntentLog<SimDev> {
+        let dev = self.parity_intents[p_idx].clone();
         let params = self.expected_intent(epoch);
         let rc = self.region_count;
         drive(ex, async move {
-            let log = IntentLog::create(win, params).await.unwrap();
+            let log = IntentLog::create(dev, params).await.unwrap();
             log.mark_dirty(0..rc).await.unwrap();
             log
         })
@@ -419,7 +382,7 @@ impl GptRig {
 
     /// Open a healthy `ArrayCore` with all parity intent logs opened from Partition 2.
     fn open_healthy_core(&self, ex: &mut SimExecutor) -> Rc<SimCore> {
-        let logs: Vec<IntentLog<WindowedDev<SimDev>>> = (0..self.parity_metas.len())
+        let logs: Vec<IntentLog<SimDev>> = (0..self.parity_metas.len())
             .map(|j| self.open_intent(ex, j))
             .collect();
         ArrayCore::new(
@@ -514,13 +477,13 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     let p0_meta_detached_snap = rig.parity_metas[0].durable_snapshot();
     let p0_payload_detached_snap = rig.parity_payloads[0].durable_snapshot();
 
-    // Step 2: Detach p0 (SimHostStore is the sole surviving config replica).
+    // Step 2: Detach p0 (host replica is the sole surviving config replica).
     // Boot degraded R/W: fence absent p0 BEFORE serving any guest writes.
     let host_only_mirror = {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], vec![h], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
         })
         .expect("host-only read_agree for P=1 degraded boot")
     };
@@ -538,7 +501,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
             })
             .await
     })
-    .expect("commit S+1 pre-write fence to SimHostStore");
+    .expect("commit S+1 pre-write fence to host replica");
     assert_eq!(seq2, 2);
 
     let fenced_meta = m_rc.current();
@@ -554,7 +517,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     {
         let standin_p0 =
             SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin-p0"));
-        let deg_core = ArrayCore::<SimDev, WindowedDev<SimDev>>::new_with_optional_intents(
+        let deg_core = ArrayCore::new_with_optional_intents(
             rig.layout(),
             rig.data_devs.clone(),
             vec![standin_p0],
@@ -604,11 +567,10 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     // Step 4: Replug stale p0 -> Layer 1 (ConfigMirror adopts S+1, p0 stays Failed)
     // AND Layer 2 (IntentParams::matches_expected rejects stale epoch-0 log).
     let (replug_mirror, rep) = {
-        let pairs = rig.meta_pairs(&[0]);
-        let h = rig.host.clone();
+        let reps = rig.meta_replicas(&[0], &rig.host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .expect("assemble adopts S+1 on stale p0 return")
     };
@@ -655,7 +617,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
 
     let standin_before_reattach =
         SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin-reattach"));
-    let rebuild_core = ArrayCore::<SimDev, WindowedDev<SimDev>>::new_with_optional_intents(
+    let rebuild_core = ArrayCore::new_with_optional_intents(
         rig.layout(),
         rig.data_devs.clone(),
         vec![standin_before_reattach],
@@ -688,7 +650,11 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     let seq3 = drive(&mut ex, async move {
         m_ref
             .update(|m| {
-                let p0 = m.members.iter_mut().find(|x| x.guid == p0_guid).unwrap();
+                let p0 = m
+                    .members
+                    .iter_mut()
+                    .find(|x| x.part_uuid == p0_guid)
+                    .unwrap();
                 p0.state = MemberState::Ok;
             })
             .await
@@ -747,7 +713,8 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         rig.check_parity(None).unwrap();
     }
 
-    let host_ops_before = rig.host.op_counts();
+    let host_snap_before = rig.host.durable_snapshot();
+    let host_vol_before = rig.host.volatile_sector_count();
     let p0_meta_before = rig.parity_metas[0].durable_snapshot();
     let p0_payload_before = rig.parity_payloads[0].durable_snapshot();
 
@@ -758,7 +725,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], vec![h], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
         })
         .expect("host-only read_agree for RO degraded boot");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -767,7 +734,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         assert_eq!(p0_cfg.parity_epoch, 0);
 
         let standin_p0 = SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "ro-st"));
-        let ro_core = ArrayCore::<SimDev, WindowedDev<SimDev>>::new_with_optional_intents(
+        let ro_core = ArrayCore::new_with_optional_intents(
             rig.layout(),
             rig.data_devs.clone(),
             vec![standin_p0],
@@ -787,29 +754,23 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         rig.verify_all(&mut ex, &ro_core);
     }
 
-    // Zero config mutations occurred on host store during RO degraded boot.
-    let host_ops_after = rig.host.op_counts();
-    assert_eq!(
-        host_ops_after.write_tentative,
-        host_ops_before.write_tentative
-    );
-    assert_eq!(host_ops_after.commit, host_ops_before.commit);
+    // Zero config mutations occurred on host replica during RO degraded boot.
+    assert_eq!(rig.host.durable_snapshot(), host_snap_before);
+    assert_eq!(rig.host.volatile_sector_count(), host_vol_before);
     assert_eq!(rig.parity_metas[0].durable_snapshot(), p0_meta_before);
     assert_eq!(rig.parity_payloads[0].durable_snapshot(), p0_payload_before);
 
     // Replug p0 -> remains Ok at parity_epoch == 0, epoch-0 IntentLog accepted, ZERO resync!
     let (replug_mirror, rep) = {
-        let pairs = rig.meta_pairs(&[0]);
-        let h = rig.host.clone();
+        let reps = rig.meta_replicas(&[0], &rig.host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .expect("clean assemble on p0 replug after RO degraded boot")
     };
     assert_eq!(rep.adopted_seqno, 1);
     assert!(rep.repropagated.is_empty());
-    assert!(rep.hosts_repropagated.is_empty());
     let p0_after = replug_mirror.current().member(p0_guid).unwrap().clone();
     assert_eq!(p0_after.state, MemberState::Ok);
     assert_eq!(p0_after.parity_epoch, 0);
@@ -907,19 +868,18 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             "out-of-band write made parity stale while IntentLogs still claim clean epoch 0"
         );
 
-        // Fresh empty SimHostStore on the new host -> foreign import!
-        let new_host = SimHostStore::new(substream(seed, "new-host"));
-        assert!(new_host.durable_committed().is_none());
+        // Fresh empty host replica on the new host -> foreign import!
+        let new_host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "new-host"));
+        assert!(new_host.durable_snapshot().iter().all(|&b| b == 0));
 
         let all_idx: Vec<usize> = (0..n_parity).collect();
         let (import_mirror, _rep) = {
-            let pairs = rig.meta_pairs(&all_idx);
-            let h = new_host.clone();
+            let reps = rig.meta_replicas(&all_idx, &new_host);
             let ag = rig.array_guid;
             drive(&mut ex, async move {
-                ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+                ConfigMirror::assemble(reps, Some(&ag)).await
             })
-            .expect("assemble foreign disks into new host store")
+            .expect("assemble foreign disks into new host replica")
         };
 
         // Foreign import without `--trust-existing-parity` bumps EVERY parity member's epoch (0 -> 1).
@@ -954,7 +914,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             let last_pg = *rig.parity_guids.last().unwrap();
             ov.members
                 .iter_mut()
-                .find(|x| x.guid == last_pg)
+                .find(|x| x.part_uuid == last_pg)
                 .unwrap()
                 .parity_epoch = u64::MAX;
             let err = ov
@@ -1095,12 +1055,12 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
     // Phase 2: Read-only degraded leg first -> preserves epoch 0 and requires ZERO resync.
     {
-        let host_ops_before = rig.host.op_counts();
-        let pairs = rig.meta_pairs(&surviving_indices);
-        let h = rig.host.clone();
+        let host_snap_before = rig.host.durable_snapshot();
+        let host_vol_before = rig.host.volatile_sector_count();
+        let reps = rig.meta_replicas(&surviving_indices, &rig.host);
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::read_agree(reps, Some(&ag)).await
         })
         .expect("RO degraded read_agree");
         assert_eq!(ro_mirror.seqno(), 1);
@@ -1111,7 +1071,8 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
                 MemberState::Ok
             );
         }
-        assert_eq!(rig.host.op_counts().commit, host_ops_before.commit);
+        assert_eq!(rig.host.durable_snapshot(), host_snap_before);
+        assert_eq!(rig.host.volatile_sector_count(), host_vol_before);
 
         // Replug after RO degraded: all intent logs still valid at epoch 0, recover() is clean.
         let core = rig.open_healthy_core(&mut ex);
@@ -1125,11 +1086,10 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
     // Phase 3: Degraded R/W boot with `absent_indices` detached -> fence ONLY absent parity!
     let (surv_mirror, _) = {
-        let pairs = rig.meta_pairs(&surviving_indices);
-        let h = rig.host.clone();
+        let reps = rig.meta_replicas(&surviving_indices, &rig.host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .expect("degraded survivor assemble")
     };
@@ -1163,7 +1123,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     // Phase 4: Land fresh distinct guest writes while `absent_indices` are detached.
     {
         let mut pdevs = Vec::with_capacity(n_parity);
-        let mut logs: Vec<Option<IntentLog<WindowedDev<SimDev>>>> = Vec::with_capacity(n_parity);
+        let mut logs: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
             if absent_indices.contains(&j) {
                 pdevs.push(SimDev::with_atomic_unit(
@@ -1208,11 +1168,10 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     // Layer 2 rejects stale epoch-0 IntentLogs while accepting surviving epoch-0 IntentLog(s).
     let all_idx: Vec<usize> = (0..n_parity).collect();
     let (replug_mirror, rep) = {
-        let pairs = rig.meta_pairs(&all_idx);
-        let h = rig.host.clone();
+        let reps = rig.meta_replicas(&all_idx, &rig.host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .expect("assemble on replug")
     };
@@ -1239,7 +1198,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
     // Phase 6: Rebuild every fenced parity member at parity_epoch == 1 and verify oracle + degraded read.
     let mut pdevs = Vec::with_capacity(n_parity);
-    let mut logs: Vec<Option<IntentLog<WindowedDev<SimDev>>>> = Vec::with_capacity(n_parity);
+    let mut logs: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity);
     for j in 0..n_parity {
         if absent_indices.contains(&j) {
             pdevs.push(SimDev::with_atomic_unit(
@@ -1286,7 +1245,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         m_ref
             .update(|m| {
                 for g in &ags {
-                    m.members.iter_mut().find(|x| x.guid == *g).unwrap().state = MemberState::Ok;
+                    m.members
+                        .iter_mut()
+                        .find(|x| x.part_uuid == *g)
+                        .unwrap()
+                        .state = MemberState::Ok;
                 }
             })
             .await

@@ -7,13 +7,12 @@ license.workspace = true
 [dependencies]
 log = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-reed-solomon-simd = { workspace = true }
+ferraid-parity = { workspace = true }
 xxhash-rust = { workspace = true }
+zerocopy = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
-rand = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 smol = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

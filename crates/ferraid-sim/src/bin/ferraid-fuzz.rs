@@ -1,11 +1,11 @@
 //! Continuous fuzz runner: iterate seeds through `array` (`fuzz_one`),
-//! `config-2pc` (`fuzz_config_2pc_one`), `parsers` (`fuzz_parsers_one`), or
-//! `all`, stopping on the first failure with a reproducible seed. Wall-clock
-//! and OS entropy live HERE (the bin), never inside the deterministic library
-//! modules.
+//! `config-2pc` (`fuzz_config_2pc_one`), `parsers` (`fuzz_parsers_one`),
+//! `parity` (`fuzz_parity_one`), or `all`, stopping on the first failure with
+//! a reproducible seed. Wall-clock and OS entropy live HERE (the bin), never
+//! inside the deterministic library modules.
 //!
 //! Usage:
-//!   ferraid-fuzz [--suite array|config-2pc|parsers|all] [--seed 0xHEX]
+//!   ferraid-fuzz [--suite array|config-2pc|parsers|parity|all] [--seed 0xHEX]
 //!                [--iters N] [--duration SECS]
 //!                [--config small|default|adversarial|shapes|chaos]
 
@@ -15,16 +15,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferraid_sim::config_2pc_fuzz::{Config2pcSummary, fuzz_config_2pc_one};
 use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzSummary, fuzz_one};
+use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
 use ferraid_sim::parser_fuzz::{ParserFuzzSummary, fuzz_parsers_one};
 
 const DEFAULT_ITERS: u64 = 200;
 const PARSER_ROUNDS_PER_ITER: usize = 16;
+const PARITY_ROUNDS_PER_ITER: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Suite {
     Array,
     Config2pc,
     Parsers,
+    Parity,
     All,
 }
 
@@ -34,9 +37,10 @@ impl Suite {
             "array" => Suite::Array,
             "config-2pc" => Suite::Config2pc,
             "parsers" => Suite::Parsers,
+            "parity" => Suite::Parity,
             "all" => Suite::All,
             other => {
-                eprintln!("unknown suite '{other}' (expected array|config-2pc|parsers|all)");
+                eprintln!("unknown suite '{other}' (expected array|config-2pc|parsers|parity|all)");
                 std::process::exit(2);
             }
         }
@@ -53,6 +57,10 @@ impl Suite {
     fn includes_parsers(self) -> bool {
         matches!(self, Suite::Parsers | Suite::All)
     }
+
+    fn includes_parity(self) -> bool {
+        matches!(self, Suite::Parity | Suite::All)
+    }
 }
 
 fn print_usage() {
@@ -64,7 +72,7 @@ USAGE:
     ferraid-fuzz [OPTIONS]
 
 OPTIONS:
-    --suite <SUITE>      Fuzz suite: array (default), config-2pc, parsers, all
+    --suite <SUITE>      Fuzz suite: array (default), config-2pc, parsers, parity, all
     --seed <0xHEX>       Pin starting master seed (hexadecimal)
     --iters <N>          Iterations to run (default: {DEFAULT_ITERS}; 0 = run until Ctrl-C or failure)
     --duration <SECS>    Run continuously until SECS seconds elapse
@@ -165,7 +173,7 @@ fn main() {
     let base = seed.unwrap_or_else(fresh_entropy_seed);
     let started = Instant::now();
     let progress_every: u64 = match suite {
-        Suite::Parsers => 250,
+        Suite::Parsers | Suite::Parity => 250,
         Suite::Config2pc => 100,
         Suite::Array | Suite::All => 25,
     };
@@ -173,6 +181,7 @@ fn main() {
     let mut array_agg = FuzzSummary::default();
     let mut c2pc_agg = Config2pcSummary::default();
     let mut parser_agg = ParserFuzzSummary::default();
+    let mut parity_agg = ParityFuzzSummary::default();
 
     let mut i: u64 = 0;
     loop {
@@ -205,6 +214,12 @@ fn main() {
             match fuzz_parsers_one(s, PARSER_ROUNDS_PER_ITER) {
                 Ok(sum) => parser_agg += sum,
                 Err(f) => fail_and_exit("parsers", cfg_name, &f),
+            }
+        }
+        if suite.includes_parity() {
+            match fuzz_parity_one(s, PARITY_ROUNDS_PER_ITER) {
+                Ok(sum) => parity_agg += sum,
+                Err(f) => fail_and_exit("parity", cfg_name, &f),
             }
         }
 
@@ -267,7 +282,7 @@ fn main() {
             array_agg.multi_crash_checkpoint_resumes
         );
         println!(
-            "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=4 {}, ragged {}, tiny-subregion {}",
+            "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=3 {}, ragged {}, tiny-subregion {}",
             array_agg.reordered_cache_cuts,
             array_agg.phantom_misdirected_scrubs,
             array_agg.markov_storms,
@@ -283,7 +298,7 @@ fn main() {
             array_agg.shape_mixed_au,
             array_agg.shape_single_data,
             array_agg.shape_wide_multipage,
-            array_agg.shape_quad_parity,
+            array_agg.shape_triple_parity,
             array_agg.shape_extreme_ragged,
             array_agg.shape_tiny_subregion
         );
@@ -291,9 +306,9 @@ fn main() {
 
     if suite.includes_config_2pc() {
         println!(
-            "config-2pc PASS: {i} seeds in {elapsed:.1}s — gpt_runs {}, external_multi_host_runs {}, commits {}, fault_rounds {}, power_cuts {}, os_rollbacks {}",
-            c2pc_agg.gpt_runs,
-            c2pc_agg.external_multi_host_runs,
+            "config-2pc PASS: {i} seeds in {elapsed:.1}s — disk_and_host_runs {}, host_only_runs {}, commits {}, fault_rounds {}, power_cuts {}, os_rollbacks {}",
+            c2pc_agg.disk_and_host_runs,
+            c2pc_agg.host_only_runs,
             c2pc_agg.commits,
             c2pc_agg.fault_rounds,
             c2pc_agg.power_cuts,
@@ -303,14 +318,34 @@ fn main() {
 
     if suite.includes_parsers() {
         println!(
-            "parsers PASS: {i} seeds in {elapsed:.1}s — total_inputs {} (svp {}, anchor {}, intent_log {}, array_meta {}, rpc_json {}, config_slots {})",
+            "parsers PASS: {i} seeds in {elapsed:.1}s — total_inputs {} (sealed {}, config {}, rebuild {}, intent_log {}, array_meta {}, rpc_json {}, config_slots {})",
             parser_agg.total_inputs,
-            parser_agg.svp_inputs,
-            parser_agg.anchor_inputs,
+            parser_agg.sealed_page_inputs,
+            parser_agg.config_page_inputs,
+            parser_agg.rebuild_state_inputs,
             parser_agg.intent_log_inputs,
             parser_agg.array_meta_inputs,
             parser_agg.rpc_json_inputs,
             parser_agg.config_slot_inputs
+        );
+    }
+
+    if suite.includes_parity() {
+        println!(
+            "parity PASS: {i} seeds in {elapsed:.1}s — inputs {} (topologies {}, high_slot {}, max_n {}, zero_len {}); ops: encode {}, verify {}, flip {}, encode_delta {}, apply_delta {}, reconstruct {}, over_tol {}, adversarial {}",
+            parity_agg.inputs,
+            parity_agg.topologies,
+            parity_agg.high_slot_topologies,
+            parity_agg.max_data_disks,
+            parity_agg.zero_len_inputs,
+            parity_agg.encode_ops,
+            parity_agg.verify_ops,
+            parity_agg.verify_flip_ops,
+            parity_agg.encode_delta_ops,
+            parity_agg.apply_delta_ops,
+            parity_agg.reconstruct_ops,
+            parity_agg.over_tolerance_ops,
+            parity_agg.adversarial_ops
         );
     }
 }

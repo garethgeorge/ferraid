@@ -17,8 +17,8 @@
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_sim::testkit::{RigParams, SimRig, Wdev, drive};
-use ferraid_sim::{FaultAction, OpKind, SimExecutor, substream};
+use ferraid_sim::testkit::{RigParams, SimRig, drive};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -35,7 +35,7 @@ fn payload(master: u64, tag: u64, len: usize) -> Vec<u8> {
 }
 
 /// Write one granule of known content to `vdev` at offset 0.
-async fn write_granule(core: &ArrayCore<Wdev>, vdev: usize, data: &[u8]) {
+async fn write_granule(core: &ArrayCore<SimDev>, vdev: usize, data: &[u8]) {
     let mut buf = AlignedBuf::new(data.len());
     buf.as_mut_slice().copy_from_slice(data);
     core.write(vdev, 0, &buf).await.expect("write");

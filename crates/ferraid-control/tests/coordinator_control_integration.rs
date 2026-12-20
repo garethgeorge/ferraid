@@ -127,7 +127,7 @@ fn create_gpt_fixture(name: &str) -> PoolFixture {
         4096,
         64 << 10,
         &CreateOptions {
-            host_config_dir: Some(pools_dir.clone()),
+            host_config_dirs: vec![pools_dir.clone()],
             ..Default::default()
         },
     )
@@ -209,10 +209,8 @@ fn wait_job_done(handle: &CoordHandle, kind: OpKind) -> CompletedJob {
 #[test]
 fn verify_scrub_telemetry_events_and_heartbeat() {
     let fx = create_gpt_fixture("vpool");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("vpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
@@ -293,17 +291,16 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 #[test]
 fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
     let fx = create_gpt_fixture("evpoll");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("evpoll");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
     let _ = wait_job_done(&boot.handle, OpKind::Recovery);
 
     let sock_dir = ShortSockDir::new("evpoll");
-    let server = ipc::serve_admin_only(
+    let server = ipc::serve(
         sock_dir.sock(),
+        None,
         PeekCoordIpcHandler {
             peek: boot.peek.clone(),
         },

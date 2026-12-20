@@ -9,50 +9,65 @@
 //!    (`/sys/dev/block/<maj>:<min>/holders/`), `flock(LOCK_EX | LOCK_NB)`, and
 //!    block-device `O_EXCL` exclusivity guards — **never bypassable by `--force`**.
 //! 3. Strictly read-only signature probing (`probe_foreign_signatures`) covering
-//!    Ferraid anchors (direct & child GPT `FERRAID_META_TYPE_GUID`), Protective/Legacy
+//!    Ferraid v2 metadata (`SealedPage` Config/Intent headers and GPT
+//!    `FERRAID_{META,INTENT,PARITY}_TYPE_GUID` partitions), Protective/Legacy
 //!    MBR, Primary/Backup GPT, XFS, ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, LVM2 PV,
 //!    and mdadm.
 //! 4. Role × signature enforcement policy matrix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::fs::{self, File};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::blockdev::BlockDev;
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::layout::align_down;
-use ferraid_core::meta::{FsKind, FsSignature, Guid, MemberRole};
-use ferraid_core::meta_region::probe_anchor;
+use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
+use ferraid_core::intent::IntentHeaderPage;
+use ferraid_core::meta::{FsKind, FsSignature, Guid};
 
 use crate::disk::device::{
-    collect_related_block_devs_in, rdev_major_minor, read_sysfs_holders_in,
-    resolve_parent_dev_num_in,
+    AccessMode, collect_related_block_devs_in, open_exclusive_backing, rdev_major_minor,
+    read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
 };
-use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, probe_gpt};
+use crate::disk::gpt::{
+    FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
+    probe_gpt,
+};
 use crate::disk::mountinfo::find_mounts_for_devs;
 #[cfg(test)]
 use crate::disk::mountinfo::parse_mountinfo_for_devs;
-use crate::io::backing_geometry;
 
 // ---- Read-only signature probing -----------------------------------------
+
+/// Specific Ferraid v2 metadata or partition signature detected on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FerraidMetaKind {
+    /// Authenticated `SealedPage<ConfigPage>` (`PageRole::Config`).
+    Config,
+    /// Authenticated `SealedPage<IntentHeaderPage>` (`PageRole::IntentHeader`).
+    Intent,
+    /// GPT partition typed `FERRAID_META_TYPE_GUID` without valid `ConfigPage`.
+    MetaPartition,
+    /// GPT partition typed `FERRAID_INTENT_TYPE_GUID` without valid `IntentHeaderPage`.
+    IntentPartition,
+    /// GPT partition typed `FERRAID_PARITY_TYPE_GUID`.
+    ParityPartition,
+}
 
 /// One on-disk signature discovered read-only by [`probe_foreign_signatures`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignSignature {
-    /// Existing Ferraid identity anchor (`FERSVP01`, `PageRole::MetaAnchor`),
-    /// either at the tail of this device/partition (`in_gpt_part: None`) or
-    /// inside a child GPT `FERRAID_META_TYPE_GUID` partition (`in_gpt_part: Some(n)`).
-    FerraidAnchor {
-        array_guid: Guid,
-        disk_guid: Guid,
-        role: MemberRole,
-        format_version: u32,
+    /// Existing Ferraid v2 metadata (`FERRMD02` sealed pages or Ferraid GPT
+    /// partition type GUIDs), either directly on this device/partition
+    /// (`in_gpt_part: None`) or inside a child GPT partition (`in_gpt_part: Some(n)`).
+    FerraidMetadata {
+        kind: FerraidMetaKind,
+        array_guid: Option<Guid>,
         in_gpt_part: Option<u32>,
     },
     /// Protective (`0xEE`) or legacy MBR boot signature (`0x55 0xAA` @ 510).
@@ -74,27 +89,25 @@ pub enum ForeignSignature {
 impl fmt::Display for ForeignSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ForeignSignature::FerraidAnchor {
+            ForeignSignature::FerraidMetadata {
+                kind,
                 array_guid,
-                role,
-                format_version,
                 in_gpt_part,
-                ..
             } => {
-                if let Some(p) = in_gpt_part {
-                    write!(
-                        f,
-                        "ferraid v{format_version} anchor in GPT part {p} (array {}, role {:?})",
-                        &array_guid.to_hex()[..12],
-                        role
-                    )
-                } else {
-                    write!(
-                        f,
-                        "ferraid v{format_version} anchor (array {}, role {:?})",
-                        &array_guid.to_hex()[..12],
-                        role
-                    )
+                let what = match kind {
+                    FerraidMetaKind::Config => "config",
+                    FerraidMetaKind::Intent => "intent log",
+                    FerraidMetaKind::MetaPartition => "metadata partition",
+                    FerraidMetaKind::IntentPartition => "intent partition",
+                    FerraidMetaKind::ParityPartition => "parity partition",
+                };
+                match (in_gpt_part, array_guid) {
+                    (Some(p), Some(g)) => {
+                        write!(f, "ferraid {what} in GPT part {p} (array {g})")
+                    }
+                    (Some(p), None) => write!(f, "ferraid {what} in GPT part {p}"),
+                    (None, Some(g)) => write!(f, "ferraid {what} (array {g})"),
+                    (None, None) => write!(f, "ferraid {what}"),
                 }
             }
             ForeignSignature::Mbr { protective: true } => f.write_str("protective MBR"),
@@ -145,6 +158,7 @@ pub fn format_uuid_be(bytes: &[u8; 16]) -> String {
 
 fn read_probe_slice(
     file: &File,
+    logical_bs: u64,
     base: u64,
     slice_len: u64,
     rel: u64,
@@ -159,14 +173,14 @@ fn read_probe_slice(
     let Some(abs) = base.checked_add(rel) else {
         return Ok(false);
     };
-    file.read_exact_at(buf, abs)
+    read_aligned_at(file, logical_bs, abs, buf)
         .with_context(|| format!("read signature probe @ {abs} ({} B)", buf.len()))?;
     Ok(true)
 }
 
-fn probe_xfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
+fn probe_xfs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
     let mut sb = [0u8; 48];
-    if !read_probe_slice(file, base, len, 0, &mut sb)? {
+    if !read_probe_slice(file, logical_bs, base, len, 0, &mut sb)? {
         return Ok(None);
     }
     if &sb[0..4] != b"XFSB" {
@@ -179,12 +193,12 @@ fn probe_xfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_ext(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
+fn probe_ext(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // ext2/3/4 superblock sits at byte offset 1024:
     //   s_magic @ 1024 + 56  = 1080 (0xEF53 LE)
     //   s_uuid  @ 1024 + 104 = 1128..1144 (16 B)
     let mut sb = [0u8; 120];
-    if !read_probe_slice(file, base, len, 1024, &mut sb)? {
+    if !read_probe_slice(file, logical_bs, base, len, 1024, &mut sb)? {
         return Ok(None);
     }
     if u16::from_le_bytes([sb[56], sb[57]]) != 0xEF53 {
@@ -197,12 +211,12 @@ fn probe_ext(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_btrfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
+fn probe_btrfs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // Primary btrfs superblock @ 65536:
     //   fsid  @ 65536 + 32 = 65568..65584 (16 B)
     //   magic @ 65536 + 64 = 65600..65608 ("_BHRfS_M")
     let mut sb = [0u8; 72];
-    if !read_probe_slice(file, base, len, 65536, &mut sb)? {
+    if !read_probe_slice(file, logical_bs, base, len, 65536, &mut sb)? {
         return Ok(None);
     }
     if &sb[64..72] != b"_BHRfS_M" {
@@ -215,17 +229,17 @@ fn probe_btrfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> 
     }))
 }
 
-fn probe_luks(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
+fn probe_luks(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // LUKS1 & LUKS2 header: magic "LUKS\xba\xbe" @ 0..6, ASCII uuid[40] @ 168..208.
     let mut magic = [0u8; 6];
-    if !read_probe_slice(file, base, len, 0, &mut magic)? {
+    if !read_probe_slice(file, logical_bs, base, len, 0, &mut magic)? {
         return Ok(None);
     }
     if &magic != b"LUKS\xba\xbe" {
         return Ok(None);
     }
     let mut uuid_buf = [0u8; 40];
-    let uuid = if read_probe_slice(file, base, len, 168, &mut uuid_buf)? {
+    let uuid = if read_probe_slice(file, logical_bs, base, len, 168, &mut uuid_buf)? {
         let nul = uuid_buf.iter().position(|&b| b == 0).unwrap_or(40);
         std::str::from_utf8(&uuid_buf[..nul])
             .ok()
@@ -240,7 +254,7 @@ fn probe_luks(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-fn probe_zfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
+fn probe_zfs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
     // ZFS vdev label 0 places 128 uberblocks across [128 KiB .. 256 KiB) at 1 KiB
     // (or 4 KiB) strides. Magic = 0x00BAB10C (LE or BE) at offset 0 of each slot;
     // ub_txg @ +16, ub_guid_sum @ +24.
@@ -253,7 +267,7 @@ fn probe_zfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     }
     let read_len = (len - UBERBLOCK_BASE).min(UBERBLOCK_REGION_LEN as u64) as usize;
     let mut buf = vec![0u8; read_len];
-    if !read_probe_slice(file, base, len, UBERBLOCK_BASE, &mut buf)? {
+    if !read_probe_slice(file, logical_bs, base, len, UBERBLOCK_BASE, &mut buf)? {
         return Ok(None);
     }
 
@@ -291,12 +305,12 @@ fn probe_zfs(file: &File, base: u64, len: u64) -> Result<Option<FsSignature>> {
     }))
 }
 
-type FsProbeFn = fn(&File, u64, u64) -> Result<Option<FsSignature>>;
+type FsProbeFn = fn(&File, u64, u64, u64) -> Result<Option<FsSignature>>;
 const FS_PROBES: [FsProbeFn; 5] = [probe_xfs, probe_ext, probe_btrfs, probe_luks, probe_zfs];
 
-fn probe_mbr(file: &File, dev_len: u64) -> Result<Option<bool>> {
+fn probe_mbr(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<bool>> {
     let mut mbr = [0u8; 512];
-    if !read_probe_slice(file, 0, dev_len, 0, &mut mbr)? {
+    if !read_probe_slice(file, logical_bs, 0, dev_len, 0, &mut mbr)? {
         return Ok(None);
     }
     if mbr[510] != 0x55 || mbr[511] != 0xAA {
@@ -306,15 +320,15 @@ fn probe_mbr(file: &File, dev_len: u64) -> Result<Option<bool>> {
     Ok(Some(protective))
 }
 
-fn probe_lvm2(file: &File, dev_len: u64) -> Result<bool> {
+fn probe_lvm2(file: &File, logical_bs: u64, dev_len: u64) -> Result<bool> {
     // Primary LVM2 PV label sits at sector 1 (offset 512) with "LABELONE".
     let mut hdr = [0u8; 32];
-    if read_probe_slice(file, 0, dev_len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
+    if read_probe_slice(file, logical_bs, 0, dev_len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
         return Ok(true);
     }
     // LVM2 also permits label placement in sectors 0, 2, or 3 with type "LVM2 001".
     for sector in [0u64, 2, 3] {
-        if read_probe_slice(file, 0, dev_len, sector * 512, &mut hdr)?
+        if read_probe_slice(file, logical_bs, 0, dev_len, sector * 512, &mut hdr)?
             && &hdr[0..8] == b"LABELONE"
             && &hdr[24..32] == b"LVM2 001"
         {
@@ -324,18 +338,18 @@ fn probe_lvm2(file: &File, dev_len: u64) -> Result<bool> {
     Ok(false)
 }
 
-fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
+fn probe_mdadm(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<u64>> {
     const MD_SB_MAGIC: u32 = 0xA92B_4EFC;
 
     // mdadm v1.2 superblock @ 4096.
     let mut sb = [0u8; 8];
-    if read_probe_slice(file, 0, dev_len, 4096, &mut sb)?
+    if read_probe_slice(file, logical_bs, 0, dev_len, 4096, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
     {
         return Ok(Some(4096));
     }
     // mdadm v1.1 superblock @ 0 (also require major_version == 1 to avoid false hits).
-    if read_probe_slice(file, 0, dev_len, 0, &mut sb)?
+    if read_probe_slice(file, logical_bs, 0, dev_len, 0, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
         && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
     {
@@ -343,9 +357,9 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
     }
     // mdadm v1.0 superblock @ align_down(dev_len - 8192, 4096).
     if dev_len >= 16384 {
-        let tail_off = align_down(dev_len - 8192, 4096);
+        let tail_off = ferraid_core::layout::align_down(dev_len - 8192, 4096);
         if tail_off != 4096
-            && read_probe_slice(file, 0, dev_len, tail_off, &mut sb)?
+            && read_probe_slice(file, logical_bs, 0, dev_len, tail_off, &mut sb)?
             && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
             && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
         {
@@ -353,6 +367,44 @@ fn probe_mdadm(file: &File, dev_len: u64) -> Result<Option<u64>> {
         }
     }
     Ok(None)
+}
+
+fn probe_sealed_config_or_intent(
+    file: &File,
+    logical_bs: u64,
+    fdev: &FileDev,
+    base: u64,
+    len: u64,
+) -> Option<(FerraidMetaKind, Option<Guid>)> {
+    if len >= CONFIG_MIN_BYTES
+        && let Ok(slice) = fdev.slice(base, CONFIG_MIN_BYTES)
+        && let Ok(Some(decoded)) = smol::block_on(read_best(&slice, None))
+    {
+        return Some((FerraidMetaKind::Config, Some(decoded.meta.array_guid)));
+    }
+    let slots = if len >= (PAGE_SIZE * 2) as u64 {
+        2
+    } else if len >= PAGE_SIZE as u64 {
+        1
+    } else {
+        0
+    };
+    let mut page_buf = AlignedBuf::new(PAGE_SIZE);
+    for slot in 0..slots {
+        let off = base + (slot * PAGE_SIZE) as u64;
+        if read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice()).is_ok()
+            && let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
+            && hdr.magic == FORMAT_MAGIC
+            && hdr.format_version.get() == FORMAT_VERSION
+            && hdr.role == PageRole::IntentHeader as u8
+        {
+            return Some((
+                FerraidMetaKind::Intent,
+                Some(Guid::from_bytes(hdr.array_guid)),
+            ));
+        }
+    }
+    None
 }
 
 /// Strictly read-only signature probe across fixed small offsets.
@@ -364,32 +416,29 @@ pub fn probe_foreign_signatures(
     logical_bs: u64,
 ) -> Result<Vec<ForeignSignature>> {
     let mut sigs = Vec::new();
-    let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    let fdev = FileDev::open(&fd_path, false)
-        .with_context(|| format!("open {} for anchor probe", fd_path.display()))?;
+    let align = u32::try_from(logical_bs.max(512)).unwrap_or(4096);
+    let fdev = file
+        .try_clone()
+        .and_then(|f| FileDev::from_file_with_align(f, align))
+        .context("clone fd for signature probe")?;
 
-    // 1. Direct Ferraid anchor at aligned_end - 4096.
-    let slice_len = align_down(dev_len, u64::from(fdev.io_align()));
-    let slice_dev = WindowedDev::new(&fdev, 0, slice_len)
-        .map_err(|e| anyhow::anyhow!("probe ferraid anchor: {e}"))?;
-    if let Some(anchor) = smol::block_on(probe_anchor(&slice_dev))
-        .map_err(|e| anyhow::anyhow!("probe ferraid anchor: {e}"))?
+    // 1. Direct Ferraid ConfigPage / IntentHeaderPage at the head of this device/partition.
+    if let Some((kind, array_guid)) =
+        probe_sealed_config_or_intent(file, logical_bs, &fdev, 0, fdev.len_bytes())
     {
-        sigs.push(ForeignSignature::FerraidAnchor {
-            array_guid: anchor.array_guid,
-            disk_guid: anchor.disk_guid,
-            role: anchor.role,
-            format_version: anchor.format_version,
+        sigs.push(ForeignSignature::FerraidMetadata {
+            kind,
+            array_guid,
             in_gpt_part: None,
         });
     }
 
     // 2. Protective / Legacy MBR @ 510.
-    if let Some(protective) = probe_mbr(file, dev_len)? {
+    if let Some(protective) = probe_mbr(file, logical_bs, dev_len)? {
         sigs.push(ForeignSignature::Mbr { protective });
     }
 
-    // 3. Primary & Backup GPT ("EFI PART") + optional child FERRAID_META_TYPE_GUID anchor.
+    // 3. Primary & Backup GPT ("EFI PART") + child Ferraid GPT partitions.
     let gpt_probe = probe_gpt(file, dev_len, logical_bs)?;
     if gpt_probe.primary_sig || gpt_probe.backup_sig || gpt_probe.table.is_some() {
         sigs.push(ForeignSignature::Gpt {
@@ -402,36 +451,56 @@ pub fn probe_foreign_signatures(
         for part in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
             let p_base = part.start_bytes(logical_bs);
             let p_len = part.len_bytes(logical_bs);
-            if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len) {
-                let p_dev = WindowedDev::new(&fdev, p_base, p_len)
-                    .map_err(|e| anyhow::anyhow!("probe GPT part {} anchor: {e}", part.part_num))?;
-                if let Some(anchor) = smol::block_on(probe_anchor(&p_dev))
-                    .map_err(|e| anyhow::anyhow!("probe GPT part {} anchor: {e}", part.part_num))?
-                {
-                    sigs.push(ForeignSignature::FerraidAnchor {
-                        array_guid: anchor.array_guid,
-                        disk_guid: anchor.disk_guid,
-                        role: anchor.role,
-                        format_version: anchor.format_version,
-                        in_gpt_part: Some(part.part_num),
-                    });
-                }
-            }
+            let (kind, array_guid) = if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len)
+            {
+                probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
+                    .unwrap_or((FerraidMetaKind::MetaPartition, None))
+            } else {
+                (FerraidMetaKind::MetaPartition, None)
+            };
+            sigs.push(ForeignSignature::FerraidMetadata {
+                kind,
+                array_guid,
+                in_gpt_part: Some(part.part_num),
+            });
+        }
+        for part in gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES) {
+            let p_base = part.start_bytes(logical_bs);
+            let p_len = part.len_bytes(logical_bs);
+            let (kind, array_guid) = if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len)
+            {
+                probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
+                    .unwrap_or((FerraidMetaKind::IntentPartition, None))
+            } else {
+                (FerraidMetaKind::IntentPartition, None)
+            };
+            sigs.push(ForeignSignature::FerraidMetadata {
+                kind,
+                array_guid,
+                in_gpt_part: Some(part.part_num),
+            });
+        }
+        for part in gpt.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES) {
+            sigs.push(ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::ParityPartition,
+                array_guid: None,
+                in_gpt_part: Some(part.part_num),
+            });
         }
     }
 
     // 4. Filesystems & crypto containers (XFS, ext2/3/4, btrfs, LUKS, ZFS).
     for probe in FS_PROBES {
-        if let Some(fs) = probe(file, 0, dev_len)? {
+        if let Some(fs) = probe(file, logical_bs, 0, dev_len)? {
             sigs.push(ForeignSignature::Filesystem(fs));
         }
     }
 
     // 5. LVM2 PV & mdadm superblocks.
-    if probe_lvm2(file, dev_len)? {
+    if probe_lvm2(file, logical_bs, dev_len)? {
         sigs.push(ForeignSignature::Lvm2Pv);
     }
-    if let Some(offset) = probe_mdadm(file, dev_len)? {
+    if let Some(offset) = probe_mdadm(file, logical_bs, dev_len)? {
         sigs.push(ForeignSignature::Mdadm { offset });
     }
 
@@ -625,24 +694,20 @@ pub enum TargetRole {
 /// guards are **unconditional** and ignore `force`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreflightOpts {
-    /// Zero-touch adoption (`--keep-existing-data`): preserves
-    /// existing data disk/partition (or verified `External` parity disk).
+    /// Zero-touch / in-place GPT adoption (`--keep-existing-data`): preserves
+    /// existing data disk/partition contents.
     pub adopt: bool,
     /// Explicit destructive override (`--force`) for foreign or inactive
     /// Ferraid signatures. Never bypasses mounts, holders, or active locks.
     pub force: bool,
-    /// True when operating in `MetadataMode::External` (permits zero-touch
-    /// `--keep-existing-data` on verified parity disks and clean GPT/MBR
-    /// partition tables).
-    pub external_mode: bool,
 }
 
 /// Permitted action decided by [`preflight_check_target`] from target role, flags, and on-disk signatures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlannedAction {
-    /// Blank (or forced) data disk: create a standard 1 MiB-aligned GPT Partition 1.
+    /// Blank (or forced) data disk: create a standard 1 MiB-aligned GPT layout.
     CreateFreshGpt,
-    /// Zero-touch adoption: do not repartition or write ferraid metadata.
+    /// Preserve existing data partition contents (optionally appending Partition 2).
     AdoptZeroTouch,
     /// Destructive format / rebuild permitted (parity target or data replace target).
     FormatTarget,
@@ -660,47 +725,6 @@ pub struct PreflightReport {
     pub action: PlannedAction,
 }
 
-fn try_flock_exclusive(file: &File, path: &Path) -> Result<()> {
-    if let Err(err) =
-        ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
-    {
-        if err.kind() == io::ErrorKind::WouldBlock {
-            bail!(
-                "{} is locked by another running ferraid process (flock contention) \
-                 — unconditional safety refusal",
-                path.display()
-            );
-        }
-        return Err(err).with_context(|| format!("flock(LOCK_EX | LOCK_NB) {}", path.display()));
-    }
-    Ok(())
-}
-
-fn probe_block_o_excl(path: &Path) -> Result<()> {
-    // Opening a Linux block device with O_RDONLY | O_EXCL still claims
-    // BLK_OPEN_EXCL in the kernel and returns EBUSY if any mount, swap,
-    // mdraid, dm, or other exclusive consumer holds it, while granting zero
-    // write access (respecting zero-touch `--keep-existing-data`) and crucially NOT
-    // triggering IN_CLOSE_WRITE inotify events that cause systemd-udevd 260+
-    // to grab a LOCK_EX flock on the block device (e.g. /dev/loop0) right
-    // before `format_parity_meta::open_locked_rw` runs.
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_EXCL)
-        .open(path)
-    {
-        Ok(_excl_fd) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-            bail!(
-                "{} is exclusively held by the kernel (O_EXCL returned EBUSY: active mount, \
-                 swap, mdraid, or device-mapper) — unconditional safety refusal",
-                path.display()
-            );
-        }
-        Err(e) => Err(e).with_context(|| format!("open(O_RDONLY | O_EXCL) {}", path.display())),
-    }
-}
-
 fn evaluate_policy(
     path: &Path,
     role: TargetRole,
@@ -713,18 +737,10 @@ fn evaluate_policy(
         path.display()
     );
 
-    let has_anchor = signatures
+    let has_ferraid = signatures
         .iter()
-        .any(|s| matches!(s, ForeignSignature::FerraidAnchor { .. }));
+        .any(|s| matches!(s, ForeignSignature::FerraidMetadata { .. }));
     let is_blank = signatures.is_empty();
-    let has_only_ptable = !is_blank
-        && signatures.iter().all(|s| {
-            matches!(
-                s,
-                ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
-            )
-        });
-    let is_effectively_blank = is_blank || (opts.external_mode && has_only_ptable);
 
     let sig_summary = || {
         signatures
@@ -736,18 +752,18 @@ fn evaluate_policy(
 
     match role {
         TargetRole::DataAdd => {
-            if is_effectively_blank {
-                if opts.adopt || opts.external_mode {
+            if is_blank {
+                if opts.adopt {
                     Ok(PlannedAction::AdoptZeroTouch)
                 } else {
                     Ok(PlannedAction::CreateFreshGpt)
                 }
-            } else if has_anchor {
+            } else if has_ferraid {
                 if opts.force {
                     Ok(PlannedAction::CreateFreshGpt)
                 } else {
                     bail!(
-                        "{} contains an existing Ferraid member anchor ({}); \
+                        "{} contains existing Ferraid member metadata ({}); \
                          refusing without --force",
                         path.display(),
                         sig_summary()
@@ -759,7 +775,7 @@ fn evaluate_policy(
                 Ok(PlannedAction::CreateFreshGpt)
             } else {
                 bail!(
-                    "{} is not blank (found: {}); pass --keep-existing-data for zero-touch adoption \
+                    "{} is not blank (found: {}); pass --keep-existing-data for adoption \
                      or --force to wipe",
                     path.display(),
                     sig_summary()
@@ -767,42 +783,35 @@ fn evaluate_policy(
             }
         }
         TargetRole::Parity => {
-            if is_effectively_blank {
-                if opts.external_mode && opts.adopt {
-                    Ok(PlannedAction::AdoptZeroTouch)
-                } else {
-                    Ok(PlannedAction::FormatTarget)
-                }
-            } else if has_anchor {
+            if is_blank {
+                Ok(PlannedAction::FormatTarget)
+            } else if has_ferraid {
                 if opts.force {
                     Ok(PlannedAction::FormatTarget)
                 } else {
                     bail!(
-                        "{} contains an existing Ferraid member anchor ({}); \
+                        "{} contains existing Ferraid member metadata ({}); \
                          refusing parity target without --force",
                         path.display(),
                         sig_summary()
                     );
                 }
-            } else if opts.external_mode && opts.adopt {
-                Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else {
                 bail!(
-                    "{} is not blank (found: {}); refusing parity target without --force \
-                     (or External --keep-existing-data for verified parity import)",
+                    "{} is not blank (found: {}); refusing parity target without --force",
                     path.display(),
                     sig_summary()
                 );
             }
         }
         TargetRole::DataReplace => {
-            if is_effectively_blank || opts.force {
+            if is_blank || opts.force {
                 Ok(PlannedAction::FormatTarget)
-            } else if has_anchor {
+            } else if has_ferraid {
                 bail!(
-                    "{} contains an existing Ferraid member anchor ({}); \
+                    "{} contains existing Ferraid member metadata ({}); \
                      refusing replacement target without --force",
                     path.display(),
                     sig_summary()
@@ -831,33 +840,16 @@ pub fn preflight_check_target(
     // 1. Unconditional mount & holder checks (NEVER bypassable by --force).
     check_mounts_and_holders(path)?;
 
-    // 2. Open read-only to inspect geometry and take non-blocking flock.
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
+    // 2. Open read-only exclusively (`O_CLOEXEC | O_DIRECT | O_EXCL` + `flock` on
+    //    block devices; `O_CLOEXEC` + `flock` on regular files).
+    let backing = open_exclusive_backing(path, AccessMode::ReadOnly)
         .with_context(|| format!("open {} for pre-flight check", path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?;
-    let is_block_device = meta.file_type().is_block_device();
-    ensure!(
-        is_block_device || meta.file_type().is_file(),
-        "unsupported target type for {} (expected block device or regular file)",
-        path.display()
-    );
-
-    try_flock_exclusive(&file, path)?;
-    if is_block_device {
-        crate::disk::device::probe_child_partition_flocks(path)?;
-        probe_block_o_excl(path)?;
-    }
-
-    let geo = backing_geometry(&file)?;
-    let dev_len = geo.size_bytes;
-    let logical_bs = 1u64 << geo.logical_bs_shift;
+    let is_block_device = backing.is_block();
+    let dev_len = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs());
 
     // 3. Strictly read-only signature & filesystem probe.
-    let signatures = probe_foreign_signatures(&file, dev_len, logical_bs)?;
+    let signatures = probe_foreign_signatures(backing.as_file(), dev_len, logical_bs)?;
     let fs_sig = signatures.iter().find_map(|s| match s {
         ForeignSignature::Filesystem(fs) => Some(fs.clone()),
         _ => None,
@@ -882,14 +874,55 @@ pub fn preflight_check_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
-    use crate::test_support::{make_sparse, temp_disk, tempdir};
-    use ferraid_core::meta_region::{
-        MEMBER_META_TAIL_BYTES, META_FORMAT_VERSION, MetaGeometry, MetaParams,
+    use crate::disk::gpt::{
+        DEFAULT_META_PARTITION_BYTES, generate_gpt_uuid, plan_member_gpt, write_gpt_layout,
     };
+    use crate::test_support::{make_sparse, temp_disk, tempdir};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::intent::{IntentLog, IntentParams};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+    };
+    use std::os::unix::fs::FileExt;
+
+    fn sample_meta(array_guid: Guid, part_uuid: Guid, meta_part_uuid: Guid) -> ArrayMeta {
+        ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid,
+            array_name: "poolx".into(),
+            granule_size: 4096,
+            region_size: 65536,
+            members: vec![
+                MemberMeta {
+                    part_uuid: Guid([0xD0; 16]),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    slot: 0,
+                    parity_epoch: 0,
+                    has_config: false,
+                    meta_part_uuid: Guid::ZERO,
+                    intent_part_uuid: Guid::ZERO,
+                },
+                MemberMeta {
+                    part_uuid,
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 1 << 20,
+                    slot: 0,
+                    parity_epoch: 0,
+                    has_config: !meta_part_uuid.is_zero(),
+                    meta_part_uuid,
+                    intent_part_uuid: Guid::ZERO,
+                },
+            ],
+            lineage: Vec::new(),
+        }
+    }
 
     #[test]
-    fn probe_mbr_gpt_lvm2_mdadm_and_ferraid_anchors() {
+    fn probe_mbr_gpt_lvm2_mdadm_and_ferraid_metadata() {
         // Legacy MBR @ 510.
         {
             let tmp = temp_disk(1 << 20);
@@ -910,36 +943,47 @@ mod tests {
             assert!(sigs.contains(&ForeignSignature::Mdadm { offset: 4096 }));
         }
 
-        // Direct dedicated-partition Ferraid anchor at aligned_end - 4096 (e.g. kernel Partition 2).
+        // Direct dedicated-partition ConfigPage (`PageRole::Config`).
         {
-            let len = 1 << 20;
+            let len = 64 << 10;
             let tmp = temp_disk(len);
             let dev = FileDev::open(tmp.path(), true).unwrap();
-            let ag = Guid([0x11; 32]);
-            let dg = Guid([0x22; 32]);
-            let geom = MetaGeometry::for_data(
-                len,
-                MetaParams {
-                    config_slot_bytes: 16 << 10,
-                },
-            )
-            .unwrap();
-            smol::block_on(geom.write_anchor(&dev, ag, dg, MemberRole::Data)).unwrap();
+            let ag = Guid([0x11; 16]);
+            let meta = sample_meta(ag, Guid([0x21; 16]), Guid([0x22; 16]));
+            smol::block_on(ConfigMirror::format(vec![(dev, ReplicaOrigin::Disk)], meta)).unwrap();
 
             let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
             assert_eq!(
                 sigs,
-                vec![ForeignSignature::FerraidAnchor {
-                    array_guid: ag,
-                    disk_guid: dg,
-                    role: MemberRole::Data,
-                    format_version: META_FORMAT_VERSION,
+                vec![ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Config,
+                    array_guid: Some(ag),
                     in_gpt_part: None,
                 }]
             );
         }
 
-        // GPT disk with child FERRAID_META_TYPE_GUID Partition 2 holding an anchor.
+        // Direct IntentHeaderPage (`PageRole::IntentHeader`).
+        {
+            let len = 64 << 10;
+            let tmp = temp_disk(len);
+            let dev = FileDev::open(tmp.path(), true).unwrap();
+            let ag = Guid([0x33; 16]);
+            let params = IntentParams::new(*ag.as_bytes(), 64, 65536);
+            smol::block_on(IntentLog::create(dev, params)).unwrap();
+
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
+            assert_eq!(
+                sigs,
+                vec![ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Intent,
+                    array_guid: Some(ag),
+                    in_gpt_part: None,
+                }]
+            );
+        }
+
+        // GPT disk with child FERRAID_META_TYPE_GUID Partition 2 holding ConfigPage.
         {
             let dev_len = 32 << 20;
             let lbs = 512u64;
@@ -951,26 +995,23 @@ mod tests {
                 MemberRole::Parity,
                 "ferraid-parity-poolx",
                 "poolx",
-                MEMBER_META_TAIL_BYTES,
+                true,
+                DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
             let table = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
+            let p1 = table.partition(1).unwrap();
             let p2 = table.partition(2).unwrap();
-            let p2_off = p2.start_bytes(lbs);
-            let p2_len = p2.len_bytes(lbs);
 
             let dev = FileDev::open(tmp.path(), true).unwrap();
-            let p2_win = ferraid_core::dev_adapters::WindowedDev::new(dev, p2_off, p2_len).unwrap();
-            let geom = MetaGeometry::for_parity(
-                p2_len,
-                table.partition(1).unwrap().len_bytes(lbs),
-                1 << 20,
-                MetaParams::default(),
-            )
+            let p2_dev = dev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
+            let ag = Guid([0xAA; 16]);
+            let meta = sample_meta(ag, p1.part_uuid_guid(), p2.part_uuid_guid());
+            smol::block_on(ConfigMirror::format(
+                vec![(p2_dev, ReplicaOrigin::Disk)],
+                meta,
+            ))
             .unwrap();
-            let ag = Guid([0xAA; 32]);
-            let dg = Guid([0xBB; 32]);
-            smol::block_on(geom.write_anchor(&p2_win, ag, dg, MemberRole::Parity)).unwrap();
 
             let sigs = probe_foreign_signatures(tmp.as_file(), dev_len, lbs).unwrap();
             assert!(sigs.contains(&ForeignSignature::Mbr { protective: true }));
@@ -979,11 +1020,14 @@ mod tests {
                 backup: true,
                 disk_guid: Some(table.disk_guid_str()),
             }));
-            assert!(sigs.contains(&ForeignSignature::FerraidAnchor {
-                array_guid: ag,
-                disk_guid: dg,
-                role: MemberRole::Parity,
-                format_version: META_FORMAT_VERSION,
+            assert!(sigs.contains(&ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::ParityPartition,
+                array_guid: None,
+                in_gpt_part: Some(1),
+            }));
+            assert!(sigs.contains(&ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::Config,
+                array_guid: Some(ag),
                 in_gpt_part: Some(2),
             }));
         }
@@ -1178,30 +1222,18 @@ mod tests {
 
     #[test]
     fn enforcement_policy_matrix() {
-        // Prepare 3 regular-file fixtures: Blank, XFS (foreign), Ferraid Anchor.
+        // Prepare 3 regular-file fixtures: Blank, XFS (foreign), Ferraid Config.
         let blank = temp_disk(1 << 20);
 
         let foreign = temp_disk(1 << 20);
         foreign.as_file().write_all_at(b"XFSB", 0).unwrap();
         foreign.as_file().write_all_at(&[0x5A; 16], 32).unwrap();
 
-        let anchored = temp_disk(1 << 20);
+        let existing_ferraid = temp_disk(1 << 20);
         {
-            let dev = FileDev::open(anchored.path(), true).unwrap();
-            let geom = MetaGeometry::for_data(
-                1 << 20,
-                MetaParams {
-                    config_slot_bytes: 16 << 10,
-                },
-            )
-            .unwrap();
-            smol::block_on(geom.write_anchor(
-                &dev,
-                Guid([1; 32]),
-                Guid([2; 32]),
-                MemberRole::Parity,
-            ))
-            .unwrap();
+            let dev = FileDev::open(existing_ferraid.path(), true).unwrap();
+            let meta = sample_meta(Guid([1; 16]), Guid([2; 16]), Guid([3; 16]));
+            smol::block_on(ConfigMirror::format(vec![(dev, ReplicaOrigin::Disk)], meta)).unwrap();
         }
 
         let default = PreflightOpts::default();
@@ -1213,23 +1245,13 @@ mod tests {
             force: true,
             ..Default::default()
         };
-        let ext_default = PreflightOpts {
-            external_mode: true,
-            ..Default::default()
-        };
-        let ext_adopt = PreflightOpts {
-            adopt: true,
-            external_mode: true,
-            ..Default::default()
-        };
         let both = PreflightOpts {
             adopt: true,
             force: true,
-            ..Default::default()
         };
 
         let mbr_only = temp_disk(4 << 20);
-        crate::disk::gpt::write_test_mbr_p1(mbr_only.path(), 0x1122_3344).unwrap();
+        mbr_only.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
 
         // --- Row 1: DataAdd (create / add) ---
         assert_eq!(
@@ -1238,15 +1260,15 @@ mod tests {
                 .action,
             PlannedAction::CreateFreshGpt
         );
-        // Clean MBR partition table: refused in Gpt mode without adopt/force, allowed in External mode.
+        // Legacy MBR overwrite refused unless --force (or --keep-existing-data).
         assert!(preflight_check_target(mbr_only.path(), TargetRole::DataAdd, default).is_err());
         assert_eq!(
-            preflight_check_target(mbr_only.path(), TargetRole::DataAdd, ext_default)
+            preflight_check_target(mbr_only.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
-            PlannedAction::AdoptZeroTouch
+            PlannedAction::CreateFreshGpt
         );
-        // Foreign on DataAdd: refused by default; allowed with --keep-existing-data (zero-touch) or --force (wipe).
+        // Foreign on DataAdd: refused by default; allowed with --keep-existing-data or --force.
         assert!(preflight_check_target(foreign.path(), TargetRole::DataAdd, default).is_err());
         let adopted_rep =
             preflight_check_target(foreign.path(), TargetRole::DataAdd, adopt).unwrap();
@@ -1258,11 +1280,15 @@ mod tests {
                 .action,
             PlannedAction::CreateFreshGpt
         );
-        // Existing Ferraid anchor on DataAdd: refused by default AND refused with --keep-existing-data; needs --force.
-        assert!(preflight_check_target(anchored.path(), TargetRole::DataAdd, default).is_err());
-        assert!(preflight_check_target(anchored.path(), TargetRole::DataAdd, adopt).is_err());
+        // Existing Ferraid metadata on DataAdd: refused by default AND with --keep-existing-data; needs --force.
+        assert!(
+            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, default).is_err()
+        );
+        assert!(
+            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, adopt).is_err()
+        );
         assert_eq!(
-            preflight_check_target(anchored.path(), TargetRole::DataAdd, force)
+            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
@@ -1279,7 +1305,7 @@ mod tests {
         );
         assert!(preflight_check_target(mbr_only.path(), TargetRole::Parity, default).is_err());
         assert_eq!(
-            preflight_check_target(mbr_only.path(), TargetRole::Parity, ext_default)
+            preflight_check_target(mbr_only.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
@@ -1287,21 +1313,19 @@ mod tests {
         assert!(preflight_check_target(foreign.path(), TargetRole::Parity, default).is_err());
         assert!(preflight_check_target(foreign.path(), TargetRole::Parity, adopt).is_err());
         assert_eq!(
-            preflight_check_target(foreign.path(), TargetRole::Parity, ext_adopt)
-                .unwrap()
-                .action,
-            PlannedAction::AdoptZeroTouch
-        );
-        assert_eq!(
             preflight_check_target(foreign.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(anchored.path(), TargetRole::Parity, default).is_err());
-        assert!(preflight_check_target(anchored.path(), TargetRole::Parity, ext_adopt).is_err());
+        assert!(
+            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, default).is_err()
+        );
+        assert!(
+            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, adopt).is_err()
+        );
         assert_eq!(
-            preflight_check_target(anchored.path(), TargetRole::Parity, force)
+            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
@@ -1322,9 +1346,12 @@ mod tests {
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(anchored.path(), TargetRole::DataReplace, default).is_err());
+        assert!(
+            preflight_check_target(existing_ferraid.path(), TargetRole::DataReplace, default)
+                .is_err()
+        );
         assert_eq!(
-            preflight_check_target(anchored.path(), TargetRole::DataReplace, force)
+            preflight_check_target(existing_ferraid.path(), TargetRole::DataReplace, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget

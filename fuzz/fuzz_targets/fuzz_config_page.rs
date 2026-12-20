@@ -3,5 +3,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    ferraid_sim::parser_fuzz::fuzz_anchor_bytes(data);
+    ferraid_sim::parser_fuzz::fuzz_config_page_bytes(data);
 });

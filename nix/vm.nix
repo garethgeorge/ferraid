@@ -27,7 +27,7 @@ let
           };
         };
 
-        # Kernel modules required by ferraidd and ferraid-test
+        # Kernel modules required by ferraid and ferraid-test
         boot.kernelModules = [
           "ublk_drv"
           "dm_mod"
@@ -55,7 +55,7 @@ let
           strace
         ];
 
-        # Groups used by PeerCred / ferraid-web conformance tests
+        # Groups used by PeerCred conformance tests
         users.groups.ferraid = {};
         users.groups."ferraid-mon" = {};
 

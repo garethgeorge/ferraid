@@ -17,7 +17,7 @@ use std::sync::mpsc;
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode};
+use ferraid_core::meta::{Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -26,13 +26,14 @@ use ferraid_proto::status::{
 };
 
 use super::CoordState;
+use super::boot::MatchedResumeSpare;
 use super::jobs::{
     BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
 };
 use super::mailbox::{CoordRpcError, ExecuteOutcome};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
-use crate::disk::discovery::MatchedResumeSpare;
+use crate::disk::device::{AccessMode, open_exclusive_backing};
 use crate::disk::planner::{
     OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
 };
@@ -178,7 +179,7 @@ impl CoordState {
             .current()
             .0
             .member(guid)
-            .map(|m| m.name.clone())
+            .map(|m| m.label())
             .unwrap_or(disk);
         self.core.fail_disk(dref);
         self.set_failure_reason(guid, FailureReason::AdminFail);
@@ -305,8 +306,6 @@ impl CoordState {
                 let _guard = state.config.commit_lock.lock().await;
                 state.config.remove_replica(old_guid);
             }
-            let (doc, _) = state.config.current();
-            let metadata_mode = doc.metadata_mode;
             let old_inode = state.dev_inode(old_guid);
             let path_bg = path.clone();
 
@@ -322,28 +321,24 @@ impl CoordState {
                             MemberRole::Data => crate::disk::preflight::TargetRole::DataReplace,
                             MemberRole::Parity => crate::disk::preflight::TargetRole::Parity,
                         };
-                        let pf_opts = crate::disk::preflight::PreflightOpts {
-                            external_mode: metadata_mode == MetadataMode::External,
-                            ..Default::default()
-                        };
                         crate::disk::preflight::preflight_check_target(
                             &path_bg,
                             target_role,
-                            pf_opts,
+                            crate::disk::preflight::PreflightOpts::default(),
                         )
                         .map_err(|e| format!("{e:#}"))?;
                     }
 
-                    let (file, len, io_align) =
-                        UringDev::open_backing(&path_bg).map_err(|e| format!("{e:#}"))?;
+                    let backing = open_exclusive_backing(&path_bg, AccessMode::ReadWrite)
+                        .map_err(|e| format!("{e:#}"))?;
                     let spare_guid = crate::disk::member_format::generate_guid()
                         .map_err(|e| format!("{e:#}"))?;
-                    Ok::<_, String>((file, len, io_align, spare_guid, self_replace))
+                    Ok::<_, String>((backing, spare_guid, self_replace))
                 })
                 .await
                 .map_err(|e| format!("offload spare preflight failed: {e}"));
 
-            let (file, len, io_align, spare_guid, self_replace) = match open_res {
+            let (backing, spare_guid, self_replace) = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     state.jobs.rebuild.abort();
@@ -352,7 +347,7 @@ impl CoordState {
                 }
             };
 
-            let dev = UringDev::from_opened(file, len, io_align, state.reactor.clone());
+            let dev = UringDev::from_exclusive(backing, state.reactor.clone());
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
@@ -363,6 +358,8 @@ impl CoordState {
                     spare_path_buf: path,
                     self_replace,
                     start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    target_intent_part_uuid: Guid::ZERO,
                     resuming: false,
                 },
             ) {
@@ -384,7 +381,7 @@ impl CoordState {
         if !self.jobs.rebuild.try_begin() {
             log::warn!(
                 "skipping boot resume rebuild for {}: another rebuild is already running",
-                plan.member_name
+                plan.member_label
             );
             return;
         }
@@ -393,36 +390,39 @@ impl CoordState {
             let spare_path = plan.spare_path.clone();
             let open_res = state
                 .run_offload(move || {
-                    UringDev::open_backing(&spare_path).map_err(|e| format!("{e:#}"))
+                    open_exclusive_backing(&spare_path, AccessMode::ReadWrite)
+                        .map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .map_err(|e| format!("{e}"));
-            let (file, len, io_align) = match open_res {
+            let backing = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     state.jobs.rebuild.abort();
                     log::error!(
                         "could not open resumed rebuild spare {} for {}: {e}",
                         plan.spare_path.display(),
-                        plan.member_name
+                        plan.member_label
                     );
                     return;
                 }
             };
-            let dev = UringDev::from_opened(file, len, io_align, state.reactor.clone());
-            let disk_name = plan.member_name.clone();
+            let dev = UringDev::from_exclusive(backing, state.reactor.clone());
+            let disk_name = plan.member_label.clone();
             let spare_display = plan.spare_path.clone();
             let cursor_granule = plan.cursor_granule;
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
-                    disk: plan.member_name,
+                    disk: plan.member_label,
                     resolved: (plan.dref, plan.old_guid, plan.role),
                     spare_guid: plan.spare_guid,
                     dev,
                     spare_path_buf: plan.spare_path,
-                    self_replace: false,
+                    self_replace: plan.self_replace,
                     start_granule: cursor_granule,
+                    recompute_regions: plan.recompute_regions,
+                    target_intent_part_uuid: plan.new_intent_part_uuid,
                     resuming: true,
                 },
             ) {
@@ -627,7 +627,7 @@ impl CoordState {
                 Ok((_dref, guid, role)) => {
                     let name = doc
                         .member(guid)
-                        .map(|m| m.name.clone())
+                        .map(|m| m.label())
                         .unwrap_or_else(|| spec.to_string());
                     let rec_path = self.dev_path(guid).map(PathBuf::from);
                     Some((name, role, rec_path))
@@ -792,7 +792,7 @@ impl CoordState {
                 .filter(|g| {
                     doc.members
                         .iter()
-                        .any(|m| m.guid == *g && m.state == MemberState::Ok)
+                        .any(|m| m.part_uuid == *g && m.state == MemberState::Ok)
                 })
                 .collect()
         } else {
@@ -804,13 +804,13 @@ impl CoordState {
         let named: Vec<String> = doc
             .members
             .iter()
-            .filter(|m| target.contains(&m.guid))
-            .map(|m| m.name.clone())
+            .filter(|m| target.contains(&m.part_uuid))
+            .map(|m| m.label())
             .collect();
         let res = self
             .commit_config(|m| {
                 for g in &target {
-                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.guid == *g) {
+                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid == *g) {
                         mm.state = MemberState::Failed;
                     }
                 }
@@ -865,7 +865,11 @@ impl CoordState {
                     .find(|&&(d, _)| d == m.dref)
                     .and_then(|&(_, mm)| mm.last_error)
                     .map(|ce| format!("{ce:?}"));
-                (m.guid, m.name, err_str)
+                let label = match m.role {
+                    MemberRole::Data => format!("data-{}", m.slot),
+                    MemberRole::Parity => format!("parity-{}", m.slot),
+                };
+                (m.guid, label, err_str)
             })
             .collect();
         self.transitions
@@ -977,18 +981,22 @@ fn resolve_snapshot_member<'a>(
     members: &'a [MemberStatus],
     spec: &str,
 ) -> Result<&'a MemberStatus, String> {
-    if let Some(m) = members.iter().find(|m| m.name == spec) {
+    if let Some(m) = members.iter().find(|m| m.label() == spec) {
         return Ok(m);
     }
-    let lower = spec.to_ascii_lowercase();
-    if lower.len() >= 8 && lower.len() <= 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let hex: String = spec
+        .bytes()
+        .filter(|&b| b != b'-')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if hex.len() >= 8 && hex.len() <= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         let hits: Vec<&MemberStatus> = members
             .iter()
-            .filter(|m| m.guid.to_hex().starts_with(&lower))
+            .filter(|m| m.guid.to_hex().starts_with(&hex))
             .collect();
         return match hits.len() {
             1 => Ok(hits[0]),
-            0 => Err(format!("no member with name or guid prefix '{spec}'")),
+            0 => Err(format!("no member with label or guid prefix '{spec}'")),
             n => Err(format!(
                 "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
             )),
@@ -1027,7 +1035,7 @@ pub(crate) fn preview_online_plan(
         let m = resolve_snapshot_member(&snap.status.members, spec)
             .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
         let rec_path = (!m.dev_path.is_empty()).then(|| PathBuf::from(&m.dev_path));
-        Some((m.name.clone(), m.role, rec_path))
+        Some((m.label(), m.role, rec_path))
     } else {
         None
     };
@@ -1055,7 +1063,7 @@ mod tests {
     use super::*;
     use ferraid_core::array::{ArrayStats, RecoveryReport};
     use ferraid_core::disk::DiskMetrics;
-    use ferraid_core::meta::ParityScheme;
+    use ferraid_core::meta::ConfigPlacement;
     use ferraid_proto::status::{
         ArrayState, ArrayStatus, MetadataStatus, OpProgress, WindowedRate,
     };
@@ -1090,7 +1098,7 @@ mod tests {
             started_at: Instant::now(),
             status: ArrayStatus {
                 array_name: "tank".into(),
-                array_guid: Guid([0x55; 32]),
+                array_guid: Guid([0x55; 16]),
                 config_seqno: 7,
                 state: if recovering {
                     ArrayState::Recovering
@@ -1101,8 +1109,7 @@ mod tests {
                 dirty_regions: 0,
                 members: vec![
                     MemberStatus {
-                        name: "d0".into(),
-                        guid: Guid([0xaa; 32]),
+                        guid: Guid([0xaa; 16]),
                         role: MemberRole::Data,
                         state: MemberState::Ok,
                         dref: DiskRef::Data(0),
@@ -1110,15 +1117,13 @@ mod tests {
                         health: DiskHealth::Healthy,
                         size_bytes: 1 << 20,
                         metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
+                        slot: 0,
                         failure_reason: None,
                     },
                     MemberStatus {
-                        name: "d1".into(),
                         guid: {
-                            let mut b = [0xab; 32];
-                            b[31] = 0x01;
+                            let mut b = [0xab; 16];
+                            b[15] = 0x01;
                             Guid(b)
                         },
                         role: MemberRole::Data,
@@ -1128,15 +1133,13 @@ mod tests {
                         health: DiskHealth::Healthy,
                         size_bytes: 1 << 20,
                         metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
+                        slot: 1,
                         failure_reason: None,
                     },
                     MemberStatus {
-                        name: "p0".into(),
                         guid: {
-                            let mut b = [0xab; 32];
-                            b[31] = 0x02;
+                            let mut b = [0xab; 16];
+                            b[15] = 0x02;
                             Guid(b)
                         },
                         role: MemberRole::Parity,
@@ -1146,8 +1149,7 @@ mod tests {
                         health: DiskHealth::Healthy,
                         size_bytes: 1 << 20,
                         metrics: DiskMetrics::default(),
-                        slot: None,
-                        io_offset: 0,
+                        slot: 0,
                         failure_reason: None,
                     },
                 ],
@@ -1156,9 +1158,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
-                parity_scheme: ParityScheme::Native,
                 read_only,
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),
@@ -1174,9 +1175,14 @@ mod tests {
     fn preview_online_plan_resolves_name_guid_and_dev_path_and_checks_preconditions() {
         let snap = sample_snapshot(false, false);
 
-        // Name, 8-hex GUID prefix, full GUID, and dev_path all produce identical plans for d0.
-        let p_name =
-            preview_online_plan(&snap, &PlanAction::DiskFail { disk: "d0".into() }).unwrap();
+        // Name, 8-hex GUID prefix, full GUID, and dev_path all produce identical plans for data-0.
+        let p_name = preview_online_plan(
+            &snap,
+            &PlanAction::DiskFail {
+                disk: "data-0".into(),
+            },
+        )
+        .unwrap();
         let p_prefix = preview_online_plan(
             &snap,
             &PlanAction::DiskFail {
@@ -1187,7 +1193,7 @@ mod tests {
         let p_full = preview_online_plan(
             &snap,
             &PlanAction::DiskFail {
-                disk: Guid([0xaa; 32]).to_hex().to_uppercase(),
+                disk: Guid([0xaa; 16]).to_hex().to_uppercase(),
             },
         )
         .unwrap();
@@ -1231,7 +1237,12 @@ mod tests {
 
         // Reattach without recorded dev_path maps to InvalidRequest.
         assert!(matches!(
-            preview_online_plan(&snap, &PlanAction::DiskReattach { disk: "p0".into() }),
+            preview_online_plan(
+                &snap,
+                &PlanAction::DiskReattach {
+                    disk: "parity-0".into()
+                }
+            ),
             Err(CoordRpcError::Error {
                 code: RpcErrorCode::InvalidRequest,
                 ..
@@ -1256,7 +1267,12 @@ mod tests {
         // Read-only and recovering states map to InvalidState.
         let ro_snap = sample_snapshot(true, false);
         assert!(matches!(
-            preview_online_plan(&ro_snap, &PlanAction::DiskFail { disk: "d0".into() }),
+            preview_online_plan(
+                &ro_snap,
+                &PlanAction::DiskFail {
+                    disk: "data-0".into()
+                }
+            ),
             Err(CoordRpcError::Error {
                 code: RpcErrorCode::InvalidState,
                 ..
@@ -1264,7 +1280,12 @@ mod tests {
         ));
         let rec_snap = sample_snapshot(false, true);
         assert!(matches!(
-            preview_online_plan(&rec_snap, &PlanAction::DiskFail { disk: "d0".into() }),
+            preview_online_plan(
+                &rec_snap,
+                &PlanAction::DiskFail {
+                    disk: "data-0".into()
+                }
+            ),
             Err(CoordRpcError::Error {
                 code: RpcErrorCode::InvalidState,
                 ..

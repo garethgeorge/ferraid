@@ -8,15 +8,12 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
-    ArrayEvent, ArrayState, ArrayStatus, CompletedJob, EventKind, FailureReason, JobHistory,
-    JobOutcome, LiveJobSnapshot, MemberStatus, MetadataStatus, OpProgress, PoolWarning,
-    RECENT_NON_IDLE_CAP, Severity, StatusInfo, StopPhaseKind, VdevMount, VdevStatus, WindowedRate,
+    ArrayEvent, EventKind, FailureReason, Severity, StatusInfo, StopPhaseKind, VdevMount,
+    VdevStatus,
 };
-pub use crate::telemetry::{
-    ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist,
-};
+pub use crate::telemetry::{ArrayLiveTotals, LatencyHist};
 use ferraid_core::array::OpKind;
-use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+use ferraid_core::meta::{ConfigPlacement, Guid};
 
 /// Current control-plane wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -124,7 +121,6 @@ pub enum ConflictReason {
     ForeignPoolNotImported {
         pool_guid: Guid,
     },
-    UnverifiedNonraidPool,
 }
 
 /// Specification for offline `PlanAction::PoolCreate`.
@@ -134,11 +130,11 @@ pub struct PoolCreateSpec {
     pub data: Vec<String>,
     pub parity: Vec<String>,
     #[serde(default)]
-    pub metadata_mode: MetadataMode,
+    pub config_placement: ConfigPlacement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta_dir: Option<String>,
+    pub intent_log_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub config_backups: Vec<String>,
+    pub host_config_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granule_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,10 +181,6 @@ pub enum PlanAction {
         disk: String,
         #[serde(default)]
         wipe: bool,
-    },
-    DiskRename {
-        disk: String,
-        new_name: String,
     },
     DiskWipe {
         devices: Vec<String>,
@@ -252,10 +244,6 @@ pub enum PlanImpact {
     },
     SingleConfigCopyWarning {
         parity_count: usize,
-    },
-    OneWayConversion {
-        from: ParityScheme,
-        to: ParityScheme,
     },
 }
 
@@ -369,6 +357,7 @@ pub enum RpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{ArrayState, ArrayStatus, MetadataStatus};
     use ferraid_core::array::ArrayStats;
 
     fn sample_status_info() -> StatusInfo {
@@ -380,7 +369,7 @@ mod tests {
             uptime_ms: 42_000,
             status: ArrayStatus {
                 array_name: "tank".into(),
-                array_guid: Guid([0xAA; 32]),
+                array_guid: Guid([0xAA; 16]),
                 config_seqno: 7,
                 state: ArrayState::Healthy,
                 stats: ArrayStats::default(),
@@ -391,12 +380,13 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
-                metadata_mode: MetadataMode::Gpt,
-                metadata: MetadataStatus::Gpt {
-                    copies: 2,
+                config_placement: ConfigPlacement::All,
+                metadata: MetadataStatus {
+                    config_placement: ConfigPlacement::All,
+                    disk_copies: 2,
+                    host_config_paths: Vec::new(),
                     intent_dir: None,
                 },
-                parity_scheme: ParityScheme::Native,
                 read_only: false,
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),
@@ -404,10 +394,10 @@ mod tests {
             },
             disk_os: Vec::new(),
             vdevs: vec![VdevStatus {
-                name: "d0".into(),
+                label: "data-0".into(),
                 dev_id: 0,
                 bdev_path: "/dev/ublkb0".into(),
-                symlink_path: Some("/dev/disk/by-ferraid/tank/d0".into()),
+                symlink_path: Some("/dev/disk/by-ferraid/tank/data-0".into()),
                 size_bytes: 1 << 20,
                 mounts: vec![VdevMount {
                     mountpoint: "/mnt/d0".into(),
@@ -460,9 +450,9 @@ mod tests {
                     pool: "tank".into(),
                     data: vec!["/dev/sda".into()],
                     parity: vec!["/dev/sdb".into()],
-                    metadata_mode: MetadataMode::Gpt,
-                    meta_dir: None,
-                    config_backups: Vec::new(),
+                    config_placement: ConfigPlacement::All,
+                    intent_log_dir: None,
+                    host_config_dirs: Vec::new(),
                     granule_size: Some(4096),
                     region_size: Some(65536),
                 }),
@@ -541,16 +531,10 @@ mod tests {
                 summary: "replace d1".into(),
                 config_seqno: 7,
                 target_fingerprint: "fp".into(),
-                impacts: vec![
-                    PlanImpact::DestroysData {
-                        device: "/dev/sde".into(),
-                        detail: "rebuilt".into(),
-                    },
-                    PlanImpact::OneWayConversion {
-                        from: ParityScheme::NonraidPq,
-                        to: ParityScheme::Native,
-                    },
-                ],
+                impacts: vec![PlanImpact::DestroysData {
+                    device: "/dev/sde".into(),
+                    detail: "rebuilt".into(),
+                }],
                 required_confirmations: ConfirmFlags {
                     adopt: false,
                     force: true,
@@ -563,7 +547,7 @@ mod tests {
             RpcResponse::Ok,
             RpcResponse::Conflict(ConflictReason::MountedVdevs {
                 vdevs: vec![(
-                    "d0".into(),
+                    "data-0".into(),
                     vec![VdevMount {
                         mountpoint: "/mnt/d0".into(),
                         fstype: "xfs".into(),

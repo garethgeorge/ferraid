@@ -10,21 +10,32 @@ use crate::test_support::{make_sparse, tempdir};
 
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::config_store::ConfigMirror;
+use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::file_dev::FileDev;
+use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, MemberMeta, MemberState, MetadataMode,
-    ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberState,
 };
-use ferraid_core::meta_region::probe_anchor;
+use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
 use ferraid_proto::status::{CompletedJob, FailureReason, MetadataStatus, PoolWarning};
 
-use crate::disk::device::open_locked_rw;
-use crate::disk::host_config::{PosixHostConfigStore, read_verified_config_file};
+use crate::disk::device::{AccessMode, open_exclusive_backing};
+use crate::disk::gpt::{
+    DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
+    FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+    generate_gpt_uuid, write_gpt_layout,
+};
+use crate::disk::host_config::{
+    CONFIG_IMG_FILENAME, create_or_ensure_config_img, host_config_path, pool_intent_path,
+    read_verified_config_img,
+};
 use crate::disk::member_format::{
-    MemberFormatMode, external_intent_path, find_member_gpt_layout, format_member_disk,
-    generate_guid, intent_params_with_epoch, open_parity_intent, parity_meta_geometry,
+    commit_gpt_member, find_member_gpt_layout, format_host_intent_file, generate_guid,
+    intent_params_with_epoch, open_parity_intent, placement_tail_policy, plan_gpt_member,
+};
+use crate::disk::rebuild_state::{
+    member_part_uuid, read_rebuild_state, rebuild_state_path, write_rebuild_state,
 };
 
 fn send_io(handle: &CoordHandle, vdev: usize, op: VdevOp) -> IoReply {
@@ -99,14 +110,14 @@ fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
 struct GptFixture {
     _dir: TempDir,
     pools_dir: PathBuf,
+    cfg_img: PathBuf,
     d0: PathBuf,
     d1: PathBuf,
     p0: PathBuf,
     array_guid: Guid,
+    p0_guid: Guid,
     p1_start: u64,
     p1_len: u64,
-    p2_start: u64,
-    p2_len: u64,
     region_size: u64,
 }
 
@@ -123,112 +134,96 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     }
 
     let array_guid = generate_guid().unwrap();
-    let d0_guid = generate_guid().unwrap();
-    let d1_guid = generate_guid().unwrap();
-    let p0_guid = generate_guid().unwrap();
 
     let mut members = Vec::with_capacity(3);
-    let mut mirror_disks = Vec::new();
-    for (i, (path, mguid)) in [(&d0, d0_guid), (&d1, d1_guid)].iter().enumerate() {
-        let lock = open_locked_rw(path).unwrap();
-        let fmt = format_member_disk(
-            path,
-            &lock,
-            MemberRole::Data,
-            MemberFormatMode::Gpt {
-                adopt: false,
-                pool_name: name,
-                array_guid,
-                disk_guid: *mguid,
-                intent: None,
-            },
-        )
-        .unwrap()
-        .into_gpt()
-        .unwrap();
-        drop(lock);
-        mirror_disks.push((fmt.p2_window, fmt.p2_geom));
+    let mut mirror_replicas = Vec::new();
+    let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+    for (i, path) in [&d0, &d1].iter().enumerate() {
+        let lock = open_exclusive_backing(path, AccessMode::ReadWrite).unwrap();
+        let plan =
+            plan_gpt_member(path, &lock, MemberRole::Data, false, has_d_cfg, res_d, name).unwrap();
+        let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+        let p2_slice = fmt.p2_slice.unwrap();
+        mirror_replicas.push((p2_slice, ReplicaOrigin::Disk));
         members.push(MemberMeta {
-            guid: *mguid,
-            name: format!("d{i}"),
+            part_uuid: fmt.part_uuid,
             role: MemberRole::Data,
             state: MemberState::Ok,
-            usable_bytes: fmt.p1_len,
-            io_offset: 0,
-            slot: None,
+            usable_bytes: fmt.usable_bytes,
+            slot: i as u8,
             parity_epoch: 0,
-            tail_geom: Some(fmt.p2_geom),
-            identity: Some(fmt.identity),
+            has_config: fmt.has_config,
+            meta_part_uuid: fmt.meta_part_uuid,
+            intent_part_uuid: Guid::ZERO,
         });
     }
 
     let parity_cover = members[0].usable_bytes;
-    let iparams = intent_params_with_epoch(array_guid.uuid16(), region, parity_cover, 0);
-    let p_lock = open_locked_rw(&p0).unwrap();
-    let p_fmt = format_member_disk(
+    let iparams = intent_params_with_epoch(*array_guid.as_bytes(), region, parity_cover, 0);
+    let p_lock = open_exclusive_backing(&p0, AccessMode::ReadWrite).unwrap();
+    let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+    let p_plan = plan_gpt_member(
         &p0,
         &p_lock,
         MemberRole::Parity,
-        MemberFormatMode::Gpt {
-            adopt: false,
-            pool_name: name,
-            array_guid,
-            disk_guid: p0_guid,
-            intent: Some(&iparams),
-        },
+        false,
+        has_p_cfg,
+        res_p,
+        name,
     )
-    .unwrap()
-    .into_gpt()
     .unwrap();
-    drop(p_lock);
-    assert_eq!(members[0].usable_bytes, p_fmt.p1_len);
-    assert_eq!(members[1].usable_bytes, p_fmt.p1_len);
+    let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+    let p0_guid = p_fmt.part_uuid;
+    format_host_intent_file(
+        &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p0_guid.to_hex()),
+        &iparams,
+    )
+    .unwrap();
+    assert_eq!(members[0].usable_bytes, p_fmt.usable_bytes);
+    assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
     let p1_start = p_fmt.p1_start;
-    let p1_len = p_fmt.p1_len;
-    let p2_start = p_fmt.p2_start;
-    let p2_len = p_fmt.p2_len;
-    mirror_disks.push((p_fmt.p2_window, p_fmt.p2_geom));
+    let p1_len = p_fmt.usable_bytes;
+    mirror_replicas.push((p_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
     members.push(MemberMeta {
-        guid: p0_guid,
-        name: "p0".into(),
+        part_uuid: p0_guid,
         role: MemberRole::Parity,
         state: MemberState::Ok,
         usable_bytes: p1_len,
-        io_offset: 0,
-        slot: None,
+        slot: 0,
         parity_epoch: 0,
-        tail_geom: Some(p_fmt.p2_geom),
-        identity: Some(p_fmt.identity),
+        has_config: p_fmt.has_config,
+        meta_part_uuid: p_fmt.meta_part_uuid,
+        intent_part_uuid: Guid::ZERO,
     });
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid,
         array_name: name.to_string(),
         granule_size: granule,
         region_size: region,
         members,
-        replacements: Vec::new(),
         lineage: Vec::new(),
     };
     meta.validate().unwrap();
 
-    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
-    smol::block_on(ConfigMirror::format(mirror_disks, vec![store], meta)).unwrap();
+    let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_img).unwrap();
+    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host));
+    smol::block_on(ConfigMirror::format(mirror_replicas, meta)).unwrap();
 
     GptFixture {
         _dir: dir,
         pools_dir,
+        cfg_img,
         d0,
         d1,
         p0,
         array_guid,
+        p0_guid,
         p1_start,
         p1_len,
-        p2_start,
-        p2_len,
         region_size: region,
     }
 }
@@ -247,10 +242,8 @@ fn read_file_range(path: &Path, off: u64, len: usize) -> Vec<u8> {
 #[test]
 fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
     let fx = create_gpt_fixture("read_buf_recycle", "rbpool");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("rbpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
@@ -305,10 +298,8 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     let d1_head_before = read_file_range(&fx.d1, 0, fx.p1_start as usize);
     let d1_tail_before = read_file_range(&fx.d1, p1_end, (file_len - p1_end) as usize);
 
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("gptpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -320,15 +311,16 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert!(outcome.recovered_regions > 0);
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.metadata_mode, MetadataMode::Gpt);
+    assert_eq!(st.config_placement, ConfigPlacement::All);
     assert_eq!(
         st.metadata,
-        MetadataStatus::Gpt {
-            copies: 4,
-            intent_dir: None
+        MetadataStatus {
+            config_placement: ConfigPlacement::All,
+            disk_copies: 3,
+            host_config_paths: vec![fx.cfg_img.display().to_string()],
+            intent_dir: Some(fx.pools_dir.display().to_string()),
         }
     );
-    assert_eq!(st.parity_scheme, ParityScheme::Native);
     assert!(!st.read_only);
     assert!(st.intent_degraded_members.is_empty());
     assert!(st.warnings.is_empty());
@@ -373,13 +365,15 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert!(outcome2.was_clean);
     assert_eq!(outcome2.recovered_regions, 0);
 
-    // Failing data member `d1` prunes its Partition 2 from ConfigManager fanout (4 -> 3 copies).
-    boot2.handle.fail("d1".into()).unwrap();
+    // Failing data member `data-1` prunes its Partition 2 from ConfigManager fanout (3 -> 2 disk copies).
+    boot2.handle.fail("data-1".into()).unwrap();
     assert_eq!(
         boot2.handle.status().unwrap().metadata,
-        MetadataStatus::Gpt {
-            copies: 3,
-            intent_dir: None
+        MetadataStatus {
+            config_placement: ConfigPlacement::All,
+            disk_copies: 2,
+            host_config_paths: vec![fx.cfg_img.display().to_string()],
+            intent_dir: Some(fx.pools_dir.display().to_string()),
         }
     );
     let (rd, bd) = read_vdev(&boot2.handle, 1, 4096, 8192);
@@ -392,23 +386,31 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         let f = OpenOptions::new().write(true).open(&dirty_spare).unwrap();
         f.write_all_at(b"XFSB", 0).unwrap();
     }
-    let err = boot2.handle.replace("d1".into(), dirty_spare).unwrap_err();
+    let err = boot2
+        .handle
+        .replace("data-1".into(), dirty_spare)
+        .unwrap_err();
     assert!(
         format!("{err:#}").contains("not blank"),
         "preflight must reject non-blank spare: {err:#}"
     );
 
-    // Replacing `d1` formats symmetric P1+P2 with Data Anchor and rejoins ConfigMirror!
+    // Replacing `data-1` formats symmetric P1+P2 and rejoins ConfigMirror!
     let d1_spare = fx._dir.path().join("d1_spare.img");
     make_sparse(&d1_spare, file_len);
-    boot2.handle.replace("d1".into(), d1_spare.clone()).unwrap();
+    boot2
+        .handle
+        .replace("data-1".into(), d1_spare.clone())
+        .unwrap();
     let d1_rep = wait_rebuild_done(&boot2.handle);
     assert_eq!(d1_rep.error, None, "d1 rebuild failed: {d1_rep:?}");
     assert_eq!(
         boot2.handle.status().unwrap().metadata,
-        MetadataStatus::Gpt {
-            copies: 4,
-            intent_dir: None
+        MetadataStatus {
+            config_placement: ConfigPlacement::All,
+            disk_copies: 3,
+            host_config_paths: vec![fx.cfg_img.display().to_string()],
+            intent_dir: Some(fx.pools_dir.display().to_string()),
         }
     );
 
@@ -417,17 +419,25 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         .expect("GPT on data spare");
     assert_eq!(spare_layout.partition_count, 2);
     let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
-    let spare_p2_win =
-        WindowedDev::new(spare_fdev, spare_layout.p2_start, spare_layout.p2_len).unwrap();
-    let spare_anchor = smol::block_on(probe_anchor(&spare_p2_win))
-        .unwrap()
-        .expect("Data anchor on replaced data spare Partition 2");
-    assert_eq!(spare_anchor.role, MemberRole::Data);
+    let spare_p2 = spare_fdev
+        .slice(spare_layout.p2_start.unwrap(), spare_layout.p2_len.unwrap())
+        .unwrap();
+    let spare_rep = smol::block_on(inspect_config_device(&spare_p2)).unwrap();
+    assert!(
+        spare_rep.slots.iter().any(|s| matches!(
+            s,
+            SlotInspectStatus::Valid(d) if d.meta.array_guid == fx.array_guid
+        )),
+        "expected valid ConfigPage on replaced data spare Partition 2: {spare_rep:?}"
+    );
 
-    boot2.handle.fail("p0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
     let p0_spare = fx._dir.path().join("p0_spare.img");
     make_sparse(&p0_spare, file_len);
-    boot2.handle.replace("p0".into(), p0_spare.clone()).unwrap();
+    boot2
+        .handle
+        .replace("parity-0".into(), p0_spare.clone())
+        .unwrap();
     let p0_rep = wait_rebuild_done(&boot2.handle);
     assert_eq!(p0_rep.error, None, "p0 rebuild failed: {p0_rep:?}");
     stop_clean(boot2);
@@ -449,37 +459,33 @@ fn gpt_foreign_pool_refused_unless_allow_foreign() {
     let empty_host_dir = fx._dir.path().join("empty_pools");
     fs::create_dir_all(&empty_host_dir).unwrap();
 
-    let err = match spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            host_config_dir: Some(empty_host_dir.clone()),
-            allow_foreign: false,
-            ..Default::default()
-        },
-    ) {
+    let err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut opts = StartOptions::for_pool("traveler");
+        opts.host_config_dirs = vec![empty_host_dir.clone()];
+        opts.allow_foreign = false;
+        opts
+    }) {
         Ok(_) => panic!("foreign pool must be refused without allow_foreign"),
         Err(e) => e,
     };
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("FOREIGN") && msg.contains("ferraidd import traveler"),
+        msg.contains("FOREIGN") && msg.contains("ferraid pool import traveler"),
         "unexpected foreign refusal error: {msg}"
     );
     assert!(
         !empty_host_dir
             .join(fx.array_guid.to_hex())
-            .join("config.json")
+            .join(CONFIG_IMG_FILENAME)
             .exists()
     );
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            host_config_dir: Some(empty_host_dir),
-            allow_foreign: true,
-            ..Default::default()
-        },
-    )
+    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut opts = StartOptions::for_pool("traveler");
+        opts.host_config_dirs = vec![empty_host_dir];
+        opts.allow_foreign = true;
+        opts
+    })
     .unwrap();
     boot.waiter.wait().unwrap();
     stop_clean(boot);
@@ -488,11 +494,8 @@ fn gpt_foreign_pool_refused_unless_allow_foreign() {
 #[test]
 fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     let fx = create_gpt_fixture("gpt_fence", "fencepool");
-    let base_opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        pool_hint: Some("fencepool".into()),
-        ..Default::default()
-    };
+    let mut base_opts = StartOptions::for_pool("fencepool");
+    base_opts.host_config_dirs = vec![fx.pools_dir.clone()];
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -520,7 +523,11 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     let ro_st = ro_boot.handle.status().unwrap();
     assert!(ro_st.read_only);
     assert_eq!(ro_st.config_seqno, 1, "read-only must NOT commit config");
-    let p0_st = ro_st.members.iter().find(|m| m.name == "p0").unwrap();
+    let p0_st = ro_st
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap();
     assert_eq!(p0_st.state, MemberState::Ok);
     assert_eq!(p0_st.health, DiskHealth::Absent);
     assert_eq!(p0_st.failure_reason, Some(FailureReason::AbsentOnBoot));
@@ -529,24 +536,24 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     assert_eq!(r, 8192);
     assert_eq!(bytes.unwrap(), vec![0x11; 8192]);
     assert_eq!(write_vdev(&ro_boot.handle, 0, 0, 0x99, 8192), -libc::EROFS);
-    assert!(ro_boot.handle.fail("d0".into()).is_err());
+    assert!(ro_boot.handle.fail("data-0".into()).is_err());
     assert!(ro_boot.handle.scrub().is_err());
-    assert!(ro_boot.handle.reattach("p0".into()).is_err());
-    assert!(ro_boot.handle.replace("p0".into(), fx.p0.clone()).is_err());
+    assert!(ro_boot.handle.reattach("parity-0".into()).is_err());
+    assert!(
+        ro_boot
+            .handle
+            .replace("parity-0".into(), fx.p0.clone())
+            .is_err()
+    );
     stop_clean(ro_boot);
 
-    let host_cfg = read_verified_config_file(
-        &fx.pools_dir
-            .join(fx.array_guid.to_hex())
-            .join("config.json"),
-    )
-    .unwrap();
+    let host_cfg = read_verified_config_img(&fx.cfg_img).unwrap();
     assert_eq!(host_cfg.seqno, 1);
     let host_p0 = host_cfg
         .meta
         .members
         .iter()
-        .find(|m| m.name == "p0")
+        .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(host_p0.state, MemberState::Ok);
     assert_eq!(host_p0.parity_epoch, 0);
@@ -575,18 +582,13 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     .unwrap();
     rw_deg.waiter.wait().unwrap();
 
-    let fenced_cfg = read_verified_config_file(
-        &fx.pools_dir
-            .join(fx.array_guid.to_hex())
-            .join("config.json"),
-    )
-    .unwrap();
+    let fenced_cfg = read_verified_config_img(&fx.cfg_img).unwrap();
     assert_eq!(fenced_cfg.seqno, 2);
     let fenced_p0 = fenced_cfg
         .meta
         .members
         .iter()
-        .find(|m| m.name == "p0")
+        .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(fenced_p0.state, MemberState::Failed);
     assert_eq!(fenced_p0.parity_epoch, 1);
@@ -596,14 +598,14 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     stop_clean(rw_deg);
 
     {
-        let p0_fdev = FileDev::open(&fx.p0, false).unwrap();
-        let p2_geom = parity_meta_geometry(fx.p2_len, fx.p1_len, fx.region_size).unwrap();
-        let intent_win =
-            WindowedDev::new(p0_fdev, fx.p2_start, p2_geom.intent_window_len()).unwrap();
-        let exp1 = intent_params_with_epoch(fx.array_guid.uuid16(), fx.region_size, fx.p1_len, 1);
+        let intent_file =
+            pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex());
+        let p0_intent_fdev = FileDev::open(&intent_file, false).unwrap();
+        let exp1 =
+            intent_params_with_epoch(*fx.array_guid.as_bytes(), fx.region_size, fx.p1_len, 1);
         let opened = smol::block_on(open_parity_intent(
-            intent_win,
-            fx.array_guid.uuid16(),
+            p0_intent_fdev,
+            *fx.array_guid.as_bytes(),
             Some(&exp1),
         ))
         .unwrap();
@@ -621,11 +623,15 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     stale_return.waiter.wait().unwrap();
     let st_ret = stale_return.handle.status().unwrap();
     assert_eq!(st_ret.config_seqno, 2);
-    let p0_ret = st_ret.members.iter().find(|m| m.name == "p0").unwrap();
+    let p0_ret = st_ret
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap();
     assert_eq!(p0_ret.state, MemberState::Failed);
     assert_eq!(p0_ret.health, DiskHealth::Failed);
 
-    stale_return.handle.reattach("p0".into()).unwrap();
+    stale_return.handle.reattach("parity-0".into()).unwrap();
     let reattach_rep = wait_rebuild_done(&stale_return.handle);
     assert_eq!(
         reattach_rep.error, None,
@@ -638,7 +644,7 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     let verify_out = verify_boot.waiter.wait().unwrap();
     assert!(verify_out.was_clean);
     assert_eq!(verify_out.recovered_regions, 0);
-    verify_boot.handle.fail("d0".into()).unwrap();
+    verify_boot.handle.fail("data-0".into()).unwrap();
     let (rr, rbytes) = read_vdev(&verify_boot.handle, 0, 0, 8192);
     assert_eq!(rr, 8192);
     assert_eq!(rbytes.unwrap(), vec![0x22; 8192]);
@@ -648,11 +654,33 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
 struct ExternalFixture {
     _dir: TempDir,
     pools_dir: PathBuf,
+    cfg_img: PathBuf,
     d0: PathBuf,
     d1: PathBuf,
     p0: PathBuf,
     array_guid: Guid,
     disk_len: u64,
+}
+
+fn write_test_gpt_linux_p1(path: &Path, disk_len: u64, label: &str) -> crate::disk::gpt::GptTable {
+    let lbs: u64 = 512;
+    let first_lba = (1 << 20) / lbs;
+    let last_lba = (disk_len - (1 << 20)) / lbs - 1;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let spec = GptPartition {
+        part_num: 1,
+        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        part_uuid: generate_gpt_uuid().unwrap(),
+        first_lba,
+        last_lba,
+        attributes: 0,
+        name: label.into(),
+    };
+    write_gpt_layout(&f, disk_len, lbs, generate_gpt_uuid().unwrap(), &[spec]).unwrap()
 }
 
 fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
@@ -661,58 +689,51 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
-    let disk_len: u64 = 2 << 20;
+    let disk_len: u64 = 4 << 20;
     for p in [&d0, &d1, &p0] {
         make_sparse(p, disk_len);
     }
-    let d0_mbr = crate::disk::gpt::write_test_mbr_p1(&d0, 0xA100_0001).unwrap();
-    let d1_mbr = crate::disk::gpt::write_test_mbr_p1(&d1, 0xA100_0002).unwrap();
-    let p0_mbr = crate::disk::gpt::write_test_mbr_p1(&p0, 0xA100_0003).unwrap();
-    let usable_len = d0_mbr.partition(1).unwrap().len_bytes(512);
+    let d0_tbl = write_test_gpt_linux_p1(&d0, disk_len, "d0");
+    let d1_tbl = write_test_gpt_linux_p1(&d1, disk_len, "d1");
+    let p0_tbl = write_test_gpt_linux_p1(&p0, disk_len, "p0");
+    let usable_len = d0_tbl.partition(1).unwrap().len_bytes(512);
     let d0 = fs::canonicalize(&d0).unwrap();
     let d1 = fs::canonicalize(&d1).unwrap();
     let p0 = fs::canonicalize(&p0).unwrap();
 
     let array_guid = generate_guid().unwrap();
-    let make_member =
-        |mname: &str, role: MemberRole, mbr: &crate::disk::gpt::MbrTable| MemberMeta {
-            guid: generate_guid().unwrap(),
-            name: mname.into(),
-            role,
-            state: MemberState::Ok,
-            usable_bytes: usable_len,
-            io_offset: 0,
-            slot: None,
-            parity_epoch: 0,
-            tail_geom: None,
-            identity: Some(DataDiskIdentity {
-                part_uuid: Some(mbr.part_uuid_str(1)),
-                disk_guid: Some(mbr.disk_guid_str()),
-            }),
-        };
+    let make_member = |role: MemberRole, slot: u8, tbl: &crate::disk::gpt::GptTable| MemberMeta {
+        part_uuid: tbl.partition(1).unwrap().part_uuid_guid(),
+        role,
+        state: MemberState::Ok,
+        usable_bytes: usable_len,
+        slot,
+        parity_epoch: 0,
+        has_config: false,
+        meta_part_uuid: Guid::ZERO,
+        intent_part_uuid: Guid::ZERO,
+    };
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::External,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::Host,
         array_guid,
         array_name: name.to_string(),
         granule_size: 4096,
         region_size: 64 << 10,
         members: vec![
-            make_member("d0", MemberRole::Data, &d0_mbr),
-            make_member("d1", MemberRole::Data, &d1_mbr),
-            make_member("p0", MemberRole::Parity, &p0_mbr),
+            make_member(MemberRole::Data, 0, &d0_tbl),
+            make_member(MemberRole::Data, 1, &d1_tbl),
+            make_member(MemberRole::Parity, 0, &p0_tbl),
         ],
-        replacements: Vec::new(),
         lineage: Vec::new(),
     };
     meta.validate().unwrap();
 
-    let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+    let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_img).unwrap();
     smol::block_on(ConfigMirror::format(
-        Vec::<(FileDev, ferraid_core::meta_region::MetaGeometry)>::new(),
-        vec![store],
+        vec![(FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host)],
         meta,
     ))
     .unwrap();
@@ -720,6 +741,7 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     ExternalFixture {
         _dir: dir,
         pools_dir,
+        cfg_img,
         d0,
         d1,
         p0,
@@ -750,22 +772,33 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     let fx = create_external_fixture("external_all", "extpool");
     let meta_dir = fx.pools_dir.join(fx.array_guid.to_hex());
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            host_config_dir: Some(fx.pools_dir.clone()),
-            pool_hint: Some("extpool".into()),
-            ..Default::default()
-        },
-    )
+    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut opts = StartOptions::for_pool("extpool");
+        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts
+    })
     .unwrap();
+    let orig_p0_guid = boot
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap()
+        .part_uuid;
     let out = boot.waiter.wait().unwrap();
     assert!(!out.was_clean);
     assert!(out.recovered_regions > 0);
-    assert!(external_intent_path(&meta_dir, 0).is_file());
+    assert!(
+        pool_intent_path(
+            &fx.pools_dir,
+            &fx.array_guid.to_hex(),
+            &orig_p0_guid.to_hex()
+        )
+        .is_file()
+    );
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.metadata_mode, MetadataMode::External);
+    assert_eq!(st.config_placement, ConfigPlacement::Host);
     assert!(
         st.warnings
             .contains(&PoolWarning::SingleConfigCopy { parity_count: 1 })
@@ -775,40 +808,53 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     stop_clean(boot);
 
     for p in [&fx.d0, &fx.d1, &fx.p0] {
-        let fdev = FileDev::open(p, false).unwrap();
-        assert!(smol::block_on(probe_anchor(&fdev)).unwrap().is_none());
+        assert!(
+            find_member_gpt_layout(p)
+                .unwrap()
+                .is_some_and(|l| l.p2_part_uuid.is_none()),
+            "host-only placement must not allocate Partition 2 on {}",
+            p.display()
+        );
     }
 
     let mirror_dir = fx._dir.path().join("secondary_mirror");
     fs::create_dir_all(&mirror_dir).unwrap();
-    let boot2 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            host_config_dir: Some(fx.pools_dir.clone()),
-            pool_hint: Some("extpool".into()),
-            extra_config_mirrors: vec![mirror_dir.clone()],
-            ..Default::default()
-        },
-    )
+    let boot2 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut opts = StartOptions::for_pool("extpool");
+        opts.host_config_dirs = vec![fx.pools_dir.clone(), mirror_dir.clone()];
+        opts
+    })
     .unwrap();
     let out2 = boot2.waiter.wait().unwrap();
     assert!(out2.was_clean);
     assert_eq!(out2.recovered_regions, 0);
     assert!(boot2.handle.status().unwrap().warnings.is_empty());
 
-    boot2.handle.fail("p0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
     let p0_new = fx._dir.path().join("p0_new.img");
     make_sparse(&p0_new, fx.disk_len);
-    crate::disk::gpt::write_test_mbr_p1(&p0_new, 0xA100_0004).unwrap();
-    boot2.handle.replace("p0".into(), p0_new.clone()).unwrap();
+    boot2
+        .handle
+        .replace("parity-0".into(), p0_new.clone())
+        .unwrap();
     let rep = wait_rebuild_done(&boot2.handle);
-    assert_eq!(rep.error, None, "External p0 replace failed: {rep:?}");
+    assert_eq!(rep.error, None, "Host-placement p0 replace failed: {rep:?}");
+    let cur_p0_guid = boot2
+        .handle
+        .status()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap()
+        .guid;
     stop_clean(boot2);
-    let p0_new_fdev = FileDev::open(&p0_new, false).unwrap();
+    let _ = (&meta_dir, &fx.cfg_img);
     assert!(
-        smol::block_on(probe_anchor(&p0_new_fdev))
+        find_member_gpt_layout(&p0_new)
             .unwrap()
-            .is_none()
+            .is_some_and(|l| l.p2_part_uuid.is_none()),
+        "host-only replacement spare must not carry Partition 2"
     );
 
     for policy in [
@@ -817,22 +863,19 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     ] {
         let memfd = create_sealable_memfd("external_intent");
         let intent_dir = fx._dir.path().join(format!("intent_memfd_{policy:?}"));
-        fs::create_dir_all(&intent_dir).unwrap();
-        let intent_link = external_intent_path(&intent_dir, 0);
+        let intent_link =
+            pool_intent_path(&intent_dir, &fx.array_guid.to_hex(), &cur_p0_guid.to_hex());
+        fs::create_dir_all(intent_link.parent().unwrap()).unwrap();
         use std::os::unix::io::AsRawFd;
         symlink(format!("/proc/self/fd/{}", memfd.as_raw_fd()), &intent_link).unwrap();
 
-        let b = spawn_with_options(
-            vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()],
-            StartOptions {
-                host_config_dir: Some(fx.pools_dir.clone()),
-                pool_hint: Some("extpool".into()),
-                intent_log_dir: Some(intent_dir.clone()),
-                external_intent_policy: policy,
-                extra_config_mirrors: vec![mirror_dir.clone()],
-                ..Default::default()
-            },
-        )
+        let b = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()], {
+            let mut opts = StartOptions::for_pool("extpool");
+            opts.host_config_dirs = vec![fx.pools_dir.clone(), mirror_dir.clone()];
+            opts.intent_log_dir = Some(intent_dir.clone());
+            opts.external_intent_policy = policy;
+            opts
+        })
         .unwrap();
         b.waiter.wait().unwrap();
         assert!(
@@ -855,11 +898,11 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         }
         let st_deg = b.handle.status().unwrap();
         assert!(st_deg.intent_degraded);
-        assert_eq!(st_deg.intent_degraded_members, vec!["p0".to_string()]);
+        assert_eq!(st_deg.intent_degraded_members, vec!["parity-0".to_string()]);
         let p0_h = st_deg
             .members
             .iter()
-            .find(|m| m.name == "p0")
+            .find(|m| m.label() == "parity-0")
             .unwrap()
             .health;
         assert_eq!(
@@ -874,10 +917,8 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
 #[test]
 fn offline_renames_rejected_online_and_stale_plan_detected() {
     let fx = create_gpt_fixture("w2_plan", "origpool");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("origpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
         opts.clone(),
@@ -885,17 +926,12 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     .unwrap();
     boot.waiter.wait().unwrap();
 
-    // Both PoolRename and DiskRename are strictly offline-only on admin.sock.
-    for offline_action in [
-        PlanAction::PoolRename {
+    // PoolRename is strictly offline-only on admin.sock.
+    {
+        let offline_action = PlanAction::PoolRename {
             pool: "origpool".into(),
             new_name: "newpool".into(),
-        },
-        PlanAction::DiskRename {
-            disk: "d0".into(),
-            new_name: "alpha".into(),
-        },
-    ] {
+        };
         let prev_err = boot
             .handle
             .preview_plan_rpc(offline_action.clone())
@@ -927,8 +963,12 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
 
     // Preview two online actions at the same config_seqno; executing the
     // first must invalidate the second with ConflictReason::StalePlan.
-    let fail_d0 = PlanAction::DiskFail { disk: "d0".into() };
-    let fail_d1 = PlanAction::DiskFail { disk: "d1".into() };
+    let fail_d0 = PlanAction::DiskFail {
+        disk: "data-0".into(),
+    };
+    let fail_d1 = PlanAction::DiskFail {
+        disk: "data-1".into(),
+    };
     let p1 = boot
         .handle
         .preview_plan_rpc(fail_d0.clone())
@@ -973,11 +1013,13 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
 
     let st = boot.handle.status().unwrap();
     assert_eq!(st.state, ArrayState::Degraded);
-    let d0_st = st.members.iter().find(|m| m.name == "d0").unwrap();
+    let d0_st = st.members.iter().find(|m| m.label() == "data-0").unwrap();
     assert_eq!(d0_st.failure_reason, Some(FailureReason::AdminFail));
 
     // Fresh preview -> execute DiskReattach succeeds cleanly and starts rebuild.
-    let reattach_d0 = PlanAction::DiskReattach { disk: "d0".into() };
+    let reattach_d0 = PlanAction::DiskReattach {
+        disk: "data-0".into(),
+    };
     let pr = boot
         .handle
         .preview_plan_rpc(reattach_d0.clone())
@@ -1011,13 +1053,12 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
 
 #[test]
 fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
-    let fx = create_gpt_fixture("w2_ckpt", "ckptpool");
+    let fx = create_gpt_fixture_sized("w2_ckpt", "ckptpool", 64 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        rebuild_checkpoint_bytes: Some(256 << 10),
-        ..Default::default()
-    };
+    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let mut opts = StartOptions::for_pool("ckptpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    opts.rebuild_checkpoint_bytes = Some(1 << 20);
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -1030,17 +1071,46 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     assert_eq!(flush_vdev(&boot.handle, 0), 0);
     assert_eq!(flush_vdev(&boot.handle, 1), 0);
 
-    boot.handle.fail("p0".into()).unwrap();
+    boot.handle.fail("parity-0".into()).unwrap();
     let seq_before = boot.handle.status().unwrap().config_seqno;
     let p0_spare = fx._dir.path().join("p0_spare.img");
     make_sparse(&p0_spare, file_len);
-    boot.handle.replace("p0".into(), p0_spare.clone()).unwrap();
+    boot.handle
+        .replace("parity-0".into(), p0_spare.clone())
+        .unwrap();
     let rep = wait_rebuild_done(&boot.handle);
     assert_eq!(rep.error, None);
     let seq_after = boot.handle.status().unwrap().config_seqno;
+    assert_eq!(
+        seq_after,
+        seq_before + 1,
+        "only the single completing 2PC commit may increment seqno (zero intermediate commits)"
+    );
     assert!(
-        seq_after >= seq_before + 4,
-        "expected durable cursor_granule checkpoints (before={seq_before}, after={seq_after})"
+        !rstate_path.exists(),
+        "rebuild.state must be removed after rebuild completes"
+    );
+    let spare1_guid = boot
+        .handle
+        .status()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap()
+        .guid;
+    assert!(
+        !pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex()).exists(),
+        "old parity intent file must be unlinked after rebuild completion"
+    );
+    assert!(
+        pool_intent_path(
+            &fx.pools_dir,
+            &fx.array_guid.to_hex(),
+            &spare1_guid.to_hex()
+        )
+        .is_file(),
+        "replacement parity intent file must exist"
     );
     stop_clean(boot);
 
@@ -1050,54 +1120,61 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     )
     .unwrap();
     boot2.waiter.wait().unwrap();
-    boot2.handle.fail("p0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
     let p0_spare2 = fx._dir.path().join("p0_spare2.img");
     make_sparse(&p0_spare2, file_len);
 
     boot2
         .handle
-        .replace("p0".into(), p0_spare2.clone())
+        .replace("parity-0".into(), p0_spare2.clone())
         .unwrap();
+    // rebuild.state exists immediately once ReplaceJob swaps the spare in.
+    assert!(
+        read_rebuild_state(&rstate_path).unwrap().is_some(),
+        "rebuild.state must exist mid-rebuild"
+    );
     let _ = boot2.handle.job_control(OpKind::Rebuild, JobAction::Pause);
     stop_unclean(boot2);
 
-    let cfg_mid = read_verified_config_file(
-        &fx.pools_dir
-            .join(fx.array_guid.to_hex())
-            .join("config.json"),
+    // rebuild.state persists across shutdown while rebuild is unfinished.
+    let mid_st = read_rebuild_state(&rstate_path)
+        .unwrap()
+        .expect("rebuild.state must remain present when interrupted mid-rebuild");
+    assert_eq!(mid_st.member_role, MemberRole::Parity);
+    assert!(mid_st.clean_pause);
+
+    let boot3 = spawn_with_options(
+        vec![
+            fx.d0.clone(),
+            fx.d1.clone(),
+            p0_spare.clone(),
+            p0_spare2.clone(),
+        ],
+        opts,
     )
     .unwrap();
-    if !cfg_mid.meta.replacements.is_empty() {
-        let boot3 = spawn_with_options(
-            vec![
-                fx.d0.clone(),
-                fx.d1.clone(),
-                p0_spare.clone(),
-                p0_spare2.clone(),
-            ],
-            opts,
-        )
-        .unwrap();
-        boot3.waiter.wait().unwrap();
-        let resumed_rep = wait_rebuild_done(&boot3.handle);
-        assert_eq!(resumed_rep.error, None, "resumed rebuild failed");
-        boot3.handle.fail("d0".into()).unwrap();
-        let (r, bytes) = read_vdev(&boot3.handle, 0, 0, 8192);
-        assert_eq!(r, 8192);
-        assert_eq!(bytes.unwrap(), vec![0x3C; 8192]);
-        stop_clean(boot3);
-    }
+    boot3.waiter.wait().unwrap();
+    let resumed_rep = wait_rebuild_done(&boot3.handle);
+    assert_eq!(resumed_rep.error, None, "resumed rebuild failed");
+    assert!(
+        !rstate_path.exists(),
+        "rebuild.state must be removed after resumed rebuild completes"
+    );
+    boot3.handle.fail("data-0".into()).unwrap();
+    let (r, bytes) = read_vdev(&boot3.handle, 0, 0, 8192);
+    assert_eq!(r, 8192);
+    assert_eq!(bytes.unwrap(), vec![0x3C; 8192]);
+    stop_clean(boot3);
 }
 
 #[test]
 fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback() {
-    let fx = create_gpt_fixture("w2_jobctl", "jctlpool");
+    let fx = create_gpt_fixture_sized("w2_jobctl", "jctlpool", 64 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        rebuild_checkpoint_bytes: Some(4096),
-        ..Default::default()
-    };
+    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let mut opts = StartOptions::for_pool("jctlpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    opts.rebuild_checkpoint_bytes = Some(4096);
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -1128,10 +1205,13 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         })
     ));
 
-    boot.handle.fail("p0".into()).unwrap();
+    boot.handle.fail("parity-0".into()).unwrap();
+    let seq_before_cancel = boot.handle.status().unwrap().config_seqno;
     let spare = fx._dir.path().join("p0_cancel_spare.img");
     make_sparse(&spare, file_len);
-    boot.handle.replace("p0".into(), spare.clone()).unwrap();
+    boot.handle
+        .replace("parity-0".into(), spare.clone())
+        .unwrap();
 
     let paused = boot
         .handle
@@ -1155,16 +1235,11 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                 .is_some_and(|e| e.contains("cancelled")),
             "expected cancelled rebuild summary, got {rep:?}"
         );
-        let cfg_after = read_verified_config_file(
-            &fx.pools_dir
-                .join(fx.array_guid.to_hex())
-                .join("config.json"),
-        )
-        .unwrap();
-        assert!(
-            cfg_after.meta.replacements.is_empty(),
-            "Cancel must roll back ReplacementMeta: {:?}",
-            cfg_after.meta.replacements
+        assert!(!rstate_path.exists(), "Cancel must unlink rebuild.state");
+        assert_eq!(
+            boot.handle.status().unwrap().config_seqno,
+            seq_before_cancel,
+            "Cancel must incur zero config commits"
         );
         let p0_st = boot
             .handle
@@ -1172,35 +1247,44 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .unwrap()
             .members
             .into_iter()
-            .find(|m| m.name == "p0")
+            .find(|m| m.label() == "parity-0")
             .unwrap();
         assert_eq!(p0_st.health, DiskHealth::Failed);
     }
     stop_clean(boot);
 
+    // Part B: deterministic cursor resume AND parity_epoch fencing validation.
     let resume_spare = fx._dir.path().join("p0_resume_spare.img");
     make_sparse(&resume_spare, file_len);
-    let spare_guid = generate_guid().unwrap();
-    let iparams = intent_params_with_epoch(fx.array_guid.uuid16(), fx.region_size, fx.p1_len, 0);
+    let iparams = intent_params_with_epoch(*fx.array_guid.as_bytes(), fx.region_size, fx.p1_len, 0);
+    let lock = open_exclusive_backing(&resume_spare, AccessMode::ReadWrite).unwrap();
+    let (has_c, res_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+    let plan = plan_gpt_member(
+        &resume_spare,
+        &lock,
+        MemberRole::Parity,
+        false,
+        has_c,
+        res_tail,
+        "jctlpool",
+    )
+    .unwrap();
+    let fmt = commit_gpt_member(&resume_spare, &lock, &plan).unwrap();
+    let sp1_start = fmt.p1_start;
+    let new_part_uuid = fmt.part_uuid;
+    let new_meta_part_uuid = fmt.meta_part_uuid;
+    drop(fmt);
+    drop(lock);
+    format_host_intent_file(
+        &pool_intent_path(
+            &fx.pools_dir,
+            &fx.array_guid.to_hex(),
+            &new_part_uuid.to_hex(),
+        ),
+        &iparams,
+    )
+    .unwrap();
     {
-        let lock = open_locked_rw(&resume_spare).unwrap();
-        let fmt = format_member_disk(
-            &resume_spare,
-            &lock,
-            MemberRole::Parity,
-            MemberFormatMode::Gpt {
-                adopt: false,
-                pool_name: "jctlpool",
-                array_guid: fx.array_guid,
-                disk_guid: spare_guid,
-                intent: Some(&iparams),
-            },
-        )
-        .unwrap()
-        .into_gpt()
-        .unwrap();
-        let sp1_start = fmt.p1_start;
-        drop(fmt);
         let sf = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1209,29 +1293,35 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         let pre_ckpt = read_file_range(&fx.p0, fx.p1_start, 16 * 4096);
         sf.write_all_at(&pre_ckpt, sp1_start).unwrap();
         sf.sync_all().unwrap();
-        drop(lock);
     }
     {
-        let store = PosixHostConfigStore::in_base_dir(&fx.pools_dir, fx.array_guid);
-        let (mirror, _) = smol::block_on(ConfigMirror::assemble(
-            Vec::<(FileDev, ferraid_core::meta_region::MetaGeometry)>::new(),
-            vec![store],
-            Some(&fx.array_guid),
-        ))
-        .unwrap();
-        smol::block_on(mirror.update(|m| {
-            let p0_guid = m.members.iter().find(|mm| mm.name == "p0").unwrap().guid;
-            m.replacements.clear();
-            m.replacements.push(ferraid_core::meta::ReplacementMeta {
-                old: p0_guid,
-                new: spare_guid,
-                role: MemberRole::Parity,
+        let cfg = read_verified_config_img(&fx.cfg_img).unwrap();
+        let p0_m = cfg
+            .meta
+            .members
+            .iter()
+            .find(|mm| mm.label() == "parity-0")
+            .unwrap();
+        write_rebuild_state(
+            &rstate_path,
+            &RebuildState {
+                array_guid: fx.array_guid,
+                member_role: MemberRole::Parity,
+                clean_pause: true,
+                old_part_uuid: member_part_uuid(p0_m),
+                new_part_uuid,
+                new_meta_part_uuid,
+                new_intent_part_uuid: Guid::ZERO,
                 cursor_granule: 16,
-            });
-        }))
+                parity_epoch: p0_m.parity_epoch,
+            },
+        )
         .unwrap();
     }
 
+    let mut resume_opts = StartOptions::for_pool("jctlpool");
+    resume_opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    resume_opts.rebuild_checkpoint_bytes = Some(1 << 20);
     let boot_res = spawn_with_options(
         vec![
             fx.d0.clone(),
@@ -1239,25 +1329,16 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             fx.p0.clone(),
             resume_spare.clone(),
         ],
-        opts,
+        resume_opts,
     )
     .unwrap();
     boot_res.waiter.wait().unwrap();
     let rep = wait_rebuild_done(&boot_res.handle);
     assert_eq!(rep.error, None, "boot-resumed rebuild failed: {rep:?}");
-    assert!(
-        boot_res.handle.status().unwrap().state == ArrayState::Healthy,
-        "pool must be healthy after resumed rebuild"
-    );
-    let cfg_done = read_verified_config_file(
-        &fx.pools_dir
-            .join(fx.array_guid.to_hex())
-            .join("config.json"),
-    )
-    .unwrap();
-    assert!(cfg_done.meta.replacements.is_empty());
+    assert_eq!(boot_res.handle.status().unwrap().state, ArrayState::Healthy);
+    assert!(!rstate_path.exists());
 
-    boot_res.handle.fail("d0".into()).unwrap();
+    boot_res.handle.fail("data-0".into()).unwrap();
     let (r0, b0) = read_vdev(&boot_res.handle, 0, 0, 8192);
     assert_eq!(r0, 8192);
     assert_eq!(b0.unwrap(), vec![0x7E; 8192]);
@@ -1265,15 +1346,392 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     assert_eq!(r1, 8192);
     assert_eq!(b1.unwrap(), vec![0xE7; 8192]);
     stop_clean(boot_res);
+
+    // Part C: parity_epoch mismatch in rebuild.state must fence to RestartFromZero
+    // and overwrite poisoned granules below cursor_granule!
+    let fx_ep = create_gpt_fixture_sized("w2_jobctl_ep", "eppool", 20 << 20, 64 << 10);
+    let mut ep_opts = StartOptions::for_pool("eppool");
+    ep_opts.host_config_dirs = vec![fx_ep.pools_dir.clone()];
+    let boot_ep = spawn_with_options(
+        vec![fx_ep.d0.clone(), fx_ep.d1.clone(), fx_ep.p0.clone()],
+        ep_opts.clone(),
+    )
+    .unwrap();
+    boot_ep.waiter.wait().unwrap();
+    assert_eq!(write_vdev(&boot_ep.handle, 0, 0, 0x7E, 8192), 8192);
+    assert_eq!(flush_vdev(&boot_ep.handle, 0), 0);
+    boot_ep.handle.fail("parity-0".into()).unwrap();
+    stop_clean(boot_ep);
+
+    let ep_spare = fx_ep._dir.path().join("p0_epoch_spare.img");
+    make_sparse(&ep_spare, fs::metadata(&fx_ep.p0).unwrap().len());
+    let ep_iparams = intent_params_with_epoch(
+        *fx_ep.array_guid.as_bytes(),
+        fx_ep.region_size,
+        fx_ep.p1_len,
+        0,
+    );
+    let lock = open_exclusive_backing(&ep_spare, AccessMode::ReadWrite).unwrap();
+    let (has_ep_c, res_ep_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+    let ep_plan = plan_gpt_member(
+        &ep_spare,
+        &lock,
+        MemberRole::Parity,
+        false,
+        has_ep_c,
+        res_ep_tail,
+        "eppool",
+    )
+    .unwrap();
+    let ep_fmt = commit_gpt_member(&ep_spare, &lock, &ep_plan).unwrap();
+    let ep_p1_start = ep_fmt.p1_start;
+    let ep_part_uuid = ep_fmt.part_uuid;
+    let ep_meta_part_uuid = ep_fmt.meta_part_uuid;
+    drop(ep_fmt);
+    drop(lock);
+    format_host_intent_file(
+        &pool_intent_path(
+            &fx_ep.pools_dir,
+            &fx_ep.array_guid.to_hex(),
+            &ep_part_uuid.to_hex(),
+        ),
+        &ep_iparams,
+    )
+    .unwrap();
+    // Poison granule 0 on ep_spare, yet set cursor_granule = 16 with wrong parity_epoch.
+    {
+        let sf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ep_spare)
+            .unwrap();
+        sf.write_all_at(&[0xDEu8; 8192], ep_p1_start).unwrap();
+        sf.sync_all().unwrap();
+    }
+    {
+        let ep_rstate_path = rebuild_state_path(&fx_ep.pools_dir, &fx_ep.array_guid.to_hex());
+        let cfg = read_verified_config_img(&fx_ep.cfg_img).unwrap();
+        let p0_m = cfg
+            .meta
+            .members
+            .iter()
+            .find(|mm| mm.label() == "parity-0")
+            .unwrap();
+        write_rebuild_state(
+            &ep_rstate_path,
+            &RebuildState {
+                array_guid: fx_ep.array_guid,
+                member_role: MemberRole::Parity,
+                clean_pause: true,
+                old_part_uuid: member_part_uuid(p0_m),
+                new_part_uuid: ep_part_uuid,
+                new_meta_part_uuid: ep_meta_part_uuid,
+                new_intent_part_uuid: Guid::ZERO,
+                cursor_granule: 16,
+                parity_epoch: p0_m.parity_epoch + 99,
+            },
+        )
+        .unwrap();
+    }
+    let boot_ep_res =
+        spawn_with_options(vec![fx_ep.d0.clone(), fx_ep.d1.clone(), ep_spare], ep_opts).unwrap();
+    boot_ep_res.waiter.wait().unwrap();
+    assert_eq!(wait_rebuild_done(&boot_ep_res.handle).error, None);
+    boot_ep_res.handle.fail("data-0".into()).unwrap();
+    let (r0, b0) = read_vdev(&boot_ep_res.handle, 0, 0, 8192);
+    assert_eq!(r0, 8192);
+    assert_eq!(
+        b0.unwrap(),
+        vec![0x7E; 8192],
+        "epoch mismatch fence must restart from granule 0 and heal poisoned parity"
+    );
+    stop_clean(boot_ep_res);
+}
+
+#[test]
+fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let q0 = dir.path().join("q0.img");
+    let nvme = dir.path().join("nvme_intent.img");
+
+    let lbs: u64 = 512;
+    let region: u64 = 64 << 10;
+    let disk_len: u64 = 24 << 20;
+    let p0_disk_len: u64 = 32 << 20;
+    for p in [&d0, &d1, &q0] {
+        make_sparse(p, disk_len);
+    }
+    make_sparse(&p0, p0_disk_len);
+    make_sparse(&nvme, 4 << 20);
+
+    let array_guid = generate_guid().unwrap();
+
+    let mut members = Vec::new();
+    let mut mirror_replicas = Vec::new();
+    let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+    for (i, path) in [&d0, &d1].iter().enumerate() {
+        let lock = open_exclusive_backing(path, AccessMode::ReadWrite).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            &lock,
+            MemberRole::Data,
+            false,
+            has_d_cfg,
+            res_d,
+            "p2intent",
+        )
+        .unwrap();
+        let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+        mirror_replicas.push((fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
+        members.push(MemberMeta {
+            part_uuid: fmt.part_uuid,
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            usable_bytes: fmt.usable_bytes,
+            slot: i as u8,
+            parity_epoch: 0,
+            has_config: fmt.has_config,
+            meta_part_uuid: fmt.meta_part_uuid,
+            intent_part_uuid: Guid::ZERO,
+        });
+    }
+    let usable = members[0].usable_bytes;
+    let iparams = intent_params_with_epoch(*array_guid.as_bytes(), region, usable, 0);
+
+    // Format p0 with 3 partitions: P1 parity, P2 meta, P3 FERRAID_INTENT_TYPE_GUID (OnDisk).
+    let p0_intent_uuid_raw = generate_gpt_uuid().unwrap();
+    let p0_specs = vec![
+        GptPartition {
+            part_num: 1,
+            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid().unwrap(),
+            first_lba: (1 << 20) / lbs,
+            last_lba: ((1 << 20) + usable) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-parity".into(),
+        },
+        GptPartition {
+            part_num: 2,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid().unwrap(),
+            first_lba: ((1 << 20) + usable) / lbs,
+            last_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-meta".into(),
+        },
+        GptPartition {
+            part_num: 3,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            part_uuid: p0_intent_uuid_raw,
+            first_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES) / lbs,
+            last_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES + (2 << 20)) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-intent-p0".into(),
+        },
+    ];
+    let p0_f = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
+    let p0_tbl = write_gpt_layout(
+        &p0_f,
+        p0_disk_len,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &p0_specs,
+    )
+    .unwrap();
+    let p0_p1 = p0_tbl.partition(1).unwrap();
+    let p0_p2 = p0_tbl.partition(2).unwrap();
+    let p0_p3 = p0_tbl.partition(3).unwrap();
+    let p0_fdev = FileDev::open(&p0, true).unwrap();
+    let p0_p2_slice = p0_fdev
+        .slice(p0_p2.start_bytes(lbs), p0_p2.len_bytes(lbs))
+        .unwrap();
+    let p0_p3_slice = p0_fdev
+        .slice(p0_p3.start_bytes(lbs), p0_p3.len_bytes(lbs))
+        .unwrap();
+    smol::block_on(crate::disk::member_format::format_parity_intent(
+        p0_p3_slice,
+        &iparams,
+    ))
+    .unwrap();
+    mirror_replicas.push((p0_p2_slice, ReplicaOrigin::Disk));
+    members.push(MemberMeta {
+        part_uuid: p0_p1.part_uuid_guid(),
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        usable_bytes: p0_p1.len_bytes(lbs),
+        slot: 0,
+        parity_epoch: 0,
+        has_config: true,
+        meta_part_uuid: p0_p2.part_uuid_guid(),
+        intent_part_uuid: p0_p3.part_uuid_guid(),
+    });
+
+    // Format q0 with standard GPT P1+P2, and dedicated FERRAID_INTENT_TYPE_GUID on nvme_intent.img (External).
+    let q0_lock = open_exclusive_backing(&q0, AccessMode::ReadWrite).unwrap();
+    let (has_q_cfg, res_q) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+    let q0_plan = plan_gpt_member(
+        &q0,
+        &q0_lock,
+        MemberRole::Parity,
+        false,
+        has_q_cfg,
+        res_q,
+        "p2intent",
+    )
+    .unwrap();
+    let q0_fmt = commit_gpt_member(&q0, &q0_lock, &q0_plan).unwrap();
+    drop(q0_lock);
+    let nvme_specs = vec![GptPartition {
+        part_num: 1,
+        type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+        part_uuid: generate_gpt_uuid().unwrap(),
+        first_lba: (1 << 20) / lbs,
+        last_lba: (3 << 20) / lbs - 1,
+        attributes: 0,
+        name: "ferraid-intent-q0".into(),
+    }];
+    let nvme_f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&nvme)
+        .unwrap();
+    let nvme_tbl = write_gpt_layout(
+        &nvme_f,
+        4 << 20,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &nvme_specs,
+    )
+    .unwrap();
+    let nvme_p1 = nvme_tbl.partition(1).unwrap();
+    let nvme_fdev = FileDev::open(&nvme, true).unwrap();
+    let nvme_slice = nvme_fdev
+        .slice(nvme_p1.start_bytes(lbs), nvme_p1.len_bytes(lbs))
+        .unwrap();
+    smol::block_on(crate::disk::member_format::format_parity_intent(
+        nvme_slice, &iparams,
+    ))
+    .unwrap();
+    mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
+    members.push(MemberMeta {
+        part_uuid: q0_fmt.part_uuid,
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        usable_bytes: q0_fmt.usable_bytes,
+        slot: 1,
+        parity_epoch: 0,
+        has_config: q0_fmt.has_config,
+        meta_part_uuid: q0_fmt.meta_part_uuid,
+        intent_part_uuid: nvme_p1.part_uuid_guid(),
+    });
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid,
+        array_name: "p2intent".into(),
+        granule_size: 4096,
+        region_size: region,
+        members,
+        lineage: Vec::new(),
+    };
+    meta.validate().unwrap();
+    let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_img).unwrap();
+    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host));
+    smol::block_on(ConfigMirror::format(mirror_replicas, meta)).unwrap();
+
+    // Boot cleanly, write region 0, and simulate failing parity-0.
+    let mut opts = StartOptions::for_pool("p2intent");
+    opts.host_config_dirs = vec![pools_dir.clone()];
+    let devs = vec![d0.clone(), d1.clone(), p0.clone(), q0.clone(), nvme.clone()];
+    let boot = spawn_with_options(devs.clone(), opts.clone()).unwrap();
+    boot.waiter.wait().unwrap();
+    assert_eq!(write_vdev(&boot.handle, 0, 0, 0x11, 8192), 8192);
+    assert_eq!(flush_vdev(&boot.handle, 0), 0);
+    boot.handle.fail("parity-0".into()).unwrap();
+    // Write NEW data to region 0 while parity-0 is failed, then stop_unclean WITHOUT settling so
+    // witness q0 preserves dirty bit 0 across reboot!
+    assert_eq!(write_vdev(&boot.handle, 0, 0, 0x99, 8192), 8192);
+    assert_eq!(flush_vdev(&boot.handle, 0), 0);
+    stop_unclean(boot);
+
+    // Prepare a parity-0 spare whose region 0 parity is poisoned with zeros, plus a crashed
+    // (`clean_pause = false`, cursor = 16) rebuild.state. Witness q0 has region 0 dirty,
+    // so boot must compute RecomputeRegionsThenResume { regions: [0], cursor_granule: 16 }
+    // and recompute region 0 on p0_spare!
+    let p0_spare = dir.path().join("p0_crash_spare.img");
+    make_sparse(&p0_spare, disk_len);
+    let sp_lock = open_exclusive_backing(&p0_spare, AccessMode::ReadWrite).unwrap();
+    let (has_sp_c, res_sp_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+    let sp_plan = plan_gpt_member(
+        &p0_spare,
+        &sp_lock,
+        MemberRole::Parity,
+        false,
+        has_sp_c,
+        res_sp_tail,
+        "p2intent",
+    )
+    .unwrap();
+    let sp_fmt = commit_gpt_member(&p0_spare, &sp_lock, &sp_plan).unwrap();
+    let sp_part_uuid = sp_fmt.part_uuid;
+    let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
+    drop(sp_fmt);
+    drop(sp_lock);
+    format_host_intent_file(
+        &pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_part_uuid.to_hex()),
+        &iparams,
+    )
+    .unwrap();
+    let cfg = read_verified_config_img(&cfg_img).unwrap();
+    let p0_m = cfg
+        .meta
+        .members
+        .iter()
+        .find(|mm| mm.label() == "parity-0")
+        .unwrap();
+    write_rebuild_state(
+        &rebuild_state_path(&pools_dir, &array_guid.to_hex()),
+        &RebuildState {
+            array_guid,
+            member_role: MemberRole::Parity,
+            clean_pause: false,
+            old_part_uuid: member_part_uuid(p0_m),
+            new_part_uuid: sp_part_uuid,
+            new_meta_part_uuid: sp_meta_part_uuid,
+            new_intent_part_uuid: Guid::ZERO,
+            cursor_granule: 16,
+            parity_epoch: p0_m.parity_epoch,
+        },
+    )
+    .unwrap();
+
+    let boot2 = spawn_with_options(vec![d0.clone(), d1.clone(), p0_spare, q0, nvme], opts).unwrap();
+    boot2.waiter.wait().unwrap();
+    assert_eq!(wait_rebuild_done(&boot2.handle).error, None);
+    // Fail BOTH data-0 AND parity-1 so only parity-0 remains to reconstruct data-0 region 0!
+    boot2.handle.fail("data-0".into()).unwrap();
+    boot2.handle.fail("parity-1".into()).unwrap();
+    let (r, bytes) = read_vdev(&boot2.handle, 0, 0, 8192);
+    assert_eq!(r, 8192);
+    assert_eq!(
+        bytes.unwrap(),
+        vec![0x99; 8192],
+        "crashed parity rebuild fence must recompute witness dirty region 0 onto spare p0"
+    );
+    stop_clean(boot2);
 }
 
 #[test]
 fn guest_read_absorbed_disk_failure_publishes_health_immediately_without_tick() {
     let fx = create_gpt_fixture("absorbed_fail_snap", "afsnap");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("afsnap");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
@@ -1337,10 +1795,8 @@ fn assert_flock_released(path: &Path, ctx: &str) {
 #[test]
 fn fail_then_immediate_reattach_holds_flock_from_open() {
     let fx = create_gpt_fixture("w36_reattach", "reattpool");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("reattpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
@@ -1352,69 +1808,67 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     assert_flock_held(&fx.d0, "healthy d0");
     assert_flock_held(&fx.p0, "healthy p0");
 
-    // 1. Fail data disk `d0`: its fd/flock releases immediately, external lock
+    // 1. Fail data disk `data-0`: its fd/flock releases immediately, external lock
     //    contention fails reattach at open time, and immediate reattach holds
     //    exclusive flock from open time.
-    boot.handle.fail("d0".into()).unwrap();
+    boot.handle.fail("data-0".into()).unwrap();
     assert_flock_released(&fx.d0, "failed d0");
 
     let ext_lock = FileDev::open_locked(&fx.d0).unwrap();
-    let busy_err = boot.handle.reattach("d0".into()).unwrap_err();
+    let busy_err = boot.handle.reattach("data-0".into()).unwrap_err();
     assert!(
         format!("{busy_err:#}").contains("locked by another running ferraid process"),
         "expected flock contention error at open time, got: {busy_err:#}"
     );
     drop(ext_lock);
 
-    boot.handle.reattach("d0".into()).unwrap();
+    boot.handle.reattach("data-0".into()).unwrap();
     assert_flock_held(&fx.d0, "reattaching d0 from open");
     let rep_d0 = wait_rebuild_done(&boot.handle);
     assert_eq!(rep_d0.error, None, "d0 reattach failed: {rep_d0:?}");
     assert_flock_held(&fx.d0, "reattached healthy d0");
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
 
-    // 2. Same lifecycle for parity disk `p0`.
-    boot.handle.fail("p0".into()).unwrap();
+    // 2. Same lifecycle for parity disk `parity-0`.
+    boot.handle.fail("parity-0".into()).unwrap();
     assert_flock_released(&fx.p0, "failed p0");
 
     let ext_lock = FileDev::open_locked(&fx.p0).unwrap();
-    let busy_err = boot.handle.reattach("p0".into()).unwrap_err();
+    let busy_err = boot.handle.reattach("parity-0".into()).unwrap_err();
     assert!(
         format!("{busy_err:#}").contains("locked by another running ferraid process"),
         "expected flock contention error on parity at open time, got: {busy_err:#}"
     );
     drop(ext_lock);
 
-    boot.handle.reattach("p0".into()).unwrap();
+    boot.handle.reattach("parity-0".into()).unwrap();
     assert_flock_held(&fx.p0, "reattaching p0 from open");
     let rep_p0 = wait_rebuild_done(&boot.handle);
     assert_eq!(rep_p0.error, None, "p0 reattach failed: {rep_p0:?}");
     assert_flock_held(&fx.p0, "reattached healthy p0");
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
 
-    // Verify rebuilt parity reconstructs d0 accurately.
-    boot.handle.fail("d0".into()).unwrap();
+    // Verify rebuilt parity reconstructs data-0 accurately.
+    boot.handle.fail("data-0".into()).unwrap();
     let (rc, got) = read_vdev(&boot.handle, 0, 0, 8192);
     assert_eq!(rc, 8192);
     assert_eq!(got.as_deref(), Some(&[0x4B; 8192][..]));
 
-    // 3. Stop with d0 Failed in config, then boot degraded with d0 present:
-    //    `fail_disk_for_recovery` retains d0 during boot recovery, then
+    // 3. Stop with data-0 Failed in config, then boot degraded with data-0 present:
+    //    `fail_disk_for_recovery` retains data-0 during boot recovery, then
     //    `release_failed_devices` drops its fd/flock upon recovery completion
-    //    so immediate `reattach("d0")` succeeds with flock held from open.
+    //    so immediate `reattach("data-0")` succeeds with flock held from open.
     stop_clean(boot);
-    let boot2 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            host_config_dir: Some(fx.pools_dir.clone()),
-            allow_degraded: true,
-            ..Default::default()
-        },
-    )
+    let boot2 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut opts = StartOptions::for_pool("reattpool");
+        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts.allow_degraded = true;
+        opts
+    })
     .unwrap();
     boot2.waiter.wait().unwrap();
     assert_flock_released(&fx.d0, "after boot recovery of present-Failed d0");
-    boot2.handle.reattach("d0".into()).unwrap();
+    boot2.handle.reattach("data-0".into()).unwrap();
     assert_flock_held(&fx.d0, "reattaching boot-failed d0 from open");
     let rep_boot_d0 = wait_rebuild_done(&boot2.handle);
     assert_eq!(
@@ -1429,14 +1883,12 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
 #[test]
 fn reattach_healthy_disk_fails_fast_with_not_failed() {
     let fx = create_gpt_fixture("w36_healthy_reattach", "healthypool");
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("healthypool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
-    for disk in ["d0", "p0"] {
+    for disk in ["data-0", "parity-0"] {
         let err = boot.handle.reattach(disk.into()).unwrap_err();
         assert!(
             format!("{err:#}").contains("not failed"),
@@ -1450,9 +1902,11 @@ fn reattach_healthy_disk_fails_fast_with_not_failed() {
     assert_eq!(st.state, ArrayState::Healthy);
     assert_eq!(
         st.metadata,
-        MetadataStatus::Gpt {
-            copies: 4,
-            intent_dir: None
+        MetadataStatus {
+            config_placement: ConfigPlacement::All,
+            disk_copies: 3,
+            host_config_paths: vec![fx.cfg_img.display().to_string()],
+            intent_dir: Some(fx.pools_dir.display().to_string()),
         }
     );
 
@@ -1462,14 +1916,12 @@ fn reattach_healthy_disk_fails_fast_with_not_failed() {
 #[test]
 fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
     let fx = create_gpt_fixture_sized("w36_cancel_reattach", "cancelpool", 128 << 20, 1 << 20);
-    let opts = StartOptions {
-        host_config_dir: Some(fx.pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut opts = StartOptions::for_pool("cancelpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
-    for (name, path) in [("d0", &fx.d0), ("p0", &fx.p0)] {
+    for (name, path) in [("data-0", &fx.d0), ("parity-0", &fx.p0)] {
         boot.handle.fail(name.into()).unwrap();
         assert_flock_released(path, &format!("failed {name}"));
 

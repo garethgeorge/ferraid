@@ -1,6 +1,6 @@
 //! Direct root offline pool and disk verbs: `pool create`, `pool import`,
 //! `pool rename` (offline only), `pool recover`, `disk add`, `disk remove`,
-//! `disk rename` (offline only), `disk wipe`, and `disk rebind`.
+//! `disk wipe`, and `disk rebind`.
 //!
 //! Every mutating verb runs a stateless anti-TOCTOU sequence via
 //! [`ferraid_datapath::disk::planner`]: probe -> render `ActionPlan` ->
@@ -12,22 +12,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use ferraid_core::meta::{Guid, MemberRole, MetadataMode};
+use ferraid_core::config_store::DecodedConfigPage;
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan, guid_short, role_str};
 use crate::cli_control::{print_json, write_json};
-use crate::render::metadata_mode_str;
+use crate::render::config_placement_str;
 use ferraid_control::admin::{pool_admin, pool_create};
 use ferraid_control::control::pool_service::{CliExitError, EXIT_OK};
-use ferraid_datapath::disk::discovery::locate_pool_devices;
-use ferraid_datapath::disk::host_config::{
-    host_pools_dir, matches_pool_selector, scan_host_configs,
-};
+use ferraid_datapath::disk::host_config::lookup_host_pool;
 use ferraid_datapath::disk::planner::{
     PlanVerifyError, derive_offline_plan, verify_stateless_plan,
 };
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
+use ferraid_datapath::disk::select::locate_pool_devices;
 
 /// Stateless offline `PreviewPlan -> confirm -> re-probe & compare
 /// fingerprint/seqno` guard.
@@ -39,13 +38,13 @@ fn plan_confirm_offline(
     action: &PlanAction,
     extra_paths: &[PathBuf],
     pool_query: Option<&str>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     confirm: &ConfirmFlags,
     args: PlanConfirmArgs,
 ) -> Result<bool> {
     let probe_hint = || -> (Option<Guid>, u64, u64) {
         match pool_query {
-            Some(q) => lookup_host_pool_hint(q, host_config_dir),
+            Some(q) => lookup_host_pool_hint(q, host_config_dirs),
             None => (None, 0, 0),
         }
     };
@@ -75,19 +74,12 @@ fn plan_confirm_offline(
     }
 }
 
-fn find_host_pool_env(
-    pool: &str,
-    host_config_dir: Option<&Path>,
-) -> Option<ferraid_core::config_store::ConfigEnvelope> {
-    let host_base = host_pools_dir(host_config_dir);
-    scan_host_configs(&host_base)
-        .into_iter()
-        .find(|(_, env)| matches_pool_selector(pool, &env.meta.array_name, &env.meta.array_guid))
-        .map(|(_, env)| env)
+fn find_host_pool_env(pool: &str, host_config_dirs: &[PathBuf]) -> Option<DecodedConfigPage> {
+    lookup_host_pool(pool, host_config_dirs).ok().flatten()
 }
 
-fn lookup_host_pool_hint(pool: &str, host_config_dir: Option<&Path>) -> (Option<Guid>, u64, u64) {
-    let Some(env) = find_host_pool_env(pool, host_config_dir) else {
+fn lookup_host_pool_hint(pool: &str, host_config_dirs: &[PathBuf]) -> (Option<Guid>, u64, u64) {
+    let Some(env) = find_host_pool_env(pool, host_config_dirs) else {
         return (None, 0, 0);
     };
     let pcover = env
@@ -95,7 +87,7 @@ fn lookup_host_pool_hint(pool: &str, host_config_dir: Option<&Path>) -> (Option<
         .members
         .iter()
         .filter(|m| m.role == MemberRole::Data)
-        .map(|m| m.effective_usable())
+        .map(|m| m.usable_bytes)
         .max()
         .unwrap_or(0);
     (Some(env.meta.array_guid), env.seqno, pcover)
@@ -105,18 +97,18 @@ fn locate_offline_members(
     pool: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     if !devices.is_empty() {
         return Ok(devices.to_vec());
     }
-    let host_match = find_host_pool_env(pool, host_config_dir);
+    let host_match = find_host_pool_env(pool, host_config_dirs);
     if let Some(ref env) = host_match
-        && env.meta.metadata_mode == MetadataMode::External
+        && env.meta.config_placement == ConfigPlacement::Host
     {
         return Ok(Vec::new());
     }
-    match locate_pool_devices(pool, devices, scan_dir) {
+    match locate_pool_devices(pool, devices, scan_dir.as_deref()) {
         Ok(paths) => Ok(paths),
         Err(_) if host_match.is_some() => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -139,10 +131,13 @@ pub fn cmd_pool_create(
         pool: pool.to_string(),
         data: data.iter().map(|p| p.display().to_string()).collect(),
         parity: parity.iter().map(|p| p.display().to_string()).collect(),
-        metadata_mode: opts.metadata_mode,
-        meta_dir: opts.meta_dir.as_ref().map(|p| p.display().to_string()),
-        config_backups: opts
-            .config_mirrors
+        config_placement: opts.config_placement,
+        intent_log_dir: opts
+            .intent_log_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        host_config_dirs: opts
+            .host_config_dirs
             .iter()
             .map(|p| p.display().to_string())
             .collect(),
@@ -159,7 +154,7 @@ pub fn cmd_pool_create(
         &PlanAction::PoolCreate(spec),
         &[],
         None,
-        opts.host_config_dir.as_deref(),
+        &opts.host_config_dirs,
         &confirm,
         plan_args,
     )? {
@@ -173,7 +168,7 @@ pub fn cmd_pool_create(
             "status": "ok",
             "pool": pool,
             "array_guid": report.array_guid.to_hex(),
-            "metadata_mode": metadata_mode_str(report.metadata_mode),
+            "config_placement": config_placement_str(report.config_placement),
             "parity_cover": report.parity_cover,
             "regions_to_sync": report.regions_to_sync,
             "warning": report.config_redundancy_warning,
@@ -182,17 +177,20 @@ pub fn cmd_pool_create(
     }
     println!("pool '{pool}' created:");
     println!("  array guid: {}", report.array_guid);
-    println!("  mode:       {}", metadata_mode_str(report.metadata_mode));
+    println!(
+        "  placement:  {}",
+        config_placement_str(report.config_placement)
+    );
     for d in &report.disks {
         let role = role_str(d.role);
         let meta_desc = if d.meta_bytes == 0 {
-            "0 bytes ferraid metadata (zero-touch)".to_string()
+            "0 bytes ferraid config metadata (zero-touch)".to_string()
         } else {
-            format!("{} reserved for metadata", d.meta_bytes)
+            format!("{} reserved for config partition", d.meta_bytes)
         };
         println!(
             "  {role} disk {} ({}): {} usable bytes, {meta_desc}\n    guid {}",
-            d.name,
+            d.label,
             d.path.display(),
             d.usable_bytes,
             d.guid
@@ -217,8 +215,7 @@ pub fn cmd_pool_import(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     trust_existing_parity: bool,
-    host_config_dir: Option<&Path>,
-    config_mirrors: &[PathBuf],
+    host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
@@ -228,8 +225,7 @@ pub fn cmd_pool_import(
         devices,
         scan_dir,
         trust_existing_parity,
-        host_config_dir,
-        config_mirrors,
+        host_config_dirs,
         run_dir,
         plan_args,
         &mut out,
@@ -242,8 +238,7 @@ fn cmd_pool_import_to<W: Write>(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     trust_existing_parity: bool,
-    host_config_dir: Option<&Path>,
-    config_mirrors: &[PathBuf],
+    host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
     out: &mut W,
@@ -257,36 +252,27 @@ fn cmd_pool_import_to<W: Write>(
         },
         devices,
         None,
-        host_config_dir,
+        host_config_dirs,
         &ConfirmFlags::default(),
         plan_args,
     )? {
         return Ok(EXIT_OK);
     }
 
-    let effective_devices: Vec<PathBuf> = if !devices.is_empty() {
-        devices.to_vec()
-    } else if let Some(dir) = scan_dir {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let Ok(entry) = entry else { continue };
-            found.push(entry.path());
-        }
-        found.sort();
-        found
-    } else {
-        Vec::new()
-    };
-
     let rep = pool_admin::import_pool(
         pool,
-        &effective_devices,
+        devices,
+        scan_dir.as_deref(),
         trust_existing_parity,
-        host_config_dir,
-        config_mirrors,
+        host_config_dirs,
         Some(&run_dir),
     )?;
     if plan_args.json {
+        let config_paths: Vec<String> = rep
+            .config_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         write_json(
             out,
             &serde_json::json!({
@@ -297,19 +283,22 @@ fn cmd_pool_import_to<W: Write>(
                 "was_foreign": rep.was_foreign,
                 "assumed_clean": rep.assumed_clean,
                 "epochs_bumped": rep.epochs_bumped,
+                "config_paths": config_paths,
             }),
         )?;
         return Ok(EXIT_OK);
     }
     writeln!(
         out,
-        "pool '{}' imported (guid {}, mode {}, config seqno {}):",
+        "pool '{}' imported (guid {}, placement {}, config seqno {}):",
         rep.array_name,
         guid_short(&rep.array_guid.to_hex()),
-        metadata_mode_str(rep.metadata_mode),
+        config_placement_str(rep.config_placement),
         rep.seqno
     )?;
-    writeln!(out, "  local config: {}", rep.config_path.display())?;
+    for path in &rep.config_paths {
+        writeln!(out, "  local config: {}", path.display())?;
+    }
     writeln!(
         out,
         "  locality:     {}",
@@ -346,7 +335,7 @@ pub fn cmd_pool_rename(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
@@ -358,15 +347,20 @@ pub fn cmd_pool_rename(
         },
         devices,
         Some(pool),
-        host_config_dir,
+        host_config_dirs,
         &ConfirmFlags::default(),
         plan_args,
     )? {
         return Ok(EXIT_OK);
     }
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
-    let rep =
-        pool_admin::rename_pool_offline(pool, new_name, &members, host_config_dir, Some(&run_dir))?;
+    let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
+    let rep = pool_admin::rename_pool_offline(
+        pool,
+        new_name,
+        &members,
+        host_config_dirs,
+        Some(&run_dir),
+    )?;
     if plan_args.json {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -395,7 +389,7 @@ pub fn cmd_pool_recover(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
@@ -406,15 +400,15 @@ pub fn cmd_pool_recover(
         },
         devices,
         Some(pool),
-        host_config_dir,
+        host_config_dirs,
         &ConfirmFlags::default(),
         plan_args,
     )? {
         return Ok(EXIT_OK);
     }
 
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
-    let rep = pool_admin::recover_pool_offline(pool, &members, host_config_dir, Some(&run_dir))?;
+    let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
+    let rep = pool_admin::recover_pool_offline(pool, &members, host_config_dirs, Some(&run_dir))?;
     if plan_args.json {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -459,14 +453,14 @@ pub fn cmd_disk_add(
         },
         &[],
         Some(pool),
-        opts.host_config_dir.as_deref(),
+        &opts.host_config_dirs,
         &confirm,
         plan_args,
     )? {
         return Ok(EXIT_OK);
     }
 
-    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
+    let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
     let mut eff_opts = opts.clone();
     if eff_opts.run_dir.is_none() {
         eff_opts.run_dir = Some(run_dir);
@@ -476,9 +470,9 @@ pub fn cmd_disk_add(
         let added: Vec<_> = report
             .added
             .iter()
-            .map(|(name, mguid, path)| {
+            .map(|(label, mguid, path)| {
                 serde_json::json!({
-                    "name": name,
+                    "label": label,
                     "guid": mguid.to_hex(),
                     "path": path.display().to_string(),
                 })
@@ -495,10 +489,10 @@ pub fn cmd_disk_add(
         return Ok(EXIT_OK);
     }
     println!("pool '{pool}' grown (config seqno {}):", report.seqno);
-    for (name, mguid, path) in &report.added {
+    for (label, mguid, path) in &report.added {
         println!(
             "  added data disk {} ({}): guid {}",
-            name,
+            label,
             path.display(),
             mguid
         );
@@ -542,14 +536,14 @@ pub fn cmd_disk_remove(
         },
         devices,
         Some(pool),
-        opts.host_config_dir.as_deref(),
+        &opts.host_config_dirs,
         &confirm,
         plan_args,
     )? {
         return Ok(EXIT_OK);
     }
 
-    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
+    let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
     let mut eff_opts = opts.clone();
     if eff_opts.run_dir.is_none() {
         eff_opts.run_dir = Some(run_dir);
@@ -561,8 +555,8 @@ pub fn cmd_disk_remove(
             "pool": pool,
             "config_seqno": report.seqno,
             "removed": {
-                "name": report.removed.name,
-                "guid": report.removed.guid.to_hex(),
+                "label": report.removed.label(),
+                "guid": report.removed.part_uuid.to_hex(),
                 "role": role_str(report.removed.role),
             },
             "wiped": wipe,
@@ -573,16 +567,16 @@ pub fn cmd_disk_remove(
     println!(
         "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
         role_str(report.removed.role),
-        report.removed.name,
-        guid_short(&report.removed.guid.to_hex()),
+        report.removed.label(),
+        guid_short(&report.removed.part_uuid.to_hex()),
         report.seqno
     );
     if wipe {
         println!("  ferraid metadata on removed member wiped");
-    } else if report.metadata_mode == MetadataMode::Gpt {
+    } else if report.removed.has_config {
         println!(
-            "NOTE: the removed disk still carries a stale ferraid anchor. Run `ferraid disk wipe` \
-             before reusing it elsewhere."
+            "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
+             Run `ferraid disk wipe` before reusing it elsewhere."
         );
     }
     if report.parity_resync {
@@ -594,66 +588,6 @@ pub fn cmd_disk_remove(
     Ok(EXIT_OK)
 }
 
-// ---- `ferraid disk rename` (offline only) ----------------------------------
-
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_disk_rename(
-    pool: &str,
-    disk: &str,
-    new_name: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
-    run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
-    plan_args: PlanConfirmArgs,
-) -> Result<u8> {
-    let run_dir = resolve_run_dir(run_dir);
-    if !plan_confirm_offline(
-        &PlanAction::DiskRename {
-            disk: disk.to_string(),
-            new_name: new_name.to_string(),
-        },
-        devices,
-        Some(pool),
-        host_config_dir,
-        &ConfirmFlags::default(),
-        plan_args,
-    )? {
-        return Ok(EXIT_OK);
-    }
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
-    let rep = pool_admin::rename_disk_offline(
-        pool,
-        disk,
-        new_name,
-        &members,
-        host_config_dir,
-        Some(&run_dir),
-    )?;
-    if plan_args.json {
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "mode": "offline",
-            "pool": rep.array_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "member_guid": rep.member_guid.to_hex(),
-            "old_name": rep.old_name,
-            "new_name": rep.new_name,
-            "config_seqno": rep.seqno,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!(
-        "pool '{}': renamed disk '{}' -> '{}' (guid {}, config seqno {})",
-        rep.array_name,
-        rep.old_name,
-        rep.new_name,
-        guid_short(&rep.member_guid.to_hex()),
-        rep.seqno
-    );
-    Ok(EXIT_OK)
-}
-
 // ---- `ferraid disk wipe` ---------------------------------------------------
 
 pub fn cmd_disk_wipe(
@@ -661,11 +595,11 @@ pub fn cmd_disk_wipe(
     confirm_pool: &str,
     force: bool,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, _, _) = lookup_host_pool_hint(confirm_pool, host_config_dir);
+    let (guid, _, _) = lookup_host_pool_hint(confirm_pool, host_config_dirs);
     // Match `derive_offline_plan`'s required confirmation token: if the pool is
     // registered locally, `confirm_pool` satisfies it via either name or GUID
     // without `--force`; for unregistered/foreign pools (`guid == None`),
@@ -684,7 +618,7 @@ pub fn cmd_disk_wipe(
         },
         &[],
         Some(confirm_pool),
-        host_config_dir,
+        host_config_dirs,
         &confirm,
         plan_args,
     )? {
@@ -692,7 +626,7 @@ pub fn cmd_disk_wipe(
     }
 
     let rep =
-        pool_admin::wipe_devices_for_pool(devices, confirm_pool, host_config_dir, Some(&run_dir))?;
+        pool_admin::wipe_devices_for_pool(devices, confirm_pool, host_config_dirs, Some(&run_dir))?;
     if plan_args.json {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -728,7 +662,7 @@ pub fn cmd_disk_rebind(
     member_devices: &[PathBuf],
     force: bool,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
 ) -> Result<u8> {
     let mut out = std::io::stdout();
@@ -739,7 +673,7 @@ pub fn cmd_disk_rebind(
         member_devices,
         force,
         run_dir,
-        host_config_dir,
+        host_config_dirs,
         plan_args,
         &mut out,
     )
@@ -753,7 +687,7 @@ fn cmd_disk_rebind_to<W: Write>(
     member_devices: &[PathBuf],
     force: bool,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
     out: &mut W,
 ) -> Result<u8> {
@@ -771,7 +705,7 @@ fn cmd_disk_rebind_to<W: Write>(
         },
         &[],
         Some(pool),
-        host_config_dir,
+        host_config_dirs,
         &confirm,
         plan_args,
     )? {
@@ -783,7 +717,7 @@ fn cmd_disk_rebind_to<W: Write>(
         pool,
         member_devices,
         &maps,
-        host_config_dir,
+        host_config_dirs,
         force,
         Some(&run_dir),
     )?;
@@ -791,9 +725,9 @@ fn cmd_disk_rebind_to<W: Write>(
         let rebound: Vec<_> = rep
             .rebound
             .iter()
-            .map(|(name, mguid, path)| {
+            .map(|(label, mguid, path)| {
                 serde_json::json!({
-                    "name": name,
+                    "label": label,
                     "guid": mguid.to_hex(),
                     "path": path.display().to_string(),
                 })
@@ -834,12 +768,14 @@ fn cmd_disk_rebind_to<W: Write>(
 mod tests {
     use super::*;
     use crate::render::RenderStyle;
-    use crate::test_support::{make_disk, make_mbr_disk, tempdir};
+    use crate::test_support::{make_disk, make_gpt_disk, tempdir};
+    use ferraid_datapath::disk::host_config::scan_host_configs;
+    use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use ferraid_proto::rpc::ConflictReason;
 
     #[test]
     fn offline_rename_plans_use_stateless_sha256_fingerprint_and_seqno() {
-        let guid = Some(Guid([0x9a; 32]));
+        let guid = Some(Guid([0x9a; 16]));
 
         let p_act = PlanAction::PoolRename {
             pool: "tank".into(),
@@ -873,42 +809,12 @@ mod tests {
             Err(PlanVerifyError::Stale(ConflictReason::StalePlan { .. }))
         ));
 
-        let d_act = PlanAction::DiskRename {
-            disk: "d0".into(),
-            new_name: "media0".into(),
-        };
-        let d_plan = derive_offline_plan(&d_act, &[], 8, guid, 0).unwrap().plan;
-        assert_eq!(d_plan.config_seqno, 8);
-        assert_eq!(d_plan.target_fingerprint.len(), 64);
-        assert!(
-            verify_stateless_plan(
-                &d_plan,
-                &d_plan.target_fingerprint,
-                8,
-                &ConfirmFlags::default(),
-            )
-            .is_ok()
-        );
-
         // Invalid names still fail fast before planning.
         assert!(
             derive_offline_plan(
                 &PlanAction::PoolRename {
                     pool: "tank".into(),
                     new_name: "../bad".into(),
-                },
-                &[],
-                7,
-                guid,
-                0,
-            )
-            .is_err()
-        );
-        assert!(
-            derive_offline_plan(
-                &PlanAction::DiskRename {
-                    disk: "d0".into(),
-                    new_name: "bad/name".into(),
                 },
                 &[],
                 7,
@@ -934,8 +840,8 @@ mod tests {
 
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
-        make_mbr_disk(&d0, 8 << 20, 0x3300_0001);
-        make_mbr_disk(&p0, 8 << 20, 0x3300_0002);
+        make_disk(&d0, 8 << 20);
+        make_disk(&p0, 8 << 20);
 
         let report = pool_create::format_pool_with_options(
             "livepool",
@@ -944,9 +850,9 @@ mod tests {
             4096,
             65536,
             &pool_create::CreateOptions {
-                metadata_mode: MetadataMode::External,
-                host_config_dir: Some(host_dir.clone()),
-                meta_dir: Some(dir.path().join("intent")),
+                config_placement: ConfigPlacement::Host,
+                host_config_dirs: vec![host_dir.clone()],
+                intent_log_dir: Some(dir.path().join("intent")),
                 ..Default::default()
             },
         )
@@ -973,7 +879,7 @@ mod tests {
             &[],
             None,
             Some(&run_dir),
-            Some(&host_dir),
+            std::slice::from_ref(&host_dir),
             PlanConfirmArgs {
                 dry_run: false,
                 yes: true,
@@ -987,28 +893,6 @@ mod tests {
             ferraid_control::control::pool_service::EXIT_CONFLICT
         );
         assert!(format!("{err:#}").contains("already locked"));
-
-        let disk_err = cmd_disk_rename(
-            "livepool",
-            "d0",
-            "media0",
-            &[],
-            None,
-            Some(&run_dir),
-            Some(&host_dir),
-            PlanConfirmArgs {
-                dry_run: false,
-                yes: true,
-                json: false,
-                style: RenderStyle::PLAIN,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            ferraid_control::control::pool_service::classify_error_exit(&disk_err).0,
-            ferraid_control::control::pool_service::EXIT_CONFLICT
-        );
-        assert!(format!("{disk_err:#}").contains("already locked"));
 
         drop(lock_guard);
     }
@@ -1036,9 +920,9 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
         let create_opts = pool_create::CreateOptions {
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             data_init: pool_create::DataInitMode::Fresh,
-            host_config_dir: Some(host_dir.clone()),
+            host_config_dirs: vec![host_dir.clone()],
             ..Default::default()
         };
 
@@ -1064,21 +948,7 @@ mod tests {
                 &devs_3,
                 None,
                 Some(&run_dir),
-                Some(&host_dir),
-                json_yes,
-            )
-            .unwrap(),
-            EXIT_OK
-        );
-        assert_eq!(
-            cmd_disk_rename(
-                "beta",
-                "d0",
-                "data0",
-                &devs_3,
-                None,
-                Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 json_yes,
             )
             .unwrap(),
@@ -1090,7 +960,7 @@ mod tests {
                 &devs_3,
                 None,
                 Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 json_yes,
             )
             .unwrap(),
@@ -1104,7 +974,7 @@ mod tests {
                 None,
                 Some(&run_dir),
                 &pool_admin::AddOptions {
-                    host_config_dir: Some(host_dir.clone()),
+                    host_config_dirs: vec![host_dir.clone()],
                     ..Default::default()
                 },
                 json_yes,
@@ -1117,14 +987,14 @@ mod tests {
         assert_eq!(
             cmd_disk_remove(
                 "beta",
-                "p1",
+                "parity-1",
                 &devs_4,
                 None,
                 false,
                 false,
                 Some(&run_dir),
                 &pool_admin::RemoveOptions {
-                    host_config_dir: Some(host_dir.clone()),
+                    host_config_dirs: vec![host_dir.clone()],
                     ..Default::default()
                 },
                 json_yes,
@@ -1138,7 +1008,7 @@ mod tests {
                 "beta",
                 false,
                 Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 json_yes,
             )
             .unwrap(),
@@ -1168,9 +1038,9 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: pool_create::DataInitMode::Fresh,
-                host_config_dir: Some(orig_host),
+                host_config_dirs: vec![orig_host],
                 ..Default::default()
             },
         )
@@ -1197,7 +1067,7 @@ mod tests {
                 guid_prefix,
                 false,
                 Some(&run_dir),
-                Some(&empty_host),
+                std::slice::from_ref(&empty_host),
                 dry_args,
             )
             .unwrap(),
@@ -1210,7 +1080,7 @@ mod tests {
             guid_prefix,
             false,
             Some(&run_dir),
-            Some(&empty_host),
+            std::slice::from_ref(&empty_host),
             exec_args,
         )
         .unwrap_err();
@@ -1226,7 +1096,7 @@ mod tests {
                 guid_prefix,
                 true,
                 Some(&run_dir),
-                Some(&empty_host),
+                std::slice::from_ref(&empty_host),
                 exec_args,
             )
             .unwrap(),
@@ -1255,7 +1125,7 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
 
-        // 1. `--dry-run` exits 0 without importing into `host_config_dir`, then
+        // 1. `--dry-run` exits 0 without importing into `host_config_dirs`, then
         //    human `--yes` imports the foreign pool and bumps parity epoch 0 -> 1.
         {
             let dir = tempdir();
@@ -1277,9 +1147,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    metadata_mode: MetadataMode::Gpt,
+                    config_placement: ConfigPlacement::All,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dir: Some(orig_host),
+                    host_config_dirs: vec![orig_host],
                     ..Default::default()
                 },
             )
@@ -1292,8 +1162,7 @@ mod tests {
                     &devs,
                     None,
                     false,
-                    Some(&local_host),
-                    &[],
+                    std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     dry_args,
                 )
@@ -1312,8 +1181,7 @@ mod tests {
                     &devs,
                     None,
                     false,
-                    Some(&local_host),
-                    &[],
+                    std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     human_yes,
                     &mut out,
@@ -1364,9 +1232,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    metadata_mode: MetadataMode::Gpt,
+                    config_placement: ConfigPlacement::All,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dir: Some(orig_host),
+                    host_config_dirs: vec![orig_host],
                     ..Default::default()
                 },
             )
@@ -1379,8 +1247,7 @@ mod tests {
                     &[d0, p0],
                     None,
                     true,
-                    Some(&local_host),
-                    &[],
+                    std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     json_yes,
                     &mut out,
@@ -1434,9 +1301,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    metadata_mode: MetadataMode::Gpt,
+                    config_placement: ConfigPlacement::All,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dir: Some(orig_host),
+                    host_config_dirs: vec![orig_host],
                     ..Default::default()
                 },
             )
@@ -1448,8 +1315,7 @@ mod tests {
                     &[],
                     Some(scan_dir),
                     false,
-                    Some(&local_host),
-                    &[],
+                    std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     human_yes,
                 )
@@ -1476,9 +1342,19 @@ mod tests {
         let p0 = dir.path().join("p0.img");
         let d0_new = dir.path().join("d0_new.img");
         let d0_new2 = dir.path().join("d0_new2.img");
-        for (idx, p) in [&d0, &p0, &d0_new, &d0_new2].iter().enumerate() {
-            make_mbr_disk(p, 2 << 20, 0x4400_0001 + idx as u32);
-        }
+        make_gpt_disk(&d0, 8 << 20, "d0");
+        make_disk(&p0, 8 << 20);
+        make_gpt_disk(&d0_new, 8 << 20, "d0_new");
+        make_gpt_disk(&d0_new2, 8 << 20, "d0_new2");
+        let d0_orig_p1 = find_member_gpt_layout(&d0).unwrap().unwrap().p1_part_uuid;
+        let d0_new_p1 = find_member_gpt_layout(&d0_new)
+            .unwrap()
+            .unwrap()
+            .p1_part_uuid;
+        let d0_new2_p1 = find_member_gpt_layout(&d0_new2)
+            .unwrap()
+            .unwrap()
+            .p1_part_uuid;
 
         let created = pool_create::format_pool_with_options(
             "extrebind",
@@ -1487,14 +1363,15 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                metadata_mode: MetadataMode::External,
-                data_init: pool_create::DataInitMode::Fresh,
-                host_config_dir: Some(host_dir.clone()),
+                config_placement: ConfigPlacement::Host,
+                data_init: pool_create::DataInitMode::Adopt,
+                host_config_dirs: vec![host_dir.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
         let d0_guid = created.disks[0].guid;
+        assert_eq!(d0_guid, d0_orig_p1);
 
         let initial_cfgs = scan_host_configs(&host_dir);
         assert_eq!(initial_cfgs.len(), 1);
@@ -1526,12 +1403,12 @@ mod tests {
         assert_eq!(
             cmd_disk_rebind(
                 "extrebind",
-                "d0",
+                "data-0",
                 &d0_new,
                 &[],
                 false,
                 Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 dry_args,
             )
             .unwrap(),
@@ -1540,17 +1417,8 @@ mod tests {
         let after_dry = scan_host_configs(&host_dir);
         assert_eq!(after_dry[0].1.seqno, 1);
         assert_eq!(
-            after_dry[0]
-                .1
-                .meta
-                .member(d0_guid)
-                .unwrap()
-                .identity
-                .as_ref()
-                .unwrap()
-                .part_uuid
-                .as_deref(),
-            Some("44000001-01")
+            after_dry[0].1.meta.member(d0_guid).unwrap().part_uuid,
+            d0_orig_p1
         );
 
         // 2. Human `--yes` increments seqno and binds the new backing disk.
@@ -1558,12 +1426,12 @@ mod tests {
         assert_eq!(
             cmd_disk_rebind_to(
                 "extrebind",
-                "d0",
+                "data-0",
                 &d0_new,
                 &[],
                 false,
                 Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 human_yes,
                 &mut out,
             )
@@ -1579,20 +1447,14 @@ mod tests {
 
         let after_human = scan_host_configs(&host_dir);
         assert_eq!(after_human[0].1.seqno, 2);
-        let rebound_id = after_human[0]
-            .1
-            .meta
-            .member(d0_guid)
-            .unwrap()
-            .identity
-            .as_ref()
-            .unwrap();
-        assert_eq!(rebound_id.part_uuid.as_deref(), Some("44000003-01"));
-        assert_eq!(rebound_id.disk_guid.as_deref(), Some("44000003"));
-        let lp =
-            pool_admin::open_pool_in("extrebind", &[d0_new.clone(), p0.clone()], Some(&host_dir))
-                .unwrap();
-        assert_eq!(lp.disks.get(&d0_guid).unwrap().path, new_canon);
+        assert!(after_human[0].1.meta.member(d0_new_p1).is_some());
+        let lp = pool_admin::open_pool_in(
+            "extrebind",
+            &[d0_new.clone(), p0.clone()],
+            std::slice::from_ref(&host_dir),
+        )
+        .unwrap();
+        assert_eq!(lp.disks.get(&d0_new_p1).unwrap().path, new_canon);
         drop(lp);
 
         // 3. `--json --yes` after moving again increments seqno to 3 and
@@ -1601,12 +1463,12 @@ mod tests {
         assert_eq!(
             cmd_disk_rebind_to(
                 "extrebind",
-                "d0",
+                "data-0",
                 &d0_new2,
                 &[],
                 false,
                 Some(&run_dir),
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 json_yes,
                 &mut json_out,
             )
@@ -1618,13 +1480,15 @@ mod tests {
         assert_eq!(v["pool"], "extrebind");
         assert_eq!(v["array_guid"], created.array_guid.to_hex());
         assert_eq!(v["config_seqno"], 3);
-        assert_eq!(v["rebound"][0]["name"], "d0");
-        assert_eq!(v["rebound"][0]["guid"], d0_guid.to_hex());
+        assert_eq!(v["rebound"][0]["label"], "data-0");
+        assert_eq!(v["rebound"][0]["guid"], d0_new2_p1.to_hex());
         assert_eq!(v["rebound"][0]["path"], d0_new2.display().to_string());
 
         let after_json = scan_host_configs(&host_dir);
         assert_eq!(after_json[0].1.seqno, 3);
-        let lp2 = pool_admin::open_pool_in("extrebind", &[d0_new2, p0], Some(&host_dir)).unwrap();
-        assert_eq!(lp2.disks.get(&d0_guid).unwrap().path, new2_canon);
+        let lp2 =
+            pool_admin::open_pool_in("extrebind", &[d0_new2, p0], std::slice::from_ref(&host_dir))
+                .unwrap();
+        assert_eq!(lp2.disks.get(&d0_new2_p1).unwrap().path, new2_canon);
     }
 }

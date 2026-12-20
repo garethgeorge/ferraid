@@ -10,7 +10,7 @@
 //! which expands to `sudo -E cargo test -p ferraid-test -- --ignored array`.
 //!
 //! The tests drive the in-process array API ([`ArrayRig`] → `start_array`)
-//! except [`array_unclean_restart_recovers`], which spawns the real `ferraidd`
+//! except [`array_unclean_restart_recovers`], which spawns the real `ferraid`
 //! daemon binary so it can be `kill -9`ed for an honest crash-recovery test.
 //!
 //! Cleanup discipline: in-process arrays tear their ublk devices down via
@@ -32,11 +32,15 @@ use ferraid_control::control::ipc;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberRole, MemberState};
-use ferraid_datapath::ublk::array_target::ArrayHandle;
+use ferraid_datapath::disk::host_config::effective_intent_dir;
+use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
+use ferraid_test::harness::{
+    cleanup_quiesced_in_run_dir, wait_devices_gone, wait_for_ping, wait_rebuild_done,
+};
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Format XFS on `dev`, mount it, run the randomized workload, then unmount.
@@ -222,7 +226,7 @@ fn array_eject_readable() {
     guard.unmount().expect("unmount loop");
 }
 
-/// End-to-end real crash recovery: spawn the `ferraidd` daemon binary, write +
+/// End-to-end real crash recovery: spawn the `ferraid` daemon binary, write +
 /// sync a durable marker straight to a vdev block device, assert a live
 /// `Status` RPC (2 healthy vdevs — the M6 IPC surface), then `kill -9` the
 /// daemon. Re-assemble the array in-process and require a non-clean boot with
@@ -339,7 +343,7 @@ fn array_unclean_restart_recovers() {
 /// effect: (a) the request errors cleanly, (b) the daemon stays live and the
 /// array untouched, and (c) the spare file is never written (no stamped
 /// anchor) and a restart's assembly sees no phantom replacement (no dangling
-/// `ReplacementMeta` row).
+/// `rebuild.state`).
 #[test]
 #[ignore]
 fn array_replace_healthy_member_rejected() {
@@ -350,7 +354,7 @@ fn array_replace_healthy_member_rejected() {
     {
         let handle = rig.start().expect("start #1");
         let err = handle
-            .replace("d1", &spare)
+            .replace("data-1", &spare)
             .expect_err("replace of a healthy member must be rejected");
         assert!(
             format!("{err:#}").contains("not failed"),
@@ -381,13 +385,16 @@ fn array_replace_healthy_member_rejected() {
     assert_file_all_zero(&spare);
 
     // (c) No phantom replacement survives to the next assembly.
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    assert!(
+        read_rebuild_state(&rstate_path)
+            .expect("read rebuild.state")
+            .is_none(),
+        "a rejected replace must leave no rebuild.state"
+    );
     let handle = rig.start().expect("restart after rejected replace");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
-    assert!(
-        handle.meta.replacements.is_empty(),
-        "a rejected replace must leave no ReplacementMeta rows, got {:?}",
-        handle.meta.replacements
-    );
     handle.stop().expect("clean stop #2");
 }
 
@@ -396,7 +403,7 @@ fn array_replace_healthy_member_rejected() {
 /// touching the second spare — and the accepted replace must be visible as
 /// rebuild progress from the instant its acceptance reply arrives. The
 /// completed rebuild records a success outcome, and a restart onto the new
-/// member set sees no dangling ReplacementMeta.
+/// member set sees no dangling rebuild checkpoint.
 #[test]
 #[ignore]
 fn array_replace_while_rebuilding_rejected() {
@@ -422,9 +429,9 @@ fn array_replace_while_rebuilding_rejected() {
     };
 
     let handle = rig.start().expect("start");
-    handle.fail("d1").expect("fail d1");
+    handle.fail("data-1").expect("fail d1");
     handle
-        .replace("d1", &spare1)
+        .replace("data-1", &spare1)
         .expect("first replace accepted");
 
     // The BackgroundJob protocol: "started" progress is published BEFORE the
@@ -438,7 +445,7 @@ fn array_replace_while_rebuilding_rejected() {
 
     // Second concurrent replace: rejected by the at-most-one guard.
     let err = handle
-        .replace("d1", &spare2)
+        .replace("data-1", &spare2)
         .expect_err("second concurrent replace must be rejected");
     assert!(
         format!("{err:#}").contains("already running"),
@@ -463,7 +470,13 @@ fn array_replace_while_rebuilding_rejected() {
 
     // Restart onto the post-replace member set (d0, spare1, p0): a completed
     // replacement — even one preceded by a rejected attempt — leaves no
-    // ReplacementMeta row behind.
+    // rebuild.state behind.
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    assert!(
+        !rstate_path.exists(),
+        "no rebuild.state may survive a completed replace"
+    );
     let devices = vec![
         rig.data_paths[0].clone(),
         spare1.clone(),
@@ -473,9 +486,13 @@ fn array_replace_while_rebuilding_rejected() {
         .start_with_devices(&devices)
         .expect("restart onto the rebuilt spare");
     assert!(
-        handle.meta.replacements.is_empty(),
-        "no ReplacementMeta rows may survive a completed replace, got {:?}",
-        handle.meta.replacements
+        handle
+            .meta
+            .members
+            .iter()
+            .all(|m| m.state == MemberState::Ok),
+        "all members must assemble Ok after replace, got {:?}",
+        handle.meta.members
     );
     handle.stop().expect("clean stop #2");
 }
@@ -484,7 +501,7 @@ fn array_replace_while_rebuilding_rejected() {
 /// recorded device, no explicit spare. Under the hood it is a self-replace,
 /// so it must inherit the whole replace contract: acceptance visible as
 /// rebuild progress, a recorded success outcome, all-healthy at the end, and
-/// no dangling `ReplacementMeta` (or failed state) after a restart.
+/// no dangling `rebuild.state` (or failed state) after a restart.
 #[test]
 #[ignore]
 fn array_reattach_failed_member() {
@@ -493,8 +510,8 @@ fn array_reattach_failed_member() {
     let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     {
         let handle = rig.start().expect("start");
-        handle.fail("d1").expect("fail d1");
-        handle.reattach("d1").expect("reattach accepted");
+        handle.fail("data-1").expect("fail d1");
+        handle.reattach("data-1").expect("reattach accepted");
 
         // Same BackgroundJob contract as replace: the acceptance reply may
         // not arrive before the rebuild op is visible in status.
@@ -530,14 +547,15 @@ fn array_reattach_failed_member() {
     }
 
     // Restart on the SAME device list: the reattached member (fresh GUID,
-    // same path) assembles Ok, with no ReplacementMeta row left behind.
+    // same path) assembles Ok, with no rebuild.state left behind.
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    assert!(
+        !rstate_path.exists(),
+        "no rebuild.state may survive a completed reattach"
+    );
     let handle = rig.start().expect("restart after reattach");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
-    assert!(
-        handle.meta.replacements.is_empty(),
-        "no ReplacementMeta rows may survive a completed reattach, got {:?}",
-        handle.meta.replacements
-    );
     assert!(
         handle
             .meta
@@ -560,7 +578,7 @@ fn array_reattach_healthy_member_rejected() {
     let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let handle = rig.start().expect("start");
     let err = handle
-        .reattach("d1")
+        .reattach("data-1")
         .expect_err("reattach of a healthy member must be rejected");
     assert!(
         format!("{err:#}").contains("not failed"),
@@ -600,20 +618,20 @@ fn array_replace_foreign_anchor_rejected() {
 
     {
         let handle = rig_a.start().expect("start pool A");
-        handle.fail("d1").expect("fail d1 in pool A");
-        // Same size as A's d1, so health + geometry pre-validation both pass
-        // and the request reaches the anchor guard rather than a size error.
+        handle.fail("data-1").expect("fail d1 in pool A");
+        // Same size as A's data-1, so health + geometry pre-validation both pass
+        // and the request reaches the foreign-metadata guard rather than a size error.
         let err = handle
-            .replace("d1", &foreign)
+            .replace("data-1", &foreign)
             .expect_err("replace with a foreign pool's member must be rejected");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("contains an existing Ferraid member anchor"),
-            "refusal must name the foreign anchor: {msg}"
+            msg.contains("contains existing Ferraid member metadata"),
+            "refusal must name the foreign metadata: {msg}"
         );
         assert!(
-            msg.contains(&rig_b.array_guid.to_hex()[..12]),
-            "refusal must name the foreign pool's array GUID prefix: {msg}"
+            msg.contains(&rig_b.array_guid.to_string()),
+            "refusal must name the foreign pool's array GUID: {msg}"
         );
         assert!(
             msg.contains("refusing replacement target"),
@@ -649,12 +667,12 @@ fn array_replace_foreign_anchor_rejected() {
 }
 
 // ===========================================================================
-// Group 1 (#6): kill -9 mid-rebuild → ReplacementMeta crash-visibility.
+// Group 1 (#6): kill -9 mid-rebuild → off-array rebuild.state crash-visibility.
 //
-// These drive the most choreographed crash-safety path the daemon has: a
-// replacement whose `ReplacementMeta` row is committed to the mirrored config
-// BEFORE the core swap, so a daemon that dies mid-rebuild leaves the half-done
-// replacement discoverable at the next assembly. They spawn the
+// These drive the crash-safety path for rebuild checkpoints: starting a
+// rebuild writes `<intent_dir>/<pool_id>/rebuild.state` (`clean_pause = false`),
+// so a daemon that dies mid-rebuild leaves the interrupted rebuild
+// checkpoint discoverable next to the failed member. They spawn the
 // REAL `ferraid` binary (so it can be `kill -9`ed) and then re-assemble
 // in-process.
 // ===========================================================================
@@ -773,11 +791,11 @@ const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
 /// 1. Real daemon: durable marker through vdev0, `fail p0` (recoverable
 ///    parity), `replace p0` onto a spare, poll until the parity rebuild is
 ///    observed in flight, `kill -9`.
-/// 2. In-process re-assembly with the ORIGINAL device list: the crashed
-///    replacement is visible (`meta.replacements` carries the row), p0 is
-///    still Failed, and discovery's in-flight-replacement warning fires.
+/// 2. Off-array `rebuild.state` records the interrupted parity rebuild
+///    (`clean_pause == false`); in-process re-assembly with the ORIGINAL device
+///    list sees `p0` still Failed.
 /// 3. Re-run `replace` with a FRESH spare → rebuild completes → scrub clean →
-///    the marker survived → a restart shows `meta.replacements` empty.
+///    the marker survived → `rebuild.state` is removed and restart is Ok.
 ///
 /// d1 is 256 MiB so the parity cover (and thus the parity rebuild) is wide
 /// enough that the poll reliably catches it mid-flight.
@@ -813,14 +831,19 @@ fn array_kill9_mid_parity_rebuild_recovers() {
             .expect("write marker through vdev0");
 
         // Fail p0 (parity — the recoverable flavor: the array keeps serving),
-        // then replace it. The Replace RPC returns on ACCEPTANCE (the
-        // ReplacementMeta row is already durably committed), the rebuild runs
-        // in the background.
-        admin_plan_exec(sock, PlanAction::DiskFail { disk: "p0".into() }).expect("fail p0");
+        // then replace it. The Replace RPC returns on ACCEPTANCE (`rebuild.state`
+        // is already persisted off-array), while the rebuild runs in the background.
+        admin_plan_exec(
+            sock,
+            PlanAction::DiskFail {
+                disk: "parity-0".into(),
+            },
+        )
+        .expect("fail p0");
         admin_plan_exec(
             sock,
             PlanAction::DiskReplace {
-                disk: "p0".into(),
+                disk: "parity-0".into(),
                 new_dev: spare1.to_string_lossy().into_owned(),
             },
         )
@@ -850,29 +873,28 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     };
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
 
-    // ---- Phase 2: in-process re-assembly sees the in-flight replacement ----
+    // ---- Phase 2: off-array rebuild.state + in-process re-assembly ----
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let crashed_rs = read_rebuild_state(&rstate_path)
+        .expect("read rebuild.state after kill -9")
+        .expect("crash-visibility contract: rebuild.state must exist after kill -9 mid-rebuild");
+    assert_eq!(
+        crashed_rs.member_role,
+        MemberRole::Parity,
+        "the surviving rebuild.state must record the parity leg: {crashed_rs:?}"
+    );
+    assert!(
+        !crashed_rs.clean_pause,
+        "unclean kill -9 must leave clean_pause=false: {crashed_rs:?}"
+    );
     let handle = rig.start().expect("in-process restart after crash");
-    assert!(
-        !handle.meta.replacements.is_empty(),
-        "crash-visibility contract: a replacement in flight at kill time must \
-         survive in the config, got {:?}",
-        handle.meta.replacements
-    );
-    assert!(
-        handle
-            .meta
-            .replacements
-            .iter()
-            .any(|r| r.role == MemberRole::Parity),
-        "the surviving replacement row must be the parity leg: {:?}",
-        handle.meta.replacements
-    );
     let p0 = handle
         .meta
         .members
         .iter()
-        .find(|m| m.name == "p0")
-        .expect("p0 in config");
+        .find(|m| m.label() == "parity-0")
+        .expect("parity-0 in config");
     assert_eq!(
         p0.state,
         MemberState::Failed,
@@ -893,7 +915,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     // ---- Phase 3: re-run replace with a FRESH spare, to completion ---------
     let spare2 = spare_like(&rig.parity_paths[0], "spare_p0_b.img").expect("parity spare #2");
     handle
-        .replace("p0", &spare2)
+        .replace("parity-0", &spare2)
         .expect("re-run replace accepted");
     let summary = handle.wait_rebuild().expect("re-run rebuild completes");
     assert!(
@@ -922,7 +944,11 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     handle.stop().expect("clean stop after re-replace");
 
     // A restart onto the post-replace member set (d0, d1, spare2) shows the
-    // replacement fully retired: no ReplacementMeta rows remain.
+    // replacement fully retired: no rebuild.state remains.
+    assert!(
+        !rstate_path.exists(),
+        "a completed replace must remove rebuild.state"
+    );
     let devices = vec![
         rig.data_paths[0].clone(),
         rig.data_paths[1].clone(),
@@ -931,11 +957,6 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let handle = rig
         .start_with_devices(&devices)
         .expect("restart onto the rebuilt parity");
-    assert!(
-        handle.meta.replacements.is_empty(),
-        "a completed replace must leave no ReplacementMeta rows, got {:?}",
-        handle.meta.replacements
-    );
     assert!(
         handle
             .meta
@@ -955,7 +976,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 /// `replace d1`, `kill -9` mid-rebuild. Then a restart with the ORIGINAL
 /// devices FAILS: the completing commit never ran, so d1 is still a Failed
 /// data member and discovery refuses to assemble ("replace the failed data
-/// disk before starting"). The crashed `ReplacementMeta` row is still on disk
+/// disk before starting"). The crashed `rebuild.state` checkpoint is still on disk
 /// (an offline scan sees it), so the operator CAN re-run replace after a
 /// start — but they cannot start with the original devices first. The other
 /// escape (offline `remove` of the failed data member, which changes N and
@@ -987,11 +1008,17 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
 
-        admin_plan_exec(sock, PlanAction::DiskFail { disk: "d1".into() }).expect("fail d1");
+        admin_plan_exec(
+            sock,
+            PlanAction::DiskFail {
+                disk: "data-1".into(),
+            },
+        )
+        .expect("fail d1");
         admin_plan_exec(
             sock,
             PlanAction::DiskReplace {
-                disk: "d1".into(),
+                disk: "data-1".into(),
                 new_dev: spare.to_string_lossy().into_owned(),
             },
         )
@@ -1019,25 +1046,28 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     };
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
 
-    // Crash-visibility contract: the interrupted replacement row is durably on
-    // disk. The `rig.start()` below cannot return a handle (it bails on the
-    // failed data member), so read the merged config offline. `open_pool` does
-    // the same highest-seqno mirror merge discovery does — a plain per-disk
-    // scan is unreliable here, since d1 was dropped from the config fan-out
-    // before the fail/replace commits and still holds a stale doc.
+    // Crash-visibility contract: the interrupted rebuild.state checkpoint is
+    // durably on disk, and the mirrored config shows d1 Failed.
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let crashed_rs = read_rebuild_state(&rstate_path)
+        .expect("read rebuild.state after kill -9")
+        .expect("the interrupted DATA rebuild must be recorded in rebuild.state");
+    assert_eq!(crashed_rs.member_role, MemberRole::Data);
+    assert!(!crashed_rs.clean_pause);
     let lp = ferraid_control::admin::pool_admin::open_pool_in(
         "rig",
         &rig.device_paths(),
-        Some(&rig.host_config_dir),
+        std::slice::from_ref(&rig.host_config_dir),
     )
     .expect("offline open of the crashed pool");
     assert!(
         lp.meta
-            .replacements
+            .members
             .iter()
-            .any(|r| r.role == MemberRole::Data),
-        "the interrupted DATA replacement must be recorded on disk: {:?}",
-        lp.meta.replacements
+            .any(|m| m.label() == "data-1" && m.state == MemberState::Failed),
+        "data-1 must remain Failed in config: {:?}",
+        lp.meta.members
     );
     // Release `LocatedPool._locks` exclusive member `flock`s before `rig.start()`
     // re-opens the same devices.
@@ -1085,8 +1115,8 @@ fn array_missing_ok_member_rejected() {
         .expect_err("assembly without an ok member must be refused");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("missing") && msg.contains("d1"),
-        "the refusal must name the missing member d1, got: {msg}"
+        msg.contains("missing") && msg.contains("data-1"),
+        "the refusal must name the missing member data-1, got: {msg}"
     );
 
     // The full device set still assembles cleanly.
@@ -1098,14 +1128,13 @@ fn array_missing_ok_member_rejected() {
 const G2_MARK_OFF: u64 = 4 * 1024 * 1024; // 4 MiB (granule-aligned, region 0)
 const G2_MARK_LEN: usize = 128 * 1024; // 128 KiB (2 granules)
 
-/// Group 2(b): a missing FAILED parity member is served by an inert stand-in
-/// (`discovery::make_standin` — otherwise zero runtime coverage; its sole
-/// caller is discovery).
+/// Group 2(b): a missing FAILED parity member is represented as `dev: None`
+/// (no sparse stand-in file).
 ///
 /// Two parity members (d0, d1, p0, p1). Fail p1, clean stop, then re-assemble
-/// WITHOUT p1's path: discovery attaches a sparse stand-in for the missing
-/// failed parity slot and the coordinator fails that member before recovery.
-/// With the stand-in in place:
+/// WITHOUT p1's path: assembly keeps the missing failed parity slot absent
+/// (`dev: None`) and the coordinator fails that member before recovery.
+/// With the absent slot in place:
 ///   - status shows p1 failed with an empty dev path,
 ///   - a guest write still acks (a marker written through a vdev),
 ///   - reads verify (scrub is skipped — it requires an all-healthy array),
@@ -1123,7 +1152,7 @@ fn array_missing_failed_parity_standin() {
     // ---- Phase 1: fail p1, clean stop --------------------------------------
     {
         let handle = rig.start().expect("start #1");
-        handle.fail("p1").expect("fail p1");
+        handle.fail("parity-1").expect("fail parity-1");
         handle.stop().expect("clean stop #1");
     }
 
@@ -1144,8 +1173,8 @@ fn array_missing_failed_parity_standin() {
         let p1 = snap
             .members
             .iter()
-            .find(|m| m.name == "p1")
-            .expect("p1 in config");
+            .find(|m| m.label() == "parity-1")
+            .expect("parity-1 in config");
         assert_eq!(p1.state, MemberState::Failed, "p1 must be Failed");
         assert!(
             p1.dev_path.is_empty(),
@@ -1176,8 +1205,8 @@ fn array_missing_failed_parity_standin() {
         // ---- Phase 3: replace the ABSENT p1 onto a fresh device ------------
         let spare = spare_like(&rig.parity_paths[1], "spare_p1.img").expect("parity spare for p1");
         handle
-            .replace("p1", &spare)
-            .expect("replace absent p1 accepted");
+            .replace("parity-1", &spare)
+            .expect("replace absent parity-1 accepted");
         let summary = handle
             .wait_rebuild()
             .expect("rebuild of absent p1 completes");
@@ -1220,10 +1249,10 @@ fn array_missing_failed_parity_standin() {
         handle.was_clean,
         "a clean-stopped fully-healed array must recover clean"
     );
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
     assert!(
-        handle.meta.replacements.is_empty(),
-        "no ReplacementMeta rows may survive the completed replace, got {:?}",
-        handle.meta.replacements
+        !rebuild_state_path(&intent_dir, &rig.array_guid.to_hex()).exists(),
+        "no rebuild.state may survive the completed replace"
     );
     assert_eq!(
         read_marker_flushed(&handle.vdevs()[0].bdev_path, G2_MARK_OFF, G2_MARK_LEN)
@@ -1272,37 +1301,6 @@ fn assert_file_all_zero(path: &Path) {
             );
         }
         off += n as u64;
-    }
-}
-
-/// Poll status until member `disk`'s rebuild has fully retired, or time out.
-///
-/// "Fully retired" = health `Healthy` AND the in-flight `rebuild` progress
-/// cleared. Keying on health alone races the outcome record: the core flips a
-/// member `Healthy` the instant the rebuild finishes, but `finish_job` records
-/// the completed rebuild (and only THEN clears the `rebuild` progress) a moment
-/// later. Under heavy concurrent load that window is wide enough that a caller
-/// reading `last_job(OpKind::Rebuild)` right after a health-only wait can find
-/// it still absent. Since `finish_job` records the outcome BEFORE clearing
-/// progress, waiting for `rebuild.is_none()` guarantees the outcome is populated.
-fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let snap = handle.status().context("status during rebuild")?;
-        let health = snap
-            .members
-            .iter()
-            .find(|m| m.dref == disk)
-            .map(|m| m.health);
-        if health == Some(DiskHealth::Healthy) && snap.op(OpKind::Rebuild).is_none() {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
-            snap.op(OpKind::Rebuild)
-        );
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1411,18 +1409,6 @@ impl Drop for DaemonChild {
     }
 }
 
-fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
-        for (dir, _) in entries {
-            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
-            }
-        }
-    }
-}
-
 /// Extract the first `/dev/ublkbN` token from a daemon stdout line, if any.
 fn parse_vdev_path(line: &str) -> Option<String> {
     let idx = line.find("/dev/ublkb")?;
@@ -1437,7 +1423,7 @@ fn dev_id_from_path(path: &str) -> Option<i32> {
 }
 
 /// Locate the built `ferraid` binary. `cargo test -p ferraid-test` does not
-/// build ferraidd's *bin* target (only its lib), so fall back to building it
+/// build `ferraid-cli`'s *bin* target, so fall back to building it
 /// into an isolated target dir.
 fn ferraid_binary() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("FERRAID_BIN")
@@ -1497,44 +1483,4 @@ fn ferraid_binary() -> Result<PathBuf> {
         bin.display()
     );
     Ok(bin)
-}
-
-/// Poll the control socket with `Ping` until it answers `Pong` or `timeout`.
-fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ipc::request(sock, &RpcRequest::Ping) {
-            Ok(RpcResponse::Pong) => return Ok(()),
-            Ok(other) => anyhow::bail!("unexpected ping reply: {other:?}"),
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(e).context("daemon never answered ping"),
-        }
-    }
-}
-
-/// Best-effort: wait for the given `/dev/ublkbN` nodes to disappear after the
-/// owning daemon was killed (the kernel deletes them since no recovery flag is
-/// set). Logs a warning if any linger — a leak, but not fatal to assertions.
-fn wait_devices_gone(dev_ids: &[i32], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let lingering: Vec<i32> = dev_ids
-            .iter()
-            .copied()
-            .filter(|id| Path::new(&format!("/dev/ublkb{id}")).exists())
-            .collect();
-        if lingering.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            log::warn!(
-                "ublk devices still present after daemon kill: {lingering:?} \
-                 (kernel auto-teardown did not complete in time)"
-            );
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }

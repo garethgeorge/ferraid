@@ -10,16 +10,16 @@ use std::path::Path;
 use std::time::Instant;
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport};
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{
     ActionPlan, ArrayEvent, EventKind, FailureReason, PlanImpact, Severity, StatusInfo, VdevMount,
 };
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, CompletedJob, JobOutcome, MetadataStatus, OpProgress, PoolWarning,
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, OpProgress, PoolWarning,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, RateWindow};
 
-use ferraid_datapath::disk::discovery::PoolLocality;
+use ferraid_datapath::disk::select::PoolLocality;
 use serde::Serialize;
 
 // ---- Color & ASCII fallback discipline -------------------------------------
@@ -50,6 +50,7 @@ impl RenderStyle {
         unicode: false,
     };
 
+    #[cfg(test)]
     pub const FANCY: Self = Self {
         color: true,
         unicode: true,
@@ -158,6 +159,7 @@ pub fn visible_len(s: &str) -> usize {
 }
 
 /// Strip ANSI CSI escape sequences from a string (useful in tests & piping).
+#[cfg(test)]
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -178,25 +180,15 @@ pub fn strip_ansi(s: &str) -> String {
 
 // ---- Enum display helpers --------------------------------------------------
 
-pub fn metadata_mode_str(mode: MetadataMode) -> &'static str {
-    match mode {
-        MetadataMode::Gpt => "gpt",
-        MetadataMode::External => "external",
-    }
+pub fn config_placement_str(placement: ConfigPlacement) -> &'static str {
+    placement.as_str()
 }
 
-pub fn parity_scheme_str(scheme: ParityScheme) -> &'static str {
-    match scheme {
-        ParityScheme::Native => "native",
-        ParityScheme::NonraidPq => "nonraid-pq",
-    }
-}
-
-pub fn scheme_with_parity(scheme: ParityScheme, parity_count: usize) -> &'static str {
-    match scheme {
-        ParityScheme::Native if parity_count >= 2 => "native-rs",
-        ParityScheme::Native => "native-xor",
-        ParityScheme::NonraidPq => "nonraid-pq GF(2^8)",
+pub fn parity_coding_label(parity_count: usize) -> &'static str {
+    match parity_count {
+        0 | 1 => "gf28-p",
+        2 => "gf28-pq",
+        _ => "gf28-pqr",
     }
 }
 
@@ -662,7 +654,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         .filter(|m| m.role == MemberRole::Data)
         .count();
     let parity_cnt = st.members.len().saturating_sub(data_cnt);
-    let scheme_label = scheme_with_parity(st.parity_scheme, parity_cnt);
+    let scheme_label = parity_coding_label(parity_cnt);
 
     let has_failed_member = st
         .members
@@ -694,19 +686,18 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         st.config_seqno
     );
 
-    let meta_desc = match &st.metadata {
-        MetadataStatus::Gpt { copies, intent_dir } => match intent_dir {
-            Some(dir) => format!("gpt ({copies} copies, intent: {dir})"),
-            None => format!("gpt ({copies} copies)"),
-        },
-        MetadataStatus::External {
-            meta_dir,
-            config_copies,
-            ..
-        } => {
-            format!("external ({meta_dir}, {config_copies} config copy/copies)")
-        }
-    };
+    let mut meta_parts = vec![
+        format!("{} disk", st.metadata.disk_copies),
+        format!("{} host", st.metadata.host_config_paths.len()),
+    ];
+    if let Some(ref dir) = st.metadata.intent_dir {
+        meta_parts.push(format!("intent: {dir}"));
+    }
+    let meta_desc = format!(
+        "{} ({})",
+        st.metadata.config_placement,
+        meta_parts.join(", ")
+    );
 
     let dirty_bytes = st.dirty_regions.saturating_mul(st.region_size);
     let intent_note = if st.intent_degraded {
@@ -1030,12 +1021,12 @@ pub fn format_status_styled(
                 PoolWarning::SingleConfigCopy { parity_count } => {
                     let _ = writeln!(
                         out,
-                        "  {} single config copy: external metadata with P={parity_count} parity has only 1 config.json copy",
+                        "  {} single config copy: host-only config placement with P={parity_count} parity has only 1 config.img copy",
                         style.badge_warn()
                     );
                     let _ = writeln!(
                         out,
-                        "    hint: configure backup mirror paths via --config-backup"
+                        "    hint: configure additional equal host config dirs via repeatable --host-config-dir <DIR>"
                     );
                 }
                 PoolWarning::IntentDegraded { disk, detail } => {
@@ -1050,14 +1041,6 @@ pub fn format_status_styled(
                         out,
                         "  {} config mirror degraded: {detail}",
                         style.badge_warn()
-                    );
-                }
-                PoolWarning::UnverifiedNonraidPool => {
-                    let _ = writeln!(
-                        out,
-                        "  {} unverified nonraid pool '{}': R/W mount disabled until parity verification support is available",
-                        style.badge_warn(),
-                        st.array_name
                     );
                 }
                 PoolWarning::UserRecoveryUnavailable => {
@@ -1124,86 +1107,52 @@ pub fn format_status_styled(
         st.stats.intent_errors,
     );
 
-    // 4. DISKS table (with SLOT + OFFSET for NonraidPq)
+    // 4. DISKS table (always show 0-based SLOT)
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", style.bold("DISKS"));
-    let is_nonraid = st.parity_scheme == ParityScheme::NonraidPq;
-    let mut disk_table = if is_nonraid {
-        Table::styled(
-            &[
-                "SLOT",
-                "NAME",
-                "ROLE",
-                "HEALTH",
-                "OFFSET",
-                "SIZE",
-                "IO(R/W)",
-                "BYTES(R/W)",
-                "p50/p99(ms)",
-                "INTENT",
-                "ERRS",
-                "DEVICE",
-            ],
-            &[
-                Align::Right,
-                Align::Left,
-                Align::Left,
-                Align::Left,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Left,
-            ],
-            style,
-            true,
-        )
-    } else {
-        Table::styled(
-            &[
-                "NAME",
-                "ROLE",
-                "HEALTH",
-                "SIZE",
-                "IO(R/W)",
-                "BYTES(R/W)",
-                "p50/p99(ms)",
-                "INTENT",
-                "ERRS",
-                "DEVICE",
-            ],
-            &[
-                Align::Left,
-                Align::Left,
-                Align::Left,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Right,
-                Align::Left,
-            ],
-            style,
-            true,
-        )
-    };
+    let mut disk_table = Table::styled(
+        &[
+            "SLOT",
+            "NAME",
+            "ROLE",
+            "HEALTH",
+            "SIZE",
+            "IO(R/W)",
+            "BYTES(R/W)",
+            "p50/p99(ms)",
+            "INTENT",
+            "ERRS",
+            "DEVICE",
+        ],
+        &[
+            Align::Right,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Left,
+        ],
+        style,
+        true,
+    );
 
     let mut error_notes: Vec<String> = Vec::new();
     for (idx, m) in st.members.iter().enumerate() {
         let os_snap = info.disk_os.get(idx);
 
-        let role_label = if is_nonraid && m.role == MemberRole::Parity {
-            match m.slot {
-                Some(0) => "parity-P",
-                Some(29) => "parity-Q",
+        let role_label = match m.role {
+            MemberRole::Parity => match m.slot {
+                0 => "parity-P",
+                1 => "parity-Q",
+                2 => "parity-R",
                 _ => "parity",
-            }
-        } else {
-            crate::cli::role_str(m.role)
+            },
+            MemberRole::Data => crate::cli::role_str(m.role),
         };
 
         let mut health = match m.health {
@@ -1266,8 +1215,9 @@ pub fn format_status_styled(
             opt_us_to_ms(p50, style),
             opt_us_to_ms(p99, style)
         );
+        let label = m.label();
         let intent_col = if m.role == MemberRole::Parity {
-            if st.intent_degraded_members.contains(&m.name) {
+            if st.intent_degraded_members.contains(&label) {
                 format!("{} err", style.badge_warn())
             } else {
                 human_count(m.metrics.intent_writes)
@@ -1287,44 +1237,20 @@ pub fn format_status_styled(
             style.dim(&m.dev_path)
         };
 
-        if is_nonraid {
-            let slot_str = m
-                .slot
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| style.dash().to_string());
-            let off_str = if m.io_offset == 0 {
-                "0".to_string()
-            } else {
-                human_bytes(m.io_offset)
-            };
-            disk_table.row(vec![
-                slot_str,
-                m.name.clone(),
-                role_label.to_string(),
-                health,
-                off_str,
-                size_col,
-                io_col,
-                bytes_col,
-                lat_col,
-                intent_col,
-                errs_col,
-                device,
-            ]);
-        } else {
-            disk_table.row(vec![
-                m.name.clone(),
-                role_label.to_string(),
-                health,
-                size_col,
-                io_col,
-                bytes_col,
-                lat_col,
-                intent_col,
-                errs_col,
-                device,
-            ]);
-        }
+        let slot_str = m.slot.to_string();
+        disk_table.row(vec![
+            slot_str,
+            label.clone(),
+            role_label.to_string(),
+            health,
+            size_col,
+            io_col,
+            bytes_col,
+            lat_col,
+            intent_col,
+            errs_col,
+            device,
+        ]);
 
         if let Some(err) = m.metrics.last_error {
             let age = os_snap
@@ -1337,8 +1263,7 @@ pub fn format_status_styled(
                 .unwrap_or_else(|| "dev error".into());
             let branch = if style.unicode { "└─" } else { "`-" };
             error_notes.push(format!(
-                "    {branch} {}: last error {:?} @ {} ({errno_s}{age})",
-                m.name,
+                "    {branch} {label}: last error {:?} @ {} ({errno_s}{age})",
                 err.op,
                 human_bytes(err.offset)
             ));
@@ -1390,7 +1315,7 @@ pub fn format_status_styled(
                 .unwrap_or_else(|| style.dash().to_string());
             if v.mounts.is_empty() {
                 vt.row(vec![
-                    v.name.clone(),
+                    v.label.clone(),
                     v.bdev_path.clone(),
                     sym,
                     glat,
@@ -1402,7 +1327,7 @@ pub fn format_status_styled(
                 for (mi, mnt) in v.mounts.iter().enumerate() {
                     vt.row(vec![
                         if mi == 0 {
-                            v.name.clone()
+                            v.label.clone()
                         } else {
                             String::new()
                         },
@@ -1500,7 +1425,7 @@ pub struct PoolSummary {
     pub health_kind: PoolHealthBadge,
     pub health: String,
     pub scheme: String,
-    pub metadata_mode: String,
+    pub config_placement: String,
     pub disks: String,
     pub note: String,
     pub exit_code: u8,
@@ -1560,7 +1485,7 @@ pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
             r.status.clone(),
             health_cell,
             r.scheme.clone(),
-            r.metadata_mode.clone(),
+            r.config_placement.clone(),
             r.disks.clone(),
             r.note.clone(),
         ]);
@@ -1644,17 +1569,8 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                 PlanImpact::SingleConfigCopyWarning { parity_count } => {
                     let _ = writeln!(
                         out,
-                        "    {} SingleConfigCopyWarning: external pool with P={parity_count} has only 1 config copy",
+                        "    {} SingleConfigCopyWarning: host-only pool with P={parity_count} has only 1 config copy",
                         style.amber(bullet)
-                    );
-                }
-                PlanImpact::OneWayConversion { from, to } => {
-                    let _ = writeln!(
-                        out,
-                        "    {} OneWayConversion: {} -> {} (irreversible)",
-                        style.red(bullet),
-                        parity_scheme_str(*from),
-                        parity_scheme_str(*to)
                     );
                 }
             }
@@ -1797,9 +1713,8 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     };
     let _ = writeln!(
         out,
-        "  mode: {}   scheme: {}   locality: {}",
-        metadata_mode_str(meta.metadata_mode),
-        parity_scheme_str(meta.parity_scheme),
+        "  placement: {}   locality: {}",
+        config_placement_str(meta.config_placement),
         locality_str
     );
     if view.locality == PoolLocality::Foreign {
@@ -1814,13 +1729,11 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         let _ = writeln!(out, "  {} {warn}", style.amber("WARNING:"));
     }
     for m in &meta.members {
-        let found = view.member_paths.get(&m.guid).cloned().unwrap_or_else(|| {
-            if meta.metadata_mode == MetadataMode::Gpt {
-                "(device not found)".to_string()
-            } else {
-                "(external identity)".to_string()
-            }
-        });
+        let found = view
+            .member_paths
+            .get(&m.part_uuid)
+            .cloned()
+            .unwrap_or_else(|| "(device not found)".to_string());
         let state_str = match m.state {
             MemberState::Ok => style.green(crate::cli::state_str(m.state)),
             MemberState::Failed => style.red(crate::cli::state_str(m.state)),
@@ -1833,10 +1746,10 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         let _ = writeln!(
             out,
             "  {} [{}] {}{epoch_tag} guid {}  {}",
-            m.name,
+            m.label(),
             crate::cli::role_str(m.role),
             state_str,
-            crate::cli::guid_short(&m.guid.to_hex()),
+            crate::cli::guid_short(&m.part_uuid.to_hex()),
             style.dim(&found),
         );
     }
@@ -1907,7 +1820,7 @@ mod tests {
     }
 
     fn base_status() -> ArrayStatus {
-        let mut st = sample_array_status("tank", Guid([0x8f; 32]));
+        let mut st = sample_array_status("tank", Guid([0x8f; 16]));
         st.config_seqno = 17;
         st.region_size = 1 << 30;
         st.parity_cover = 4 << 30;
@@ -2025,17 +1938,11 @@ mod tests {
             .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
         assert_eq!(status_outcome(&with_warn).code(), 2);
 
-        let mut with_unverified = base_status();
-        with_unverified
-            .warnings
-            .push(PoolWarning::UnverifiedNonraidPool);
-        assert_eq!(status_outcome(&with_unverified).code(), 2);
-
         let mut with_mirror_deg = base_status();
         with_mirror_deg
             .warnings
             .push(PoolWarning::ConfigMirrorDegraded {
-                detail: "/mnt/usb/config.json: timed out".into(),
+                detail: "/mnt/usb/config.img: timed out".into(),
             });
         let (mirror_txt, mirror_out) = format_status_styled(
             &wrap_info(with_mirror_deg),
@@ -2044,7 +1951,7 @@ mod tests {
         );
         assert_eq!(mirror_out.code(), 2);
         assert!(
-            mirror_txt.contains("config mirror degraded: /mnt/usb/config.json: timed out"),
+            mirror_txt.contains("config mirror degraded: /mnt/usb/config.img: timed out"),
             "got:\n{mirror_txt}"
         );
 
@@ -2128,20 +2035,20 @@ mod tests {
     }
 
     #[test]
-    fn nonraid_status_renders_slot_offset_and_warnings() {
+    fn status_renders_slot_parity_roles_and_warnings() {
         let mut st = base_status();
-        st.metadata_mode = MetadataMode::External;
-        st.parity_scheme = ParityScheme::NonraidPq;
-        st.members[0].slot = Some(1);
-        st.members[1].slot = Some(0);
+        st.config_placement = ConfigPlacement::Host;
+        st.metadata.config_placement = ConfigPlacement::Host;
+        st.members[0].slot = 2;
+        st.members[1].slot = 0;
         st.warnings
             .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
         st.warnings.push(PoolWarning::IntentDegraded {
-            disk: "p0".into(),
+            disk: "parity-0".into(),
             detail: "EIO".into(),
         });
         st.intent_degraded = true;
-        st.intent_degraded_members = vec!["p0".into()];
+        st.intent_degraded_members = vec!["parity-0".into()];
 
         let (text, outcome) = format_status_styled(
             &wrap_info(st),
@@ -2150,7 +2057,6 @@ mod tests {
         );
         assert_eq!(outcome.code(), 2);
         assert!(text.contains("SLOT"), "expected SLOT column:\n{text}");
-        assert!(text.contains("OFFSET"), "expected OFFSET column:\n{text}");
         assert!(text.contains("parity-P"), "expected parity-P role:\n{text}");
         assert!(text.contains("WARNINGS (exit code 2)"), "got:\n{text}");
     }
@@ -2175,7 +2081,7 @@ mod tests {
         assert!(txt.contains("PLAN  add 1 data disk"));
         assert!(txt.contains("seqno 9, fp 7a9f2c11aabb..."));
         assert!(txt.contains("FullParityResync"));
-        assert!(txt.contains("external pool with P=2"));
+        assert!(txt.contains("host-only pool with P=2"));
         assert!(txt.contains("--keep-existing-data"));
 
         let ref_txt = format_mounted_vdevs_refusal(
@@ -2200,43 +2106,39 @@ mod tests {
     fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: MetadataMode::Gpt,
-            parity_scheme: ParityScheme::Native,
-            array_guid: Guid([0xAA; 32]),
+            config_placement: ConfigPlacement::All,
+            array_guid: Guid([0xAA; 16]),
             array_name: "nomad".into(),
             granule_size: 4096,
             region_size: 65536,
             members: vec![
                 MemberMeta {
-                    guid: Guid([1; 32]),
-                    name: "d0".into(),
+                    part_uuid: Guid([1; 16]),
                     role: MemberRole::Data,
                     state: MemberState::Ok,
                     usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: None,
+                    slot: 0,
                     parity_epoch: 0,
-                    tail_geom: None,
-                    identity: None,
+                    has_config: true,
+                    meta_part_uuid: Guid([11; 16]),
+                    intent_part_uuid: Guid::ZERO,
                 },
                 MemberMeta {
-                    guid: Guid([2; 32]),
-                    name: "p0".into(),
+                    part_uuid: Guid([2; 16]),
                     role: MemberRole::Parity,
                     state: MemberState::Ok,
                     usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: None,
+                    slot: 0,
                     parity_epoch: 3,
-                    tail_geom: None,
-                    identity: None,
+                    has_config: true,
+                    meta_part_uuid: Guid([22; 16]),
+                    intent_part_uuid: Guid::ZERO,
                 },
             ],
-            replacements: Vec::new(),
             lineage: Vec::new(),
         };
         let mut paths = BTreeMap::new();
-        paths.insert(Guid([2; 32]), "/dev/sdb2".to_string());
+        paths.insert(Guid([2; 16]), "/dev/sdb2".to_string());
 
         let text = format_offline_pool(&OfflinePoolView {
             array_guid: meta.array_guid,
@@ -2244,14 +2146,14 @@ mod tests {
             seqno: 7,
             locality: PoolLocality::Foreign,
             daemon: "not running",
-            config_redundancy_warning: Some("SingleConfigCopy: no backup mirror"),
+            config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
             member_paths: &paths,
             style: RenderStyle::PLAIN,
         });
         assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
         assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));
         assert!(text.contains("ferraid pool import nomad"));
-        assert!(text.contains("p0 [parity] ok epoch=3"));
+        assert!(text.contains("parity-0 [parity] ok epoch=3"));
 
         let fancy = format_offline_pool(&OfflinePoolView {
             array_guid: meta.array_guid,
@@ -2259,7 +2161,7 @@ mod tests {
             seqno: 7,
             locality: PoolLocality::Foreign,
             daemon: "not running",
-            config_redundancy_warning: Some("SingleConfigCopy: no backup mirror"),
+            config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
             member_paths: &paths,
             style: RenderStyle::FANCY,
         });

@@ -14,10 +14,10 @@
 //! 5. [`doc1_degraded_rw_stale_parity_fence_vs_read_only`]
 //! 6. [`doc1_external_secondary_mirror_recovery`]
 //!
-//! Two additional non-root smoke tests verify symmetric `--mode gpt`
+//! Two additional non-root smoke tests verify symmetric `--config-placement all`
 //! partitioning + surviving data-disk discovery (with `sfdisk --verify` when
-//! available) and `--mode external` zero-touch + secondary `--config-backup`
-//! recovery during ordinary `cargo test --workspace`.
+//! available) and `--config-placement host` zero-touch + equal multi-directory
+//! host config recovery during ordinary `cargo test --workspace`.
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -35,35 +35,34 @@ use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_po
 use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{ConfigMirror, read_best};
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin, read_best};
 use ferraid_core::file_dev::FileDev;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, FsKind, Guid, MemberMeta, MemberRole,
-    MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, FsKind, Guid, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, probe_anchor};
 use ferraid_datapath::coordinator::StartOptions;
-use ferraid_datapath::disk::discovery::{PoolLocality, classify_pool_locality, scan_groups};
 use ferraid_datapath::disk::gpt::{
-    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
-    FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID,
-    LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, plan_append_meta_partition,
-    plan_member_gpt, read_gpt_at, write_gpt_layout,
+    DEFAULT_META_PARTITION_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
+    FERRAID_PARITY_TYPE_GUID, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+    LINUX_FILESYSTEM_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid,
+    plan_append_meta_partition, plan_member_gpt, read_gpt_at, write_gpt_layout,
 };
 use ferraid_datapath::disk::host_config::{
-    CONFIG_FILENAME, PosixHostConfigStore, host_stores_for_pool, read_verified_config_file,
+    CONFIG_IMG_FILENAME, create_or_ensure_config_img, host_config_paths_for_pool, pool_intent_path,
+    read_verified_config_img,
 };
 use ferraid_datapath::disk::member_format::{
-    data_meta_geometry, external_intent_path, format_parity_intent, generate_guid,
-    geometry_from_anchor, intent_params_with_epoch, open_parity_intent, parity_meta_geometry,
-    write_member_anchor,
+    format_host_intent_file, generate_guid, intent_params_with_epoch, open_parity_intent,
 };
 use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
     preflight_check_target,
 };
+use ferraid_datapath::disk::probe::probe_pools_in;
+use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::start_array_with_options;
 use ferraid_test::array_rig::{RIG_REGION_SIZE, create_sized_file};
 use ferraid_test::fs::{self as test_fs, FsType};
@@ -79,9 +78,8 @@ const RAW_DISK_BYTES: u64 = 64 << 20;
 const MARK_OFF: u64 = 4 << 20;
 const MARK_LEN: usize = 128 << 10;
 
-/// Synchronously drive `FileDev` and `PosixHostConfigStore` futures (which
-/// never yield `Poll::Pending`) without pulling an async runtime into
-/// `ferraid-test`.
+/// Synchronously drive `FileDev` futures (which never yield `Poll::Pending`)
+/// without pulling an async runtime into `ferraid-test`.
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
     let waker = Waker::noop();
@@ -401,140 +399,118 @@ fn plan_existing_single_part_gpt(
 }
 
 struct DataLoopSpec {
-    name: String,
     p1_len: u64,
-    p2_len: u64,
-    part_uuid: String,
-    disk_guid: String,
+    part_uuid: Guid,
+    meta_part_uuid: Guid,
     p2_dev_path: PathBuf,
 }
 
 struct ParityLoopSpec {
-    name: String,
     p1_len: u64,
-    p2_len: u64,
-    p1_uuid: String,
-    disk_guid: String,
+    part_uuid: Guid,
+    meta_part_uuid: Guid,
     p2_dev_path: PathBuf,
 }
 
-/// Format a symmetric `MetadataMode::Gpt` pool directly onto EVERY member's
-/// Partition 2 (data AND parity) plus `PosixHostConfigStore`, touching ZERO
-/// bytes on any Partition 1 payload!
+/// Corrupt both A/B 4 KiB slots of `config.img` in place while preserving its
+/// 8 KiB file length.
+fn corrupt_config_img_in_place(path: &Path) -> Result<()> {
+    let f = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {} for in-place corruption", path.display()))?;
+    let garbage = [0x5Au8; 64];
+    f.write_all_at(&garbage, 0)?;
+    f.write_all_at(&garbage, PAGE_SIZE as u64)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Format a symmetric `ConfigPlacement::All` pool directly onto EVERY member's
+/// Partition 2 (data AND parity) plus host `config.img`, touching ZERO bytes on
+/// any Partition 1 payload!
 fn format_gpt_on_p2(
     pool_name: &str,
     pools_dir: &Path,
+    intent_dir: &Path,
     data_specs: &[DataLoopSpec],
     parity_specs: &[ParityLoopSpec],
     region_size: u64,
-) -> Result<(Guid, Vec<Guid>, MetaGeometry)> {
+) -> Result<(Guid, Vec<Guid>)> {
     ensure!(!data_specs.is_empty() && !parity_specs.is_empty());
     let array_guid = generate_guid()?;
     let mut members = Vec::with_capacity(data_specs.len() + parity_specs.len());
-    let mut p2_pairs: Vec<(FileDev, MetaGeometry)> =
-        Vec::with_capacity(data_specs.len() + parity_specs.len());
+    let mut replicas: Vec<(FileDev, ReplicaOrigin)> =
+        Vec::with_capacity(data_specs.len() + parity_specs.len() + 1);
 
-    for d in data_specs {
-        let d_guid = generate_guid()?;
-        let d2_geom =
-            data_meta_geometry(d.p2_len).map_err(|e| anyhow::anyhow!("data_meta_geometry: {e}"))?;
+    for (i, d) in data_specs.iter().enumerate() {
         let d2_fdev = FileDev::open(&d.p2_dev_path, true)
             .with_context(|| format!("open data P2 {}", d.p2_dev_path.display()))?;
-        block_on(write_member_anchor(
-            &d2_fdev,
-            &d2_geom,
-            array_guid,
-            d_guid,
-            MemberRole::Data,
-        ))
-        .map_err(|e| anyhow::anyhow!("write_member_anchor (data): {e}"))?;
-        p2_pairs.push((d2_fdev, d2_geom));
+        replicas.push((d2_fdev, ReplicaOrigin::Disk));
         members.push(MemberMeta {
-            guid: d_guid,
-            name: d.name.clone(),
+            part_uuid: d.part_uuid,
             role: MemberRole::Data,
             state: MemberState::Ok,
             usable_bytes: d.p1_len,
-            io_offset: 0,
-            slot: None,
+            slot: i as u8,
             parity_epoch: 0,
-            tail_geom: Some(d2_geom),
-            identity: Some(DataDiskIdentity {
-                part_uuid: Some(d.part_uuid.clone()),
-                disk_guid: Some(d.disk_guid.clone()),
-            }),
+            has_config: true,
+            meta_part_uuid: d.meta_part_uuid,
+            intent_part_uuid: Guid::ZERO,
         });
     }
 
     let mut parity_guids = Vec::with_capacity(parity_specs.len());
-    let mut first_geom = None;
-
     let max_data_len = data_specs.iter().map(|d| d.p1_len).max().unwrap_or(0);
     let parity_cover = align_up(max_data_len, 4096);
 
-    for p in parity_specs {
-        let p_guid = generate_guid()?;
-        let p2_geom = parity_meta_geometry(p.p2_len, p.p1_len, region_size)
-            .map_err(|e| anyhow::anyhow!("parity_meta_geometry: {e}"))?;
-        if first_geom.is_none() {
-            first_geom = Some(p2_geom);
-        }
+    for (j, p) in parity_specs.iter().enumerate() {
         let p2_fdev = FileDev::open(&p.p2_dev_path, true)
             .with_context(|| format!("open parity P2 {}", p.p2_dev_path.display()))?;
-        let intent_win = p2_geom
-            .intent_window(p2_fdev.clone())
-            .map_err(|e| anyhow::anyhow!("intent window: {e}"))?;
-        let iparams = intent_params_with_epoch(array_guid.uuid16(), region_size, parity_cover, 0);
-        block_on(format_parity_intent(intent_win, &iparams))
-            .map_err(|e| anyhow::anyhow!("format_parity_intent: {e}"))?;
-        block_on(write_member_anchor(
-            &p2_fdev,
-            &p2_geom,
-            array_guid,
-            p_guid,
-            MemberRole::Parity,
-        ))
-        .map_err(|e| anyhow::anyhow!("write_member_anchor (parity): {e}"))?;
+        let iparams = intent_params_with_epoch(array_guid.0, region_size, parity_cover, 0);
+        let ipath = pool_intent_path(intent_dir, &array_guid.to_hex(), &p.part_uuid.to_hex());
+        format_host_intent_file(&ipath, &iparams)
+            .with_context(|| format!("format host intent file {}", ipath.display()))?;
 
-        parity_guids.push(p_guid);
-        p2_pairs.push((p2_fdev, p2_geom));
+        parity_guids.push(p.part_uuid);
+        replicas.push((p2_fdev, ReplicaOrigin::Disk));
         members.push(MemberMeta {
-            guid: p_guid,
-            name: p.name.clone(),
+            part_uuid: p.part_uuid,
             role: MemberRole::Parity,
             state: MemberState::Ok,
             usable_bytes: p.p1_len,
-            io_offset: 0,
-            slot: None,
+            slot: j as u8,
             parity_epoch: 0,
-            tail_geom: Some(p2_geom),
-            identity: Some(DataDiskIdentity {
-                part_uuid: Some(p.p1_uuid.clone()),
-                disk_guid: Some(p.disk_guid.clone()),
-            }),
+            has_config: true,
+            meta_part_uuid: p.meta_part_uuid,
+            intent_part_uuid: Guid::ZERO,
         });
     }
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid,
         array_name: pool_name.to_string(),
         granule_size: DEFAULT_GRANULE_SIZE,
         region_size,
         members,
-        replacements: Vec::new(),
         lineage: Vec::new(),
     };
     meta.validate()
         .map_err(|e| anyhow::anyhow!("ArrayMeta::validate: {e}"))?;
 
-    let store = PosixHostConfigStore::in_base_dir(pools_dir, array_guid);
-    block_on(ConfigMirror::format(p2_pairs, vec![store], meta))
+    for cfg_path in host_config_paths_for_pool(&[pools_dir.to_path_buf()], array_guid) {
+        create_or_ensure_config_img(&cfg_path)?;
+        let hdev = FileDev::open(&cfg_path, true)
+            .with_context(|| format!("open host config {}", cfg_path.display()))?;
+        replicas.push((hdev, ReplicaOrigin::Host));
+    }
+
+    block_on(ConfigMirror::format(replicas, meta))
         .map_err(|e| anyhow::anyhow!("ConfigMirror::format: {e}"))?;
 
-    Ok((array_guid, parity_guids, first_geom.unwrap()))
+    Ok((array_guid, parity_guids))
 }
 
 // ============================================================================
@@ -542,9 +518,9 @@ fn format_gpt_on_p2(
 // ============================================================================
 
 /// Non-root verification of symmetric `plan_member_gpt`,
-/// `plan_append_meta_partition`, full `format_pool_with_options(MetadataMode::Gpt)`
-/// Partition 2 Anchor+Config on every data & parity disk, surviving data-disk
-/// `ArrayMeta` discovery when `p0` is omitted and host `pools_dir` is deleted,
+/// `plan_append_meta_partition`, full `format_pool_with_options(ConfigPlacement::All)`
+/// Partition 2 ConfigPage on every data & parity disk, surviving data-disk
+/// `ArrayMeta` discovery when `parity-0` is omitted and host `pools_dir` is deleted,
 /// `--keep-existing-data` Partition 2 append leaving Partition 1 bytes untouched,
 /// and `sfdisk --verify` (when `sfdisk` is on PATH).
 #[test]
@@ -564,7 +540,8 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         MemberRole::Data,
         "ferraid-data-sym",
         "sym",
-        MEMBER_META_TAIL_BYTES,
+        true,
+        DEFAULT_META_PARTITION_BYTES,
     )
     .unwrap();
     let p_a_specs = plan_member_gpt(
@@ -573,7 +550,8 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         MemberRole::Parity,
         "ferraid-parity-sym",
         "sym",
-        MEMBER_META_TAIL_BYTES,
+        true,
+        DEFAULT_META_PARTITION_BYTES,
     )
     .unwrap();
     let d_a_tbl = write_and_verify_gpt_file(&d_a, RAW_DISK_BYTES, lbs, &d_a_specs).unwrap();
@@ -584,8 +562,8 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     let p_a_p1 = p_a_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
     let p_a_p2 = p_a_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
     assert_eq!(d_a_p1.len_bytes(lbs), p_a_p1.len_bytes(lbs));
-    assert_eq!(d_a_p2.len_bytes(lbs), MEMBER_META_TAIL_BYTES);
-    assert_eq!(p_a_p2.len_bytes(lbs), MEMBER_META_TAIL_BYTES);
+    assert_eq!(d_a_p2.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
+    assert_eq!(p_a_p2.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
     assert_eq!(
         d_a_p1.type_guid_str(),
         LINUX_FILESYSTEM_TYPE_GUID.to_ascii_lowercase()
@@ -603,9 +581,9 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         FERRAID_META_TYPE_GUID.to_ascii_lowercase()
     );
 
-    // 2. End-to-end `format_pool_with_options(MetadataMode::Gpt)` writes Partition 2
-    //    Anchor + Config on EVERY data and parity disk; deleting host `pools_dir` AND
-    //    omitting `p0` still discovers `ArrayMeta` from surviving data disk(s).
+    // 2. End-to-end `format_pool_with_options(ConfigPlacement::All)` writes Partition 2
+    //    ConfigPage on EVERY data and parity disk; deleting host `pools_dir` AND
+    //    omitting `parity-0` still discovers `ArrayMeta` from surviving data disk(s).
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
     fs::create_dir_all(&run_dir).unwrap();
@@ -622,35 +600,25 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             data_init: DataInitMode::Fresh,
-            host_config_dir: Some(pools_dir.clone()),
+            host_config_dirs: vec![pools_dir.clone()],
             ..Default::default()
         },
     )
-    .expect("format symmetric Gpt pool");
+    .expect("format symmetric pool");
 
-    for (path, expected_role) in [
-        (&sym_d0, MemberRole::Data),
-        (&sym_d1, MemberRole::Data),
-        (&sym_p0, MemberRole::Parity),
-    ] {
+    for path in [&sym_d0, &sym_d1, &sym_p0] {
         let f = File::open(path).unwrap();
         let gpt = read_gpt_at(&f, RAW_DISK_BYTES, lbs, 1).unwrap().unwrap();
         let p2 = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
         let fdev = FileDev::open(path, false).unwrap();
-        let p2_win = WindowedDev::new(fdev, p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
-        let anchor = block_on(probe_anchor(&p2_win))
-            .unwrap()
-            .expect("Partition 2 anchor missing");
-        assert_eq!(anchor.array_guid, report.array_guid);
-        assert_eq!(anchor.role, expected_role);
-        let geom = geometry_from_anchor(p2.len_bytes(lbs), &anchor).unwrap();
-        let doc = block_on(read_best(&p2_win, &geom, Some(&report.array_guid)))
+        let p2_win = fdev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
+        let doc = block_on(read_best(&p2_win, Some(&report.array_guid)))
             .unwrap()
             .expect("Partition 2 config missing");
         assert_eq!(doc.meta.array_name, "sym-nonroot");
-        assert_eq!(doc.meta.metadata_mode, MetadataMode::Gpt);
+        assert_eq!(doc.meta.config_placement, ConfigPlacement::All);
         assert_eq!(doc.meta.members.len(), 3);
     }
 
@@ -659,16 +627,20 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     let surviving_dir = dir.path().join("surviving_only_data");
     fs::create_dir_all(&surviving_dir).unwrap();
     symlink(&sym_d0, surviving_dir.join("d0.img")).unwrap();
-    let groups = scan_groups(&surviving_dir).expect("scan surviving data disk");
+    let groups = probe_pools_in(Some(&surviving_dir)).expect("scan surviving data disk");
     let grp = groups
         .get(&report.array_guid)
         .expect("pool discovered from surviving d0 Partition 2 alone");
-    let found_meta = grp.meta.as_ref().expect("ArrayMeta recovered from d0 P2");
-    assert_eq!(found_meta.array_name, "sym-nonroot");
-    assert_eq!(found_meta.members.len(), 3);
+    assert_eq!(grp.meta.array_name, "sym-nonroot");
+    assert_eq!(grp.meta.members.len(), 3);
 
-    let discovered = discover_all_pools(&run_dir, Some(&pools_dir), Some(&surviving_dir), false)
-        .expect("discover_all_pools without host config or p0");
+    let discovered = discover_all_pools(
+        &run_dir,
+        std::slice::from_ref(&pools_dir),
+        Some(&surviving_dir),
+        false,
+    )
+    .expect("discover_all_pools without host config or p0");
     let kp = discovered
         .iter()
         .find(|p| p.pool_guid == report.array_guid)
@@ -683,9 +655,13 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     let p_b = dir.path().join("append_parity.img");
     create_sized_file(&d_b, RAW_DISK_BYTES).unwrap();
     create_sized_file(&p_b, RAW_DISK_BYTES).unwrap();
-    let d_b_init_specs =
-        plan_existing_single_part_gpt(RAW_DISK_BYTES, lbs, "existing-data", MEMBER_META_TAIL_BYTES)
-            .unwrap();
+    let d_b_init_specs = plan_existing_single_part_gpt(
+        RAW_DISK_BYTES,
+        lbs,
+        "existing-data",
+        DEFAULT_META_PARTITION_BYTES,
+    )
+    .unwrap();
     let d_b_before = write_and_verify_gpt_file(&d_b, RAW_DISK_BYTES, lbs, &d_b_init_specs).unwrap();
     let d_b_p1 = d_b_before.partition(1).unwrap();
     {
@@ -709,13 +685,13 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             data_init: DataInitMode::Adopt,
-            host_config_dir: Some(pools_dir_b),
+            host_config_dirs: vec![pools_dir_b],
             ..Default::default()
         },
     )
-    .expect("format Gpt --keep-existing-data");
+    .expect("format All --keep-existing-data");
 
     let d_b_after = read_gpt_at(&File::open(&d_b).unwrap(), RAW_DISK_BYTES, lbs, 1)
         .unwrap()
@@ -724,7 +700,7 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     assert_eq!(d_b_after.partition(1), d_b_before.partition(1));
     assert_eq!(
         d_b_after.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].len_bytes(lbs),
-        MEMBER_META_TAIL_BYTES
+        DEFAULT_META_PARTITION_BYTES
     );
     let p1_after = read_range(
         &d_b,
@@ -754,31 +730,34 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     }
 }
 
-/// Non-root smoke test for `--mode external`: verifies zero bytes written to
-/// member disks, peer `--config-backup` directory 2PC writes, corrupt primary
-/// detection, and automatic 2PC recovery from the peer backup directory.
+/// Non-root smoke test for `--config-placement host`: verifies zero bytes written
+/// to adopted data member disk, equal multi-directory `--host-config-dir` 2PC
+/// writes, corrupt `config.img` detection in one directory, and automatic 2PC
+/// recovery from the surviving equal directory.
 #[test]
 fn doc1_external_secondary_mirror_recovery_nonroot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let pools_dir = dir.path().join("pools");
-    let backup_mirror = dir.path().join("backup_mirror");
-    fs::create_dir_all(&backup_mirror).unwrap();
+    let host_dir_a = dir.path().join("host_a");
+    let host_dir_b = dir.path().join("host_b");
+    fs::create_dir_all(&host_dir_a).unwrap();
+    fs::create_dir_all(&host_dir_b).unwrap();
+    let host_dirs = vec![host_dir_a.clone(), host_dir_b.clone()];
 
     let d0 = dir.path().join("d0.img");
     let p0 = dir.path().join("p0.img");
-    let len = 2 << 20;
+    let len = 8 << 20;
     create_sized_file(&d0, len).unwrap();
     create_sized_file(&p0, len).unwrap();
-    ferraid_datapath::disk::gpt::write_test_mbr_p1(&d0, 0xE100_0001).unwrap();
-    ferraid_datapath::disk::gpt::write_test_mbr_p1(&p0, 0xE100_0002).unwrap();
+    let d0_specs = plan_existing_single_part_gpt(len, 512, "ext-d0", 0).unwrap();
+    let d0_tbl = write_and_verify_gpt_file(&d0, len, 512, &d0_specs).unwrap();
+    let d0_p1 = d0_tbl.partition(1).unwrap();
     {
         let f = OpenOptions::new().write(true).open(&d0).unwrap();
-        f.write_all_at(&marker(0xE1), (1 << 20) + (64 << 10))
+        f.write_all_at(&marker(0xE1), d0_p1.start_bytes(512) + (1 << 20))
             .unwrap();
         f.sync_data().unwrap();
     }
     let sha_d0_before = sha256_path(&d0).unwrap();
-    let sha_p0_before = sha256_path(&p0).unwrap();
 
     let report = format_pool_with_options(
         "external-mirror-smoke",
@@ -787,85 +766,94 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         4096,
         64 << 10,
         &CreateOptions {
-            metadata_mode: MetadataMode::External,
-            data_init: DataInitMode::Fresh,
-            host_config_dir: Some(pools_dir.clone()),
-            config_mirrors: vec![backup_mirror.clone()],
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Adopt,
+            host_config_dirs: host_dirs.clone(),
             ..Default::default()
         },
     )
-    .expect("format External pool with --config-backup");
+    .expect("format Host pool with two equal host config dirs");
     let array_guid = report.array_guid;
     assert_eq!(report.config_redundancy_warning, None);
 
-    // Member disks MUST be byte-for-byte untouched by `--mode external`.
+    // Adopted data disk MUST be byte-for-byte untouched by `--config-placement host`,
+    // and parity disk carries only its GPT parity partition (zero Partition 2 config).
     assert_eq!(
         sha256_path(&d0).unwrap(),
         sha_d0_before,
-        "External format must not modify data disk bytes"
+        "Host-config adopt format must not modify data disk bytes"
     );
-    assert_eq!(
-        sha256_path(&p0).unwrap(),
-        sha_p0_before,
-        "External format must not modify parity disk bytes"
+    let p0_gpt = read_gpt_at(&File::open(&p0).unwrap(), len, 512, 1)
+        .unwrap()
+        .expect("parity GPT present");
+    assert!(
+        p0_gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .is_empty()
     );
 
-    let stores = host_stores_for_pool(
-        Some(&pools_dir),
-        array_guid,
-        std::slice::from_ref(&backup_mirror),
-    )
-    .unwrap();
-    assert_eq!(stores.len(), 2);
+    let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
+    assert_eq!(cfg_paths.len(), 2);
 
-    let primary_cfg = stores[0].config_path();
-    let backup_cfg = stores[1].config_path();
+    let cfg_a = &cfg_paths[0];
+    let cfg_b = &cfg_paths[1];
     assert_eq!(
-        backup_cfg,
-        backup_mirror
+        cfg_b,
+        &host_dir_b
             .join(array_guid.to_hex())
-            .join(CONFIG_FILENAME)
+            .join(CONFIG_IMG_FILENAME)
     );
-    let primary_env = read_verified_config_file(&primary_cfg).expect("primary config valid");
-    let backup_env = read_verified_config_file(&backup_cfg).expect("peer backup valid");
-    assert_eq!(backup_env, primary_env);
+    let doc_a = read_verified_config_img(cfg_a).expect("host_a config.img valid");
+    let doc_b = read_verified_config_img(cfg_b).expect("host_b config.img valid");
+    assert_eq!(doc_b.meta, doc_a.meta);
+    assert_eq!(doc_b.payload_hash, doc_a.payload_hash);
 
-    // Corrupt primary config.json -> verification MUST reject it, while assemble
-    // across uniform peer host replicas recovers cleanly and repairs primary.
-    fs::write(&primary_cfg, b"{corrupt primary config json\n").unwrap();
-    assert!(read_verified_config_file(&primary_cfg).is_none());
+    // Corrupt host_a config.img in place -> verification MUST reject it, while
+    // locality remains Local via host_b and assemble recovers cleanly.
+    corrupt_config_img_in_place(cfg_a).unwrap();
+    assert!(read_verified_config_img(cfg_a).is_none());
+    assert_eq!(
+        classify_pool_locality(array_guid, &host_dirs),
+        PoolLocality::Local
+    );
 
-    let (mirror, assemble_report) = block_on(ConfigMirror::assemble(
-        Vec::<(FileDev, MetaGeometry)>::new(),
-        stores,
-        Some(&array_guid),
-    ))
-    .unwrap();
-    assert_eq!(mirror.current(), primary_env.meta);
+    let host_devs: Vec<(FileDev, ReplicaOrigin)> = cfg_paths
+        .iter()
+        .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
+        .collect();
+    let (mirror, assemble_report) =
+        block_on(ConfigMirror::assemble(host_devs, Some(&array_guid))).unwrap();
+    assert_eq!(mirror.current(), doc_a.meta);
     assert_eq!(mirror.seqno(), 1);
-    assert_eq!(assemble_report.hosts_repropagated, vec![0]);
-    let repaired = read_verified_config_file(&primary_cfg).expect("repaired primary config");
-    assert_eq!(repaired.seqno, primary_env.seqno);
-    assert_eq!(repaired.blob_hash, primary_env.blob_hash);
-    assert_eq!(repaired.meta, primary_env.meta);
-    assert!(repaired.epoch > primary_env.epoch);
+    assert_eq!(assemble_report.repropagated, vec![0]);
+    let repaired = read_verified_config_img(cfg_a).expect("repaired host_a config.img");
+    assert_eq!(repaired.seqno, doc_a.seqno);
+    assert_eq!(repaired.payload_hash, doc_a.payload_hash);
+    assert_eq!(repaired.meta, doc_a.meta);
+    assert!(repaired.epoch > doc_a.epoch);
 
-    // Deleting primary config.json completely also discovers and heals from backup_mirror.
-    fs::remove_file(&primary_cfg).unwrap();
-    let stores2 = host_stores_for_pool(Some(&pools_dir), array_guid, &[backup_mirror]).unwrap();
-    let (mirror2, assemble_report2) = block_on(ConfigMirror::assemble(
-        Vec::<(FileDev, MetaGeometry)>::new(),
-        stores2,
-        Some(&array_guid),
-    ))
-    .unwrap();
-    assert_eq!(mirror2.current(), primary_env.meta);
-    assert_eq!(assemble_report2.hosts_repropagated, vec![0]);
-    assert!(read_verified_config_file(&primary_cfg).is_some());
+    // Deleting host_a config.img completely still reports Local (via host_b),
+    // and recreating blank 8 KiB file discovers and heals from host_b.
+    fs::remove_file(cfg_a).unwrap();
+    assert_eq!(
+        classify_pool_locality(array_guid, &host_dirs),
+        PoolLocality::Local
+    );
+    let cfg_paths2 = host_config_paths_for_pool(&host_dirs, array_guid);
+    create_or_ensure_config_img(&cfg_paths2[0]).unwrap();
+    let host_devs2: Vec<(FileDev, ReplicaOrigin)> = cfg_paths2
+        .iter()
+        .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
+        .collect();
+    let (mirror2, assemble_report2) =
+        block_on(ConfigMirror::assemble(host_devs2, Some(&array_guid))).unwrap();
+    assert_eq!(mirror2.current(), doc_a.meta);
+    assert_eq!(assemble_report2.repropagated, vec![0]);
+    assert!(read_verified_config_img(cfg_a).is_some());
 }
 
 // ============================================================================
-// 1. Symmetric `--mode gpt` Partition Verification & Surviving-Data Discovery
+// 1. Symmetric `--config-placement all` Partition Verification & Surviving-Data Discovery
 // ============================================================================
 
 #[test]
@@ -881,7 +869,7 @@ fn doc1_gpt_symmetric_partition_verification() {
     fs::create_dir_all(&run_dir).unwrap();
     let lbs = 512u64;
 
-    // ---- Part 1: Real symmetric `--mode gpt` pool on loopback disks ----
+    // ---- Part 1: Real symmetric `--config-placement all` pool on loopback disks ----
     let d0_img = dir.path().join("sym_d0.img");
     let d1_img = dir.path().join("sym_d1.img");
     let p0_img = dir.path().join("sym_p0.img");
@@ -900,9 +888,9 @@ fn doc1_gpt_symmetric_partition_verification() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             data_init: DataInitMode::Fresh,
-            host_config_dir: Some(pools_dir.clone()),
+            host_config_dirs: vec![pools_dir.clone()],
             ..Default::default()
         },
     )
@@ -946,13 +934,13 @@ fn doc1_gpt_symmetric_partition_verification() {
         FERRAID_META_TYPE_GUID.to_ascii_lowercase()
     );
 
-    // Confirm Partition 1 lengths match symmetrically and carry zero ferraid anchors;
-    // Partition 2 on EVERY data & parity disk carries valid Anchor v2 + ArrayMeta!
+    // Confirm Partition 1 lengths match symmetrically and carry zero ferraid ConfigPages;
+    // Partition 2 on EVERY data & parity disk carries valid ConfigPage v2 + ArrayMeta!
     let d0_p1_fdev = FileDev::open(&d0_p1_dev, false).unwrap();
     let d1_p1_fdev = FileDev::open(&d1_p1_dev, false).unwrap();
     let p0_p1_fdev = FileDev::open(&p0_p1_dev, false).unwrap();
-    assert!(block_on(probe_anchor(&d0_p1_fdev)).unwrap().is_none());
-    assert!(block_on(probe_anchor(&d1_p1_fdev)).unwrap().is_none());
+    assert!(block_on(read_best(&d0_p1_fdev, None)).unwrap().is_none());
+    assert!(block_on(read_best(&d1_p1_fdev, None)).unwrap().is_none());
     assert_eq!(d0_p1_fdev.len_bytes(), d1_p1_fdev.len_bytes());
     assert_eq!(p0_p1_fdev.len_bytes(), d0_p1_fdev.len_bytes());
 
@@ -962,26 +950,26 @@ fn doc1_gpt_symmetric_partition_verification() {
         (&p0_p2_dev, MemberRole::Parity),
     ] {
         let p2_fdev = FileDev::open(p2_dev, false).unwrap();
-        assert_eq!(p2_fdev.len_bytes(), MEMBER_META_TAIL_BYTES);
-        let anchor = block_on(probe_anchor(&p2_fdev))
-            .unwrap()
-            .expect("Partition 2 anchor missing");
-        assert_eq!(anchor.array_guid, report.array_guid);
-        assert_eq!(anchor.role, expected_role);
-        let geom = geometry_from_anchor(p2_fdev.len_bytes(), &anchor).unwrap();
-        let doc = block_on(read_best(&p2_fdev, &geom, Some(&report.array_guid)))
+        assert_eq!(p2_fdev.len_bytes(), DEFAULT_META_PARTITION_BYTES);
+        let doc = block_on(read_best(&p2_fdev, Some(&report.array_guid)))
             .unwrap()
             .expect("Partition 2 ConfigMirror doc missing");
         assert_eq!(doc.meta.array_name, "sympool");
-        assert_eq!(doc.meta.metadata_mode, MetadataMode::Gpt);
+        assert_eq!(doc.meta.config_placement, ConfigPlacement::All);
         assert_eq!(doc.meta.members.len(), 3);
+        assert!(
+            doc.meta
+                .members
+                .iter()
+                .any(|m| m.role == expected_role && m.has_config)
+        );
     }
 
     // ---- Delete host `pools_dir` AND omit `p0` (P=1): surviving data disks MUST still
     //      yield the complete `ArrayMeta` from their Partition 2! ----
     fs::remove_dir_all(&pools_dir).expect("delete host pools_dir");
     assert_eq!(
-        classify_pool_locality(report.array_guid, &pools_dir),
+        classify_pool_locality(report.array_guid, std::slice::from_ref(&pools_dir)),
         PoolLocality::Foreign
     );
 
@@ -994,8 +982,13 @@ fn doc1_gpt_symmetric_partition_verification() {
     symlink(&d1_p1_dev, surviving_scan.join("disk-d1-part1")).unwrap();
     symlink(&d1_p2_dev, surviving_scan.join("disk-d1-part2")).unwrap();
 
-    let discovered = discover_all_pools(&run_dir, Some(&pools_dir), Some(&surviving_scan), false)
-        .expect("discover_all_pools with p0 omitted and host pools_dir deleted");
+    let discovered = discover_all_pools(
+        &run_dir,
+        std::slice::from_ref(&pools_dir),
+        Some(&surviving_scan),
+        false,
+    )
+    .expect("discover_all_pools with p0 omitted and host pools_dir deleted");
     let kp = discovered
         .iter()
         .find(|p| p.pool_guid == report.array_guid)
@@ -1003,7 +996,7 @@ fn doc1_gpt_symmetric_partition_verification() {
     assert_eq!(kp.pool_name, "sympool");
     assert_eq!(kp.locality, PoolLocality::Foreign);
     let disc_meta = kp.meta.as_ref().expect("discovered ArrayMeta");
-    assert_eq!(disc_meta.metadata_mode, MetadataMode::Gpt);
+    assert_eq!(disc_meta.config_placement, ConfigPlacement::All);
     assert_eq!(disc_meta.members.len(), 3);
 
     // Even a SINGLE surviving data disk whole-device symlink (no p0, no d1, no host store)
@@ -1011,13 +1004,12 @@ fn doc1_gpt_symmetric_partition_verification() {
     let single_d0_scan = dir.path().join("single_d0_scan");
     fs::create_dir_all(&single_d0_scan).unwrap();
     symlink(loop_d0.path(), single_d0_scan.join("disk-d0")).unwrap();
-    let single_groups = scan_groups(&single_d0_scan).expect("scan_groups on single d0");
+    let single_groups = probe_pools_in(Some(&single_d0_scan)).expect("probe_pools_in on single d0");
     let single_grp = single_groups
         .get(&report.array_guid)
         .expect("sympool discovered from single surviving d0");
-    let single_meta = single_grp.meta.as_ref().expect("ArrayMeta from single d0");
-    assert_eq!(single_meta.array_name, "sympool");
-    assert_eq!(single_meta.members.len(), 3);
+    assert_eq!(single_grp.meta.array_name, "sympool");
+    assert_eq!(single_grp.meta.members.len(), 3);
 
     drop((loop_d0, loop_d1, loop_p0));
 
@@ -1025,9 +1017,13 @@ fn doc1_gpt_symmetric_partition_verification() {
     let db_img = dir.path().join("append_data.img");
     create_sized_file(&db_img, RAW_DISK_BYTES).unwrap();
 
-    let db_specs =
-        plan_existing_single_part_gpt(RAW_DISK_BYTES, lbs, "adopted-p1", MEMBER_META_TAIL_BYTES)
-            .unwrap();
+    let db_specs = plan_existing_single_part_gpt(
+        RAW_DISK_BYTES,
+        lbs,
+        "adopted-p1",
+        DEFAULT_META_PARTITION_BYTES,
+    )
+    .unwrap();
     let db_tbl_before = write_and_verify_gpt_file(&db_img, RAW_DISK_BYTES, lbs, &db_specs).unwrap();
     let db_p1 = db_tbl_before.partition(1).unwrap();
 
@@ -1046,8 +1042,7 @@ fn doc1_gpt_symmetric_partition_verification() {
     )
     .unwrap();
 
-    let appended =
-        plan_append_meta_partition(&db_tbl_before, MEMBER_META_TAIL_BYTES, "sym").unwrap();
+    let appended = plan_append_meta_partition(&db_tbl_before, "sym").unwrap();
     let db_f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1070,7 +1065,7 @@ fn doc1_gpt_symmetric_partition_verification() {
     sfdisk_verify(loop_db.path()).expect("sfdisk --verify appended GPT");
     assert_eq!(
         FileDev::open(&db_p2_dev, false).unwrap().len_bytes(),
-        MEMBER_META_TAIL_BYTES
+        DEFAULT_META_PARTITION_BYTES
     );
 
     drop(loop_db);
@@ -1087,7 +1082,7 @@ fn doc1_gpt_symmetric_partition_verification() {
 }
 
 // ============================================================================
-// 2. Keep-Existing-Data XFS Adoption Conformance (`--mode gpt --keep-existing-data`)
+// 2. Keep-Existing-Data XFS Adoption Conformance (`--config-placement all --keep-existing-data`)
 // ============================================================================
 
 #[test]
@@ -1104,9 +1099,13 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     // 1. Create a pre-populated 400 MiB GPT XFS data disk with 16 MiB free tail space.
     let data_img = dir.path().join("existing_xfs.img");
     create_sized_file(&data_img, XFS_DISK_BYTES).unwrap();
-    let d_init_specs =
-        plan_existing_single_part_gpt(XFS_DISK_BYTES, lbs, "existing-xfs", MEMBER_META_TAIL_BYTES)
-            .unwrap();
+    let d_init_specs = plan_existing_single_part_gpt(
+        XFS_DISK_BYTES,
+        lbs,
+        "existing-xfs",
+        DEFAULT_META_PARTITION_BYTES,
+    )
+    .unwrap();
     let d_tbl_before =
         write_and_verify_gpt_file(&data_img, XFS_DISK_BYTES, lbs, &d_init_specs).unwrap();
     let d_p1_len = d_tbl_before.partition(1).unwrap().len_bytes(lbs);
@@ -1125,9 +1124,9 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     xfs_repair_check(&d_p1_dev).expect("initial xfs_repair -n");
     let sha_p1_before = sha256_path(&d_p1_dev).unwrap();
 
-    // 2. Format via real `format_pool_with_options(MetadataMode::Gpt, DataInitMode::Adopt)`
-    //    (the backing path of `ferraid pool create --mode gpt --keep-existing-data`) paired
-    //    with an equal-sized 400 MiB blank parity disk.
+    // 2. Format via real `format_pool_with_options(ConfigPlacement::All, DataInitMode::Adopt)`
+    //    (the backing path of `ferraid pool create --config-placement all --keep-existing-data`)
+    //    paired with an equal-sized 400 MiB blank parity disk.
     let parity_img = dir.path().join("parity_adopt.img");
     create_sized_file(&parity_img, XFS_DISK_BYTES).unwrap();
     let loop_p = LoopDev::attach_partscan(&parity_img).expect("attach parity loop");
@@ -1139,13 +1138,13 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             data_init: DataInitMode::Adopt,
-            host_config_dir: Some(pools_dir.clone()),
+            host_config_dirs: vec![pools_dir.clone()],
             ..Default::default()
         },
     )
-    .expect("format Gpt pool with --keep-existing-data");
+    .expect("format All pool with --keep-existing-data");
 
     let d_p2_dev = loop_d.wait_part(2).expect("adopted data p2");
     let p_p1_dev = loop_p.wait_part(1).expect("parity p1");
@@ -1169,19 +1168,35 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     assert_eq!(
         sha256_path(&d_p1_dev).unwrap(),
         sha_p1_before,
-        "Partition 1 bytes MUST be bit-for-bit identical after --mode gpt --keep-existing-data"
+        "Partition 1 bytes MUST be bit-for-bit identical after --keep-existing-data"
     );
     assert!(
-        block_on(probe_anchor(&FileDev::open(&d_p2_dev, false).unwrap()))
-            .unwrap()
-            .is_some_and(|a| a.array_guid == report.array_guid && a.role == MemberRole::Data),
-        "adopted data disk must carry Partition 2 Data anchor"
+        block_on(read_best(
+            &FileDev::open(&d_p2_dev, false).unwrap(),
+            Some(&report.array_guid)
+        ))
+        .unwrap()
+        .is_some_and(|doc| {
+            doc.meta
+                .members
+                .iter()
+                .any(|m| m.role == MemberRole::Data && m.has_config)
+        }),
+        "adopted data disk must carry Partition 2 ConfigPage"
     );
     assert!(
-        block_on(probe_anchor(&FileDev::open(&p_p2_dev, false).unwrap()))
-            .unwrap()
-            .is_some_and(|a| a.array_guid == report.array_guid && a.role == MemberRole::Parity),
-        "parity disk must carry Partition 2 Parity anchor"
+        block_on(read_best(
+            &FileDev::open(&p_p2_dev, false).unwrap(),
+            Some(&report.array_guid)
+        ))
+        .unwrap()
+        .is_some_and(|doc| {
+            doc.meta
+                .members
+                .iter()
+                .any(|m| m.role == MemberRole::Parity && m.has_config)
+        }),
+        "parity disk must carry Partition 2 ConfigPage"
     );
 
     // Direct ejected read-only mount BEFORE even starting ublk works cleanly!
@@ -1205,15 +1220,11 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
 
     // 3. Phase A: Read-only ublk boot -> verify initial XFS -> raw P1 SHA-256 unchanged!
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                read_only: true,
-                ..Default::default()
-            },
-        )
-        .expect("start adopted pool read-only");
+        let mut opts = StartOptions::for_pool("adoptpool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        opts.read_only = true;
+        let handle =
+            start_array_with_options(&devices, opts).expect("start adopted pool read-only");
         assert!(handle.read_only);
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         let mp = tempfile::tempdir().unwrap();
@@ -1231,7 +1242,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     );
     xfs_repair_check(&d_p1_dev).expect("xfs_repair -n after RO adopt");
     assert!(
-        block_on(probe_anchor(&FileDev::open(&d_p1_dev, false).unwrap()))
+        block_on(read_best(&FileDev::open(&d_p1_dev, false).unwrap(), None))
             .unwrap()
             .is_none()
     );
@@ -1246,14 +1257,9 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         max_file_size: 64 * 1024,
     };
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                ..Default::default()
-            },
-        )
-        .expect("start adopted pool R/W");
+        let mut opts = StartOptions::for_pool("adoptpool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle = start_array_with_options(&devices, opts).expect("start adopted pool R/W");
         assert!(!handle.was_clean, "first R/W boot runs initial parity sync");
         assert!(handle.recovered_regions > 0);
 
@@ -1271,13 +1277,15 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
             mnt.unmount().expect("unmount R/W");
         }
 
-        // Fail & rebuild parity disk p0, then fail d0 to prove parity holds full XFS truth!
-        handle.fail("p0").expect("fail p0");
-        handle.reattach("p0").expect("reattach p0");
-        let rep = handle.wait_rebuild().expect("rebuild p0");
+        // Fail & rebuild parity disk parity-0, then fail data-0 to prove parity holds full XFS truth!
+        handle.fail("parity-0").expect("fail parity-0");
+        handle.reattach("parity-0").expect("reattach parity-0");
+        let rep = handle.wait_rebuild().expect("rebuild parity-0");
         assert_eq!(rep.error, None);
 
-        handle.fail("d0").expect("fail d0 for degraded XFS read");
+        handle
+            .fail("data-0")
+            .expect("fail data-0 for degraded XFS read");
         flush_bufs(&vdev0).expect("flushbufs vdev0");
         {
             let mp = tempfile::tempdir().unwrap();
@@ -1299,7 +1307,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
 
     // 5. Verify direct raw mount of Partition 1 without ferraid sees both initial & new files!
     assert!(
-        block_on(probe_anchor(&FileDev::open(&d_p1_dev, false).unwrap()))
+        block_on(read_best(&FileDev::open(&d_p1_dev, false).unwrap(), None))
             .unwrap()
             .is_none()
     );
@@ -1483,7 +1491,8 @@ fn doc1_foreign_import_roundtrip() {
             MemberRole::Data,
             "ferraid-data-f",
             "foreignpool",
-            MEMBER_META_TAIL_BYTES,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap(),
     )
@@ -1498,7 +1507,8 @@ fn doc1_foreign_import_roundtrip() {
             MemberRole::Data,
             "ferraid-data-f",
             "foreignpool",
-            MEMBER_META_TAIL_BYTES,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap(),
     )
@@ -1513,7 +1523,8 @@ fn doc1_foreign_import_roundtrip() {
             MemberRole::Parity,
             "ferraid-parity-f",
             "foreignpool",
-            MEMBER_META_TAIL_BYTES,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap(),
     )
@@ -1530,37 +1541,33 @@ fn doc1_foreign_import_roundtrip() {
     let p0_p2 = loop_p0.wait_part(2).unwrap();
 
     let p0_p1_part = p0_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
-    let p0_p2_part = p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
     let p1_len = p0_p1_part.len_bytes(lbs);
-    let p2_len = p0_p2_part.len_bytes(lbs);
 
-    let (array_guid, _p_guids, p2_geom) = format_gpt_on_p2(
+    let intent_dir = dir.path().join("intents");
+    let (array_guid, p_guids) = format_gpt_on_p2(
         "foreignpool",
         &pools_dir,
+        &intent_dir,
         &[
             DataLoopSpec {
-                name: "d0".into(),
                 p1_len,
-                p2_len,
-                part_uuid: d0_tbl.partition(1).unwrap().part_uuid_str(),
-                disk_guid: d0_tbl.disk_guid_str(),
+                part_uuid: d0_tbl.partition(1).unwrap().part_uuid_guid(),
+                meta_part_uuid: d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+                    .part_uuid_guid(),
                 p2_dev_path: d0_p2.clone(),
             },
             DataLoopSpec {
-                name: "d1".into(),
                 p1_len,
-                p2_len,
-                part_uuid: d1_tbl.partition(1).unwrap().part_uuid_str(),
-                disk_guid: d1_tbl.disk_guid_str(),
+                part_uuid: d1_tbl.partition(1).unwrap().part_uuid_guid(),
+                meta_part_uuid: d1_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+                    .part_uuid_guid(),
                 p2_dev_path: d1_p2.clone(),
             },
         ],
         &[ParityLoopSpec {
-            name: "p0".into(),
             p1_len,
-            p2_len,
-            p1_uuid: p0_p1_part.part_uuid_str(),
-            disk_guid: p0_tbl.disk_guid_str(),
+            part_uuid: p0_p1_part.part_uuid_guid(),
+            meta_part_uuid: p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
             p2_dev_path: p0_p2.clone(),
         }],
         RIG_REGION_SIZE,
@@ -1580,14 +1587,10 @@ fn doc1_foreign_import_roundtrip() {
 
     // 1. Initial boot, write markers, clean stop (parity clean at epoch 0).
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                ..Default::default()
-            },
-        )
-        .expect("initial local boot");
+        let mut opts = StartOptions::for_pool("foreignpool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        opts.intent_log_dir = Some(intent_dir.clone());
+        let handle = start_array_with_options(&devices, opts).expect("initial local boot");
         write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
         write_marker(&handle.vdevs()[1].bdev_path, MARK_OFF, &m1).unwrap();
         handle.stop().expect("clean stop");
@@ -1597,19 +1600,16 @@ fn doc1_foreign_import_roundtrip() {
     let pool_host_dir = pools_dir.join(array_guid.to_hex());
     fs::remove_dir_all(&pool_host_dir).expect("delete host pool config dir");
     assert_eq!(
-        classify_pool_locality(array_guid, &pools_dir),
+        classify_pool_locality(array_guid, std::slice::from_ref(&pools_dir)),
         PoolLocality::Foreign
     );
 
-    // Default start MUST refuse Foreign pool without creating local config.json.
-    let err = match start_array_with_options(
-        &devices,
-        StartOptions {
-            host_config_dir: Some(pools_dir.clone()),
-            allow_foreign: false,
-            ..Default::default()
-        },
-    ) {
+    // Default start MUST refuse Foreign pool without creating local config.img.
+    let mut foreign_opts = StartOptions::for_pool("foreignpool");
+    foreign_opts.host_config_dirs = vec![pools_dir.clone()];
+    foreign_opts.intent_log_dir = Some(intent_dir.clone());
+    foreign_opts.allow_foreign = false;
+    let err = match start_array_with_options(&devices, foreign_opts) {
         Ok(_) => panic!("foreign pool MUST be refused when allow_foreign=false"),
         Err(e) => e,
     };
@@ -1618,27 +1618,28 @@ fn doc1_foreign_import_roundtrip() {
         "expected FOREIGN refusal, got {err:#}"
     );
     assert!(
-        !pool_host_dir.join(CONFIG_FILENAME).exists(),
-        "refused foreign boot must not materialize local config.json"
+        !pool_host_dir.join(CONFIG_IMG_FILENAME).exists(),
+        "refused foreign boot must not materialize local config.img"
     );
 
-    // 3. Explicit foreign import: materialize host store + bump_all_parity_epochs + commit!
+    // 3. Explicit foreign import: materialize host config.img + bump_all_parity_epochs + commit!
     {
-        let d2_geom = data_meta_geometry(p2_len).unwrap();
+        let host_cfg = pool_host_dir.join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&host_cfg).unwrap();
         let d0_p2_fdev = FileDev::open(&d0_p2, true).unwrap();
         let d1_p2_fdev = FileDev::open(&d1_p2, true).unwrap();
         let p0_p2_fdev = FileDev::open(&p0_p2, true).unwrap();
-        let store = PosixHostConfigStore::in_base_dir(&pools_dir, array_guid);
+        let host_fdev = FileDev::open(&host_cfg, true).unwrap();
         let (mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
-                (d0_p2_fdev, d2_geom),
-                (d1_p2_fdev, d2_geom),
-                (p0_p2_fdev, p2_geom),
+                (d0_p2_fdev, ReplicaOrigin::Disk),
+                (d1_p2_fdev, ReplicaOrigin::Disk),
+                (p0_p2_fdev, ReplicaOrigin::Disk),
+                (host_fdev, ReplicaOrigin::Host),
             ],
-            vec![store],
             Some(&array_guid),
         ))
-        .expect("assemble foreign Partition 2s into host store");
+        .expect("assemble foreign Partition 2s into host config.img");
         let seq = block_on(mirror.update(|m| {
             let bumped = m.bump_all_parity_epochs().expect("bump_all_parity_epochs");
             assert_eq!(bumped, 1);
@@ -1648,18 +1649,18 @@ fn doc1_foreign_import_roundtrip() {
     }
 
     assert_eq!(
-        classify_pool_locality(array_guid, &pools_dir),
+        classify_pool_locality(array_guid, std::slice::from_ref(&pools_dir)),
         PoolLocality::Local
     );
-    let imported_cfg = read_verified_config_file(&pool_host_dir.join(CONFIG_FILENAME))
-        .expect("imported host config.json valid");
+    let imported_cfg = read_verified_config_img(&pool_host_dir.join(CONFIG_IMG_FILENAME))
+        .expect("imported host config.img valid");
     assert_eq!(imported_cfg.seqno, 2);
     assert_eq!(
         imported_cfg
             .meta
             .members
             .iter()
-            .find(|m| m.name == "p0")
+            .find(|m| m.label() == "parity-0")
             .unwrap()
             .parity_epoch,
         1
@@ -1667,11 +1668,11 @@ fn doc1_foreign_import_roundtrip() {
 
     // Layer 2 check: prior clean epoch-0 IntentLog is now rejected when expecting epoch 1.
     {
-        let p2_fdev = FileDev::open(&p0_p2, false).unwrap();
-        let win = p2_geom.intent_window(p2_fdev).unwrap();
-        let exp1 = intent_params_with_epoch(array_guid.uuid16(), RIG_REGION_SIZE, p1_len, 1);
+        let ipath = pool_intent_path(&intent_dir, &array_guid.to_hex(), &p_guids[0].to_hex());
+        let idev = FileDev::open(&ipath, false).unwrap();
+        let exp1 = intent_params_with_epoch(array_guid.0, RIG_REGION_SIZE, p1_len, 1);
         assert!(
-            block_on(open_parity_intent(win, array_guid.uuid16(), Some(&exp1)))
+            block_on(open_parity_intent(idev, array_guid.0, Some(&exp1)))
                 .unwrap()
                 .is_none(),
             "prior epoch-0 clean log must be rejected after foreign import epoch bump"
@@ -1680,15 +1681,12 @@ fn doc1_foreign_import_roundtrip() {
 
     // 4. Local boot succeeds with allow_foreign=false, triggers forced resync, and preserves data!
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                allow_foreign: false,
-                ..Default::default()
-            },
-        )
-        .expect("local boot after foreign import");
+        let mut opts = StartOptions::for_pool("foreignpool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        opts.intent_log_dir = Some(intent_dir.clone());
+        opts.allow_foreign = false;
+        let handle =
+            start_array_with_options(&devices, opts).expect("local boot after foreign import");
         assert!(
             !handle.was_clean && handle.recovered_regions > 0,
             "foreign import with bumped parity_epoch MUST force full parity resync"
@@ -1708,15 +1706,11 @@ fn doc1_foreign_import_roundtrip() {
 
     // 5. Subsequent local reboot is clean with 0 regions recovered.
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                host_config_dir: Some(pools_dir),
-                allow_foreign: false,
-                ..Default::default()
-            },
-        )
-        .expect("clean local reboot");
+        let mut opts = StartOptions::for_pool("foreignpool");
+        opts.host_config_dirs = vec![pools_dir];
+        opts.intent_log_dir = Some(intent_dir);
+        opts.allow_foreign = false;
+        let handle = start_array_with_options(&devices, opts).expect("clean local reboot");
         assert!(handle.was_clean);
         assert_eq!(handle.recovered_regions, 0);
         handle.stop().expect("clean stop");
@@ -1754,7 +1748,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             MemberRole::Data,
             "ferraid-data-fp",
             "fencepool",
-            MEMBER_META_TAIL_BYTES,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap(),
     )
@@ -1769,7 +1764,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             MemberRole::Parity,
             "ferraid-parity-fp",
             "fencepool",
-            MEMBER_META_TAIL_BYTES,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap(),
     )
@@ -1783,27 +1779,22 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
     let p0_p2 = loop_p0.wait_part(2).unwrap();
 
     let p0_p1_part = p0_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
-    let p0_p2_part = p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
     let p1_len = p0_p1_part.len_bytes(lbs);
-    let p2_len = p0_p2_part.len_bytes(lbs);
 
-    let (array_guid, _p_guids, p2_geom) = format_gpt_on_p2(
+    let (array_guid, p_guids) = format_gpt_on_p2(
         "fencepool",
         &pools_dir,
+        &pools_dir,
         &[DataLoopSpec {
-            name: "d0".into(),
             p1_len,
-            p2_len,
-            part_uuid: d0_tbl.partition(1).unwrap().part_uuid_str(),
-            disk_guid: d0_tbl.disk_guid_str(),
+            part_uuid: d0_tbl.partition(1).unwrap().part_uuid_guid(),
+            meta_part_uuid: d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
             p2_dev_path: d0_p2.clone(),
         }],
         &[ParityLoopSpec {
-            name: "p0".into(),
             p1_len,
-            p2_len,
-            p1_uuid: p0_p1_part.part_uuid_str(),
-            disk_guid: p0_tbl.disk_guid_str(),
+            part_uuid: p0_p1_part.part_uuid_guid(),
+            meta_part_uuid: p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
             p2_dev_path: p0_p2.clone(),
         }],
         RIG_REGION_SIZE,
@@ -1812,7 +1803,9 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     let all_devs = vec![d0_p1.clone(), d0_p2.clone(), p0_p1.clone(), p0_p2.clone()];
     let degraded_devs = vec![d0_p1.clone(), d0_p2.clone()];
-    let cfg_path = pools_dir.join(array_guid.to_hex()).join(CONFIG_FILENAME);
+    let cfg_path = pools_dir
+        .join(array_guid.to_hex())
+        .join(CONFIG_IMG_FILENAME);
     let wl_v1 = small_workload(0xFE01);
     let wl_post = WorkloadConfig {
         seed: 0xFE02,
@@ -1823,15 +1816,9 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     // 1. Initial boot: mkfs.xfs + populate wl_v1 + clean stop.
     {
-        let handle = start_array_with_options(
-            &all_devs,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("initial boot");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle = start_array_with_options(&all_devs, opts).expect("initial boot");
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         test_fs::mkfs(&vdev0, FsType::Xfs).expect("mkfs.xfs");
         let mp = tempfile::tempdir().unwrap();
@@ -1843,51 +1830,40 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     // One healthy reboot to verify clean restart after mkfs.xfs.
     {
-        let handle = start_array_with_options(
-            &all_devs,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("healthy reboot after mkfs.xfs");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle =
+            start_array_with_options(&all_devs, opts).expect("healthy reboot after mkfs.xfs");
         assert!(handle.was_clean);
         assert_eq!(handle.recovered_regions, 0);
         handle.stop().expect("clean stop #2");
     }
 
-    let base_cfg = read_verified_config_file(&cfg_path).expect("base config");
+    let base_cfg = read_verified_config_img(&cfg_path).expect("base config.img");
     let seqno_base = base_cfg.seqno;
     let base_p0 = base_cfg
         .meta
         .members
         .iter()
-        .find(|m| m.name == "p0")
+        .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(base_p0.state, MemberState::Ok);
     assert_eq!(base_p0.parity_epoch, 0);
 
-    // ---- Part A: Degraded `--read-only` boot with sole parity p0 ABSENT ----
+    // ---- Part A: Degraded `--read-only` boot with sole parity parity-0 ABSENT ----
     {
-        let handle = start_array_with_options(
-            &degraded_devs,
-            StartOptions {
-                allow_degraded: true,
-                read_only: true,
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("degraded RO boot");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.allow_degraded = true;
+        opts.read_only = true;
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle = start_array_with_options(&degraded_devs, opts).expect("degraded RO boot");
         assert!(handle.read_only);
         assert_eq!(handle.recovered_regions, 0);
 
         let st = handle.status().unwrap();
         assert!(st.read_only);
         assert_eq!(st.config_seqno, seqno_base);
-        let p0_st = st.members.iter().find(|m| m.name == "p0").unwrap();
+        let p0_st = st.members.iter().find(|m| m.label() == "parity-0").unwrap();
         assert_eq!(p0_st.state, MemberState::Ok);
         assert_eq!(p0_st.health, DiskHealth::Absent);
 
@@ -1924,29 +1900,24 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         handle.stop().expect("stop RO degraded");
     }
 
-    // Host config untouched: still seqno_base, p0 Ok at parity_epoch == 0.
-    let ro_after_cfg = read_verified_config_file(&cfg_path).expect("config after RO");
+    // Host config untouched: still seqno_base, parity-0 Ok at parity_epoch == 0.
+    let ro_after_cfg = read_verified_config_img(&cfg_path).expect("config.img after RO");
     assert_eq!(ro_after_cfg.seqno, seqno_base);
     let ro_p0 = ro_after_cfg
         .meta
         .members
         .iter()
-        .find(|m| m.name == "p0")
+        .find(|m| m.label() == "parity-0")
         .unwrap();
     assert_eq!(ro_p0.state, MemberState::Ok);
     assert_eq!(ro_p0.parity_epoch, 0);
 
     // Replug p0 after RO degraded boot -> ZERO resync!
     {
-        let handle = start_array_with_options(
-            &all_devs,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("replug p0 after RO degraded");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle =
+            start_array_with_options(&all_devs, opts).expect("replug p0 after RO degraded");
         assert!(
             handle.was_clean && handle.recovered_regions == 0,
             "replug after --read-only degraded boot MUST require 0 resync"
@@ -1956,26 +1927,20 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     // ---- Part B: Degraded R/W boot with p0 ABSENT -> fence -> XFS writes -> stale replug ----
     {
-        let handle = start_array_with_options(
-            &degraded_devs,
-            StartOptions {
-                allow_degraded: true,
-                read_only: false,
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("degraded R/W boot");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.allow_degraded = true;
+        opts.read_only = false;
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle = start_array_with_options(&degraded_devs, opts).expect("degraded R/W boot");
 
-        // Pre-write fence MUST already be durable in host config.json!
-        let fenced_cfg = read_verified_config_file(&cfg_path).expect("fenced host config");
+        // Pre-write fence MUST already be durable in host config.img!
+        let fenced_cfg = read_verified_config_img(&cfg_path).expect("fenced host config.img");
         assert_eq!(fenced_cfg.seqno, seqno_base + 1);
         let fenced_p0 = fenced_cfg
             .meta
             .members
             .iter()
-            .find(|m| m.name == "p0")
+            .find(|m| m.label() == "parity-0")
             .unwrap();
         assert_eq!(fenced_p0.state, MemberState::Failed);
         assert_eq!(fenced_p0.parity_epoch, 1);
@@ -1993,11 +1958,11 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     // Layer 2 check: stale p0's epoch-0 intent log is rejected when expecting epoch 1.
     {
-        let p2_fdev = FileDev::open(&p0_p2, false).unwrap();
-        let win = p2_geom.intent_window(p2_fdev).unwrap();
-        let exp1 = intent_params_with_epoch(array_guid.uuid16(), RIG_REGION_SIZE, p1_len, 1);
+        let ipath = pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_guids[0].to_hex());
+        let idev = FileDev::open(&ipath, false).unwrap();
+        let exp1 = intent_params_with_epoch(array_guid.0, RIG_REGION_SIZE, p1_len, 1);
         assert!(
-            block_on(open_parity_intent(win, array_guid.uuid16(), Some(&exp1)))
+            block_on(open_parity_intent(idev, array_guid.0, Some(&exp1)))
                 .unwrap()
                 .is_none(),
             "stale epoch-0 intent log MUST be rejected when expecting epoch 1"
@@ -2006,28 +1971,23 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
     // Replug stale p0: assembly adopts seqno_base + 1 and keeps p0 Failed!
     {
-        let handle = start_array_with_options(
-            &all_devs,
-            StartOptions {
-                host_config_dir: Some(pools_dir.clone()),
-                pool_hint: Some("fencepool".into()),
-                ..Default::default()
-            },
-        )
-        .expect("boot with replugged stale p0");
+        let mut opts = StartOptions::for_pool("fencepool");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+        let handle =
+            start_array_with_options(&all_devs, opts).expect("boot with replugged stale p0");
         let st = handle.status().unwrap();
         assert_eq!(st.config_seqno, seqno_base + 1);
-        let p0_st = st.members.iter().find(|m| m.name == "p0").unwrap();
+        let p0_st = st.members.iter().find(|m| m.label() == "parity-0").unwrap();
         assert_eq!(p0_st.state, MemberState::Failed);
         assert_eq!(p0_st.health, DiskHealth::Failed);
 
-        // Reattach p0 -> rebuilds full parity at parity_epoch == 1.
-        handle.reattach("p0").expect("reattach p0");
-        let rep = handle.wait_rebuild().expect("wait p0 rebuild");
+        // Reattach parity-0 -> rebuilds full parity at parity_epoch == 1.
+        handle.reattach("parity-0").expect("reattach parity-0");
+        let rep = handle.wait_rebuild().expect("wait parity-0 rebuild");
         assert_eq!(rep.error, None);
 
-        // Fail d0 and prove degraded XFS read reconstructs BOTH wl_v1 and wl_post!
-        handle.fail("d0").expect("fail d0");
+        // Fail data-0 and prove degraded XFS read reconstructs BOTH wl_v1 and wl_post!
+        handle.fail("data-0").expect("fail data-0");
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         flush_bufs(&vdev0).expect("flushbufs vdev0");
         let mp = tempfile::tempdir().unwrap();
@@ -2047,7 +2007,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 }
 
 // ============================================================================
-// 6. External Mode Zero-Touch & Secondary `--config-backup` Recovery
+// 6. External Mode Zero-Touch & Equal Multi-Dir Host Config Recovery
 // ============================================================================
 
 #[test]
@@ -2058,13 +2018,15 @@ fn doc1_external_secondary_mirror_recovery() {
         .prefix("ferraid-doc1-external-")
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir");
-    let pools_dir = dir.path().join("pools");
-    let backup_mirror = dir.path().join("backup_mirror");
-    fs::create_dir_all(&backup_mirror).unwrap();
+    let host_dir_a = dir.path().join("host_a");
+    let host_dir_b = dir.path().join("host_b");
+    fs::create_dir_all(&host_dir_a).unwrap();
+    fs::create_dir_all(&host_dir_b).unwrap();
+    let host_dirs = vec![host_dir_a.clone(), host_dir_b.clone()];
     let lbs = 512u64;
 
     // 3 pre-existing 64 MiB 1-partition GPT disks with ZERO free tail space
-    // and sentinel payloads: `--mode external` MUST leave every disk untouched!
+    // and sentinel payloads: `--config-placement host` MUST leave every disk untouched!
     let d0_img = dir.path().join("d0.img");
     let d1_img = dir.path().join("d1.img");
     let p0_img = dir.path().join("p0.img");
@@ -2100,7 +2062,7 @@ fn doc1_external_secondary_mirror_recovery() {
     let d1_p1 = loop_d1.wait_part(1).unwrap();
     let p0_p1 = loop_p0.wait_part(1).unwrap();
 
-    // Format via real `format_pool_with_options(MetadataMode::External)` + `--config-backup`.
+    // Format via real `format_pool_with_options(ConfigPlacement::Host)` with two equal host config dirs.
     let report = format_pool_with_options(
         "external-vm-pool",
         &[d0_p1.clone(), d1_p1.clone()],
@@ -2108,60 +2070,61 @@ fn doc1_external_secondary_mirror_recovery() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
-            metadata_mode: MetadataMode::External,
+            config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dir: Some(pools_dir.clone()),
-            config_mirrors: vec![backup_mirror.clone()],
+            host_config_dirs: host_dirs.clone(),
             ..Default::default()
         },
     )
-    .expect("format External pool with --config-backup");
+    .expect("format Host pool with two equal host config dirs");
     let array_guid = report.array_guid;
     assert_eq!(report.config_redundancy_warning, None);
 
-    // Verify ALL 3 member disks are byte-for-byte untouched after `--mode external` format!
+    // Verify ALL 3 member disks are byte-for-byte untouched after `--config-placement host` format!
     assert_eq!(
         sha256_path(&d0_img).unwrap(),
         sha_d0_before,
-        "External format must not write any bytes to d0"
+        "Host-config format must not write any bytes to d0"
     );
     assert_eq!(
         sha256_path(&d1_img).unwrap(),
         sha_d1_before,
-        "External format must not write any bytes to d1"
+        "Host-config format must not write any bytes to d1"
     );
     assert_eq!(
         sha256_path(&p0_img).unwrap(),
         sha_p0_before,
-        "External format must not write any bytes to p0"
+        "Host-config format must not write any bytes to p0"
     );
 
-    let pool_dir = pools_dir.join(array_guid.to_hex());
-    let primary_cfg = pool_dir.join(CONFIG_FILENAME);
-    let backup_cfg = backup_mirror
+    let cfg_a = host_dir_a
         .join(array_guid.to_hex())
-        .join(CONFIG_FILENAME);
-    assert!(read_verified_config_file(&primary_cfg).is_some());
-    assert!(read_verified_config_file(&backup_cfg).is_some());
-    assert!(external_intent_path(&pool_dir, 0).is_file());
+        .join(CONFIG_IMG_FILENAME);
+    let cfg_b = host_dir_b
+        .join(array_guid.to_hex())
+        .join(CONFIG_IMG_FILENAME);
+    let cfg_doc = read_verified_config_img(&cfg_a).expect("host_a config.img valid");
+    let p0_id = cfg_doc
+        .meta
+        .members
+        .iter()
+        .find(|m| m.role == MemberRole::Parity)
+        .expect("parity member")
+        .part_uuid
+        .to_hex();
+    let intent_p0 = pool_intent_path(&host_dir_a, &array_guid.to_hex(), &p0_id);
+    assert!(read_verified_config_img(&cfg_b).is_some());
+    assert!(intent_p0.is_file());
 
     let devices = vec![d0_p1.clone(), d1_p1.clone(), p0_p1.clone()];
-    let base_opts = StartOptions {
-        host_config_dir: Some(pools_dir.clone()),
-        pool_hint: Some("external-vm-pool".into()),
-        ..Default::default()
-    };
+    let mut base_opts = StartOptions::for_pool("external-vm-pool");
+    base_opts.host_config_dirs = host_dirs.clone();
 
     // 1a. Read-only boot verifies pre-existing sentinels and leaves ALL 3 disks untouched.
     {
-        let handle = start_array_with_options(
-            &devices,
-            StartOptions {
-                read_only: true,
-                ..base_opts.clone()
-            },
-        )
-        .expect("External RO boot");
+        let mut ro_opts = base_opts.clone();
+        ro_opts.read_only = true;
+        let handle = start_array_with_options(&devices, ro_opts).expect("External RO boot");
         assert!(handle.read_only);
         assert_eq!(
             read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
@@ -2186,16 +2149,16 @@ fn doc1_external_secondary_mirror_recovery() {
             start_array_with_options(&devices, base_opts.clone()).expect("External boot #1");
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         let st = handle.status().unwrap();
-        assert_eq!(st.metadata_mode, MetadataMode::External);
+        assert_eq!(st.config_placement, ConfigPlacement::Host);
         assert!(st.warnings.is_empty());
-        assert!(external_intent_path(&pool_dir, 0).is_file());
+        assert!(intent_p0.is_file());
 
         write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
         write_marker(&handle.vdevs()[1].bdev_path, MARK_OFF, &m1).unwrap();
         handle.stop().expect("clean stop #1");
     }
 
-    // Confirm zero ferraid anchors on ALL three disks (partition nodes AND whole disks).
+    // Confirm zero ferraid ConfigPage / IntentHeaderPage on ALL three disks (partition nodes AND whole disks).
     for dev in [
         &d0_p1,
         &d1_p1,
@@ -2205,29 +2168,34 @@ fn doc1_external_secondary_mirror_recovery() {
         &loop_p0.path().to_path_buf(),
     ] {
         let fdev = FileDev::open(dev, false).unwrap();
-        assert!(block_on(probe_anchor(&fdev)).unwrap().is_none());
+        assert!(block_on(read_best(&fdev, None)).unwrap().is_none());
+        assert!(
+            block_on(open_parity_intent(fdev, array_guid.0, None))
+                .unwrap()
+                .is_none()
+        );
     }
 
-    // 2. Corrupt primary `config.json`, then boot directly with `--config-backup <backup_mirror>`:
-    //    2PC boot recovery MUST recover automatically from the peer backup directory,
-    //    roll primary `config.json` forward cleanly, and preserve 0 resync + markers + scrub!
-    fs::write(&primary_cfg, b"{corrupt primary config json!\n").unwrap();
-    assert!(read_verified_config_file(&primary_cfg).is_none());
+    // 2. Corrupt host_a `config.img`, then boot with equal `[host_dir_a, host_dir_b]`:
+    //    locality remains Local via host_dir_b, 2PC boot recovery repairs host_a
+    //    automatically, and preserves 0 resync + markers + scrub!
+    corrupt_config_img_in_place(&cfg_a).unwrap();
+    assert!(read_verified_config_img(&cfg_a).is_none());
+    assert_eq!(
+        classify_pool_locality(array_guid, &host_dirs),
+        PoolLocality::Local
+    );
 
     {
-        let recovery_opts = StartOptions {
-            extra_config_mirrors: vec![backup_mirror.clone()],
-            ..base_opts.clone()
-        };
-        let handle = start_array_with_options(&devices, recovery_opts)
-            .expect("boot recovery from peer --config-backup directory");
+        let handle = start_array_with_options(&devices, base_opts.clone())
+            .expect("boot recovery from equal host_dir_b");
         assert!(
             handle.was_clean && handle.recovered_regions == 0,
-            "boot after peer config backup recovery with intact intent_p0.img must be clean"
+            "boot after equal host dir recovery with intact intent_p0.img must be clean"
         );
         assert!(
-            read_verified_config_file(&primary_cfg).is_some(),
-            "roll_forward must automatically repair primary config.json"
+            read_verified_config_img(&cfg_a).is_some(),
+            "roll_forward must automatically repair host_a config.img"
         );
         assert_eq!(
             read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
@@ -2237,32 +2205,31 @@ fn doc1_external_secondary_mirror_recovery() {
             read_dev(&handle.vdevs()[1].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
             m1
         );
-        let scrub = handle.scrub().expect("scrub after backup recovery");
+        let scrub = handle.scrub().expect("scrub after equal host dir recovery");
         assert_eq!(scrub.scrub_report().unwrap().repaired_parity, 0);
         handle.stop().expect("clean stop #2");
     }
 
-    // 3. Delete primary `config.json` completely and reboot with `--config-backup <backup_mirror>`:
-    //    must also discover from peer backup directory and recreate primary `config.json`.
-    fs::remove_file(&primary_cfg).expect("delete primary config.json");
+    // 3. Delete host_a `config.img` completely and reboot with equal `[host_dir_a, host_dir_b]`:
+    //    locality remains Local via host_dir_b, and boot recreates host_a `config.img`.
+    fs::remove_file(&cfg_a).expect("delete host_a config.img");
+    assert_eq!(
+        classify_pool_locality(array_guid, &host_dirs),
+        PoolLocality::Local
+    );
     {
-        let recovery_opts = StartOptions {
-            extra_config_mirrors: vec![backup_mirror],
-            ..base_opts.clone()
-        };
-        let handle = start_array_with_options(&devices, recovery_opts)
-            .expect("boot recovery after deleting primary config.json");
+        let handle = start_array_with_options(&devices, base_opts.clone())
+            .expect("boot recovery after deleting host_a config.img");
         assert!(handle.was_clean && handle.recovered_regions == 0);
-        assert!(read_verified_config_file(&primary_cfg).is_some());
+        assert!(read_verified_config_img(&cfg_a).is_some());
         handle.stop().expect("clean stop #3");
     }
 
-    // 4. Delete `intent_p0.img` -> next boot recreates all-dirty with 0 data loss!
-    let intent_p0 = external_intent_path(&pool_dir, 0);
-    fs::remove_file(&intent_p0).expect("delete intent_p0.img");
+    // 4. Delete `intent_<member>.img` -> next boot recreates all-dirty with 0 data loss!
+    fs::remove_file(&intent_p0).expect("delete host intent file");
     {
         let handle =
-            start_array_with_options(&devices, base_opts).expect("boot after deleted intent_p0");
+            start_array_with_options(&devices, base_opts).expect("boot after deleted intent file");
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         assert!(intent_p0.is_file());
         assert_eq!(
@@ -2273,6 +2240,6 @@ fn doc1_external_secondary_mirror_recovery() {
             read_dev(&handle.vdevs()[1].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
             m1
         );
-        handle.stop().expect("clean stop #3");
+        handle.stop().expect("clean stop #4");
     }
 }

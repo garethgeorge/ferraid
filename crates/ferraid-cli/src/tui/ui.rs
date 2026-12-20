@@ -6,7 +6,7 @@
 //! deterministically without a real TTY.
 
 use ferraid_core::array::{DiskHealth, OpUnit};
-use ferraid_core::meta::{MemberRole, ParityScheme};
+use ferraid_core::meta::MemberRole;
 use ferraid_proto::rpc::Severity;
 use ferraid_proto::status::ArrayState;
 use ferraid_proto::telemetry::LatencyHist;
@@ -22,7 +22,7 @@ use ratatui::widgets::{
 
 use crate::render::{
     RenderStyle, bps_to_mib_str, format_event_kind, human_bytes, human_count, human_duration_ms,
-    opt_us_to_ms, progress_bar, scheme_with_parity,
+    opt_us_to_ms, parity_coding_label, progress_bar,
 };
 
 use super::state::{AppState, PoolSession};
@@ -188,7 +188,7 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             .filter(|m| m.role == MemberRole::Data)
             .count();
         let parity_cnt = st.members.len().saturating_sub(data_cnt);
-        let scheme = scheme_with_parity(st.parity_scheme, parity_cnt);
+        let scheme = parity_coding_label(parity_cnt);
         let (state_color, badge) = match st.state {
             ArrayState::Healthy if st.warnings.is_empty() => (Color::Green, "●"),
             ArrayState::Healthy | ArrayState::Degraded => (Color::Yellow, "▲"),
@@ -475,7 +475,6 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         return;
     };
     let st = &snap.status;
-    let is_nonraid = st.parity_scheme == ParityScheme::NonraidPq;
 
     let header = Row::new(vec![
         " ",
@@ -504,14 +503,14 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 .copied()
                 .unwrap_or_default();
             let rates = dr.io;
-            let role = if is_nonraid && m.role == MemberRole::Parity {
-                match m.slot {
-                    Some(0) => "parity-P",
-                    Some(29) => "parity-Q",
+            let role = match m.role {
+                MemberRole::Parity => match m.slot {
+                    0 => "parity-P",
+                    1 => "parity-Q",
+                    2 => "parity-R",
                     _ => "parity",
-                }
-            } else {
-                crate::cli::role_str(m.role)
+                },
+                MemberRole::Data => crate::cli::role_str(m.role),
             };
             let (health_str, health_color) = match m.health {
                 DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
@@ -524,8 +523,9 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
+            let label = m.label();
             let intent = if m.role == MemberRole::Parity {
-                if st.intent_degraded_members.contains(&m.name) {
+                if st.intent_degraded_members.contains(&label) {
                     "▲ err".into()
                 } else {
                     format!("{}/s", dr.intent_writes_per_sec)
@@ -539,7 +539,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             } else {
                 snap.vdevs
                     .iter()
-                    .find(|v| v.name == m.name)
+                    .find(|v| v.label == label)
                     .and_then(|v| v.mounts.first())
                     .map(|mnt| mnt.mountpoint.clone())
                     .unwrap_or_else(|| "(unmnt)".into())
@@ -552,7 +552,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             };
             Row::new(vec![
                 Cell::from(if selected { ">" } else { " " }),
-                Cell::from(m.name.clone()),
+                Cell::from(label),
                 Cell::from(role),
                 Cell::from(health_str).style(fg_style(state.use_color, health_color)),
                 Cell::from(format!("{:>3}/{:>3}", rates.read_iops, rates.write_iops)),
@@ -583,7 +583,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         rows,
         [
             Constraint::Length(1),
-            Constraint::Length(6),
+            Constraint::Length(9),
             Constraint::Length(8),
             Constraint::Length(13),
             Constraint::Length(9),
@@ -623,10 +623,11 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
         })
         .unwrap_or_default();
 
+    let member_label = member.label();
     let vdev_note = snap
         .vdevs
         .iter()
-        .find(|v| v.name == member.name)
+        .find(|v| v.label == member_label)
         .map(|v| {
             let sym = v
                 .symlink_path
@@ -638,7 +639,7 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
         .unwrap_or_default();
     let title = format!(
         " DRILL-DOWN: {} ({}{vdev_note}) ",
-        member.name,
+        member_label,
         if member.dev_path.is_empty() {
             "no device"
         } else {

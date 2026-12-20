@@ -9,9 +9,9 @@
 //!      parity, 64 KiB granule, 4 KiB `io_align`, final `span = 4 KiB`)
 //!    - `512 B`-aligned non-4K tail (`[65_536 + 512]` and `P = 2` RS
 //!      `[65_536 + 512, 512]` with `atomic_unit = 512`, final `span = 512 B`)
-//! 2. Epoch-bound `IntentLog` header (`HDR_LEN = 41`, `parity_epoch: u64`):
+//! 2. Epoch-bound `IntentLog` header (`IntentHeaderPage`, `SealedPage`, `parity_epoch: u64`):
 //!    - round-trip across create, mark, clear, clean shutdown, and reopen
-//!    - legacy truncated 33-byte header rejected (`IntentError::NoValidHeader`)
+//!    - legacy SVP v1 header & bad-magic/version v2 header rejected (`IntentError::NoValidHeader`)
 //!    - epoch mismatch detection & all-dirty recreation at new epoch
 //! 3. `IntentLocation::External` `intent_degraded` resilience on fatal `EIO`:
 //!    - `ExternalIntentErrorPolicy::DegradeIntent` (writes continue, parity HDD
@@ -29,10 +29,15 @@ use ferraid_core::array::{
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
-use ferraid_core::intent::{IntentError, IntentLog, IntentParams, device_len_required};
+use ferraid_core::format::sealed::{
+    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole as SealedPageRole, SEALED_BODY_LEN,
+    SealedPage,
+};
+use ferraid_core::intent::{
+    IntentError, IntentHeaderPage, IntentLog, IntentParams, device_len_required,
+};
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::parity::ParityCode;
+use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -64,7 +69,7 @@ fn check_parity_exact(
     let n_parity = parity.len();
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
-    let mut code = ParityCode::new(data_lens.len(), n_parity).unwrap();
+    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
 
     for gpos in 0..parity_cover.div_ceil(granule) {
         let gs = (gpos * granule) as usize;
@@ -80,10 +85,20 @@ fn check_parity_exact(
                 v
             })
             .collect();
-        let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
+        let data_shards: Vec<DataShard<'_>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
         let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
+        let mut par_shards: Vec<ParityShardMut<'_>> = pout
+            .iter_mut()
+            .enumerate()
+            .map(|(j, v)| {
+                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+            })
+            .collect();
+        code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
             if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
                 return Err(format!(
@@ -98,7 +113,7 @@ fn check_parity_exact(
 /// Read every vdev completely through `core` (using `io_align`-sized final
 /// chunks so partial tails are read cleanly) and compare against `shadow`.
 async fn verify_all_exact(
-    core: &ArrayCore<SimDev, SimDev>,
+    core: &ArrayCore<SimDev>,
     data_lens: &[u64],
     shadow: &[Vec<u8>],
     granule: u64,
@@ -121,7 +136,7 @@ async fn verify_all_exact(
 }
 
 struct ExactRig {
-    core: Rc<ArrayCore<SimDev, SimDev>>,
+    core: Rc<ArrayCore<SimDev>>,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
     intents: Vec<SimDev>,
@@ -183,7 +198,7 @@ fn reopen_exact_rig(
     intents: Vec<SimDev>,
     recreate_all_dirty: bool,
     parity_epoch: u64,
-) -> Rc<ArrayCore<SimDev, SimDev>> {
+) -> Rc<ArrayCore<SimDev>> {
     let layout = ArrayLayout::new(
         GRANULE_64K,
         REGION_64K,
@@ -924,55 +939,102 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
         assert_ne!(log.params().parity_epoch(), expected_next.parity_epoch());
     }
 
-    // Part B: Truncated legacy 33-byte header payloads are rejected as NoValidHeader.
-    let v1_dev = SimDev::new(device_len_required(16), substream(seed, "intent-v1"));
-    let mut v1_hdr = vec![0u8; 33];
-    v1_hdr[0..16].copy_from_slice(&UUID);
-    v1_hdr[16..24].copy_from_slice(&16u64.to_le_bytes());
-    v1_hdr[24..32].copy_from_slice(&REGION_64K.to_le_bytes());
-    v1_hdr[32] = 0;
+    // Part B: Legacy SVP v1 header payloads (both 33-byte and 41-byte) AND
+    // malformed v2 headers (bad magic / bad version) are rejected as NoValidHeader.
+    for hdr_len in [33usize, 41usize] {
+        let v1_dev = SimDev::new(
+            device_len_required(16),
+            substream(seed ^ hdr_len as u64, "intent-v1"),
+        );
+        let mut v1_hdr = vec![0u8; hdr_len];
+        v1_hdr[0..16].copy_from_slice(&UUID);
+        v1_hdr[16..24].copy_from_slice(&16u64.to_le_bytes());
+        v1_hdr[24..32].copy_from_slice(&REGION_64K.to_le_bytes());
+        v1_hdr[32] = 0;
 
-    let mut bitmap_bytes = vec![0u8; 2];
-    bitmap_bytes[0] = 0b0000_0101;
+        let mut bitmap_bytes = vec![0u8; 2];
+        bitmap_bytes[0] = 0b0000_0101;
 
-    {
-        let d = v1_dev.clone();
-        drive(&mut ex, async move {
-            let mut page = AlignedBuf::new(PAGE_SIZE);
-            for slot in 0..2u64 {
-                seal_page(
-                    PageRole::IntentLog,
-                    &UUID,
-                    slot + 1,
-                    &v1_hdr,
-                    page.as_mut_slice(),
-                )
-                .unwrap();
-                d.write_at(slot * PAGE_SIZE as u64, &page).await.unwrap();
-            }
-            for slot in 0..2u64 {
-                seal_page(
-                    PageRole::IntentBitmap,
-                    &UUID,
-                    slot + 3,
-                    &bitmap_bytes,
-                    page.as_mut_slice(),
-                )
-                .unwrap();
-                d.write_at((2 + slot) * PAGE_SIZE as u64, &page)
-                    .await
-                    .unwrap();
-            }
-            d.flush().await.unwrap();
-        });
+        let seal_legacy_v1 = |role: u8, epoch: u64, payload: &[u8], out: &mut [u8]| {
+            out.fill(0);
+            out[0..8].copy_from_slice(&0x5356_5031_4645_5252u64.to_le_bytes()); // legacy v1 magic
+            out[8..10].copy_from_slice(&1u16.to_le_bytes());
+            out[10] = role;
+            out[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[16..32].copy_from_slice(&UUID);
+            out[32..40].copy_from_slice(&epoch.to_le_bytes());
+            out[40..40 + payload.len()].copy_from_slice(payload);
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            h.update(&out[..SEALED_BODY_LEN]);
+            h.update(&[0u8; 16]);
+            out[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&h.digest128().to_le_bytes());
+        };
+
+        {
+            let d = v1_dev.clone();
+            drive(&mut ex, async move {
+                let mut page = AlignedBuf::new(PAGE_SIZE);
+                for slot in 0..2u64 {
+                    seal_legacy_v1(1, slot + 1, &v1_hdr, page.as_mut_slice());
+                    d.write_at(slot * PAGE_SIZE as u64, &page).await.unwrap();
+                }
+                for slot in 0..2u64 {
+                    seal_legacy_v1(2, slot + 3, &bitmap_bytes, page.as_mut_slice());
+                    d.write_at((2 + slot) * PAGE_SIZE as u64, &page)
+                        .await
+                        .unwrap();
+                }
+                d.flush().await.unwrap();
+            });
+        }
+
+        {
+            let d = v1_dev.clone();
+            let err = drive(&mut ex, async move { IntentLog::open(d).await.err() });
+            assert!(
+                matches!(err, Some(IntentError::NoValidHeader)),
+                "legacy {hdr_len}-byte SVP intent header must be rejected, got {err:?}"
+            );
+        }
     }
 
+    // Bad-magic / bad-version v2 SealedPage headers also fail cleanly with NoValidHeader.
+    let bad_v2_dev = SimDev::new(device_len_required(16), substream(seed, "intent-bad-v2"));
     {
-        let d = v1_dev.clone();
-        let err = drive(&mut ex, async move { IntentLog::open(d).await.err() });
+        let d = bad_v2_dev.clone();
+        let bad_magic_hdr = IntentHeaderPage {
+            magic: *b"BADMAGIC",
+            format_version: FORMAT_VERSION.into(),
+            role: SealedPageRole::IntentHeader as u8,
+            clean_shutdown: 1,
+            reserved: 0u16.into(),
+            array_guid: UUID,
+            epoch: 1u64.into(),
+            region_count: 16u64.into(),
+            region_size: REGION_64K.into(),
+            parity_epoch: 0u64.into(),
+            reserved_tail: [0u8; 4016],
+        };
+        let bad_ver_hdr = IntentHeaderPage {
+            magic: FORMAT_MAGIC,
+            format_version: 1u32.into(),
+            ..bad_magic_hdr
+        };
+        drive(&mut ex, async move {
+            let mut buf = AlignedBuf::new(PAGE_SIZE);
+            SealedPage::seal_into(&bad_magic_hdr, &mut buf);
+            d.write_at(0, &buf).await.unwrap();
+            SealedPage::seal_into(&bad_ver_hdr, &mut buf);
+            d.write_at(PAGE_SIZE as u64, &buf).await.unwrap();
+            d.flush().await.unwrap();
+        });
+        let err = drive(
+            &mut ex,
+            async move { IntentLog::open(bad_v2_dev).await.err() },
+        );
         assert!(
             matches!(err, Some(IntentError::NoValidHeader)),
-            "legacy 33-byte intent header must be rejected, got {err:?}"
+            "bad-magic/bad-version v2 header must yield NoValidHeader, got {err:?}"
         );
     }
 }

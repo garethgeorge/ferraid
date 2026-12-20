@@ -269,7 +269,7 @@ impl QueueBridge {
 /// registered with the coordinator once vdevs come online.
 #[derive(Debug, Clone)]
 pub struct AttachedVdevBinding {
-    pub name: String,
+    pub label: String,
     pub dev_id: i32,
     pub bdev_path: String,
     pub symlink_path: Option<String>,

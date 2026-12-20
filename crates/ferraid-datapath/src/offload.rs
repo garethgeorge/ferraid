@@ -6,15 +6,20 @@
 //! via [`smol::unblock`] or [`unblock_with_timeout`].
 
 use std::fmt;
+#[cfg(test)]
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 /// Failure returned when an offloaded blocking operation cannot complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffloadError {
     /// The operation did not finish within the requested timeout.
+    #[cfg(test)]
     TimedOut(Duration),
     /// The offloaded closure panicked on the worker thread.
     Panicked,
@@ -23,6 +28,7 @@ pub enum OffloadError {
 impl fmt::Display for OffloadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(test)]
             Self::TimedOut(d) => write!(f, "offload operation timed out after {d:?}"),
             Self::Panicked => write!(f, "offload worker task panicked"),
         }
@@ -36,6 +42,7 @@ impl std::error::Error for OffloadError {}
 ///
 /// If `timeout` elapses before a worker starts `f`, the worker observes the
 /// timed-out flag and skips running `f`.
+#[cfg(test)]
 pub async fn unblock_with_timeout<F, R>(timeout: Duration, f: F) -> Result<R, OffloadError>
 where
     F: FnOnce() -> R + Send + 'static,

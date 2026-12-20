@@ -173,14 +173,15 @@ impl State {
         f
     }
 
-    /// Validate alignment and bounds for `[off, off+len)`.
-    fn validate(&self, off: u64, len: usize) -> DevResult<()> {
+    /// Validate alignment and bounds for `[off, off+len)` within a window of
+    /// length `win_len`.
+    fn validate_in(&self, win_len: u64, off: u64, len: usize) -> DevResult<()> {
         let au = self.atomic_unit as u64;
         if !off.is_multiple_of(au) || !(len as u64).is_multiple_of(au) {
             return Err(DevError::InvalidRange);
         }
         let end = off.checked_add(len as u64).ok_or(DevError::InvalidRange)?;
-        if end > self.len_bytes {
+        if end > win_len {
             return Err(DevError::InvalidRange);
         }
         Ok(())
@@ -212,10 +213,21 @@ fn delay_of(fault: &Option<FaultAction>) -> u32 {
     }
 }
 
+/// Point-in-time durable snapshot of a [`SimDev`] (models an OS/VM snapshot
+/// that can be restored after a power cut or rollback).
+#[derive(Clone, Debug)]
+pub struct SimDevSnapshot {
+    len_bytes: u64,
+    durable: BTreeMap<u64, Box<[u8]>>,
+    dead: bool,
+}
+
 /// Cheap-cloneable handle to a simulated block device.
 #[derive(Clone)]
 pub struct SimDev {
     state: Rc<RefCell<State>>,
+    base: u64,
+    slice_len: Option<u64>,
 }
 
 impl SimDev {
@@ -248,7 +260,53 @@ impl SimDev {
         };
         Self {
             state: Rc::new(RefCell::new(state)),
+            base: 0,
+            slice_len: None,
         }
+    }
+
+    /// Return a windowed sub-slice `[base, base + len)` backed by the same simulated device.
+    pub fn slice(&self, base: u64, len: u64) -> DevResult<Self> {
+        let st = self.state.borrow();
+        let au = st.atomic_unit as u64;
+        if !base.is_multiple_of(au) || !len.is_multiple_of(au) {
+            return Err(DevError::InvalidRange);
+        }
+        let cur_len = self.slice_len.unwrap_or(st.len_bytes);
+        let end = base.checked_add(len).ok_or(DevError::InvalidRange)?;
+        if end > cur_len {
+            return Err(DevError::InvalidRange);
+        }
+        let abs_base = self.base.checked_add(base).ok_or(DevError::InvalidRange)?;
+        Ok(Self {
+            state: Rc::clone(&self.state),
+            base: abs_base,
+            slice_len: Some(len),
+        })
+    }
+
+    fn window_len(&self, st: &State) -> u64 {
+        self.slice_len.unwrap_or(st.len_bytes)
+    }
+
+    /// Capture the current durable state for VM/OS snapshot rollback chaos tests.
+    pub fn snapshot(&self) -> SimDevSnapshot {
+        let st = self.state.borrow();
+        SimDevSnapshot {
+            len_bytes: st.len_bytes,
+            durable: st.durable.clone(),
+            dead: st.dead,
+        }
+    }
+
+    /// Roll back durable state to an earlier [`SimDevSnapshot`], discarding
+    /// any buffered volatile writes.
+    pub fn restore(&self, snap: &SimDevSnapshot) {
+        let mut st = self.state.borrow_mut();
+        st.len_bytes = snap.len_bytes;
+        st.durable = snap.durable.clone();
+        st.volatile.clear();
+        st.dead = snap.dead;
     }
 
     // --- fault configuration ------------------------------------------------
@@ -349,13 +407,6 @@ impl SimDev {
         st.volatile.clear();
     }
 
-    /// Process kill: the drive's cache outlives the daemon, so the volatile
-    /// cache is kept untouched. (The harness drops in-flight futures via the
-    /// executor's `clear_tasks`.)
-    pub fn process_kill(&self) {
-        // Intentionally a no-op on device state.
-    }
-
     /// Models the drive draining its cache on its own: move a random subset of
     /// non-`drop_on_flush` volatile sectors to durable.
     pub fn spontaneous_destage(&self) {
@@ -375,18 +426,25 @@ impl SimDev {
 
     // --- oracle backdoors ---------------------------------------------------
 
-    /// Full durable image, zero-filled for absent sectors. This is ground
-    /// truth after a crash, for the oracle to compare against.
+    /// Full durable image of this view, zero-filled for absent sectors. This
+    /// is ground truth after a crash, for the oracle to compare against.
     pub fn durable_snapshot(&self) -> Vec<u8> {
         let st = self.state.borrow();
         let au = st.atomic_unit as usize;
-        let mut out = vec![0u8; st.len_bytes as usize];
+        let win_len = self.window_len(&st) as usize;
+        let mut out = vec![0u8; win_len];
+        let base_sector = self.base / au as u64;
         for (&sector, data) in &st.durable {
-            let start = sector as usize * au;
-            let end = (start + au).min(out.len());
-            if start < out.len() {
-                out[start..end].copy_from_slice(&data[..end - start]);
+            if sector < base_sector {
+                continue;
             }
+            let rel_sector = (sector - base_sector) as usize;
+            let start = rel_sector.saturating_mul(au);
+            if start >= win_len {
+                continue;
+            }
+            let end = (start + au).min(win_len);
+            out[start..end].copy_from_slice(&data[..end - start]);
         }
         out
     }
@@ -395,16 +453,18 @@ impl SimDev {
     /// record the range in the ledger. Absent sectors are materialized.
     pub fn corrupt_durable(&self, off: u64, len: u64, rng: &mut ChaCha8Rng) {
         let mut st = self.state.borrow_mut();
-        st.ledger.push(CorruptionRecord { off, len });
-        let end = (off + len).min(st.len_bytes);
-        if len == 0 || off >= end {
+        let win_len = self.window_len(&st);
+        let abs_off = self.base.saturating_add(off);
+        let abs_end = abs_off.saturating_add(len).min(self.base + win_len);
+        st.ledger.push(CorruptionRecord { off: abs_off, len });
+        if len == 0 || abs_off >= abs_end {
             return;
         }
         let au = st.atomic_unit as u64;
-        for sector in (off / au)..=((end - 1) / au) {
+        for sector in (abs_off / au)..=((abs_end - 1) / au) {
             let sec_start = sector * au;
-            let lo = off.max(sec_start);
-            let hi = end.min(sec_start + au);
+            let lo = abs_off.max(sec_start);
+            let hi = abs_end.min(sec_start + au);
             let mut data = st
                 .durable
                 .get(&sector)
@@ -482,7 +542,8 @@ impl std::fmt::Debug for SimDev {
 
 impl BlockDev for SimDev {
     fn len_bytes(&self) -> u64 {
-        self.state.borrow().len_bytes
+        let st = self.state.borrow();
+        self.window_len(&st)
     }
 
     fn io_align(&self) -> u32 {
@@ -496,7 +557,8 @@ impl BlockDev for SimDev {
             if st.dead {
                 return Err(DevError::Dead);
             }
-            st.validate(off, buf.len())?;
+            let win_len = self.window_len(&st);
+            st.validate_in(win_len, off, buf.len())?;
             st.take_fault(OpKind::Read)
         };
 
@@ -518,7 +580,7 @@ impl BlockDev for SimDev {
         if st.dead {
             return Err(DevError::Dead);
         }
-        st.read_into(off, buf.as_mut_slice());
+        st.read_into(self.base + off, buf.as_mut_slice());
         if matches!(fault, Some(FaultAction::SilentCorruptRead)) {
             let n = buf.len();
             if n > 0 {
@@ -536,7 +598,8 @@ impl BlockDev for SimDev {
             if st.dead {
                 return Err(DevError::Dead);
             }
-            st.validate(off, buf.len())?;
+            let win_len = self.window_len(&st);
+            st.validate_in(win_len, off, buf.len())?;
             st.take_fault(OpKind::Write)
         };
 
@@ -564,15 +627,16 @@ impl BlockDev for SimDev {
             return Ok(());
         }
         let au = st.atomic_unit as u64;
+        let win_len = self.window_len(&st);
         let dest_off = if let Some(FaultAction::MisdirectedWrite { target_off }) = fault {
             let len = buf.len() as u64;
-            let max_off = st.len_bytes - len;
+            let max_off = win_len - len;
             let num_slots = (max_off / au) + 1;
-            let landed = ((target_off / au) % num_slots) * au;
+            let landed = self.base + (((target_off / au) % num_slots) * au);
             st.ledger.push(CorruptionRecord { off: landed, len });
             landed
         } else {
-            off
+            self.base + off
         };
         let start_sector = dest_off / au;
         for (i, chunk) in buf.as_slice().chunks(au as usize).enumerate() {
@@ -665,11 +729,6 @@ impl MarkovFaultModel {
         Self {
             state: MarkovState::Healthy,
         }
-    }
-
-    /// Start a new model in an explicit initial state.
-    pub fn with_state(state: MarkovState) -> Self {
-        Self { state }
     }
 
     /// Current Markov state.
@@ -1296,5 +1355,32 @@ mod tests {
         }
         assert_eq!(dev.fault_fires().transient_eio, pushed as u64);
         assert_eq!(dev.fault_fires().fatal_eio, 0);
+    }
+
+    #[test]
+    fn slice_and_snapshot_restore_work() {
+        let dev = SimDev::new(16 * 1024, substream(100, "slice-snap"));
+        assert!(matches!(dev.slice(513, 512), Err(DevError::InvalidRange)));
+        assert!(matches!(
+            dev.slice(12 * 1024, 8 * 1024),
+            Err(DevError::InvalidRange)
+        ));
+
+        let s = dev.slice(4096, 8192).unwrap();
+        assert_eq!(s.len_bytes(), 8192);
+        block_on(s.write_at(0, &buf_of(0x42, 4096))).unwrap();
+        block_on(s.flush()).unwrap();
+        let snap = dev.snapshot();
+        assert!(sector_is(&s.durable_snapshot(), 0, 0x42));
+        assert!(sector_is(&dev.durable_snapshot(), 8, 0x42));
+
+        // Unflushed + durable write after snapshot are rolled back by restore().
+        block_on(s.write_at(4096, &buf_of(0x99, 4096))).unwrap();
+        block_on(s.flush()).unwrap();
+        assert!(sector_is(&s.durable_snapshot(), 8, 0x99));
+
+        dev.restore(&snap);
+        assert!(sector_is(&s.durable_snapshot(), 0, 0x42));
+        assert!(sector_is(&s.durable_snapshot(), 8, 0));
     }
 }

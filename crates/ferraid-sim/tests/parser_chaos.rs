@@ -6,124 +6,125 @@
 //! trailing garbage, wrong roles/UUIDs, invalid UTF-8, deeply nested/oversized
 //! JSON, and **valid-checksum (XXH3-128) hostile payloads**:
 //!
-//! 1. `format::svp::{read_page, open_page, seal_page}`
-//! 2. `meta_region::{probe_anchor, MetaGeometry}` (exercising private `decode_anchor`)
-//! 3. `intent::IntentLog::open` (with valid-SVP hostile `region_count`/`region_size`)
+//! 1. `format::sealed::SealedPage::{seal_to_bytes, seal_into, open}` across all 4 `PageRole`s
+//! 2. `rebuild_state::{RebuildState, compute_resume_plan}` + `inspect_config_device`
+//! 3. `intent::IntentLog::open` (with valid-`SealedPage` hostile headers & bitmaps)
 //! 4. `meta::{ArrayMeta, Guid}` JSON deserialization + `validate()` + `resolve_member_spec()`
 //! 5. `rpc::{RpcRequest, RpcResponse}` JSON deserialization
-//! 6. `config_store::{read_slot, read_best, ConfigMirror::read_agree}` (torn windows,
-//!    valid-SVP hostile headers, and valid-SVP + valid-XXH3-128 hostile JSON blobs)
+//! 6. `config_store::{read_both_slots, read_best, ConfigMirror::read_agree}` (torn slots,
+//!    valid-`SealedPage` hostile headers, and valid-`payload_hash` hostile `ConfigPayload`s)
 
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    ConfigMirror, ConfigStoreError, NoHost, read_best, read_slot, write_slot,
+    CommitPhase, ConfigMirror, ConfigStoreError, ReplicaOrigin, read_best, read_both_slots,
+    write_slot,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::svp::{
-    HEADER_LEN, PAGE_SIZE, PAYLOAD_CAPACITY, PageRole, SVP_MAGIC, SVP_VERSION, SvpError,
-    TRAILER_LEN, open_page, read_page, seal_page,
+use ferraid_core::format::config_page::{
+    CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigDecodeError, ConfigPage, SlotInspectStatus,
+    inspect_config_device,
 };
-use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
+use ferraid_core::format::sealed::{
+    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
+};
+use ferraid_core::intent::{
+    IntentBitmapPage, IntentError, IntentHeaderPage, IntentLog, IntentParams, REGIONS_PER_PAGE,
+};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-    ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MAX_ARRAY_NAME_LEN,
+    MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole, MemberState,
 };
-use ferraid_core::meta_region::{
-    Anchor, META_FORMAT_VERSION, MetaGeometry, MetaParams, probe_anchor,
-};
+use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
 use ferraid_proto::rpc::{
-    ArrayEvent, ArrayState, ConfirmFlags, JobAction, LatencyHist, MemberStatus, MetadataStatus,
-    PlanAction, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, VdevStatus, WireRequest,
-    WireResponse,
+    ArrayEvent, ConfirmFlags, JobAction, LatencyHist, PlanAction, RpcErrorCode, RpcRequest,
+    RpcResponse, StatusInfo, VdevStatus, WireRequest, WireResponse,
 };
-use ferraid_proto::status::ArrayStatus;
+use ferraid_proto::status::{ArrayState, ArrayStatus, MemberStatus, MetadataStatus};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use xxhash_rust::xxh3::{Xxh3, xxh3_128};
+use xxhash_rust::xxh3::xxh3_128;
 
 const PAGE: u64 = PAGE_SIZE as u64;
+const CONFIG_BYTES: u64 = CONFIG_MIN_BYTES;
 
 fn sample_guid(seed: u8) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     for (i, byte) in b.iter_mut().enumerate() {
         *byte = seed.wrapping_add(i as u8);
     }
     Guid(b)
 }
 
-fn sample_geom() -> MetaGeometry {
-    MetaGeometry::for_data(
-        16 * PAGE,
-        MetaParams {
-            config_slot_bytes: 2 * PAGE,
-        },
-    )
-    .unwrap()
-}
-
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
         array_guid: sample_guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
+        config_placement: ConfigPlacement::All,
         members: vec![
             MemberMeta {
-                guid: sample_guid(0x10),
-                name: "d0".into(),
+                part_uuid: sample_guid(0x10),
                 role: MemberRole::Data,
                 state: MemberState::Ok,
                 usable_bytes: 1 << 20,
-                io_offset: 0,
-                slot: None,
+                slot: 0,
                 parity_epoch: 0,
-                tail_geom: Some(sample_geom()),
-                identity: None,
+                has_config: true,
+                meta_part_uuid: sample_guid(0x11),
+                intent_part_uuid: Guid::ZERO,
             },
             MemberMeta {
-                guid: sample_guid(0x20),
-                name: "d1".into(),
+                part_uuid: sample_guid(0x20),
                 role: MemberRole::Data,
                 state: MemberState::Ok,
                 usable_bytes: 1 << 20,
-                io_offset: 0,
-                slot: None,
+                slot: 1,
                 parity_epoch: 0,
-                tail_geom: Some(sample_geom()),
-                identity: None,
+                has_config: true,
+                meta_part_uuid: sample_guid(0x21),
+                intent_part_uuid: Guid::ZERO,
             },
             MemberMeta {
-                guid: sample_guid(0x30),
-                name: "p0".into(),
+                part_uuid: sample_guid(0x30),
                 role: MemberRole::Parity,
                 state: MemberState::Ok,
                 usable_bytes: 1 << 20,
-                io_offset: 0,
-                slot: None,
+                slot: 0,
                 parity_epoch: 0,
-                tail_geom: Some(sample_geom()),
-                identity: None,
+                has_config: true,
+                meta_part_uuid: sample_guid(0x31),
+                intent_part_uuid: Guid::ZERO,
             },
         ],
-        replacements: vec![],
         lineage: vec![],
     }
 }
 
-/// Stamp a valid XXH3-128 SVP trailer onto an arbitrary 4096-byte page buffer.
-fn stamp_svp_trailer(page: &mut [u8]) {
+fn sample_rebuild_state() -> RebuildState {
+    RebuildState {
+        array_guid: sample_guid(0xAA),
+        member_role: MemberRole::Data,
+        clean_pause: false,
+        old_part_uuid: sample_guid(0x10),
+        new_part_uuid: sample_guid(0x40),
+        new_meta_part_uuid: sample_guid(0x41),
+        new_intent_part_uuid: Guid::ZERO,
+        cursor_granule: 128,
+        parity_epoch: 7,
+    }
+}
+
+/// Stamp a valid XXH3-128 SealedPage trailer onto an arbitrary 4096-byte page buffer.
+fn stamp_sealed_trailer(page: &mut [u8]) {
     assert_eq!(page.len(), PAGE_SIZE);
-    let mut h = Xxh3::new();
-    h.update(&page[..PAGE_SIZE - TRAILER_LEN]);
-    h.update(&[0u8; TRAILER_LEN]);
-    page[PAGE_SIZE - TRAILER_LEN..].copy_from_slice(&h.digest128().to_le_bytes());
+    let digest = xxh3_128(&page[..SEALED_BODY_LEN]).to_le_bytes();
+    page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&digest);
 }
 
 /// Mutate a byte buffer with deterministic structure-unaware perturbations
@@ -203,34 +204,45 @@ async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
 }
 
 // ============================================================================
-// 1. SVP page parser fuzzer (`read_page`, `open_page`, `seal_page`)
+// 1. SealedPage parser fuzzer (`SealedPage::open`, `ConfigPage`, `RebuildState`)
 // ============================================================================
 
 #[test]
-fn fuzz_svp_page_parser() {
-    let mut rng = substream(0x5F90_0001, "parser_chaos.svp");
-    let uuid = sample_guid(0xAA).uuid16();
-    let other_uuid = sample_guid(0xBB).uuid16();
-    let roles = [
-        PageRole::IntentLog,
-        PageRole::IntentBitmap,
-        PageRole::MetaAnchor,
-        PageRole::ConfigHeader,
+fn fuzz_sealed_page_parser() {
+    let mut rng = substream(0x5F90_0001, "parser_chaos.sealed");
+    let meta = sample_meta();
+    let guid = meta.array_guid;
+    let other_guid = sample_guid(0xBB);
+
+    let cfg_page =
+        ConfigPage::try_from_meta(&meta, 7, 11, CommitPhase::Committed, Hash128::ZERO).unwrap();
+    let valid_cfg_bytes = SealedPage::seal_to_bytes(&cfg_page);
+
+    let hdr_page = IntentHeaderPage::new(&IntentParams::new(guid.0, 4096, 64), 5, true);
+    let valid_hdr_bytes = SealedPage::seal_to_bytes(&hdr_page);
+
+    let bm_page = IntentBitmapPage::new(guid.0, 5, &[0x5A; 16]);
+    let valid_bm_bytes = SealedPage::seal_to_bytes(&bm_page);
+
+    let valid_rb_bytes = sample_rebuild_state().encode_page();
+
+    let baselines = [
+        valid_cfg_bytes,
+        valid_hdr_bytes,
+        valid_bm_bytes,
+        valid_rb_bytes,
     ];
 
-    // Valid baseline page for mutation.
-    let mut valid_page = vec![0u8; PAGE_SIZE];
-    seal_page(
-        PageRole::ConfigHeader,
-        &uuid,
-        7,
-        b"hello-ferraid",
-        &mut valid_page,
-    )
-    .unwrap();
+    // All-zeros page MUST fail open across every typed SealedPage::open.
+    let zeros = [0u8; PAGE_SIZE];
+    assert!(SealedPage::open::<ConfigPage>(&zeros).is_none());
+    assert!(SealedPage::open::<IntentHeaderPage>(&zeros).is_none());
+    assert!(SealedPage::open::<IntentBitmapPage>(&zeros).is_none());
+    assert!(SealedPage::open::<RebuildStatePage>(&zeros).is_none());
 
-    // 2,500 random / length-mutated / bit-flipped buffers.
+    // 2,500 random / length-mutated / bit-flipped / torn / mutated buffers.
     for i in 0..2_500usize {
+        let base = &baselines[i % baselines.len()];
         let buf: Vec<u8> = match i % 5 {
             // Pure random bytes of varied lengths (0..=8192)
             0 => {
@@ -245,17 +257,20 @@ fn fuzz_svp_page_parser() {
                 rng.fill(v.as_mut_slice());
                 v
             }
-            // Bit-flipped valid page (guaranteed BadHash when still PAGE_SIZE)
+            // Bit-flipped valid page (guaranteed SealedPage::open -> None when non-equal)
             1 => {
-                let mut p = valid_page.clone();
+                let mut p = base.to_vec();
                 let flips = rng.random_range(1..=8usize);
                 for _ in 0..flips {
                     let pos = rng.random_range(0..PAGE_SIZE);
                     let bit = rng.random_range(0..8u32);
                     p[pos] ^= 1u8 << bit;
                 }
-                if p != valid_page {
-                    assert_eq!(read_page(&p), Err(SvpError::BadHash));
+                if p.as_slice() != base.as_slice() {
+                    assert!(SealedPage::open::<ConfigPage>(&p).is_none());
+                    assert!(SealedPage::open::<IntentHeaderPage>(&p).is_none());
+                    assert!(SealedPage::open::<IntentBitmapPage>(&p).is_none());
+                    assert!(SealedPage::open::<RebuildStatePage>(&p).is_none());
                 }
                 p
             }
@@ -266,14 +281,14 @@ fn fuzz_svp_page_parser() {
                 } else {
                     rng.random_range((PAGE_SIZE + 1)..=(PAGE_SIZE * 2))
                 };
-                let mut p = valid_page.clone();
+                let mut p = base.to_vec();
                 p.resize(len, rng.random());
-                assert_eq!(read_page(&p), Err(SvpError::BadLength));
+                assert!(SealedPage::open::<ConfigPage>(&p).is_none());
                 p
             }
             // Torn half-page (first half valid, second half zeros/random)
             3 => {
-                let mut p = valid_page.clone();
+                let mut p = base.to_vec();
                 let split = rng.random_range(1..PAGE_SIZE);
                 if rng.random_bool(0.5) {
                     p[split..].fill(0);
@@ -283,320 +298,283 @@ fn fuzz_svp_page_parser() {
                 p
             }
             // Mutated valid page via generic mutator
-            _ => mutate_bytes(&valid_page, &mut rng),
+            _ => mutate_bytes(base, &mut rng),
         };
 
-        let _ = read_page(&buf);
-        for &role in &roles {
-            let _ = open_page(role, &uuid, &buf);
-            let _ = open_page(role, &other_uuid, &buf);
+        if let Some(cp) = SealedPage::open::<ConfigPage>(&buf) {
+            let _ = cp.decode_and_verify(Some(&guid));
+            let _ = cp.decode_and_verify(Some(&other_guid));
+            let _ = cp.decode_and_verify(None);
         }
+        if let Some(rb) = SealedPage::open::<RebuildStatePage>(&buf) {
+            let _ = RebuildState::try_from_wire(rb);
+        }
+        let _ = RebuildState::decode_page(&buf);
+        let _ = SealedPage::open::<IntentHeaderPage>(&buf);
+        let _ = SealedPage::open::<IntentBitmapPage>(&buf);
     }
 
-    // 500 VALID-CHECKSUM hostile SVP pages (explicitly forging XXH3-128 trailer!).
+    // 500 VALID-CHECKSUM hostile SealedPage buffers (forging XXH3-128 trailer directly!).
     for i in 0..500usize {
         let mut page = vec![0u8; PAGE_SIZE];
         rng.fill(page.as_mut_slice());
-        // Start with valid magic & version for most cases so we reach deep checks.
         let valid_magic = i % 5 != 0;
         let valid_ver = i % 5 != 1;
         if valid_magic {
-            page[0..8].copy_from_slice(&SVP_MAGIC.to_le_bytes());
+            page[0..8].copy_from_slice(&FORMAT_MAGIC);
         } else {
-            let bad_magic: u64 = rng.random();
-            if bad_magic != SVP_MAGIC {
-                page[0..8].copy_from_slice(&bad_magic.to_le_bytes());
-            } else {
-                page[0..8].copy_from_slice(&0u64.to_le_bytes());
+            let mut bad = *b"FERSVP01";
+            if i % 2 == 0 {
+                rng.fill(&mut bad);
+                if bad == FORMAT_MAGIC {
+                    bad[0] ^= 0xFF;
+                }
             }
+            page[0..8].copy_from_slice(&bad);
         }
         if valid_ver {
-            page[8..10].copy_from_slice(&SVP_VERSION.to_le_bytes());
+            page[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         } else {
-            let bad_ver: u16 = match i % 3 {
+            let bad_ver: u32 = match i % 3 {
                 0 => 0,
-                1 => 2,
-                _ => u16::MAX,
+                1 => 1,
+                _ => u32::MAX,
             };
-            page[8..10].copy_from_slice(&bad_ver.to_le_bytes());
+            page[8..12].copy_from_slice(&bad_ver.to_le_bytes());
         }
-
-        // Exercise extreme payload_len (> PAYLOAD_CAPACITY, u16::MAX), extreme epoch,
-        // unknown roles, and non-zero reserved bytes.
-        let hostile_plen: u16 = match i % 6 {
-            0 => 0,
-            1 => PAYLOAD_CAPACITY as u16,
-            2 => (PAYLOAD_CAPACITY + 1) as u16,
-            3 => PAGE_SIZE as u16,
-            4 => u16::MAX,
-            _ => rng.random(),
-        };
-        page[36..38].copy_from_slice(&hostile_plen.to_le_bytes());
-        let hostile_epoch: u64 = match i % 4 {
-            0 => 0,
-            1 => u64::MAX,
-            2 => u64::MAX - 1,
-            _ => rng.random(),
-        };
-        page[28..36].copy_from_slice(&hostile_epoch.to_le_bytes());
-        page[10] = match i % 7 {
-            0 => 0,
-            1 => 5,
-            2 => 255,
-            _ => roles[i % roles.len()].as_u8(),
-        };
+        let roles = [
+            PageRole::Config as u8,
+            PageRole::IntentHeader as u8,
+            PageRole::IntentBitmap as u8,
+            PageRole::RebuildState as u8,
+            0,
+            5,
+            255,
+        ];
+        page[12] = roles[i % roles.len()];
         if i % 2 == 0 {
-            page[12..28].copy_from_slice(&uuid);
+            page[16..32].copy_from_slice(&guid.0);
         }
-        stamp_svp_trailer(&mut page);
+        stamp_sealed_trailer(&mut page);
 
-        let res = read_page(&page);
-        if !valid_magic {
-            assert_eq!(res, Err(SvpError::BadMagic));
-        } else if !valid_ver {
-            assert_eq!(res, Err(SvpError::BadVersion));
-        } else {
-            let (hdr, payload) = res.expect("valid trailer + magic + version must read_page");
-            assert!(payload.len() <= PAYLOAD_CAPACITY);
-            assert_eq!(hdr.epoch, hostile_epoch);
-            assert_eq!(hdr.payload_len, hostile_plen);
-            // If role is invalid (not in 1..=4), open_page must fail with BadRole.
-            if PageRole::from_u8(hdr.role).is_none() {
-                for &role in &roles {
-                    assert_eq!(open_page(role, &uuid, &page), Err(SvpError::BadRole));
-                }
+        if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
+            if !valid_magic {
+                assert_eq!(
+                    cp.decode_and_verify(Some(&guid)),
+                    Err(ConfigDecodeError::BadMagic)
+                );
+            } else if !valid_ver {
+                assert!(matches!(
+                    cp.decode_and_verify(Some(&guid)),
+                    Err(ConfigDecodeError::UnsupportedFormatVersion(_))
+                ));
+            } else if page[12] != PageRole::Config as u8 {
+                assert_eq!(
+                    cp.decode_and_verify(Some(&guid)),
+                    Err(ConfigDecodeError::BadRole(page[12]))
+                );
+            } else {
+                let _ = cp.decode_and_verify(Some(&guid));
+            }
+        }
+        if let Some(rb) = SealedPage::open::<RebuildStatePage>(&page) {
+            if !valid_magic || !valid_ver || page[12] != PageRole::RebuildState as u8 {
+                assert!(RebuildState::try_from_wire(rb).is_none());
+            } else {
+                let _ = RebuildState::try_from_wire(rb);
             }
         }
     }
 
-    // `seal_page` boundary error checks.
-    let mut short_out = vec![0u8; PAGE_SIZE - 1];
-    assert_eq!(
-        seal_page(PageRole::MetaAnchor, &uuid, 1, b"", &mut short_out),
-        Err(SvpError::BadLength)
-    );
-    let mut ok_out = vec![0u8; PAGE_SIZE];
-    let too_big = vec![0xAAu8; PAYLOAD_CAPACITY + 1];
-    assert_eq!(
-        seal_page(PageRole::MetaAnchor, &uuid, 1, &too_big, &mut ok_out),
-        Err(SvpError::PayloadTooLarge)
-    );
-    assert_eq!(HEADER_LEN + PAYLOAD_CAPACITY + TRAILER_LEN, PAGE_SIZE);
+    // `seal_into` buffer boundary checks.
+    let mut exact_out = AlignedBuf::new(PAGE_SIZE);
+    SealedPage::seal_into(&cfg_page, &mut exact_out);
+    assert!(SealedPage::open::<ConfigPage>(exact_out.as_slice()).is_some());
+    assert_eq!(SEALED_BODY_LEN + 16, PAGE_SIZE);
 }
 
 // ============================================================================
-// 2. Anchor probe & decode fuzzer (`probe_anchor` / private `decode_anchor`)
+// 2. RebuildStatePage & inspect_config_device fuzzer
 // ============================================================================
 
 #[test]
-fn fuzz_anchor_probe_and_decode() {
-    let mut rng = substream(0xA4C0_0002, "parser_chaos.anchor");
+fn fuzz_rebuild_state_and_inspect_config_parser() {
+    let mut rng = substream(0xA4C0_0002, "parser_chaos.rebuild_inspect");
     let mut ex = SimExecutor::from_seed(0xA4C0_0002);
-    let array_guid = sample_guid(0xAA);
-    let disk_guid = sample_guid(0x11);
+    let meta = sample_meta();
+    let array_guid = meta.array_guid;
 
-    // Sub-page & odd-sized devices must never panic or error.
-    for &dev_len in &[0u64, 512, 1024, 3584, 4096, 4096 + 512, 3 * 4096 + 1536] {
-        let dev = SimDev::new(dev_len, substream(dev_len, "tiny-anchor"));
+    // Sub-8KiB & odd-sized devices must never panic or error in inspect_config_device.
+    for &dev_len in &[0u64, 512, 1024, 3584, 4096, 4096 + 512, 8192] {
+        let dev = SimDev::new(dev_len, substream(dev_len, "tiny-inspect"));
         let d = dev.clone();
-        let res = drive(&mut ex, async move { probe_anchor(&d).await });
-        assert_eq!(res, Ok(None), "blank device len {dev_len} -> Ok(None)");
+        let report = drive(&mut ex, async move { inspect_config_device(&d).await }).unwrap();
+        assert_eq!(report.device_len_bytes, dev_len);
+        for (slot_idx, slot) in report.slots.iter().enumerate() {
+            let slot_end = ((slot_idx as u64) + 1) * PAGE;
+            if dev_len < slot_end {
+                assert!(matches!(slot, SlotInspectStatus::OutOfRange));
+            } else {
+                assert!(matches!(slot, SlotInspectStatus::Blank));
+            }
+        }
     }
 
-    // Valid anchor baseline page.
-    let dev = SimDev::new(4 * PAGE, substream(1, "anchor-fuzz-dev"));
-    let g = MetaGeometry::for_data(
-        4 * PAGE,
-        MetaParams {
-            config_slot_bytes: PAGE,
-        },
-    )
-    .unwrap();
-    let valid_anchor = Anchor::new(array_guid, disk_guid, MemberRole::Data, 4 * PAGE, PAGE);
-    {
-        let d = dev.clone();
-        drive(&mut ex, async move {
-            g.write_anchor(&d, array_guid, disk_guid, MemberRole::Data)
-                .await
-        })
-        .unwrap();
-    }
-    let valid_page = dev.durable_snapshot()[(3 * PAGE) as usize..(4 * PAGE) as usize].to_vec();
-    {
-        let d = dev.clone();
-        assert_eq!(
-            drive(&mut ex, async move { probe_anchor(&d).await }),
-            Ok(Some(valid_anchor))
-        );
-    }
+    // RebuildState baseline roundtrip + resume plan sanity.
+    let valid_rb = sample_rebuild_state();
+    let valid_rb_page = valid_rb.encode_page();
+    assert_eq!(
+        RebuildState::decode_page(&valid_rb_page),
+        Some(valid_rb.clone())
+    );
 
-    // 400 random / bit-flipped / torn raw pages written to the anchor slot.
+    // 400 random / bit-flipped / torn raw pages fed to RebuildState::decode_page & inspect_config_device.
+    let cfg_dev = SimDev::new(CONFIG_BYTES, substream(1, "inspect-fuzz-dev"));
     for i in 0..400usize {
         let mut page = if i % 2 == 0 {
             let mut p = vec![0u8; PAGE_SIZE];
             rng.fill(p.as_mut_slice());
             p
         } else {
-            let mut p = valid_page.clone();
+            let mut p = valid_rb_page.to_vec();
             let pos = rng.random_range(0..PAGE_SIZE);
             p[pos] ^= 1u8 << rng.random_range(0..8u32);
             p
         };
         if i % 10 == 0 {
-            // Torn half-page
             let cut = rng.random_range(1..PAGE_SIZE);
             page[cut..].fill(0);
         }
-        let d = dev.clone();
-        let res = drive(&mut ex, async move {
-            write_page_durable(&d, 3 * PAGE, &page).await;
-            probe_anchor(&d).await
-        });
-        assert_eq!(
-            res,
-            Ok(None),
-            "corrupt anchor iter {i} must return Ok(None)"
-        );
+        assert!(RebuildState::decode_page(&page).is_none());
+
+        let d = cfg_dev.clone();
+        let rep = drive(&mut ex, async move {
+            write_page_durable(&d, 0, &page).await;
+            write_page_durable(&d, PAGE, &page).await;
+            inspect_config_device(&d).await
+        })
+        .expect("inspect_config_device must not IO-error on corrupt pages");
+        for s in rep.slots {
+            assert!(!matches!(s, SlotInspectStatus::Valid(_)));
+        }
     }
 
-    // 500 VALID-SVP-sealed hostile anchor payloads directly exercising `decode_anchor`.
-    let extreme_meta_lens = [
-        0u64,
-        1,
-        4095,
-        4096,
-        3 * PAGE,
-        1u64 << 62,
-        1u64 << 63,
-        u64::MAX - 4095,
-        u64::MAX,
-    ];
+    // 500 VALID-SealedPage hostile RebuildStatePage payloads.
     for i in 0..500usize {
-        let mut payload = vec![0u8; 96];
-        payload[0..32].copy_from_slice(&array_guid.0);
-        payload[32..64].copy_from_slice(&disk_guid.0);
-        let meta_len = extreme_meta_lens[(i / 9) % extreme_meta_lens.len()];
-        payload[64..72].copy_from_slice(&meta_len.to_le_bytes());
-        payload[72] = (i % 2) as u8;
-        payload[73] = 0;
-        payload[76..80].copy_from_slice(&META_FORMAT_VERSION.to_le_bytes());
-        payload[80..88].copy_from_slice(&PAGE.to_le_bytes());
-
-        let mut svp_uuid = array_guid.uuid16();
-        let mut role = PageRole::MetaAnchor;
+        let mut wire = valid_rb.to_wire();
         let mut expect_none = false;
 
-        match i % 10 {
-            // Truncated payload (< 96 bytes)
+        match i % 7 {
+            // Bad magic
             0 => {
-                let len = rng.random_range(0..96usize);
-                payload.truncate(len);
+                wire.magic = *b"BADMAGIC";
                 expect_none = true;
             }
-            // Mismatched SVP uuid vs payload array_guid[0..16]
+            // Bad format version
             1 => {
-                svp_uuid[rng.random_range(0..16)] ^= 0xFF;
+                wire.format_version = (FORMAT_VERSION + 1).into();
                 expect_none = true;
             }
-            // Invalid role byte (2..=255)
+            // Wrong PageRole (e.g. Config instead of RebuildState)
             2 => {
-                payload[72] = rng.random_range(2..=255u8);
+                wire.role = PageRole::Config as u8;
                 expect_none = true;
             }
-            // Invalid format version
+            // Invalid member_role byte (2..=255)
             3 => {
-                let bad_ver: u32 = match i % 3 {
-                    0 => 0,
-                    1 => META_FORMAT_VERSION + 1,
-                    _ => u32::MAX,
-                };
-                payload[76..80].copy_from_slice(&bad_ver.to_le_bytes());
+                wire.member_role = rng.random_range(2..=255u8);
                 expect_none = true;
             }
-            // Wrong SVP PageRole with valid anchor payload
+            // Invalid clean_pause byte (2..=255)
             4 => {
-                role = PageRole::ConfigHeader;
+                wire.clean_pause = rng.random_range(2..=255u8);
                 expect_none = true;
             }
-            // Trailing garbage beyond 96 bytes (up to PAYLOAD_CAPACITY)
+            // Hostile extreme cursor / epoch values
             5 => {
-                let extra = rng.random_range(1..=512usize);
-                for _ in 0..extra {
-                    payload.push(rng.random());
+                wire.cursor_granule = match i % 3 {
+                    0 => 0u64.into(),
+                    1 => u64::MAX.into(),
+                    _ => (1u64 << 62).into(),
+                };
+                wire.parity_epoch = u64::MAX.into();
+            }
+            // Zero GUIDs or wrong array GUID
+            _ => {
+                if i % 2 == 0 {
+                    wire.array_guid = [0u8; 16];
+                } else {
+                    wire.new_part_uuid = [0u8; 16];
                 }
-                expect_none = true;
             }
-            // Non-zero reserved byte [73] must be rejected
-            6 => {
-                payload[73] = rng.random_range(1..=255u8);
-                expect_none = true;
-            }
-            // Non-zero reserved bytes [74..76) and [88..96)
-            7 => {
-                rng.fill(&mut payload[74..76]);
-                rng.fill(&mut payload[88..96]);
-            }
-            // Random payload of arbitrary length <= PAYLOAD_CAPACITY
-            8 => {
-                let len = rng.random_range(0..=256usize);
-                payload.resize(len, 0);
-                rng.fill(payload.as_mut_slice());
-            }
-            // Valid anchor carrying extreme `meta_len`
-            _ => {}
         }
 
-        let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(role, &svp_uuid, (i as u64) + 1, &payload, &mut page).unwrap();
-
-        let d = dev.clone();
-        let res = drive(&mut ex, async move {
-            write_page_durable(&d, 3 * PAGE, &page).await;
-            probe_anchor(&d).await
-        });
-        let anchor_opt = res.expect("probe_anchor must not IO-error");
+        let sealed = SealedPage::seal_to_bytes(&wire);
+        let decoded = RebuildState::decode_page(&sealed);
         if expect_none {
-            assert_eq!(anchor_opt, None, "hostile anchor iter {i} must be rejected");
+            assert_eq!(
+                decoded, None,
+                "hostile rebuild_state iter {i} must fail decode"
+            );
         }
-        if let Some(a) = anchor_opt {
-            // Reconstructing geometry from untrusted anchor `meta_len` must NEVER panic
-            // or integer-overflow (even for `meta_len = u64::MAX - 4095`!).
-            let _ = MetaGeometry::from_parts(4 * PAGE, a.meta_len, a.config_slot_bytes);
+        if let Some(st) = decoded {
+            // Feeding any decoded hostile RebuildState into compute_resume_plan must never panic.
+            let _ = compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4);
+            let _ = compute_resume_plan(&st, MemberRole::Parity, true, u64::MAX, None, 0);
         }
+
+        // Also inspect via inspect_config_device (wrong role/magic must yield Invalid, never Valid).
+        let d = cfg_dev.clone();
+        let rep = drive(&mut ex, async move {
+            write_page_durable(&d, 0, &sealed).await;
+            inspect_config_device(&d).await
+        })
+        .unwrap();
+        assert!(!matches!(rep.slots[0], SlotInspectStatus::Valid(_)));
+        let _ = array_guid;
     }
 }
 
 // ============================================================================
-// 3. IntentLog::open fuzzer with VALID-SVP hostile headers & corrupt bitmaps
+// 3. IntentLog::open fuzzer with VALID-SealedPage hostile headers & corrupt bitmaps
 // ============================================================================
 
 #[test]
-fn fuzz_intent_log_open_hostile_valid_svp_headers() {
+fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
     let mut rng = substream(0x147E_0003, "parser_chaos.intent");
     let mut ex = SimExecutor::from_seed(0x147E_0003);
-    let uuid = sample_guid(0xCC).uuid16();
+    let uuid = sample_guid(0xCC).0;
 
-    // 8-page simulated intent window (header A/B + up to 3 bitmap pairs = 96_384 regions max).
+    // 8-page simulated intent window (header A/B + up to 3 bitmap pairs = 96_960 regions max).
     let win_len = 8 * PAGE;
     let dev = SimDev::new(win_len, substream(1, "intent-fuzz-dev"));
 
-    let encode_raw_hdr = |u: &[u8; 16], rc: u64, rs: u64, clean: u8| -> Vec<u8> {
-        let mut b = vec![0u8; 41];
-        b[0..16].copy_from_slice(u);
-        b[16..24].copy_from_slice(&rc.to_le_bytes());
-        b[24..32].copy_from_slice(&rs.to_le_bytes());
-        b[32] = clean;
-        b[33..41].copy_from_slice(&0u64.to_le_bytes());
-        b
+    let make_hdr = |u: &[u8; 16], epoch: u64, rc: u64, rs: u64, clean: u8| -> IntentHeaderPage {
+        IntentHeaderPage {
+            magic: FORMAT_MAGIC,
+            format_version: FORMAT_VERSION.into(),
+            role: PageRole::IntentHeader as u8,
+            clean_shutdown: clean,
+            reserved: 0u16.into(),
+            array_guid: *u,
+            epoch: epoch.into(),
+            region_count: rc.into(),
+            region_size: rs.into(),
+            parity_epoch: 0u64.into(),
+            reserved_tail: [0u8; 4016],
+        }
     };
 
-    // Part A: Explicit matrix of extreme (region_count, region_size) sealed with
-    // VALID XXH3-128 SVP checksums — must return clean Err, NEVER panic/overflow/OOM!
+    // Part A: Explicit matrix of extreme / invalid (region_count, region_size)
+    // sealed with VALID XXH3-128 checksums — must return clean Err, NEVER panic/overflow/OOM!
     let hostile_pairs: &[(u64, u64)] = &[
         (0, 0),
         (0, 4096),
         (0, u64::MAX),
         (1, 0),
+        (1, 3),
+        (4, 4097),
+        (16, 12288),
         (u64::MAX, 0),
         (u64::MAX, 1),
         (u64::MAX, 2),
@@ -611,26 +589,18 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
         (1u64 << 60, 16),
         (1u64 << 48, 4096),
         (1u64 << 32, 4096),
-        // Exceeds our 8-page window (max 3 pairs = 3 * 32_128 = 96_384 regions):
-        (96_385, 4096),
+        // Exceeds our 8-page window (max 3 pairs = 3 * 32_320 = 96_960 regions):
+        (3 * REGIONS_PER_PAGE + 1, 4096),
         (1_000_000, 4096),
-        (32_128 * 1000, 65536),
+        (REGIONS_PER_PAGE * 1000, 65536),
     ];
 
     for (idx, &(rc, rs)) in hostile_pairs.iter().enumerate() {
-        let payload = encode_raw_hdr(&uuid, rc, rs, (idx % 3) as u8);
-        let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(
-            PageRole::IntentLog,
-            &uuid,
-            (idx as u64) + 10,
-            &payload,
-            &mut page,
-        )
-        .unwrap();
+        let hdr = make_hdr(&uuid, (idx as u64) + 10, rc, rs, (idx % 2) as u8);
+        let page = SealedPage::seal_to_bytes(&hdr);
 
         let d = dev.clone();
-        let blank = vec![0u8; PAGE_SIZE];
+        let blank = [0u8; PAGE_SIZE];
         let res = drive(&mut ex, async move {
             write_page_durable(&d, 0, &page).await;
             write_page_durable(&d, PAGE, &blank).await;
@@ -643,35 +613,48 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
         }
     }
 
-    // Part B: Valid-SVP malformed header payloads (truncated, UUID mismatch, wrong role).
-    for i in 0..200usize {
-        let mut payload = encode_raw_hdr(&uuid, 64, 4096, rng.random());
-        let mut svp_uuid = uuid;
-        let mut role = PageRole::IntentLog;
-        match i % 4 {
-            0 => {
-                // Truncated (< 33 bytes)
-                let len = rng.random_range(0..33usize);
-                payload.truncate(len);
+    // Part B: Valid-checksum malformed header payloads (bad magic, bad version,
+    // wrong role, invalid clean_shutdown, zero epoch, and stamped legacy v1 magic).
+    for i in 0..240usize {
+        let page = if i % 6 == 5 {
+            let mut p = [0u8; PAGE_SIZE];
+            p[0..8].copy_from_slice(b"FERSVP01");
+            p[8..10].copy_from_slice(&1u16.to_le_bytes());
+            p[12..28].copy_from_slice(&uuid);
+            p[28..36].copy_from_slice(&(100 + i as u64).to_le_bytes());
+            stamp_sealed_trailer(&mut p);
+            p
+        } else {
+            let mut hdr = make_hdr(&uuid, 100 + i as u64, 64, 4096, 1);
+            match i % 6 {
+                0 => {
+                    hdr.magic = *b"FERSVP01";
+                }
+                1 => {
+                    hdr.format_version = match i % 3 {
+                        0 => 0u32.into(),
+                        1 => 1u32.into(),
+                        _ => (FORMAT_VERSION + 1).into(),
+                    };
+                }
+                2 => {
+                    hdr.role = match i % 4 {
+                        0 => PageRole::IntentBitmap as u8,
+                        1 => PageRole::Config as u8,
+                        2 => 0,
+                        _ => 255,
+                    };
+                }
+                3 => {
+                    hdr.clean_shutdown = rng.random_range(2..=255u8);
+                }
+                _ => {
+                    hdr.epoch = 0u64.into();
+                }
             }
-            1 => {
-                // Mismatched UUID in payload vs SVP header
-                svp_uuid[rng.random_range(0..16)] ^= 0x55;
-            }
-            2 => {
-                // Wrong SVP role
-                role = PageRole::IntentBitmap;
-            }
-            _ => {
-                // Pure random short payload (< 33 bytes)
-                let len = rng.random_range(0..33usize);
-                payload.resize(len, 0);
-                rng.fill(payload.as_mut_slice());
-            }
-        }
-        let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(role, &svp_uuid, 100 + i as u64, &payload, &mut page).unwrap();
-        let blank = vec![0u8; PAGE_SIZE];
+            SealedPage::seal_to_bytes(&hdr)
+        };
+        let blank = [0u8; PAGE_SIZE];
         let d = dev.clone();
         let res = drive(&mut ex, async move {
             write_page_durable(&d, 0, &page).await;
@@ -686,59 +669,43 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
     }
 
     // Part C: 300 randomized full-window mutations (random/torn/hostile headers +
-    // random/short/wrong-role/corrupt bitmap pages across both A/B slots).
+    // wrong-role/wrong-version/wrong-GUID/corrupt bitmap pages across both A/B slots).
     for i in 0..300usize {
-        let rc: u64 = rng.random_range(1..=64_256); // spans 1..=2 bitmap pairs (fits in 6 pages)
+        let rc: u64 = rng.random_range(1..=2 * REGIONS_PER_PAGE);
         let rs: u64 = 4096;
         let d = dev.clone();
         let params = IntentParams::new(uuid, rs, rc);
         let log = drive(&mut ex, async move { IntentLog::create(d, params).await }).unwrap();
         drop(log);
 
-        // Mutate 1..=4 pages in the 8-page window with random bytes, torn pages,
-        // short-payload valid SVP bitmap pages, or wrong-UUID/wrong-role SVP pages.
         let muts = rng.random_range(1..=4usize);
         for m in 0..muts {
             let pno = rng.random_range(0..8u64);
-            let mut page = vec![0u8; PAGE_SIZE];
+            let mut page = [0u8; PAGE_SIZE];
             match rng.random_range(0..5u8) {
                 0 => rng.fill(page.as_mut_slice()),
                 1 => {
-                    // Valid SVP bitmap with truncated payload (< pair byte len)
-                    let plen = rng.random_range(0..64usize);
-                    let mut pl = vec![0u8; plen];
-                    rng.fill(pl.as_mut_slice());
-                    seal_page(
-                        PageRole::IntentBitmap,
-                        &uuid,
-                        1000 + m as u64,
-                        &pl,
-                        &mut page,
-                    )
-                    .unwrap();
+                    let mut raw_bits = [0u8; 64];
+                    rng.fill(raw_bits.as_mut_slice());
+                    let mut bm = IntentBitmapPage::new(uuid, 1000 + m as u64, &raw_bits);
+                    match m % 3 {
+                        0 => bm.role = PageRole::IntentHeader as u8,
+                        1 => bm.format_version = (FORMAT_VERSION + 1).into(),
+                        _ => bm.epoch = 0u64.into(),
+                    }
+                    page = SealedPage::seal_to_bytes(&bm);
                 }
                 2 => {
-                    // Valid SVP bitmap with wrong UUID
                     let mut wrong = uuid;
                     wrong[0] ^= 0xFF;
-                    seal_page(
-                        PageRole::IntentBitmap,
-                        &wrong,
-                        1000 + m as u64,
-                        &[0xFF; 8],
-                        &mut page,
-                    )
-                    .unwrap();
+                    let bm = IntentBitmapPage::new(wrong, 1000 + m as u64, &[0xFF; 8]);
+                    page = SealedPage::seal_to_bytes(&bm);
                 }
                 3 => {
-                    // Valid SVP header with hostile extreme region_count
-                    let bad = encode_raw_hdr(&uuid, u64::MAX, 4096, 1);
-                    seal_page(PageRole::IntentLog, &uuid, 1000 + m as u64, &bad, &mut page)
-                        .unwrap();
+                    let bad = make_hdr(&uuid, 1000 + m as u64, u64::MAX, 4096, 1);
+                    page = SealedPage::seal_to_bytes(&bad);
                 }
-                _ => {
-                    // Blank zeros
-                }
+                _ => {}
             }
             let d2 = dev.clone();
             drive(&mut ex, async move {
@@ -746,7 +713,6 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
             });
         }
 
-        // Open must either succeed with valid stats/regions or return a clean IntentError.
         let d = dev.clone();
         let res = drive(&mut ex, async move { IntentLog::open(d).await });
         if let Ok(opened) = res {
@@ -761,7 +727,7 @@ fn fuzz_intent_log_open_hostile_valid_svp_headers() {
 }
 
 // ============================================================================
-// 4. ArrayMeta JSON + validate() + MetaGeometry::check() + Guid::parse fuzzer
+// 4. ArrayMeta JSON + validate() + ConfigPage encode + Guid::parse fuzzer
 // ============================================================================
 
 #[test]
@@ -775,41 +741,12 @@ fn fuzz_array_meta_json_and_validate() {
     );
     assert_eq!(valid_meta.validate(), Ok(()));
 
-    // Part A: Explicit hostile JSON templates targeting integer overflows,
-    // invalid geometry, deeply nested JSON, oversized payloads, invalid UTF-8.
-    let g_arr = sample_guid(0xAA).to_hex();
-    let g_d0 = sample_guid(0x10).to_hex();
-    let g_p0 = sample_guid(0x30).to_hex();
+    let g_arr = sample_guid(0xAA).to_string();
+    let g_d0 = sample_guid(0x10).to_string();
+    let g_d0_m = sample_guid(0x11).to_string();
+    let g_p0 = sample_guid(0x30).to_string();
+    let g_p0_m = sample_guid(0x31).to_string();
 
-    let hostile_geoms = [
-        r#"{"len":0,"config_slot_bytes":0}"#,
-        r#"{"len":4096,"config_slot_bytes":4096}"#,
-        r#"{"len":12288,"config_slot_bytes":100}"#,
-        r#"{"len":12288,"config_slot_bytes":9223372036854775808}"#, // 1<<63!
-        r#"{"len":18446744073709551615,"config_slot_bytes":4096}"#, // u64::MAX!
-        r#"{"len":18446744073709547520,"config_slot_bytes":18446744073709547520}"#,
-        r#"{"len":8192,"config_slot_bytes":4096}"#,
-        r#"{"len":12289,"config_slot_bytes":4096}"#,
-        r#"{"len":16384,"config_slot_bytes":8192}"#,
-    ];
-
-    for (idx, geom_json) in hostile_geoms.iter().enumerate() {
-        let doc = format!(
-            r#"{{"array_guid":"{g_arr}","array_name":"hostile-{idx}","granule_size":4096,"region_size":16384,"members":[
-                {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{geom_json}}},
-                {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{geom_json}}}
-            ]}}"#
-        );
-        if let Ok(meta) = serde_json::from_str::<ArrayMeta>(&doc) {
-            let v = meta.validate();
-            assert!(
-                v.is_err(),
-                "hostile geom #{idx} ({geom_json}) MUST fail validate(), got Ok!"
-            );
-        }
-    }
-
-    // Extreme granule_size / region_size / huge / deeply nested JSON.
     let mut hostile_docs: Vec<Vec<u8>> = vec![
         b"".to_vec(),
         b"{}".to_vec(),
@@ -819,19 +756,34 @@ fn fuzz_array_meta_json_and_validate() {
         format!("{}{}", "[".repeat(500), "]".repeat(500)).into_bytes(),
         format!("{}{}", "{\"a\":".repeat(500), "0}".repeat(500)).into_bytes(),
         format!(
-            r#"{{"array_guid":"{g_arr}","array_name":"{}","members":[]}}"#,
+            r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","granule_size":4096,"region_size":16384,"config_placement":"all","members":[]}}"#,
             "A".repeat(128 * 1024)
+        )
+        .into_bytes(),
+        // Valid-looking except has_config=true with Guid::ZERO meta_part_uuid
+        format!(
+            r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","granule_size":4096,"region_size":16384,"config_placement":"all","members":[
+                {{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},
+                {{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}
+            ]}}"#
+        )
+        .into_bytes(),
+        // Data member carrying non-zero intent_part_uuid or non-zero parity_epoch
+        format!(
+            r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","granule_size":4096,"region_size":16384,"config_placement":"all","members":[
+                {{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},
+                {{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}
+            ]}}"#
         )
         .into_bytes(),
     ];
     for &gs in &[0u64, 1, 511, 512, 4095, 4096, 1 << 63, u64::MAX] {
         for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            let g = r#"{"len":20480,"config_slot_bytes":8192}"#;
             hostile_docs.push(
                 format!(
-                    r#"{{"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"members":[
-                        {{"guid":"{g_d0}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{g}}},
-                        {{"guid":"{g_p0}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{g}}}
+                    r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"config_placement":"all","members":[
+                        {{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},
+                        {{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}
                     ]}}"#
                 )
                 .into_bytes(),
@@ -844,11 +796,12 @@ fn fuzz_array_meta_json_and_validate() {
             && meta.validate().is_ok()
         {
             assert!(meta.to_layout().is_ok());
+            assert!(
+                ConfigPage::try_from_meta(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+                    .is_ok()
+            );
             for m in &meta.members {
-                if let Some(g) = m.tail_geom {
-                    assert!(g.check_for_mode(meta.metadata_mode).is_ok());
-                }
-                let _ = m.effective_usable();
+                let _ = m.label();
             }
         }
     }
@@ -858,14 +811,12 @@ fn fuzz_array_meta_json_and_validate() {
         let bytes = match i % 4 {
             0 => mutate_bytes(&valid_json, &mut rng),
             1 => {
-                // Random byte soup (invalid UTF-8 heavy)
                 let len = rng.random_range(0..=512usize);
                 let mut v = vec![0u8; len];
                 rng.fill(v.as_mut_slice());
                 v
             }
             2 => {
-                // Valid JSON prefix + trailing garbage
                 let mut v = valid_json.clone();
                 let extra = rng.random_range(1..=32usize);
                 for _ in 0..extra {
@@ -874,7 +825,6 @@ fn fuzz_array_meta_json_and_validate() {
                 v
             }
             _ => {
-                // Truncated valid JSON
                 let cut = rng.random_range(0..valid_json.len());
                 valid_json[..cut].to_vec()
             }
@@ -883,11 +833,12 @@ fn fuzz_array_meta_json_and_validate() {
             && meta.validate().is_ok()
         {
             assert!(meta.to_layout().is_ok());
+            assert!(
+                ConfigPage::try_from_meta(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+                    .is_ok()
+            );
             for m in &meta.members {
-                if let Some(g) = m.tail_geom {
-                    assert!(g.check_for_mode(meta.metadata_mode).is_ok());
-                }
-                let _ = m.effective_usable();
+                let _ = m.label();
             }
         }
     }
@@ -896,9 +847,9 @@ fn fuzz_array_meta_json_and_validate() {
     for i in 0..1_000usize {
         let len = match i % 5 {
             0 => 0,
-            1 => 63,
-            2 => 64,
-            3 => 65,
+            1 => 31,
+            2 => 32,
+            3 => 36,
             _ => rng.random_range(1..=128usize),
         };
         let s: String = (0..len)
@@ -908,8 +859,9 @@ fn fuzz_array_meta_json_and_validate() {
                     0..=9 => (b'0' + c) as char,
                     10..=15 => (b'a' + (c - 10)) as char,
                     16..=21 => (b'A' + (c - 16)) as char,
-                    22..=25 => 'é',
-                    26..=29 => '🦀',
+                    22..=25 => '-',
+                    26..=27 => 'é',
+                    28..=29 => '🦀',
                     _ => (b'!' + (c % 90)) as char,
                 }
             })
@@ -982,7 +934,6 @@ fn fuzz_rpc_json_deserialization() {
             stats: ArrayStats::default(),
             dirty_regions: 0,
             members: vec![MemberStatus {
-                name: "d0".into(),
                 guid: sample_guid(0x10),
                 role: MemberRole::Data,
                 state: MemberState::Ok,
@@ -991,8 +942,7 @@ fn fuzz_rpc_json_deserialization() {
                 health: DiskHealth::Healthy,
                 size_bytes: 65536,
                 metrics: DiskMetrics::default(),
-                slot: None,
-                io_offset: 0,
+                slot: 0,
                 failure_reason: None,
             }],
             ops: vec![],
@@ -1000,9 +950,8 @@ fn fuzz_rpc_json_deserialization() {
             granule_size: 4096,
             region_size: 16384,
             parity_cover: 65536,
-            metadata_mode: Default::default(),
+            config_placement: Default::default(),
             metadata: MetadataStatus::default(),
-            parity_scheme: Default::default(),
             read_only: false,
             intent_degraded: false,
             intent_degraded_members: Vec::new(),
@@ -1010,7 +959,7 @@ fn fuzz_rpc_json_deserialization() {
         },
         disk_os: Vec::new(),
         vdevs: vec![VdevStatus {
-            name: "d0".into(),
+            label: "data-0".into(),
             dev_id: 0,
             bdev_path: "/dev/ublkb0".into(),
             symlink_path: None,
@@ -1039,7 +988,6 @@ fn fuzz_rpc_json_deserialization() {
     .map(|r| serde_json::to_vec(&WireResponse::new(Some(1), r)).unwrap())
     .collect();
 
-    // Sanity roundtrip on every valid variant.
     for b in &req_samples {
         assert!(serde_json::from_slice::<WireRequest>(b).is_ok());
     }
@@ -1047,8 +995,6 @@ fn fuzz_rpc_json_deserialization() {
         assert!(serde_json::from_slice::<WireResponse>(b).is_ok());
     }
 
-    // Explicit hostile payloads: deep nesting, oversized strings, extreme numbers,
-    // unknown variants, invalid UTF-8, trailing garbage.
     let mut hostile: Vec<Vec<u8>> = vec![
         b"".to_vec(),
         b"null".to_vec(),
@@ -1066,7 +1012,6 @@ fn fuzz_rpc_json_deserialization() {
         format!(r#"{{"Error":{{"message":"{}"}}}}"#, "X".repeat(128 * 1024)).into_bytes(),
     ];
 
-    // 3,000 mutated & random byte payloads.
     for i in 0..3_000usize {
         let buf = match i % 4 {
             0 => mutate_bytes(&req_samples[i % req_samples.len()], &mut rng),
@@ -1078,7 +1023,6 @@ fn fuzz_rpc_json_deserialization() {
                 v
             }
             _ => {
-                // Cross-feed response JSON into request parser and vice versa, plus garbage
                 let mut v = resp_samples[i % resp_samples.len()].clone();
                 v.extend_from_slice(&[0xFF, 0x00, b'}']);
                 v
@@ -1097,7 +1041,7 @@ fn fuzz_rpc_json_deserialization() {
 }
 
 // ============================================================================
-// 6. config_store slot & header chaos (torn windows + valid-SVP/XXH3 hostile blobs)
+// 6. ConfigPage + 8 KiB config-slot chaos (valid-SealedPage & valid-payload_hash)
 // ============================================================================
 
 #[test]
@@ -1105,134 +1049,104 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
     let mut rng = substream(0xC06F_0006, "parser_chaos.config_store");
     let mut ex = SimExecutor::from_seed(0xC06F_0006);
 
-    let g = sample_geom();
     let valid_meta = sample_meta();
     let array_guid = valid_meta.array_guid;
-    let dev = SimDev::new(16 * PAGE, substream(1, "cfg-slot-fuzz"));
-    let slot_cap = (2 * PAGE) - PAGE; // 1 blob page = 4096 bytes
+    let dev = SimDev::new(CONFIG_BYTES, substream(1, "cfg-slot-fuzz"));
 
-    let make_cfg_hdr_payload = |guid: &Guid, seqno: u64, blob_len: u64, hash: u128| -> Vec<u8> {
-        let mut b = vec![0u8; 96];
-        b[0..32].copy_from_slice(&guid.0);
-        b[32..40].copy_from_slice(&seqno.to_le_bytes());
-        b[40..48].copy_from_slice(&blob_len.to_le_bytes());
-        b[48..64].copy_from_slice(&hash.to_le_bytes());
-        b[80] = 1; // CommitPhase::Committed
-        b
-    };
-
-    // Write valid seqno 1 into slot 1 so we can also test fallback from hostile slot 0.
+    // Write valid seqno 1 into Slot B (Page 1) so we also verify fallback from hostile Slot A.
     {
         let d = dev.clone();
         let m = valid_meta.clone();
         drive(&mut ex, async move {
-            let win1 = g.config_slot(&d, 1).unwrap();
-            write_slot(&win1, 1, 1, &m).await
+            write_slot(&d, 1, 1, 1, CommitPhase::Committed, Hash128::ZERO, &m).await
         })
         .unwrap();
     }
 
-    // Part A: Valid-SVP hostile ConfigHeader pages in slot 0 (extreme blob_len,
-    // extreme seqno/epoch, short header payload, UUID mismatch, wrong role).
-    let extreme_blob_lens = [0u64, 1, slot_cap, slot_cap + 1, usize::MAX as u64, u64::MAX];
-    for (idx, &blen) in extreme_blob_lens.iter().enumerate() {
-        let payload = make_cfg_hdr_payload(&array_guid, 2 + idx as u64, blen, 0);
-        let mut page = vec![0u8; PAGE_SIZE];
-        seal_page(
-            PageRole::ConfigHeader,
-            &array_guid.uuid16(),
-            10 + idx as u64,
-            &payload,
-            &mut page,
-        )
-        .unwrap();
+    let valid_page =
+        ConfigPage::try_from_meta(&valid_meta, 50, 50, CommitPhase::Committed, Hash128::ZERO)
+            .unwrap();
 
+    // Part A: Valid-XXH3-128 hostile ConfigPageHeader variants written to Slot A (Page 0).
+    for variant in 0..10usize {
+        let mut p = valid_page;
+        match variant {
+            0 => p.header.magic = *b"BADMAGIC",
+            1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
+            2 => p.header.role = PageRole::RebuildState as u8,
+            3 => p.header.phase = 7,
+            4 => p.header.seqno = 0u64.into(),
+            5 => p.header.epoch = 0u64.into(),
+            6 => p.header.array_guid = sample_guid(0x99).0,
+            7 => p.header.payload_len = (CONFIG_PAYLOAD_LEN as u16 + 1).into(),
+            8 => p.header.payload_hash[0] ^= 0xFF,
+            _ => p.header.reserved1[3] = 0xAA,
+        }
+        assert!(p.decode_and_verify(Some(&array_guid)).is_err());
+
+        let sealed = SealedPage::seal_to_bytes(&p);
         let d = dev.clone();
-        let (slot0_res, best_res) = drive(&mut ex, async move {
-            let win0 = g.config_slot(&d, 0).unwrap();
-            let mut buf = AlignedBuf::new(PAGE_SIZE);
-            buf.as_mut_slice().copy_from_slice(&page);
-            win0.write_at(0, &buf).await.unwrap();
-            win0.flush().await.unwrap();
-            let s0 = read_slot(&win0, Some(&array_guid)).await.unwrap();
-            let best = read_best(&d, &g, Some(&array_guid)).await.unwrap();
-            (s0, best)
+        let (slots, best) = drive(&mut ex, async move {
+            write_page_durable(&d, 0, &sealed).await;
+            let slots = read_both_slots(&d, Some(&array_guid)).await.unwrap();
+            let best = read_best(&d, Some(&array_guid)).await.unwrap();
+            (slots, best)
         });
-        assert_eq!(slot0_res, None, "hostile blob_len {blen} must yield None");
-        let best = best_res.expect("must fall back to valid slot 1");
-        assert_eq!(best.seqno, 1);
+        assert!(
+            slots[0].is_none(),
+            "hostile header variant {variant} must yield None"
+        );
+        assert_eq!(best.expect("must fall back to Slot B").seqno, 1);
     }
 
-    // Part B: Valid-SVP + VALID-XXH3-128 hostile JSON blobs in slot 0!
-    // These pass BOTH SVP verification AND blob hash verification, directly hitting
-    // `serde_json::from_slice::<ArrayMeta>` and `meta.validate()` inside `read_slot`.
-    let valid_blob = serde_json::to_vec(&valid_meta).unwrap();
-    let mut wrong_guid_meta = valid_meta.clone();
-    wrong_guid_meta.array_guid = sample_guid(0x99);
-    let mut invalid_meta = valid_meta.clone();
-    invalid_meta.members.clear(); // fails validate() (NoDataMembers)
-
-    let hostile_blobs: Vec<Vec<u8>> = vec![
-        b"\xff\xfe\xfd\x00".to_vec(),
-        b"{not json".to_vec(),
-        b"{}".to_vec(),
-        b"null".to_vec(),
-        serde_json::to_vec(&wrong_guid_meta).unwrap(),
-        serde_json::to_vec(&invalid_meta).unwrap(),
-        // Hostile JSON with extreme MetaGeometry values inside a valid-hash config blob!
-        format!(
-            r#"{{"array_guid":"{}","array_name":"bad-geom","granule_size":4096,"region_size":16384,"members":[
-                {{"guid":"{}","name":"d0","role":"data","state":"ok","usable_bytes":1048576,"tail_geom":{{"len":18446744073709551615,"config_slot_bytes":4096}}}},
-                {{"guid":"{}","name":"p0","role":"parity","state":"ok","usable_bytes":1048576,"tail_geom":{{"len":20480,"config_slot_bytes":8192}}}}
-            ]}}"#,
-            array_guid.to_hex(),
-            sample_guid(0x10).to_hex(),
-            sample_guid(0x30).to_hex(),
-        )
-        .into_bytes(),
-    ];
-
-    for (idx, blob) in hostile_blobs.iter().enumerate() {
-        assert!(!blob.is_empty() && (blob.len() as u64) <= slot_cap);
-        let payload = make_cfg_hdr_payload(
-            &array_guid,
-            50 + idx as u64,
-            blob.len() as u64,
-            xxh3_128(blob),
+    // Part B: Valid-XXH3-128 AND VALID `payload_hash` hostile ConfigPayload mutations!
+    // Every variant recomputes `p.header.payload_hash = p.payload.hash().0`, hitting
+    // deep structural validation inside `ConfigPage::decode_and_verify`.
+    for variant in 0..11usize {
+        let mut p = valid_page;
+        match variant {
+            0 => p.payload.reserved_tail[0] = 0x01,
+            1 => p.payload.meta_header.reserved[17] = 0x42,
+            2 => p.payload.meta_header.array_name_len = (MAX_ARRAY_NAME_LEN as u8) + 1,
+            3 => {
+                // Valid len, invalid UTF-8 bytes in array_name
+                p.payload.meta_header.array_name_len = 4;
+                p.payload.meta_header.array_name[0..4].copy_from_slice(&[0xFF, 0xFE, 0x80, 0x81]);
+            }
+            4 => {
+                // Non-zero trailing byte past array_name_len
+                let n = p.payload.meta_header.array_name_len as usize;
+                p.payload.meta_header.array_name[n] = 0x20;
+            }
+            5 => p.payload.meta_header.config_placement = 99,
+            6 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
+            7 => p.payload.meta_header.lineage_len = (MAX_LINEAGE_ENTRIES as u8) + 1,
+            8 => p.payload.members[0].flags = 0x8000_0000u32.into(),
+            9 => p.payload.members[2].slot = 9, // invalid parity slot
+            _ => p.payload.members[63].usable_bytes = 4096u64.into(), // non-zero unused slot entry
+        }
+        p.header.payload_hash = p.payload.hash().0;
+        assert!(
+            p.decode_and_verify(Some(&array_guid)).is_err(),
+            "hostile valid-hash payload variant {variant} must fail decode_and_verify"
         );
-        let mut hdr_page = vec![0u8; PAGE_SIZE];
-        seal_page(
-            PageRole::ConfigHeader,
-            &array_guid.uuid16(),
-            50 + idx as u64,
-            &payload,
-            &mut hdr_page,
-        )
-        .unwrap();
-        let mut blob_page = vec![0u8; PAGE_SIZE];
-        blob_page[..blob.len()].copy_from_slice(blob);
 
+        let sealed = SealedPage::seal_to_bytes(&p);
         let d = dev.clone();
-        let (s0, best) = drive(&mut ex, async move {
-            let win0 = g.config_slot(&d, 0).unwrap();
-            let mut b = AlignedBuf::new(PAGE_SIZE);
-            b.as_mut_slice().copy_from_slice(&blob_page);
-            win0.write_at(PAGE, &b).await.unwrap();
-            b.as_mut_slice().copy_from_slice(&hdr_page);
-            win0.write_at(0, &b).await.unwrap();
-            win0.flush().await.unwrap();
-            let s0 = read_slot(&win0, Some(&array_guid)).await.unwrap();
-            let best = read_best(&d, &g, Some(&array_guid)).await.unwrap();
-            (s0, best)
+        let (slots, best) = drive(&mut ex, async move {
+            write_page_durable(&d, 0, &sealed).await;
+            let slots = read_both_slots(&d, Some(&array_guid)).await.unwrap();
+            let best = read_best(&d, Some(&array_guid)).await.unwrap();
+            (slots, best)
         });
-        assert_eq!(
-            s0, None,
-            "valid-hash hostile blob #{idx} must return Ok(None)"
+        assert!(
+            slots[0].is_none(),
+            "hostile payload variant {variant} must yield None"
         );
-        assert_eq!(best.unwrap().seqno, 1, "must fall back to valid slot 1");
+        assert_eq!(best.expect("must fall back to Slot B").seqno, 1);
     }
 
-    // Part C: Valid-SVP + valid-hash docs at `seqno = u64::MAX` / `u64::MAX - 1`
+    // Part C: Valid-SealedPage + valid-hash docs at `seqno = u64::MAX` / `u64::MAX - 1`
     // and `epoch = u64::MAX` via `read_agree` + `roll_forward` + `update`!
     // Must NEVER overflow/panic or wrap `next_seqno`/`next_epoch` to 0.
     for &(hostile_seqno, hostile_epoch) in &[
@@ -1241,37 +1155,25 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
         (u64::MAX - 1, u64::MAX),
         (10, u64::MAX),
     ] {
-        let payload = make_cfg_hdr_payload(
-            &array_guid,
+        let p = ConfigPage::try_from_meta(
+            &valid_meta,
             hostile_seqno,
-            valid_blob.len() as u64,
-            xxh3_128(&valid_blob),
-        );
-        let mut hdr_page = vec![0u8; PAGE_SIZE];
-        seal_page(
-            PageRole::ConfigHeader,
-            &array_guid.uuid16(),
             hostile_epoch,
-            &payload,
-            &mut hdr_page,
+            CommitPhase::Committed,
+            Hash128::ZERO,
         )
         .unwrap();
-        let mut blob_page = vec![0u8; PAGE_SIZE];
-        blob_page[..valid_blob.len()].copy_from_slice(&valid_blob);
+        let sealed = SealedPage::seal_to_bytes(&p);
 
         let d = dev.clone();
-        let d_stale = SimDev::new(16 * PAGE, substream(hostile_seqno ^ hostile_epoch, "stale"));
+        let d_stale = SimDev::new(
+            CONFIG_BYTES,
+            substream(hostile_seqno ^ hostile_epoch, "stale"),
+        );
         let res = drive(&mut ex, async move {
-            let win0 = g.config_slot(&d, 0).unwrap();
-            let mut b = AlignedBuf::new(PAGE_SIZE);
-            b.as_mut_slice().copy_from_slice(&blob_page);
-            win0.write_at(PAGE, &b).await.unwrap();
-            b.as_mut_slice().copy_from_slice(&hdr_page);
-            win0.write_at(0, &b).await.unwrap();
-            win0.flush().await.unwrap();
+            write_page_durable(&d, 0, &sealed).await;
             match ConfigMirror::read_agree(
-                vec![(d, g), (d_stale, g)],
-                Vec::<NoHost>::new(),
+                vec![(d, ReplicaOrigin::Disk), (d_stale, ReplicaOrigin::Disk)],
                 Some(&array_guid),
             )
             .await
@@ -1306,60 +1208,50 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
         );
     }
 
-    // Part D: 300 randomized mutated/torn slot windows fed to `read_best` + `read_agree`.
-    let dev2 = SimDev::new(16 * PAGE, substream(2, "cfg-slot-fuzz-2"));
+    // Part D: 300 randomized mutated/torn 8 KiB slot containers fed to `read_best`,
+    // `inspect_config_device`, and `ConfigMirror::read_agree`.
+    let dev2 = SimDev::new(CONFIG_BYTES, substream(2, "cfg-slot-fuzz-2"));
+    let host_dev = SimDev::new(CONFIG_BYTES, substream(3, "cfg-slot-fuzz-host"));
+    let valid_sealed = SealedPage::seal_to_bytes(&valid_page);
     for i in 0..300usize {
-        // Re-seed valid slot 1 on dev, randomly scribble on slot 0 and/or dev2.
         let d1 = dev.clone();
         let d2 = dev2.clone();
+        let hd = host_dev.clone();
         let m = valid_meta.clone();
-        let mut p0 = vec![0u8; PAGE_SIZE];
-        let mut p1 = vec![0u8; PAGE_SIZE];
-        if i % 3 == 0 {
-            // Mutated valid JSON sealed with matching hash & header!
-            let mutated = mutate_bytes(&valid_blob, &mut rng);
-            let blen = mutated.len().min(PAGE_SIZE);
-            p1[..blen].copy_from_slice(&mutated[..blen]);
-            let hdr_pl = make_cfg_hdr_payload(
-                &array_guid,
-                100 + i as u64,
-                blen as u64,
-                xxh3_128(&p1[..blen]),
-            );
-            seal_page(
-                PageRole::ConfigHeader,
-                &array_guid.uuid16(),
-                100 + i as u64,
-                &hdr_pl,
-                &mut p0,
-            )
-            .unwrap();
+
+        let p0 = if i % 3 == 0 {
+            let mutated = mutate_bytes(&valid_sealed, &mut rng);
+            let mut fixed = vec![0u8; PAGE_SIZE];
+            let n = mutated.len().min(PAGE_SIZE);
+            fixed[..n].copy_from_slice(&mutated[..n]);
+            stamp_sealed_trailer(&mut fixed);
+            fixed
         } else {
-            rng.fill(p0.as_mut_slice());
-            rng.fill(p1.as_mut_slice());
-        }
+            let mut p = vec![0u8; PAGE_SIZE];
+            rng.fill(p.as_mut_slice());
+            p
+        };
+        let mut p1 = vec![0u8; PAGE_SIZE];
+        rng.fill(p1.as_mut_slice());
 
         drive(&mut ex, async move {
-            let win1 = g.config_slot(&d1, 1).unwrap();
-            write_slot(&win1, 1, 1, &m).await.unwrap();
-            let win0 = g.config_slot(&d1, 0).unwrap();
-            let mut b = AlignedBuf::new(PAGE_SIZE);
-            b.as_mut_slice().copy_from_slice(&p0);
-            win0.write_at(0, &b).await.unwrap();
-            b.as_mut_slice().copy_from_slice(&p1);
-            win0.write_at(PAGE, &b).await.unwrap();
-            win0.flush().await.unwrap();
+            write_slot(&d1, 1, 1, 1, CommitPhase::Committed, Hash128::ZERO, &m)
+                .await
+                .unwrap();
+            write_page_durable(&d1, 0, &p0).await;
+            write_page_durable(&d2, 0, &p0).await;
+            write_page_durable(&d2, PAGE, &p1).await;
+            write_page_durable(&hd, 0, &p1).await;
 
-            let win2 = g.config_slot(&d2, 0).unwrap();
-            b.as_mut_slice().copy_from_slice(&p0);
-            win2.write_at(0, &b).await.unwrap();
-            win2.flush().await.unwrap();
-
-            let _ = read_best(&d1, &g, Some(&array_guid)).await;
-            let _ = read_best(&d2, &g, Some(&array_guid)).await;
+            let _ = read_best(&d1, Some(&array_guid)).await;
+            let _ = read_best(&d2, Some(&array_guid)).await;
+            let _ = inspect_config_device(&d2).await;
             let _ = ConfigMirror::read_agree(
-                vec![(d1, g), (d2, g)],
-                Vec::<NoHost>::new(),
+                vec![
+                    (d1, ReplicaOrigin::Disk),
+                    (d2, ReplicaOrigin::Disk),
+                    (hd, ReplicaOrigin::Host),
+                ],
                 Some(&array_guid),
             )
             .await;
@@ -1373,30 +1265,20 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
 
 #[test]
 fn parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs() {
-    use ferraid_core::config_store::{CommitPhase, ConfigEnvelope};
     use ferraid_core::meta::Hash128;
     use ferraid_sim::parser_fuzz::{
-        ParserFuzzSummary, fuzz_anchor_bytes, fuzz_array_meta_bytes, fuzz_config_slots_bytes,
-        fuzz_intent_log_bytes, fuzz_parsers_one, fuzz_rpc_json_bytes, fuzz_svp_page_bytes,
+        ParserFuzzSummary, fuzz_array_meta_bytes, fuzz_config_page_bytes, fuzz_config_slots_bytes,
+        fuzz_intent_log_bytes, fuzz_parsers_one, fuzz_rebuild_state_bytes, fuzz_rpc_json_bytes,
+        fuzz_sealed_page_bytes,
     };
 
     let meta = sample_meta();
     let meta_json = serde_json::to_vec(&meta).unwrap();
-    let env_json = serde_json::to_vec(
-        &ConfigEnvelope::new(1, 1, CommitPhase::Committed, Hash128::ZERO, meta).unwrap(),
-    )
-    .unwrap();
+    let cfg_page =
+        ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO).unwrap();
+    let rb_page = sample_rebuild_state().encode_page();
     let req_json = serde_json::to_vec(&WireRequest::new(RpcRequest::Ping)).unwrap();
 
-    let mut sealed_page = vec![0u8; PAGE_SIZE];
-    seal_page(
-        PageRole::ConfigHeader,
-        &sample_guid(0xAA).uuid16(),
-        1,
-        b"valid",
-        &mut sealed_page,
-    )
-    .unwrap();
     let oversized_zero = vec![0u8; 2 * PAGE_SIZE];
     let page_ff = vec![0xFFu8; PAGE_SIZE];
 
@@ -1408,16 +1290,17 @@ fn parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs() {
         &[0u8; 41],
         &[0u8; 96],
         &meta_json,
-        &env_json,
         &req_json,
-        &sealed_page,
+        &cfg_page,
+        &rb_page,
         &page_ff,
         &oversized_zero,
     ];
 
     for input in corpus {
-        fuzz_svp_page_bytes(input);
-        fuzz_anchor_bytes(input);
+        fuzz_sealed_page_bytes(input);
+        fuzz_config_page_bytes(input);
+        fuzz_rebuild_state_bytes(input);
         fuzz_intent_log_bytes(input);
         fuzz_array_meta_bytes(input);
         fuzz_rpc_json_bytes(input);
@@ -1429,11 +1312,12 @@ fn parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs() {
         let s = fuzz_parsers_one(seed, 16).unwrap_or_else(|f| panic!("{f}"));
         agg += s;
     }
-    assert!(agg.svp_inputs > 0);
-    assert!(agg.anchor_inputs > 0);
+    assert!(agg.sealed_page_inputs > 0);
+    assert!(agg.config_page_inputs > 0);
+    assert!(agg.rebuild_state_inputs > 0);
     assert!(agg.intent_log_inputs > 0);
     assert!(agg.array_meta_inputs > 0);
     assert!(agg.rpc_json_inputs > 0);
     assert!(agg.config_slot_inputs > 0);
-    assert_eq!(agg.total_inputs, 8 * 16 * 6);
+    assert_eq!(agg.total_inputs, 8 * 16 * 7);
 }

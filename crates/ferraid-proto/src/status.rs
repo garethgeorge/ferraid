@@ -27,7 +27,7 @@ use ferraid_core::array::{
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
 
 /// Array-level health, derived from member health + the recovery gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +83,8 @@ pub struct VdevMount {
 /// histograms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdevStatus {
-    /// Logical member name from the config.
-    pub name: String,
+    /// Deterministic member label (`data-{slot}`).
+    pub label: String,
     /// Kernel ublk device id (`/dev/ublkb<dev_id>`).
     pub dev_id: i32,
     /// Exposed block-device path (e.g. `/dev/ublkb0`).
@@ -109,48 +109,36 @@ pub struct VdevStatus {
 }
 
 /// Structured pool metadata persistence status surfaced in [`ArrayStatus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum MetadataStatus {
-    /// Symmetric 2-partition GPT on every member disk (16 MiB Partition 2
-    /// carrying Anchor + 2PC ConfigMirror, plus parity IntentLog unless
-    /// overridden via `intent_dir`) paired with local host config store.
-    Gpt {
-        copies: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        intent_dir: Option<String>,
-    },
-    /// Zero-touch external metadata under `/var/lib/ferraid/pools/<guid>/`.
-    External {
-        meta_dir: String,
-        config_copies: usize,
-        backup_paths: Vec<String>,
-    },
-}
-
-impl Default for MetadataStatus {
-    fn default() -> Self {
-        Self::Gpt {
-            copies: 0,
-            intent_dir: None,
-        }
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataStatus {
+    /// Active pool config placement policy (`all`, `parity`, `host`).
+    #[serde(default)]
+    pub config_placement: ConfigPlacement,
+    /// Number of active on-disk GPT Partition 2 config replicas.
+    #[serde(default)]
+    pub disk_copies: usize,
+    /// Host `config.img` replica paths (`<dir>/<pool_id>/config.img` across
+    /// all configured host config directories).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_config_paths: Vec<String>,
+    /// Override directory for host intent logs (`None` = on-disk GPT
+    /// `FERRAID_INTENT_TYPE_GUID` partitions or default `<host_config_dir>/<pool_id>/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_dir: Option<String>,
 }
 
 /// Structured operational warnings surfaced in [`ArrayStatus::warnings`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "warning", rename_all = "snake_case")]
 pub enum PoolWarning {
-    /// Emitted when `External` mode with `P >= 2` (or 0 backup mirrors) has only
-    /// 1 `config.json` copy.
+    /// Emitted when only a single config replica exists (e.g.
+    /// `config_placement = host` with a single host config directory).
     SingleConfigCopy { parity_count: usize },
     /// External intent log hit EIO; crash recovery will require full resync.
     IntentDegraded { disk: String, detail: String },
-    /// One or more secondary `--config-backup` mirror targets failed on the
-    /// most recent config commit.
+    /// One or more host config replicas failed on the most recent config
+    /// commit.
     ConfigMirrorDegraded { detail: String },
-    /// Imported nonraid pool has not completed read-only parity verification.
-    UnverifiedNonraidPool,
     /// Kernel lacks `UBLK_F_USER_RECOVERY`; crashes will drop mounted vdevs.
     UserRecoveryUnavailable,
 }
@@ -255,7 +243,6 @@ pub struct ArrayEvent {
 /// disk itself accumulated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberStatus {
-    pub name: String,
     pub guid: Guid,
     pub role: MemberRole,
     /// Durable config state (`ok`/`failed`), distinct from the RAM `health`.
@@ -272,16 +259,24 @@ pub struct MemberStatus {
     pub size_bytes: u64,
     /// This disk's own activity/error counters.
     pub metrics: DiskMetrics,
-    /// Fixed sparse slot index (`NonraidPq`: `0`=P, `1..=28`=Data, `29`=Q;
-    /// `None` for `Native`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u32>,
-    /// Payload start offset in bytes on the backing device.
+    /// Fixed 0-based `GF(2^8)` slot index (`0..=254` for data, `0..=2` for
+    /// parity `P/Q/R`).
     #[serde(default)]
-    pub io_offset: u64,
+    pub slot: u8,
     /// Why this member is failed/absent, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<FailureReason>,
+}
+
+impl MemberStatus {
+    /// Deterministic operator-facing member label (`data-{slot}` or
+    /// `parity-{slot}`).
+    pub fn label(&self) -> String {
+        match self.role {
+            MemberRole::Data => format!("data-{}", self.slot),
+            MemberRole::Parity => format!("parity-{}", self.slot),
+        }
+    }
 }
 
 /// Live typed snapshot of an in-flight background job, carrying the full core
@@ -340,14 +335,6 @@ impl LiveJobSnapshot {
             _ => None,
         }
     }
-
-    /// Live unrecoverable granule count (recovery only).
-    pub fn unrecoverable_granules(&self) -> Option<u64> {
-        match self {
-            LiveJobSnapshot::Recovery(r) => Some(r.unrecoverable_granules),
-            _ => None,
-        }
-    }
 }
 
 /// One in-flight background operation: its full [`LiveJobSnapshot`], daemon
@@ -389,11 +376,6 @@ impl OpProgress {
     /// Live mismatched granule count (verify only).
     pub fn mismatched_granules(&self) -> Option<u64> {
         self.snapshot.mismatched_granules()
-    }
-
-    /// Live unrecoverable granule count (recovery only).
-    pub fn unrecoverable_granules(&self) -> Option<u64> {
-        self.snapshot.unrecoverable_granules()
     }
 }
 
@@ -516,7 +498,7 @@ impl CompletedJob {
 /// Maximum number of recent non-`IdleClear` jobs retained in [`JobHistory`]
 /// (in addition to preserving the newest entry of every `OpKind` that has ever
 /// run and the single coalesced latest `IdleClear`).
-pub const RECENT_NON_IDLE_CAP: usize = 8;
+pub(crate) const RECENT_NON_IDLE_CAP: usize = 8;
 
 const fn op_kind_slot(kind: OpKind) -> usize {
     match kind {
@@ -573,10 +555,6 @@ impl JobHistory {
     pub fn snapshot(&self) -> Vec<CompletedJob> {
         self.jobs.clone()
     }
-
-    pub fn into_vec(self) -> Vec<CompletedJob> {
-        self.jobs
-    }
 }
 
 /// The array-wide status document. Built inline by the coordinator's
@@ -610,22 +588,19 @@ pub struct ArrayStatus {
     pub region_size: u64,
     /// Bytes of each parity disk covering data (the parity extent).
     pub parity_cover: u64,
-    /// Pool metadata persistence mode (`gpt`, `external`).
+    /// Pool config placement policy (`all`, `parity`, `host`).
     #[serde(default)]
-    pub metadata_mode: MetadataMode,
-    /// Structured metadata persistence details (`copies`/`intent_dir`/`meta_dir`).
+    pub config_placement: ConfigPlacement,
+    /// Structured metadata persistence details (`config_placement`/`copies`/`intent_dir`).
     #[serde(default)]
     pub metadata: MetadataStatus,
-    /// Positional parity coding scheme (`native`, `nonraid_pq`).
-    #[serde(default)]
-    pub parity_scheme: ParityScheme,
     /// True when the array is mounted/served strictly read-only.
     #[serde(default)]
     pub read_only: bool,
     /// True when at least one parity member's external intent log latched degraded.
     #[serde(default)]
     pub intent_degraded: bool,
-    /// Parity member names whose external intent log latched `intent_degraded`.
+    /// Parity member labels whose host intent log latched `intent_degraded`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intent_degraded_members: Vec<String>,
     /// Active structured pool warnings.
@@ -688,7 +663,7 @@ mod tests {
         // Legacy JSON omitting the v2 additive fields must deserialize cleanly.
         let legacy = serde_json::json!({
             "array_name": "tank",
-            "array_guid": Guid([0x11; 32]).to_hex(),
+            "array_guid": Guid([0x11; 16]).to_hex(),
             "config_seqno": 3,
             "state": "healthy",
             "stats": ArrayStats::default(),
@@ -700,15 +675,8 @@ mod tests {
             "parity_cover": 65536
         });
         let st: ArrayStatus = serde_json::from_value(legacy).unwrap();
-        assert_eq!(st.metadata_mode, MetadataMode::Gpt);
-        assert_eq!(
-            st.metadata,
-            MetadataStatus::Gpt {
-                copies: 0,
-                intent_dir: None
-            }
-        );
-        assert_eq!(st.parity_scheme, ParityScheme::Native);
+        assert_eq!(st.config_placement, ConfigPlacement::All);
+        assert_eq!(st.metadata, MetadataStatus::default());
         assert!(!st.read_only);
         assert!(!st.intent_degraded);
         assert!(st.intent_degraded_members.is_empty());
@@ -898,7 +866,7 @@ mod tests {
         // ArrayStatus::last_job returns the newest entry for each OpKind.
         let st = ArrayStatus {
             array_name: "tank".into(),
-            array_guid: Guid([0; 32]),
+            array_guid: Guid::ZERO,
             config_seqno: 1,
             state: ArrayState::Healthy,
             stats: ArrayStats::default(),
@@ -909,9 +877,8 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
-            metadata_mode: MetadataMode::Gpt,
+            config_placement: ConfigPlacement::All,
             metadata: MetadataStatus::default(),
-            parity_scheme: ParityScheme::Native,
             read_only: false,
             intent_degraded: false,
             intent_degraded_members: Vec::new(),
@@ -974,7 +941,7 @@ mod tests {
                 uptime_ms: 999,
                 severity: Severity::Warn,
                 kind: EventKind::DiskFailed {
-                    disk: "d0".into(),
+                    disk: "data-0".into(),
                     reason: FailureReason::IoError,
                     error: Some("EIO".into()),
                 },
@@ -1009,13 +976,12 @@ mod tests {
         let warns = vec![
             PoolWarning::SingleConfigCopy { parity_count: 2 },
             PoolWarning::IntentDegraded {
-                disk: "p0".into(),
+                disk: "parity-0".into(),
                 detail: "EIO".into(),
             },
             PoolWarning::ConfigMirrorDegraded {
-                detail: "/mnt/usb/config.json: timed out".into(),
+                detail: "/mnt/usb/config.img: timed out".into(),
             },
-            PoolWarning::UnverifiedNonraidPool,
             PoolWarning::UserRecoveryUnavailable,
         ];
         let wraw = serde_json::to_string(&warns).unwrap();

@@ -22,7 +22,7 @@ use crate::disk::fs_atomic::{
 
 /// Process-local lock serializing atomic read-modify-write updates to
 /// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
-/// mutations (such as online disk renames).
+/// mutations (such as pool renames and membership changes).
 pub static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Default runtime base directory for pool sockets, locks, and metadata.
@@ -136,15 +136,6 @@ pub fn mon_sock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(MON_SOCK_FILENAME)
 }
 
-/// Ensure `<run_dir>`, `<run_dir>/pools` (`0755`), and `<run_dir>/pools/<guid>`
-/// (`0750 root:ferraid-mon` when `ferraid-mon` exists and `chgrp` succeeds,
-/// otherwise `0755`) exist and return the per-pool directory path.
-pub fn ensure_pool_run_dir(run_dir: &Path, pool_guid: Guid) -> Result<PathBuf> {
-    let dir = pool_run_dir(run_dir, pool_guid);
-    ensure_pool_dir_at(&dir)?;
-    Ok(dir)
-}
-
 /// `<run_dir>/pools/<pool_guid_hex>/pool.lock`
 pub fn pool_lock_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(POOL_LOCK_FILENAME)
@@ -183,7 +174,7 @@ pub struct RuntimeMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UblkDeviceEntry {
     pub member_guid: String,
-    pub name: String,
+    pub label: String,
     pub dev_id: i32,
     pub size_bytes: u64,
 }
@@ -252,7 +243,7 @@ pub struct BootStartHints {
     #[serde(default)]
     pub intent_error_policy: Option<ExternalIntentErrorPolicy>,
     #[serde(default)]
-    pub config_backups: Vec<PathBuf>,
+    pub host_config_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub by_ferraid_dir: Option<PathBuf>,
 }
@@ -266,7 +257,7 @@ impl BootStartHints {
             && self.scan_dir.is_none()
             && self.intent_log_dir.is_none()
             && self.intent_error_policy.is_none()
-            && self.config_backups.is_empty()
+            && self.host_config_dirs.is_empty()
             && self.by_ferraid_dir.is_none()
     }
 }
@@ -421,6 +412,7 @@ impl PoolLockGuard {
     }
 
     /// Explicitly release the held `pool.lock` fd.
+    #[cfg(test)]
     pub fn release(self) {
         drop(self);
     }
@@ -497,6 +489,7 @@ pub fn ensure_member_symlink(
 /// Atomically rotate `<base_dir>/<old_pool_name>` to `<base_dir>/<new_pool_name>`.
 ///
 /// If `<base_dir>/<old_pool_name>` does not exist, succeeds as a no-op.
+#[cfg(test)]
 pub fn rotate_pool_symlinks(
     base_dir: &Path,
     old_pool_name: &str,
@@ -529,6 +522,7 @@ pub fn rotate_pool_symlinks(
 }
 
 /// Remove a single member symlink `<base_dir>/<pool_name>/<member_name>` if present.
+#[cfg(test)]
 pub fn remove_member_symlink(base_dir: &Path, pool_name: &str, member_name: &str) -> Result<()> {
     let link_path = member_symlink_path(base_dir, pool_name, member_name)?;
     match fs::remove_file(&link_path) {
@@ -650,7 +644,7 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_guid(seed: u8) -> Guid {
-        let mut b = [0u8; 32];
+        let mut b = [0u8; 16];
         for (i, slot) in b.iter_mut().enumerate() {
             *slot = seed.wrapping_mul(17).wrapping_add(i as u8);
         }
@@ -822,13 +816,13 @@ mod tests {
             devices: vec![
                 UblkDeviceEntry {
                     member_guid: test_guid(10).to_hex(),
-                    name: "d0".into(),
+                    label: "data-0".into(),
                     dev_id: 0,
                     size_bytes: 4_000_787_030_016,
                 },
                 UblkDeviceEntry {
                     member_guid: test_guid(11).to_hex(),
-                    name: "d1".into(),
+                    label: "data-1".into(),
                     dev_id: 1,
                     size_bytes: 4_000_787_030_016,
                 },
@@ -968,7 +962,7 @@ mod tests {
             scan_dir: Some(PathBuf::from("/tmp/devs")),
             intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
             intent_error_policy: Some(ExternalIntentErrorPolicy::FailClosed),
-            config_backups: vec![PathBuf::from("/mnt/usb/backup")],
+            host_config_dirs: vec![PathBuf::from("/mnt/usb/pools")],
             by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
         };
         assert!(!hints.is_default());

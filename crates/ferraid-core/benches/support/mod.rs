@@ -18,7 +18,7 @@ use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::{ArrayLayout, align_up};
-use ferraid_core::parity::ParityCode;
+use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 
 // ---- geometry the benches share --------------------------------------------
 
@@ -121,24 +121,23 @@ fn fill_pattern(len: usize, seed: u64) -> Vec<u8> {
 /// Compute positional parity over whole-disk shards (parity is bytewise, so one
 /// encode over `disk_len`-sized shards is exactly the granule-wise result).
 fn compute_parity(data: &[Vec<u8>], num_parity: usize, cover: usize) -> Vec<Vec<u8>> {
-    let mut code = ParityCode::new(data.len(), num_parity).unwrap();
+    let code = ParityCode::new(data.len(), num_parity).unwrap();
     // All data disks are `cover` bytes here (no zero-extension needed).
-    let data_refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
+    let data_shards: Vec<DataShard<'_>> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+        .collect();
     let mut parity: Vec<Vec<u8>> = (0..num_parity).map(|_| vec![0u8; cover]).collect();
-    {
-        let mut refs: Vec<&mut [u8]> = parity.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&data_refs, &mut refs).unwrap();
-    }
+    with_parity_mut(&mut parity, |par| {
+        code.encode(&data_shards, par).unwrap();
+    });
     parity
 }
 
 /// Build an `ArrayCore` over `MemDev`s with consistent parity and all-clean
 /// intent logs. `disk_len` must be a multiple of `GRANULE` and `REGION`.
-pub fn build_array(
-    num_data: usize,
-    num_parity: usize,
-    disk_len: u64,
-) -> Rc<ArrayCore<MemDev, MemDev>> {
+pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<ArrayCore<MemDev>> {
     let cover = align_up(disk_len, GRANULE);
     let data: Vec<Vec<u8>> = (0..num_data)
         .map(|i| fill_pattern(disk_len as usize, i as u64 + 1))
@@ -179,7 +178,7 @@ pub fn fresh_intent(disk_len: u64) -> IntentLog<MemDev> {
 /// Fail `target` then swap in a fresh spare, arming a rebuild from cursor 0.
 /// Works whether the previous state was Healthy, Failed, or Rebuilding (failing
 /// the rebuild target clears any stale in-flight rebuild state).
-pub fn arm_rebuild(array: &ArrayCore<MemDev, MemDev>, target: DiskRef, disk_len: u64) {
+pub fn arm_rebuild(array: &ArrayCore<MemDev>, target: DiskRef, disk_len: u64) {
     array.fail_disk(target);
     let spare = MemDev::new(disk_len as usize);
     let intent = match target {
@@ -209,4 +208,32 @@ pub fn parity_fixture(
     let parity: Vec<Vec<u8>> = (0..num_parity).map(|_| vec![0u8; shard]).collect();
     let code = ParityCode::new(num_data, num_parity).unwrap();
     (code, data, parity)
+}
+
+/// Pair up to 3 mutable parity buffers with `[P, Q, R]` on the stack (zero
+/// heap allocations) for the hot-path & alloc-accounting benchmarks.
+#[inline(always)]
+pub fn with_parity_mut(parity: &mut [Vec<u8>], f: impl FnOnce(&mut [ParityShardMut<'_>])) {
+    match parity {
+        [p0] => {
+            let mut out = [ParityShardMut::new(ParityKind::P, p0.as_mut_slice())];
+            f(&mut out);
+        }
+        [p0, p1] => {
+            let mut out = [
+                ParityShardMut::new(ParityKind::P, p0.as_mut_slice()),
+                ParityShardMut::new(ParityKind::Q, p1.as_mut_slice()),
+            ];
+            f(&mut out);
+        }
+        [p0, p1, p2] => {
+            let mut out = [
+                ParityShardMut::new(ParityKind::P, p0.as_mut_slice()),
+                ParityShardMut::new(ParityKind::Q, p1.as_mut_slice()),
+                ParityShardMut::new(ParityKind::R, p2.as_mut_slice()),
+            ];
+            f(&mut out);
+        }
+        _ => panic!("unsupported parity count {}", parity.len()),
+    }
 }

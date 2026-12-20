@@ -20,10 +20,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
+use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -53,7 +52,7 @@ fn payload(master: u64, tag: u64, len: usize) -> Vec<u8> {
 
 /// Write `lanes` deterministic lanes across the vdevs, updating `shadow`.
 async fn seed_writes(
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     master: u64,
     data_lens: &[u64],
     shadow: &mut [Vec<u8>],
@@ -75,7 +74,7 @@ async fn seed_writes(
 }
 
 /// Read every vdev fully through the core and compare with the shadow.
-async fn verify_all(core: &ArrayCore<Wdev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
+async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
     testkit::verify_all(core, data_lens, shadow, GRANULE)
         .await
         .expect("read-back matches shadow");
@@ -133,9 +132,8 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     rig.data[1].kill();
     rig.core.fail_disk(target);
     let spare1 = SimDev::new(lens[1], substream(master, "spare1"));
-    let member1 = WindowedDev::new(spare1.clone(), 0, spare1.len_bytes()).unwrap();
     rig.core
-        .replace_disk(target, member1, None)
+        .replace_disk(target, spare1.clone(), None)
         .expect("first replace");
 
     // The spare's very first rebuild write dies with a fatal media error.
@@ -165,9 +163,8 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
 
     // A second replace with a fresh spare starts cleanly and completes.
     let spare2 = SimDev::new(lens[1], substream(master, "spare2"));
-    let member2 = WindowedDev::new(spare2.clone(), 0, spare2.len_bytes()).unwrap();
     rig.core
-        .replace_disk(target, member2, None)
+        .replace_disk(target, spare2.clone(), None)
         .expect("second replace with a fresh spare must succeed");
     {
         let core = rig.core.clone();
@@ -199,6 +196,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
             d
         },
         parity: rig.parity.clone(),
+        intents: rig.intents.clone(),
     };
     {
         let core = rig.core.clone();

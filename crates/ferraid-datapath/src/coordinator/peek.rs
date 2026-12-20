@@ -86,9 +86,8 @@ impl CoreSnapshot {
                 granule_size,
                 region_size,
                 parity_cover,
-                metadata_mode: meta.metadata_mode,
+                config_placement: meta.config_placement,
                 metadata,
-                parity_scheme: meta.parity_scheme,
                 read_only,
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),
@@ -266,7 +265,7 @@ impl CoordState {
         let (doc, _) = self.config.current();
         let parity_names: Vec<String> = doc
             .members_of(MemberRole::Parity)
-            .map(|m| m.name.clone())
+            .map(|m| m.label())
             .collect();
         self.transitions.sync_intent_degraded(
             &parity_names,
@@ -333,7 +332,6 @@ impl CoordState {
                 .unwrap_or_else(|| Arc::new(AtomicDiskTelemetry::new(self.boot.started_at)));
             disk_telemetry.push(telem);
             members.push(MemberStatus {
-                name: m.name,
                 guid: m.guid,
                 role: m.role,
                 state: m.state,
@@ -343,7 +341,6 @@ impl CoordState {
                 size_bytes,
                 metrics,
                 slot: m.slot,
-                io_offset: m.io_offset,
                 failure_reason,
             });
         }
@@ -357,7 +354,7 @@ impl CoordState {
             .members_of(MemberRole::Parity)
             .enumerate()
             .filter(|&(j, _)| self.core.parity_intent_degraded(j))
-            .map(|(_, m)| m.name.clone())
+            .map(|(_, m)| m.label())
             .collect();
         let intent_degraded = !intent_degraded_members.is_empty();
         let metadata = self.metadata_status();
@@ -402,9 +399,8 @@ impl CoordState {
                 granule_size: self.core.layout().granule_size(),
                 region_size: self.core.layout().region_size(),
                 parity_cover: self.boot.parity_cover,
-                metadata_mode: doc.metadata_mode,
+                config_placement: doc.config_placement,
                 metadata,
-                parity_scheme: doc.parity_scheme,
                 read_only: self.boot.read_only,
                 intent_degraded,
                 intent_degraded_members,
@@ -633,7 +629,7 @@ impl PeekHandle {
 mod tests {
     use super::*;
     use ferraid_core::array::OpKind;
-    use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+    use ferraid_core::meta::{ConfigPlacement, Guid};
 
     fn dummy_snapshot(seqno: u64) -> CoreSnapshot {
         CoreSnapshot {
@@ -642,7 +638,7 @@ mod tests {
             started_at: Instant::now(),
             status: ArrayStatus {
                 array_name: "tank".into(),
-                array_guid: Guid([1u8; 32]),
+                array_guid: Guid([1u8; 16]),
                 config_seqno: seqno,
                 state: ArrayState::Healthy,
                 stats: ArrayStats::default(),
@@ -653,9 +649,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
-                parity_scheme: ParityScheme::Native,
                 read_only: false,
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),

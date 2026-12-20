@@ -1,0 +1,384 @@
+//! Lockless read-only resolution and inspection of A/B [`ConfigPage`] replicas
+//! across equal host `config.img` directories, raw partitions, and auto-sliced
+//! GPT Partition 2 containers.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use ferraid_core::blockdev::BlockDev;
+use ferraid_core::format::config_page::{
+    CONFIG_MIN_BYTES, ConfigInspectReport, inspect_config_device,
+};
+use ferraid_core::meta::Guid;
+use serde::Serialize;
+
+use crate::disk::device::open_inspect_backing;
+use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, host_config_path};
+use crate::disk::member_format::inspect_gpt_config_slices;
+use crate::disk::probe::ProbeOptions;
+use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
+
+/// Kind of 8 KiB A/B `ConfigPage` backing container discovered for inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigReplicaKind {
+    ConfigImg,
+    GptPartition2,
+    PartitionOrRaw,
+}
+
+impl ConfigReplicaKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ConfigImg => "config_img",
+            Self::GptPartition2 => "gpt_partition_2",
+            Self::PartitionOrRaw => "partition_or_raw",
+        }
+    }
+}
+
+/// Resolved location of one inspectable A/B `ConfigPage` replica.
+#[derive(Debug, Clone)]
+pub struct ConfigReplicaLocation {
+    pub path: PathBuf,
+    pub kind: ConfigReplicaKind,
+    pub disk_guid: Option<String>,
+    pub part_uuid: Option<Guid>,
+    pub slice_offset: Option<u64>,
+    pub slice_len: Option<u64>,
+}
+
+impl ConfigReplicaLocation {
+    pub fn config_img(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: ConfigReplicaKind::ConfigImg,
+            disk_guid: None,
+            part_uuid: None,
+            slice_offset: None,
+            slice_len: None,
+        }
+    }
+}
+
+fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
+    if path.is_dir() {
+        let cfg = host_config_path(path);
+        if !cfg.is_file() {
+            bail!(
+                "directory '{}' does not contain {}",
+                path.display(),
+                CONFIG_IMG_FILENAME
+            );
+        }
+        return Ok(vec![ConfigReplicaLocation::config_img(cfg)]);
+    }
+
+    // Check for UEFI GPT first so a whole disk/image auto-slices Partition 2.
+    if let Some(gpt_info) = inspect_gpt_config_slices(path)? {
+        let disk_guid = gpt_info.disk_guid;
+        if gpt_info.slices.is_empty() {
+            bail!(
+                "disk '{}' has a UEFI GPT partition table (disk GUID {disk_guid}) \
+                 but no ferraid config partition (FERRAID_META_TYPE_GUID)",
+                path.display()
+            );
+        }
+        return Ok(gpt_info
+            .slices
+            .into_iter()
+            .map(|s| ConfigReplicaLocation {
+                path: path.to_path_buf(),
+                kind: ConfigReplicaKind::GptPartition2,
+                disk_guid: Some(disk_guid.clone()),
+                part_uuid: Some(s.part_uuid),
+                slice_offset: Some(s.start_bytes),
+                slice_len: Some(s.len_bytes),
+            })
+            .collect());
+    }
+
+    // Otherwise treat directly as raw `config.img` or a kernel Partition 2 block node.
+    let fdev = open_inspect_backing(path)
+        .with_context(|| format!("open {}", path.display()))?
+        .into_file_dev()?;
+    let is_cfg_img = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == CONFIG_IMG_FILENAME)
+        || fdev.len_bytes() == CONFIG_MIN_BYTES;
+    Ok(vec![ConfigReplicaLocation {
+        path: path.to_path_buf(),
+        kind: if is_cfg_img {
+            ConfigReplicaKind::ConfigImg
+        } else {
+            ConfigReplicaKind::PartitionOrRaw
+        },
+        disk_guid: None,
+        part_uuid: None,
+        slice_offset: None,
+        slice_len: None,
+    }])
+}
+
+/// Resolve `target` (either a filesystem/device path or a pool name/GUID
+/// selector) into deduplicated, locklessly inspectable [`ConfigReplicaLocation`]s.
+///
+/// For pool selectors, existing host `config.img` replicas across equal
+/// `host_config_dirs` are ordered first, followed by on-disk Partition 2 replicas.
+pub fn resolve_config_replica_locations(
+    target: &str,
+    devices: &[PathBuf],
+    scan_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+) -> Result<Vec<ConfigReplicaLocation>> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("inspect-config target must not be empty");
+    }
+
+    let direct = Path::new(trimmed);
+    if direct.exists() {
+        return resolve_direct_path(direct);
+    }
+
+    let auto_scan = scan_dir.is_some() && devices.is_empty();
+    let selected = select_pool(
+        trimmed,
+        devices,
+        &SelectPoolOptions {
+            host_config_dirs: host_config_dirs.to_vec(),
+            include_host_configs: true,
+            reject_other_disk_pools: false,
+            probe: ProbeOptions {
+                skip_unreadable: auto_scan,
+                scan_dir: scan_dir.map(Path::to_path_buf),
+                auto_scan_when_empty: auto_scan,
+            },
+        },
+    );
+
+    match selected {
+        Ok(found) => {
+            let mut locs = Vec::new();
+            let mut seen: BTreeSet<(PathBuf, Option<u64>)> = BTreeSet::new();
+            let mut push_unique = |loc: ConfigReplicaLocation| {
+                let canon = std::fs::canonicalize(&loc.path).unwrap_or_else(|_| loc.path.clone());
+                if seen.insert((canon, loc.slice_offset)) {
+                    locs.push(loc);
+                }
+            };
+
+            // Host `config.img` replicas first, then on-disk replicas.
+            for p in found.host_config_paths {
+                if p.is_file() {
+                    push_unique(ConfigReplicaLocation::config_img(p));
+                }
+            }
+
+            for rep in found.disk_config_slices {
+                let whole = rep.is_whole_container();
+                push_unique(ConfigReplicaLocation {
+                    path: rep.path,
+                    kind: if whole {
+                        ConfigReplicaKind::PartitionOrRaw
+                    } else {
+                        ConfigReplicaKind::GptPartition2
+                    },
+                    disk_guid: rep.disk_guid,
+                    part_uuid: rep.part_uuid,
+                    slice_offset: (!whole).then_some(rep.slice_off),
+                    slice_len: (!whole).then_some(rep.slice_len),
+                });
+            }
+
+            if locs.is_empty() {
+                bail!("no config replicas or config.img found matching '{trimmed}'");
+            }
+            Ok(locs)
+        }
+        Err(e)
+            if e.downcast_ref::<PoolSelectError>()
+                .is_some_and(|pe| matches!(pe, PoolSelectError::NotFound(_))) =>
+        {
+            let raw = find_raw_host_config_imgs(host_config_dirs, trimmed);
+            if raw.is_empty() {
+                bail!("no config replicas or config.img found matching '{trimmed}'");
+            }
+            Ok(raw
+                .into_iter()
+                .map(ConfigReplicaLocation::config_img)
+                .collect())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Strictly lockless read-only inspection of one [`ConfigReplicaLocation`].
+/// Never acquires `LOCK_EX` so it succeeds safely against a live daemon.
+pub fn inspect_config_location(loc: &ConfigReplicaLocation) -> Result<ConfigInspectReport> {
+    let fdev = open_inspect_backing(&loc.path)
+        .with_context(|| format!("open {} read-only", loc.path.display()))?
+        .into_file_dev()?;
+    match (loc.slice_offset, loc.slice_len) {
+        (Some(off), Some(len)) => {
+            let sliced = fdev.slice(off, len).with_context(|| {
+                format!(
+                    "slice {} [{off}..{}) for Partition 2 inspection",
+                    loc.path.display(),
+                    off.saturating_add(len)
+                )
+            })?;
+            smol::block_on(inspect_config_device(&sliced))
+        }
+        _ => smol::block_on(inspect_config_device(&fdev)),
+    }
+    .with_context(|| format!("inspect config pages at {}", loc.path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::file_dev::FileDev;
+    use ferraid_core::format::config_page::SlotInspectStatus;
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, MemberMeta, MemberRole, MemberState,
+    };
+
+    use crate::disk::host_config::{CONFIG_IMG_BYTES, create_or_ensure_config_img};
+    use crate::test_support::tempdir;
+
+    fn guid(seed: u8) -> Guid {
+        let mut b = [0u8; 16];
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = seed.wrapping_mul(37).wrapping_add(i as u8);
+        }
+        Guid(b)
+    }
+
+    fn make_meta(pool_guid: Guid, pool_name: &str) -> ArrayMeta {
+        ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: pool_guid,
+            array_name: pool_name.to_string(),
+            granule_size: 64 << 10,
+            region_size: 1 << 20,
+            members: vec![
+                MemberMeta {
+                    part_uuid: guid(10),
+                    role: MemberRole::Data,
+                    state: MemberState::Ok,
+                    usable_bytes: 16 << 20,
+                    slot: 0,
+                    parity_epoch: 0,
+                    has_config: false,
+                    meta_part_uuid: Guid::ZERO,
+                    intent_part_uuid: Guid::ZERO,
+                },
+                MemberMeta {
+                    part_uuid: guid(20),
+                    role: MemberRole::Parity,
+                    state: MemberState::Ok,
+                    usable_bytes: 16 << 20,
+                    slot: 0,
+                    parity_epoch: 0,
+                    has_config: false,
+                    meta_part_uuid: Guid::ZERO,
+                    intent_part_uuid: Guid::ZERO,
+                },
+            ],
+            lineage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_discovers_all_equal_host_config_dirs() {
+        let tmp = tempdir();
+        let dir_a = tmp.path().join("host-a");
+        let dir_b = tmp.path().join("host-b");
+        let pool_guid = guid(5);
+
+        let cfg_a = host_config_path(&dir_a.join(pool_guid.to_hex()));
+        let cfg_b = host_config_path(&dir_b.join(pool_guid.to_hex()));
+        create_or_ensure_config_img(&cfg_a).unwrap();
+        create_or_ensure_config_img(&cfg_b).unwrap();
+
+        let meta = make_meta(pool_guid, "mirrored-pool");
+        smol::block_on(ConfigMirror::format(
+            vec![
+                (FileDev::open(&cfg_a, true).unwrap(), ReplicaOrigin::Host),
+                (FileDev::open(&cfg_b, true).unwrap(), ReplicaOrigin::Host),
+            ],
+            meta,
+        ))
+        .unwrap();
+
+        let locs =
+            resolve_config_replica_locations("mirrored-pool", &[], None, &[dir_a, dir_b]).unwrap();
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0].path, cfg_a);
+        assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
+        assert_eq!(locs[1].path, cfg_b);
+        assert_eq!(locs[1].kind, ConfigReplicaKind::ConfigImg);
+
+        let rep = inspect_config_location(&locs[0]).unwrap();
+        assert!(matches!(rep.slots[0], SlotInspectStatus::Valid(_)));
+    }
+
+    #[test]
+    fn corrupt_host_config_img_falls_back_by_guid_prefix_and_reports_mismatch() {
+        let tmp = tempdir();
+        let pools_base = tmp.path().join("pools");
+        let pool_guid = Guid([
+            0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+            0x0b, 0x0c,
+        ]);
+        let cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
+        create_or_ensure_config_img(&cfg).unwrap();
+        fs::write(&cfg, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
+
+        let locs = resolve_config_replica_locations("cafebabe", &[], None, &[pools_base]).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, cfg);
+        assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
+
+        let rep = inspect_config_location(&locs[0]).unwrap();
+        assert_eq!(rep.active_slot, None);
+        assert!(matches!(rep.slots[0], SlotInspectStatus::ChecksumMismatch));
+        assert!(matches!(rep.slots[1], SlotInspectStatus::ChecksumMismatch));
+    }
+
+    #[test]
+    fn inspect_config_location_is_lockless_while_file_dev_lock_held() {
+        let tmp = tempdir();
+        let pools_base = tmp.path().join("pools");
+        let pool_guid = guid(42);
+        let cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
+        create_or_ensure_config_img(&cfg).unwrap();
+
+        let locked = FileDev::open_locked(&cfg).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(locked.clone(), ReplicaOrigin::Host)],
+            make_meta(pool_guid, "locked-pool"),
+        ))
+        .unwrap();
+
+        // Keep exclusive lock alive while running lockless resolution + inspection.
+        let locs =
+            resolve_config_replica_locations(cfg.to_str().unwrap(), &[], None, &[pools_base])
+                .unwrap();
+        assert_eq!(locs.len(), 1);
+        let rep = inspect_config_location(&locs[0]).unwrap();
+        assert!(rep.active_slot.is_some());
+        assert!(matches!(
+            rep.slots[rep.active_slot.unwrap()],
+            SlotInspectStatus::Valid(ref d) if d.meta.array_name == "locked-pool"
+        ));
+        drop(locked);
+    }
+}

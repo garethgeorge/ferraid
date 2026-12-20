@@ -11,6 +11,7 @@ Ferraid ships two complementary host-native fuzzing workflows backed by `ferraid
    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite array --config chaos --duration 60
    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite config-2pc --iters 500
    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite parsers --duration 30
+   cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite parity --iters 2000
 
    # Run indefinitely until Ctrl-C or failure (--iters 0)
    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite all --iters 0
@@ -19,12 +20,17 @@ Ferraid ships two complementary host-native fuzzing workflows backed by `ferraid
    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite <suite> --config <cfg> --seed 0xHEX --iters 1
    ```
 
-2. **Coverage-guided libFuzzer (`cargo-fuzz`, nightly)** — drives the pure `&[u8]` parser targets in `ferraid_sim::parser_fuzz` (`exclude = ["fuzz"]` keeps the root workspace isolated from `libfuzzer-sys`):
+2. **Coverage-guided libFuzzer (`cargo-fuzz`, nightly via `shell.nix`)** — drives the pure `&[u8]` parser targets in `ferraid_sim::parser_fuzz` and the differential parity target in `ferraid_sim::parity_fuzz` (`exclude = ["fuzz"]` keeps the root workspace isolated from `libfuzzer-sys`). Inside `nix-shell`, `cargo fuzz` automatically uses the pinned nightly toolchain (no `rustup` required):
    ```bash
-   cargo +nightly fuzz run fuzz_svp_page
-   cargo +nightly fuzz run fuzz_anchor
-   cargo +nightly fuzz run fuzz_intent_log
-   cargo +nightly fuzz run fuzz_array_meta
-   cargo +nightly fuzz run fuzz_rpc_json
-   cargo +nightly fuzz run fuzz_config_slots
+   cargo fuzz run fuzz_sealed_page
+   cargo fuzz run fuzz_config_page
+   cargo fuzz run fuzz_rebuild_state
+   cargo fuzz run fuzz_intent_log
+   cargo fuzz run fuzz_array_meta
+   cargo fuzz run fuzz_rpc_json
+   cargo fuzz run fuzz_config_slots
+   cargo fuzz run fuzz_parity
+
+   # Quick smoke across all 8 libFuzzer targets (or `just fuzz-all` for full suite)
+   just libfuzz-smoke
    ```

@@ -72,16 +72,11 @@ pub enum SocketRole {
 }
 
 impl SocketRole {
-    /// True if this socket role permits mutating administrative RPCs.
-    pub const fn is_admin(self) -> bool {
-        matches!(self, Self::Admin)
-    }
-
     /// True if `req` is permitted on a connection with this role.
     pub const fn allows(self, req: &RpcRequest) -> bool {
         match self {
             Self::Admin => true,
-            Self::Observer => !needs_unblock(req),
+            Self::Observer => req.is_read_only(),
         }
     }
 
@@ -91,15 +86,6 @@ impl SocketRole {
             Self::Observer => "observer",
         }
     }
-}
-
-/// True for potentially blocking or mutating admin RPCs that must run on
-/// `smol::unblock` rather than inline on the reactor thread.
-const fn needs_unblock(req: &RpcRequest) -> bool {
-    !matches!(
-        req,
-        RpcRequest::Ping | RpcRequest::Status | RpcRequest::Events { .. }
-    )
 }
 
 /// Result produced by an [`IpcHandler`] for a validated `(SocketRole, RpcRequest)`.
@@ -120,6 +106,12 @@ pub enum HandlerAction {
 /// Cold-path server-side RPC handler invoked by the UDS reactor.
 pub trait IpcHandler: Send + Sync + 'static {
     fn handle(&self, role: SocketRole, req: RpcRequest) -> HandlerAction;
+}
+
+impl<T: IpcHandler + ?Sized> IpcHandler for Arc<T> {
+    fn handle(&self, role: SocketRole, req: RpcRequest) -> HandlerAction {
+        (**self).handle(role, req)
+    }
 }
 
 struct FnHandler<F>(F);
@@ -196,18 +188,7 @@ pub fn serve<H: IpcHandler>(
     mon_sock: Option<(&Path, Option<u32>)>,
     handler: H,
 ) -> Result<IpcServer> {
-    serve_dyn(
-        admin_sock,
-        mon_sock,
-        Arc::new(handler) as Arc<dyn IpcHandler>,
-    )
-}
-
-fn serve_dyn(
-    admin_sock: &Path,
-    mon_sock: Option<(&Path, Option<u32>)>,
-    handler: Arc<dyn IpcHandler>,
-) -> Result<IpcServer> {
+    let handler: Arc<dyn IpcHandler> = Arc::new(handler);
     if let Some((mon_path, _)) = mon_sock {
         ensure!(
             mon_path != admin_sock,
@@ -284,17 +265,12 @@ fn serve_dyn(
     })
 }
 
-/// Serve only `admin_sock` (`0600`) with a full [`IpcHandler`].
-pub fn serve_admin_only<H: IpcHandler>(admin_sock: &Path, handler: H) -> Result<IpcServer> {
-    serve(admin_sock, None, handler)
-}
-
 /// Serve only `admin_sock` (`0600`) with a simple single-reply closure handler.
 pub fn serve_fn(
     admin_sock: &Path,
     f: impl Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static,
 ) -> Result<IpcServer> {
-    serve_admin_only(admin_sock, FnHandler(f))
+    serve(admin_sock, None, FnHandler(f))
 }
 
 fn prepare_socket_path(path: &Path) -> Result<()> {
@@ -608,12 +584,12 @@ async fn handle_connection(
 
     // 4. Read-only non-blocking RPCs (`Ping`/`Status`/`Events`) run inline on
     //    the reactor; blocking/mutating RPCs offload via `smol::unblock`.
-    let action = if needs_unblock(&req) {
+    let action = if req.is_read_only() {
+        handler.handle(role, req)
+    } else {
         log::info!("ipc admin request: op={req:?}");
         let h_dispatch = Arc::clone(&handler);
         smol::unblock(move || h_dispatch.handle(role, req)).await
-    } else {
-        handler.handle(role, req)
     };
 
     match action {
@@ -980,7 +956,7 @@ mod tests {
             snapshot_version: 1,
             boot_id,
             started_at: Instant::now(),
-            status: sample_array_status(array_name, Guid([0xAA; 32])),
+            status: sample_array_status(array_name, Guid([0xAA; 16])),
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,
@@ -1359,21 +1335,9 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         });
 
-        struct SharedHandler(Arc<RecordingHandler>);
-        impl IpcHandler for SharedHandler {
-            fn handle(&self, role: SocketRole, req: RpcRequest) -> HandlerAction {
-                self.0.handle(role, req)
-            }
-        }
-
         let admin_sock = sock_path("role_admin");
         let mon_sock = sock_path("role_mon");
-        let server = serve(
-            &admin_sock,
-            Some((&mon_sock, None)),
-            SharedHandler(Arc::clone(&handler)),
-        )
-        .unwrap();
+        let server = serve(&admin_sock, Some((&mon_sock, None)), Arc::clone(&handler)).unwrap();
 
         // Observer allows Ping, Status, Events with SocketRole::Observer.
         assert!(matches!(
@@ -1660,7 +1624,7 @@ mod tests {
     fn events_long_poll_wakes_immediately_on_emit_event() {
         let path = sock_path("events_wake");
         let peek = sample_peek(77, "wake-pool");
-        let server = serve_admin_only(&path, PeekEventsTestHandler::new(peek.clone())).unwrap();
+        let server = serve(&path, None, PeekEventsTestHandler::new(peek.clone())).unwrap();
 
         let bg_peek = peek.clone();
         let emitter = std::thread::spawn(move || {
@@ -1691,7 +1655,7 @@ mod tests {
     fn events_long_poll_returns_empty_on_idle_timeout() {
         let path = sock_path("events_idle");
         let peek = sample_peek(88, "idle-pool");
-        let server = serve_admin_only(&path, PeekEventsTestHandler::new(peek.clone())).unwrap();
+        let server = serve(&path, None, PeekEventsTestHandler::new(peek.clone())).unwrap();
 
         let t0 = Instant::now();
         let reply = IpcClient::new(&path)
@@ -1731,7 +1695,7 @@ mod tests {
             );
         }
 
-        let server = serve_admin_only(&path, PeekEventsTestHandler::new(peek.clone())).unwrap();
+        let server = serve(&path, None, PeekEventsTestHandler::new(peek.clone())).unwrap();
 
         let t0 = Instant::now();
         let reply = IpcClient::new(&path)
@@ -1761,7 +1725,7 @@ mod tests {
     fn events_long_poll_wakes_cleanly_on_server_shutdown() {
         let path = sock_path("events_shutdown");
         let peek = sample_peek(111, "shutdown-pool");
-        let server = serve_admin_only(&path, PeekEventsTestHandler::new(peek.clone())).unwrap();
+        let server = serve(&path, None, PeekEventsTestHandler::new(peek.clone())).unwrap();
 
         let client_path = path.clone();
         let client_handle = std::thread::spawn(move || {

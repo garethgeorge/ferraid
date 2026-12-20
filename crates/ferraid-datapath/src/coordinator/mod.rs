@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, DiskHealth};
-use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_proto::status::{
@@ -39,6 +38,8 @@ mod replace;
 #[cfg(test)]
 mod tests;
 
+use crate::disk::assemble::MirrorReplicaTag;
+#[cfg(test)]
 pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
 pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevSpec};
@@ -52,7 +53,7 @@ use mailbox::{DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
 pub use peek::{CoreSnapshot, PeekHandle};
 
-type Dev = WindowedDev<MeteredUringDev>;
+type Dev = MeteredUringDev;
 type Core = ArrayCore<Dev>;
 
 /// Dwell before an idle dirty region is durably cleared.
@@ -62,17 +63,6 @@ const DWELL_MS: u64 = 10_000;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---- Public Spawn API ------------------------------------------------------
-
-/// Spawn the coordinator with default options (`allow_degraded` only).
-pub fn spawn(devices: Vec<PathBuf>, allow_degraded: bool) -> Result<CoordinatorBoot> {
-    spawn_with_options(
-        devices,
-        StartOptions {
-            allow_degraded,
-            ..Default::default()
-        },
-    )
-}
 
 /// Spawn the coordinator with full [`StartOptions`].
 pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<CoordinatorBoot> {
@@ -134,7 +124,8 @@ pub(crate) struct BootContext {
     pub(crate) parity_cover: u64,
     pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,
-    pub(crate) intent_log_dir: Option<PathBuf>,
+    pub(crate) intent_log_dir: PathBuf,
+    pub(crate) external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
 }
@@ -143,14 +134,12 @@ pub(crate) struct BootContext {
 /// runtime dev path / failure reason — live health and per-disk metrics are
 /// joined in by [`CoordState::build_snapshot`]).
 pub(super) struct ConfigMember {
-    pub(super) name: String,
     pub(super) guid: Guid,
     pub(super) role: MemberRole,
     pub(super) state: MemberState,
     pub(super) dref: DiskRef,
     pub(super) dev_path: String,
-    pub(super) slot: Option<u32>,
-    pub(super) io_offset: u64,
+    pub(super) slot: u8,
     pub(super) failure_reason: Option<FailureReason>,
 }
 
@@ -197,31 +186,34 @@ impl CoordState {
                             .find(|&&(d, _)| d == *dref)
                             .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
                     })
-                    .map(|(m, _)| m.guid)
+                    .map(|(m, _)| m.part_uuid)
                     .collect::<BTreeSet<Guid>>()
             },
             || {
                 let m = self.config.take_mirror()?;
-                let g = self.config.mirror_guids_snapshot();
-                let h = self.config.host_paths_snapshot();
-                Some((m, g, h))
+                let tags = self.config.mirror_tags_snapshot();
+                Some((m, tags))
             },
-            |m, g, unhealthy| {
-                config::retain_mirror_with_guids(m, g, |guid| !unhealthy.contains(guid));
-                // Keep `self.config.mirror_guids` synced immediately so
+            |m, tags, unhealthy| {
+                config::retain_mirror_with_tags(m, tags, |tag| match tag {
+                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
+                    MirrorReplicaTag::Host(_) => true,
+                });
+                // Keep `self.config.mirror_tags` synced immediately so
                 // `disk_replica_count()` stays accurate during the `.await`.
-                self.config.set_mirror_guids(g.clone());
+                self.config.set_mirror_tags(tags.clone());
             },
-            |m, g, h| {
-                self.config.set_host_paths(h.clone());
-                self.config.restore_mirror_with_state(m, g, h);
+            |m, tags| {
+                self.config.restore_mirror_with_state(m, tags);
             },
             Some(&self.doorbell),
             |doc, guids, us, failed_guid| {
                 self.record_config_io_timing(doc, guids, us, failed_guid);
             },
             |doc, dead_guid| {
-                if let Some((_, dref)) = doc.members_with_refs().find(|(m, _)| m.guid == dead_guid)
+                if let Some((_, dref)) = doc
+                    .members_with_refs()
+                    .find(|(m, _)| m.part_uuid == dead_guid)
                 {
                     self.core.fail_disk(dref);
                 }
@@ -233,6 +225,9 @@ impl CoordState {
             |doc, seqno| {
                 self.config.refresh_doc_seqno(doc.clone(), seqno);
                 self.prune_members(doc);
+            },
+            |tags| {
+                self.config.set_mirror_tags(tags.to_vec());
             },
             |m| edit(m),
         )
@@ -249,11 +244,11 @@ impl CoordState {
         let telem_map = self.dev_telemetry.borrow();
         let now = Instant::now();
         for (m, dref) in doc.members_with_refs() {
-            if guids.contains(&m.guid)
+            if guids.contains(&m.part_uuid)
                 && let Some(telem) = telem_map.get(&dref)
             {
                 telem.record_write_us(IoClass::Config, us);
-                if failed_guid == Some(m.guid) {
+                if failed_guid == Some(m.part_uuid) {
                     telem.record_error(now);
                 }
             }
@@ -263,17 +258,17 @@ impl CoordState {
     fn prune_members(&self, doc: &ArrayMeta) {
         self.members
             .borrow_mut()
-            .retain(|g, _| doc.members.iter().any(|m| m.guid == *g));
+            .retain(|g, _| doc.members.iter().any(|m| m.part_uuid == *g));
     }
 
     pub(super) fn metadata_status(&self) -> MetadataStatus {
         let doc = self.config.current().0;
         let host_paths = self.config.host_paths();
         config::compute_metadata_status(
-            doc.metadata_mode,
+            doc.config_placement,
             self.config.disk_replica_count(),
             &host_paths,
-            self.boot.intent_log_dir.as_deref(),
+            &self.boot.intent_log_dir,
         )
     }
 
@@ -335,8 +330,8 @@ impl CoordState {
             Ok(target) => {
                 return doc
                     .members_with_refs()
-                    .find(|(m, _)| m.guid == target.guid)
-                    .map(|(m, dref)| (dref, m.guid, m.role))
+                    .find(|(m, _)| m.part_uuid == target.part_uuid)
+                    .map(|(m, dref)| (dref, m.part_uuid, m.role))
                     .ok_or_else(|| format!("no such member: {spec}"));
             }
             Err(e) => e,
@@ -345,11 +340,15 @@ impl CoordState {
             let members = self.members.borrow();
             let path_hits: Vec<_> = doc
                 .members_with_refs()
-                .filter(|(m, _)| members.get(&m.guid).is_some_and(|rt| rt.dev_path == spec))
+                .filter(|(m, _)| {
+                    members
+                        .get(&m.part_uuid)
+                        .is_some_and(|rt| rt.dev_path == spec)
+                })
                 .collect();
             if path_hits.len() == 1 {
                 let (m, dref) = path_hits[0];
-                return Ok((dref, m.guid, m.role));
+                return Ok((dref, m.part_uuid, m.role));
             }
             if path_hits.len() > 1 {
                 return Err(format!(
@@ -366,16 +365,14 @@ impl CoordState {
         let members = self.members.borrow();
         doc.members_with_refs()
             .map(|(m, dref)| {
-                let rt = members.get(&m.guid);
+                let rt = members.get(&m.part_uuid);
                 ConfigMember {
-                    name: m.name.clone(),
-                    guid: m.guid,
+                    guid: m.part_uuid,
                     role: m.role,
                     state: m.state,
                     dref,
                     dev_path: rt.map(|r| r.dev_path.clone()).unwrap_or_default(),
                     slot: m.slot,
-                    io_offset: m.io_offset,
                     failure_reason: rt.and_then(|r| r.failure_reason),
                 }
             })
@@ -546,10 +543,10 @@ fn run(
 
     let boot_host_paths = boot.config.host_paths();
     let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.metadata_mode,
+        boot.info.meta.config_placement,
         boot.config.disk_replica_count(),
         &boot_host_paths,
-        boot.boot_ctx.intent_log_dir.as_deref(),
+        &boot.boot_ctx.intent_log_dir,
     );
     let peek = PeekHandle::new(CoreSnapshot::placeholder(
         boot.boot_ctx.boot_id,

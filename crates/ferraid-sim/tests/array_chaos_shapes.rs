@@ -5,7 +5,7 @@
 //!    degraded reads (including all-4-data failed), sequential 4-disk rebuilds
 //!    with interleaved live IO, and 5-disk beyond-tolerance clean failure.
 //! 2. Wide `N = 12, P = 2` array with multi-page write-intent bitmaps
-//!    (`region_count = 32_200 > REGIONS_PER_PAGE = 32_128`, spanning >= 2 bitmap
+//!    (`region_count = 32_392 > REGIONS_PER_PAGE = 32_320`, spanning >= 2 bitmap
 //!    page pairs) across writes straddling the page boundary, `clear_idle`,
 //!    power cuts, and crash recovery.
 //! 3. Mixed `512e` / `4Kn` (`SimDev` with `atomic_unit = 512` and `4096`)
@@ -24,23 +24,22 @@ use std::rc::Rc;
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, FailedReplica, NoHost};
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaOrigin};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
 };
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-    ParityScheme, ReplacementMeta,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
-use ferraid_core::parity::ParityCode;
+use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
+use ferraid_core::rebuild_state::RebuildState;
 use ferraid_sim::testkit::{
-    RigParams, SimRig, Wdev, check_parity, create_intent, drive, parity_dev_len, parity_member,
-    pcover, verify_all,
+    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, parity_dev_len, pcover,
+    verify_all,
 };
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream, yield_now};
 use rand::Rng;
@@ -54,16 +53,16 @@ fn make_buf(len: usize, rng: &mut rand_chacha::ChaCha8Rng) -> AlignedBuf {
 }
 
 // ============================================================================
-// 1. P = 4 RS array (N = 4..=6, P = 4): 4-disk degraded, rebuild, 5-disk fail
+// 1. P = 3 GF(2^8) array (N = 4..=6, P = 3): 3-disk degraded, rebuild, 4-disk fail
 // ============================================================================
 
 #[test]
-fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
+fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
     const GRANULE: u64 = 4096;
     const REGION: u64 = 16384;
-    const N_PARITY: u32 = 4;
+    const N_PARITY: u32 = 3;
 
-    // Exercise N = 4, 5, 6 with ragged disk lengths and P = 4 RS parity.
+    // Exercise N = 4, 5, 6 with ragged disk lengths and P = 3 (P+Q+R) parity.
     let shapes: &[&[u64]] = &[
         &[32768, 49152, 65536, 40960],
         &[49152, 32768, 65536, 40960, 57344],
@@ -71,13 +70,13 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
     ];
 
     for (shape_idx, &data_lens) in shapes.iter().enumerate() {
-        let seed = 0x0004_0000 + shape_idx as u64;
+        let seed = 0x0003_0000 + shape_idx as u64;
         let params = RigParams::new(GRANULE, REGION, [0x40 + shape_idx as u8; 16]);
         let mut ex = SimExecutor::from_seed(seed);
-        let mut rng = substream(seed, "p4.workload");
+        let mut rng = substream(seed, "p3.workload");
 
         let mut rig = drive(&mut ex, SimRig::build(seed, data_lens, N_PARITY, params))
-            .expect("P=4 rig build");
+            .expect("P=3 rig build");
         let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
         // Populate every vdev with non-zero random blocks.
@@ -89,7 +88,6 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 let core = rig.core.clone();
                 let res = drive(&mut ex, async move { core.write(v, off, &buf).await });
                 res.expect("initial write");
-                // Re-read buf bytes by regenerating? No, read back or clone before move:
                 let mut check = AlignedBuf::new(len);
                 let core2 = rig.core.clone();
                 let (r, got) = drive(&mut ex, async move {
@@ -106,31 +104,16 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             drive(&mut ex, async move { core.settle().await }).expect("settle");
         }
         check_parity(&rig.data, &rig.parity, data_lens, N_PARITY, GRANULE, None)
-            .expect("initial P=4 parity consistent");
+            .expect("initial P=3 parity consistent");
 
-        // --- Simultaneous 4-disk degraded reads ---
+        // --- Simultaneous 3-disk degraded reads ---
         let victims: Vec<DiskRef> = match data_lens.len() {
-            // N = 4: fail ALL 4 data disks — pure parity reconstruction!
-            4 => vec![
-                DiskRef::Data(0),
-                DiskRef::Data(1),
-                DiskRef::Data(2),
-                DiskRef::Data(3),
-            ],
-            // N = 5: 2 data + 2 parity failed simultaneously!
-            5 => vec![
-                DiskRef::Data(0),
-                DiskRef::Data(3),
-                DiskRef::Parity(1),
-                DiskRef::Parity(3),
-            ],
-            // N = 6: 3 data + 1 parity failed simultaneously!
-            _ => vec![
-                DiskRef::Data(1),
-                DiskRef::Data(4),
-                DiskRef::Data(5),
-                DiskRef::Parity(0),
-            ],
+            // N = 4: fail 3 data disks simultaneously!
+            4 => vec![DiskRef::Data(0), DiskRef::Data(1), DiskRef::Data(2)],
+            // N = 5: 2 data + R parity failed simultaneously!
+            5 => vec![DiskRef::Data(0), DiskRef::Data(3), DiskRef::Parity(2)],
+            // N = 6: 1 data + P + Q failed simultaneously (R-only decode)!
+            _ => vec![DiskRef::Data(1), DiskRef::Parity(0), DiskRef::Parity(1)],
         };
 
         for &d in &victims {
@@ -141,7 +124,7 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             }
         }
 
-        // Verify EVERY byte of EVERY vdev reconstructs bit-for-bit across 4 failures!
+        // Verify EVERY byte of EVERY vdev reconstructs bit-for-bit across 3 failures!
         {
             let core = rig.core.clone();
             let dl = data_lens.to_vec();
@@ -149,11 +132,11 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             drive(&mut ex, async move {
                 verify_all(&core, &dl, &sh, GRANULE).await
             })
-            .unwrap_or_else(|e| panic!("shape {shape_idx}: 4-disk degraded read failed: {e}"));
+            .unwrap_or_else(|e| panic!("shape {shape_idx}: 3-disk degraded read failed: {e}"));
         }
 
         // For N >= 5, also verify live writes to a surviving healthy data disk while
-        // 4 disks are failed (updating remaining surviving parity disks).
+        // 3 disks are failed (updating remaining surviving parity disks).
         if data_lens.len() >= 5 {
             let live_vdev = (0..data_lens.len())
                 .find(|&i| !victims.contains(&DiskRef::Data(i as u32)))
@@ -165,7 +148,7 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 &mut ex,
                 async move { core.write(live_vdev, 0, &wbuf).await },
             )
-            .expect("write while 4 disks failed");
+            .expect("write while 3 disks failed");
             shadow[live_vdev][..GRANULE as usize].copy_from_slice(&wbytes);
 
             let core = rig.core.clone();
@@ -174,10 +157,10 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             drive(&mut ex, async move {
                 verify_all(&core, &dl, &sh, GRANULE).await
             })
-            .expect("verify after write in 4-disk degraded mode");
+            .expect("verify after write in 3-disk degraded mode");
         }
 
-        // --- Sequential 4-disk rebuilds (with interleaved live writes on survivors) ---
+        // --- Sequential 3-disk rebuilds (with interleaved live writes on survivors) ---
         let pc = pcover(data_lens, GRANULE);
         for (step_idx, &victim) in victims.iter().enumerate() {
             match victim {
@@ -186,9 +169,8 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         data_lens[i as usize],
                         substream(seed, &format!("spare-d{i}-{step_idx}")),
                     );
-                    let win = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
                     rig.core
-                        .replace_disk(victim, win, None)
+                        .replace_disk(victim, spare.clone(), None)
                         .expect("replace data disk");
                     rig.data[i as usize] = spare;
                 }
@@ -197,16 +179,20 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         parity_dev_len(pc, REGION),
                         substream(seed, &format!("spare-p{j}-{step_idx}")),
                     );
-                    let sp = spare.clone();
+                    let sp_int = SimDev::new(
+                        intent_dev_len(pc, REGION),
+                        substream(seed, &format!("spare-int-p{j}-{step_idx}")),
+                    );
+                    let sp_int_c = sp_int.clone();
                     let new_intent = drive(&mut ex, async move {
-                        create_intent(&sp, REGION, pc, params.uuid, true).await
+                        create_intent(&sp_int_c, REGION, pc, params.uuid, true).await
                     })
                     .expect("create all-dirty parity spare intent");
-                    let pmem = parity_member(&spare, REGION).unwrap();
                     rig.core
-                        .replace_disk(victim, pmem, Some(new_intent))
+                        .replace_disk(victim, spare.clone(), Some(new_intent))
                         .expect("replace parity disk");
                     rig.parity[j as usize] = spare;
+                    rig.intents[j as usize] = sp_int;
                 }
             }
 
@@ -242,13 +228,13 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             }
         }
 
-        // All N + 4 members are healthy again! Settle + full parity & content audit.
+        // All N + 3 members are healthy again! Settle + full parity & content audit.
         assert!(
             rig.core
                 .health()
                 .iter()
                 .all(|&(_, h)| h == DiskHealth::Healthy),
-            "shape {shape_idx}: all members must be Healthy after 4 sequential rebuilds"
+            "shape {shape_idx}: all members must be Healthy after 3 sequential rebuilds"
         );
         {
             let core = rig.core.clone();
@@ -266,15 +252,14 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             .unwrap_or_else(|e| panic!("shape {shape_idx}: post-rebuild verify failed: {e}"));
         }
 
-        // --- 5-disk beyond-tolerance clean failure ---
-        let five_victims = [
+        // --- 4-disk beyond-tolerance clean failure ---
+        let four_victims = [
             DiskRef::Data(0),
             DiskRef::Data(1),
             DiskRef::Data(2),
             DiskRef::Parity(0),
-            DiskRef::Parity(2),
         ];
-        for &d in &five_victims {
+        for &d in &four_victims {
             rig.core.fail_disk(d);
             match d {
                 DiskRef::Data(i) => rig.data[i as usize].kill(),
@@ -291,7 +276,7 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             });
             assert!(
                 res.is_err(),
-                "shape {shape_idx}: 5-disk failure must cleanly fail read on failed Data({failed_v})"
+                "shape {shape_idx}: 4-disk failure must cleanly fail read on failed Data({failed_v})"
             );
         }
 
@@ -303,14 +288,14 @@ fn p4_rs_four_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 let r = core.read(3, 0, &mut buf).await;
                 (r, buf)
             });
-            res.expect("healthy Data(3) still readable even with 5 other disks failed");
+            res.expect("healthy Data(3) still readable even with 4 other disks failed");
             assert_eq!(got.as_slice(), &shadow[3][..GRANULE as usize]);
         }
     }
 }
 
 // ============================================================================
-// 2. Wide N = 12 array with multi-page intent bitmaps (> 32_128 regions)
+// 2. Wide N = 12 array with multi-page intent bitmaps (> 32_320 regions)
 // ============================================================================
 
 #[test]
@@ -319,8 +304,8 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     const REGION: u64 = 4096;
     const N_DATA: usize = 12;
     const N_PARITY: u32 = 2;
-    // Straddle bitmap page 0 (0..32_128) and bitmap page 1 (32_128..32_200)!
-    const REGION_COUNT: u64 = REGIONS_PER_PAGE + 72; // 32_200 regions
+    // Straddle bitmap page 0 (0..32_320) and bitmap page 1 (32_320..32_392)!
+    const REGION_COUNT: u64 = REGIONS_PER_PAGE + 72; // 32_392 regions
     const FULL_LEN: u64 = REGION_COUNT * REGION; // ~131.9 MiB (sparse in SimDev!)
     const SEED: u64 = 0x0012_BEEF;
     const UUID: [u8; 16] = [0x12; 16];
@@ -329,13 +314,8 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     const {
         assert!(REGION_COUNT > REGIONS_PER_PAGE);
     }
-    assert_eq!(device_len_required(REGION_COUNT), 6 * PAGE);
-
-    // Custom sim Partition 2 with 7-page intent window (28 KiB >= 24 KiB needed).
-    const WIDE_PART2_BYTES: u64 = 40 * 1024;
-    let wide_meta = MetaParams {
-        config_slot_bytes: PAGE,
-    };
+    let intent_len = device_len_required(REGION_COUNT);
+    assert_eq!(intent_len, 6 * PAGE);
 
     // Ragged N = 12 disk lengths:
     // - Data(0) and Data(11) span all 32_200 regions (into bitmap page 1)
@@ -352,11 +332,6 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     let pc = pcover(&data_lens, GRANULE);
     assert_eq!(pc, FULL_LEN);
 
-    let parity_len = FULL_LEN + WIDE_PART2_BYTES;
-    let pgeom = MetaGeometry::for_parity(WIDE_PART2_BYTES, FULL_LEN, REGION, wide_meta)
-        .expect("wide parity geom");
-    assert!(pgeom.intent_window_len() >= device_len_required(REGION_COUNT));
-
     let mut ex = SimExecutor::from_seed(SEED);
     let mut rng = substream(SEED, "wide_n12.workload");
 
@@ -366,36 +341,33 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         .map(|(i, &len)| SimDev::new(len, substream(SEED, &format!("wdata{i}"))))
         .collect();
     let parity_devs: Vec<SimDev> = (0..N_PARITY)
-        .map(|j| SimDev::new(parity_len, substream(SEED, &format!("wparity{j}"))))
+        .map(|j| SimDev::new(FULL_LEN, substream(SEED, &format!("wparity{j}"))))
+        .collect();
+    let intent_devs: Vec<SimDev> = (0..N_PARITY)
+        .map(|j| SimDev::new(intent_len, substream(SEED, &format!("wintent{j}"))))
         .collect();
 
     let build_core = |ex: &mut SimExecutor,
                       data: &[SimDev],
                       parity: &[SimDev],
+                      intents_in: &[SimDev],
                       fresh: bool|
-     -> Rc<ArrayCore<Wdev>> {
+     -> Rc<ArrayCore<SimDev>> {
         let mut intents = Vec::with_capacity(N_PARITY as usize);
-        for pdev in parity {
-            let pdev_cl = pdev.clone();
+        for idev in intents_in {
+            let idev_cl = idev.clone();
             let log = if fresh {
-                let win = WindowedDev::new(pdev_cl, FULL_LEN, pgeom.intent_window_len()).unwrap();
                 drive(ex, async move {
-                    IntentLog::create(win, IntentParams::new(UUID, REGION, REGION_COUNT)).await
+                    IntentLog::create(idev_cl, IntentParams::new(UUID, REGION, REGION_COUNT)).await
                 })
                 .expect("create multi-page intent")
             } else {
                 drive(ex, async move {
-                    let win1 =
-                        WindowedDev::new(pdev_cl.clone(), FULL_LEN, pgeom.intent_window_len())
-                            .unwrap();
-                    match IntentLog::open(win1).await {
+                    match IntentLog::open(idev_cl.clone()).await {
                         Ok(l) => Ok(l),
                         Err(IntentError::NoValidHeader) => {
-                            let win2 =
-                                WindowedDev::new(pdev_cl, FULL_LEN, pgeom.intent_window_len())
-                                    .unwrap();
                             let l = IntentLog::create(
-                                win2,
+                                idev_cl,
                                 IntentParams::new(UUID, REGION, REGION_COUNT),
                             )
                             .await?;
@@ -411,18 +383,11 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             intents.push(log);
         }
         let layout = ArrayLayout::new(GRANULE, REGION, N_DATA as u32, N_PARITY).unwrap();
-        let d_wins = data
-            .iter()
-            .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
-            .collect();
-        let p_wins = parity
-            .iter()
-            .map(|p| WindowedDev::new(p.clone(), 0, FULL_LEN).unwrap())
-            .collect();
-        ArrayCore::new(layout, d_wins, p_wins, intents).expect("wide ArrayCore::new")
+        ArrayCore::new(layout, data.to_vec(), parity.to_vec(), intents)
+            .expect("wide ArrayCore::new")
     };
 
-    let core = build_core(&mut ex, &data_devs, &parity_devs, true);
+    let core = build_core(&mut ex, &data_devs, &parity_devs, &intent_devs, true);
 
     // Sparse shadow of touched (vdev, granule_index) -> 4 KiB bytes.
     let mut shadow: BTreeMap<(usize, u64), Vec<u8>> = BTreeMap::new();
@@ -431,7 +396,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     // Helper: write a granule on `vdev` at `gpos`, updating sparse shadow.
     fn do_wide_write(
         ex: &mut SimExecutor,
-        core: &Rc<ArrayCore<Wdev>>,
+        core: &Rc<ArrayCore<SimDev>>,
         vdev: usize,
         gpos: u64,
         rng: &mut rand_chacha::ChaCha8Rng,
@@ -448,7 +413,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     }
 
     // Phase 1: Write across ALL 12 data disks in page 0, across the exact page 0/1
-    // boundary (32_127 & 32_128), and deep into bitmap page 1 (up to 32_199)!
+    // boundary (32_319 & 32_320), and deep into bitmap page 1 (up to 32_391)!
     for v in 0..N_DATA {
         do_wide_write(
             &mut ex,
@@ -469,7 +434,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             &mut touched_granules,
         );
     }
-    // Straddle the exact 32_127 -> 32_128 bitmap page boundary with a single 2-granule write!
+    // Straddle the exact 32_319 -> 32_320 bitmap page boundary with a single 2-granule write!
     {
         let buf = make_buf((2 * GRANULE) as usize, &mut rng);
         let bytes = buf.as_slice().to_vec();
@@ -599,14 +564,18 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     }
     drop(core);
 
-    // Power cut ALL 14 devices simultaneously!
-    for d in data_devs.iter().chain(parity_devs.iter()) {
+    // Power cut ALL devices simultaneously!
+    for d in data_devs
+        .iter()
+        .chain(parity_devs.iter())
+        .chain(intent_devs.iter())
+    {
         d.clear_faults();
         d.power_cut();
     }
 
     // Phase 4: Reopen multi-page intent logs + run crash recovery!
-    let recovered_core = build_core(&mut ex, &data_devs, &parity_devs, false);
+    let recovered_core = build_core(&mut ex, &data_devs, &parity_devs, &intent_devs, false);
     let post_crash_dirty = recovered_core.dirty_region_union();
     assert!(
         post_crash_dirty.ones().any(|r| r < REGIONS_PER_PAGE)
@@ -622,7 +591,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     assert!(rep.granules_rewritten > 0);
 
     // Phase 5: Sparse RS codeword audit across EVERY touched granule (page 0, boundary, page 1)!
-    let mut code = ParityCode::new(N_DATA, N_PARITY as usize).unwrap();
+    let code = ParityCode::new(N_DATA, N_PARITY as usize).unwrap();
     for &gpos in &touched_granules {
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(N_DATA);
         for v in 0..N_DATA {
@@ -639,10 +608,20 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
                 shards.push(vec![0u8; GRANULE as usize]);
             }
         }
-        let refs: Vec<&[u8]> = shards.iter().map(|s| s.as_slice()).collect();
+        let data_shards: Vec<DataShard<'_>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, s)| DataShard::new(DataSlot::new(i as u8).unwrap(), s.as_slice()))
+            .collect();
         let mut expected_p = vec![vec![0u8; GRANULE as usize]; N_PARITY as usize];
-        let mut prefs: Vec<&mut [u8]> = expected_p.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
+        let mut par_shards: Vec<ParityShardMut<'_>> = expected_p
+            .iter_mut()
+            .enumerate()
+            .map(|(j, v)| {
+                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+            })
+            .collect();
+        code.encode(&data_shards, &mut par_shards).unwrap();
 
         for j in 0..N_PARITY as usize {
             let p = parity_devs[j].clone();
@@ -714,11 +693,12 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let d1 = SimDev::with_atomic_unit(data_lens[1], 4096, substream(seed, "d1"));
         let d2 = SimDev::with_atomic_unit(data_lens[2], 512, substream(seed, "d2"));
         let p0 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 512, substream(seed, "p0"));
+        let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(seed, "i0"));
 
         let intent0 = {
-            let p = p0.clone();
+            let i_cl = i0.clone();
             drive(&mut ex, async move {
-                create_intent(&p, REGION, pc, UUID, false).await
+                create_intent(&i_cl, REGION, pc, UUID, false).await
             })
             .unwrap()
         };
@@ -727,11 +707,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let parity_devs = vec![p0];
         let core = ArrayCore::new(
             layout,
-            data_devs
-                .iter()
-                .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
-                .collect(),
-            vec![parity_member(&parity_devs[0], REGION).unwrap()],
+            data_devs.clone(),
+            parity_devs.clone(),
             vec![intent0],
         )
         .expect("mixed 512e/4Kn array build");
@@ -821,13 +798,15 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let d2 = SimDev::with_atomic_unit(data_lens[2], 512, substream(seed, "d2"));
         let p0 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 512, substream(seed, "p0"));
         let p1 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 4096, substream(seed, "p1"));
+        let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(seed, "i0"));
+        let i1 = SimDev::new(intent_dev_len(pc, REGION), substream(seed, "i1"));
 
         let mut intents = Vec::new();
-        for p in [&p0, &p1] {
-            let p_cl = p.clone();
+        for idev in [&i0, &i1] {
+            let i_cl = idev.clone();
             intents.push(
                 drive(&mut ex, async move {
-                    create_intent(&p_cl, REGION, pc, UUID, false).await
+                    create_intent(&i_cl, REGION, pc, UUID, false).await
                 })
                 .unwrap(),
             );
@@ -835,19 +814,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let layout = ArrayLayout::new(GRANULE, REGION, 3, 2).unwrap();
         let mut data_devs = vec![d0, d1, d2];
         let parity_devs = vec![p0, p1];
-        let core = ArrayCore::new(
-            layout,
-            data_devs
-                .iter()
-                .map(|d| WindowedDev::new(d.clone(), 0, d.len_bytes()).unwrap())
-                .collect(),
-            parity_devs
-                .iter()
-                .map(|p| parity_member(p, REGION).unwrap())
-                .collect(),
-            intents,
-        )
-        .expect("subcase B build");
+        let core = ArrayCore::new(layout, data_devs.clone(), parity_devs.clone(), intents)
+            .expect("subcase B build");
 
         // Even the 512e data disks MUST advertise 4096 because Parity(1) is 4Kn!
         assert_eq!(core.vdev_io_align(0), Some(4096));
@@ -902,8 +870,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 
         // Rebuild shortest ragged disk Data(0) onto a 4Kn spare of exact ragged length!
         let spare0 = SimDev::with_atomic_unit(data_lens[0], 4096, substream(seed, "spare0-4kn"));
-        let win0 = WindowedDev::new(spare0.clone(), 0, spare0.len_bytes()).unwrap();
-        core.replace_disk(DiskRef::Data(0), win0, None).unwrap();
+        core.replace_disk(DiskRef::Data(0), spare0.clone(), None)
+            .unwrap();
         data_devs[0] = spare0;
         loop {
             let c = core.clone();
@@ -930,46 +898,35 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 // 4. Simulated Coordinator State-Machine Race Harness on `SimExecutor`
 // ============================================================================
 
-/// Dedicated Partition 2 size for the coordinator race harness: holds anchor
-/// (1p) + config A/B (2 x 2p = 4p) + intent window (4p) = 9 pages (36 KiB) on
-/// EVERY disk (data + parity).
-const COORD_PART2_BYTES: u64 = 9 * PAGE;
+/// Dedicated 8 KiB Partition 2 config slice at the tail of each disk.
+const COORD_PART2_BYTES: u64 = 2 * PAGE;
 
-fn coord_meta_params() -> MetaParams {
-    MetaParams {
-        config_slot_bytes: 2 * PAGE,
-    }
-}
-
-fn coord_part2_win(dev: &SimDev, usable_len: u64) -> Wdev {
-    WindowedDev::new(dev.clone(), usable_len, COORD_PART2_BYTES).unwrap()
+fn coord_part2_win(dev: &SimDev, usable_len: u64) -> SimDev {
+    dev.slice(usable_len, COORD_PART2_BYTES).unwrap()
 }
 
 fn coord_guid(seed: u64, tag: u8, idx: u8) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&seed.to_le_bytes());
     Guid(b)
 }
 
-/// RefCell-await-safe `CoordinatorConfig` storing `Rc<ConfigMirror<Wdev>>` behind
-/// an `AsyncMutex` (simulating `ferraidd`'s `ConfigManager` + `reconcile_failed_members`),
+/// RefCell-await-safe `CoordinatorConfig` storing `Rc<ConfigMirror<SimDev>>` behind
+/// an `AsyncMutex` (simulating the coordinator's `ConfigManager` + `reconcile_failed_members`),
 /// so no `RefCell` borrow is ever held across an `.await`.
 struct CoordinatorConfig {
     lock: AsyncMutex,
-    mirror: RefCell<Rc<ConfigMirror<Wdev>>>,
+    mirror: RefCell<Rc<ConfigMirror<SimDev>>>,
     fanout_guids: RefCell<Vec<Guid>>,
-    all_disks: RefCell<Vec<(Guid, SimDev, u64, MetaGeometry)>>,
+    all_disks: RefCell<Vec<(Guid, SimDev, u64)>>,
     commits: Cell<u64>,
 }
 
 impl CoordinatorConfig {
-    fn new(
-        mirror: ConfigMirror<Wdev>,
-        initial_disks: Vec<(Guid, SimDev, u64, MetaGeometry)>,
-    ) -> Rc<Self> {
-        let guids: Vec<Guid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
+    fn new(mirror: ConfigMirror<SimDev>, initial_disks: Vec<(Guid, SimDev, u64)>) -> Rc<Self> {
+        let guids: Vec<Guid> = initial_disks.iter().map(|(g, _, _)| *g).collect();
         Rc::new(Self {
             lock: AsyncMutex::new(),
             mirror: RefCell::new(Rc::new(mirror)),
@@ -988,7 +945,7 @@ impl CoordinatorConfig {
     }
 
     /// Serialized `ConfigMirror` commit with automatic dead-peer pruning & retry
-    /// (simulating `ferraidd`'s `ConfigManager::update`).
+    /// (simulating the coordinator's `ConfigManager::update`).
     async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
         let _guard = self.lock.lock().await;
         loop {
@@ -1000,7 +957,13 @@ impl CoordinatorConfig {
                     self.commits.set(self.commits.get() + 1);
                     return Ok(seq);
                 }
-                Err((Some(FailedReplica::Disk(failed_idx)), _err)) => {
+                Err((
+                    Some(FailedReplica {
+                        index: failed_idx,
+                        origin: ReplicaOrigin::Disk,
+                    }),
+                    _err,
+                )) => {
                     // Drop the dead peer from the mirror fan-out and retry with a fresh
                     // monotonic seqno. Rebuild the Rc by unwrapping (we hold `self.lock`,
                     // so nobody else holds a clone except `self.mirror` and local `m`).
@@ -1015,7 +978,7 @@ impl CoordinatorConfig {
                     let mut slot = self.mirror.borrow_mut();
                     Rc::get_mut(&mut *slot)
                         .expect("sole mirror owner under AsyncMutex")
-                        .retain_disks(|i| i != failed_idx);
+                        .retain_replicas(|i| i != failed_idx);
                 }
                 Err((failed, err)) => {
                     return Err(format!("config commit failed ({failed:?}): {err}"));
@@ -1024,30 +987,29 @@ impl CoordinatorConfig {
         }
     }
 
-    /// Attach a fresh spare disk into the mirror fan-out (`set_disks`) and record it
-    /// in `all_disks` for post-run audits.
+    /// Attach a fresh spare disk into the mirror fan-out (`set_replicas`) and
+    /// record it in `all_disks` for post-run audits.
     async fn add_peer_and_commit(
         &self,
         new_guid: Guid,
         new_dev: SimDev,
         new_usable: u64,
-        new_geom: MetaGeometry,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
         {
             let _guard = self.lock.lock().await;
             self.all_disks
                 .borrow_mut()
-                .push((new_guid, new_dev.clone(), new_usable, new_geom));
+                .push((new_guid, new_dev.clone(), new_usable));
             let mut guids = self.fanout_guids.borrow_mut();
             guids.push(new_guid);
-            let live_set: Vec<(Wdev, MetaGeometry)> = {
+            let live_set: Vec<(SimDev, ReplicaOrigin)> = {
                 let all = self.all_disks.borrow();
                 guids
                     .iter()
                     .map(|g| {
-                        let (_, d, ulen, gm) = all.iter().find(|(ag, _, _, _)| ag == g).unwrap();
-                        (coord_part2_win(d, *ulen), *gm)
+                        let (_, d, ulen) = all.iter().find(|(ag, _, _)| ag == g).unwrap();
+                        (coord_part2_win(d, *ulen), ReplicaOrigin::Disk)
                     })
                     .collect()
             };
@@ -1055,7 +1017,7 @@ impl CoordinatorConfig {
             let mut slot = self.mirror.borrow_mut();
             Rc::get_mut(&mut *slot)
                 .expect("sole mirror owner under AsyncMutex")
-                .set_disks(live_set);
+                .set_replicas(live_set);
         }
         self.commit(edit).await
     }
@@ -1064,7 +1026,7 @@ impl CoordinatorConfig {
     /// (simulating `reconcile_failed_members`).
     async fn reconcile_failed_members(
         &self,
-        core: &ArrayCore<Wdev>,
+        core: &ArrayCore<SimDev>,
         slot_guids: &RefCell<BTreeMap<DiskRef, Guid>>,
     ) -> Result<(), String> {
         let failed_guids: Vec<Guid> = {
@@ -1085,7 +1047,7 @@ impl CoordinatorConfig {
         }
         self.commit(|meta| {
             for &g in &failed_guids {
-                if let Some(mm) = meta.members.iter_mut().find(|m| m.guid == g) {
+                if let Some(mm) = meta.members.iter_mut().find(|m| m.part_uuid == g) {
                     mm.state = MemberState::Failed;
                 }
             }
@@ -1102,8 +1064,6 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
     const N_PARITY: u32 = 2;
     const SEEDS: u64 = 12;
 
-    let mp = coord_meta_params();
-
     for seed in 0..SEEDS {
         let mut rng = substream(seed, "coord_race.setup");
         let n_data: usize = if seed % 2 == 0 { 3 } else { 4 };
@@ -1111,122 +1071,99 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .map(|i| (8 + (i as u64) * 2) * GRANULE) // ragged: 32, 40, 48 (, 56) KiB
             .collect();
         let pc = pcover(&data_usable_lens, GRANULE);
-        let uuid = coord_guid(seed, 0xAA, 0).uuid16();
         let array_guid = coord_guid(seed, 0xAA, 0);
+        let uuid = array_guid.0;
 
         let mut ex = SimExecutor::from_seed(seed);
 
-        // Build raw disks with symmetric Partition 2 metadata on EVERY disk (data + parity).
+        // Build raw disks with 8 KiB Partition 2 metadata on EVERY disk (data + parity).
         let mut raw_data: Vec<SimDev> = Vec::with_capacity(n_data);
-        let mut data_geoms: Vec<MetaGeometry> = Vec::with_capacity(n_data);
         for (i, &ulen) in data_usable_lens.iter().enumerate() {
             let dev_len = ulen + COORD_PART2_BYTES;
-            let g = MetaGeometry::for_data(COORD_PART2_BYTES, mp).unwrap();
             raw_data.push(SimDev::new(dev_len, substream(seed, &format!("cd{i}"))));
-            data_geoms.push(g);
         }
         let mut raw_parity: Vec<SimDev> = Vec::with_capacity(N_PARITY as usize);
-        let mut parity_geoms: Vec<MetaGeometry> = Vec::with_capacity(N_PARITY as usize);
+        let mut raw_intents: Vec<SimDev> = Vec::with_capacity(N_PARITY as usize);
+        let intent_len = intent_dev_len(pc, REGION);
         for j in 0..N_PARITY as usize {
             let dev_len = pc + COORD_PART2_BYTES;
-            let g = MetaGeometry::for_parity(COORD_PART2_BYTES, pc, REGION, mp).unwrap();
             raw_parity.push(SimDev::new(dev_len, substream(seed, &format!("cp{j}"))));
-            parity_geoms.push(g);
+            raw_intents.push(SimDev::new(intent_len, substream(seed, &format!("ci{j}"))));
         }
 
-        // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 windows.
+        // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 slices.
         let mut members = Vec::with_capacity(n_data + N_PARITY as usize);
         let mut slot_guids_map: BTreeMap<DiskRef, Guid> = BTreeMap::new();
-        let mut init_disk_entries: Vec<(Guid, SimDev, u64, MetaGeometry)> = Vec::new();
+        let mut init_disk_entries: Vec<(Guid, SimDev, u64)> = Vec::new();
         for i in 0..n_data {
             let guid = coord_guid(seed, 0xD0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
             members.push(MemberMeta {
-                guid,
-                name: format!("d{i}"),
+                part_uuid: guid,
                 role: MemberRole::Data,
                 state: MemberState::Ok,
                 usable_bytes: data_usable_lens[i],
-                io_offset: 0,
-                slot: None,
+                slot: i as u8,
                 parity_epoch: 0,
-                tail_geom: Some(data_geoms[i]),
-                identity: None,
+                has_config: true,
+                meta_part_uuid: coord_guid(seed, 0xA0, i as u8),
+                intent_part_uuid: Guid::ZERO,
             });
-            init_disk_entries.push((
-                guid,
-                raw_data[i].clone(),
-                data_usable_lens[i],
-                data_geoms[i],
-            ));
+            init_disk_entries.push((guid, raw_data[i].clone(), data_usable_lens[i]));
         }
-        for j in 0..N_PARITY as usize {
+        for (j, p_dev) in raw_parity.iter().enumerate().take(N_PARITY as usize) {
             let guid = coord_guid(seed, 0xE0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
             members.push(MemberMeta {
-                guid,
-                name: format!("p{j}"),
+                part_uuid: guid,
                 role: MemberRole::Parity,
                 state: MemberState::Ok,
                 usable_bytes: pc,
-                io_offset: 0,
-                slot: None,
+                slot: j as u8,
                 parity_epoch: 0,
-                tail_geom: Some(parity_geoms[j]),
-                identity: None,
+                has_config: true,
+                meta_part_uuid: coord_guid(seed, 0xB0, j as u8),
+                intent_part_uuid: Guid::ZERO,
             });
-            init_disk_entries.push((guid, raw_parity[j].clone(), pc, parity_geoms[j]));
+            init_disk_entries.push((guid, p_dev.clone(), pc));
         }
 
         let init_meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: MetadataMode::Gpt,
-            parity_scheme: ParityScheme::Native,
+            config_placement: ConfigPlacement::All,
             array_guid,
             array_name: format!("race-pool-{seed}"),
             granule_size: GRANULE,
             region_size: REGION,
             members,
-            replacements: vec![],
             lineage: vec![],
         };
-        let fmt_pairs: Vec<(Wdev, MetaGeometry)> = init_disk_entries
+        let fmt_pairs: Vec<(SimDev, ReplicaOrigin)> = init_disk_entries
             .iter()
-            .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
+            .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
             .collect();
-        let mirror = drive(
-            &mut ex,
-            ConfigMirror::format(fmt_pairs, Vec::<NoHost>::new(), init_meta),
-        )
-        .expect("coord format config");
+        let mirror = drive(&mut ex, ConfigMirror::format(fmt_pairs, init_meta))
+            .expect("coord format config");
         let cfg = CoordinatorConfig::new(mirror, init_disk_entries);
 
-        // Format intent logs on parity Partition 2 windows & construct ArrayCore over usable prefixes.
+        // Format intent logs on standalone intent devices & construct ArrayCore over usable prefixes.
         let mut intents = Vec::with_capacity(N_PARITY as usize);
-        for j in 0..N_PARITY as usize {
-            let win = WindowedDev::new(
-                raw_parity[j].clone(),
-                pc,
-                parity_geoms[j].intent_window_len(),
-            )
-            .unwrap();
+        for idev in &raw_intents {
             let rc = pc.div_ceil(REGION);
+            let idev_c = idev.clone();
             let log = drive(&mut ex, async move {
-                IntentLog::create(win, IntentParams::new(uuid, REGION, rc)).await
+                IntentLog::create(idev_c, IntentParams::new(uuid, REGION, rc)).await
             })
             .expect("coord intent create");
             intents.push(log);
         }
         let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, N_PARITY).unwrap();
-        let data_wins: Vec<Wdev> = raw_data
+        let data_wins: Vec<SimDev> = raw_data
             .iter()
             .zip(&data_usable_lens)
-            .map(|(d, &ulen)| WindowedDev::new(d.clone(), 0, ulen).unwrap())
+            .map(|(d, &ulen)| d.slice(0, ulen).unwrap())
             .collect();
-        let parity_wins: Vec<Wdev> = raw_parity
-            .iter()
-            .map(|p| WindowedDev::new(p.clone(), 0, pc).unwrap())
-            .collect();
+        let parity_wins: Vec<SimDev> = raw_parity.iter().map(|p| p.slice(0, pc).unwrap()).collect();
         let core = ArrayCore::new(layout, data_wins, parity_wins, intents).expect("coord core");
 
         // Shared mutable state across concurrent tasks on our single-threaded SimExecutor.
@@ -1239,6 +1176,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         // Track currently live raw devices per slot so post-run audits inspect the active spares!
         let live_data: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_data));
         let live_parity: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_parity));
+        let live_intents: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_intents));
+        let rebuild_state_page: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
         let slot_guids: Rc<RefCell<BTreeMap<DiskRef, Guid>>> =
             Rc::new(RefCell::new(slot_guids_map));
         let stop_flag = Rc::new(Cell::new(false));
@@ -1344,10 +1283,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             let sg = slot_guids.clone();
             let ld = live_data.clone();
             let lp = live_parity.clone();
+            let li = live_intents.clone();
+            let rstate = rebuild_state_page.clone();
             let dl = data_usable_lens.clone();
             let done = lifecycle_done.clone();
-            let dg = data_geoms.clone();
-            let pg = parity_geoms.clone();
 
             ex.spawn(async move {
                 // Target either a Data disk (even seeds) or a Parity disk (odd seeds) first,
@@ -1374,20 +1313,20 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     .await
                     .expect("reconcile first failure");
 
-                // 2. Prepare spare #1, record `ReplacementMeta` under `AsyncMutex`, start rebuild!
+                // 2. Prepare spare #1, persist off-array `RebuildState` (ZERO 2PC commits), start rebuild!
                 let spare1_guid = coord_guid(seed, 0xF1, 1);
-                let (spare1, spare1_usable, spare1_geom) = match first_target {
+                let (spare1, spare1_usable) = match first_target {
                     DiskRef::Data(i) => {
                         let d = SimDev::new(
                             dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare1"),
                         );
-                        (d, dl[i as usize], dg[i as usize])
+                        (d, dl[i as usize])
                     }
-                    DiskRef::Parity(j) => {
+                    DiskRef::Parity(_) => {
                         let d =
                             SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare1"));
-                        (d, pc, pg[j as usize])
+                        (d, pc)
                     }
                 };
                 let old_guid = sg.borrow()[&first_target];
@@ -1395,39 +1334,37 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Data(_) => MemberRole::Data,
                     DiskRef::Parity(_) => MemberRole::Parity,
                 };
-                cfg_c
-                    .commit(|meta| {
-                        meta.replacements.push(ReplacementMeta {
-                            old: old_guid,
-                            new: spare1_guid,
-                            role: target_role,
-                            cursor_granule: 0,
-                        });
-                    })
-                    .await
-                    .expect("commit replacement start #1");
+                let rs1 = RebuildState {
+                    array_guid,
+                    member_role: target_role,
+                    clean_pause: false,
+                    old_part_uuid: old_guid,
+                    new_part_uuid: spare1_guid,
+                    new_meta_part_uuid: spare1_guid,
+                    new_intent_part_uuid: Guid::ZERO,
+                    cursor_granule: 0,
+                    parity_epoch: 0,
+                };
+                *rstate.borrow_mut() = Some(rs1.encode_page().to_vec());
 
                 match first_target {
                     DiskRef::Data(i) => {
-                        let win = WindowedDev::new(spare1.clone(), 0, spare1_usable).unwrap();
+                        let win = spare1.slice(0, spare1_usable).unwrap();
                         c.replace_disk(first_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare1.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = WindowedDev::new(
-                            spare1.clone(),
-                            spare1_usable,
-                            spare1_geom.intent_window_len(),
-                        )
-                        .unwrap();
+                        let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare1-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
-                            .await
-                            .unwrap();
+                        let ilog =
+                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
+                                .await
+                                .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = WindowedDev::new(spare1.clone(), 0, spare1_usable).unwrap();
+                        let pwin = spare1.slice(0, spare1_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare1.clone();
+                        li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
 
@@ -1443,13 +1380,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     mid_err.is_err(),
                     "seed {seed}: rebuild_step must fail cleanly after spare failed mid-rebuild"
                 );
-                // Clear replacement record under AsyncMutex.
-                cfg_c
-                    .commit(|meta| {
-                        meta.replacements.retain(|r| r.new != spare1_guid);
-                    })
-                    .await
-                    .expect("clear failed replacement");
+                // Unlink off-array rebuild state without touching ConfigMirror.
+                *rstate.borrow_mut() = None;
 
                 // 3. Also fail a SECOND member simultaneously (within P=2 tolerance!) while
                 //    replacing `first_target` with spare #2!
@@ -1469,42 +1401,37 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 // Replace `first_target` with spare #2 and drive rebuild to completion!
                 let spare2_guid = coord_guid(seed, 0xF2, 2);
-                let (spare2, spare2_usable, spare2_geom) = match first_target {
+                let (spare2, spare2_usable) = match first_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
                             dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare2"),
                         ),
                         dl[i as usize],
-                        dg[i as usize],
                     ),
-                    DiskRef::Parity(j) => (
+                    DiskRef::Parity(_) => (
                         SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare2")),
                         pc,
-                        pg[j as usize],
                     ),
                 };
                 match first_target {
                     DiskRef::Data(i) => {
-                        let win = WindowedDev::new(spare2.clone(), 0, spare2_usable).unwrap();
+                        let win = spare2.slice(0, spare2_usable).unwrap();
                         c.replace_disk(first_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare2.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = WindowedDev::new(
-                            spare2.clone(),
-                            spare2_usable,
-                            spare2_geom.intent_window_len(),
-                        )
-                        .unwrap();
+                        let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare2-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
-                            .await
-                            .unwrap();
+                        let ilog =
+                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
+                                .await
+                                .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = WindowedDev::new(spare2.clone(), 0, spare2_usable).unwrap();
+                        let pwin = spare2.slice(0, spare2_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare2.clone();
+                        li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
                 loop {
@@ -1517,56 +1444,52 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
                 // Atomic completion commit: attach spare #2 to ConfigMirror fan-out & swap GUID!
                 cfg_c
-                    .add_peer_and_commit(spare2_guid, spare2, spare2_usable, spare2_geom, |meta| {
-                        if let Some(mm) = meta.members.iter_mut().find(|m| m.guid == old_guid) {
-                            mm.guid = spare2_guid;
+                    .add_peer_and_commit(spare2_guid, spare2, spare2_usable, |meta| {
+                        if let Some(mm) = meta.members.iter_mut().find(|m| m.part_uuid == old_guid)
+                        {
+                            mm.part_uuid = spare2_guid;
                             mm.state = MemberState::Ok;
                         }
-                        meta.replacements.clear();
                     })
                     .await
                     .expect("complete spare #2 swap commit");
+                *rstate.borrow_mut() = None;
                 sg.borrow_mut().insert(first_target, spare2_guid);
 
                 // Replace & rebuild `second_target` with spare #3 as well!
                 let spare3_guid = coord_guid(seed, 0xF3, 3);
                 let old2_guid = sg.borrow()[&second_target];
-                let (spare3, spare3_usable, spare3_geom) = match second_target {
+                let (spare3, spare3_usable) = match second_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
                             dl[i as usize] + COORD_PART2_BYTES,
                             substream(seed, "coord-spare3"),
                         ),
                         dl[i as usize],
-                        dg[i as usize],
                     ),
-                    DiskRef::Parity(j) => (
+                    DiskRef::Parity(_) => (
                         SimDev::new(pc + COORD_PART2_BYTES, substream(seed, "coord-spare3")),
                         pc,
-                        pg[j as usize],
                     ),
                 };
                 match second_target {
                     DiskRef::Data(i) => {
-                        let win = WindowedDev::new(spare3.clone(), 0, spare3_usable).unwrap();
+                        let win = spare3.slice(0, spare3_usable).unwrap();
                         c.replace_disk(second_target, win, None).unwrap();
                         ld.borrow_mut()[i as usize] = spare3.clone();
                     }
                     DiskRef::Parity(j) => {
-                        let iwin = WindowedDev::new(
-                            spare3.clone(),
-                            spare3_usable,
-                            spare3_geom.intent_window_len(),
-                        )
-                        .unwrap();
+                        let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare3-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
-                            .await
-                            .unwrap();
+                        let ilog =
+                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
+                                .await
+                                .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
-                        let pwin = WindowedDev::new(spare3.clone(), 0, spare3_usable).unwrap();
+                        let pwin = spare3.slice(0, spare3_usable).unwrap();
                         c.replace_disk(second_target, pwin, Some(ilog)).unwrap();
                         lp.borrow_mut()[j as usize] = spare3.clone();
+                        li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
                 loop {
@@ -1577,15 +1500,16 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 }
                 cfg_c
-                    .add_peer_and_commit(spare3_guid, spare3, spare3_usable, spare3_geom, |meta| {
-                        if let Some(mm) = meta.members.iter_mut().find(|m| m.guid == old2_guid) {
-                            mm.guid = spare3_guid;
+                    .add_peer_and_commit(spare3_guid, spare3, spare3_usable, |meta| {
+                        if let Some(mm) = meta.members.iter_mut().find(|m| m.part_uuid == old2_guid)
+                        {
+                            mm.part_uuid = spare3_guid;
                             mm.state = MemberState::Ok;
                         }
-                        meta.replacements.clear();
                     })
                     .await
                     .expect("complete spare #3 swap commit");
+                *rstate.borrow_mut() = None;
                 sg.borrow_mut().insert(second_target, spare3_guid);
 
                 done.set(true);
@@ -1615,20 +1539,15 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             assert!(core.health().iter().all(|&(_, h)| h == DiskHealth::Healthy));
 
             // Audit config agreement across ALL non-dead disks (no divergence!).
-            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _, _)| !d.is_dead())
-                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
+                .filter(|(_, d, _)| !d.is_dead())
+                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
                 .collect();
             let agreed = drive(&mut ex, async move {
-                ConfigMirror::read_agree(
-                    surviving_cfg_disks,
-                    Vec::<NoHost>::new(),
-                    Some(&array_guid),
-                )
-                .await
+                ConfigMirror::read_agree(surviving_cfg_disks, Some(&array_guid)).await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-race read_agree failed: {e}"));
             assert_eq!(agreed.seqno(), cfg.seqno());
@@ -1665,42 +1584,37 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             ex.clear_tasks();
             let ld = live_data.borrow().clone();
             let lp = live_parity.borrow().clone();
+            let li = live_intents.borrow().clone();
             drop(core);
 
-            for d in ld.iter().chain(lp.iter()) {
+            for d in ld.iter().chain(lp.iter()).chain(li.iter()) {
                 d.power_cut();
             }
 
             // 1. Reboot config assembly across all non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _, _)| !d.is_dead())
-                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
+                .filter(|(_, d, _)| !d.is_dead())
+                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, Vec::<NoHost>::new(), Some(&array_guid))
-                    .await
+                ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: post-crash config assemble failed: {e}"));
             assert!(reassembled_cfg.seqno() >= cfg.seqno());
 
             // 2. Reopen ArrayCore + parity intent logs and run crash recovery!
             let mut reopened_intents = Vec::with_capacity(N_PARITY as usize);
-            for j in 0..N_PARITY as usize {
-                let pdev_cl = lp[j].clone();
-                let pg_j = parity_geoms[j];
+            for idev in li.iter().take(N_PARITY as usize) {
+                let idev_cl = idev.clone();
                 let rc = pc.div_ceil(REGION);
                 let log = drive(&mut ex, async move {
-                    let win1 =
-                        WindowedDev::new(pdev_cl.clone(), pc, pg_j.intent_window_len()).unwrap();
-                    match IntentLog::open(win1).await {
+                    match IntentLog::open(idev_cl.clone()).await {
                         Ok(l) => Ok(l),
                         Err(IntentError::NoValidHeader) => {
-                            let win2 =
-                                WindowedDev::new(pdev_cl, pc, pg_j.intent_window_len()).unwrap();
-                            let l = IntentLog::create(win2, IntentParams::new(uuid, REGION, rc))
+                            let l = IntentLog::create(idev_cl, IntentParams::new(uuid, REGION, rc))
                                 .await?;
                             l.mark_dirty(0..rc).await?;
                             Ok(l)
@@ -1715,11 +1629,9 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 layout,
                 ld.iter()
                     .zip(&data_usable_lens)
-                    .map(|(d, &ulen)| WindowedDev::new(d.clone(), 0, ulen).unwrap())
+                    .map(|(d, &ulen)| d.slice(0, ulen).unwrap())
                     .collect(),
-                lp.iter()
-                    .map(|p| WindowedDev::new(p.clone(), 0, pc).unwrap())
-                    .collect(),
+                lp.iter().map(|p| p.slice(0, pc).unwrap()).collect(),
                 reopened_intents,
             )
             .expect("reopen core post-crash");
@@ -1764,30 +1676,30 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             ex.clear_tasks();
             let mut ld = live_data.borrow().clone();
             let mut lp = live_parity.borrow().clone();
+            let mut li = live_intents.borrow().clone();
             drop(core);
 
-            for (_, d, _, _) in cfg.all_disks.borrow().iter() {
+            for (_, d, _) in cfg.all_disks.borrow().iter() {
                 if !d.is_dead() {
                     d.power_cut();
                 }
             }
-            for d in ld.iter().chain(lp.iter()) {
+            for d in ld.iter().chain(lp.iter()).chain(li.iter()) {
                 if !d.is_dead() {
                     d.power_cut();
                 }
             }
 
             // 1. Config assembly across ALL non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(Wdev, MetaGeometry)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _, _)| !d.is_dead())
-                .map(|(_, d, ulen, g)| (coord_part2_win(d, *ulen), *g))
+                .filter(|(_, d, _)| !d.is_dead())
+                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
-                ConfigMirror::assemble(surviving_cfg_disks, Vec::<NoHost>::new(), Some(&array_guid))
-                    .await
+                ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
             })
             .unwrap_or_else(|e| panic!("seed {seed}: mid-lifecycle crash assemble failed: {e}"));
             let adopted = reassembled_cfg.current();
@@ -1797,7 +1709,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             //    that is dead, Failed in config, or was mid-rebuild (not yet committed Healthy)
             //    starts as `Absent` (with inert stand-in / None intent for parity).
             let mut absent_refs: Vec<DiskRef> = Vec::new();
-            let mut d_wins: Vec<Wdev> = Vec::with_capacity(n_data);
+            let mut d_wins: Vec<SimDev> = Vec::with_capacity(n_data);
             for i in 0..n_data {
                 let dref = DiskRef::Data(i as u32);
                 let was_ok = pre_health
@@ -1808,18 +1720,18 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     .any(|(m, r)| r == dref && m.state == MemberState::Ok);
                 if ld[i].is_dead() || !was_ok || !cfg_ok {
                     absent_refs.push(dref);
-                    let standin = SimDev::new(
+                    d_wins.push(SimDev::new(
                         data_usable_lens[i],
                         substream(seed, &format!("standin-d{i}")),
-                    );
-                    d_wins.push(WindowedDev::new(standin, 0, data_usable_lens[i]).unwrap());
+                    ));
                 } else {
-                    d_wins.push(WindowedDev::new(ld[i].clone(), 0, data_usable_lens[i]).unwrap());
+                    d_wins.push(ld[i].slice(0, data_usable_lens[i]).unwrap());
                 }
             }
 
-            let mut p_wins: Vec<Wdev> = Vec::with_capacity(N_PARITY as usize);
-            let mut p_intents: Vec<Option<IntentLog<Wdev>>> = Vec::with_capacity(N_PARITY as usize);
+            let mut p_wins: Vec<SimDev> = Vec::with_capacity(N_PARITY as usize);
+            let mut p_intents: Vec<Option<IntentLog<SimDev>>> =
+                Vec::with_capacity(N_PARITY as usize);
             for j in 0..N_PARITY as usize {
                 let dref = DiskRef::Parity(j as u32);
                 let was_ok = pre_health
@@ -1830,23 +1742,17 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     .any(|(m, r)| r == dref && m.state == MemberState::Ok);
                 if lp[j].is_dead() || !was_ok || !cfg_ok {
                     absent_refs.push(dref);
-                    let standin = SimDev::new(pc, substream(seed, &format!("standin-p{j}")));
-                    p_wins.push(WindowedDev::new(standin, 0, pc).unwrap());
+                    p_wins.push(SimDev::new(pc, substream(seed, &format!("standin-p{j}"))));
                     p_intents.push(None);
                 } else {
-                    let pdev_cl = lp[j].clone();
-                    let pg_j = parity_geoms[j];
+                    let idev_cl = li[j].clone();
                     let rc = pc.div_ceil(REGION);
                     let log = drive(&mut ex, async move {
-                        let win1 = WindowedDev::new(pdev_cl.clone(), pc, pg_j.intent_window_len())
-                            .unwrap();
-                        match IntentLog::open(win1).await {
+                        match IntentLog::open(idev_cl.clone()).await {
                             Ok(l) => Ok(l),
                             Err(IntentError::NoValidHeader) => {
-                                let win2 = WindowedDev::new(pdev_cl, pc, pg_j.intent_window_len())
-                                    .unwrap();
                                 let l =
-                                    IntentLog::create(win2, IntentParams::new(uuid, REGION, rc))
+                                    IntentLog::create(idev_cl, IntentParams::new(uuid, REGION, rc))
                                         .await?;
                                 l.mark_dirty(0..rc).await?;
                                 Ok(l)
@@ -1855,7 +1761,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         }
                     })
                     .expect("reopen healthy parity intent");
-                    p_wins.push(WindowedDev::new(lp[j].clone(), 0, pc).unwrap());
+                    p_wins.push(lp[j].slice(0, pc).unwrap());
                     p_intents.push(Some(log));
                 }
             }
@@ -1887,8 +1793,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             data_usable_lens[i as usize] + COORD_PART2_BYTES,
                             substream(seed, &format!("post-crash-sp-d{i}-{r_idx}")),
                         );
-                        let win =
-                            WindowedDev::new(sp.clone(), 0, data_usable_lens[i as usize]).unwrap();
+                        let win = sp.slice(0, data_usable_lens[i as usize]).unwrap();
                         reopened_core.replace_disk(dref, win, None).unwrap();
                         ld[i as usize] = sp;
                     }
@@ -1897,21 +1802,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             pc + COORD_PART2_BYTES,
                             substream(seed, &format!("post-crash-sp-p{j}-{r_idx}")),
                         );
-                        let sp_cl = sp.clone();
-                        let pg_j = parity_geoms[j as usize];
+                        let sp_int = SimDev::new(
+                            intent_len,
+                            substream(seed, &format!("post-crash-sp-i{j}-{r_idx}")),
+                        );
+                        let sp_cl = sp_int.clone();
                         let rc = pc.div_ceil(REGION);
                         let ilog = drive(&mut ex, async move {
-                            let iwin =
-                                WindowedDev::new(sp_cl, pc, pg_j.intent_window_len()).unwrap();
-                            let l = IntentLog::create(iwin, IntentParams::new(uuid, REGION, rc))
+                            let l = IntentLog::create(sp_cl, IntentParams::new(uuid, REGION, rc))
                                 .await
                                 .unwrap();
                             l.mark_dirty(0..rc).await.unwrap();
                             l
                         });
-                        let pwin = WindowedDev::new(sp.clone(), 0, pc).unwrap();
+                        let pwin = sp.slice(0, pc).unwrap();
                         reopened_core.replace_disk(dref, pwin, Some(ilog)).unwrap();
                         lp[j as usize] = sp;
+                        li[j as usize] = sp_int;
                     }
                 }
                 loop {
@@ -1956,11 +1863,6 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     // Write `0xAB` to Data(1) at granule 1 (off = 4096 >= Data(0).len() = 4096, region 1).
     // Flush Data(1) so the new data is durable, while tearing Parity(0)'s parity-data write
     // AFTER its intent-log mark for region 1 was durably flushed!
-    // Sequence on Parity(0): mark_dirty writes 2 pages (header + bitmap) + flush,
-    // then RMW parity writes 1 page at offset 4096. We inject DropWrite ONLY on that
-    // 3rd write (the parity data write!) so the intent mark is durable and parity data tears!
-    rig.parity[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0)); // intent bitmap page
-    rig.parity[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0)); // intent header clear page
     rig.parity[0].push_fault(OpKind::Write, FaultAction::DropWrite); // RMW parity write torn!
     {
         let c = rig.core.clone();
@@ -1973,11 +1875,16 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     }
     let data_devs = rig.data.clone();
     let parity_devs = rig.parity.clone();
+    let intent_devs = rig.intents.clone();
     drop(rig);
 
     // Power cut: Data(1)[1] = 0xAB is durable, Parity(0) intent region 1 is durable-dirty,
     // Parity(0)[1] = 0x00 (torn write dropped).
-    for d in data_devs.iter().chain(parity_devs.iter()) {
+    for d in data_devs
+        .iter()
+        .chain(parity_devs.iter())
+        .chain(intent_devs.iter())
+    {
         d.clear_faults();
         d.power_cut();
     }
@@ -1994,9 +1901,9 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
 
     // Reboot with Data(0) Absent (inert stand-in of len 4096), Data(1) Healthy, Parity(0) Healthy.
     let pc = pcover(&DATA_LENS, GRANULE);
-    let p0_cl = parity_devs[0].clone();
+    let i0_cl = intent_devs[0].clone();
     let reopened_intent = drive(&mut ex, async move {
-        ferraid_sim::testkit::open_or_recreate_intent(&p0_cl, REGION, pc, params.uuid).await
+        ferraid_sim::testkit::open_or_recreate_intent(&i0_cl, REGION, pc, params.uuid).await
     })
     .unwrap();
     assert!(
@@ -2008,11 +1915,8 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
     let reopened = ArrayCore::new(
         layout,
-        vec![
-            WindowedDev::new(standin0, 0, 4096).unwrap(),
-            WindowedDev::new(data_devs[1].clone(), 0, 8192).unwrap(),
-        ],
-        vec![parity_member(&parity_devs[0], REGION).unwrap()],
+        vec![standin0, data_devs[1].clone()],
+        vec![parity_devs[0].clone()],
         vec![reopened_intent],
     )
     .unwrap();
@@ -2058,7 +1962,7 @@ fn check_usable_parity(
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
-    let mut code = ParityCode::new(data_usable_lens.len(), n_parity).unwrap();
+    let code = ParityCode::new(data_usable_lens.len(), n_parity).unwrap();
     for gpos in 0..pc / gsize {
         let gs = gpos * gsize;
         let shards: Vec<Vec<u8>> = dsnaps
@@ -2072,10 +1976,20 @@ fn check_usable_parity(
                 v
             })
             .collect();
-        let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
+        let data_shards: Vec<DataShard<'_>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
         let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; gsize]).collect();
-        let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
+        let mut par_shards: Vec<ParityShardMut<'_>> = pout
+            .iter_mut()
+            .enumerate()
+            .map(|(j, v)| {
+                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+            })
+            .collect();
+        code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
             if pout[j].as_slice() != &psnaps[j][gs..gs + gsize] {
                 return Err(format!("parity {j} inconsistent at granule {gpos}"));

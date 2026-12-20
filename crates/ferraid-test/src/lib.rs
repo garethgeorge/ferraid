@@ -2,6 +2,7 @@ pub mod array_rig;
 pub mod conformance;
 pub mod device;
 pub mod fs;
+pub mod harness;
 pub mod workload;
 
 use std::path::PathBuf;

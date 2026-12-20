@@ -243,6 +243,7 @@ pub struct MeteredUringDev {
 impl MeteredUringDev {
     /// Wrap `inner` with a fresh [`AtomicDiskTelemetry`] anchored to now and
     /// tagged with `class`.
+    #[cfg(test)]
     pub fn new(inner: UringDev, class: IoClass) -> Self {
         Self {
             inner,
@@ -268,12 +269,28 @@ impl MeteredUringDev {
     /// Clone this handle tagged with another [`IoClass`] (`Data`, `Parity`,
     /// `Intent`, `Config`) while sharing the exact same
     /// `Arc<AtomicDiskTelemetry>`.
+    #[cfg(test)]
     pub fn with_class(&self, class: IoClass) -> Self {
         Self {
             inner: self.inner.clone(),
             telemetry: Arc::clone(&self.telemetry),
             class,
         }
+    }
+
+    /// Return a windowed sub-slice `[base, base + len)` sharing the same
+    /// underlying open file, reactor, `IoClass`, and `Arc<AtomicDiskTelemetry>`.
+    pub fn slice(&self, base: u64, len: u64) -> DevResult<Self> {
+        Ok(Self {
+            inner: self.inner.slice(base, len)?,
+            telemetry: Arc::clone(&self.telemetry),
+            class: self.class,
+        })
+    }
+
+    /// `(st_dev, st_ino)` identity of the underlying open file/device.
+    pub fn dev_inode(&self) -> Option<(u64, u64)> {
+        self.inner.dev_inode()
     }
 
     /// Access the shared atomic OS telemetry block.
@@ -377,6 +394,39 @@ mod tests {
         assert_eq!(snap.class_flush_lat(IoClass::Intent).count, 1);
         assert_eq!(snap.class_read_lat(IoClass::Config).count, 1);
         assert!(snap.last_error_age_ms.is_some());
+    }
+
+    #[test]
+    fn metered_uring_dev_slice_shares_telemetry_and_offsets_io() {
+        let disk = temp_disk(32768);
+        let reactor = UringReactor::new(16).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+
+        let base = UringDev::open(disk.path(), reactor.clone()).unwrap();
+        let parent = MeteredUringDev::new(base.clone(), IoClass::Data);
+        let slice = parent
+            .slice(8192, 8192)
+            .unwrap()
+            .with_class(IoClass::Parity);
+
+        assert!(Arc::ptr_eq(parent.telemetry(), slice.telemetry()));
+        assert_eq!(parent.dev_inode(), slice.dev_inode());
+        assert_eq!(slice.len_bytes(), 8192);
+
+        let snap = drive_to_completion(&exe, &reactor, async move {
+            let mut wbuf = AlignedBuf::new(4096);
+            wbuf.as_mut_slice().fill(0x5B);
+            slice.write_at(4096, &wbuf).await.unwrap();
+
+            let mut rbuf = AlignedBuf::new(4096);
+            base.read_at(12288, &mut rbuf).await.unwrap();
+            assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+
+            parent.telemetry().snapshot(Instant::now())
+        })
+        .unwrap();
+
+        assert_eq!(snap.class_write_lat(IoClass::Parity).count, 1);
     }
 
     #[test]

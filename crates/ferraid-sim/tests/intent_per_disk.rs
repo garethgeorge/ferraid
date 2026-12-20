@@ -21,9 +21,7 @@ use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
-use ferraid_sim::testkit::{
-    self, RigParams, SimRig, Wdev, drive, parity_intent_window, power_cut_all,
-};
+use ferraid_sim::testkit::{self, RigParams, SimRig, drive, intent_dev_len, power_cut_all};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -46,14 +44,8 @@ fn parity_dev_len(pcover: u64) -> u64 {
     testkit::parity_dev_len(pcover, REGION)
 }
 
-/// The parity-data member view of one parity SimDev.
-fn parity_member(dev: &SimDev) -> Wdev {
-    testkit::parity_member(dev, REGION).unwrap()
-}
-
-/// A fresh intent log on `dev`'s tail window, optionally all-dirty (the
-/// parity-spare path).
-async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<Wdev> {
+/// A fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
+async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<SimDev> {
     testkit::create_intent(dev, REGION, pc, UUID, all_dirty)
         .await
         .unwrap()
@@ -64,10 +56,11 @@ async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<Wdev
 async fn reopen_core(
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
+    intents: Vec<SimDev>,
     data_lens: &[u64],
     n_parity: u32,
-) -> Rc<ArrayCore<Wdev>> {
-    SimRig::reopen(data, parity, data_lens, n_parity, params())
+) -> Rc<ArrayCore<SimDev>> {
+    SimRig::reopen(data, parity, intents, data_lens, n_parity, params())
         .await
         .unwrap()
         .core
@@ -76,7 +69,7 @@ async fn reopen_core(
 /// Write one `LANE`-byte lane at the start of `region` on `vdev`, updating
 /// `shadow` if given. Payload derived via a substream of `master`.
 async fn write_lane(
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     master: u64,
     tag: &str,
     vdev: usize,
@@ -95,7 +88,7 @@ async fn write_lane(
 }
 
 /// Full read-back of every vdev through the core vs the shadow.
-async fn verify_all(core: &ArrayCore<Wdev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
+async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
     testkit::verify_all(core, data_lens, shadow, GRANULE)
         .await
         .expect("read-back matches shadow");
@@ -185,9 +178,14 @@ fn dwell_clear_semantics() {
     exe.clear_tasks();
     power_cut_all(&rig);
     let core = {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
         drive(&mut exe, async move {
-            let core = reopen_core(d, p, &l, 1).await;
+            let core = reopen_core(d, p, i, &l, 1).await;
             let report = core.recover().await.expect("recover");
             assert_eq!(
                 report.progress.cursor, 0,
@@ -330,9 +328,9 @@ fn failed_parity_skipped_and_replaced() {
     exe.clear_tasks();
     power_cut_all(&rig);
     {
-        let p0 = rig.parity[0].clone();
+        let i0 = rig.intents[0].clone();
         drive(&mut exe, async move {
-            let log = IntentLog::open(parity_intent_window(&p0, REGION).unwrap())
+            let log = IntentLog::open(i0)
                 .await
                 .expect("parity 0's log is intact (the disk never died)");
             assert!(
@@ -346,9 +344,14 @@ fn failed_parity_skipped_and_replaced() {
     // Reopen with parity 0 STILL failed; recovery must restore parity 1
     // from parity 1's own dirty list.
     let core = {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
         drive(&mut exe, async move {
-            let core = reopen_core(d, p, &l, 2).await;
+            let core = reopen_core(d, p, i, &l, 2).await;
             core.fail_disk(DiskRef::Parity(0));
             core.recover().await.expect("recover");
             core
@@ -362,18 +365,25 @@ fn failed_parity_skipped_and_replaced() {
     let rig = {
         let pc = pcover(&lens);
         let spare = SimDev::new(parity_dev_len(pc), substream(master, "spare"));
+        let spare_intent = SimDev::new(
+            intent_dev_len(pc, REGION),
+            substream(master, "spare-intent"),
+        );
         let log = {
-            let sp = spare.clone();
+            let sp = spare_intent.clone();
             drive(&mut exe, async move { create_intent(&sp, pc, true).await })
         };
-        core.replace_disk(DiskRef::Parity(0), parity_member(&spare), Some(log))
+        core.replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
             .expect("replace parity 0");
         let mut parity = rig.parity.clone();
         parity[0] = spare;
+        let mut intents = rig.intents.clone();
+        intents[0] = spare_intent;
         SimRig {
             core: core.clone(),
             data: rig.data.clone(),
             parity,
+            intents,
         }
     };
     {
@@ -489,17 +499,22 @@ fn crash_mid_rebuild_all_dirty_recovers() {
     rig.core.fail_disk(DiskRef::Parity(0));
     let pc = pcover(&lens);
     let spare = SimDev::new(parity_dev_len(pc), substream(master, "spare"));
+    let spare_intent = SimDev::new(
+        intent_dev_len(pc, REGION),
+        substream(master, "spare-intent"),
+    );
     let log = {
-        let sp = spare.clone();
+        let sp = spare_intent.clone();
         drive(&mut exe, async move { create_intent(&sp, pc, true).await })
     };
     rig.core
-        .replace_disk(DiskRef::Parity(0), parity_member(&spare), Some(log))
+        .replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
         .expect("replace");
     let rig = SimRig {
         core: rig.core.clone(),
         data: rig.data.clone(),
         parity: vec![spare],
+        intents: vec![spare_intent],
     };
 
     // Rebuild part-way (8 of 16 granules), then crash.
@@ -522,9 +537,14 @@ fn crash_mid_rebuild_all_dirty_recovers() {
     // all-dirty (create + mark were durable) — or, torn beyond both header
     // slots, is recreated all-dirty. Recovery recomputes every region.
     let core = {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
         drive(&mut exe, async move {
-            let core = reopen_core(d, p, &l, 1).await;
+            let core = reopen_core(d, p, i, &l, 1).await;
             let report = core.recover().await.expect("recover");
             assert_eq!(
                 report.progress.cursor, 4,
@@ -580,17 +600,22 @@ fn recover_step_equals_one_shot() {
         }
     }
     exe.clear_tasks();
-    for d in rig_a.data.iter().chain(&rig_a.parity) {
+    for d in rig_a.data.iter().chain(&rig_a.parity).chain(&rig_a.intents) {
         d.power_cut_deterministic(|_| true); // keep-all: identical images
     }
-    for d in rig_b.data.iter().chain(&rig_b.parity) {
+    for d in rig_b.data.iter().chain(&rig_b.parity).chain(&rig_b.intents) {
         d.power_cut_deterministic(|_| true);
     }
 
     // Rig A: one-shot recover().
     let core_a = {
-        let (d, p, l) = (rig_a.data.clone(), rig_a.parity.clone(), lens.clone());
-        drive(&mut exe, async move { reopen_core(d, p, &l, 2).await })
+        let (d, p, i, l) = (
+            rig_a.data.clone(),
+            rig_a.parity.clone(),
+            rig_a.intents.clone(),
+            lens.clone(),
+        );
+        drive(&mut exe, async move { reopen_core(d, p, i, &l, 2).await })
     };
     let report_a = {
         let core = core_a.clone();
@@ -600,8 +625,13 @@ fn recover_step_equals_one_shot() {
     // Rig B: step in increments of 1 region, checking monotonic progress and
     // the live cursor.
     let core_b = {
-        let (d, p, l) = (rig_b.data.clone(), rig_b.parity.clone(), lens.clone());
-        drive(&mut exe, async move { reopen_core(d, p, &l, 2).await })
+        let (d, p, i, l) = (
+            rig_b.data.clone(),
+            rig_b.parity.clone(),
+            rig_b.intents.clone(),
+            lens.clone(),
+        );
+        drive(&mut exe, async move { reopen_core(d, p, i, &l, 2).await })
     };
     let progress_b = {
         let core = core_b.clone();
@@ -633,13 +663,21 @@ fn recover_step_equals_one_shot() {
     assert_eq!(report_a.progress.total, progress_b.progress.total);
     assert_eq!(report_a.granules_rewritten, progress_b.granules_rewritten);
     // Both converge to clean: a crashless reopen + recover reports clean.
-    for (data, parity) in [
-        (rig_a.data.clone(), rig_a.parity.clone()),
-        (rig_b.data.clone(), rig_b.parity.clone()),
+    for (data, parity, intents) in [
+        (
+            rig_a.data.clone(),
+            rig_a.parity.clone(),
+            rig_a.intents.clone(),
+        ),
+        (
+            rig_b.data.clone(),
+            rig_b.parity.clone(),
+            rig_b.intents.clone(),
+        ),
     ] {
         let l = lens.clone();
         let clean = drive(&mut exe, async move {
-            let core = reopen_core(data, parity, &l, 2).await;
+            let core = reopen_core(data, parity, intents, &l, 2).await;
             core.recover().await.unwrap().was_clean
         });
         assert!(clean, "recovered array must reopen clean");
@@ -731,13 +769,18 @@ fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
     // Power cut keeping all volatile writes (so data[0]'s new payload survives
     // alongside parity[1]'s stale parity), reopen, and recover.
     exe.clear_tasks();
-    for d in rig.data.iter().chain(&rig.parity) {
+    for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
         d.power_cut_deterministic(|_| true);
     }
     let core = {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
         drive(&mut exe, async move {
-            let core = reopen_core(d, p, &l, 2).await;
+            let core = reopen_core(d, p, i, &l, 2).await;
             core.recover().await.expect("recover after transient error");
             core
         })
@@ -849,13 +892,19 @@ fn clear_idle_zero_dwell_concurrent_write_preserves_dirty() {
     rig.data[0].power_cut_deterministic(|_| false);
     rig.data[1].power_cut_deterministic(|_| false);
     rig.parity[0].power_cut_deterministic(|_| false);
+    rig.intents[0].power_cut_deterministic(|_| false);
 
     // Reopen + recover: region 0 MUST still have been dirty so recovery closes
     // the torn write and leaves parity consistent.
     {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
         drive(&mut exe, async move {
-            let core = reopen_core(d, p, &l, 1).await;
+            let core = reopen_core(d, p, i, &l, 1).await;
             core.recover().await.expect("recover");
         });
     }
@@ -896,17 +945,22 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
         rig.core.fail_disk(DiskRef::Parity(0));
         let pc = pcover(&lens);
         let spare = SimDev::new(parity_dev_len(pc), substream(master, &format!("sp-{tag}")));
+        let spare_intent = SimDev::new(
+            intent_dev_len(pc, REGION),
+            substream(master, &format!("sp-int-{tag}")),
+        );
         let log = {
-            let sp = spare.clone();
+            let sp = spare_intent.clone();
             drive(&mut exe, async move { create_intent(&sp, pc, true).await })
         };
         rig.core
-            .replace_disk(DiskRef::Parity(0), parity_member(&spare), Some(log))
+            .replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
             .expect("replace parity 0");
         let rig = SimRig {
             core: rig.core.clone(),
             data: rig.data.clone(),
             parity: vec![spare.clone(), rig.parity[1].clone()],
+            intents: vec![spare_intent.clone(), rig.intents[1].clone()],
         };
 
         // Rebuild only region 0 (4 granules); regions 1..3 remain zeros on spare.
@@ -929,11 +983,9 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
         // Inspect spare's on-disk intent log BEFORE reopen: un-rebuilt regions
         // 1..3 MUST still be dirty, and clean_shutdown MUST be false.
         {
-            let sp = spare.clone();
+            let sp = spare_intent.clone();
             drive(&mut exe, async move {
-                let log = IntentLog::open(parity_intent_window(&sp, REGION).unwrap())
-                    .await
-                    .expect("open spare intent log");
+                let log = IntentLog::open(sp).await.expect("open spare intent log");
                 assert!(
                     !log.was_clean_shutdown(),
                     "{tag}: rebuilding parity spare must NOT be marked clean_shutdown"
@@ -952,9 +1004,14 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
         exe.clear_tasks();
         power_cut_all(&rig);
         {
-            let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
+            let (d, p, i, l) = (
+                rig.data.clone(),
+                rig.parity.clone(),
+                rig.intents.clone(),
+                lens.clone(),
+            );
             drive(&mut exe, async move {
-                let core = reopen_core(d, p, &l, 2).await;
+                let core = reopen_core(d, p, i, &l, 2).await;
                 core.recover().await.expect("recover mid-rebuild spare");
                 core.settle().await.unwrap();
             });
@@ -991,22 +1048,23 @@ fn recover_settle_degrades_on_fatal_parity_intent_error() {
         });
     }
     exe.clear_tasks();
-    for d in rig.data.iter().chain(&rig.parity) {
+    for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
         d.power_cut_deterministic(|_| true);
     }
 
     let core = {
-        let (d, p, l) = (rig.data.clone(), rig.parity.clone(), lens.clone());
-        drive(&mut exe, async move { reopen_core(d, p, &l, 2).await })
+        let (d, p, i, l) = (
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            lens.clone(),
+        );
+        drive(&mut exe, async move { reopen_core(d, p, i, &l, 2).await })
     };
 
-    // Let parity[0]'s 4 parity-data granule writes succeed, then fail every
-    // subsequent write (targeting `clear_dirty` / `set_clean_shutdown` inside
-    // `settle_parity_logs`) with a fatal EIO.
-    for _ in 0..4 {
-        rig.parity[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
-    }
-    rig.parity[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    // Fail writes on parity[0]'s intent log (targeting `clear_dirty` /
+    // `set_clean_shutdown` inside `settle_parity_logs`) with a fatal EIO.
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
 
     let report = {
         let core = core.clone();
@@ -1031,9 +1089,9 @@ fn recover_settle_degrades_on_fatal_parity_intent_error() {
     // Surviving parity[1] must be consistent and cleanly settled on disk.
     audit_parity(&rig, &lens, &[1]);
     {
-        let p1 = rig.parity[1].clone();
+        let i1 = rig.intents[1].clone();
         drive(&mut exe, async move {
-            let log = IntentLog::open(parity_intent_window(&p1, REGION).unwrap())
+            let log = IntentLog::open(i1)
                 .await
                 .expect("open parity[1] intent log");
             assert!(log.dirty_regions().is_empty());

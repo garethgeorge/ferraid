@@ -121,7 +121,7 @@ fn fuzz_shapes_smoke_seeds_pass() {
         agg.shape_wide_multipage > 0,
         "shapes: wide N=10..=12 multi-page intent shape never ran"
     );
-    assert!(agg.shape_quad_parity > 0, "shapes: P=4 shape never ran");
+    assert!(agg.shape_triple_parity > 0, "shapes: P=3 shape never ran");
     assert!(
         agg.shape_extreme_ragged > 0,
         "shapes: extreme ragged skew shape never ran"
@@ -240,4 +240,30 @@ fn fuzz_chaos_smoke_seeds_pass() {
         "chaos: topo_larger_spare never ran"
     );
     assert!(agg.shape_mixed_au > 0, "chaos: mixed atomic_unit never ran");
+}
+
+#[test]
+fn parity_fuzz_smoke() {
+    use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
+
+    let mut agg = ParityFuzzSummary::default();
+    for k in 0..256u64 {
+        let seed = 0x9A81_7400 + k;
+        agg += fuzz_parity_one(seed, 8).unwrap_or_else(|f| panic!("{f}"));
+    }
+    eprintln!("parity_fuzz_smoke aggregate: {agg:?}");
+
+    assert!(agg.inputs == 256 * 8);
+    assert!(agg.topologies > 0);
+    assert!(agg.high_slot_topologies > 0);
+    assert!(agg.max_data_disks == 255);
+    assert!(agg.zero_len_inputs > 0);
+    assert!(agg.encode_ops > 0);
+    assert!(agg.verify_ops > 0);
+    assert!(agg.verify_flip_ops > 0);
+    assert!(agg.encode_delta_ops > 0);
+    assert!(agg.apply_delta_ops > 0);
+    assert!(agg.reconstruct_ops > 0);
+    assert!(agg.over_tolerance_ops > 0);
+    assert!(agg.adversarial_ops > 0);
 }

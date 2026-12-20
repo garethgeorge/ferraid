@@ -341,11 +341,12 @@ mod tests {
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::{
-        ArrayEvent, DiskOsSnapshot, EventKind, FailureReason, JobAction, LiveJobSnapshot,
-        OpProgress, Severity, StatusInfo, WindowedRate,
+        ArrayEvent, EventKind, FailureReason, JobAction, Severity, StatusInfo,
     };
-    use ferraid_proto::status::ArrayState;
-    use ferraid_proto::telemetry::{DevIoClassHist, IoClass, LatencyHist};
+    use ferraid_proto::status::{ArrayState, LiveJobSnapshot, OpProgress};
+    use ferraid_proto::telemetry::{
+        DevIoClassHist, DiskOsSnapshot, IoClass, LatencyHist, WindowedRate,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -358,7 +359,7 @@ mod tests {
         dev_hist.data.write = hist;
 
         let mut info =
-            with_boot_uptime(sample_status_info(name, Guid([0x8f; 32])), boot_id, 300_000);
+            with_boot_uptime(sample_status_info(name, Guid([0x8f; 16])), boot_id, 300_000);
         info.status.config_seqno = 17;
         info.status.dirty_regions = 4;
         info.status.region_size = 1 << 30;
@@ -403,7 +404,7 @@ mod tests {
             },
             DiskOsSnapshot::default(),
         ];
-        info.vdevs = vec![sample_mounted_vdev("d0", "tank", 4 << 30, "/mnt/d0")];
+        info.vdevs = vec![sample_mounted_vdev("data-0", "tank", 4 << 30, "/mnt/d0")];
         info.recent_events = vec![
             ArrayEvent {
                 seq: 1,
@@ -452,13 +453,13 @@ mod tests {
     fn tui_dashboard_renders_all_widgets_drilldown_filter_and_reconnect() {
         let s1 = PoolSession::new(
             "tank".into(),
-            Guid([0x8f; 32]),
+            Guid([0x8f; 16]),
             PathBuf::from("/tmp/a.admin.sock"),
             PathBuf::from("/tmp/a.mon.sock"),
         );
         let s2 = PoolSession::new(
             "backup".into(),
-            Guid([0x3c; 32]),
+            Guid([0x3c; 16]),
             PathBuf::from("/tmp/b.admin.sock"),
             PathBuf::from("/tmp/b.mon.sock"),
         );
@@ -537,7 +538,7 @@ mod tests {
         term.draw(|f| draw(f, &state)).unwrap();
         let text2 = buffer_text(term.backend());
         assert!(text2.contains("last 30s"), "got:\n{text2}");
-        assert!(text2.contains("DRILL-DOWN: d0"), "got:\n{text2}");
+        assert!(text2.contains("DRILL-DOWN: data-0"), "got:\n{text2}");
         assert!(text2.contains("LatencyHist (cumulative"), "got:\n{text2}");
         assert!(text2.contains("errors/warns ONLY"), "got:\n{text2}");
         assert!(
@@ -590,7 +591,7 @@ mod tests {
     fn tui_control_modals_and_readonly_hotkey_gating() {
         let s1 = PoolSession::new(
             "tank".into(),
-            Guid([0x8f; 32]),
+            Guid([0x8f; 16]),
             PathBuf::from("/tmp/a.admin.sock"),
             PathBuf::from("/tmp/a.mon.sock"),
         );
@@ -718,7 +719,7 @@ mod tests {
     fn tui_color_never_emits_zero_color_attributes_and_clamps_interval() {
         let s1 = PoolSession::new(
             "tank".into(),
-            Guid([0x8f; 32]),
+            Guid([0x8f; 16]),
             PathBuf::from("/tmp/a.admin.sock"),
             PathBuf::from("/tmp/a.mon.sock"),
         );

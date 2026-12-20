@@ -285,7 +285,7 @@ mod tests {
     fn make_status(boot_id: u64, uptime_ms: u64, vdev_count: usize) -> StatusInfo {
         let mut info = with_vdev_count(
             with_boot_uptime(
-                sample_status_info("tank", Guid([0x11; 32])),
+                sample_status_info("tank", Guid([0x11; 16])),
                 boot_id,
                 uptime_ms,
             ),

@@ -15,11 +15,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
+use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -44,14 +43,8 @@ fn parity_dev_len(pcover: u64) -> u64 {
     testkit::parity_dev_len(pcover, REGION)
 }
 
-/// The parity-data member view of one parity SimDev.
-fn parity_member(dev: &SimDev) -> Wdev {
-    testkit::parity_member(dev, REGION).unwrap()
-}
-
-/// Format a fresh intent log on `dev`'s tail window, optionally all-dirty
-/// (the parity-spare path).
-async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<Wdev> {
+/// Format a fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
+async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<SimDev> {
     testkit::create_intent(dev, REGION, pc, UUID, all_dirty)
         .await
         .unwrap()
@@ -64,7 +57,7 @@ fn payload(master: u64, tag: u64, len: usize) -> Vec<u8> {
 
 /// Write `lanes` deterministic lanes across the vdevs, updating `shadow`.
 async fn seed_writes(
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     master: u64,
     data_lens: &[u64],
     shadow: &mut [Vec<u8>],
@@ -86,7 +79,7 @@ async fn seed_writes(
 }
 
 /// Read every vdev fully through the core and compare with the shadow.
-async fn verify_all(core: &ArrayCore<Wdev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
+async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
     testkit::verify_all(core, data_lens, shadow, GRANULE)
         .await
         .expect("read-back matches shadow");
@@ -261,23 +254,28 @@ fn rebuild_case(master: u64, target: DiskRef) {
     old_dev.kill();
     rig.core.fail_disk(target);
     let spare = SimDev::new(spare_len, substream(master, "spare"));
-    match target {
+    let spare_intent = match target {
         DiskRef::Data(_) => {
-            let member = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
             rig.core
-                .replace_disk(target, member, None)
+                .replace_disk(target, spare.clone(), None)
                 .expect("replace");
+            None
         }
         DiskRef::Parity(_) => {
+            let sp_int = SimDev::new(
+                testkit::intent_dev_len(pc, REGION),
+                substream(master, "spare-intent"),
+            );
             let log = {
-                let sp = spare.clone();
+                let sp = sp_int.clone();
                 drive(&mut exe, async move { create_intent(&sp, pc, true).await })
             };
             rig.core
-                .replace_disk(target, parity_member(&spare), Some(log))
+                .replace_disk(target, spare.clone(), Some(log))
                 .expect("replace");
+            Some(sp_int)
         }
-    }
+    };
 
     // Drive the rebuild interleaved with live writes to a healthy vdev.
     {
@@ -338,6 +336,14 @@ fn rebuild_case(master: u64, target: DiskRef) {
             }
             _ => rig.parity.clone(),
         },
+        intents: match (target, spare_intent) {
+            (DiskRef::Parity(j), Some(si)) => {
+                let mut i = rig.intents.clone();
+                i[j as usize] = si;
+                i
+            }
+            _ => rig.intents.clone(),
+        },
     };
     {
         let core = rig.core.clone();
@@ -356,9 +362,10 @@ fn rebuild_case(master: u64, target: DiskRef) {
     {
         let data = rig.data.clone();
         let parity = rig.parity.clone();
+        let intents = rig.intents.clone();
         let l = lens.clone();
         drive(&mut exe, async move {
-            let core = SimRig::reopen(data, parity, &l, 2, params())
+            let core = SimRig::reopen(data, parity, intents, &l, 2, params())
                 .await
                 .expect("crashless reopen")
                 .core;
@@ -442,9 +449,8 @@ fn replace_disk_with_inflight_read_no_panic() {
     // the in-flight read task is still suspended on the old device.
     rig.core.fail_disk(DiskRef::Data(0));
     let spare = SimDev::new(lens[0], substream(master, "spare-inflight"));
-    let member = WindowedDev::new(spare.clone(), 0, spare.len_bytes()).unwrap();
     rig.core
-        .replace_disk(DiskRef::Data(0), member, None)
+        .replace_disk(DiskRef::Data(0), spare.clone(), None)
         .expect("replace_disk must not panic or fail while a read is in flight");
 
     // Let the suspended read finish cleanly with the original shadow bytes.
@@ -475,6 +481,7 @@ fn replace_disk_with_inflight_read_no_panic() {
         core: rig.core.clone(),
         data: new_data,
         parity: rig.parity.clone(),
+        intents: rig.intents.clone(),
     };
     {
         let core = rig.core.clone();
@@ -523,9 +530,8 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     rig.data[1].kill();
     rig.core.fail_disk(DiskRef::Data(1));
     let spare1 = SimDev::new(lens[1], substream(master, "spare-1"));
-    let member1 = WindowedDev::new(spare1.clone(), 0, spare1.len_bytes()).unwrap();
     rig.core
-        .replace_disk(DiskRef::Data(1), member1, None)
+        .replace_disk(DiskRef::Data(1), spare1.clone(), None)
         .expect("replace 1");
     {
         let core = rig.core.clone();
@@ -587,9 +593,8 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
 
     // Replacing with a second spare must still succeed and restore the array.
     let spare2 = SimDev::new(lens[1], substream(master, "spare-2"));
-    let member2 = WindowedDev::new(spare2.clone(), 0, spare2.len_bytes()).unwrap();
     rig.core
-        .replace_disk(DiskRef::Data(1), member2, None)
+        .replace_disk(DiskRef::Data(1), spare2.clone(), None)
         .expect("second replace after mid-rebuild abort");
     {
         let core = rig.core.clone();
@@ -609,6 +614,7 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
         core: rig.core.clone(),
         data: new_data,
         parity: rig.parity.clone(),
+        intents: rig.intents.clone(),
     };
     {
         let core = rig.core.clone();

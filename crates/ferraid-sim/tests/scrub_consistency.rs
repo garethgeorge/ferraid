@@ -18,8 +18,8 @@
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive};
-use ferraid_sim::{SimExecutor, substream};
+use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
+use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -35,7 +35,7 @@ fn granules(len: u64) -> u64 {
 }
 
 /// Write a deterministic pattern into every granule of every vdev, settle.
-async fn fill_and_settle(core: &ArrayCore<Wdev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
+async fn fill_and_settle(core: &ArrayCore<SimDev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
     for (v, &vlen) in data_lens.iter().enumerate() {
         for gidx in 0..granules(vlen) {
@@ -54,7 +54,7 @@ async fn fill_and_settle(core: &ArrayCore<Wdev>, master: u64, data_lens: &[u64])
 }
 
 async fn scrub_to_completion(
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     step: u64,
 ) -> ferraid_core::array::ScrubReport {
     loop {

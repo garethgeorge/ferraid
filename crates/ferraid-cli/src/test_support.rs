@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use ferraid_control::control::ipc::EventsReply;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, MetadataMode, ParityScheme};
-use ferraid_datapath::disk::gpt::write_test_mbr_p1;
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
+use ferraid_datapath::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
 use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, write_runtime_meta,
 };
@@ -42,9 +42,15 @@ pub(crate) fn make_disk(path: &Path, len: u64) {
     f.set_len(len).unwrap();
 }
 
-pub(crate) fn make_mbr_disk(path: &Path, len: u64, disk_sig: u32) {
+pub(crate) fn make_gpt_disk(path: &Path, len: u64, label: &str) {
     make_disk(path, len);
-    write_test_mbr_p1(path, disk_sig).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let parts = plan_member_gpt(len, 512, MemberRole::Data, label, label, false, 0).unwrap();
+    write_gpt_layout(&f, len, 512, generate_gpt_uuid().unwrap(), &parts).unwrap();
 }
 
 pub(crate) fn write_test_runtime_meta(
@@ -75,7 +81,7 @@ pub(crate) fn write_test_runtime_meta(
 }
 
 pub(crate) fn sample_member_status(
-    name: &str,
+    _label: &str,
     guid_byte: u8,
     role: MemberRole,
     idx: u32,
@@ -87,8 +93,7 @@ pub(crate) fn sample_member_status(
         MemberRole::Parity => DiskRef::Parity(idx),
     };
     MemberStatus {
-        name: name.into(),
-        guid: Guid([guid_byte; 32]),
+        guid: Guid([guid_byte; 16]),
         role,
         state: MemberState::Ok,
         dref,
@@ -96,15 +101,14 @@ pub(crate) fn sample_member_status(
         health: DiskHealth::Healthy,
         size_bytes,
         metrics: DiskMetrics::default(),
-        slot: None,
-        io_offset: 0,
+        slot: idx as u8,
         failure_reason: None,
     }
 }
 
 pub(crate) fn sample_vdev_status(idx: usize, size_bytes: u64) -> VdevStatus {
     VdevStatus {
-        name: format!("d{idx}"),
+        label: format!("data-{idx}"),
         dev_id: idx as i32,
         bdev_path: format!("/dev/ublkb{idx}"),
         symlink_path: None,
@@ -117,14 +121,14 @@ pub(crate) fn sample_vdev_status(idx: usize, size_bytes: u64) -> VdevStatus {
 }
 
 pub(crate) fn sample_mounted_vdev(
-    name: &str,
+    label: &str,
     pool_name: &str,
     size_bytes: u64,
     mountpoint: &str,
 ) -> VdevStatus {
     let mut vdev = sample_vdev_status(0, size_bytes);
-    vdev.name = name.into();
-    vdev.symlink_path = Some(format!("/dev/disk/by-ferraid/{pool_name}/{name}"));
+    vdev.label = label.into();
+    vdev.symlink_path = Some(format!("/dev/disk/by-ferraid/{pool_name}/{label}"));
     vdev.mounts = vec![VdevMount {
         mountpoint: mountpoint.into(),
         fstype: "xfs".into(),
@@ -151,12 +155,13 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
         granule_size: 4096,
         region_size: 65536,
         parity_cover: 1 << 20,
-        metadata_mode: MetadataMode::Gpt,
-        metadata: MetadataStatus::Gpt {
-            copies: 2,
+        config_placement: ConfigPlacement::All,
+        metadata: MetadataStatus {
+            config_placement: ConfigPlacement::All,
+            disk_copies: 2,
+            host_config_paths: Vec::new(),
             intent_dir: None,
         },
-        parity_scheme: ParityScheme::Native,
         read_only: false,
         intent_degraded: false,
         intent_degraded_members: Vec::new(),

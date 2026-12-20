@@ -29,11 +29,10 @@ use ferraid_proto::status::{
     WindowedRate,
 };
 
-use super::boot::RecoveryOutcome;
+use super::boot::{MatchedResumeSpare, RecoveryOutcome};
 use super::mailbox::CoordRpcError;
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
-use crate::disk::discovery::MatchedResumeSpare;
 
 /// Current wall-clock timestamp in Unix milliseconds.
 pub(crate) fn now_unix_ms() -> u64 {
@@ -150,6 +149,10 @@ impl BackgroundJob {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.get()
     }
 
     pub(crate) fn request_cancel(&self) -> bool {
@@ -662,7 +665,7 @@ impl CoordState {
 mod tests {
     use super::*;
     use ferraid_core::array::{ArrayStats, BoundedSample, ScrubReport};
-    use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+    use ferraid_core::meta::{ConfigPlacement, Guid};
     use ferraid_proto::status::{ArrayState, ArrayStatus, MetadataStatus};
 
     use super::super::peek::CoreSnapshot;
@@ -674,7 +677,7 @@ mod tests {
             started_at: Instant::now(),
             status: ArrayStatus {
                 array_name: "tank".into(),
-                array_guid: Guid([0x11; 32]),
+                array_guid: Guid([0x11; 16]),
                 config_seqno: 1,
                 state: ArrayState::Healthy,
                 stats: ArrayStats::default(),
@@ -685,9 +688,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
-                parity_scheme: ParityScheme::Native,
                 read_only: false,
                 intent_degraded: false,
                 intent_degraded_members: Vec::new(),

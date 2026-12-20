@@ -6,8 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::blockdev::{AlignedBuf, BlockDev};
+use crate::parity::{DataShard, ParityShard};
 
-use super::status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
+use super::status::{BoundedSample, OpKind, OpUnit, Progress};
 use super::{ArrayCore, ArrayError};
 
 /// How many repaired granule indices a scrub report keeps verbatim; further
@@ -74,13 +75,7 @@ pub struct ScrubReport {
     pub aborted: bool,
 }
 
-impl OpReport for ScrubReport {
-    fn progress(&self) -> Progress {
-        self.progress
-    }
-}
-
-impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
+impl<D: BlockDev> ArrayCore<D> {
     /// Advance a scrub by up to `max_granules` granule positions.
     ///
     /// Starts implicitly at position zero; resumable and executor-agnostic.
@@ -140,11 +135,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // RAII restore guard: puts buffers back into `ScrubState` on early
         // return, `?` error, or future cancellation, and drops them
         // automatically once completion or `cancel_scrub` clears `self.scrub`.
-        struct RestoreScrubBufs<'a, D: BlockDev, M: BlockDev> {
-            core: &'a ArrayCore<D, M>,
+        struct RestoreScrubBufs<'a, D: BlockDev> {
+            core: &'a ArrayCore<D>,
             bufs: Option<ScrubBufs>,
         }
-        impl<D: BlockDev, M: BlockDev> Drop for RestoreScrubBufs<'_, D, M> {
+        impl<D: BlockDev> Drop for RestoreScrubBufs<'_, D> {
             fn drop(&mut self) {
                 if let Some(bufs) = self.bufs.take()
                     && let Ok(mut slot) = self.core.scrub.try_borrow_mut()
@@ -184,11 +179,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 }
 
                 let codeword_ok = {
-                    let refs: Vec<&[u8]> = bufs.shards.iter().map(|b| b.as_slice()).collect();
-                    let prefs: Vec<&[u8]> =
-                        bufs.stored_parity.iter().map(|b| b.as_slice()).collect();
+                    let data_shards: Vec<DataShard<'_>> = self
+                        .data
+                        .iter()
+                        .zip(bufs.shards.iter())
+                        .map(|(d, b)| DataShard::new(d.slot(), b.as_slice()))
+                        .collect();
+                    let parity_shards: Vec<ParityShard<'_>> = self
+                        .parity
+                        .iter()
+                        .zip(bufs.stored_parity.iter())
+                        .map(|(p, b)| ParityShard::new(p.kind(), b.as_slice()))
+                        .collect();
                     let mut code = self.code.borrow_mut();
-                    code.verify(&refs, &prefs)?
+                    code.verify(&data_shards, &parity_shards)?
                 };
 
                 if codeword_ok {

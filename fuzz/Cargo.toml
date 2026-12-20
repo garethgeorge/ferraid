@@ -1,5 +1,6 @@
 [workspace]
 members = ["."]
+resolver = "3"
 
 [package]
 name = "ferraid-fuzz-targets"
@@ -15,15 +16,22 @@ libfuzzer-sys = "0.4"
 ferraid-sim = { path = "../crates/ferraid-sim" }
 
 [[bin]]
-name = "fuzz_svp_page"
-path = "fuzz_targets/fuzz_svp_page.rs"
+name = "fuzz_sealed_page"
+path = "fuzz_targets/fuzz_sealed_page.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_anchor"
-path = "fuzz_targets/fuzz_anchor.rs"
+name = "fuzz_config_page"
+path = "fuzz_targets/fuzz_config_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rebuild_state"
+path = "fuzz_targets/fuzz_rebuild_state.rs"
 test = false
 doc = false
 bench = false
@@ -52,6 +60,13 @@ bench = false
 [[bin]]
 name = "fuzz_config_slots"
 path = "fuzz_targets/fuzz_config_slots.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parity"
+path = "fuzz_targets/fuzz_parity.rs"
 test = false
 doc = false
 bench = false

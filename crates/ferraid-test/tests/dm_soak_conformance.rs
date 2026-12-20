@@ -1,5 +1,5 @@
 //! Nightly-tier SOAK FUZZER: a seeded random walk of admin operations and
-//! fault injections against a REAL `ferraidd` daemon serving real ublk
+//! fault injections against a REAL `ferraid` daemon serving real ublk
 //! vdevs, with CONTINUOUS background block IO hammering the vdevs the whole
 //! time. Admin operations and failures are injected INTO live traffic:
 //! IO is in flight while rebuilds run, while scrubs run, while a member
@@ -121,7 +121,7 @@
 //!
 //! # Falsifiability
 //!
-//! Proven before trusting green (see the soak report): a `ferraidd` built
+//! Proven before trusting green (see the soak report): a `ferraid` built
 //! with `--features ferraid-core/canary-skip-intent` (the deliberate
 //! write-hole bug the sim canary uses) makes a short
 //! kill9-biased soak (`FERRAID_SOAK_OPS_FILTER=kill9`) trip invariant 2.
@@ -973,11 +973,11 @@ fn wait_status(
     }
 }
 
-fn member_health(info: &StatusInfo, name: &str) -> Option<ferraid_core::array::DiskHealth> {
+fn member_health(info: &StatusInfo, label: &str) -> Option<ferraid_core::array::DiskHealth> {
     info.status
         .members
         .iter()
-        .find(|m| m.name == name)
+        .find(|m| m.label() == label)
         .map(|m| m.health)
 }
 
@@ -1329,7 +1329,7 @@ fn unique_name(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-/// Run the ferraidd CLI binary (offline verbs), returning combined output;
+/// Run the `ferraid` CLI binary (offline verbs), returning combined output;
 /// `Err` carries the output on a non-zero exit.
 fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
     let host_config_dir = var_dir.join("pools");
@@ -1340,7 +1340,7 @@ fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Strin
         .env("FERRAID_VAR_DIR", var_dir)
         .env("RUST_LOG", "info")
         .output()
-        .map_err(|e| format!("run ferraidd {args:?}: {e}"))?;
+        .map_err(|e| format!("run ferraid {args:?}: {e}"))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1349,10 +1349,7 @@ fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Strin
     if out.status.success() {
         Ok(text)
     } else {
-        Err(format!(
-            "ferraidd {args:?} failed ({}):\n{text}",
-            out.status
-        ))
+        Err(format!("ferraid {args:?} failed ({}):\n{text}", out.status))
     }
 }
 
@@ -1853,19 +1850,19 @@ impl Driver<'_> {
         // Every guest write touches parity, so the member self-fails fast.
         let res = wait_status(
             &self.socket,
-            "runtime self-fail of p0",
+            "runtime self-fail of parity-0",
             Duration::from_secs(90),
-            |i| member_health(i, "p0") == Some(ferraid_core::array::DiskHealth::Failed),
+            |i| member_health(i, "parity-0") == Some(ferraid_core::array::DiskHealth::Failed),
         );
         // Heal the table on EVERY path — leaving it in error state would
         // poison the rest of the walk.
         let heal = self.dm.reload(&self.linear_table);
         res?;
         heal?;
-        self.tr("p0 self-failed on runtime EIO; table healed -> linear".into());
-        self.reattach_with_retry("p0")?;
-        self.wait_rebuild_settled("p0", Duration::from_secs(300))?;
-        self.tr("p0 reattached + parity rebuilt".into());
+        self.tr("parity-0 self-failed on runtime EIO; table healed -> linear".into());
+        self.reattach_with_retry("parity-0")?;
+        self.wait_rebuild_settled("parity-0", Duration::from_secs(300))?;
+        self.tr("parity-0 reattached + parity rebuilt".into());
         self.verify_all_lanes(true, "post-parity-reattach")
     }
 
@@ -1987,7 +1984,7 @@ impl Driver<'_> {
         self.wait_healthy(Duration::from_secs(180))?;
         let have_d3 = {
             let m = self.sh.model.lock().unwrap();
-            m.members.iter().any(|mm| mm.name == "d3")
+            m.members.iter().any(|mm| mm.name == "data-3")
         };
         if !have_d3 {
             // ---- offline ADD -------------------------------------------
@@ -2003,7 +2000,7 @@ impl Driver<'_> {
                 m.daemon_up = false;
             }
             // A FRESH file every time: a re-added previous d3 backing would
-            // carry a stale member anchor and be (rightly) refused.
+            // carry a stale member config and be (rightly) refused.
             self.d3_counter += 1;
             let d3 = self.scratch.join(format!("d3_{}.img", self.d3_counter));
             create_sized_file(&d3, data_backing_len(DATA_USABLE))
@@ -2024,12 +2021,12 @@ impl Driver<'_> {
                 args.push(dev.as_os_str());
             }
             let out = cli(&self.binary, &self.var_dir, &args)?;
-            if !out.contains("added data disk d3") {
+            if !out.contains("added data disk data-3") {
                 return Err(format!("offline add output unexpected:\n{out}"));
             }
             {
                 let mut m = self.sh.model.lock().unwrap();
-                m.members.push(DataMember::new("d3", 3, d3));
+                m.members.push(DataMember::new("data-3", 3, d3));
             }
             self.tr("offline add d3 committed (full parity resync on next start)".into());
             let online = self.start_daemon()?;
@@ -2044,12 +2041,14 @@ impl Driver<'_> {
             Ok(())
         } else {
             // ---- offline REMOVE (a data member must be failed first) ----
-            self.quiesce_member("d3");
+            self.quiesce_member("data-3");
             rpc_plan_exec_ok(
                 &self.socket,
-                ferraid_proto::rpc::PlanAction::DiskFail { disk: "d3".into() },
+                ferraid_proto::rpc::PlanAction::DiskFail {
+                    disk: "data-3".into(),
+                },
             )?;
-            self.tr("admin fail d3 (prerequisite for offline remove)".into());
+            self.tr("admin fail data-3 (prerequisite for offline remove)".into());
             self.pause_workers()?;
             rpc_stop_clean(&self.socket)?;
             let d = self
@@ -2066,7 +2065,7 @@ impl Driver<'_> {
                 os("disk"),
                 os("remove"),
                 os(POOL),
-                os("d3"),
+                os("data-3"),
                 os("--run-dir"),
                 self.run_dir.as_os_str(),
                 os("--yes"),
@@ -2076,12 +2075,12 @@ impl Driver<'_> {
                 args.push(dev.as_os_str());
             }
             let out = cli(&self.binary, &self.var_dir, &args)?;
-            if !out.contains("removed data member d3") {
+            if !out.contains("removed data member data-3") {
                 return Err(format!("offline remove output unexpected:\n{out}"));
             }
             {
                 let mut m = self.sh.model.lock().unwrap();
-                m.members.retain(|mm| mm.name != "d3");
+                m.members.retain(|mm| mm.name != "data-3");
             }
             self.tr("offline remove d3 committed (full parity resync on next start)".into());
             let online = self.start_daemon()?;
@@ -2281,8 +2280,8 @@ fn dm_soak_random_walk() {
             os("pool"),
             os("create"),
             os(POOL),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--yes"),
@@ -2304,7 +2303,7 @@ fn dm_soak_random_walk() {
             members: d_backings
                 .iter()
                 .enumerate()
-                .map(|(i, p)| DataMember::new(&format!("d{i}"), i as u32, p.clone()))
+                .map(|(i, p)| DataMember::new(&format!("data-{i}"), i as u32, p.clone()))
                 .collect(),
             generation: 0,
             daemon_up: false,

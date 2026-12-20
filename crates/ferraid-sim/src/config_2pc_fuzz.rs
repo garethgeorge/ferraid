@@ -1,6 +1,7 @@
 //! Deterministic 2PC config-mirror chaos fuzzer covering both
-//! [`MetadataMode::Gpt`] (member disks + 1..=2 peer `SimHostStore`s) and
-//! [`MetadataMode::External`] (0 disks + 2..=3 peer `SimHostStore`s).
+//! [`ConfigPlacement::All`] (member disk 8 KiB metadata partitions + 1..=2
+//! host 8 KiB replicas) and [`ConfigPlacement::Host`] (0 disk replicas +
+//! 2..=3 host 8 KiB replicas).
 //!
 //! Determinism: strictly `ChaCha8Rng` via [`crate::substream`]; zero wall
 //! clock, zero OS entropy, zero `SmallRng`.
@@ -9,27 +10,23 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, read_best,
+    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin,
+    read_best, read_both_slots,
 };
-use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MAX_LINEAGE_ENTRIES, MemberMeta,
-    MemberRole, MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_LINEAGE_ENTRIES, MemberMeta,
+    MemberRole, MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::fuzz::Failure;
 use crate::testkit::drive;
-use crate::{
-    FaultAction, HostFaultAction, HostOpKind, HostStoreSnapshot, OpKind, SimDev, SimExecutor,
-    SimHostStore, substream,
-};
+use crate::{FaultAction, OpKind, SimDev, SimDevSnapshot, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const SLOT_BYTES: u64 = 4 * PAGE;
-const PART2_LEN: u64 = 13 * PAGE;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const USABLE_LEN: u64 = 128 * 1024;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
@@ -41,8 +38,8 @@ pub struct Config2pcSummary {
     pub fault_rounds: u64,
     pub power_cuts: u64,
     pub os_rollbacks: u64,
-    pub gpt_runs: u64,
-    pub external_multi_host_runs: u64,
+    pub disk_and_host_runs: u64,
+    pub host_only_runs: u64,
 }
 
 impl std::ops::AddAssign for Config2pcSummary {
@@ -51,24 +48,13 @@ impl std::ops::AddAssign for Config2pcSummary {
         self.fault_rounds += rhs.fault_rounds;
         self.power_cuts += rhs.power_cuts;
         self.os_rollbacks += rhs.os_rollbacks;
-        self.gpt_runs += rhs.gpt_runs;
-        self.external_multi_host_runs += rhs.external_multi_host_runs;
+        self.disk_and_host_runs += rhs.disk_and_host_runs;
+        self.host_only_runs += rhs.host_only_runs;
     }
-}
-
-fn sim_params() -> MetaParams {
-    MetaParams {
-        config_slot_bytes: SLOT_BYTES,
-    }
-}
-
-fn part2_geom() -> MetaGeometry {
-    MetaGeometry::for_parity(PART2_LEN, USABLE_LEN, REGION, sim_params())
-        .expect("valid sim dedicated partition")
 }
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&salt.to_le_bytes());
@@ -78,102 +64,101 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn make_identity(tag: &str) -> DataDiskIdentity {
-    DataDiskIdentity::from_part_uuid(format!("00000000-0000-4000-8000-{tag:0>12}"))
-}
-
-fn make_doc(seed: u64, n_data: usize, n_parity: usize, mode: MetadataMode) -> ArrayMeta {
-    let tail_geom = match mode {
-        MetadataMode::Gpt => Some(part2_geom()),
-        MetadataMode::External => None,
-    };
-    let tag_prefix = match mode {
-        MetadataMode::Gpt => "g",
-        MetadataMode::External => "e",
-    };
+fn make_doc(seed: u64, n_data: usize, n_parity: usize, placement: ConfigPlacement) -> ArrayMeta {
+    let has_config = matches!(placement, ConfigPlacement::All);
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         members.push(MemberMeta {
-            guid: make_guid(0xD0, i as u8, seed),
-            name: format!("d{i}"),
+            part_uuid: make_guid(0xD0, i as u8, seed),
             role: MemberRole::Data,
             state: MemberState::Ok,
             usable_bytes: USABLE_LEN,
-            io_offset: 0,
-            slot: None,
+            slot: i as u8,
             parity_epoch: 0,
-            tail_geom,
-            identity: Some(make_identity(&format!("{tag_prefix}d{seed:x}{i}"))),
+            has_config,
+            meta_part_uuid: if has_config {
+                make_guid(0xF0, i as u8, seed)
+            } else {
+                Guid::ZERO
+            },
+            intent_part_uuid: Guid::ZERO,
         });
     }
     for j in 0..n_parity {
         members.push(MemberMeta {
-            guid: make_guid(0xE0, j as u8, seed),
-            name: format!("p{j}"),
+            part_uuid: make_guid(0xE0, j as u8, seed),
             role: MemberRole::Parity,
             state: MemberState::Ok,
             usable_bytes: USABLE_LEN,
-            io_offset: 0,
-            slot: None,
+            slot: j as u8,
             parity_epoch: 0,
-            tail_geom,
-            identity: Some(make_identity(&format!("{tag_prefix}p{seed:x}{j}"))),
+            has_config,
+            meta_part_uuid: if has_config {
+                make_guid(0xF8, j as u8, seed)
+            } else {
+                Guid::ZERO
+            },
+            intent_part_uuid: Guid::ZERO,
         });
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: mode,
-        parity_scheme: ParityScheme::Native,
+        config_placement: placement,
         array_guid: make_guid(
-            match mode {
-                MetadataMode::Gpt => 0xAA,
-                MetadataMode::External => 0xBB,
+            match placement {
+                ConfigPlacement::All => 0xAA,
+                ConfigPlacement::Parity => 0xAB,
+                ConfigPlacement::Host => 0xBB,
             },
             0,
             seed,
         ),
         array_name: format!(
             "{}-{seed}",
-            match mode {
-                MetadataMode::Gpt => "pm",
-                MetadataMode::External => "oa",
+            match placement {
+                ConfigPlacement::All => "all",
+                ConfigPlacement::Parity => "par",
+                ConfigPlacement::Host => "host",
             }
         ),
         granule_size: GRANULE,
         region_size: REGION,
         members,
-        replacements: vec![],
         lineage: vec![],
     }
 }
 
-fn make_part2_devs(seed: u64, n_disks: usize) -> Vec<SimDev> {
-    (0..n_disks)
-        .map(|j| SimDev::new(PART2_LEN, substream(seed, &format!("p2-meta-{j}"))))
+fn make_config_devs(seed: u64, prefix: &str, count: usize) -> Vec<SimDev> {
+    (0..count)
+        .map(|j| SimDev::new(CONFIG_DEV_BYTES, substream(seed, &format!("{prefix}-{j}"))))
         .collect()
 }
 
-fn pairs(devs: &[SimDev]) -> Vec<(SimDev, MetaGeometry)> {
-    let g = part2_geom();
-    devs.iter().map(|d| (d.clone(), g)).collect()
+fn tagged_replicas(disks: &[SimDev], hosts: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+    disks
+        .iter()
+        .map(|d| (d.clone(), ReplicaOrigin::Disk))
+        .chain(hosts.iter().map(|h| (h.clone(), ReplicaOrigin::Host)))
+        .collect()
 }
 
 fn assemble_all(
     ex: &mut SimExecutor,
-    disks: Vec<(SimDev, MetaGeometry)>,
-    hosts: Vec<SimHostStore>,
+    disks: &[SimDev],
+    hosts: &[SimDev],
     expect_guid: Guid,
-) -> Result<(ConfigMirror<SimDev, SimHostStore>, AssembleReport), ConfigStoreError> {
+) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
+    let replicas = tagged_replicas(disks, hosts);
     drive(ex, async move {
-        ConfigMirror::assemble(disks, hosts, Some(&expect_guid)).await
+        ConfigMirror::assemble(replicas, Some(&expect_guid)).await
     })
 }
 
 struct VerifyTarget<'a> {
     seed: u64,
     array_guid: Guid,
-    p_devs: &'a [SimDev],
-    hosts: &'a [SimHostStore],
+    disks: &'a [SimDev],
+    hosts: &'a [SimDev],
     model: &'a BTreeMap<u64, String>,
 }
 
@@ -181,7 +166,7 @@ fn verify_converged_state(
     target: &VerifyTarget<'_>,
     context: &str,
     ex: &mut SimExecutor,
-    mirror: &ConfigMirror<SimDev, SimHostStore>,
+    mirror: &ConfigMirror<SimDev>,
     committed_seqno: u64,
 ) -> Result<(), Failure> {
     let seed = target.seed;
@@ -215,56 +200,50 @@ fn verify_converged_state(
             ),
         });
     }
-    for (j, host) in target.hosts.iter().enumerate() {
-        if let Some(tent) = host.durable_tentative() {
-            return Err(Failure {
-                seed,
-                context: format!(
-                    "{context}: host {j} still has durable tentative seqno {}",
-                    tent.seqno
-                ),
-            });
-        }
-        let comm = host.durable_committed().ok_or_else(|| Failure {
-            seed,
-            context: format!("{context}: host {j} missing durable committed"),
-        })?;
-        if comm.seqno != seq || comm.meta != current {
-            return Err(Failure {
-                seed,
-                context: format!(
-                    "{context}: host {j} committed seqno/meta mismatch (got {}, expected {seq})",
-                    comm.seqno
-                ),
-            });
-        }
-        if !comm.verify() {
-            return Err(Failure {
-                seed,
-                context: format!("{context}: host {j} envelope failed verification"),
-            });
-        }
-    }
-    for (i, dev) in target.p_devs.iter().enumerate() {
-        let best = drive(ex, {
+    for (idx, (dev, origin)) in tagged_replicas(target.disks, target.hosts)
+        .into_iter()
+        .enumerate()
+    {
+        let slots = drive(ex, {
             let d = dev.clone();
-            let g = part2_geom();
             let guid = target.array_guid;
-            async move { read_best(&d, &g, Some(&guid)).await }
+            async move { read_both_slots(&d, Some(&guid)).await }
         })
         .map_err(|e| Failure {
             seed,
-            context: format!("{context}: disk {i} read_best err: {e}"),
+            context: format!("{context}: {origin:?} {idx} read_both_slots err: {e}"),
+        })?;
+        for (slot_idx, doc_opt) in slots.iter().enumerate() {
+            if let Some(doc) = doc_opt
+                && doc.phase == CommitPhase::Tentative
+            {
+                return Err(Failure {
+                    seed,
+                    context: format!(
+                        "{context}: {origin:?} {idx} slot {slot_idx} still has Tentative seqno {}",
+                        doc.seqno
+                    ),
+                });
+            }
+        }
+        let best = drive(ex, {
+            let d = dev;
+            let guid = target.array_guid;
+            async move { read_best(&d, Some(&guid)).await }
+        })
+        .map_err(|e| Failure {
+            seed,
+            context: format!("{context}: {origin:?} {idx} read_best err: {e}"),
         })?
         .ok_or_else(|| Failure {
             seed,
-            context: format!("{context}: disk {i} missing config slot"),
+            context: format!("{context}: {origin:?} {idx} missing config slot"),
         })?;
         if best.phase != CommitPhase::Committed || best.seqno != seq || best.meta != current {
             return Err(Failure {
                 seed,
                 context: format!(
-                    "{context}: disk {i} slot mismatch (phase={:?}, seq={}, expected={seq})",
+                    "{context}: {origin:?} {idx} slot mismatch (phase={:?}, seq={}, expected={seq})",
                     best.phase, best.seqno
                 ),
             });
@@ -275,46 +254,44 @@ fn verify_converged_state(
 
 /// Run one deterministic multi-round 2PC config-mirror chaos scenario.
 ///
-/// Deterministically chooses either [`MetadataMode::Gpt`] (member disks +
-/// 1..=2 peer `SimHostStore`s) or [`MetadataMode::External`] (0 disks + 2..=3
-/// peer `SimHostStore`s), exercising clean commits, Phase-1/Phase-2 disk and
-/// host faults (with peer pruning/retry and read-error recovery), mid-update
-/// power cuts, and OS snapshot rollbacks.
+/// Deterministically chooses either [`ConfigPlacement::All`] (member disk 8 KiB
+/// Partition 2s + 1..=2 host 8 KiB replicas) or [`ConfigPlacement::Host`]
+/// (0 disks + 2..=3 host 8 KiB replicas), exercising clean commits,
+/// Phase-1/Phase-2 disk and host faults (with peer pruning/retry and read-error
+/// recovery), mid-update power cuts, and OS snapshot rollbacks.
 pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
     let mut rng: ChaCha8Rng = substream(seed, "2pc-chaos-driver");
     let mut summary = Config2pcSummary::default();
 
-    let is_external = rng.random_bool(0.5);
+    let is_host_only = rng.random_bool(0.5);
     let n_parity: usize = rng.random_range(1..=3);
     let n_data: usize = rng.random_range(1..=3);
 
-    let (p_devs, n_hosts, init_meta) = if is_external {
-        summary.external_multi_host_runs += 1;
+    let (disks, n_hosts, init_meta) = if is_host_only {
+        summary.host_only_runs += 1;
         let nh: usize = rng.random_range(2..=3);
         (
             Vec::new(),
             nh,
-            make_doc(seed, n_data, n_parity, MetadataMode::External),
+            make_doc(seed, n_data, n_parity, ConfigPlacement::Host),
         )
     } else {
-        summary.gpt_runs += 1;
+        summary.disk_and_host_runs += 1;
         let n_disks = n_data + n_parity;
         let nh: usize = rng.random_range(1..=2);
         (
-            make_part2_devs(seed, n_disks),
+            make_config_devs(seed, "p2-meta", n_disks),
             nh,
-            make_doc(seed, n_data, n_parity, MetadataMode::Gpt),
+            make_doc(seed, n_data, n_parity, ConfigPlacement::All),
         )
     };
-    let hosts: Vec<SimHostStore> = (0..n_hosts)
-        .map(|j| SimHostStore::new(substream(seed, &format!("host-{j}"))))
-        .collect();
+    let hosts = make_config_devs(seed, "host", n_hosts);
     let array_guid = init_meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);
     let mut mirror = drive(
         &mut ex,
-        ConfigMirror::format(pairs(&p_devs), hosts.clone(), init_meta.clone()),
+        ConfigMirror::format(tagged_replicas(&disks, &hosts), init_meta.clone()),
     )
     .map_err(|e| Failure {
         seed,
@@ -324,7 +301,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
     let mut model: BTreeMap<u64, String> = BTreeMap::new();
     model.insert(1, init_meta.array_name.clone());
     let mut committed_seqno = 1u64;
-    let mut saved_os_snaps: Vec<HostStoreSnapshot> = hosts.iter().map(|h| h.snapshot()).collect();
+    let mut saved_os_snaps: Vec<SimDevSnapshot> = hosts.iter().map(|h| h.snapshot()).collect();
     let mut edit_id = 1u64;
 
     let rounds: usize = rng.random_range(10..=18);
@@ -362,7 +339,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     &VerifyTarget {
                         seed,
                         array_guid,
-                        p_devs: &p_devs,
+                        disks: &disks,
                         hosts: &hosts,
                         model: &model,
                     },
@@ -384,32 +361,39 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 model.insert(alloc_seq, name.clone());
 
                 let transient = rng.random_bool(0.7);
-                let expected_victim = if p_devs.is_empty() || rng.random_bool(0.45) {
-                    let victim = rng.random_range(0..n_hosts);
-                    let kind = if rng.random_bool(0.5) {
-                        HostOpKind::WriteTentative
-                    } else {
-                        HostOpKind::Commit
-                    };
-                    hosts[victim].push_fault(kind, HostFaultAction::ErrIo { transient });
-                    FailedReplica::Host(victim)
+                let hit_host = disks.is_empty() || rng.random_bool(0.45);
+                let (victim_dev, expected_victim) = if hit_host {
+                    let j = rng.random_range(0..n_hosts);
+                    (
+                        &hosts[j],
+                        FailedReplica {
+                            index: disks.len() + j,
+                            origin: ReplicaOrigin::Host,
+                        },
+                    )
                 } else {
-                    let victim = rng.random_range(0..p_devs.len());
-                    let hit_phase2 = rng.random_bool(0.5);
-                    if rng.random_bool(0.6) {
-                        if hit_phase2 {
-                            p_devs[victim].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
-                            p_devs[victim].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
-                        }
-                        p_devs[victim].push_fault(OpKind::Write, FaultAction::ErrIo { transient });
-                    } else {
-                        if hit_phase2 {
-                            p_devs[victim].push_fault(OpKind::Flush, FaultAction::DelaySteps(0));
-                        }
-                        p_devs[victim].push_fault(OpKind::Flush, FaultAction::ErrIo { transient });
-                    }
-                    FailedReplica::Disk(victim)
+                    let i = rng.random_range(0..disks.len());
+                    (
+                        &disks[i],
+                        FailedReplica {
+                            index: i,
+                            origin: ReplicaOrigin::Disk,
+                        },
+                    )
                 };
+
+                let hit_phase2 = rng.random_bool(0.5);
+                if rng.random_bool(0.6) {
+                    if hit_phase2 {
+                        victim_dev.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
+                    }
+                    victim_dev.push_fault(OpKind::Write, FaultAction::ErrIo { transient });
+                } else {
+                    if hit_phase2 {
+                        victim_dev.push_fault(OpKind::Flush, FaultAction::DelaySteps(0));
+                    }
+                    victim_dev.push_fault(OpKind::Flush, FaultAction::ErrIo { transient });
+                }
 
                 let m_rc = Rc::new(mirror);
                 let r = m_rc.clone();
@@ -431,7 +415,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 }
                 committed_seqno = committed_seqno.max(surviving.seqno());
 
-                for d in &p_devs {
+                for d in &disks {
                     d.clear_faults();
                 }
                 for h in &hosts {
@@ -439,21 +423,26 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 }
 
                 // When a fatal error hits one peer in a multi-replica mirror,
-                // exercise Wave 3.2 peer pruning + follow-up commit before the
-                // failed peer rejoins at next assembly.
+                // exercise peer pruning + follow-up commit before the failed
+                // peer rejoins at next assembly.
                 let mut dropped_host: Option<usize> = None;
+                let mut dropped_any = false;
                 if !transient && rng.random_bool(0.5) {
-                    match expected_victim {
-                        FailedReplica::Host(v) if surviving.host_count() >= 2 => {
-                            surviving.retain_hosts(|j| j != v);
-                            dropped_host = Some(v);
+                    match expected_victim.origin {
+                        ReplicaOrigin::Host if surviving.host_count() >= 2 => {
+                            let drop_idx = expected_victim.index;
+                            surviving.retain_replicas(|idx| idx != drop_idx);
+                            dropped_host = Some(drop_idx - disks.len());
+                            dropped_any = true;
                         }
-                        FailedReplica::Disk(v) if surviving.disk_count() >= 2 => {
-                            surviving.retain_disks(|i| i != v);
+                        ReplicaOrigin::Disk if surviving.disk_count() >= 2 => {
+                            let drop_idx = expected_victim.index;
+                            surviving.retain_replicas(|idx| idx != drop_idx);
+                            dropped_any = true;
                         }
                         _ => {}
                     }
-                    if dropped_host.is_some() || surviving.disk_count() < p_devs.len() {
+                    if dropped_any {
                         edit_id += 1;
                         let retry_name = format!("retry-s{seed}-r{round}-e{edit_id}");
                         let m_rc = Rc::new(surviving);
@@ -480,25 +469,19 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 // and verify recovery still succeeds and repropagates that host.
                 let read_fault_host = if let Some(v) = dropped_host {
                     if rng.random_bool(0.5) { Some(v) } else { None }
-                } else if p_devs.len() + n_hosts >= 3 && rng.random_bool(0.35) {
+                } else if disks.len() + n_hosts >= 3 && rng.random_bool(0.35) {
                     Some(rng.random_range(0..n_hosts))
                 } else {
                     None
                 };
 
                 if let Some(rh) = read_fault_host {
-                    let kind = if rng.random_bool(0.5) {
-                        HostOpKind::ReadCommitted
-                    } else {
-                        HostOpKind::ReadTentative
-                    };
-                    hosts[rh].push_fault(kind, HostFaultAction::ErrIo { transient: true });
+                    hosts[rh].push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
                 }
 
                 let mirror_ro = drive(&mut ex, {
-                    let disks = pairs(&p_devs);
-                    let hs = hosts.clone();
-                    async move { ConfigMirror::read_agree(disks, hs, Some(&array_guid)).await }
+                    let replicas = tagged_replicas(&disks, &hosts);
+                    async move { ConfigMirror::read_agree(replicas, Some(&array_guid)).await }
                 })
                 .map_err(|e| Failure {
                     seed,
@@ -523,23 +506,24 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     context: format!("round {round} post-fault roll_forward failed: {e}"),
                 })?;
 
-                if let Some(rh) = read_fault_host
-                    && !report.hosts_repropagated.contains(&rh)
-                {
-                    return Err(Failure {
-                        seed,
-                        context: format!(
-                            "round {round} host {rh} read-errored during read_agree but was not repropagated: {:?}",
-                            report.hosts_repropagated
-                        ),
-                    });
+                if let Some(rh) = read_fault_host {
+                    let replica_idx = disks.len() + rh;
+                    if !report.repropagated.contains(&replica_idx) {
+                        return Err(Failure {
+                            seed,
+                            context: format!(
+                                "round {round} host {rh} (replica {replica_idx}) read-errored during read_agree but was not repropagated: {:?}",
+                                report.repropagated
+                            ),
+                        });
+                    }
                 }
 
                 verify_converged_state(
                     &VerifyTarget {
                         seed,
                         array_guid,
-                        p_devs: &p_devs,
+                        disks: &disks,
                         hosts: &hosts,
                         model: &model,
                     },
@@ -567,7 +551,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         let _ = r.update(|doc| doc.array_name = n).await;
                     });
                 }
-                let steps = if is_external {
+                let steps = if is_host_only {
                     rng.random_range(1..=16)
                 } else {
                     rng.random_range(1..=30)
@@ -578,20 +562,20 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 ex.clear_tasks();
                 drop(m_rc);
 
-                for d in &p_devs {
+                for d in &disks {
                     d.power_cut();
                 }
                 for h in &hosts {
                     h.power_cut();
                 }
 
-                // Simulate OS snapshot rollback before boot. In External mode
+                // Simulate OS snapshot rollback before boot. In Host-only mode
                 // (no disks), at least one peer host survives without rolling
-                // back so recovery can repair the rolled-back host(s); in Gpt
-                // mode, member disks are independent of the OS snapshot.
+                // back so recovery can repair the rolled-back host(s); in
+                // Disk+Host mode, member disks are independent of the OS snapshot.
                 if rng.random_bool(0.25) {
                     summary.os_rollbacks += 1;
-                    if is_external {
+                    if is_host_only {
                         let keep = rng.random_range(0..n_hosts);
                         let mut rolled_any = false;
                         for (j, h) in hosts.iter().enumerate() {
@@ -611,17 +595,15 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 }
 
                 let (reassembled, _) =
-                    assemble_all(&mut ex, pairs(&p_devs), hosts.clone(), array_guid).map_err(
-                        |e| Failure {
-                            seed,
-                            context: format!("round {round} post-cut assemble failed: {e}"),
-                        },
-                    )?;
+                    assemble_all(&mut ex, &disks, &hosts, array_guid).map_err(|e| Failure {
+                        seed,
+                        context: format!("round {round} post-cut assemble failed: {e}"),
+                    })?;
                 verify_converged_state(
                     &VerifyTarget {
                         seed,
                         array_guid,
-                        p_devs: &p_devs,
+                        disks: &disks,
                         hosts: &hosts,
                         model: &model,
                     },

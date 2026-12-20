@@ -18,14 +18,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_datapath::ublk::array_target::ArrayHandle;
 use ferraid_test::array_rig::{ArrayRig, GPT_PAYLOAD_OFFSET};
 use ferraid_test::fs::{self, FsType};
+use ferraid_test::harness::wait_rebuild_done;
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Size for a data disk that must hold a real XFS filesystem (this xfsprogs
@@ -97,28 +97,6 @@ fn flush_bufs(dev: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Poll status until member `disk` is Healthy again (rebuild complete), or fail.
-fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let snap = handle.status().context("status during rebuild")?;
-        let health = snap
-            .members
-            .iter()
-            .find(|m| m.dref == disk)
-            .map(|m| m.health);
-        if health == Some(DiskHealth::Healthy) {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "rebuild of {disk:?} did not finish in time (health={health:?}, rebuild={:?})",
-            snap.op(ferraid_core::array::OpKind::Rebuild)
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// M7: fail a data disk mid-life, prove the surviving fs still verifies and the
 /// failed disk's bytes still read back (reconstructed), then replace + rebuild,
 /// scrub clean, and confirm the rebuilt spare holds the original bytes.
@@ -156,8 +134,8 @@ fn degraded_scrub_read_and_rebuild() {
         "healthy vdev1 must return the marker"
     );
 
-    // Fail data disk 1 (by its config member name).
-    handle.fail("d1").expect("fail data disk 1");
+    // Fail data disk 1 (by its canonical member label).
+    handle.fail("data-1").expect("fail data disk 1");
     {
         let snap = handle.status().expect("status after fail");
         let h1 = snap
@@ -204,7 +182,7 @@ fn degraded_scrub_read_and_rebuild() {
 
     // Replace d1 with a fresh backing file and let the rebuild run.
     let spare = rig.make_spare(1).expect("make spare");
-    handle.replace("d1", &spare).expect("replace d1");
+    handle.replace("data-1", &spare).expect("replace data-1");
     wait_rebuild_done(&handle, dev1, Duration::from_secs(120)).expect("rebuild completes");
 
     // A full scrub of the now-healthy array must complete and find every

@@ -12,20 +12,18 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, NoHost};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-    ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::{FaultAction, OpKind, SimDev, substream};
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
 
-const DEV_LEN: u64 = 20 * 4096;
+const DEV_LEN: u64 = 2 * 4096;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
-const CFG_SLOT_BYTES: u64 = 8 * 4096;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
@@ -39,20 +37,15 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 fn guid(byte: u8) -> Guid {
-    Guid([byte; 32])
+    Guid([byte; 16])
 }
 
-fn initial_meta(n_disks: usize, geom: MetaGeometry) -> ArrayMeta {
+fn initial_meta(n_disks: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks {
         let is_parity = i + 1 == n_disks;
         members.push(MemberMeta {
-            guid: guid((i as u8) + 1),
-            name: if is_parity {
-                format!("p{i}")
-            } else {
-                format!("d{i}")
-            },
+            part_uuid: guid((i as u8) + 1),
             role: if is_parity {
                 MemberRole::Parity
             } else {
@@ -60,23 +53,21 @@ fn initial_meta(n_disks: usize, geom: MetaGeometry) -> ArrayMeta {
             },
             state: MemberState::Ok,
             usable_bytes: 2 << 20,
-            io_offset: 0,
-            slot: None,
+            slot: if is_parity { 0 } else { i as u8 },
             parity_epoch: 0,
-            tail_geom: Some(geom),
-            identity: None,
+            has_config: true,
+            meta_part_uuid: guid((i as u8) + 0x41),
+            intent_part_uuid: Guid::ZERO,
         });
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid: guid(0xC0),
         array_name: "pool-0".into(),
         granule_size: GRANULE,
         region_size: REGION,
         members,
-        replacements: vec![],
         lineage: vec![],
     }
 }
@@ -98,29 +89,17 @@ fn inject_fault(dev: &SimDev, rng: &mut ChaCha8Rng) {
 fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "config-canary");
     let n_disks = 3 + next_usize(&mut rng, 3); // 3..=5 disks
-    let geom = MetaGeometry::for_data(
-        DEV_LEN,
-        MetaParams {
-            config_slot_bytes: CFG_SLOT_BYTES,
-        },
-    )
-    .expect("valid geom");
-
-    let all_disks: Vec<(SimDev, MetaGeometry)> = (0..n_disks)
+    let all_disks: Vec<(SimDev, ReplicaOrigin)> = (0..n_disks)
         .map(|i| {
             let dev_rng = substream(seed, &format!("dev-{i}"));
-            (SimDev::new(DEV_LEN, dev_rng), geom)
+            (SimDev::new(DEV_LEN, dev_rng), ReplicaOrigin::Disk)
         })
         .collect();
 
-    let meta = initial_meta(n_disks, geom);
+    let meta = initial_meta(n_disks);
     let array_guid = meta.array_guid;
-    let mut mirror = block_on(ConfigMirror::format(
-        all_disks.clone(),
-        Vec::<NoHost>::new(),
-        meta,
-    ))
-    .expect("format succeeds");
+    let mut mirror =
+        block_on(ConfigMirror::format(all_disks.clone(), meta)).expect("format succeeds");
     let mut active: Vec<usize> = (0..n_disks).collect();
     let mut edit_id = 1u64;
 
@@ -144,13 +123,20 @@ fn run_seed(seed: u64) -> Result<(), u64> {
                 m.array_name = format!("pool-{tag}");
             }));
 
-            if let Err((Some(FailedReplica::Disk(failed_pos)), _)) = res {
+            if let Err((
+                Some(FailedReplica {
+                    index: failed_pos,
+                    origin: ReplicaOrigin::Disk,
+                }),
+                _,
+            )) = res
+            {
                 let failed_phys = active[failed_pos];
                 all_disks[failed_phys].0.clear_faults();
 
                 // Prune the failed disk when at least one peer remains.
                 if active.len() > 1 {
-                    mirror.retain_disks(|i| i != failed_pos);
+                    mirror.retain_replicas(|i| i != failed_pos);
                     active.remove(failed_pos);
                 }
 
@@ -176,11 +162,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
                     dev.power_cut();
                 }
             }
-            match block_on(ConfigMirror::assemble(
-                all_disks.clone(),
-                Vec::<NoHost>::new(),
-                Some(&array_guid),
-            )) {
+            match block_on(ConfigMirror::assemble(all_disks.clone(), Some(&array_guid))) {
                 Ok((reopened, _report)) => {
                     mirror = reopened;
                     active = (0..n_disks).collect();
@@ -194,11 +176,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     for (dev, _) in &all_disks {
         dev.clear_faults();
     }
-    match block_on(ConfigMirror::assemble(
-        all_disks,
-        Vec::<NoHost>::new(),
-        Some(&array_guid),
-    )) {
+    match block_on(ConfigMirror::assemble(all_disks, Some(&array_guid))) {
         Ok(_) => Ok(()),
         Err(ConfigStoreError::Diverged { seqno }) => Err(seqno),
         Err(other) => panic!("unexpected final assemble error on seed {seed:#x}: {other}"),

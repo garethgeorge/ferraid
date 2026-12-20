@@ -13,54 +13,29 @@ use std::rc::Rc;
 
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::ConfigMirror;
-use ferraid_core::dev_adapters::WindowedDev;
+use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::svp::PAGE_SIZE;
-use ferraid_core::intent::{IntentLog, IntentParams};
+use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
-    MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
-use ferraid_sim::{SimDev, SimExecutor, SimHostStore, substream};
+use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const SLOT_BYTES: u64 = 8 * PAGE;
-const PART2_LEN: u64 = 21 * PAGE;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
-type SimCore = ArrayCore<SimDev, WindowedDev<SimDev>>;
-
-fn data_part2_geom() -> MetaGeometry {
-    MetaGeometry::for_data(
-        PART2_LEN,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim dedicated data Partition 2")
-}
-
-fn part2_geom(parity_len: u64) -> MetaGeometry {
-    MetaGeometry::for_parity(
-        PART2_LEN,
-        parity_len,
-        REGION,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim dedicated Partition 2")
-}
+type SimCore = ArrayCore<SimDev>;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&salt.to_le_bytes());
@@ -112,13 +87,12 @@ struct CanaryRig {
     data_lens: Vec<u64>,
     parity_len: u64,
     region_count: u64,
-    d2_geom: MetaGeometry,
-    p2_geom: MetaGeometry,
     data_devs: Vec<SimDev>,
     data_metas: Vec<SimDev>,
     p0_payload: SimDev,
     p0_meta: SimDev,
-    host: SimHostStore,
+    p0_intent: SimDev,
+    host: SimDev,
     oracle: Vec<Vec<u8>>,
 }
 
@@ -130,8 +104,6 @@ impl CanaryRig {
         let data_lens = vec![disk_len; n_data];
         let parity_len = disk_len;
         let region_count = parity_len.div_ceil(REGION);
-        let d2_geom = data_part2_geom();
-        let p2_geom = part2_geom(parity_len);
         let array_guid = make_guid(0xAA, 0, seed);
         let p0_guid = make_guid(0xE0, 0, seed);
 
@@ -139,88 +111,72 @@ impl CanaryRig {
             .map(|i| SimDev::with_atomic_unit(disk_len, 4096, substream(seed, &format!("d{i}"))))
             .collect();
         let data_metas: Vec<SimDev> = (0..n_data)
-            .map(|i| SimDev::new(PART2_LEN, substream(seed, &format!("d{i}-meta"))))
+            .map(|i| SimDev::new(CONFIG_DEV_BYTES, substream(seed, &format!("d{i}-meta"))))
             .collect();
         let p0_payload = SimDev::with_atomic_unit(parity_len, 4096, substream(seed, "p0"));
-        let p0_meta = SimDev::new(PART2_LEN, substream(seed, "p0-meta"));
-        let host = SimHostStore::new(substream(seed, "host"));
+        let p0_meta = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "p0-meta"));
+        let p0_intent = SimDev::new(
+            device_len_required(region_count),
+            substream(seed, "p0-intent"),
+        );
+        let host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "host"));
 
         let mut members = Vec::with_capacity(n_data + 1);
         for i in 0..n_data {
             members.push(MemberMeta {
-                guid: make_guid(0xD0, i as u8, seed),
-                name: format!("d{i}"),
+                part_uuid: make_guid(0xD0, i as u8, seed),
                 role: MemberRole::Data,
                 state: MemberState::Ok,
                 usable_bytes: disk_len,
-                io_offset: 0,
-                slot: None,
+                slot: i as u8,
                 parity_epoch: 0,
-                tail_geom: Some(d2_geom),
-                identity: Some(DataDiskIdentity::from_part_uuid(format!(
-                    "00000000-0000-4000-8000-{seed:08x}000{i}"
-                ))),
+                has_config: true,
+                meta_part_uuid: make_guid(0xF0, i as u8, seed),
+                intent_part_uuid: Guid::ZERO,
             });
         }
         members.push(MemberMeta {
-            guid: p0_guid,
-            name: "p0".into(),
+            part_uuid: p0_guid,
             role: MemberRole::Parity,
             state: MemberState::Ok,
             usable_bytes: parity_len,
-            io_offset: 0,
-            slot: None,
+            slot: 0,
             parity_epoch: 0,
-            tail_geom: Some(p2_geom),
-            identity: Some(DataDiskIdentity::from_part_uuid(format!(
-                "00000000-0000-4000-8000-{seed:08x}00ff"
-            ))),
+            has_config: true,
+            meta_part_uuid: make_guid(0xF8, 0, seed),
+            intent_part_uuid: make_guid(0xE8, 0, seed),
         });
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: MetadataMode::Gpt,
-            parity_scheme: ParityScheme::Native,
+            config_placement: ConfigPlacement::All,
             array_guid,
             array_name: format!("canary-epoch-{seed:x}"),
             granule_size: GRANULE,
             region_size: REGION,
             members,
-            replacements: vec![],
             lineage: vec![],
         };
         meta.validate().unwrap();
 
-        let expected0 = IntentParams::new(array_guid.uuid16(), REGION, region_count).with_epoch(0);
-        for (i, dmeta) in data_metas.iter().enumerate() {
-            let dm = dmeta.clone();
-            let dguid = make_guid(0xD0, i as u8, seed);
+        let expected0 = IntentParams::new(array_guid.0, REGION, region_count).with_epoch(0);
+        {
+            let pi = p0_intent.clone();
             drive(ex, async move {
-                d2_geom
-                    .write_anchor(&dm, array_guid, dguid, MemberRole::Data)
-                    .await
-                    .unwrap();
+                IntentLog::create(pi, expected0).await.unwrap();
             });
         }
         {
-            let pm = p0_meta.clone();
-            drive(ex, async move {
-                p2_geom
-                    .write_anchor(&pm, array_guid, p0_guid, MemberRole::Parity)
-                    .await
-                    .unwrap();
-                let win = p2_geom.intent_window(pm).unwrap();
-                IntentLog::create(win, expected0).await.unwrap();
-            });
-        }
-        {
-            let mut pairs: Vec<(SimDev, MetaGeometry)> =
-                data_metas.iter().map(|d| (d.clone(), d2_geom)).collect();
-            pairs.push((p0_meta.clone(), p2_geom));
-            let h = host.clone();
-            let mirror = drive(ex, async move {
-                ConfigMirror::format(pairs, vec![h], meta).await
-            })
+            let mut replicas: Vec<(SimDev, ReplicaOrigin)> = data_metas
+                .iter()
+                .map(|d| (d.clone(), ReplicaOrigin::Disk))
+                .collect();
+            replicas.push((p0_meta.clone(), ReplicaOrigin::Disk));
+            replicas.push((host.clone(), ReplicaOrigin::Host));
+            let mirror = drive(
+                ex,
+                async move { ConfigMirror::format(replicas, meta).await },
+            )
             .unwrap();
             drop(mirror);
         }
@@ -229,8 +185,8 @@ impl CanaryRig {
 
         // Land initial healthy writes + clean shutdown so p0 has clean epoch-0 parity.
         let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, 1).unwrap();
-        let win = p2_geom.intent_window(p0_meta.clone()).unwrap();
-        let log0 = drive(ex, async move { IntentLog::open(win).await }).unwrap();
+        let pi = p0_intent.clone();
+        let log0 = drive(ex, async move { IntentLog::open(pi).await }).unwrap();
         let core = ArrayCore::new(
             layout,
             data_devs.clone(),
@@ -255,24 +211,24 @@ impl CanaryRig {
             data_lens,
             parity_len,
             region_count,
-            d2_geom,
-            p2_geom,
             data_devs,
             data_metas,
             p0_payload,
             p0_meta,
+            p0_intent,
             host,
             oracle,
         }
     }
 
-    fn all_meta_pairs(&self) -> Vec<(SimDev, MetaGeometry)> {
-        let mut out: Vec<(SimDev, MetaGeometry)> = self
+    fn all_meta_replicas(&self, host: &SimDev) -> Vec<(SimDev, ReplicaOrigin)> {
+        let mut out: Vec<(SimDev, ReplicaOrigin)> = self
             .data_metas
             .iter()
-            .map(|d| (d.clone(), self.d2_geom))
+            .map(|d| (d.clone(), ReplicaOrigin::Disk))
             .collect();
-        out.push((self.p0_meta.clone(), self.p2_geom));
+        out.push((self.p0_meta.clone(), ReplicaOrigin::Disk));
+        out.push((host.clone(), ReplicaOrigin::Host));
         out
     }
 
@@ -290,12 +246,12 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
     let mut rng: ChaCha8Rng = substream(seed, "rw-canary");
     let mut rig = CanaryRig::build(&mut ex, seed, &mut rng);
 
-    // 1. Detach p0; boot degraded R/W from SimHostStore and call production fence.
+    // 1. Detach p0; boot degraded R/W from host replica and call production fence.
     let mirror = {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::<SimDev, SimHostStore>::read_agree(vec![], vec![h], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
         })
         .unwrap()
     };
@@ -315,7 +271,7 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
     // 2. Land fresh distinct guest writes on d0 while p0 is detached.
     {
         let standin = SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin"));
-        let deg_core = ArrayCore::<SimDev, WindowedDev<SimDev>>::new_with_optional_intents(
+        let deg_core = ArrayCore::new_with_optional_intents(
             rig.layout(),
             rig.data_devs.clone(),
             vec![standin],
@@ -334,11 +290,10 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
 
     // 3. Replug stale p0 -> assemble config and check Layer-2 `matches_expected`.
     let (replug_mirror, _) = {
-        let pairs = rig.all_meta_pairs();
-        let h = rig.host.clone();
+        let reps = rig.all_meta_replicas(&rig.host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![h], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .unwrap()
     };
@@ -348,10 +303,10 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         .unwrap()
         .parity_epoch;
     let expected =
-        IntentParams::new(rig.array_guid.uuid16(), REGION, rig.region_count).with_epoch(cfg_epoch);
+        IntentParams::new(rig.array_guid.0, REGION, rig.region_count).with_epoch(cfg_epoch);
 
-    let win = rig.p2_geom.intent_window(rig.p0_meta.clone()).unwrap();
-    let stale_log = drive(&mut ex, async move { IntentLog::open(win).await }).unwrap();
+    let pi = rig.p0_intent.clone();
+    let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
     assert!(stale_log.was_clean_shutdown());
     assert!(stale_log.dirty_regions().is_empty());
 
@@ -362,10 +317,10 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         stale_log
     } else {
         drop(stale_log);
-        let win = rig.p2_geom.intent_window(rig.p0_meta.clone()).unwrap();
+        let pi = rig.p0_intent.clone();
         let rc = rig.region_count;
         drive(&mut ex, async move {
-            let l = IntentLog::create(win, expected).await.unwrap();
+            let l = IntentLog::create(pi, expected).await.unwrap();
             l.mark_dirty(0..rc).await.unwrap();
             l
         })
@@ -420,13 +375,13 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
         });
     }
 
-    // Foreign import into a new host store bumps parity_epoch 0 -> 1.
-    let new_host = SimHostStore::new(substream(seed, "new-host"));
+    // Foreign import into a new host replica bumps parity_epoch 0 -> 1.
+    let new_host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "new-host"));
     let (mirror, _) = {
-        let pairs = rig.all_meta_pairs();
+        let reps = rig.all_meta_replicas(&new_host);
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::assemble(pairs, vec![new_host], Some(&ag)).await
+            ConfigMirror::assemble(reps, Some(&ag)).await
         })
         .unwrap()
     };
@@ -445,19 +400,19 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
     drop(m_rc);
 
     let expected =
-        IntentParams::new(rig.array_guid.uuid16(), REGION, rig.region_count).with_epoch(cfg_epoch);
-    let win = rig.p2_geom.intent_window(rig.p0_meta.clone()).unwrap();
-    let stale_log = drive(&mut ex, async move { IntentLog::open(win).await }).unwrap();
+        IntentParams::new(rig.array_guid.0, REGION, rig.region_count).with_epoch(cfg_epoch);
+    let pi = rig.p0_intent.clone();
+    let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
     assert_eq!(stale_log.params().parity_epoch(), 0);
 
     let active_log = if stale_log.params().matches_expected(&expected) {
         stale_log
     } else {
         drop(stale_log);
-        let win = rig.p2_geom.intent_window(rig.p0_meta.clone()).unwrap();
+        let pi = rig.p0_intent.clone();
         let rc = rig.region_count;
         drive(&mut ex, async move {
-            let l = IntentLog::create(win, expected).await.unwrap();
+            let l = IntentLog::create(pi, expected).await.unwrap();
             l.mark_dirty(0..rc).await.unwrap();
             l
         })

@@ -72,6 +72,24 @@ impl<D: BlockDev> ManagedDisk<D> {
         }
     }
 
+    /// Construct an absent disk placeholder with no underlying device handle.
+    /// Starts in [`DiskHealth::Absent`] with `metrics.failed == 1` so recovery
+    /// reconstructs it instead of reading placeholder bytes, and subsequent
+    /// `Absent -> Failed` transitions do not double-count `failed`.
+    pub fn new_absent(id: DiskRef, len: u64, io_align: u32) -> Self {
+        Self {
+            id,
+            dev: RefCell::new(None),
+            len: Cell::new(len),
+            io_align: Cell::new(io_align),
+            health: Cell::new(DiskHealth::Absent),
+            metrics: Rc::new(Cell::new(DiskMetrics {
+                failed: 1,
+                ..DiskMetrics::default()
+            })),
+        }
+    }
+
     pub fn id(&self) -> DiskRef {
         self.id
     }
@@ -131,11 +149,6 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.metrics.get()
     }
 
-    /// Direct reference to the underlying `Cell<DiskMetrics>`.
-    pub fn metrics_cell(&self) -> &Cell<DiskMetrics> {
-        &self.metrics
-    }
-
     /// Clone of the shared `Rc<Cell<DiskMetrics>>` handle (used by
     /// `ParityDiskManager`'s `IntentMeteredDev`).
     pub fn shared_metrics(&self) -> Rc<Cell<DiskMetrics>> {
@@ -189,28 +202,36 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     /// Mark this disk Failed after a fatal device error. Idempotent: only
-    /// the first not-Failed -> Failed edge (from Healthy OR Rebuilding — a
-    /// spare can die mid-rebuild) logs and bumps the `failed` counter, so a
-    /// caller marking after an IO method already self-marked never
-    /// double-counts. Immediately releases the stored device handle.
+    /// the first live -> Failed edge (from Healthy OR Rebuilding — a spare
+    /// can die mid-rebuild) bumps the `failed` counter, so a caller marking
+    /// after an IO method already self-marked — or transitioning from
+    /// [`DiskHealth::Absent`] (already counted) — never double-counts.
+    /// Immediately releases the stored device handle.
     pub fn mark_failed(&self, err: &DevError) {
-        if self.health.get() != DiskHealth::Failed {
+        let prev = self.health.get();
+        if prev != DiskHealth::Failed {
             log::error!("disk {:?} failed: {err}", self.id);
             self.health.set(DiskHealth::Failed);
-            self.bump(|m| m.failed += 1);
+            if prev != DiskHealth::Absent {
+                self.bump(|m| m.failed += 1);
+            }
         }
         self.drop_dev();
     }
 
     /// Transition health to `DiskHealth::Failed` (logging and bumping `failed`
-    /// once if not already `Failed`) WITHOUT dropping `self.dev`. Strictly for
-    /// boot-time present-but-`Failed` data disks whose frozen bytes `recover()`
-    /// reads before calling `release_failed_devices()`.
+    /// once on a live -> `Failed` edge, never double-counting from `Absent`)
+    /// WITHOUT dropping `self.dev`. Strictly for boot-time present-but-`Failed`
+    /// data disks whose frozen bytes `recover()` reads before calling
+    /// `release_failed_devices()`.
     pub fn mark_failed_for_recovery(&self) {
-        if self.health.get() != DiskHealth::Failed {
+        let prev = self.health.get();
+        if prev != DiskHealth::Failed {
             log::error!("disk {:?} failed (retained handle for recovery)", self.id);
             self.health.set(DiskHealth::Failed);
-            self.bump(|m| m.failed += 1);
+            if prev != DiskHealth::Absent {
+                self.bump(|m| m.failed += 1);
+            }
         }
     }
 
@@ -237,17 +258,18 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.drop_dev();
     }
 
-    /// Record a device IO error (bumping this disk's read/write/intent error
-    /// counter, transient counter, `last_error`, and — if fatal — marking the
-    /// disk `Failed`).
-    pub fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
+    /// Record a device IO error (bumping this disk's read/write error counter,
+    /// transient counter, `last_error`, and — if fatal — marking the disk
+    /// `Failed`). Intent IO errors are recorded exclusively by
+    /// `IntentMeteredDev`.
+    fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
         let core_err = CoreDiskError::from_dev_error(op, offset, err);
         self.bump(|m| {
             match op {
                 IoOpKind::Read => m.read_errors += 1,
                 IoOpKind::Write | IoOpKind::Flush => m.write_errors += 1,
                 IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
-                    m.intent_errors += 1;
+                    unreachable!("intent IO errors are recorded by IntentMeteredDev");
                 }
             }
             if core_err.transient {

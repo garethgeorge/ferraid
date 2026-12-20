@@ -2,10 +2,9 @@
 
 pub mod array;
 pub mod async_mutex;
-pub mod bitset;
+pub(crate) mod bitset;
 pub mod blockdev;
 pub mod config_store;
-pub mod dev_adapters;
 pub mod disk;
 pub mod disk_ref;
 pub mod file_dev;
@@ -13,7 +12,9 @@ pub mod format;
 pub mod intent;
 pub mod layout;
 pub mod meta;
-pub mod meta_region;
-pub mod parity;
-pub mod range_lock;
-pub mod waiters;
+pub use ferraid_parity as parity;
+pub(crate) mod range_lock;
+pub mod rebuild_state;
+#[cfg(test)]
+pub(crate) mod test_support;
+mod waiters;

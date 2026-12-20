@@ -1,20 +1,22 @@
 //! Shared Linux block-device, sysfs, device-key, and `flock`/`O_EXCL` helpers.
 //!
 //! Consolidates `DeviceKey`, `major:minor` parsing, sysfs parent/partition/holder
-//! inspection, kernel partition table lookup (GPT + MBR), and locked
+//! inspection, kernel GPT partition table lookup, and locked
 //! backing-device opens across `disk/` and `ferraid-control`.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::file_dev::FileDev;
 
-use crate::disk::gpt::{read_gpt, read_mbr};
+use crate::disk::gpt::read_gpt;
 use crate::io::backing_geometry;
 
 /// Default device-scan directory: stable-by-id symlinks to every disk and
@@ -24,9 +26,314 @@ pub const DEFAULT_SCAN_DIR: &str = "/dev/disk/by-id";
 /// Default udev `/dev/disk/by-partuuid` symlink directory.
 pub const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
-/// Default udev `/dev/disk/by-parttypeuuid` symlink directory (used for fast-path
-/// `FERRAID_META_TYPE_GUID` Partition 2 discovery).
-pub const DEFAULT_PARTTYPEUUID_DIR: &str = "/dev/disk/by-parttypeuuid";
+/// Requested access mode for [`open_exclusive_backing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Opaque exclusive backing handle. Constructible ONLY via
+/// [`open_exclusive_backing`].
+///
+/// - On Linux block devices: `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant
+///   `flock(LOCK_EX | LOCK_NB)`.
+/// - On regular files: `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`
+///   (no `O_DIRECT`/`O_EXCL` so `tmpfs` tests and host `config.img` work).
+pub struct ExclusiveBacking {
+    file: File,
+    access: AccessMode,
+    is_block: bool,
+    is_partition: bool,
+    len_bytes: u64,
+    logical_bs: u32,
+    key: DeviceKey,
+    dev_num: (u32, u32),
+}
+
+impl ExclusiveBacking {
+    pub fn as_file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn access(&self) -> AccessMode {
+        self.access
+    }
+
+    pub fn is_block(&self) -> bool {
+        self.is_block
+    }
+
+    pub fn is_partition(&self) -> bool {
+        self.is_partition
+    }
+
+    pub fn len_bytes(&self) -> u64 {
+        self.len_bytes
+    }
+
+    pub fn logical_bs(&self) -> u32 {
+        self.logical_bs
+    }
+
+    pub fn key(&self) -> DeviceKey {
+        self.key
+    }
+
+    pub fn dev_num(&self) -> (u32, u32) {
+        self.dev_num
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
+    pub fn into_file_dev(self) -> Result<FileDev> {
+        let align = self.logical_bs.max(512);
+        FileDev::from_file_with_align(self.file, align)
+            .with_context(|| format!("wrap {} as FileDev (align={align})", self.key))
+    }
+
+    pub fn clone_file_dev(&self) -> Result<FileDev> {
+        let align = self.logical_bs.max(512);
+        let cloned = self
+            .file
+            .try_clone()
+            .with_context(|| format!("clone backing fd for {}", self.key))?;
+        FileDev::from_file_with_align(cloned, align)
+            .with_context(|| format!("wrap cloned {} as FileDev (align={align})", self.key))
+    }
+
+    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        read_aligned_at(&self.file, u64::from(self.logical_bs), offset, dst)
+    }
+}
+
+/// Opaque strictly lockless read-only inspection handle. Constructible ONLY
+/// via [`open_inspect_backing`].
+///
+/// - On Linux block devices: `O_RDONLY | O_CLOEXEC | O_DIRECT` (zero `flock`,
+///   zero `O_EXCL`).
+/// - On regular files: `O_RDONLY | O_CLOEXEC`.
+pub struct InspectBacking {
+    file: File,
+    is_block: bool,
+    is_partition: bool,
+    len_bytes: u64,
+    logical_bs: u32,
+    key: DeviceKey,
+    dev_num: (u32, u32),
+}
+
+impl InspectBacking {
+    pub fn as_file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn is_block(&self) -> bool {
+        self.is_block
+    }
+
+    pub fn is_partition(&self) -> bool {
+        self.is_partition
+    }
+
+    pub fn len_bytes(&self) -> u64 {
+        self.len_bytes
+    }
+
+    pub fn logical_bs(&self) -> u32 {
+        self.logical_bs
+    }
+
+    pub fn key(&self) -> DeviceKey {
+        self.key
+    }
+
+    pub fn dev_num(&self) -> (u32, u32) {
+        self.dev_num
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
+    pub fn into_file_dev(self) -> Result<FileDev> {
+        let align = self.logical_bs.max(512);
+        FileDev::from_file_with_align(self.file, align)
+            .with_context(|| format!("wrap {} as FileDev (align={align})", self.key))
+    }
+
+    pub fn clone_file_dev(&self) -> Result<FileDev> {
+        let align = self.logical_bs.max(512);
+        let cloned = self
+            .file
+            .try_clone()
+            .with_context(|| format!("clone inspect fd for {}", self.key))?;
+        FileDev::from_file_with_align(cloned, align)
+            .with_context(|| format!("wrap cloned {} as FileDev (align={align})", self.key))
+    }
+
+    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        read_aligned_at(&self.file, u64::from(self.logical_bs), offset, dst)
+    }
+}
+
+/// Read `dst.len()` bytes starting at arbitrary byte `offset` using an
+/// `O_DIRECT`-safe `AlignedBuf` aligned to `align.max(512)`.
+pub fn read_aligned_at(file: &File, align: u64, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let step = align.max(512);
+    if !step.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("read_aligned_at align {step} must be a power of two"),
+        ));
+    }
+    let aligned_start = offset & !(step - 1);
+    let end = offset
+        .checked_add(dst.len() as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read_aligned_at overflow"))?;
+    let aligned_end = end
+        .div_ceil(step)
+        .checked_mul(step)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read_aligned_at overflow"))?;
+    let read_len = usize::try_from(aligned_end - aligned_start)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read_aligned_at too large"))?;
+    let mut buf = AlignedBuf::new(read_len);
+    file.read_exact_at(buf.as_mut_slice(), aligned_start)?;
+    let head = (offset - aligned_start) as usize;
+    dst.copy_from_slice(&buf.as_slice()[head..head + dst.len()]);
+    Ok(())
+}
+
+/// Open `path` exclusively for member I/O, formatting, or preflight checks.
+///
+/// Block devices are opened with `O_CLOEXEC | O_DIRECT | O_EXCL` plus
+/// udev-tolerant `flock(LOCK_EX | LOCK_NB)`. Regular files are opened with
+/// `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`.
+pub fn open_exclusive_backing(path: &Path, access: AccessMode) -> Result<ExclusiveBacking> {
+    let pre_md = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let ft = pre_md.file_type();
+    let is_block = ft.is_block_device();
+    if !is_block && !ft.is_file() {
+        bail!(
+            "unsupported target type for {} (expected block device or regular file)",
+            path.display()
+        );
+    }
+
+    let flags = libc::O_CLOEXEC
+        | if is_block {
+            libc::O_DIRECT | libc::O_EXCL
+        } else {
+            0
+        };
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(access == AccessMode::ReadWrite)
+        .custom_flags(flags);
+    let file = opts.open(path).map_err(|e| {
+        if is_block && e.raw_os_error() == Some(libc::EBUSY) {
+            anyhow::anyhow!(
+                "block device {} is exclusively held by the kernel (O_EXCL EBUSY: active mount, swap, mdraid, or device-mapper)",
+                path.display()
+            )
+        } else {
+            let mode = match access {
+                AccessMode::ReadOnly => "read-only",
+                AccessMode::ReadWrite => "read-write",
+            };
+            anyhow::Error::from(e).context(format!("open {} {mode}", path.display()))
+        }
+    })?;
+
+    flock_exclusive_fd(&file, path)?;
+
+    let md = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported target type for {} (expected block device or regular file)",
+            path.display()
+        )
+    })?;
+    if actual_is_block != is_block {
+        bail!(
+            "device {} changed file type during open; aborting",
+            path.display()
+        );
+    }
+    let geo = backing_geometry(&file)?;
+    let logical_bs = 1u32 << geo.logical_bs_shift;
+    let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
+
+    Ok(ExclusiveBacking {
+        file,
+        access,
+        is_block: actual_is_block,
+        is_partition,
+        len_bytes: geo.size_bytes,
+        logical_bs,
+        key,
+        dev_num,
+    })
+}
+
+/// Open `path` strictly read-only and locklessly for discovery/inspection.
+///
+/// Block devices are opened with `O_RDONLY | O_CLOEXEC | O_DIRECT` (never
+/// `flock`, never `O_EXCL`). Regular files are opened with `O_RDONLY | O_CLOEXEC`.
+pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
+    let pre_md = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let ft = pre_md.file_type();
+    let is_block = ft.is_block_device();
+    if !is_block && !ft.is_file() {
+        bail!(
+            "unsupported target type for {} (expected block device or regular file)",
+            path.display()
+        );
+    }
+
+    let flags = libc::O_CLOEXEC | if is_block { libc::O_DIRECT } else { 0 };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .with_context(|| format!("open {} read-only for inspection", path.display()))?;
+
+    let md = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported target type for {} (expected block device or regular file)",
+            path.display()
+        )
+    })?;
+    if actual_is_block != is_block {
+        bail!(
+            "device {} changed file type during inspection open; aborting",
+            path.display()
+        );
+    }
+    let geo = backing_geometry(&file)?;
+    let logical_bs = 1u32 << geo.logical_bs_shift;
+    let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
+
+    Ok(InspectBacking {
+        file,
+        is_block: actual_is_block,
+        is_partition,
+        len_bytes: geo.size_bytes,
+        logical_bs,
+        key,
+        dev_num,
+    })
+}
 
 /// Canonical deduplication key for scanned block devices and regular test
 /// files: `(major, minor)` for block nodes, `(st_dev, st_ino)` for regular
@@ -195,75 +502,74 @@ pub fn read_sysfs_holders(major: u32, minor: u32) -> Vec<String> {
     read_sysfs_holders_in(Path::new("/sys"), major, minor)
 }
 
-/// Discover kernel child partition paths under `<sys_block_root>/<maj>:<min>/`
-/// for a whole block device.
-///
-/// When `<sys_dir>/partition` exists, `(major, minor)` is already a partition
-/// and returns an empty `Vec` so independent pools on sibling partitions do not
-/// block each other.
-pub fn enumerate_child_partitions_in(
-    sys_block_root: &Path,
-    dev_root: &Path,
-    major: u32,
-    minor: u32,
-) -> Vec<PathBuf> {
-    let sys_dir = sys_block_root.join(format!("{major}:{minor}"));
-    if sys_dir.join("partition").exists() {
-        return Vec::new();
-    }
-    let parent_name = sysfs_parent_name(&sys_dir);
-    let Ok(entries) = fs::read_dir(&sys_dir) else {
+/// Enumerate non-virtual, non-zero-sized whole block devices under `sys_block`,
+/// returning sorted `/dev/...` paths under `dev_root` deduplicated by
+/// [`DeviceKey`] (or canonical path when `stat` cannot classify a node).
+pub fn scan_whole_block_devices_in(sys_block: &Path, dev_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(sys_block) else {
         return Vec::new();
     };
+    let mut names: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut children = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+    let mut out = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+
+    for (entry_name, entry_path) in names {
+        if entry_name.starts_with("ram")
+            || entry_name.starts_with("zram")
+            || entry_name.starts_with("ublkb")
+            || entry_name.starts_with("fd")
+            || entry_name.starts_with("sr")
+        {
+            continue;
+        }
+        let Ok(size_str) = fs::read_to_string(entry_path.join("size")) else {
             continue;
         };
-        if !ft.is_dir() {
+        let Ok(sectors) = size_str.trim().parse::<u64>() else {
+            continue;
+        };
+        if sectors == 0 {
             continue;
         }
-        let child_dir = entry.path();
-        let child_entry_name = entry.file_name().to_string_lossy().into_owned();
-        let has_partition_attr = child_dir.join("partition").is_file();
-        let dev_attr = fs::read_to_string(child_dir.join("dev"))
+
+        let dev_name = read_sysfs_devname(&entry_path).unwrap_or(entry_name);
+        let dev_path = dev_root.join(dev_name);
+        if !dev_path.exists() {
+            continue;
+        }
+
+        let unique = match fs::metadata(&dev_path)
             .ok()
-            .and_then(|s| parse_sysfs_dev_num(&s));
-        let matches_parent_prefix = parent_name.as_deref().is_some_and(|p| {
-            let p_sys = p.replace('/', "!");
-            child_entry_name.starts_with(&p_sys) && child_entry_name.len() > p_sys.len()
-        });
-
-        if !(has_partition_attr || matches_parent_prefix && dev_attr.is_some()) {
-            continue;
-        }
-
-        let mut candidates = Vec::with_capacity(3);
-        if let Some(devname) = read_sysfs_devname(&child_dir) {
-            candidates.push(dev_root.join(devname));
-        }
-        candidates.push(dev_root.join(child_entry_name.replace('!', "/")));
-        if let Some((cmaj, cmin)) = dev_attr {
-            candidates.push(dev_root.join("block").join(format!("{cmaj}:{cmin}")));
-        }
-        if let Some(found) = candidates.into_iter().find(|p| fs::metadata(p).is_ok()) {
-            children.push(found);
+            .and_then(|md| device_key_for(&md))
+        {
+            Some((key, _, _)) => seen_keys.insert(key),
+            None => {
+                let canon = fs::canonicalize(&dev_path).unwrap_or_else(|_| dev_path.clone());
+                seen_paths.insert(canon)
+            }
+        };
+        if unique {
+            out.push(dev_path);
         }
     }
-    children.sort();
-    children.dedup();
-    children
+
+    out
 }
 
-/// Discover kernel child partition `/dev/...` paths for a whole block device.
-pub fn enumerate_child_partitions(major: u32, minor: u32) -> Vec<PathBuf> {
-    enumerate_child_partitions_in(Path::new("/sys/dev/block"), Path::new("/dev"), major, minor)
+/// Enumerate non-virtual, non-zero-sized whole block devices on the host
+/// (`/sys/block` -> `/dev/...`).
+pub fn scan_whole_block_devices() -> Vec<PathBuf> {
+    scan_whole_block_devices_in(Path::new("/sys/block"), Path::new("/dev"))
 }
 
 /// Best-effort lookup of `(part_uuid, gpt_type_guid, disk_guid)` for a
-/// Linux kernel block partition node by reading its parent whole disk's GPT
-/// (falling back to MBR when no GPT is present).
+/// Linux kernel block partition node by reading its parent whole disk's GPT.
 pub fn lookup_kernel_partition_table(
     maj: u32,
     min: u32,
@@ -278,22 +584,19 @@ pub fn lookup_kernel_partition_table(
         "/sys/dev/block/{}:{}",
         parent.0, parent.1
     )))?;
-    let parent_file = File::open(PathBuf::from("/dev").join(devname)).ok()?;
-    let pgeo = backing_geometry(&parent_file).ok()?;
-    let plbs = 1u64 << pgeo.logical_bs_shift;
-    if let Ok(Some(gpt)) = read_gpt(&parent_file, pgeo.size_bytes, plbs) {
-        let part = gpt.partition(part_num)?;
-        return Some((
-            part.part_uuid_str(),
-            Some(part.type_guid_str()),
-            gpt.disk_guid_str(),
-        ));
-    }
-    if let Ok(Some(mbr)) = read_mbr(&parent_file, pgeo.size_bytes, plbs) {
-        let _part = mbr.partition(part_num)?;
-        return Some((mbr.part_uuid_str(part_num), None, mbr.disk_guid_str()));
-    }
-    None
+    let parent_backing = open_inspect_backing(&PathBuf::from("/dev").join(devname)).ok()?;
+    let gpt = read_gpt(
+        parent_backing.as_file(),
+        parent_backing.len_bytes(),
+        u64::from(parent_backing.logical_bs()),
+    )
+    .ok()??;
+    let part = gpt.partition(part_num)?;
+    Some((
+        part.part_uuid_str(),
+        Some(part.type_guid_str()),
+        gpt.disk_guid_str(),
+    ))
 }
 
 /// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
@@ -318,7 +621,7 @@ pub fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
     {
         if err.kind() == io::ErrorKind::WouldBlock {
             bail!(
-                "device {} is locked by another running ferraid process",
+                "device {} is locked by another running ferraid process (flock contention)",
                 path.display()
             );
         }
@@ -327,83 +630,10 @@ pub fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open `path` read-write and acquire a non-blocking exclusive `flock` (plus
-/// kernel `O_EXCL` when `path` is a Linux block device so mounts/md/dm cannot
-/// race formatting).
-pub fn open_locked_rw(path: &Path) -> Result<File> {
-    let is_block = fs::metadata(path)
-        .map(|m| m.file_type().is_block_device())
-        .unwrap_or(false);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    if is_block {
-        opts.custom_flags(libc::O_EXCL);
-    }
-    let file = opts.open(path).map_err(|e| {
-        if is_block && e.raw_os_error() == Some(libc::EBUSY) {
-            anyhow::anyhow!(
-                "block device {} is exclusively held by the kernel (O_EXCL EBUSY)",
-                path.display()
-            )
-        } else {
-            anyhow::Error::from(e).context(format!("open {} read-write", path.display()))
-        }
-    })?;
-    flock_exclusive_fd(&file, path)?;
-    if is_block {
-        probe_child_partition_flocks(path)?;
-    }
-    Ok(file)
-}
-
-/// Open `path` strictly read-only and acquire a non-blocking exclusive `flock`
-/// (BSD `flock(LOCK_EX)` works on `O_RDONLY` fds on Linux without granting
-/// write access).
-pub fn open_locked_ro(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .with_context(|| format!("open {} read-only", path.display()))?;
-    flock_exclusive_fd(&file, path)?;
-    probe_child_partition_flocks(path)?;
-    Ok(file)
-}
-
-fn check_flocks_on_paths(paths: &[PathBuf]) -> Result<()> {
-    for child in paths {
-        let child_file = match OpenOptions::new().read(true).open(child) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("open child partition {} to probe flock", child.display())
-                });
-            }
-        };
-        flock_exclusive_fd(&child_file, child)?;
-    }
-    Ok(())
-}
-
-/// When `path` is a whole block device, verify none of its kernel child
-/// partitions currently hold an exclusive `flock` from another `ferraid`
-/// process (probing briefly with read-only handles and dropping immediately so
-/// later `BLKRRPART`/wipe operations are unblocked).
-pub fn probe_child_partition_flocks(path: &Path) -> Result<()> {
-    let Ok(md) = fs::metadata(path) else {
-        return Ok(());
-    };
-    if !md.file_type().is_block_device() {
-        return Ok(());
-    }
-    let (maj, min) = rdev_major_minor(md.rdev());
-    let children = enumerate_child_partitions(maj, min);
-    check_flocks_on_paths(&children)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_core::blockdev::BlockDev;
 
     #[test]
     fn parse_sysfs_dev_num_handles_valid_and_invalid_strings() {
@@ -417,22 +647,181 @@ mod tests {
     }
 
     #[test]
-    fn check_flocks_on_paths_detects_held_child_lock_and_skips_missing() {
+    fn open_exclusive_backing_rw_ro_flock_contention_and_clone_file_dev() {
         let dir = tempfile::tempdir().unwrap();
-        let p1 = dir.path().join("part1");
-        let p2 = dir.path().join("part2");
-        let missing = dir.path().join("gone");
-        fs::write(&p1, b"").unwrap();
-        fs::write(&p2, b"").unwrap();
+        let path = dir.path().join("member.img");
+        fs::File::create(&path).unwrap().set_len(16 * 1024).unwrap();
 
-        check_flocks_on_paths(&[missing.clone(), p1.clone(), p2.clone()]).unwrap();
+        let rw = open_exclusive_backing(&path, AccessMode::ReadWrite).unwrap();
+        assert_eq!(rw.access(), AccessMode::ReadWrite);
+        assert!(!rw.is_block());
+        assert!(!rw.is_partition());
+        assert_eq!(rw.len_bytes(), 16 * 1024);
+        assert_eq!(rw.logical_bs(), 512);
 
-        let held = open_locked_ro(&p2).unwrap();
-        let err = check_flocks_on_paths(&[missing, p1, p2]).unwrap_err();
+        // Second exclusive open (RW or RO) fails with "flock contention".
+        let err_rw = open_exclusive_backing(&path, AccessMode::ReadWrite)
+            .err()
+            .expect("expected flock contention");
         assert!(
-            format!("{err:#}").contains("locked by another running ferraid process"),
-            "unexpected error: {err:#}"
+            format!("{err_rw:#}").contains("flock contention"),
+            "unexpected error: {err_rw:#}"
         );
-        drop(held);
+        let err_ro = open_exclusive_backing(&path, AccessMode::ReadOnly)
+            .err()
+            .expect("expected flock contention");
+        assert!(
+            format!("{err_ro:#}").contains("flock contention"),
+            "unexpected error: {err_ro:#}"
+        );
+
+        let fdev = rw.clone_file_dev().unwrap();
+        assert_eq!(fdev.io_align(), 512);
+        assert_eq!(fdev.len_bytes(), 16 * 1024);
+        drop(fdev);
+        drop(rw);
+
+        // Reopen RO after release succeeds.
+        let ro = open_exclusive_backing(&path, AccessMode::ReadOnly).unwrap();
+        assert_eq!(ro.access(), AccessMode::ReadOnly);
+        let fdev = ro.into_file_dev().unwrap();
+        assert_eq!(fdev.len_bytes(), 16 * 1024);
+    }
+
+    #[test]
+    fn open_inspect_backing_succeeds_under_exclusive_lock_and_read_aligned_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inspect.img");
+        let len = 16 * 1024usize;
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(len as u64).unwrap();
+        let pattern: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+            .collect();
+        f.write_all_at(&pattern, 0).unwrap();
+        drop(f);
+
+        let _excl = open_exclusive_backing(&path, AccessMode::ReadWrite).unwrap();
+        let insp = open_inspect_backing(&path).unwrap();
+        assert!(!insp.is_block());
+        assert_eq!(insp.len_bytes(), len as u64);
+
+        // Empty read is a no-op.
+        insp.read_aligned_at(123, &mut []).unwrap();
+
+        // Unaligned offset & length crossing a 4096-byte page boundary (both 512 and 4096 align).
+        let off = 4096 - 137;
+        let mut dst = vec![0u8; 500];
+        read_aligned_at(insp.as_file(), 4096, off as u64, &mut dst).unwrap();
+        assert_eq!(&dst[..], &pattern[off..off + 500]);
+
+        insp.read_aligned_at(513, &mut dst).unwrap();
+        assert_eq!(&dst[..], &pattern[513..513 + 500]);
+    }
+
+    #[test]
+    fn scan_whole_block_devices_in_filters_virtual_and_zero_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys_block = dir.path().join("sys/block");
+        let dev_root = dir.path().join("dev");
+        fs::create_dir_all(&sys_block).unwrap();
+        fs::create_dir_all(&dev_root).unwrap();
+
+        let add = |name: &str, sectors: u64, devname: Option<&str>| {
+            let entry = sys_block.join(name);
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("size"), format!("{sectors}\n")).unwrap();
+            if let Some(dn) = devname {
+                fs::write(entry.join("uevent"), format!("DEVNAME={dn}\n")).unwrap();
+                fs::write(dev_root.join(dn), b"").unwrap();
+            } else {
+                fs::write(dev_root.join(name), b"").unwrap();
+            }
+        };
+
+        // Filtered out by prefix or zero size.
+        add("ram0", 1024, None);
+        add("zram0", 1024, None);
+        add("ublkb0", 1024, None);
+        add("fd0", 1024, None);
+        add("sr0", 1024, None);
+        add("loop0", 0, None);
+
+        // Kept.
+        add("sda", 2048, None);
+        add("nvme0n1", 4096, None);
+        add("loop1", 2048, None);
+        add("dm-0", 4096, Some("dm-0"));
+
+        // Missing /dev node skipped.
+        let ghost = sys_block.join("sdb");
+        fs::create_dir_all(&ghost).unwrap();
+        fs::write(ghost.join("size"), "2048\n").unwrap();
+
+        let found = scan_whole_block_devices_in(&sys_block, &dev_root);
+        let expected = vec![
+            dev_root.join("dm-0"),
+            dev_root.join("loop1"),
+            dev_root.join("nvme0n1"),
+            dev_root.join("sda"),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn no_unwrapped_file_dev_opens_in_production() {
+        fn visit(dir: &Path, hits: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, hits);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let file_name = path.file_name().and_then(|n| n.to_str());
+                if matches!(file_name, Some("tests.rs" | "test_support.rs")) {
+                    continue;
+                }
+                if file_name == Some("device.rs")
+                    && path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some("disk")
+                {
+                    continue;
+                }
+                let Ok(src) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                for (lineno, line) in prod.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    if trimmed.contains("FileDev::open(")
+                        || trimmed.contains("FileDev::open_locked(")
+                    {
+                        hits.push(format!("{}:{}: {trimmed}", path.display(), lineno + 1));
+                    }
+                }
+            }
+        }
+
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut hits = Vec::new();
+        visit(&crates_dir.join("ferraid-datapath/src"), &mut hits);
+        visit(&crates_dir.join("ferraid-control/src"), &mut hits);
+        assert!(
+            hits.is_empty(),
+            "found unwrapped FileDev::open / FileDev::open_locked in production code:\n{}",
+            hits.join("\n")
+        );
     }
 }

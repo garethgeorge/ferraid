@@ -21,17 +21,17 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta::{Guid, MemberRole, ReplacementMeta};
+use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_sim::exec::yield_now;
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
 use ferraid_sim::testkit::{
-    RigParams, SimRig, Wdev, check_parity, create_intent, drive, open_or_recreate_intent,
-    parity_dev_len, parity_member, pcover, power_cut_all, verify_all,
+    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, open_or_recreate_intent,
+    parity_dev_len, pcover, power_cut_all, verify_all,
 };
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -49,7 +49,7 @@ fn make_buf(len: usize, rng: &mut ChaCha8Rng) -> AlignedBuf {
     b
 }
 
-fn health_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) -> DiskHealth {
+fn health_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskHealth {
     core.health()
         .into_iter()
         .find(|&(d, _)| d == disk)
@@ -57,7 +57,7 @@ fn health_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) -
         .1
 }
 
-fn metrics_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) -> DiskMetrics {
+fn metrics_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskMetrics {
     core.disk_metrics()
         .into_iter()
         .find(|&(d, _)| d == disk)
@@ -67,7 +67,7 @@ fn metrics_for<D: BlockDev, M: BlockDev>(core: &ArrayCore<D, M>, disk: DiskRef) 
 
 fn populate_and_settle(
     ex: &mut SimExecutor,
-    core: &Rc<ArrayCore<Wdev>>,
+    core: &Rc<ArrayCore<SimDev>>,
     data_lens: &[u64],
     granule: u64,
     rng: &mut ChaCha8Rng,
@@ -461,7 +461,7 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
 /// (verifying zero `RangeLockTable` stripe-lock leaks), then settle!
 fn assert_overlapping_writers_free_at_granule(
     ex: &mut SimExecutor,
-    core: &Rc<ArrayCore<Wdev>>,
+    core: &Rc<ArrayCore<SimDev>>,
     shadow: &mut [Vec<u8>],
     cancelled_cursor: u64,
     exclude_vdev: Option<usize>,
@@ -724,18 +724,20 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         match target {
             DiskRef::Data(i) => {
                 let sp = SimDev::new(data_lens[i as usize], substream(seed, "crb-d1-tmp"));
-                let win = WindowedDev::new(sp, 0, data_lens[i as usize]).unwrap();
-                rig.core.replace_disk(target, win, None).unwrap();
+                rig.core.replace_disk(target, sp, None).unwrap();
             }
             DiskRef::Parity(_) => {
                 let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "crb-p0-tmp"));
-                let sp_cl = sp.clone();
+                let sp_int = SimDev::new(
+                    intent_dev_len(pc, REGION),
+                    substream(seed, "crb-p0-tmp-int"),
+                );
+                let sp_cl = sp_int.clone();
                 let ilog = drive(&mut ex, async move {
                     create_intent(&sp_cl, REGION, pc, UUID, true).await
                 })
                 .unwrap();
-                let pmem = parity_member(&sp, REGION).unwrap();
-                rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+                rig.core.replace_disk(target, sp, Some(ilog)).unwrap();
             }
         }
         assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
@@ -811,20 +813,25 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         match target {
             DiskRef::Data(i) => {
                 let sp = SimDev::new(data_lens[i as usize], substream(seed, "crb-d1-final"));
-                let win = WindowedDev::new(sp.clone(), 0, data_lens[i as usize]).unwrap();
-                rig.core.replace_disk(target, win, None).unwrap();
+                rig.core.replace_disk(target, sp.clone(), None).unwrap();
                 rig.data[i as usize] = sp;
             }
             DiskRef::Parity(j) => {
                 let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "crb-p0-final"));
-                let sp_cl = sp.clone();
+                let sp_int = SimDev::new(
+                    intent_dev_len(pc, REGION),
+                    substream(seed, "crb-p0-final-int"),
+                );
+                let sp_cl = sp_int.clone();
                 let ilog = drive(&mut ex, async move {
                     create_intent(&sp_cl, REGION, pc, UUID, true).await
                 })
                 .unwrap();
-                let pmem = parity_member(&sp, REGION).unwrap();
-                rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+                rig.core
+                    .replace_disk(target, sp.clone(), Some(ilog))
+                    .unwrap();
                 rig.parity[j as usize] = sp;
+                rig.intents[j as usize] = sp_int;
             }
         }
         {
@@ -867,34 +874,34 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "2crash-data");
 
-        let build_mixed =
-            |ex: &mut SimExecutor, data: Vec<SimDev>, parity: Vec<SimDev>, fresh: bool| -> SimRig {
-                let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
-                let mut intents = Vec::with_capacity(2);
-                for p in &parity {
-                    let p_cl = p.clone();
-                    let ilog = drive(ex, async move {
-                        if fresh {
-                            create_intent(&p_cl, REGION, pc, UUID, false).await
-                        } else {
-                            open_or_recreate_intent(&p_cl, REGION, pc, UUID).await
-                        }
-                    })
-                    .unwrap();
-                    intents.push(ilog);
-                }
-                let d_wins: Vec<Wdev> = data
-                    .iter()
-                    .zip(&data_lens)
-                    .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).unwrap())
-                    .collect();
-                let p_wins: Vec<Wdev> = parity
-                    .iter()
-                    .map(|p| parity_member(p, REGION).unwrap())
-                    .collect();
-                let core = ArrayCore::new(layout, d_wins, p_wins, intents).unwrap();
-                SimRig { core, data, parity }
-            };
+        let build_mixed = |ex: &mut SimExecutor,
+                           data: Vec<SimDev>,
+                           parity: Vec<SimDev>,
+                           intent_devs: Vec<SimDev>,
+                           fresh: bool|
+         -> SimRig {
+            let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
+            let mut intents = Vec::with_capacity(2);
+            for idev in &intent_devs {
+                let i_cl = idev.clone();
+                let ilog = drive(ex, async move {
+                    if fresh {
+                        create_intent(&i_cl, REGION, pc, UUID, false).await
+                    } else {
+                        open_or_recreate_intent(&i_cl, REGION, pc, UUID).await
+                    }
+                })
+                .unwrap();
+                intents.push(ilog);
+            }
+            let core = ArrayCore::new(layout, data.clone(), parity.clone(), intents).unwrap();
+            SimRig {
+                core,
+                data,
+                parity,
+                intents: intent_devs,
+            }
+        };
 
         let init_data: Vec<SimDev> = data_lens
             .iter()
@@ -908,7 +915,11 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 SimDev::with_atomic_unit(plen, parity_au[j], substream(seed, &format!("2cd-p{j}")))
             })
             .collect();
-        let mut rig = build_mixed(&mut ex, init_data, init_parity, true);
+        let ilen = ferraid_sim::testkit::intent_dev_len(pc, REGION);
+        let init_intents: Vec<SimDev> = (0..2usize)
+            .map(|j| SimDev::new(ilen, substream(seed, &format!("2cd-i{j}"))))
+            .collect();
+        let mut rig = build_mixed(&mut ex, init_data, init_parity, init_intents, true);
         let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, GRANULE, &mut rng);
 
         let target = DiskRef::Data(1);
@@ -922,8 +933,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
 
         let spare =
             SimDev::with_atomic_unit(data_lens[1], data_au[1], substream(seed, "2cd-spare"));
-        let win0 = WindowedDev::new(spare.clone(), 0, data_lens[1]).unwrap();
-        rig.core.replace_disk(target, win0, None).unwrap();
+        rig.core.replace_disk(target, spare.clone(), None).unwrap();
         rig.data[1] = spare.clone();
 
         // --- Leg 1: rebuild 0..ckpt1, live write on Data(0), flush spare, persist cursor_1 ---
@@ -948,16 +958,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
         assert_eq!(spare.volatile_sector_count(), 0);
-        let meta1 = ReplacementMeta {
-            old: Guid([0x11; 32]),
-            new: Guid([0x22; 32]),
-            role: MemberRole::Data,
+        let state1 = RebuildState {
+            array_guid: Guid(UUID),
+            member_role: MemberRole::Data,
+            clean_pause: false,
+            old_part_uuid: Guid([0x11; 16]),
+            new_part_uuid: Guid([0x22; 16]),
+            new_meta_part_uuid: Guid::ZERO,
+            new_intent_part_uuid: Guid::ZERO,
             cursor_granule: ckpt1,
+            parity_epoch: 0,
         };
+        let dec1 = RebuildState::decode_page(&state1.encode_page()).unwrap();
         let cursor_1: u64 =
-            serde_json::from_str::<ReplacementMeta>(&serde_json::to_string(&meta1).unwrap())
-                .unwrap()
-                .cursor_granule;
+            match compute_resume_plan(&dec1, MemberRole::Data, true, 0, None, REGION / GRANULE) {
+                RebuildResumeDecision::ResumeAt(c) => c,
+                other => panic!("expected ResumeAt({ckpt1}), got {other:?}"),
+            };
         assert_eq!(cursor_1, ckpt1);
 
         // Advance 2 unflushed granules past cursor_1, then POWER CUT #1!
@@ -967,13 +984,19 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             assert_eq!(extra.progress.cursor, ckpt1 + 2);
             assert!(!extra.progress.done);
         }
-        for d in rig.data.iter().chain(&rig.parity) {
+        for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
             d.power_cut();
         }
         spare.power_cut_deterministic(|_| false);
 
         // Reopen #1 + mark_absent + recover + OOB check + resume at cursor_1!
-        rig = build_mixed(&mut ex, rig.data.clone(), rig.parity.clone(), false);
+        rig = build_mixed(
+            &mut ex,
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            false,
+        );
         rig.core.mark_absent(target);
         {
             let c = rig.core.clone();
@@ -981,17 +1004,15 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             assert_eq!(rec.unrecoverable_granules, 0);
         }
         {
-            let bad = WindowedDev::new(spare.clone(), 0, data_lens[1]).unwrap();
             let err = rig
                 .core
-                .replace_disk_at_cursor(target, bad, None, total + 1)
+                .replace_disk_at_cursor(target, spare.clone(), None, total + 1)
                 .unwrap_err();
             assert!(matches!(err, ArrayError::Geometry(_)));
             assert_eq!(health_for(&rig.core, target), DiskHealth::Absent);
         }
-        let win1 = WindowedDev::new(spare.clone(), 0, data_lens[1]).unwrap();
         rig.core
-            .replace_disk_at_cursor(target, win1, None, cursor_1)
+            .replace_disk_at_cursor(target, spare.clone(), None, cursor_1)
             .unwrap();
         assert_eq!(rig.core.rebuild_report().unwrap().progress.cursor, cursor_1);
 
@@ -1021,14 +1042,16 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
         assert_eq!(spare.volatile_sector_count(), 0);
-        let meta2 = ReplacementMeta {
+        let state2 = RebuildState {
             cursor_granule: ckpt2,
-            ..meta1
+            ..state1
         };
+        let dec2 = RebuildState::decode_page(&state2.encode_page()).unwrap();
         let cursor_2: u64 =
-            serde_json::from_str::<ReplacementMeta>(&serde_json::to_string(&meta2).unwrap())
-                .unwrap()
-                .cursor_granule;
+            match compute_resume_plan(&dec2, MemberRole::Data, true, 0, None, REGION / GRANULE) {
+                RebuildResumeDecision::ResumeAt(c) => c,
+                other => panic!("expected ResumeAt({ckpt2}), got {other:?}"),
+            };
         assert_eq!(cursor_2, ckpt2);
 
         // Advance 1 unflushed granule past cursor_2, then POWER CUT #2 (reordered)!
@@ -1038,21 +1061,26 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             assert_eq!(extra.progress.cursor, ckpt2 + 1);
             assert!(!extra.progress.done);
         }
-        for d in rig.data.iter().chain(&rig.parity) {
+        for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
             d.power_cut_reordered(&mut rng);
         }
 
         // Reopen #2 + mark_absent + recover + resume at cursor_2!
-        rig = build_mixed(&mut ex, rig.data.clone(), rig.parity.clone(), false);
+        rig = build_mixed(
+            &mut ex,
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+            false,
+        );
         rig.core.mark_absent(target);
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
             assert_eq!(rec.unrecoverable_granules, 0);
         }
-        let win2 = WindowedDev::new(spare.clone(), 0, data_lens[1]).unwrap();
         rig.core
-            .replace_disk_at_cursor(target, win2, None, cursor_2)
+            .replace_disk_at_cursor(target, spare.clone(), None, cursor_2)
             .unwrap();
         assert_eq!(rig.core.rebuild_report().unwrap().progress.cursor, cursor_2);
 
@@ -1158,41 +1186,47 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             parity_dev_len(pc, REGION),
             substream(seed, &format!("2cp-spare-p{n_parity}")),
         );
+        let spare_int = SimDev::new(
+            intent_dev_len(pc, REGION),
+            substream(seed, &format!("2cp-spare-int-p{n_parity}")),
+        );
         {
-            let sp = spare_p.clone();
+            let sp = spare_int.clone();
             let ilog = drive(&mut ex, async move {
                 create_intent(&sp, REGION, pc, UUID, true).await
             })
             .unwrap();
-            let pmem = parity_member(&spare_p, REGION).unwrap();
-            rig.core.replace_disk(target, pmem, Some(ilog)).unwrap();
+            rig.core
+                .replace_disk(target, spare_p.clone(), Some(ilog))
+                .unwrap();
         }
         rig.parity[0] = spare_p.clone();
+        rig.intents[0] = spare_int.clone();
 
-        let reopen_degraded_p0 = |ex: &mut SimExecutor, data: Vec<SimDev>, parity: Vec<SimDev>| {
+        let reopen_degraded_p0 = |ex: &mut SimExecutor,
+                                  data: Vec<SimDev>,
+                                  parity: Vec<SimDev>,
+                                  intent_devs: Vec<SimDev>| {
             let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
-            let mut intents: Vec<Option<IntentLog<Wdev>>> = Vec::with_capacity(n_parity as usize);
+            let mut intents: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity as usize);
             intents.push(None);
-            for p in &parity[1..] {
-                let p_cl = p.clone();
+            for idev in &intent_devs[1..] {
+                let i_cl = idev.clone();
                 let ilog = drive(ex, async move {
-                    open_or_recreate_intent(&p_cl, REGION, pc, UUID).await
+                    open_or_recreate_intent(&i_cl, REGION, pc, UUID).await
                 })
                 .unwrap();
                 intents.push(Some(ilog));
             }
-            let d_wins: Vec<Wdev> = data
-                .iter()
-                .zip(&data_lens)
-                .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).unwrap())
-                .collect();
-            let p_wins: Vec<Wdev> = parity
-                .iter()
-                .map(|p| parity_member(p, REGION).unwrap())
-                .collect();
             let core =
-                ArrayCore::new_with_optional_intents(layout, d_wins, p_wins, intents).unwrap();
-            SimRig { core, data, parity }
+                ArrayCore::new_with_optional_intents(layout, data.clone(), parity.clone(), intents)
+                    .unwrap();
+            SimRig {
+                core,
+                data,
+                parity,
+                intents: intent_devs,
+            }
         };
 
         // --- Leg 1: rebuild 0..ckpt1, live flushed write, flush spare, unflushed step, Power Cut #1 ---
@@ -1224,7 +1258,12 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         power_cut_all(&rig);
 
         // Reopen #1 degraded + recover + resume at ckpt1!
-        rig = reopen_degraded_p0(&mut ex, rig.data.clone(), rig.parity.clone());
+        rig = reopen_degraded_p0(
+            &mut ex,
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+        );
         assert_eq!(health_for(&rig.core, target), DiskHealth::Failed);
         {
             let c = rig.core.clone();
@@ -1232,14 +1271,13 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             assert_eq!(rec.unrecoverable_granules, 0);
         }
         {
-            let sp = spare_p.clone();
+            let sp = spare_int.clone();
             let ilog = drive(&mut ex, async move {
                 create_intent(&sp, REGION, pc, UUID, true).await
             })
             .unwrap();
-            let pmem = parity_member(&spare_p, REGION).unwrap();
             rig.core
-                .replace_disk_at_cursor(target, pmem, Some(ilog), ckpt1)
+                .replace_disk_at_cursor(target, spare_p.clone(), Some(ilog), ckpt1)
                 .unwrap();
         }
 
@@ -1268,12 +1306,17 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             let c = rig.core.clone();
             let _ = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
         }
-        for d in rig.data.iter().chain(&rig.parity) {
+        for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
             d.power_cut_reordered(&mut rng);
         }
 
         // Reopen #2 degraded + recover + resume at ckpt2 to completion!
-        rig = reopen_degraded_p0(&mut ex, rig.data.clone(), rig.parity.clone());
+        rig = reopen_degraded_p0(
+            &mut ex,
+            rig.data.clone(),
+            rig.parity.clone(),
+            rig.intents.clone(),
+        );
         assert_eq!(health_for(&rig.core, target), DiskHealth::Failed);
         {
             let c = rig.core.clone();
@@ -1281,14 +1324,13 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             assert_eq!(rec.unrecoverable_granules, 0);
         }
         {
-            let sp = spare_p.clone();
+            let sp = spare_int.clone();
             let ilog = drive(&mut ex, async move {
                 create_intent(&sp, REGION, pc, UUID, true).await
             })
             .unwrap();
-            let pmem = parity_member(&spare_p, REGION).unwrap();
             rig.core
-                .replace_disk_at_cursor(target, pmem, Some(ilog), ckpt2)
+                .replace_disk_at_cursor(target, spare_p.clone(), Some(ilog), ckpt2)
                 .unwrap();
         }
         let writes_before = metrics_for(&rig.core, target).dev_writes;

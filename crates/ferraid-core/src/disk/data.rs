@@ -16,20 +16,33 @@ use std::ops::Deref;
 use crate::blockdev::BlockDev;
 use crate::disk::ManagedDisk;
 use crate::disk_ref::DiskRef;
+use crate::parity::DataSlot;
 
 pub struct DataDiskManager<D: BlockDev> {
     disk: ManagedDisk<D>,
+    slot: DataSlot,
 }
 
 impl<D: BlockDev> DataDiskManager<D> {
-    pub fn new(id: DiskRef, dev: D) -> Self {
+    pub fn with_slot(id: DiskRef, slot: DataSlot, dev: D) -> Self {
         Self {
             disk: ManagedDisk::new(id, dev),
+            slot,
         }
     }
 
-    pub fn disk(&self) -> &ManagedDisk<D> {
-        &self.disk
+    /// Construct an absent data slot with no backing device handle. Starts in
+    /// [`DiskHealth::Absent`](crate::array::DiskHealth::Absent) with
+    /// `failed == 1` so recovery reconstructs it from survivors.
+    pub fn new_absent(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
+        Self {
+            disk: ManagedDisk::new_absent(id, len, io_align),
+            slot,
+        }
+    }
+
+    pub fn slot(&self) -> DataSlot {
+        self.slot
     }
 
     /// Guest writes are accepted only while healthy — a Failed or Rebuilding

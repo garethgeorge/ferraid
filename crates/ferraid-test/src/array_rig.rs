@@ -16,26 +16,26 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ferraid_control::admin::pool_create::{self, CreateOptions, DataInitMode};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
-use ferraid_core::meta::{Guid, MetadataMode};
-use ferraid_core::meta_region::{MEMBER_META_TAIL_BYTES, MetaGeometry, MetaParams};
+use ferraid_core::meta::{ConfigPlacement, Guid};
 use ferraid_datapath::coordinator::StartOptions;
+use ferraid_datapath::disk::gpt::DEFAULT_META_PARTITION_BYTES;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 
 /// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB; 64 MiB keeps
 /// rig arrays small while still exercising multi-region intent tracking.
 pub const RIG_REGION_SIZE: u64 = 64 << 20;
 
-/// Start offset of GPT Partition 1 (payload) on symmetric `MetadataMode::Gpt`
+/// Start offset of GPT Partition 1 (payload) on `ConfigPlacement::All`
 /// member disks formatted by [`ArrayRig`] (1 MiB alignment).
 pub const GPT_PAYLOAD_OFFSET: u64 = 1 << 20;
 
-/// Symmetric GPT overhead per member disk in `MetadataMode::Gpt`:
-/// 1 MiB primary GPT head alignment + 16 MiB Partition 2 (`FERRAID_META_TYPE_GUID`)
-/// + 1 MiB backup GPT tail alignment = 18 MiB.
-pub const GPT_OVERHEAD_BYTES: u64 = (2 << 20) + MEMBER_META_TAIL_BYTES;
+/// Symmetric GPT overhead per member disk in `ConfigPlacement::All`:
+/// 1 MiB primary GPT head alignment + 1 MiB Partition 2 (`FERRAID_META_TYPE_GUID`)
+/// + 1 MiB backup GPT tail alignment = 3 MiB.
+pub const GPT_OVERHEAD_BYTES: u64 = (2 << 20) + DEFAULT_META_PARTITION_BYTES;
 
 /// Backing-file length for a desired USABLE (Partition 1 / vdev-visible) size
-/// under symmetric `MetadataMode::Gpt`: `align_up(usable, 1 MiB) + 18 MiB`.
+/// under symmetric `ConfigPlacement::All`: `align_up(usable, 1 MiB) + 3 MiB`.
 /// Equal-sized data and parity disks get identical Partition 1 and Partition 2
 /// bounds.
 pub fn data_backing_len(usable: u64) -> u64 {
@@ -43,18 +43,9 @@ pub fn data_backing_len(usable: u64) -> u64 {
 }
 
 /// Parity backing-file length for a given parity cover under symmetric
-/// `MetadataMode::Gpt`: identical to [`data_backing_len`] after verifying
-/// Partition 2 (`MEMBER_META_TAIL_BYTES`) fits the intent window for
-/// `(pcover, region_size)`.
-pub fn parity_backing_len(pcover: u64, region_size: u64) -> u64 {
+/// `ConfigPlacement::All`: identical to [`data_backing_len`].
+pub fn parity_backing_len(pcover: u64, _region_size: u64) -> u64 {
     let aligned_cover = align_up(pcover.max(1 << 20), 1 << 20);
-    MetaGeometry::for_parity(
-        MEMBER_META_TAIL_BYTES,
-        aligned_cover,
-        region_size,
-        MetaParams::default(),
-    )
-    .expect("16 MiB Partition 2 fits rig parity intent log");
     aligned_cover + GPT_OVERHEAD_BYTES
 }
 
@@ -80,16 +71,14 @@ pub struct ArrayRig {
     pub run_dir: PathBuf,
     /// Admin control socket path (`<run_dir>/pools/<guid>/admin.sock`) for child-daemon runs.
     pub socket: PathBuf,
-    /// Monitor socket path (`<run_dir>/pools/<guid>/mon.sock`) for child-daemon runs.
-    pub mon_socket: PathBuf,
 }
 
 impl ArrayRig {
-    /// Build and format a symmetric `MetadataMode::Gpt` array whose data vdevs
+    /// Build and format a symmetric `ConfigPlacement::All` array whose data vdevs
     /// expose the given USABLE byte sizes, with `parity_count` parity disks.
-    /// Every member disk gets Partition 1 (payload) + 16 MiB Partition 2
-    /// (Anchor v2 + 2PC ConfigMirror, plus IntentLog on parity), paired with
-    /// an isolated per-rig `host_config_dir` under `<scratch>/pools`.
+    /// Every member disk gets Partition 1 (payload) + 1 MiB Partition 2
+    /// (2PC `ConfigPage`), paired with an isolated per-rig `host_config_dir`
+    /// (`config.img` + `intent_p*.img`) under `<scratch>/pools`.
     pub fn create(data_sizes: &[u64], parity_count: usize) -> Result<Self> {
         anyhow::ensure!(!data_sizes.is_empty(), "rig needs at least one data disk");
         anyhow::ensure!(parity_count >= 1, "rig needs at least one parity disk");
@@ -105,7 +94,7 @@ impl ArrayRig {
         std::fs::create_dir_all(&host_config_dir)
             .context("create per-rig host_config_dir under scratch dir")?;
 
-        // Data backing files: usable Partition 1 + 18 MiB GPT overhead.
+        // Data backing files: usable Partition 1 + 3 MiB GPT overhead.
         let mut data_paths = Vec::with_capacity(data_sizes.len());
         for (i, &size) in data_sizes.iter().enumerate() {
             let p = dir.path().join(format!("data{i}.img"));
@@ -114,7 +103,7 @@ impl ArrayRig {
             data_paths.push(p);
         }
 
-        // Parity backing files: cover the largest data Partition 1 + 18 MiB GPT overhead.
+        // Parity backing files: cover the largest data Partition 1 + 3 MiB GPT overhead.
         let max_data = data_sizes.iter().copied().max().unwrap_or(0);
         let pcover = max_data
             .div_ceil(DEFAULT_GRANULE_SIZE)
@@ -136,13 +125,13 @@ impl ArrayRig {
             DEFAULT_GRANULE_SIZE,
             RIG_REGION_SIZE,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(host_config_dir.clone()),
+                host_config_dirs: vec![host_config_dir.clone()],
                 ..Default::default()
             },
         )
-        .context("format_pool_with_options (symmetric Gpt)")?;
+        .context("format_pool_with_options (ConfigPlacement::All)")?;
 
         let run_dir_guard = tempfile::Builder::new()
             .prefix("fr-")
@@ -151,8 +140,6 @@ impl ArrayRig {
         let run_dir = run_dir_guard.path().to_path_buf();
         let socket =
             ferraid_datapath::disk::pool_lock::admin_sock_path(&run_dir, report.array_guid);
-        let mon_socket =
-            ferraid_datapath::disk::pool_lock::mon_sock_path(&run_dir, report.array_guid);
         Ok(Self {
             _dir: dir,
             _run_dir: run_dir_guard,
@@ -162,7 +149,6 @@ impl ArrayRig {
             parity_paths,
             run_dir,
             socket,
-            mon_socket,
         })
     }
 
@@ -199,13 +185,9 @@ impl ArrayRig {
     /// list (e.g. after swapping in a spare or omitting a failed disk) using
     /// this rig's isolated `host_config_dir`.
     pub fn start_with_devices(&self, devices: &[PathBuf]) -> Result<ArrayHandle> {
-        array_target::start_array_with_options(
-            devices,
-            StartOptions {
-                host_config_dir: Some(self.host_config_dir.clone()),
-                ..Default::default()
-            },
-        )
+        let mut opts = StartOptions::for_pool("rig");
+        opts.host_config_dirs = vec![self.host_config_dir.clone()];
+        array_target::start_array_with_options(devices, opts)
     }
 
     /// Standardized runtime directory (`--run-dir`) for child-daemon runs.
@@ -218,12 +200,6 @@ impl ArrayRig {
     /// does not serve RPC).
     pub fn control_socket(&self) -> &Path {
         &self.socket
-    }
-
-    /// The read-only monitor socket path (`<run_dir>/pools/<guid>/mon.sock`)
-    /// for child-daemon runs.
-    pub fn mon_socket(&self) -> &Path {
-        &self.mon_socket
     }
 
     /// The backing file behind data disk `i` (for eject / direct inspection).

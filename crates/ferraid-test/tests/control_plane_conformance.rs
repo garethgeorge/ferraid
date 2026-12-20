@@ -3,7 +3,7 @@
 //! Authorization (`admin.sock` + `mon.sock`), and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
-//! The 6 root VM conformance tests are `#[ignore]` and require Linux root +
+//! The 7 root VM conformance tests are `#[ignore]` and require Linux root +
 //! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance`):
 //!
 //! 1. [`conformance_flock_exclusivity`]
@@ -12,6 +12,7 @@
 //! 4. [`conformance_ublk_stale_recovery_fallback`]
 //! 5. [`conformance_two_socket_auth`]
 //! 6. [`conformance_systemd_unit`]
+//! 7. [`live_daemon_o_excl_blocks_child_partition_mount_and_post_stop_mount_sees_xfs_data`]
 //!
 //! Non-root unit tests exercise the binary locator, short `run_dir` `SUN_LEN`
 //! helpers, and two-socket permissions / `Observer` role enforcement directly
@@ -40,6 +41,7 @@ use ferraid_proto::rpc::{
 use ferraid_proto::status::{ArrayEvent, EventKind};
 use ferraid_test::array_rig::create_sized_file;
 use ferraid_test::fs::{self as test_fs, FsType};
+use ferraid_test::harness::{LoopDev, cleanup_quiesced_in_run_dir};
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Disk image size (MiB) large enough for `mkfs.xfs` (>= 300 MiB) plus GPT + metadata.
@@ -190,18 +192,6 @@ fn run_cmd_ok(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
-        for (dir, _) in entries {
-            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
-            }
-        }
-    }
-}
-
 struct ChildGuard {
     child: Option<Child>,
     label: String,
@@ -251,49 +241,6 @@ impl Drop for ChildGuard {
             let _ = c.kill();
             let _ = c.wait();
         }
-    }
-}
-
-struct LoopDev {
-    path: PathBuf,
-}
-
-impl LoopDev {
-    fn attach(backing: &Path, partscan: bool) -> Result<Self> {
-        let mut cmd = Command::new("losetup");
-        cmd.arg("--find").arg("--show");
-        if partscan {
-            cmd.arg("--partscan");
-        }
-        cmd.arg(backing);
-        let raw = run_cmd_ok(&mut cmd)?;
-        ensure!(!raw.is_empty(), "losetup returned empty path");
-        let _ = Command::new("udevadm").arg("settle").status();
-        Ok(Self {
-            path: PathBuf::from(raw),
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for LoopDev {
-    fn drop(&mut self) {
-        for _ in 0..10 {
-            let ok = Command::new("losetup")
-                .arg("-d")
-                .arg(&self.path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        log::error!("failed to detach loop device {}", self.path.display());
     }
 }
 
@@ -393,7 +340,7 @@ impl Doc2PoolFixture {
 
         // Ensure traversal permissions so unprivileged `nobody:ferraid-mon`
         // child processes can reach `run_dir/pools/*/mon.sock` and
-        // `var_dir/pools/*/config.json`. `PosixHostConfigStore` and
+        // `var_dir/pools/*/config.img`. `create_or_ensure_config_img` and
         // `ensure_pool_run_dir` create `pools/<guid>` as `0750 root:ferraid-mon`
         // while leaving the parent `pools` directory subject to umask, so create
         // and explicitly chmod both `pools` parent dirs to `0755`.
@@ -437,12 +384,6 @@ impl Doc2PoolFixture {
         }
         create_cmd.arg("--yes");
         run_cmd_ok(&mut create_cmd).context("ferraid pool create")?;
-        // Wait for udev to populate `/dev/disk/by-partuuid/*` and
-        // `by-parttypeuuid/*` after `pool create`'s `BLKRRPART` before `up` /
-        // `serve` scans without `--device`.
-        let _ = Command::new("udevadm")
-            .args(["settle", "--timeout=5"])
-            .status();
 
         Ok(Self {
             data_loops,
@@ -503,7 +444,7 @@ impl Doc2PoolFixture {
             fs::read_dir(&pools_dir).with_context(|| format!("read {}", pools_dir.display()))?
         {
             let de = entry?;
-            if de.path().is_dir() && de.path().join("config.json").is_file() {
+            if de.path().is_dir() && de.path().join("config.img").is_file() {
                 return Ok(de.file_name().to_string_lossy().into_owned());
             }
         }
@@ -699,7 +640,7 @@ fn doc2_short_run_dir_respects_sun_len_and_cleans_up_on_drop() {
 fn doc2_two_socket_permissions_and_observer_enforcement() {
     use ferraid_control::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
     use ferraid_core::array::{ArrayStats, OpUnit};
-    use ferraid_core::meta::{Guid, MetadataMode, ParityScheme};
+    use ferraid_core::meta::{ConfigPlacement, Guid};
     use ferraid_proto::status::{ArrayStatus, MetadataStatus};
 
     struct RoleCheckHandler;
@@ -721,7 +662,7 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                     uptime_ms: 1_000,
                     status: ArrayStatus {
                         array_name: "authpool".into(),
-                        array_guid: Guid([0x55; 32]),
+                        array_guid: Guid([0x55; 16]),
                         config_seqno: 1,
                         state: ferraid_proto::status::ArrayState::Healthy,
                         stats: ArrayStats::default(),
@@ -732,13 +673,13 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                         granule_size: 4096,
                         region_size: 65536,
                         parity_cover: 1 << 20,
-                        metadata_mode: MetadataMode::External,
-                        metadata: MetadataStatus::External {
-                            meta_dir: "/tmp/i".into(),
-                            config_copies: 1,
-                            backup_paths: Vec::new(),
+                        config_placement: ConfigPlacement::Host,
+                        metadata: MetadataStatus {
+                            config_placement: ConfigPlacement::Host,
+                            disk_copies: 0,
+                            host_config_paths: vec!["/var/lib/ferraid/pools/55/config.img".into()],
+                            intent_dir: Some("/tmp/i".into()),
                         },
-                        parity_scheme: ParityScheme::Native,
                         read_only: false,
                         intent_degraded: false,
                         intent_degraded_members: Vec::new(),
@@ -862,7 +803,7 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
 }
 
 // ============================================================================
-// Root VM Conformance Tests (6 `#[ignore]` tests)
+// Root VM Conformance Tests (7 `#[ignore]` tests)
 // ============================================================================
 
 /// Live pool rejects duplicate worker, offline disk action, and an alternate
@@ -941,7 +882,7 @@ fn conformance_flock_exclusivity() -> Result<()> {
     Ok(())
 }
 
-/// Mount XFS via `/dev/disk/by-ferraid/<pool>/d0` at a path containing spaces
+/// Mount XFS via `/dev/disk/by-ferraid/<pool>/data-0` at a path containing spaces
 /// plus a bind mount -> `ferraid down` exits `3` listing both mountpoints ->
 /// unmount -> `ferraid down` emits StopPhase events, exits `0`, and unlinks
 /// `admin.sock`/`mon.sock` strictly after teardown.
@@ -953,7 +894,7 @@ fn conformance_mount_aware_down() -> Result<()> {
     let mut worker = fx.spawn_foreground()?;
     fx.wait_ready(&guid, Duration::from_secs(30))?;
 
-    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/d0", fx.pool_name));
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
     ensure!(
         symlink_d0.exists(),
         "expected stable symlink {} to exist",
@@ -1054,7 +995,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     let initial_meta: RuntimeMeta = read_runtime_meta(&fx.pool_run_dir(&guid).join("meta.json"))?
         .ok_or_else(|| anyhow!("missing meta.json"))?;
 
-    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/d0", fx.pool_name));
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
     test_fs::mkfs(&symlink_d0, FsType::Xfs)?;
     let mnt = fx.dir().join("xfs_mnt");
     fs::create_dir_all(&mnt)?;
@@ -1360,7 +1301,7 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
         "expected 2 devices in refreshed ublk.json, got {}",
         tbl2.devices.len()
     );
-    verify_vdev_symlinks_rw(&fx.pool_name, &["d0", "d1"], 0x31)?;
+    verify_vdev_symlinks_rw(&fx.pool_name, &["data-0", "data-1"], 0x31)?;
     stop_pool_cleanly(&fx, &mut worker2)?;
     ensure!(
         !ublk_path.exists(),
@@ -1388,7 +1329,7 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
         st3.vdevs.len()
     );
     assert_config_mirror_degraded_event(&fx.admin_sock(&guid), &["corrupt ublk.json"])?;
-    verify_vdev_symlinks_rw(&fx.pool_name, &["d0", "d1"], 0x62)?;
+    verify_vdev_symlinks_rw(&fx.pool_name, &["data-0", "data-1"], 0x62)?;
     stop_pool_cleanly(&fx, &mut worker3)?;
     Ok(())
 }
@@ -1719,7 +1660,7 @@ fn conformance_systemd_unit() -> Result<()> {
         st1.status.last_job(OpKind::Recovery).is_some(),
         "READY=1 fired before dirty-region recovery completed"
     );
-    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/d0", fx.pool_name));
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
     ensure!(
         symlink_d0.exists(),
         "READY=1 fired before stable symlink {} existed",
@@ -1769,5 +1710,108 @@ fn conformance_systemd_unit() -> Result<()> {
     );
 
     run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
+    Ok(())
+}
+
+/// Poll for kernel partition node `<loop>p<n>` to appear after `--partscan` /
+/// `BLKRRPART`, without invoking `udevadm settle`.
+fn wait_loop_part(loop_path: &Path, part_num: u32) -> Result<PathBuf> {
+    let part = PathBuf::from(format!("{}p{part_num}", loop_path.display()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !part.exists() {
+        if Instant::now() >= deadline {
+            bail!(
+                "partition node {} did not appear for {}",
+                part.display(),
+                loop_path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(part)
+}
+
+/// While the daemon holds whole-disk members with `O_DIRECT | O_EXCL`, direct
+/// mounting of child partition `p1` must fail as busy; after a clean stop,
+/// immediately mounting `p1` (with no `drop_caches` or `blockdev --flushbufs`)
+/// must see the exact fsynced XFS data written through the ublk vdev.
+#[test]
+#[ignore]
+fn live_daemon_o_excl_blocks_child_partition_mount_and_post_stop_mount_sees_xfs_data() -> Result<()>
+{
+    let fx = Doc2PoolFixture::create("oexcltest", 2, 1, XFS_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+    let mut worker = fx.spawn_foreground()?;
+    fx.wait_ready(&guid, Duration::from_secs(30))?;
+
+    let symlink_data0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    ensure!(
+        symlink_data0.exists(),
+        "expected stable symlink {} to exist",
+        symlink_data0.display()
+    );
+
+    test_fs::mkfs(&symlink_data0, FsType::Xfs)?;
+
+    let mnt_vdev = fx.dir().join("vdev_xfs_mnt");
+    let mnt_direct = fx.dir().join("direct_p1_mnt");
+    fs::create_dir_all(&mnt_vdev)?;
+    fs::create_dir_all(&mnt_direct)?;
+
+    let payload_name = "o-excl-persistence.bin";
+    let payload: Vec<u8> = (0u32..(256 * 1024))
+        .map(|i| (i.wrapping_mul(31).wrapping_add(17) & 0xff) as u8)
+        .collect();
+
+    let vdev_guard = test_fs::mount(&symlink_data0, &mnt_vdev)?;
+    {
+        let mut f = fs::File::create(mnt_vdev.join(payload_name))
+            .context("create payload file on mounted ublk XFS vdev")?;
+        f.write_all(&payload)
+            .context("write payload file on mounted ublk XFS vdev")?;
+        f.sync_all()
+            .context("fsync payload file on mounted ublk XFS vdev")?;
+    }
+    vdev_guard.unmount()?;
+
+    // While the daemon is still running, mounting the kernel child partition
+    // directly MUST fail because the daemon holds the whole disk with O_EXCL.
+    let p1_dev = wait_loop_part(fx.data_loops[0].path(), 1)?;
+    let busy_mount = run_cmd(Command::new("mount").arg(&p1_dev).arg(&mnt_direct))?;
+    let stdout = String::from_utf8_lossy(&busy_mount.stdout);
+    let stderr = String::from_utf8_lossy(&busy_mount.stderr);
+    if busy_mount.status.success() {
+        let _ = Command::new("umount").arg(&mnt_direct).status();
+        bail!(
+            "direct mount of {} succeeded while daemon held whole disk {} with O_EXCL\nstdout: {stdout}\nstderr: {stderr}",
+            p1_dev.display(),
+            fx.data_loops[0].path().display(),
+        );
+    }
+    let stderr_lower = stderr.to_ascii_lowercase();
+    ensure!(
+        stderr_lower.contains("busy")
+            || stderr_lower.contains("already mounted")
+            || stderr_lower.contains("ebusy")
+            || stderr_lower.contains("can't open blockdev"),
+        "expected direct mount of {} to fail with busy/already-mounted/EBUSY/can't open blockdev, got status {:?}:\nstdout: {stdout}\nstderr: {stderr}",
+        p1_dev.display(),
+        busy_mount.status.code(),
+    );
+
+    stop_pool_cleanly(&fx, &mut worker)?;
+
+    // Immediately mount child partition p1 directly with no `drop_caches` or
+    // `blockdev --flushbufs`, proving O_DIRECT avoided stale page-cache data.
+    let direct_guard = test_fs::mount(&p1_dev, &mnt_direct)?;
+    let read_back = fs::read(mnt_direct.join(payload_name))
+        .context("read payload from directly mounted child partition after daemon stop")?;
+    ensure!(
+        read_back == payload,
+        "direct child-partition read-back mismatch ({} bytes vs {} bytes expected)",
+        read_back.len(),
+        payload.len(),
+    );
+    direct_guard.unmount()?;
     Ok(())
 }

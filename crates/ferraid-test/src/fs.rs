@@ -117,40 +117,9 @@ pub fn mount(device: &Path, mount_point: &Path) -> Result<MountGuard> {
 
 /// Mount a filesystem *image file* read-only via a loop device.
 ///
-/// This is the eject path: it proves a data backing file is a plain, mountable
-/// filesystem on its own after the array has stopped — nothing ferraid-specific
-/// on the disk. `norecovery` lets a cleanly-unmounted XFS mount read-only
-/// without touching its (already clean) log; `mount -o loop` auto-allocates and
-/// auto-detaches the loop device on unmount.
-pub fn mount_loop_ro(image: &Path, mount_point: &Path) -> Result<MountGuard> {
-    log::info!(
-        "Loop-mounting {} read-only at {}",
-        image.display(),
-        mount_point.display()
-    );
-
-    let output = Command::new("mount")
-        .arg("-o")
-        .arg("loop,ro,norecovery")
-        .arg(image)
-        .arg(mount_point)
-        .output()
-        .context("failed to run mount -o loop,ro")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("loop mount failed: {}", stderr);
-    }
-
-    Ok(MountGuard {
-        mount_point: mount_point.to_path_buf(),
-        unmounted: false,
-    })
-}
-
 /// Mount a byte slice `[offset .. offset + sizelimit)` of a partitioned disk
 /// image read-only via a loop device (e.g. GPT Partition 1 of an ejected
-/// `MetadataMode::Gpt` data disk).
+/// `ConfigPlacement::{All, Parity}` data disk).
 pub fn mount_loop_ro_slice(
     image: &Path,
     mount_point: &Path,

@@ -70,16 +70,6 @@ impl Default for PassthroughProvider {
     }
 }
 
-impl PassthroughProvider {
-    /// Create a provider with a throwaway backing file of the given size.
-    pub fn new(size_mb: u64) -> Self {
-        Self {
-            size_mb,
-            ..Default::default()
-        }
-    }
-}
-
 impl DeviceProvider for PassthroughProvider {
     fn with_device(&self, f: DeviceFn) -> Result<()> {
         // Hold the scratch directory (if any) for the whole scope so its

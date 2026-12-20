@@ -1,0 +1,1504 @@
+//! Unified pool assembly for daemon boot ([`assemble_for_daemon`]) and offline
+//! administration ([`open_offline_pool`]).
+//!
+//! Uses a single non-generic `open_pool_locked` core over [`ExclusiveBacking`]
+//! (never `O_EXCL` double-opening). Daemon assembly upgrades the held
+//! `ExclusiveBacking` tokens directly to `UringDev` via
+//! [`UringDev::from_exclusive`] and transforms the assembled
+//! [`ConfigMirror<FileDev>`] via [`ConfigMirror::try_map_devs`].
+//!
+//! Absent members are represented cleanly as `MemberDisk::dev = None` (zero
+//! sparse stand-in files). Every host config directory is treated symmetrically
+//! (no primary/secondary `idx > 0` branching).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use anyhow::{Result, bail};
+use ferraid_core::array::IntentLocation;
+use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
+use ferraid_core::config_store::{AssembleReport, ConfigMirror, ReplicaOrigin};
+use ferraid_core::file_dev::FileDev;
+use ferraid_core::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState};
+
+use crate::disk::device::{
+    AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, ExclusiveBacking, device_key_for,
+    is_block_partition, lookup_kernel_partition_table, lookup_kernel_partition_table_by_path,
+    open_exclusive_backing, open_inspect_backing, resolve_parent_dev_num,
+};
+use crate::disk::gpt::{
+    FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID,
+};
+use crate::disk::host_config::{
+    CONFIG_IMG_FILENAME, create_or_ensure_config_img, effective_intent_dir,
+    resolve_host_config_dirs,
+};
+use crate::disk::identity_bind::{self, CandidateDevice, bind_array_members, guid_eq};
+use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlice};
+use crate::disk::select::{PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool};
+use crate::io::uring_dev::{UringDev, UringReactor};
+
+fn is_kernel_ebusy(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("exclusively held by the kernel (O_EXCL EBUSY")
+}
+
+fn is_lock_contention(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("locked by another running ferraid process")
+        || msg.contains("exclusively held by the kernel (O_EXCL EBUSY")
+}
+
+/// Execution mode for `open_pool_locked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Live coordinator boot: opens backing handles for `UringDev::from_exclusive`.
+    Daemon { read_only: bool },
+    /// Offline administration: keeps `FileDev` handles and rolls config forward
+    /// unless `OpenPoolOptions::read_only` is true.
+    Offline,
+}
+
+impl OpenMode {
+    fn read_only(self, opt_ro: bool) -> bool {
+        match self {
+            Self::Daemon { read_only } => read_only,
+            Self::Offline => opt_ro,
+        }
+    }
+
+    fn always_exclusive(self) -> bool {
+        matches!(self, Self::Daemon { .. })
+    }
+}
+
+/// Options governing [`assemble_for_daemon`] and [`open_offline_pool`].
+#[derive(Debug, Clone)]
+pub struct OpenPoolOptions {
+    /// Required non-empty pool name, full GUID, or unique `>= 4`-char hex prefix.
+    pub pool: String,
+    /// Permit degraded assembly when data or parity members are missing/failed.
+    pub allow_degraded: bool,
+    /// Strictly read-only: skips config creation and roll-forward writes.
+    pub read_only: bool,
+    /// Permit opening a `PoolLocality::Foreign` pool without prior import.
+    pub allow_foreign: bool,
+    /// Equal host config directories (defaults to `[default_host_pools_dir()]` when empty).
+    pub host_config_dirs: Vec<PathBuf>,
+    /// Override directory for daemon-owned parity intent logs and `rebuild.state`.
+    pub intent_log_dir: Option<PathBuf>,
+    /// Optional directory override for auto-scanning whole disks/images.
+    pub scan_dir: Option<PathBuf>,
+    /// When `true` and `devices` is empty, auto-scan `scan_dir` (or `/sys/block`).
+    pub auto_scan_when_empty: bool,
+    /// Reject on-disk config replicas belonging to any pool other than `pool`.
+    pub reject_other_disk_pools: bool,
+    /// Offline only: allow GPT Partition 2 replicas without a paired Partition 1 payload.
+    pub allow_missing_payloads: bool,
+    /// Offline only: tolerate identity binding errors (e.g. `disk rebind`).
+    pub allow_bind_errors: bool,
+}
+
+impl OpenPoolOptions {
+    /// Construct default options targeting required `pool`.
+    pub fn for_pool(pool: impl Into<String>) -> Self {
+        Self {
+            pool: pool.into(),
+            allow_degraded: false,
+            read_only: false,
+            allow_foreign: false,
+            host_config_dirs: Vec::new(),
+            intent_log_dir: None,
+            scan_dir: None,
+            auto_scan_when_empty: true,
+            reject_other_disk_pools: false,
+            allow_missing_payloads: false,
+            allow_bind_errors: false,
+        }
+    }
+}
+
+/// Identity tag for each replica inside `ConfigMirror`, aligned 1:1 with `mirror.replicas()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorReplicaTag {
+    /// On-disk GPT Partition 2 replica belonging to member `part_uuid`.
+    Disk(Guid),
+    /// Host `config.img` replica at `path`.
+    Host(PathBuf),
+}
+
+/// One assembled daemon member slot.
+pub struct MemberDisk<D> {
+    pub member: MemberMeta,
+    /// Open, already-sliced backing device covering `[0..payload_len)`, or `None`
+    /// when this member is absent (degraded boot / failed parity).
+    pub dev: Option<D>,
+    /// Byte offset inside the underlying backing file/device (`0` for kernel
+    /// partitions, `p1_start` for virtual GPT slices on `.img` files).
+    pub payload_offset: u64,
+    /// Logical payload length in bytes exposed to `ArrayCore`.
+    pub payload_len: u64,
+    /// Open, already-sliced Partition 2 config replica `[0..p2_len)` when present.
+    pub meta_dev: Option<D>,
+    /// Backing payload device path (empty when absent).
+    pub path: PathBuf,
+    /// Separate metadata partition path when Partition 2 is a distinct kernel node.
+    pub meta_path: Option<PathBuf>,
+    /// Dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition slice when resolved.
+    pub intent_part: Option<(D, IntentLocation)>,
+    /// True when this member was `MemberState::Ok` in config but absent on disk.
+    pub absent_ok: bool,
+}
+
+/// Unused disk/partition candidate available for resuming an interrupted `rebuild.state`.
+#[derive(Debug, Clone)]
+pub struct ResumeCandidate {
+    pub spare_path: PathBuf,
+    pub part_uuid: Option<Guid>,
+    pub meta_part_uuid: Option<Guid>,
+}
+
+/// Assembled live pool ready for coordinator boot (`assemble_for_daemon`).
+pub struct PoolAssembly<D: BlockDev> {
+    pub meta: ArrayMeta,
+    pub seqno: u64,
+    pub assemble_report: AssembleReport,
+    pub locality: PoolLocality,
+    pub data: Vec<MemberDisk<D>>,
+    pub parity: Vec<MemberDisk<D>>,
+    pub mirror: ConfigMirror<D>,
+    pub mirror_tags: Vec<MirrorReplicaTag>,
+    pub host_paths: Vec<PathBuf>,
+    pub intent_log_dir: PathBuf,
+    pub resume_candidates: Vec<ResumeCandidate>,
+}
+
+/// One present member disk opened offline. Payload and Partition 2 metadata are
+/// kept cleanly separated (never smuggling `meta_slice` into `dev`).
+pub struct OfflineDisk {
+    pub member: MemberMeta,
+    pub path: PathBuf,
+    /// Open payload slice (`None` when only Partition 2 is present and
+    /// `allow_missing_payloads == true`).
+    pub dev: Option<FileDev>,
+    /// Open Partition 2 `ConfigPage` slice (`Some` when present).
+    pub meta_dev: Option<FileDev>,
+    /// Dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition slice when resolved.
+    pub intent_part: Option<(FileDev, IntentLocation)>,
+    /// Separate Partition 2 path when distinct from `path`.
+    pub meta_path: Option<PathBuf>,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+}
+
+/// Pool opened offline for direct root administration (`open_offline_pool`).
+pub struct OfflinePool {
+    pub meta: ArrayMeta,
+    pub seqno: u64,
+    pub assemble_report: AssembleReport,
+    pub locality: PoolLocality,
+    pub mirror: ConfigMirror<FileDev>,
+    pub mirror_tags: Vec<MirrorReplicaTag>,
+    pub host_paths: Vec<PathBuf>,
+    /// Present member disks keyed by member `part_uuid`.
+    pub disks: BTreeMap<Guid, OfflineDisk>,
+    pub intent_log_dir: PathBuf,
+    /// Exclusive `flock` handles kept alive for the lifetime of `OfflinePool`.
+    pub locks: Vec<FileDev>,
+}
+
+// ---- Shared single-open backing store --------------------------------------
+
+#[derive(Clone, Copy)]
+struct SliceCoord {
+    key: DeviceKey,
+    off: u64,
+    len: u64,
+}
+
+struct BackingStore {
+    exclusive: BTreeMap<DeviceKey, ExclusiveBacking>,
+    inspect: BTreeMap<DeviceKey, FileDev>,
+}
+
+impl BackingStore {
+    fn new() -> Self {
+        Self {
+            exclusive: BTreeMap::new(),
+            inspect: BTreeMap::new(),
+        }
+    }
+
+    fn open_file_dev(
+        &mut self,
+        key: DeviceKey,
+        path: &Path,
+        access: AccessMode,
+        exclusive: bool,
+    ) -> Result<(FileDev, u64)> {
+        if let Some(b) = self.exclusive.get(&key) {
+            return Ok((b.clone_file_dev()?, b.len_bytes()));
+        }
+        if let Some(f) = self.inspect.get(&key) {
+            if exclusive {
+                bail!(
+                    "device {} was already opened non-exclusively; cannot upgrade to exclusive handle",
+                    path.display()
+                );
+            }
+            return Ok((f.clone(), f.len_bytes()));
+        }
+        if exclusive {
+            let b = open_exclusive_backing(path, access)?;
+            let len = b.len_bytes();
+            let fdev = b.clone_file_dev()?;
+            self.exclusive.insert(key, b);
+            Ok((fdev, len))
+        } else {
+            let fdev = open_inspect_backing(path)?.into_file_dev()?;
+            let len = fdev.len_bytes();
+            self.inspect.insert(key, fdev.clone());
+            Ok((fdev, len))
+        }
+    }
+
+    fn slice_file_dev(
+        &mut self,
+        key: DeviceKey,
+        path: &Path,
+        off: u64,
+        len: u64,
+        access: AccessMode,
+        exclusive: bool,
+    ) -> Result<FileDev> {
+        let (base, _) = self.open_file_dev(key, path, access, exclusive)?;
+        base.slice(off, len)
+            .map_err(|e| anyhow::anyhow!("file slice [{}..{}): {e}", off, off.saturating_add(len)))
+    }
+}
+
+struct ResolvedCoords {
+    payload: Option<SliceCoord>,
+    payload_offset: u64,
+    payload_len: u64,
+    meta: Option<SliceCoord>,
+    path: PathBuf,
+    meta_path: Option<PathBuf>,
+    intent_part: Option<(SliceCoord, IntentLocation)>,
+}
+
+struct OpenedPool {
+    meta: ArrayMeta,
+    seqno: u64,
+    locality: PoolLocality,
+    mirror: ConfigMirror<FileDev>,
+    mirror_coords: Vec<SliceCoord>,
+    mirror_tags: Vec<MirrorReplicaTag>,
+    host_paths: Vec<PathBuf>,
+    present: BTreeMap<Guid, ResolvedCoords>,
+    store: BackingStore,
+    intent_log_dir: PathBuf,
+    disks: Vec<ProbedDisk>,
+    opened_disk_reps: Vec<ProbedConfigSlice>,
+}
+
+fn zero_write_report(seqno: u64) -> AssembleReport {
+    AssembleReport {
+        adopted_seqno: seqno,
+        repropagated: Vec::new(),
+        torn_adopted: false,
+        tentative_discarded: false,
+        tentative_rolled_forward: false,
+    }
+}
+
+fn format_bind_errors(errors: &[identity_bind::BindError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn is_special_gpt_type(gpt_type_guid: Option<&str>) -> bool {
+    gpt_type_guid
+        .is_some_and(|g| guid_eq(g, FERRAID_META_TYPE_GUID) || guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+}
+
+fn try_open_partition_leaf_for_member(
+    m: &MemberMeta,
+    disks: &[ProbedDisk],
+    payload_access: AccessMode,
+    intent_access: AccessMode,
+    store: &mut BackingStore,
+) -> Result<Option<ResolvedCoords>> {
+    let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(m.part_uuid.to_string());
+    let Ok(canon) = std::fs::canonicalize(&by_pu_path) else {
+        return Ok(None);
+    };
+    if !is_block_partition(&canon) {
+        return Ok(None);
+    }
+    let Some((pu, gpt_type_guid, _)) = lookup_kernel_partition_table_by_path(&canon) else {
+        return Ok(None);
+    };
+    if Guid::parse(&pu).ok() != Some(m.part_uuid) {
+        return Ok(None);
+    }
+    let invalid_type = match m.role {
+        MemberRole::Data => gpt_type_guid.as_deref().is_some_and(|g| {
+            guid_eq(g, FERRAID_META_TYPE_GUID)
+                || guid_eq(g, FERRAID_PARITY_TYPE_GUID)
+                || guid_eq(g, FERRAID_INTENT_TYPE_GUID)
+        }),
+        MemberRole::Parity => is_special_gpt_type(gpt_type_guid.as_deref()),
+    };
+    if invalid_type {
+        return Ok(None);
+    }
+    let Ok(md) = std::fs::metadata(&canon) else {
+        return Ok(None);
+    };
+    let Some((key, dev_num, true)) = device_key_for(&md) else {
+        return Ok(None);
+    };
+    let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
+    let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
+    let usable = m.usable_bytes;
+    anyhow::ensure!(
+        usable <= dev_len,
+        "member '{}' ({}) partition leaf {} too small: need {usable} B, partition has {dev_len} B",
+        m.label(),
+        m.part_uuid,
+        canon.display()
+    );
+    let intent_part = if m.role == MemberRole::Parity && !m.intent_part_uuid.is_zero() {
+        resolve_parity_intent_part(
+            m,
+            Some(key),
+            parent_dev_num,
+            Some(dev_num),
+            disks,
+            intent_access,
+            store,
+        )?
+    } else {
+        None
+    };
+    Ok(Some(ResolvedCoords {
+        payload: Some(SliceCoord {
+            key,
+            off: 0,
+            len: usable,
+        }),
+        payload_offset: 0,
+        payload_len: usable,
+        meta: None,
+        path: canon,
+        meta_path: None,
+        intent_part,
+    }))
+}
+
+fn resolve_parity_intent_part(
+    m: &MemberMeta,
+    parity_key: Option<DeviceKey>,
+    parity_parent: Option<(u32, u32)>,
+    parity_dev_num: Option<(u32, u32)>,
+    disks: &[ProbedDisk],
+    access: AccessMode,
+    store: &mut BackingStore,
+) -> Result<Option<(SliceCoord, IntentLocation)>> {
+    if m.intent_part_uuid.is_zero() {
+        return Ok(None);
+    }
+    let uuid_str = m.intent_part_uuid.to_string();
+
+    for disk in disks {
+        if let Some(slice) = disk
+            .slices
+            .iter()
+            .find(|s| s.part_uuid == Some(m.intent_part_uuid))
+        {
+            if !slice
+                .gpt_type_guid
+                .as_deref()
+                .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+            {
+                bail!(
+                    "parity member '{}' intent partition UUID {uuid_str} has GPT type {:?}, expected {FERRAID_INTENT_TYPE_GUID}",
+                    m.label(),
+                    slice.gpt_type_guid
+                );
+            }
+            let slice_parent = if slice.part_num.is_some() {
+                Some(disk.dev_num)
+            } else {
+                disk.parent_dev_num
+            };
+            let same_disk = parity_key == Some(disk.key)
+                || (parity_parent.is_some() && parity_parent == slice_parent)
+                || (parity_dev_num.is_some() && slice_parent == parity_dev_num);
+            let loc = if same_disk {
+                IntentLocation::OnDisk
+            } else {
+                IntentLocation::External
+            };
+            store.open_file_dev(disk.key, &slice.path, access, true)?;
+            return Ok(Some((
+                SliceCoord {
+                    key: disk.key,
+                    off: slice.slice_off,
+                    len: slice.slice_len,
+                },
+                loc,
+            )));
+        }
+    }
+
+    let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(&uuid_str);
+    if let Ok(canon) = std::fs::canonicalize(&by_pu_path)
+        && let Ok(md) = std::fs::metadata(&canon)
+        && let Some((key, dev_num, is_block)) = device_key_for(&md)
+    {
+        let parent_dev_num = is_block
+            .then(|| resolve_parent_dev_num(dev_num.0, dev_num.1))
+            .flatten();
+        if let Some(parent) = parent_dev_num
+            && let Some((_, gpt_type, _)) =
+                lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
+            && !gpt_type
+                .as_deref()
+                .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+        {
+            bail!(
+                "parity member '{}' intent partition {uuid_str} ({}) has GPT type {:?}, expected {FERRAID_INTENT_TYPE_GUID}",
+                m.label(),
+                canon.display(),
+                gpt_type
+            );
+        }
+        let same_disk = parity_key == Some(key)
+            || (parity_parent.is_some() && parity_parent == parent_dev_num)
+            || (parity_dev_num.is_some() && parent_dev_num == parity_dev_num);
+        let loc = if same_disk {
+            IntentLocation::OnDisk
+        } else {
+            IntentLocation::External
+        };
+        let (_, len) = store.open_file_dev(key, &canon, access, true)?;
+        return Ok(Some((SliceCoord { key, off: 0, len }, loc)));
+    }
+
+    log::warn!(
+        "parity member '{}' ({}) dedicated intent partition {uuid_str} ({}) not found",
+        m.label(),
+        m.part_uuid,
+        by_pu_path.display()
+    );
+    Ok(None)
+}
+
+fn find_slice_for_candidate<'a>(
+    disks: &'a [ProbedDisk],
+    cand: &CandidateDevice,
+) -> Option<(&'a ProbedDisk, &'a ProbedSlice)> {
+    let cand_pu = cand.part_uuid.as_deref().and_then(|s| Guid::parse(s).ok());
+    for disk in disks {
+        for slice in &disk.slices {
+            if slice.path == cand.path
+                && slice.part_uuid == cand_pu
+                && slice.slice_len == cand.dev_len_bytes
+            {
+                return Some((disk, slice));
+            }
+        }
+    }
+    None
+}
+
+fn open_pool_locked(
+    devices: &[PathBuf],
+    opts: &OpenPoolOptions,
+    mode: OpenMode,
+) -> Result<OpenedPool> {
+    let read_only = mode.read_only(opts.read_only);
+    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
+    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
+
+    let selected = select_pool(
+        &opts.pool,
+        devices,
+        &SelectPoolOptions {
+            host_config_dirs: host_dirs.clone(),
+            include_host_configs: true,
+            reject_other_disk_pools: opts.reject_other_disk_pools,
+            probe: ProbeOptions {
+                skip_unreadable: opts.allow_degraded || auto_scanned,
+                scan_dir: opts.scan_dir.clone(),
+                auto_scan_when_empty: opts.auto_scan_when_empty,
+            },
+        },
+    )?;
+
+    let array_guid = selected.array_guid;
+    let locality = classify_pool_locality(array_guid, &host_dirs);
+    if locality == PoolLocality::Foreign && !opts.allow_foreign {
+        let dirs_desc = host_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "pool '{}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
+             run `ferraid pool import {}` to import it before starting",
+            selected.best_meta.array_name,
+            selected.best_meta.array_name
+        );
+    }
+
+    // Track keys needing RW access in Offline mode (any disk holding a P2 config
+    // slice or P3 intent slice) so each backing device is opened once.
+    let mut rw_keys: BTreeSet<DeviceKey> =
+        selected.disk_config_slices.iter().map(|r| r.key).collect();
+    for disk in &selected.disks {
+        if disk.slices.iter().any(|s| {
+            s.gpt_type_guid
+                .as_deref()
+                .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+        }) {
+            rw_keys.insert(disk.key);
+        }
+    }
+
+    let rep_access = if read_only {
+        AccessMode::ReadOnly
+    } else {
+        AccessMode::ReadWrite
+    };
+    let mut store = BackingStore::new();
+    let mut mirror_inputs: Vec<(FileDev, ReplicaOrigin)> = Vec::new();
+    let mut mirror_coords: Vec<SliceCoord> = Vec::new();
+    let mut replica_tags: Vec<MirrorReplicaTag> = Vec::new();
+    let mut opened_disk_reps: Vec<ProbedConfigSlice> = Vec::new();
+
+    for rep in &selected.disk_config_slices {
+        match store.slice_file_dev(
+            rep.key,
+            &rep.path,
+            rep.slice_off,
+            rep.slice_len,
+            rep_access,
+            true,
+        ) {
+            Ok(slice) => {
+                mirror_inputs.push((slice, ReplicaOrigin::Disk));
+                mirror_coords.push(SliceCoord {
+                    key: rep.key,
+                    off: rep.slice_off,
+                    len: rep.slice_len,
+                });
+                replica_tags.push(MirrorReplicaTag::Disk(rep.part_uuid.unwrap_or(Guid::ZERO)));
+                opened_disk_reps.push(rep.clone());
+            }
+            Err(e) if opts.allow_degraded && !is_lock_contention(&e) => {
+                log::warn!(
+                    "degraded probe: skipping unreadable GPT Partition 2 {}: {e:#}",
+                    rep.path.display()
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Symmetric equal-directory handling: warn/continue on non-contention error
+    // across ANY host config directory; propagate lock contention immediately.
+    let mut host_paths: Vec<PathBuf> = Vec::new();
+    let host_exclusive = mode.always_exclusive() || !read_only;
+    for cfg_path in &selected.host_config_paths {
+        if !read_only {
+            if let Err(e) = create_or_ensure_config_img(cfg_path) {
+                log::warn!(
+                    "ignoring inaccessible host config dir entry {}: {e:#}",
+                    cfg_path.display()
+                );
+                continue;
+            }
+        } else if !cfg_path.is_file() {
+            continue;
+        }
+        let canon = match std::fs::canonicalize(cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "ignoring unresolvable host config {}: {e}",
+                    cfg_path.display()
+                );
+                continue;
+            }
+        };
+        let md = match std::fs::metadata(&canon) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("ignoring unstatable host config {}: {e}", canon.display());
+                continue;
+            }
+        };
+        let Some((key, _, _)) = device_key_for(&md) else {
+            continue;
+        };
+        match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
+            Ok((hdev, len)) => {
+                mirror_inputs.push((hdev, ReplicaOrigin::Host));
+                mirror_coords.push(SliceCoord { key, off: 0, len });
+                replica_tags.push(MirrorReplicaTag::Host(cfg_path.clone()));
+                host_paths.push(cfg_path.clone());
+            }
+            Err(e) if is_lock_contention(&e) => return Err(e),
+            Err(e) => {
+                log::warn!(
+                    "ignoring unreadable host config {}: {e:#}",
+                    cfg_path.display()
+                );
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        !mirror_inputs.is_empty(),
+        "no readable config replicas found for pool {array_guid}"
+    );
+
+    let mut mirror = smol::block_on(ConfigMirror::read_agree(mirror_inputs, Some(&array_guid)))
+        .map_err(|e| anyhow::anyhow!("assemble config for {array_guid}: {e}"))?;
+    let meta = mirror.current();
+
+    let all_cands: Vec<CandidateDevice> = selected
+        .disks
+        .iter()
+        .flat_map(ProbedDisk::to_bind_candidates)
+        .collect();
+    let bind_res = bind_array_members(&meta, &all_cands);
+    if !bind_res.is_ok() && !opts.allow_bind_errors {
+        bail!(
+            "member identity binding failed for pool '{}': {}",
+            meta.array_name,
+            format_bind_errors(&bind_res.errors)
+        );
+    }
+
+    let by_meta_uuid: BTreeMap<Guid, &ProbedConfigSlice> = opened_disk_reps
+        .iter()
+        .filter_map(|r| r.part_uuid.map(|pu| (pu, r)))
+        .collect();
+    for r in &opened_disk_reps {
+        let known = r.part_uuid.is_some_and(|mpu| {
+            meta.members
+                .iter()
+                .any(|m| m.has_config && m.meta_part_uuid == mpu)
+        });
+        if !known {
+            log::warn!(
+                "{}: carries this pool's config but is not in active config (stale/ejected spare?) — excluding",
+                r.path.display()
+            );
+        }
+    }
+
+    let payload_access_for = |key: DeviceKey| -> AccessMode {
+        match mode {
+            OpenMode::Daemon { read_only: ro } => {
+                if ro {
+                    AccessMode::ReadOnly
+                } else {
+                    AccessMode::ReadWrite
+                }
+            }
+            OpenMode::Offline => {
+                if !read_only && rw_keys.contains(&key) {
+                    AccessMode::ReadWrite
+                } else {
+                    AccessMode::ReadOnly
+                }
+            }
+        }
+    };
+
+    let mut present: BTreeMap<Guid, ResolvedCoords> = BTreeMap::new();
+    for m in meta
+        .members_of(MemberRole::Data)
+        .chain(meta.members_of(MemberRole::Parity))
+    {
+        let rep = if m.has_config {
+            by_meta_uuid.get(&m.meta_part_uuid).copied()
+        } else {
+            None
+        };
+        let meta_coord = rep.map(|r| SliceCoord {
+            key: r.key,
+            off: r.slice_off,
+            len: r.slice_len,
+        });
+
+        if let Some(binding) = bind_res.binding_for(m.part_uuid) {
+            let (disk, slice) = find_slice_for_candidate(&selected.disks, &binding.candidate)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "bound device {} for member '{}' missing from probed slice list",
+                        binding.candidate.path.display(),
+                        m.label()
+                    )
+                })?;
+            let p_access = payload_access_for(disk.key);
+            match store.open_file_dev(disk.key, &slice.path, p_access, true) {
+                Ok(_) => {}
+                Err(e) if !m.has_config && is_kernel_ebusy(&e) => {
+                    if let Some(rc) = try_open_partition_leaf_for_member(
+                        m,
+                        &selected.disks,
+                        p_access,
+                        rep_access,
+                        &mut store,
+                    )? {
+                        present.insert(m.part_uuid, rc);
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+
+            let intent_part = if m.role == MemberRole::Parity && !m.intent_part_uuid.is_zero() {
+                let slice_parent = if slice.part_num.is_some() {
+                    Some(disk.dev_num)
+                } else {
+                    disk.parent_dev_num
+                };
+                resolve_parity_intent_part(
+                    m,
+                    Some(disk.key),
+                    slice_parent,
+                    Some(disk.dev_num),
+                    &selected.disks,
+                    rep_access,
+                    &mut store,
+                )?
+            } else {
+                None
+            };
+
+            let usable = m.usable_bytes;
+            anyhow::ensure!(
+                usable <= slice.slice_len,
+                "member '{}' ({}) backing {} too small: need {usable} B, slice has {} B",
+                m.label(),
+                m.part_uuid,
+                slice.path.display(),
+                slice.slice_len
+            );
+            let meta_path =
+                rep.and_then(|r| (r.slice_off == 0 && disk.key != r.key).then(|| r.path.clone()));
+            present.insert(
+                m.part_uuid,
+                ResolvedCoords {
+                    payload: Some(SliceCoord {
+                        key: disk.key,
+                        off: slice.slice_off,
+                        len: usable,
+                    }),
+                    payload_offset: slice.slice_off,
+                    payload_len: usable,
+                    meta: meta_coord,
+                    path: slice.path.clone(),
+                    meta_path,
+                    intent_part,
+                },
+            );
+        } else if auto_scanned
+            && !m.has_config
+            && let Some(rc) = try_open_partition_leaf_for_member(
+                m,
+                &selected.disks,
+                if read_only {
+                    AccessMode::ReadOnly
+                } else {
+                    AccessMode::ReadWrite
+                },
+                rep_access,
+                &mut store,
+            )?
+        {
+            present.insert(m.part_uuid, rc);
+        } else if opts.allow_missing_payloads
+            && let Some(r) = rep
+        {
+            let intent_part = if m.role == MemberRole::Parity && !m.intent_part_uuid.is_zero() {
+                let rep_parent = if r.is_whole_container() {
+                    None
+                } else {
+                    selected
+                        .disks
+                        .iter()
+                        .find(|d| d.key == r.key)
+                        .map(|d| d.dev_num)
+                };
+                resolve_parity_intent_part(
+                    m,
+                    Some(r.key),
+                    rep_parent,
+                    None,
+                    &selected.disks,
+                    rep_access,
+                    &mut store,
+                )?
+            } else {
+                None
+            };
+            present.insert(
+                m.part_uuid,
+                ResolvedCoords {
+                    payload: None,
+                    payload_offset: 0,
+                    payload_len: m.usable_bytes,
+                    meta: meta_coord,
+                    path: r.path.clone(),
+                    meta_path: (r.slice_off == 0).then(|| r.path.clone()),
+                    intent_part,
+                },
+            );
+        }
+    }
+
+    // Narrow ConfigMirror to active `MemberState::Ok && has_config` disk P2
+    // replicas + all host `config.img` replicas.
+    let active_meta_uuids: BTreeMap<Guid, Guid> = meta
+        .members
+        .iter()
+        .filter(|m| {
+            m.state == MemberState::Ok && m.has_config && present.contains_key(&m.part_uuid)
+        })
+        .map(|m| (m.meta_part_uuid, m.part_uuid))
+        .collect();
+    let disk_replica_count = opened_disk_reps.len();
+    let mut kept_tags = Vec::with_capacity(replica_tags.len());
+    let mut kept_coords = Vec::with_capacity(mirror_coords.len());
+    mirror.retain_replicas(|idx| {
+        if idx < disk_replica_count {
+            let owner = opened_disk_reps[idx]
+                .part_uuid
+                .and_then(|mpu| active_meta_uuids.get(&mpu).copied());
+            if let Some(member_pu) = owner {
+                kept_tags.push(MirrorReplicaTag::Disk(member_pu));
+                kept_coords.push(mirror_coords[idx]);
+                true
+            } else {
+                false
+            }
+        } else {
+            kept_tags.push(replica_tags[idx].clone());
+            kept_coords.push(mirror_coords[idx]);
+            true
+        }
+    });
+    anyhow::ensure!(
+        mirror.total_replicas() > 0,
+        "no active config replicas remain for pool '{}'",
+        meta.array_name
+    );
+
+    let seqno = mirror.seqno();
+    let intent_log_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
+
+    Ok(OpenedPool {
+        meta,
+        seqno,
+        locality,
+        mirror,
+        mirror_coords: kept_coords,
+        mirror_tags: kept_tags,
+        host_paths,
+        present,
+        store,
+        intent_log_dir,
+        disks: selected.disks,
+        opened_disk_reps,
+    })
+}
+
+/// Open a pool offline for direct root administration, rolling config forward
+/// unless `opts.read_only` is true.
+pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<OfflinePool> {
+    let mut opened = open_pool_locked(devices, opts, OpenMode::Offline)?;
+    let slice_opt = |coord: Option<SliceCoord>, store: &BackingStore| -> Result<Option<FileDev>> {
+        let Some(c) = coord else {
+            return Ok(None);
+        };
+        let base = store
+            .exclusive
+            .get(&c.key)
+            .ok_or_else(|| anyhow::anyhow!("missing exclusive FileDev for key {}", c.key))?
+            .clone_file_dev()?;
+        Ok(Some(base.slice(c.off, c.len).map_err(|e| {
+            anyhow::anyhow!(
+                "file slice [{}..{}): {e}",
+                c.off,
+                c.off.saturating_add(c.len)
+            )
+        })?))
+    };
+
+    let mut disks: BTreeMap<Guid, OfflineDisk> = BTreeMap::new();
+    for m in opened
+        .meta
+        .members_of(MemberRole::Data)
+        .chain(opened.meta.members_of(MemberRole::Parity))
+    {
+        let Some(rc) = opened.present.remove(&m.part_uuid) else {
+            continue;
+        };
+        let dev = slice_opt(rc.payload, &opened.store)?;
+        let meta_dev = slice_opt(rc.meta, &opened.store)?;
+        let intent_part = match rc.intent_part {
+            Some((coord, loc)) => {
+                let d = slice_opt(Some(coord), &opened.store)?.expect("coord was Some");
+                Some((d, loc))
+            }
+            None => None,
+        };
+        disks.insert(
+            m.part_uuid,
+            OfflineDisk {
+                member: m.clone(),
+                path: rc.path,
+                dev,
+                meta_dev,
+                intent_part,
+                meta_path: rc.meta_path,
+                payload_offset: rc.payload_offset,
+                payload_len: rc.payload_len,
+            },
+        );
+    }
+
+    let (mirror, assemble_report) = if opts.read_only {
+        (opened.mirror, zero_write_report(opened.seqno))
+    } else {
+        let m = opened.mirror;
+        let rep = smol::block_on(m.roll_forward())
+            .map_err(|e| anyhow::anyhow!("roll forward config: {e}"))?;
+        (m, rep)
+    };
+
+    let locks: Vec<FileDev> = opened
+        .store
+        .exclusive
+        .into_values()
+        .map(ExclusiveBacking::into_file_dev)
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(OfflinePool {
+        meta: opened.meta,
+        seqno: opened.seqno,
+        assemble_report,
+        locality: opened.locality,
+        mirror,
+        mirror_tags: opened.mirror_tags,
+        host_paths: opened.host_paths,
+        disks,
+        intent_log_dir: opened.intent_log_dir,
+        locks,
+    })
+}
+
+fn slice_uring(devs: &BTreeMap<DeviceKey, UringDev>, coord: SliceCoord) -> Result<UringDev> {
+    let base = devs
+        .get(&coord.key)
+        .ok_or_else(|| anyhow::anyhow!("missing UringDev for key {}", coord.key))?;
+    base.slice(coord.off, coord.len).map_err(|e| {
+        anyhow::anyhow!(
+            "uring slice [{}..{}): {e}",
+            coord.off,
+            coord.off.saturating_add(coord.len)
+        )
+    })
+}
+
+/// Assemble a pool for the live daemon coordinator on `reactor`.
+///
+/// Defers `ConfigMirror::roll_forward` so `coordinator::boot` can run
+/// `roll_forward_reporting_failed` on the reactor thread and drop unreachable
+/// host replicas when survivors remain.
+pub fn assemble_for_daemon(
+    devices: &[PathBuf],
+    opts: &OpenPoolOptions,
+    reactor: &Rc<UringReactor>,
+) -> Result<PoolAssembly<UringDev>> {
+    let mut opened = open_pool_locked(
+        devices,
+        opts,
+        OpenMode::Daemon {
+            read_only: opts.read_only,
+        },
+    )?;
+
+    // Upgrade every held ExclusiveBacking token directly to UringDev (zero double-open).
+    let mut uring_devs: BTreeMap<DeviceKey, UringDev> = BTreeMap::new();
+    for (key, backing) in opened.store.exclusive {
+        uring_devs.insert(key, UringDev::from_exclusive(backing, (**reactor).clone()));
+    }
+
+    // Transform ConfigMirror<FileDev> -> ConfigMirror<UringDev> preserving cached A/B state.
+    let mut mirror_idx = 0usize;
+    let mirror = opened.mirror.try_map_devs(|_fdev| {
+        let coord = opened.mirror_coords[mirror_idx];
+        mirror_idx += 1;
+        slice_uring(&uring_devs, coord)
+    })?;
+
+    let build_present_member =
+        |m: &MemberMeta, rc: ResolvedCoords| -> Result<MemberDisk<UringDev>> {
+            let dev = rc
+                .payload
+                .map(|c| slice_uring(&uring_devs, c))
+                .transpose()?;
+            let meta_dev = rc.meta.map(|c| slice_uring(&uring_devs, c)).transpose()?;
+            let intent_part = match rc.intent_part {
+                Some((c, loc)) => Some((slice_uring(&uring_devs, c)?, loc)),
+                None => None,
+            };
+            Ok(MemberDisk {
+                member: m.clone(),
+                dev,
+                payload_offset: rc.payload_offset,
+                payload_len: rc.payload_len,
+                meta_dev,
+                path: rc.path,
+                meta_path: rc.meta_path,
+                intent_part,
+                absent_ok: false,
+            })
+        };
+
+    let absent_member = |m: &MemberMeta, payload_len: u64, absent_ok: bool| MemberDisk {
+        member: m.clone(),
+        dev: None,
+        payload_offset: 0,
+        payload_len,
+        meta_dev: None,
+        path: PathBuf::new(),
+        meta_path: None,
+        intent_part: None,
+        absent_ok,
+    };
+
+    let mut data: Vec<MemberDisk<UringDev>> = Vec::new();
+    for m in opened.meta.members_of(MemberRole::Data) {
+        match (m.state, opened.present.remove(&m.part_uuid)) {
+            (MemberState::Ok, Some(rc)) => data.push(build_present_member(m, rc)?),
+            (MemberState::Failed, Some(rc)) if opts.allow_degraded => {
+                log::warn!(
+                    "data member {} ({}) is marked failed; attaching it held failed \
+                     (reads reconstruct via parity) — `replace`/`reattach` it to restore redundancy",
+                    m.label(),
+                    m.part_uuid
+                );
+                data.push(build_present_member(m, rc)?);
+            }
+            (_, None) if opts.allow_degraded => {
+                log::warn!(
+                    "data member {} ({}) is absent; keeping slot absent held failed",
+                    m.label(),
+                    m.part_uuid
+                );
+                data.push(absent_member(m, m.usable_bytes, m.state == MemberState::Ok));
+            }
+            (MemberState::Failed, _) => bail!(
+                "data member {} ({}) is marked failed; re-run with --allow-degraded",
+                m.label(),
+                m.part_uuid
+            ),
+            (MemberState::Ok, None) => bail!(
+                "data member {} ({}) is missing; re-run with --allow-degraded",
+                m.label(),
+                m.part_uuid
+            ),
+        }
+    }
+
+    let layout = opened
+        .meta
+        .to_layout()
+        .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
+    let io_align = data
+        .iter()
+        .filter_map(|d| d.dev.as_ref().map(|dev| dev.io_align() as u64))
+        .chain(
+            opened
+                .meta
+                .members_of(MemberRole::Parity)
+                .filter_map(|m| opened.present.get(&m.part_uuid))
+                .filter_map(|rc| rc.payload)
+                .filter_map(|c| uring_devs.get(&c.key).map(|d| d.io_align() as u64)),
+        )
+        .max()
+        .unwrap_or(BLOCK_ALIGN as u64)
+        .max(2);
+    let parity_cover =
+        layout.required_parity_len_aligned(data.iter().map(|d| d.payload_len), io_align);
+
+    let mut parity: Vec<MemberDisk<UringDev>> = Vec::new();
+    for m in opened.meta.members_of(MemberRole::Parity) {
+        match (m.state, opened.present.remove(&m.part_uuid)) {
+            (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
+                if m.state == MemberState::Failed {
+                    log::warn!(
+                        "parity member {} ({}) is marked failed; attaching it held failed until replaced",
+                        m.label(),
+                        m.part_uuid
+                    );
+                }
+                parity.push(build_present_member(m, rc)?);
+            }
+            (MemberState::Failed, None) => {
+                log::warn!(
+                    "parity member {} ({}) is failed and absent; keeping slot absent",
+                    m.label(),
+                    m.part_uuid
+                );
+                parity.push(absent_member(m, parity_cover.max(m.usable_bytes), false));
+            }
+            (MemberState::Ok, None) if opts.allow_degraded => {
+                log::warn!(
+                    "parity member {} ({}) is absent; keeping slot absent held failed",
+                    m.label(),
+                    m.part_uuid
+                );
+                parity.push(absent_member(m, parity_cover.max(m.usable_bytes), true));
+            }
+            (MemberState::Ok, None) => bail!(
+                "parity member {} ({}) is missing; re-run with --allow-degraded",
+                m.label(),
+                m.part_uuid
+            ),
+        }
+    }
+
+    let resume_candidates = if !opts.read_only {
+        collect_resume_candidates(&data, &parity, &opened.disks, &opened.opened_disk_reps)
+    } else {
+        Vec::new()
+    };
+
+    Ok(PoolAssembly {
+        meta: opened.meta,
+        seqno: opened.seqno,
+        assemble_report: zero_write_report(opened.seqno),
+        locality: opened.locality,
+        data,
+        parity,
+        mirror,
+        mirror_tags: opened.mirror_tags,
+        host_paths: opened.host_paths,
+        intent_log_dir: opened.intent_log_dir,
+        resume_candidates,
+    })
+}
+
+fn collect_resume_candidates(
+    data: &[MemberDisk<UringDev>],
+    parity: &[MemberDisk<UringDev>],
+    disks: &[ProbedDisk],
+    opened_disk_reps: &[ProbedConfigSlice],
+) -> Vec<ResumeCandidate> {
+    let mut used_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut used_keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    let mut used_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for md in data.iter().chain(parity.iter()) {
+        if let Some(ref dev) = md.dev
+            && let Some(ino) = dev.dev_inode()
+        {
+            used_inodes.insert(ino);
+        }
+        if md.dev.is_none() {
+            continue;
+        }
+        for p in std::iter::once(&md.path).chain(md.meta_path.iter()) {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            if let Ok(m) = std::fs::metadata(&canon) {
+                used_inodes.insert((m.dev(), m.ino()));
+                if let Some((k, _, _)) = device_key_for(&m) {
+                    used_keys.insert(k);
+                }
+            }
+            used_paths.insert(canon);
+        }
+    }
+
+    let is_in_use = |path: &Path| {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        used_paths.contains(&canon)
+            || std::fs::metadata(&canon).is_ok_and(|m| {
+                used_inodes.contains(&(m.dev(), m.ino()))
+                    || device_key_for(&m).is_some_and(|(k, _, _)| used_keys.contains(&k))
+            })
+    };
+
+    let mut out: Vec<ResumeCandidate> = Vec::new();
+    for rep in opened_disk_reps {
+        let rep_disk = disks.iter().find(|d| d.key == rep.key);
+        let spare_path = if rep.slice_off == 0
+            && let Some(parent) = rep_disk.and_then(|d| d.parent_dev_num)
+            && let Some(parent_disk) = disks.iter().find(|d| d.dev_num == parent)
+        {
+            parent_disk.path.clone()
+        } else {
+            rep.path.clone()
+        };
+        if is_in_use(&spare_path) {
+            continue;
+        }
+        let p1_uuid = rep_disk.and_then(|d| {
+            d.slices
+                .iter()
+                .find(|s| !is_special_gpt_type(s.gpt_type_guid.as_deref()) && s.part_uuid.is_some())
+                .and_then(|s| s.part_uuid)
+        });
+        out.push(ResumeCandidate {
+            spare_path,
+            part_uuid: p1_uuid,
+            meta_part_uuid: rep.part_uuid,
+        });
+    }
+
+    for disk in disks {
+        for slice in &disk.slices {
+            if is_special_gpt_type(slice.gpt_type_guid.as_deref()) || is_in_use(&slice.path) {
+                continue;
+            }
+            if let Some(pu) = slice.part_uuid {
+                let already = out
+                    .iter()
+                    .any(|c| c.spare_path == slice.path && c.part_uuid == Some(pu));
+                if !already {
+                    out.push(ResumeCandidate {
+                        spare_path: slice.path.clone(),
+                        part_uuid: Some(pu),
+                        meta_part_uuid: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
+    use crate::disk::host_config::host_config_path;
+    use crate::test_support::{make_sparse, tempdir};
+    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, ConfigPlacement};
+    use std::fs::OpenOptions;
+
+    fn guid(seed: u8) -> Guid {
+        let mut b = [0u8; 16];
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = seed.wrapping_mul(37).wrapping_add(i as u8);
+        }
+        Guid(b)
+    }
+
+    fn write_member_gpt(
+        path: &Path,
+        role: MemberRole,
+        label: &str,
+        pool_name: &str,
+        has_cfg: bool,
+    ) -> (Guid, Guid, u64, Option<(PathBuf, u64, u64)>) {
+        let disk_len: u64 = 20 << 20;
+        let lbs: u64 = 512;
+        make_sparse(path, disk_len);
+        let parts = plan_member_gpt(disk_len, lbs, role, label, pool_name, has_cfg, 0).unwrap();
+        let pu = parts[0].part_uuid_guid();
+        let p1_len = parts[0].len_bytes(lbs);
+        let (mu, p2_coord) = if has_cfg {
+            (
+                parts[1].part_uuid_guid(),
+                Some((
+                    path.to_path_buf(),
+                    parts[1].start_bytes(lbs),
+                    parts[1].len_bytes(lbs),
+                )),
+            )
+        } else {
+            (Guid::ZERO, None)
+        };
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        write_gpt_layout(&f, disk_len, lbs, generate_gpt_uuid().unwrap(), &parts).unwrap();
+        (pu, mu, p1_len, p2_coord)
+    }
+
+    fn format_gpt_pool_fixture(
+        name: &str,
+        data_paths: &[PathBuf],
+        parity_path: &Path,
+        host_dirs: &[PathBuf],
+        placement: ConfigPlacement,
+    ) -> (Guid, Vec<Guid>, Guid) {
+        let pool_guid = guid(name.bytes().fold(1u8, |a, b| a.wrapping_add(b)));
+        let p_has_cfg = placement != ConfigPlacement::Host;
+        let d_has_cfg = placement == ConfigPlacement::All;
+
+        let mut data_pus = Vec::new();
+        let mut members = Vec::new();
+        let mut p2_slices = Vec::new();
+
+        for (i, path) in data_paths.iter().enumerate() {
+            let label = format!("data-{i}");
+            let (pu, mu, p1_len, p2) =
+                write_member_gpt(path, MemberRole::Data, &label, name, d_has_cfg);
+            data_pus.push(pu);
+            if let Some(c) = p2 {
+                p2_slices.push(c);
+            }
+            members.push(MemberMeta {
+                part_uuid: pu,
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                usable_bytes: (p1_len / 4096) * 4096,
+                slot: i as u8,
+                parity_epoch: 0,
+                has_config: d_has_cfg,
+                meta_part_uuid: mu,
+                intent_part_uuid: Guid::ZERO,
+            });
+        }
+
+        let (p_pu, p_mu, p_len, p2) =
+            write_member_gpt(parity_path, MemberRole::Parity, "parity-0", name, p_has_cfg);
+        if let Some(c) = p2 {
+            p2_slices.push(c);
+        }
+        members.push(MemberMeta {
+            part_uuid: p_pu,
+            role: MemberRole::Parity,
+            state: MemberState::Ok,
+            usable_bytes: (p_len / 4096) * 4096,
+            slot: 0,
+            parity_epoch: 0,
+            has_config: p_has_cfg,
+            meta_part_uuid: p_mu,
+            intent_part_uuid: Guid::ZERO,
+        });
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: placement,
+            array_guid: pool_guid,
+            array_name: name.into(),
+            granule_size: 4096,
+            region_size: 1 << 20,
+            members,
+            lineage: Vec::new(),
+        };
+
+        let mut mirror_inputs = Vec::new();
+        for (p, off, len) in p2_slices {
+            let dev = FileDev::open(&p, true).unwrap().slice(off, len).unwrap();
+            mirror_inputs.push((dev, ReplicaOrigin::Disk));
+        }
+        for dir in host_dirs {
+            let cfg = host_config_path(&dir.join(pool_guid.to_hex()));
+            create_or_ensure_config_img(&cfg).unwrap();
+            mirror_inputs.push((FileDev::open(&cfg, true).unwrap(), ReplicaOrigin::Host));
+        }
+        smol::block_on(ConfigMirror::format(mirror_inputs, meta)).unwrap();
+
+        (pool_guid, data_pus, p_pu)
+    }
+
+    #[test]
+    fn assemble_for_daemon_handles_absent_slots_and_equal_host_dirs() {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let d1 = tmp.path().join("d1.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_a = tmp.path().join("host-a");
+        let host_b = tmp.path().join("host-b");
+
+        let (pool_guid, _data_pus, _p_pu) = format_gpt_pool_fixture(
+            "tank",
+            &[d0.clone(), d1.clone()],
+            &p0,
+            &[host_a.clone(), host_b.clone()],
+            ConfigPlacement::All,
+        );
+
+        // Make host_a (index 0!) inaccessible by turning its path into a regular file.
+        let bad_host = tmp.path().join("not-a-dir");
+        std::fs::write(&bad_host, b"blocker").unwrap();
+
+        let reactor = Rc::new(UringReactor::new(16).unwrap());
+        let mut opts = OpenPoolOptions::for_pool("tank");
+        opts.host_config_dirs = vec![bad_host, host_b.clone()];
+        opts.allow_degraded = true;
+
+        // Omit d1: must assemble with d1 as dev: None, absent_ok: true,
+        // and still succeed even though index-0 host dir failed!
+        let asm = assemble_for_daemon(&[d0, p0], &opts, &reactor).unwrap();
+        assert_eq!(asm.meta.array_guid, pool_guid);
+        assert_eq!(asm.locality, PoolLocality::Local);
+        assert!(asm.data[0].dev.is_some());
+        assert!(asm.data[1].dev.is_none());
+        assert!(asm.data[1].absent_ok);
+        assert!(asm.parity[0].dev.is_some());
+        assert_eq!(
+            asm.host_paths,
+            vec![host_config_path(&host_b.join(pool_guid.to_hex()))]
+        );
+    }
+
+    #[test]
+    fn open_offline_pool_separates_payload_and_meta_and_rejects_foreign() {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_a = tmp.path().join("host-a");
+        let host_empty = tmp.path().join("host-empty");
+
+        let (pool_guid, data_pus, p_pu) = format_gpt_pool_fixture(
+            "vault",
+            std::slice::from_ref(&d0),
+            &p0,
+            std::slice::from_ref(&host_a),
+            ConfigPlacement::Parity,
+        );
+
+        // Foreign rejection when host_empty has no config.img.
+        let mut foreign_opts = OpenPoolOptions::for_pool("vault");
+        foreign_opts.host_config_dirs = vec![host_empty];
+        foreign_opts.allow_foreign = false;
+        assert!(open_offline_pool(&[d0.clone(), p0.clone()], &foreign_opts).is_err());
+
+        // Offline open with allow_degraded works and separates payload/meta cleanly.
+        let mut opts = OpenPoolOptions::for_pool("vault");
+        opts.host_config_dirs = vec![host_a];
+        opts.allow_degraded = true;
+        opts.auto_scan_when_empty = false;
+        let off = open_offline_pool(&[d0, p0], &opts).unwrap();
+        assert_eq!(off.meta.array_guid, pool_guid);
+        assert_eq!(off.locality, PoolLocality::Local);
+        let d_off = off.disks.get(&data_pus[0]).unwrap();
+        assert!(d_off.dev.is_some());
+        assert!(d_off.meta_dev.is_none());
+        let p_off = off.disks.get(&p_pu).unwrap();
+        assert!(p_off.dev.is_some());
+        assert!(p_off.meta_dev.is_some());
+    }
+}

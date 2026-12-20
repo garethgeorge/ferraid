@@ -38,8 +38,8 @@ use std::rc::Rc;
 
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_sim::testkit::{self, RigParams, SimRig, Wdev, drive, power_cut_all};
-use ferraid_sim::{RunOutcome, SimExecutor, substream, yield_now};
+use ferraid_sim::testkit::{self, RigParams, SimRig, drive, power_cut_all};
+use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream, yield_now};
 use rand::Rng;
 use rand::seq::SliceRandom;
 
@@ -61,7 +61,7 @@ fn granules(len: u64) -> u64 {
 /// Write a seeded pattern into every granule of every vdev, then settle, so
 /// the segment under test runs over real (non-zero) content and a durable,
 /// consistent codeword. Returns the baseline shadow.
-async fn fill_and_settle(core: &ArrayCore<Wdev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
+async fn fill_and_settle(core: &ArrayCore<SimDev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
     for (v, &vlen) in data_lens.iter().enumerate() {
         for gidx in 0..granules(vlen) {
@@ -384,10 +384,14 @@ fn crash_at(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, 
     let ctx = format!("k={k}");
     let mut exe = SimExecutor::from_seed(master ^ 0xbeef ^ k);
     let rig = {
-        let (data, parity) = (st.rig.data.clone(), st.rig.parity.clone());
+        let (data, parity, intents) = (
+            st.rig.data.clone(),
+            st.rig.parity.clone(),
+            st.rig.intents.clone(),
+        );
         let dl = data_lens.to_vec();
         drive(&mut exe, async move {
-            SimRig::reopen(data, parity, &dl, n_parity, params())
+            SimRig::reopen(data, parity, intents, &dl, n_parity, params())
                 .await
                 .expect("reopen")
         })

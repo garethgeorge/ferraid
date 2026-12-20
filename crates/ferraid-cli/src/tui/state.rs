@@ -237,6 +237,7 @@ impl PoolSession {
     }
 
     /// Recent write-amplification values (`write_amp_x100`) for trend sparklines.
+    #[cfg(test)]
     pub fn write_amp_series(&self, max_points: usize) -> Vec<Option<u32>> {
         let skip = self.samples.len().saturating_sub(max_points);
         self.samples
@@ -315,10 +316,6 @@ impl AppState {
 
     pub fn current_pool(&self) -> Option<&PoolSession> {
         self.pools.get(self.active_pool)
-    }
-
-    pub fn current_pool_mut(&mut self) -> Option<&mut PoolSession> {
-        self.pools.get_mut(self.active_pool)
     }
 
     pub fn apply_status(&mut self, pool_idx: usize, info: StatusInfo) {

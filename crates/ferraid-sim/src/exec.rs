@@ -187,11 +187,6 @@ impl SimExecutor {
         self.step
     }
 
-    /// Number of tasks still alive (pending or not yet first-polled).
-    pub fn task_count(&self) -> usize {
-        self.tasks.len()
-    }
-
     /// Crash semantics: drop every task future without completing it. Models a
     /// process kill where in-flight operations simply vanish.
     pub fn clear_tasks(&mut self) {

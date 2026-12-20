@@ -1,13 +1,13 @@
-//! Deterministic simulation tests for the on-disk mirrored config store
-//! (`ferraid_core::config_store`) and the member anchor page
-//! (`ferraid_core::meta_region`).
+//! Deterministic simulation tests for the unified 2PC mirrored config store
+//! (`ferraid_core::config_store`) and [`inspect_config_device`].
 //!
-//! These drive the real slot codec / mirror protocol over [`SimDev`]s on the
-//! seeded [`SimExecutor`]. The signature tests are the crash ones: a torn
-//! slot write (executor crash-point sweep + per-sector torn power cut) must
-//! always fall back to a fully-valid previous doc or roll the new one
-//! forward — never a mixed/invalid doc — and assembly must re-propagate the
-//! adopted doc to every stale disk (roll-forward, never roll-back).
+//! These drive the real v2 [`ConfigPage`] / [`AbPair`] / [`ConfigMirror`]
+//! protocol over `8 KiB` [`SimDev`]s on the seeded [`SimExecutor`]. The signature
+//! tests are the crash ones: a torn slot write (executor crash-point sweep +
+//! per-sector torn power cut) must always fall back to a fully-valid previous
+//! doc or roll the new one forward — never a mixed/invalid doc — and assembly
+//! must re-propagate the adopted doc to every stale replica (roll-forward,
+//! never roll-back).
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
@@ -15,81 +15,70 @@ use std::rc::Rc;
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, NoHost, SlotDoc, read_best, read_slot, write_next,
+    CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaOrigin,
+    canonical_meta_hash, read_best, read_both_slots, write_slot,
 };
-use ferraid_core::format::svp::{PAGE_SIZE, PageRole, seal_page};
+use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
+use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
+use ferraid_core::intent::{IntentHeaderPage, IntentParams};
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetadataMode,
-    ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{Anchor, MetaGeometry, MetaParams, probe_anchor};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
-/// A 1-page slot has zero blob capacity (the header takes the whole page),
-/// so sim slots are 2 pages: 1 header page + 1 blob page.
-const SLOT_BYTES: u64 = 2 * PAGE;
-/// Dedicated Partition 2 device length at sim scale.
-const DEV_LEN: u64 = 64 * 1024;
+/// Unified 2-page A/B slot config device length (`8 KiB`).
+const DEV_LEN: u64 = 2 * PAGE;
 
 // ---- rig helpers ---------------------------------------------------------
 
 fn guid(seed: u8) -> Guid {
-    Guid([seed; 32])
+    Guid([seed; 16])
 }
 
-fn base_meta() -> ArrayMeta {
-    let g = geom();
+fn meta_with_members(n_disks: usize) -> ArrayMeta {
+    assert!(n_disks >= 2);
+    let mut members = Vec::with_capacity(n_disks);
+    for i in 0..n_disks - 1 {
+        members.push(MemberMeta {
+            part_uuid: guid((i as u8) + 1),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            usable_bytes: 2 << 20,
+            slot: i as u8,
+            parity_epoch: 0,
+            has_config: true,
+            meta_part_uuid: guid((i as u8) + 0x41),
+            intent_part_uuid: Guid::ZERO,
+        });
+    }
+    members.push(MemberMeta {
+        part_uuid: guid(n_disks as u8),
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        usable_bytes: 2 << 20,
+        slot: 0,
+        parity_epoch: 0,
+        has_config: true,
+        meta_part_uuid: guid((n_disks as u8) + 0x40),
+        intent_part_uuid: Guid::ZERO,
+    });
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid: guid(0xAA),
         array_name: "tank".into(),
         granule_size: 4096,
         region_size: 16384,
-        members: vec![
-            MemberMeta {
-                guid: guid(1),
-                name: "d0".into(),
-                role: MemberRole::Data,
-                state: MemberState::Ok,
-                usable_bytes: 2 << 20,
-                io_offset: 0,
-                slot: None,
-                parity_epoch: 0,
-                tail_geom: Some(g),
-                identity: None,
-            },
-            MemberMeta {
-                guid: guid(2),
-                name: "p0".into(),
-                role: MemberRole::Parity,
-                state: MemberState::Ok,
-                usable_bytes: 2 << 20,
-                io_offset: 0,
-                slot: None,
-                parity_epoch: 0,
-                tail_geom: Some(g),
-                identity: None,
-            },
-        ],
-        replacements: vec![],
+        members,
         lineage: vec![],
     }
 }
 
-/// Sim-scale dedicated Partition 2 geometry (the formula is the contract;
-/// these constants are just scale).
-fn geom() -> MetaGeometry {
-    MetaGeometry::for_data(
-        DEV_LEN,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .unwrap()
+fn base_meta() -> ArrayMeta {
+    meta_with_members(2)
 }
 
 fn make_disks(master: u64, n: usize) -> Vec<SimDev> {
@@ -98,18 +87,18 @@ fn make_disks(master: u64, n: usize) -> Vec<SimDev> {
         .collect()
 }
 
-/// `(disk, geometry)` mirror set over clones of `devs` (SimDev clones share
-/// state, so the originals stay usable for inspection and crashes).
-fn mirror_set(devs: &[SimDev]) -> Vec<(SimDev, MetaGeometry)> {
-    devs.iter().map(|d| (d.clone(), geom())).collect()
+/// Tagged disk replica set over clones of `devs` (SimDev clones share state, so
+/// originals stay usable for inspection and crashes).
+fn mirror_set(devs: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+    devs.iter()
+        .map(|d| (d.clone(), ReplicaOrigin::Disk))
+        .collect()
 }
 
 /// `read_best` on one disk, driven to completion on `ex`.
-fn best_of(ex: &mut SimExecutor, dev: &SimDev) -> Option<SlotDoc> {
+fn best_of(ex: &mut SimExecutor, dev: &SimDev) -> Option<DecodedConfigPage> {
     let d = dev.clone();
-    let g = geom();
-    run_to(ex, async move { read_best(&d, &g, None).await })
-        .expect("read_best is IO-error free here")
+    run_to(ex, async move { read_best(&d, None).await }).expect("read_best is IO-error free here")
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +116,7 @@ fn slot_roundtrip_and_best_pick() {
     let mirror = Rc::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+            async move { ConfigMirror::format(set, base_meta()).await }
         })
         .expect("format succeeds"),
     );
@@ -163,15 +152,13 @@ fn slot_roundtrip_and_best_pick() {
         assert_eq!(doc.seqno, 3, "disk {i} best is the newest");
         assert_eq!(doc.meta.array_name, "tank-v3");
 
-        // Slot alternation preserved: seqno 2 (slot 2 % 2 == 0) is intact.
+        // Slot alternation preserved: seqno 2 (slot 0) is intact while seqno 3 is in slot 1.
         let d = dev.clone();
-        let g = geom();
-        let old = run_to(&mut ex, async move {
-            let win = g.config_slot(&d, 0).unwrap();
-            read_slot(&win, None).await
-        })
-        .expect("slot read")
-        .expect("previous doc still valid in its own slot");
+        let slots = run_to(&mut ex, async move { read_both_slots(&d, None).await })
+            .expect("read_both_slots");
+        let old = slots[0]
+            .as_ref()
+            .expect("previous doc still valid in slot 0");
         assert_eq!(old.seqno, 2, "disk {i} slot 0 holds seqno 2");
         assert_eq!(old.meta.array_name, "tank-v2");
     }
@@ -192,7 +179,7 @@ fn torn_slot_write_falls_back() {
         let mut ex = SimExecutor::from_seed(master);
         let mirror = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+            async move { ConfigMirror::format(set, base_meta()).await }
         })
         .expect("format");
         let before = ex.step_count();
@@ -218,7 +205,7 @@ fn torn_slot_write_falls_back() {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+                async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format");
             let m = Rc::new(mirror);
@@ -241,7 +228,7 @@ fn torn_slot_write_falls_back() {
         let mut ex = SimExecutor::from_seed(seed ^ 0xFF);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+            async move { ConfigMirror::assemble(set, None).await }
         })
         .unwrap_or_else(|e| panic!("k={k}: assemble failed: {e}"));
 
@@ -277,35 +264,46 @@ fn torn_slot_write_falls_back() {
 
 /// Test 3: a disk that missed a committed update is rolled forward. 3 disks
 /// at seqno 1; seqno 2 lands on disks 0 and 1 only (same edited doc, via
-/// write_next directly). Assembly adopts 2, reports the torn adoption, and
+/// `write_slot` directly). Assembly adopts 2, reports the torn adoption, and
 /// repropagates to disk 2.
 #[test]
 fn roll_forward_of_stale_disk() {
     let master = 0x5741_1E01;
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
+    let init = meta_with_members(3);
+    let init_hash = canonical_meta_hash(&init).unwrap();
 
     run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+        let m = init.clone();
+        async move { ConfigMirror::format(set, m).await }
     })
     .expect("format");
 
-    let mut edited = base_meta();
+    let mut edited = init;
     edited.array_name = "tank-v2".into();
     for (i, dev) in devs.iter().take(2).enumerate() {
         let d = dev.clone();
-        let g = geom();
         let m = edited.clone();
         run_to(&mut ex, async move {
-            write_next(&d, &g, 2, 2 + i as u64, &m).await
+            write_slot(
+                &d,
+                0,
+                2,
+                3 + i as u64,
+                CommitPhase::Committed,
+                init_hash,
+                &m,
+            )
+            .await
         })
         .expect("manual seqno-2 write");
     }
 
     let (mirror, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .expect("assemble");
 
@@ -331,12 +329,14 @@ fn stale_disk_never_overrides() {
     let master = 0x57A1_E005;
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
+    let init = meta_with_members(3);
 
     // Live pair: disks 0 and 1, updated to seqno 5.
     let mirror = Rc::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs[..2]);
-            async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+            let m = init.clone();
+            async move { ConfigMirror::format(set, m).await }
         })
         .expect("format"),
     );
@@ -354,16 +354,15 @@ fn stale_disk_never_overrides() {
     // The stale disk only ever saw the original seqno-1 doc.
     {
         let d = devs[2].clone();
-        let g = geom();
         run_to(&mut ex, async move {
-            write_next(&d, &g, 1, 1, &base_meta()).await
+            write_slot(&d, 0, 1, 1, CommitPhase::Committed, Hash128::ZERO, &init).await
         })
         .expect("stale format");
     }
 
     let (mirror, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .expect("assemble");
 
@@ -385,27 +384,38 @@ fn diverged_same_seqno_rejected() {
     let master = 0xD1_5EA5E;
     let devs = make_disks(master, 2);
     let mut ex = SimExecutor::from_seed(master);
+    let init = base_meta();
+    let init_hash = canonical_meta_hash(&init).unwrap();
 
     run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+        let m = init.clone();
+        async move { ConfigMirror::format(set, m).await }
     })
     .expect("format");
 
     for (i, dev) in devs.iter().enumerate() {
-        let mut m = base_meta();
+        let mut m = init.clone();
         m.array_name = format!("brain-{i}");
         let d = dev.clone();
-        let g = geom();
         run_to(&mut ex, async move {
-            write_next(&d, &g, 2, 2 + i as u64, &m).await
+            write_slot(
+                &d,
+                0,
+                2,
+                3 + i as u64,
+                CommitPhase::Committed,
+                init_hash,
+                &m,
+            )
+            .await
         })
         .expect("divergent write");
     }
 
     let err = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .err()
     .expect("assemble must fail");
@@ -424,7 +434,7 @@ fn no_valid_config_errors() {
 
     let err = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .err()
     .expect("blank disks cannot assemble");
@@ -434,118 +444,84 @@ fn no_valid_config_errors() {
     );
 }
 
-/// Test 7: anchor write/probe roundtrip on both geometries; a blank disk, a
-/// bit-flipped anchor, and a wrong-role SVP page at the anchor offset all
-/// probe None (never a wrong decode).
+/// Test 7: `inspect_config_device` roundtrip across Slot A / Slot B; a blank
+/// disk reports `Empty`, a bit-flipped page reports `Invalid`, and a valid
+/// `SealedPage` of the WRONG `PageRole` (e.g. `IntentHeader`) at Slot A reports
+/// `Invalid` (never decodes as a `ConfigPage`).
 #[test]
-fn anchor_probe_roundtrip() {
+fn inspect_config_device_roundtrip_and_rejections() {
     let master = 0xA2C4_0207;
     let mut ex = SimExecutor::from_seed(master);
+    let dev = SimDev::new(DEV_LEN, substream(master, "inspect-dev"));
+    let meta = base_meta();
 
-    // Data-member dedicated Partition 2 disk.
-    let data_dev = SimDev::new(DEV_LEN, substream(master, "anchor-data"));
-    let data_geom = geom();
-    let data_anchor = Anchor::new(
-        guid(0xAA),
-        guid(0x11),
-        MemberRole::Data,
-        data_geom.meta_len(),
-        data_geom.config_slot_bytes(),
-    );
+    // Format puts seqno 1 into both Slot A (epoch 1) and Slot B (epoch 2).
     {
-        let d = data_dev.clone();
+        let d = dev.clone();
+        let m = meta.clone();
         run_to(&mut ex, async move {
-            data_geom
-                .write_anchor(&d, guid(0xAA), guid(0x11), MemberRole::Data)
-                .await
+            ConfigMirror::format(vec![(d, ReplicaOrigin::Disk)], m).await
         })
-        .expect("write data anchor");
+        .expect("format");
     }
     {
-        let d = data_dev.clone();
-        let got = run_to(&mut ex, async move { probe_anchor(&d).await })
-            .expect("probe io")
-            .expect("data anchor found");
-        assert_eq!(got, data_anchor);
+        let d = dev.clone();
+        let rep =
+            run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
+        assert!(matches!(
+            rep.slots[0],
+            SlotInspectStatus::Valid(ref d)
+                if d.seqno == 1 && d.epoch == 1 && d.phase == CommitPhase::Committed
+        ));
+        assert!(matches!(
+            rep.slots[1],
+            SlotInspectStatus::Valid(ref d)
+                if d.seqno == 1 && d.epoch == 2 && d.phase == CommitPhase::Committed
+        ));
     }
 
-    // Parity-member dedicated Partition 2 disk (sim-scale MetaParams).
-    let parity_dev = SimDev::new(28 * 1024, substream(master, "anchor-parity"));
-    let parity_geom = MetaGeometry::for_parity(
-        parity_dev.len_bytes(),
-        256 * 1024,
-        64 * 1024,
-        MetaParams {
-            config_slot_bytes: 4096,
-        },
-    )
-    .unwrap();
-    let parity_anchor = Anchor::new(
-        guid(0xAA),
-        guid(0x22),
-        MemberRole::Parity,
-        parity_geom.meta_len(),
-        parity_geom.config_slot_bytes(),
-    );
-    {
-        let d = parity_dev.clone();
-        run_to(&mut ex, async move {
-            parity_geom
-                .write_anchor(&d, guid(0xAA), guid(0x22), MemberRole::Parity)
-                .await
-        })
-        .expect("write parity anchor");
-    }
-    {
-        let d = parity_dev.clone();
-        let got = run_to(&mut ex, async move { probe_anchor(&d).await })
-            .expect("probe io")
-            .expect("parity anchor found");
-        assert_eq!(got, parity_anchor);
-        assert_eq!(got.role, MemberRole::Parity);
-        assert_eq!(got.meta_len, parity_geom.meta_len());
-    }
-
-    // A blank disk probes None.
-    let blank = SimDev::new(DEV_LEN, substream(master, "anchor-blank"));
+    // Blank disk -> both slots Blank.
+    let blank = SimDev::new(DEV_LEN, substream(master, "inspect-blank"));
     {
         let d = blank.clone();
-        let got = run_to(&mut ex, async move { probe_anchor(&d).await }).expect("probe io");
-        assert_eq!(got, None, "blank disk is not a member");
+        let rep =
+            run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
+        assert_eq!(rep.slots[0], SlotInspectStatus::Blank);
+        assert_eq!(rep.slots[1], SlotInspectStatus::Blank);
     }
 
-    // One durable flipped bit anywhere in the anchor page -> the SVP hash
-    // fails and the probe reports None, never a wrong decode.
-    let mut corrupt_rng = substream(master, "anchor-corruptor");
-    data_dev.corrupt_durable(data_geom.anchor_off() + 40, 1, &mut corrupt_rng);
+    // One flipped bit in Slot A -> ChecksumMismatch, while Slot B remains Valid.
+    let mut corrupt_rng = substream(master, "inspect-corruptor");
+    dev.corrupt_durable(40, 1, &mut corrupt_rng);
     {
-        let d = data_dev.clone();
-        let got = run_to(&mut ex, async move { probe_anchor(&d).await }).expect("probe io");
-        assert_eq!(got, None, "bit-flipped anchor must not decode");
+        let d = dev.clone();
+        let rep =
+            run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
+        assert_eq!(rep.slots[0], SlotInspectStatus::ChecksumMismatch);
+        assert!(matches!(rep.slots[1], SlotInspectStatus::Valid(_)));
     }
 
-    // A valid SVP page of the WRONG role at the anchor offset (e.g. an
-    // intent-log page happening to sit in the last page of a raw disk)
-    // probes None: the role check rejects it before any anchor decode.
-    let imposter = SimDev::new(DEV_LEN, substream(master, "anchor-imposter"));
+    // A valid SealedPage of the WRONG role (`IntentHeader`) in Slot A reports Invalid.
+    let imposter = SimDev::new(DEV_LEN, substream(master, "inspect-imposter"));
     {
         let w = imposter.clone();
+        let hdr = IntentHeaderPage::new(&IntentParams::new(guid(0xAA).0, 16384, 8), 1, true);
+        let bytes = SealedPage::seal_to_bytes(&hdr);
         run_to(&mut ex, async move {
             let mut buf = AlignedBuf::new(PAGE_SIZE);
-            seal_page(
-                PageRole::IntentBitmap,
-                &guid(0xAA).uuid16(),
-                1,
-                &[0u8; 96],
-                buf.as_mut_slice(),
-            )
-            .unwrap();
-            w.write_at(DEV_LEN - PAGE, &buf).await.unwrap();
+            buf.as_mut_slice().copy_from_slice(&bytes);
+            w.write_at(0, &buf).await.unwrap();
             w.flush().await.unwrap();
         });
         let d = imposter.clone();
-        let got = run_to(&mut ex, async move { probe_anchor(&d).await }).expect("probe io");
-        assert_eq!(got, None, "non-anchor SVP page must not probe as an anchor");
+        let rep =
+            run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
+        assert!(
+            matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }),
+            "non-Config SealedPage must be rejected by role check: {:?}",
+            rep.slots[0]
+        );
+        assert_eq!(rep.slots[1], SlotInspectStatus::Blank);
     }
 }
 
@@ -555,8 +531,6 @@ fn anchor_probe_roundtrip() {
 fn update_survives_crash_then_retry() {
     let master = 0x2E71_2408;
 
-    // A few distinct mid-flight crash points (per-sector tearing is seeded,
-    // so each k is deterministic but explores a different partial state).
     for k in [1usize, 4, 8, 13] {
         let seed = master ^ ((k as u64) << 20);
         let devs = make_disks(seed, 2);
@@ -566,7 +540,7 @@ fn update_survives_crash_then_retry() {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+                async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format");
             let m = Rc::new(mirror);
@@ -589,7 +563,7 @@ fn update_survives_crash_then_retry() {
         let mut ex = SimExecutor::from_seed(seed ^ 0xAB);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
-            async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+            async move { ConfigMirror::assemble(set, None).await }
         })
         .unwrap_or_else(|e| panic!("k={k}: assemble failed: {e}"));
         let adopted = report.adopted_seqno;
@@ -598,7 +572,7 @@ fn update_survives_crash_then_retry() {
             "k={k}: adopted an impossible seqno {adopted}"
         );
 
-        // ...and a fresh committed update lands at adopted+1 everywhere.
+        // ...and a fresh committed update lands strictly past adopted everywhere.
         let mirror = Rc::new(mirror);
         let new_seq = {
             let m = mirror.clone();
@@ -631,10 +605,11 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     let master = 0x2E71_2409;
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
+    let init = meta_with_members(3);
 
     let mirror = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+        async move { ConfigMirror::format(set, init).await }
     })
     .expect("format");
     assert_eq!(mirror.seqno(), 1);
@@ -652,7 +627,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 
     // Drop the failed disk 2 and attempt edit_B on [disk 0, disk 1] with a
     // failure on disk 1 so disk 0 gets edit_B while disk 1 still holds edit_A.
-    mirror.set_disks(mirror_set(&devs[0..2]));
+    mirror.set_replicas(mirror_set(&devs[0..2]));
     devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     let (_mirror, res) = run_to(&mut ex, async move {
         let r = mirror.update(|d| d.array_name = "edit-B".into()).await;
@@ -662,16 +637,14 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     devs[1].clear_fault_all(OpKind::Write);
 
     // Verify edit_B allocated a strictly higher seqno (>= 3) in disk 0's
-    // tentative slot (never reusing edit_A's seqno 2).
+    // slot 0 (never reusing edit_A's seqno 2).
     {
         let d0 = devs[0].clone();
-        let g = geom();
-        let s0 = run_to(&mut ex, async move {
-            let win = g.config_slot(&d0, 0).unwrap();
-            read_slot(&win, None).await
-        })
-        .expect("read slot 0")
-        .expect("disk 0 slot 0 holds edit-B tentative");
+        let slots =
+            run_to(&mut ex, async move { read_both_slots(&d0, None).await }).expect("read slot 0");
+        let s0 = slots[0]
+            .as_ref()
+            .expect("disk 0 slot 0 holds edit-B tentative");
         assert!(
             s0.seqno >= 3,
             "edit_B must allocate seqno >= 3, got {}",
@@ -687,7 +660,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     // Committed(1) and advances next_seqno past 3.
     let (assembled, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .expect("reopen after partial edit_A + partial edit_B must not return Diverged");
     assert_eq!(report.adopted_seqno, 1);
@@ -715,7 +688,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     assert!(res.is_err(), "edit_C must fail on disk 1");
     devs[1].clear_fault_all(OpKind::Write);
 
-    mirror.set_disks(mirror_set(&devs[1..3]));
+    mirror.set_replicas(mirror_set(&devs[1..3]));
     let seq_d = run_to(&mut ex, async move {
         mirror.update(|d| d.array_name = "edit-D".into()).await
     })
@@ -727,7 +700,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 
     let (final_m, final_rep) = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::assemble(set, None).await }
     })
     .expect("reopen after dropped disk 0 must not return Diverged");
     assert_eq!(final_rep.adopted_seqno, seq_d);
@@ -749,13 +722,13 @@ fn skipped_seqno_preserves_ab_fallback() {
         let mirror = Rc::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+                async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format"),
         );
 
-        // Fail disk 1 on the first update (burns seqno 2; disk 0 gets seqno 2 in
-        // slot 0, disk 1 still only has seqno 1 in slot 1).
+        // Fail disk 1 on the first update (burns seqno 2; disk 0 gets Tentative(2)
+        // in slot 0, disk 1 keeps seqno 1 in slot 1).
         devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
         {
             let m = mirror.clone();
@@ -776,28 +749,19 @@ fn skipped_seqno_preserves_ab_fallback() {
         };
         assert!(seq >= 3, "failed seqno 2 must not be reused, got {seq}");
 
-        let d1_slot1 = {
+        let slots = {
             let d = devs[1].clone();
-            let g = geom();
-            run_to(&mut ex, async move {
-                let win = g.config_slot(&d, 1).unwrap();
-                read_slot(&win, None).await
-            })
-            .expect("read slot 1")
-            .expect("disk 1 slot 1 (seqno 1 fallback) must remain intact")
+            run_to(&mut ex, async move { read_both_slots(&d, None).await })
+                .expect("read_both_slots")
         };
+        let d1_slot1 = slots[1]
+            .as_ref()
+            .expect("disk 1 slot 1 (seqno 1 fallback) must remain intact");
         assert_eq!(d1_slot1.seqno, 1);
         assert_eq!(d1_slot1.meta.array_name, "tank");
-        let d1_slot0 = {
-            let d = devs[1].clone();
-            let g = geom();
-            run_to(&mut ex, async move {
-                let win = g.config_slot(&d, 0).unwrap();
-                read_slot(&win, None).await
-            })
-            .expect("read slot 0")
-            .expect("disk 1 slot 0 must hold the new skipped-seqno doc")
-        };
+        let d1_slot0 = slots[0]
+            .as_ref()
+            .expect("disk 1 slot 0 must hold the new skipped-seqno doc");
         assert_eq!(d1_slot0.seqno, seq);
         assert_eq!(d1_slot0.meta.array_name, "seq3-safe");
     }
@@ -812,7 +776,7 @@ fn skipped_seqno_preserves_ab_fallback() {
         let mirror = Rc::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
-                async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+                async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format"),
         );
@@ -852,8 +816,8 @@ fn skipped_seqno_preserves_ab_fallback() {
     }
 }
 
-/// Regression (#17.6): two-phase assembly (`read_agree` -> `retain_disks` ->
-/// `roll_forward`) must inspect all disks strictly read-only so callers can
+/// Regression (#17.6): two-phase assembly (`read_agree` -> `retain_replicas`
+/// -> `roll_forward`) must inspect all disks strictly read-only so callers can
 /// exclude `Failed`/ejected disks before rolling forward; a stale `Failed`
 /// disk returning fatal `ErrIo` on write must never wedge assembly or be
 /// mutated.
@@ -862,16 +826,17 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
     let master = 0x2E71_240B;
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
+    let init = meta_with_members(3);
 
     let mut mirror = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::format(set, Vec::<NoHost>::new(), base_meta()).await }
+        async move { ConfigMirror::format(set, init).await }
     })
     .expect("format");
 
     // Advance only disk 0 to seqno 2 (marking member 1 Failed), leaving disk 1
     // (Failed) and disk 2 (stale Ok) at seqno 1.
-    mirror.set_disks(mirror_set(&devs[0..1]));
+    mirror.set_replicas(mirror_set(&devs[0..1]));
     let seq2 = run_to(&mut ex, async move {
         mirror
             .update(|d| {
@@ -891,7 +856,7 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
     // Phase 1: strictly read-only agreement over all 3 disks.
     let mut agreed = run_to(&mut ex, {
         let set = mirror_set(&devs);
-        async move { ConfigMirror::read_agree(set, Vec::<NoHost>::new(), None).await }
+        async move { ConfigMirror::read_agree(set, None).await }
     })
     .expect("read_agree must succeed read-only even with a write-faulted disk");
     assert_eq!(agreed.seqno(), 2);
@@ -904,7 +869,7 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
 
     // Exclude Failed disk 1 before phase 2 roll-forward; active stale disk 2
     // rolls forward cleanly to seqno 2 while disk 1 stays completely untouched.
-    agreed.retain_disks(|idx| idx != 1);
+    agreed.retain_replicas(|idx| idx != 1);
     let (_agreed, report) = run_to(&mut ex, async move {
         let r = agreed.roll_forward().await;
         (agreed, r)

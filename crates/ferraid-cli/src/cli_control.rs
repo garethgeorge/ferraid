@@ -1,7 +1,7 @@
 //! Control-plane RPC clients: `status` (single-pool, `--all`, `--watch`),
 //! `top`, `events` (snapshot + `--follow`), `scrub` / `--verify-only`,
 //! cooperative job control (`cancel`/`pause`/`resume`), and online
-//! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`/`rename`).
+//! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,18 +9,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use ferraid_core::array::{DiskHealth, OpKind};
-use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
+use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_proto::rpc::{
-    ArrayLiveTotals, ConfirmFlags, ConflictReason, DiskLiveRates, DiskOsRates, JobAction,
-    PlanAction, RpcRequest, RpcResponse, StatusInfo,
+    ArrayLiveTotals, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcRequest, RpcResponse,
+    StatusInfo,
 };
 use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome};
+use ferraid_proto::telemetry::{DiskLiveRates, DiskOsRates};
 use serde::Serialize;
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan};
 use crate::render::{
-    self, ColorMode, PoolHealthBadge, PoolSummary, ProgressReporter, RenderStyle, human_bytes,
-    human_duration_ms, human_rate, metadata_mode_str, scheme_with_parity, stdout_is_tty,
+    self, ColorMode, PoolHealthBadge, PoolSummary, ProgressReporter, RenderStyle,
+    config_placement_str, human_bytes, human_duration_ms, human_rate, parity_coding_label,
+    stdout_is_tty,
 };
 use crate::sampler::TelemetrySampler;
 use ferraid_control::control::ipc::{self, IpcClient};
@@ -29,8 +31,8 @@ use ferraid_control::control::pool_service::{
     MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, match_pool_in_list,
     resolve_live_pool,
 };
-use ferraid_datapath::disk::discovery::PoolLocality;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
+use ferraid_datapath::disk::select::PoolLocality;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
@@ -181,6 +183,9 @@ fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
     let Some(ref meta) = kp.meta else {
         return OfflineHealth::Unreadable;
     };
+    if kp.rebuild_pending {
+        return OfflineHealth::RebuildPending;
+    }
     let failed = meta
         .members
         .iter()
@@ -194,10 +199,7 @@ fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
             .count();
         return OfflineHealth::Degraded { failed, parity };
     }
-    if !meta.replacements.is_empty() {
-        return OfflineHealth::RebuildPending;
-    }
-    if kp.config_redundancy_warning.is_some() && meta.metadata_mode == MetadataMode::External {
+    if kp.config_redundancy_warning.is_some() && meta.config_placement == ConfigPlacement::Host {
         return OfflineHealth::ExternalWarn;
     }
     OfflineHealth::Clean
@@ -242,9 +244,9 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
         };
         let scheme = format!(
             "{} ({data_cnt}D+{parity_cnt}P)",
-            scheme_with_parity(st.parity_scheme, parity_cnt)
+            parity_coding_label(parity_cnt)
         );
-        let metadata_mode = metadata_mode_str(st.metadata_mode).to_string();
+        let config_placement = config_placement_str(st.config_placement).to_string();
         let disks = format!("{ok_cnt}/{} ok", st.members.len());
         return PoolSummary {
             name: st.array_name.clone(),
@@ -254,7 +256,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             health_kind: badge,
             health,
             scheme,
-            metadata_mode,
+            config_placement,
             disks,
             note,
             exit_code: code,
@@ -262,7 +264,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
         };
     }
 
-    let (scheme, metadata_mode, total_disks) = if let Some(ref meta) = kp.meta {
+    let (scheme, config_placement, total_disks) = if let Some(ref meta) = kp.meta {
         let d = meta
             .members
             .iter()
@@ -270,14 +272,14 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             .count();
         let p = meta.members.len().saturating_sub(d);
         (
-            format!("{} ({d}D+{p}P)", scheme_with_parity(meta.parity_scheme, p)),
-            metadata_mode_str(meta.metadata_mode).to_string(),
+            format!("{} ({d}D+{p}P)", parity_coding_label(p)),
+            config_placement_str(meta.config_placement).to_string(),
             meta.members.len(),
         )
     } else {
-        ("unknown".into(), "unknown".into(), kp.raw_anchor_count)
+        ("unknown".into(), "unknown".into(), kp.config_replica_count)
     };
-    let found = kp.member_paths.len().max(kp.raw_anchor_count);
+    let found = kp.member_paths.len().max(kp.config_replica_count);
     let disks = if found > 0 {
         format!("{found}/{total_disks} found")
     } else {
@@ -300,7 +302,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
         health_kind,
         health,
         scheme,
-        metadata_mode,
+        config_placement,
         disks,
         note,
         exit_code,
@@ -344,14 +346,14 @@ fn render_pool_list(pools: &[KnownPool], json: bool, style: RenderStyle) -> Resu
 pub fn cmd_pool_list(
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     scan_disks: bool,
     json: bool,
     style: RenderStyle,
 ) -> Result<u8> {
     ensure_scan_disks_root(scan_disks)?;
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_all_pools(&run_dir, host_config_dir, scan_dir, scan_disks)?;
+    let pools = discover_all_pools(&run_dir, host_config_dirs, scan_dir, scan_disks)?;
     render_pool_list(&pools, json, style)
 }
 
@@ -467,7 +469,7 @@ pub fn cmd_top(
     color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let mut out = std::io::stdout();
     cmd_top_with_io(
@@ -477,7 +479,7 @@ pub fn cmd_top(
         color,
         json,
         run_dir,
-        host_config_dir,
+        host_config_dirs,
         &mut out,
     )
 }
@@ -490,11 +492,11 @@ fn cmd_top_with_io<W: Write>(
     color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     out: &mut W,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_local_pools(&run_dir, host_config_dir);
+    let pools = discover_local_pools(&run_dir, host_config_dirs);
     let target = match_pool_in_list(&pools, pool, true)?.clone();
     if !target.is_live {
         bail!(
@@ -534,7 +536,7 @@ pub fn cmd_status(
     interval_ms: u64,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     ensure_scan_disks_root(scan_disks)?;
     let style = RenderStyle::resolve(color, plain);
@@ -546,7 +548,7 @@ pub fn cmd_status(
             color,
             json,
             run_dir,
-            host_config_dir,
+            host_config_dirs,
         );
     }
 
@@ -555,7 +557,7 @@ pub fn cmd_status(
         return cmd_pool_list(
             scan_dir,
             Some(&resolved_run_dir),
-            host_config_dir,
+            host_config_dirs,
             scan_disks,
             json,
             style,
@@ -563,10 +565,10 @@ pub fn cmd_status(
     }
 
     let target = if scan_disks || scan_dir.is_some() {
-        let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan_dir, scan_disks)?;
+        let pools = discover_all_pools(&resolved_run_dir, host_config_dirs, scan_dir, scan_disks)?;
         match_pool_in_list(&pools, pool, true)?.clone()
     } else {
-        let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
+        let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
         if pool.is_none() && locals.len() != 1 {
             return render_pool_list(&locals, json, style);
         }
@@ -620,7 +622,7 @@ pub fn cmd_events(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
@@ -632,7 +634,7 @@ pub fn cmd_events(
         json,
         style,
         run_dir,
-        host_config_dir,
+        host_config_dirs,
         &mut out,
         &mut err,
     )
@@ -647,12 +649,12 @@ fn cmd_events_with_io<W1: Write, W2: Write>(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     out: &mut W1,
     err: &mut W2,
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
     if follow {
         return cmd_events_follow_with_polls(
@@ -772,10 +774,10 @@ pub fn cmd_scrub(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
     match ipc::request(&target.admin_sock, &RpcRequest::Scrub { verify_only })? {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
@@ -890,10 +892,10 @@ pub fn cmd_job_control(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     match ipc::request(&target.admin_sock, &RpcRequest::JobControl { op, action })? {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {
             let action_word = match action {
@@ -1133,10 +1135,10 @@ pub fn cmd_disk_fail(
     disk: &str,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let ran = execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskFail {
@@ -1172,10 +1174,10 @@ pub fn cmd_disk_replace(
     force: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let confirm = ConfirmFlags {
         force,
         ..Default::default()
@@ -1201,10 +1203,10 @@ pub fn cmd_disk_reattach(
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let ran = execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReattach {
@@ -1228,7 +1230,7 @@ pub fn cmd_down(
     force: bool,
     timeout_secs: u64,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     by_ferraid_dir: Option<&Path>,
     json: bool,
     style: RenderStyle,
@@ -1238,7 +1240,7 @@ pub fn cmd_down(
         force,
         timeout_secs,
         run_dir,
-        host_config_dir,
+        host_config_dirs,
         by_ferraid_dir,
         |phase, detail| {
             if !json {
@@ -1339,10 +1341,10 @@ pub fn cmd_down(
 pub(crate) fn render_status_offline_for_test(
     scan_dir: Option<std::path::PathBuf>,
     run_dir: Option<std::path::PathBuf>,
-    host_config_dir: Option<std::path::PathBuf>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<String> {
     let rdir = resolve_run_dir(run_dir.as_deref());
-    let pools = discover_all_pools(&rdir, host_config_dir.as_deref(), scan_dir.as_deref(), true)?;
+    let pools = discover_all_pools(&rdir, host_config_dirs, scan_dir.as_deref(), true)?;
     let mut out = String::new();
     for kp in pools {
         if let Some(ref meta) = kp.meta {
@@ -1365,14 +1367,13 @@ pub(crate) fn render_status_offline_for_test(
 mod tests {
     use super::*;
     use crate::test_support::{
-        MockUdsPool, make_disk, make_mbr_disk, sample_status_info, sample_status_with_metrics,
-        short_tempdir, tempdir, with_recent_jobs, write_test_runtime_meta,
+        MockUdsPool, make_disk, sample_status_info, sample_status_with_metrics, short_tempdir,
+        tempdir, with_recent_jobs, write_test_runtime_meta,
     };
     use ferraid_control::admin::pool_create::{
         CreateOptions, DataInitMode, format_pool_with_options,
     };
     use ferraid_control::control::ipc::EventsReply;
-    use ferraid_core::meta::ParityScheme;
 
     #[test]
     fn offline_status_shows_foreign_gpt_and_local_external_warning() {
@@ -1396,9 +1397,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(orig_host),
+                host_config_dirs: vec![orig_host],
                 ..Default::default()
             },
         )
@@ -1406,8 +1407,8 @@ mod tests {
 
         let off_d0 = dir.path().join("off_d0.img");
         let off_p0 = dir.path().join("off_p0.img");
-        make_mbr_disk(&off_d0, 2 << 20, 0x5500_0001);
-        make_mbr_disk(&off_p0, 2 << 20, 0x5500_0002);
+        make_disk(&off_d0, 20 << 20);
+        make_disk(&off_p0, 20 << 20);
         format_pool_with_options(
             "local_off",
             std::slice::from_ref(&off_d0),
@@ -1415,19 +1416,23 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::External,
+                config_placement: ConfigPlacement::Host,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(local_host.clone()),
+                host_config_dirs: vec![local_host.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let text = render_status_offline_for_test(Some(scan_dir), Some(run_dir), Some(local_host))
-            .unwrap();
+        let text = render_status_offline_for_test(
+            Some(scan_dir),
+            Some(run_dir),
+            std::slice::from_ref(&local_host),
+        )
+        .unwrap();
         assert!(text.contains("pool foreign_pm"), "got:\n{text}");
         assert!(
-            text.contains("mode: gpt   scheme: native   locality: FOREIGN (not imported)"),
+            text.contains("placement: all   locality: FOREIGN (not imported)"),
             "got:\n{text}"
         );
         assert!(
@@ -1436,7 +1441,7 @@ mod tests {
         );
         assert!(text.contains("pool local_off"), "got:\n{text}");
         assert!(
-            text.contains("mode: external   scheme: native   locality: local"),
+            text.contains("placement: host   locality: local"),
             "got:\n{text}"
         );
         assert!(text.contains("SingleConfigCopy"), "got:\n{text}");
@@ -1455,7 +1460,7 @@ mod tests {
         let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
-        let guid = Guid([0x77; 32]);
+        let guid = Guid([0x77; 16]);
         let (sock, _) = write_test_runtime_meta(&run_dir, guid, "mockpool");
 
         let state_slot = Arc::new(Mutex::new(ArrayState::Healthy));
@@ -1470,7 +1475,7 @@ mod tests {
             RpcRequest::Stop { force: false, .. } => {
                 RpcResponse::Conflict(ConflictReason::MountedVdevs {
                     vdevs: vec![(
-                        "d0".into(),
+                        "data-0".into(),
                         vec![VdevMount {
                             mountpoint: "/mnt/my pool".into(),
                             fstype: "xfs".into(),
@@ -1496,7 +1501,7 @@ mod tests {
             1_000,
             None,
             Some(&run_dir),
-            Some(&var_dir),
+            std::slice::from_ref(&var_dir),
         )
         .unwrap();
         assert_eq!(code0, 0);
@@ -1514,7 +1519,7 @@ mod tests {
             1_000,
             None,
             Some(&run_dir),
-            Some(&var_dir),
+            std::slice::from_ref(&var_dir),
         )
         .unwrap();
         assert_eq!(code2, 2);
@@ -1525,7 +1530,7 @@ mod tests {
             false,
             30,
             Some(&run_dir),
-            Some(&var_dir),
+            std::slice::from_ref(&var_dir),
             None,
             true,
             RenderStyle::PLAIN,
@@ -1550,7 +1555,7 @@ mod tests {
         let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
-        let guid = Guid([0x88; 32]);
+        let guid = Guid([0x88; 16]);
         let (sock, _) = write_test_runtime_meta(&run_dir, guid, "jsonpool");
 
         let server = ipc::serve_fn(&sock, move |req| match req {
@@ -1575,19 +1580,26 @@ mod tests {
         };
 
         assert_eq!(
-            cmd_disk_fail("jsonpool", "d0", json_yes, Some(&run_dir), Some(&var_dir)).unwrap(),
+            cmd_disk_fail(
+                "jsonpool",
+                "data-0",
+                json_yes,
+                Some(&run_dir),
+                std::slice::from_ref(&var_dir)
+            )
+            .unwrap(),
             EXIT_OK
         );
         assert_eq!(
             cmd_disk_replace(
                 "jsonpool",
-                "d0",
+                "data-0",
                 Path::new("/dev/null"),
                 true,
                 false,
                 json_yes,
                 Some(&run_dir),
-                Some(&var_dir),
+                std::slice::from_ref(&var_dir),
             )
             .unwrap(),
             EXIT_OK
@@ -1595,11 +1607,11 @@ mod tests {
         assert_eq!(
             cmd_disk_reattach(
                 "jsonpool",
-                "d0",
+                "data-0",
                 true,
                 json_yes,
                 Some(&run_dir),
-                Some(&var_dir),
+                std::slice::from_ref(&var_dir),
             )
             .unwrap(),
             EXIT_OK
@@ -1613,7 +1625,7 @@ mod tests {
                 true,
                 RenderStyle::PLAIN,
                 Some(&run_dir),
-                Some(&var_dir),
+                std::slice::from_ref(&var_dir),
             )
             .unwrap(),
             EXIT_OK
@@ -1626,7 +1638,7 @@ mod tests {
                 true,
                 RenderStyle::PLAIN,
                 Some(&run_dir),
-                Some(&var_dir),
+                std::slice::from_ref(&var_dir),
             )
             .unwrap(),
             EXIT_OK
@@ -1639,7 +1651,7 @@ mod tests {
                 true,
                 RenderStyle::PLAIN,
                 Some(&run_dir),
-                Some(&var_dir),
+                std::slice::from_ref(&var_dir),
             )
             .unwrap(),
             EXIT_OK
@@ -1660,7 +1672,7 @@ mod tests {
         let var_dir = dir.path().join("var");
         std::fs::create_dir_all(&var_dir).unwrap();
 
-        let guid = Guid([0x99; 32]);
+        let guid = Guid([0x99; 16]);
         let (sock, _) = write_test_runtime_meta(&run_dir, guid, "vpool");
 
         let server = ipc::serve_fn(&sock, move |req| match req {
@@ -1702,7 +1714,7 @@ mod tests {
             true,
             RenderStyle::PLAIN,
             Some(&run_dir),
-            Some(&var_dir),
+            std::slice::from_ref(&var_dir),
         )
         .unwrap();
         assert_eq!(code, EXIT_ATTENTION);
@@ -1712,9 +1724,7 @@ mod tests {
 
     #[test]
     fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
-        use ferraid_core::meta::{
-            ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta, ReplacementMeta,
-        };
+        use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MemberMeta};
         use std::collections::BTreeMap;
 
         // Root gating on `--scan-disks`.
@@ -1723,61 +1733,68 @@ mod tests {
         assert!(ensure_scan_disks_root_with_euid(true, 0).is_ok());
         assert!(ensure_scan_disks_root_with_euid(false, 1000).is_ok());
 
-        let base_meta = |mode: MetadataMode, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
-            format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: mode,
-            parity_scheme: ParityScheme::Native,
-            array_guid: Guid([0x33; 32]),
-            array_name: "tank".into(),
-            granule_size: 4096,
-            region_size: 65536,
-            members: vec![
-                MemberMeta {
-                    guid: Guid([1; 32]),
-                    name: "d0".into(),
-                    role: MemberRole::Data,
-                    state: d0_st,
-                    usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: None,
-                    parity_epoch: 0,
-                    tail_geom: None,
-                    identity: None,
-                },
-                MemberMeta {
-                    guid: Guid([2; 32]),
-                    name: "p0".into(),
-                    role: MemberRole::Parity,
-                    state: p0_st,
-                    usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: None,
-                    parity_epoch: 0,
-                    tail_geom: None,
-                    identity: None,
-                },
-            ],
-            replacements: Vec::new(),
-            lineage: Vec::new(),
-        };
+        let base_meta =
+            |placement: ConfigPlacement, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: placement,
+                array_guid: Guid([0x33; 16]),
+                array_name: "tank".into(),
+                granule_size: 4096,
+                region_size: 65536,
+                members: vec![
+                    MemberMeta {
+                        part_uuid: Guid([1; 16]),
+                        role: MemberRole::Data,
+                        state: d0_st,
+                        usable_bytes: 1 << 20,
+                        slot: 0,
+                        parity_epoch: 0,
+                        has_config: placement == ConfigPlacement::All,
+                        meta_part_uuid: if placement == ConfigPlacement::All {
+                            Guid([11; 16])
+                        } else {
+                            Guid::ZERO
+                        },
+                        intent_part_uuid: Guid::ZERO,
+                    },
+                    MemberMeta {
+                        part_uuid: Guid([2; 16]),
+                        role: MemberRole::Parity,
+                        state: p0_st,
+                        usable_bytes: 1 << 20,
+                        slot: 0,
+                        parity_epoch: 0,
+                        has_config: placement != ConfigPlacement::Host,
+                        meta_part_uuid: if placement != ConfigPlacement::Host {
+                            Guid([22; 16])
+                        } else {
+                            Guid::ZERO
+                        },
+                        intent_part_uuid: Guid::ZERO,
+                    },
+                ],
+                lineage: Vec::new(),
+            };
 
-        let make_kp = |meta: Option<ArrayMeta>, warn: Option<&str>| KnownPool {
-            pool_guid: Guid([0x33; 32]),
-            pool_name: "tank".into(),
-            is_live: false,
-            runtime_meta: None,
-            admin_sock: PathBuf::from("/run/ferraid/pools/33/admin.sock"),
-            mon_sock: PathBuf::from("/run/ferraid/pools/33/mon.sock"),
-            meta,
-            config_seqno: 1,
-            locality: PoolLocality::Local,
-            member_paths: BTreeMap::new(),
-            raw_anchor_count: 0,
-            config_redundancy_warning: warn.map(str::to_string),
-        };
+        let make_kp =
+            |meta: Option<ArrayMeta>, warn: Option<&str>, rebuild_pending: bool| KnownPool {
+                pool_guid: Guid([0x33; 16]),
+                pool_name: "tank".into(),
+                is_live: false,
+                runtime_meta: None,
+                admin_sock: PathBuf::from("/run/ferraid/pools/33/admin.sock"),
+                mon_sock: PathBuf::from("/run/ferraid/pools/33/mon.sock"),
+                meta,
+                config_seqno: 1,
+                locality: PoolLocality::Local,
+                member_paths: BTreeMap::new(),
+                config_replica_count: 0,
+                config_redundancy_warning: warn.map(str::to_string),
+                rebuild_pending,
+            };
 
         // 1. Unreadable metadata -> EXIT_ATTENTION, Fail, "unreadable".
-        let summary = build_pool_summary(&make_kp(None, None));
+        let summary = build_pool_summary(&make_kp(None, None, false));
         assert_eq!(summary.exit_code, EXIT_ATTENTION);
         assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
         assert_eq!(summary.health, "unreadable");
@@ -1785,11 +1802,12 @@ mod tests {
         // 2. Single failed member (failed <= parity) -> EXIT_ATTENTION, Warn, degraded.
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
-                MetadataMode::Gpt,
+                ConfigPlacement::All,
                 MemberState::Failed,
                 MemberState::Ok,
             )),
             None,
+            false,
         ));
         assert_eq!(summary.exit_code, EXIT_ATTENTION);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
@@ -1799,38 +1817,34 @@ mod tests {
         // 3. Two failed members (failed > parity) -> EXIT_ATTENTION, Fail, degraded.
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
-                MetadataMode::Gpt,
+                ConfigPlacement::All,
                 MemberState::Failed,
                 MemberState::Failed,
             )),
             None,
+            false,
         ));
         assert_eq!(summary.exit_code, EXIT_ATTENTION);
         assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
         assert_eq!(summary.health, "degraded (2 failed)");
         assert_eq!(summary.note, "ferraid up tank --allow-degraded");
 
-        // 4. Pending replacement -> EXIT_ATTENTION, Warn, "rebuild pending".
-        let mut m_repl = base_meta(MetadataMode::Gpt, MemberState::Ok, MemberState::Ok);
-        m_repl.replacements.push(ReplacementMeta {
-            old: Guid([1; 32]),
-            new: Guid([9; 32]),
-            role: MemberRole::Data,
-            cursor_granule: 4,
-        });
-        let summary = build_pool_summary(&make_kp(Some(m_repl), None));
+        // 4. Pending replacement (failed member + rebuild.state) -> EXIT_ATTENTION, Warn, "rebuild pending".
+        let m_repl = base_meta(ConfigPlacement::All, MemberState::Failed, MemberState::Ok);
+        let summary = build_pool_summary(&make_kp(Some(m_repl), None, true));
         assert_eq!(summary.exit_code, EXIT_ATTENTION);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
         assert_eq!(summary.health, "rebuild pending");
 
-        // 5. External with config redundancy warning -> EXIT_ATTENTION, Warn, "stopped (warn)".
+        // 5. Host placement with config redundancy warning -> EXIT_ATTENTION, Warn, "stopped (warn)".
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
-                MetadataMode::External,
+                ConfigPlacement::Host,
                 MemberState::Ok,
                 MemberState::Ok,
             )),
             Some("SingleConfigCopy"),
+            false,
         ));
         assert_eq!(summary.exit_code, EXIT_ATTENTION);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
@@ -1839,11 +1853,12 @@ mod tests {
         // 6. Clean stopped local pool -> EXIT_OK, Ok, "clean".
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
-                MetadataMode::Gpt,
+                ConfigPlacement::All,
                 MemberState::Ok,
                 MemberState::Ok,
             )),
             None,
+            false,
         ));
         assert_eq!(summary.exit_code, EXIT_OK);
         assert_eq!(summary.health_kind, PoolHealthBadge::Ok);
@@ -1869,7 +1884,7 @@ mod tests {
 
         let run_dir = short_tempdir();
         let host_dir = tempdir();
-        let guid = Guid([0x12; 32]);
+        let guid = Guid([0x12; 16]);
         let (_, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "evpool");
 
         let state = Arc::new(Mutex::new((
@@ -1922,7 +1937,7 @@ mod tests {
             false,
             RenderStyle::PLAIN,
             Some(run_dir.path()),
-            Some(host_dir.path()),
+            &[host_dir.path().to_path_buf()],
             &mut out,
             &mut err,
         )
@@ -1951,7 +1966,7 @@ mod tests {
             false,
             RenderStyle::PLAIN,
             Some(run_dir.path()),
-            Some(host_dir.path()),
+            &[host_dir.path().to_path_buf()],
             &mut out,
             &mut err,
         )
@@ -1987,7 +2002,7 @@ mod tests {
             true,
             RenderStyle::PLAIN,
             Some(run_dir.path()),
-            Some(host_dir.path()),
+            &[host_dir.path().to_path_buf()],
             &mut out,
             &mut err,
         )
@@ -2006,7 +2021,7 @@ mod tests {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                Some(host_dir.path()),
+                &[host_dir.path().to_path_buf()],
             )
             .unwrap(),
             EXIT_OK
@@ -2022,7 +2037,7 @@ mod tests {
 
         let run_dir = short_tempdir();
         let host_dir = tempdir();
-        let guid = Guid([0x23; 32]);
+        let guid = Guid([0x23; 16]);
         let mock = MockUdsPool::start(run_dir.path(), guid, "evfollow");
 
         // 1. Plain long-poll follow with `missed > 0` warning and `boot_id` reset.
@@ -2130,7 +2145,7 @@ mod tests {
             true,
             RenderStyle::PLAIN,
             Some(run_dir.path()),
-            Some(host_dir.path()),
+            &[host_dir.path().to_path_buf()],
             &mut out,
             &mut err,
         )
@@ -2164,7 +2179,7 @@ mod tests {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                Some(host_dir.path()),
+                &[host_dir.path().to_path_buf()],
             )
             .unwrap(),
             EXIT_OK
@@ -2177,7 +2192,7 @@ mod tests {
 
         let run_dir = short_tempdir();
         let host_dir = tempdir();
-        let guid = Guid([0x34; 32]);
+        let guid = Guid([0x34; 16]);
         let mock = MockUdsPool::start(run_dir.path(), guid, "watchpool");
 
         let s1 = sample_status_with_metrics(
@@ -2299,7 +2314,7 @@ mod tests {
                 ColorMode::Never,
                 false,
                 Some(run_dir.path()),
-                Some(host_dir.path()),
+                &[host_dir.path().to_path_buf()],
                 &mut out,
             )
             .unwrap(),
@@ -2325,7 +2340,7 @@ mod tests {
                 ColorMode::Never,
                 true,
                 Some(run_dir.path()),
-                Some(host_dir.path()),
+                &[host_dir.path().to_path_buf()],
                 &mut out,
             )
             .unwrap(),
@@ -2356,7 +2371,7 @@ mod tests {
                 ColorMode::Never,
                 true,
                 Some(run_dir.path()),
-                Some(host_dir.path()),
+                &[host_dir.path().to_path_buf()],
             )
             .unwrap(),
             EXIT_OK

@@ -1,9 +1,13 @@
-//! On-SSD/on-disk persistence formats. Everything is built from
-//! self-verifying pages (SVP): 4 KiB pages carrying a header (magic,
-//! version, role, array UUID, epoch) and an XXH3-128 trailer over the whole
-//! page, so torn or corrupt metadata always fails validation and is never
-//! confused with disk-content corruption.
+//! On-disk and host-side persistence formats.
 //!
-//! - [`svp`] — the self-verifying-page codec (seal/open, header + trailer).
+//! All persistent metadata pages use [`sealed`] (`SealedPage`: 4080-byte
+//! `zerocopy` body + 16-byte `XXH3-128` trailer) paired with [`ab_pair`]
+//! (`AbPair`) for A/B torn-write protection:
+//!
+//! - [`sealed`] — zero-unsafe `SealedPage` framing, `FORMAT_MAGIC`, `FORMAT_VERSION`, and `PageRole`.
+//! - [`ab_pair`] — shared A/B slot reader/writer/epoch-picker (`AbPair`).
+//! - [`config_page`] — zero-unsafe 4080-byte `ConfigPage` wire format and offline config inspector.
 
-pub mod svp;
+pub(crate) mod ab_pair;
+pub mod config_page;
+pub mod sealed;

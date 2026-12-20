@@ -1,58 +1,45 @@
-//! Multi-seed adversarial chaos fuzzer for [`ConfigMirror`] and the on-disk
-//! mirrored config store (`ferraid_core::config_store`).
+//! Multi-seed adversarial chaos fuzzer for [`ConfigMirror`] and the unified
+//! 8 KiB v2 config store (`ferraid_core::config_store`).
 //!
 //! Exercises:
 //! 1. At least 100 deterministic `ChaCha8Rng` seeds across `3..=7` `SimDev` disks
 //!    exercising random partial `update_reporting_failed` faults (fatal & transient),
-//!    `retain_disks` / `set_disks` pruning, chained distinct edits, mid-update
+//!    `retain_replicas` / `set_replicas` pruning, chained distinct edits, mid-update
 //!    power cuts, zombie reappearance, and reboot assembly (`read_agree` +
-//!    `retain_disks` + `roll_forward`).
+//!    `retain_replicas` + `roll_forward`).
 //! 2. Skipped `seqno`s combined with torn slot writes (both cached and lazy-probed
-//!    via `set_disks`, and during `roll_forward`), proving `1 - live_slot` A/B
-//!    alternation never clobbers a disk's sole live slot.
+//!    via `set_replicas`, and during `roll_forward`), proving `1 - live_slot` A/B
+//!    alternation never clobbers a disk's live fallback slot.
 //! 3. Zombie / un-wiped ejected disks reappearing at stale seqnos during
-//!    `read_agree` + `retain_disks` + `roll_forward`, with sticky write/flush
+//!    `read_agree` + `retain_replicas` + `roll_forward`, with sticky write/flush
 //!    fault traps proving excluded/failed disks are NEVER written.
 //! 4. True split-brain detection (`ConfigStoreError::Diverged`) when independent
 //!    partitions commit conflicting documents at equal `seqno`.
-//! 5. Exhaustive power-cut crash-point sweeps mid-`update()` (including
-//!    multi-page blobs) and mid-`roll_forward()` (crash-during-recovery).
+//! 5. Exhaustive power-cut crash-point sweeps mid-`update()` and mid-`roll_forward()`
+//!    (crash-during-recovery).
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::config_store::{
-    ConfigMirror, ConfigStoreError, FailedReplica, NoHost, read_best, read_best_with_slot,
+    ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin, read_best, read_best_with_slot,
 };
-use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, Guid, MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole,
-    MemberState, MetadataMode, ParityScheme, ReplacementMeta,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_LINEAGE_ENTRIES, MemberMeta,
+    MemberRole, MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-/// 1 header page + 3 blob pages (12 KiB JSON capacity, allowing multi-page blobs).
-const SLOT_BYTES: u64 = 4 * PAGE;
-/// Dedicated Partition 2 length: 16 pages = 64 KiB.
-const DISK_LEN: u64 = 16 * PAGE;
-
-fn geom() -> MetaGeometry {
-    MetaGeometry::for_data(
-        DISK_LEN,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim Partition 2 geometry")
-}
+/// Unified 2-page (`8 KiB`) A/B config device length.
+const DISK_LEN: u64 = 2 * PAGE;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&salt.to_le_bytes());
@@ -63,46 +50,41 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
 }
 
 fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
-    let g = geom();
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         members.push(MemberMeta {
-            guid: make_guid(0xD0, i as u8, seed),
-            name: format!("d{i}"),
+            part_uuid: make_guid(0xD0, i as u8, seed),
             role: MemberRole::Data,
             state: MemberState::Ok,
             usable_bytes: 1 << 20,
-            io_offset: 0,
-            slot: None,
+            slot: i as u8,
             parity_epoch: 0,
-            tail_geom: Some(g),
-            identity: None,
+            has_config: true,
+            meta_part_uuid: make_guid(0xF0, i as u8, seed),
+            intent_part_uuid: Guid::ZERO,
         });
     }
     for j in 0..n_parity {
         members.push(MemberMeta {
-            guid: make_guid(0xE0, j as u8, seed),
-            name: format!("p{j}"),
+            part_uuid: make_guid(0xE0, j as u8, seed),
             role: MemberRole::Parity,
             state: MemberState::Ok,
             usable_bytes: 1 << 20,
-            io_offset: 0,
-            slot: None,
+            slot: j as u8,
             parity_epoch: 0,
-            tail_geom: Some(g),
-            identity: None,
+            has_config: true,
+            meta_part_uuid: make_guid(0xF8, j as u8, seed),
+            intent_part_uuid: Guid::ZERO,
         });
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("pool-s{seed}-init"),
         granule_size: 4096,
         region_size: 16384,
         members,
-        replacements: Vec::new(),
         lineage: Vec::new(),
     }
 }
@@ -119,35 +101,31 @@ fn make_devs(seed: u64, n: usize) -> Vec<SimDev> {
         .collect()
 }
 
-fn pairs(devs: &[SimDev]) -> Vec<(SimDev, MetaGeometry)> {
-    let g = geom();
-    devs.iter().map(|d| (d.clone(), g)).collect()
+fn replicas(devs: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+    devs.iter()
+        .map(|d| (d.clone(), ReplicaOrigin::Disk))
+        .collect()
 }
 
-fn pairs_by_indices(devs: &[SimDev], indices: &[usize]) -> Vec<(SimDev, MetaGeometry)> {
-    let g = geom();
-    indices.iter().map(|&i| (devs[i].clone(), g)).collect()
+fn replicas_by_indices(devs: &[SimDev], indices: &[usize]) -> Vec<(SimDev, ReplicaOrigin)> {
+    indices
+        .iter()
+        .map(|&i| (devs[i].clone(), ReplicaOrigin::Disk))
+        .collect()
 }
 
 /// Apply a deterministic, guaranteed-distinct valid mutation to `ArrayMeta`.
-/// Periodically stretches `array_name` beyond 4 KiB so serialized JSON spans
-/// multiple blob pages, exercising multi-page torn writes.
-fn apply_random_edit(
-    meta: &mut ArrayMeta,
-    rng: &mut ChaCha8Rng,
-    edit_id: u64,
-    allow_multipage: bool,
-) {
+fn apply_random_edit(meta: &mut ArrayMeta, rng: &mut ChaCha8Rng, edit_id: u64) {
     let kind: u8 = rng.random_range(0..5);
     match kind {
         0 => {
             meta.array_name = format!("pool-e{edit_id}-{}", rng.random::<u32>());
         }
-        1 if allow_multipage => {
-            // > 4096 bytes of JSON so blob spans 2 pages (header + 2 blob pages).
-            let pad_len = rng.random_range(4200..5200usize);
+        1 => {
             let fill = (b'a' + (edit_id % 26) as u8) as char;
-            let mut name = format!("wide-e{edit_id}-");
+            let prefix = format!("wide-e{edit_id}-");
+            let pad_len = (64 - prefix.len()).min(32);
+            let mut name = prefix;
             name.extend(std::iter::repeat_n(fill, pad_len));
             meta.array_name = name;
         }
@@ -157,28 +135,24 @@ fn apply_random_edit(
                 MemberState::Ok => MemberState::Failed,
                 MemberState::Failed => MemberState::Ok,
             };
-            // Always also stamp name so two back-to-back flips are still distinct.
             meta.array_name = format!("state-e{edit_id}-m{idx}");
         }
         3 => {
-            let idx = rng.random_range(0..meta.members.len());
-            let old = meta.members[idx].guid;
-            let role = meta.members[idx].role;
-            let spare_guid = make_guid(0xF0, (edit_id & 0xFF) as u8, edit_id ^ 0x55AA);
-            meta.replacements.clear();
-            meta.replacements.push(ReplacementMeta {
-                old,
-                new: spare_guid,
-                role,
-                cursor_granule: 0,
-            });
-            meta.array_name = format!("repl-e{edit_id}-m{idx}");
+            let parity_indices: Vec<usize> = meta
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role == MemberRole::Parity)
+                .map(|(idx, _)| idx)
+                .collect();
+            let idx = parity_indices[rng.random_range(0..parity_indices.len())];
+            meta.members[idx].parity_epoch += 1;
+            meta.array_name = format!("epoch-e{edit_id}-m{idx}");
         }
         _ => {
-            meta.replacements.clear();
             let idx = rng.random_range(0..meta.members.len());
-            meta.members[idx].name = format!("disk-{idx}-e{edit_id}");
-            meta.array_name = format!("rename-e{edit_id}");
+            meta.members[idx].usable_bytes += 4096;
+            meta.array_name = format!("grow-e{edit_id}-m{idx}");
         }
     }
     debug_assert_eq!(meta.validate(), Ok(()));
@@ -215,7 +189,7 @@ fn multi_seed_config_mirror_chaos() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs), init_meta.clone()),
         )
         .unwrap_or_else(|e| panic!("seed {seed}: format failed: {e}"));
 
@@ -241,7 +215,7 @@ fn multi_seed_config_mirror_chaos() {
                     edit_id += 1;
                     let mut preview = mirror.current();
                     let mut edit_rng = substream(seed, &format!("edit-{round}-{edit_id}"));
-                    apply_random_edit(&mut preview, &mut edit_rng, edit_id, true);
+                    apply_random_edit(&mut preview, &mut edit_rng, edit_id);
                     let expected_meta = preview.clone();
 
                     let allocated = expected_next_seqno;
@@ -272,8 +246,6 @@ fn multi_seed_config_mirror_chaos() {
                     let chain_len: usize = rng.random_range(1..=2);
                     for c in 0..chain_len {
                         let victim_pos = if active.len() > 1 && rng.random_bool(0.75) {
-                            // Bias toward non-zero so earlier disks actually persist the
-                            // failed seqno before the victim errors.
                             rng.random_range(1..active.len())
                         } else {
                             0
@@ -291,7 +263,7 @@ fn multi_seed_config_mirror_chaos() {
                         let mut preview = mirror.current();
                         let mut edit_rng =
                             substream(seed, &format!("partial-{round}-{c}-{edit_id}"));
-                        apply_random_edit(&mut preview, &mut edit_rng, edit_id, true);
+                        apply_random_edit(&mut preview, &mut edit_rng, edit_id);
                         let attempted_meta = preview.clone();
 
                         let allocated = expected_next_seqno;
@@ -311,7 +283,10 @@ fn multi_seed_config_mirror_chaos() {
 
                         match res {
                             Err((
-                                Some(FailedReplica::Disk(failed_idx)),
+                                Some(FailedReplica {
+                                    index: failed_idx,
+                                    origin: ReplicaOrigin::Disk,
+                                }),
                                 ConfigStoreError::Dev(_),
                             )) => {
                                 assert_eq!(
@@ -332,18 +307,16 @@ fn multi_seed_config_mirror_chaos() {
                         // Decide whether to prune the victim (if >= 2 remain) or keep it.
                         if !transient && active.len() > 2 && rng.random_bool(0.7) {
                             if rng.random_bool(0.5) {
-                                mirror.retain_disks(|i| i != victim_pos);
+                                mirror.retain_replicas(|i| i != victim_pos);
                                 let removed = active.remove(victim_pos);
                                 zombies.push(removed);
                             } else {
                                 let removed = active.remove(victim_pos);
                                 zombies.push(removed);
-                                // Re-set via `set_disks` (resets slot cache to None -> exercises lazy probe).
-                                mirror.set_disks(pairs_by_indices(&devs, &active));
+                                mirror.set_replicas(replicas_by_indices(&devs, &active));
                             }
                         } else if rng.random_bool(0.3) {
-                            // Even without pruning, periodically call `set_disks` to force lazy slot probing.
-                            mirror.set_disks(pairs_by_indices(&devs, &active));
+                            mirror.set_replicas(replicas_by_indices(&devs, &active));
                         }
                     }
 
@@ -351,7 +324,7 @@ fn multi_seed_config_mirror_chaos() {
                     edit_id += 1;
                     let mut preview = mirror.current();
                     let mut edit_rng = substream(seed, &format!("followup-{round}-{edit_id}"));
-                    apply_random_edit(&mut preview, &mut edit_rng, edit_id, true);
+                    apply_random_edit(&mut preview, &mut edit_rng, edit_id);
                     let followup_meta = preview.clone();
 
                     let allocated = expected_next_seqno;
@@ -380,7 +353,7 @@ fn multi_seed_config_mirror_chaos() {
                     edit_id += 1;
                     let mut preview = mirror.current();
                     let mut edit_rng = substream(seed, &format!("crash-{round}-{edit_id}"));
-                    apply_random_edit(&mut preview, &mut edit_rng, edit_id, true);
+                    apply_random_edit(&mut preview, &mut edit_rng, edit_id);
                     let inflight_meta = preview.clone();
 
                     let allocated = expected_next_seqno;
@@ -413,7 +386,6 @@ fn multi_seed_config_mirror_chaos() {
                     // Arm write traps on ALL disks during `read_agree` to prove read-only!
                     let mut all_indices: Vec<usize> =
                         active.iter().chain(zombies.iter()).copied().collect();
-                    // Fisher-Yates shuffle using ChaCha8Rng.
                     for i in (1..all_indices.len()).rev() {
                         let j = rng.random_range(0..=i);
                         all_indices.swap(i, j);
@@ -435,10 +407,9 @@ fn multi_seed_config_mirror_chaos() {
                         arm_write_trap(d);
                     }
 
-                    let all_pairs = pairs_by_indices(&devs, &all_indices);
+                    let all_reps = replicas_by_indices(&devs, &all_indices);
                     let mut reassembled = drive(&mut ex, async move {
-                        ConfigMirror::read_agree(all_pairs, Vec::<NoHost>::new(), Some(&array_guid))
-                            .await
+                        ConfigMirror::read_agree(all_reps, Some(&array_guid)).await
                     })
                     .unwrap_or_else(|e| {
                         panic!("seed {seed} round {round}: post-crash read_agree failed: {e}")
@@ -474,13 +445,12 @@ fn multi_seed_config_mirror_chaos() {
                     for &i in &active {
                         clear_write_trap(&devs[i]);
                     }
-                    // Retain only active disks in `reassembled`, keeping `active` in matching order.
                     let active_set: Vec<usize> = all_indices
                         .iter()
                         .copied()
                         .filter(|i| !zombies.contains(i))
                         .collect();
-                    reassembled.retain_disks(|pos| !zombies.contains(&all_indices[pos]));
+                    reassembled.retain_replicas(|pos| !zombies.contains(&all_indices[pos]));
                     active = active_set;
 
                     // Phase 2: roll_forward must touch ONLY active disks, never trapped zombies.
@@ -511,12 +481,13 @@ fn multi_seed_config_mirror_chaos() {
                     // Every active disk must now durably hold `adopted`.
                     for &i in &active {
                         let dev = devs[i].clone();
-                        let g = geom();
-                        let doc = drive(&mut ex, async move {
-                            read_best(&dev, &g, Some(&array_guid)).await
-                        })
-                        .expect("read_best ok")
-                        .expect("active disk must have valid slot");
+                        let doc =
+                            drive(
+                                &mut ex,
+                                async move { read_best(&dev, Some(&array_guid)).await },
+                            )
+                            .expect("read_best ok")
+                            .expect("active disk must have valid slot");
                         assert_eq!(doc.seqno, adopted);
                         assert_eq!(strip_lineage(doc.meta), strip_lineage(expected_doc.clone()));
                     }
@@ -529,9 +500,9 @@ fn multi_seed_config_mirror_chaos() {
         }
 
         // Final full-set `read_agree` sanity check (including zombies): never Diverged.
-        let all_pairs = pairs(&devs);
+        let all_reps = replicas(&devs);
         let final_agree = drive(&mut ex, async move {
-            ConfigMirror::read_agree(all_pairs, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(all_reps, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("seed {seed}: final read_agree failed: {e}"));
         assert_eq!(final_agree.seqno(), committed_seqno);
@@ -543,25 +514,24 @@ fn multi_seed_config_mirror_chaos() {
 }
 
 // ============================================================================
-// 2. Skipped seqnos + torn slot writes (sole live slot never clobbered)
+// 2. Skipped seqnos + torn slot writes (live fallback slot never clobbered)
 // ============================================================================
 
 #[test]
 fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
-    // Test all three write paths when a disk's SOLE valid slot is slot 1 (seqno 1,
-    // slot 0 blank) and the next write carries an ODD seqno (seqno 3, so naive
-    // `seqno % 2 == 1` would overwrite the sole live slot!):
-    //   Mode 0: cached `disk_slots` in `ConfigMirror::update` after skipped seqno 2
-    //   Mode 1: reset `disk_slots` via `set_disks` (lazy probe) after skipped seqno 2
-    //   Mode 2: `roll_forward` onto a stale disk at seqno 1 (slot 1 only) from seqno 3
+    // Test all three write paths when a disk's live slot is slot 1 (seqno 1,
+    // epoch 2) and the next write carries an ODD seqno (seqno 3, so naive
+    // `seqno % 2 == 1` would overwrite slot 1!):
+    //   Mode 0: cached `AbPair` in `ConfigMirror::update` after skipped seqno 2
+    //   Mode 1: reset `AbPair` cache via `set_replicas` (lazy probe) after skipped seqno 2
+    //   Mode 2: `roll_forward` onto a stale disk at seqno 1 (slot 1 live) from seqno 3
     for mode in 0..3u8 {
         let seed = 0x51A0_0000 + mode as u64;
         let init_meta = make_initial_meta(seed, 2, 1);
         let array_guid = init_meta.array_guid;
 
         let mut new_meta = init_meta.clone();
-        // Multi-page JSON (> 4096 bytes) so tearing hits both blob pages and header.
-        new_meta.array_name = format!("seq3-{}", "Z".repeat(4500));
+        new_meta.array_name = format!("seq3-{}", "Z".repeat(32));
 
         // First measure total steps of the target operation in a clean baseline run.
         let total_steps = {
@@ -569,13 +539,11 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             let mut ex = SimExecutor::from_seed(seed);
             let mut mirror = drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs), init_meta.clone()),
             )
             .expect("format");
             let step_start = match mode {
                 0 | 1 => {
-                    // Fail seqno 2 on disk 0 before any write so all disks still only have
-                    // seqno 1 in slot 1 (slot 0 completely blank), while next_seqno == 3.
                     devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
@@ -585,7 +553,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     assert!(err.is_err());
                     mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                     if mode == 1 {
-                        mirror.set_disks(pairs(&devs));
+                        mirror.set_replicas(replicas(&devs));
                     }
                     let start = ex.step_count();
                     let m_rc = Rc::new(mirror);
@@ -598,8 +566,6 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     start
                 }
                 _ => {
-                    // Disk 0 commits seqno 3 via skipped seqno 2; disks 1 & 2 stay untouched
-                    // at seqno 1 (slot 1 only, slot 0 blank).
                     devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
@@ -607,7 +573,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         m_ref.update(|m| m.array_name = "partial-seq2".into()).await
                     });
                     mirror = Rc::try_unwrap(m_rc).ok().unwrap();
-                    mirror.retain_disks(|i| i == 0);
+                    mirror.retain_replicas(|i| i == 0);
                     let m_rc = Rc::new(mirror);
                     let m_ref = m_rc.clone();
                     let nm = new_meta.clone();
@@ -616,9 +582,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     assert_eq!(s3, 3);
                     drop(m_rc);
 
-                    let p = pairs(&devs);
+                    let reps = replicas(&devs);
                     let assembled = drive(&mut ex, async move {
-                        ConfigMirror::read_agree(p, Vec::<NoHost>::new(), Some(&array_guid)).await
+                        ConfigMirror::read_agree(reps, Some(&array_guid)).await
                     })
                     .expect("read_agree");
                     assert_eq!(assembled.seqno(), 3);
@@ -633,7 +599,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             };
             ex.step_count() - step_start
         };
-        assert!(total_steps > 5, "mode {mode}: expected multi-step op");
+        assert!(total_steps >= 3, "mode {mode}: expected multi-step op");
 
         // Exhaustive crash-point sweep across EVERY step `cut in 0..=total_steps`
         // with adversarial torn-sector survival masks.
@@ -642,7 +608,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             |s| s % 2 == 0, // keep even sectors only (tears every 4 KiB page)
             |s| s % 2 == 1, // keep odd sectors only
             |s| s % 8 < 4,  // keep first half of every page
-            |s| s % 8 >= 4, // keep second half (including SVP trailer!)
+            |s| s % 8 >= 4, // keep second half (including SealedPage trailer!)
             |_| true,       // keep all volatile sectors
         ];
 
@@ -652,11 +618,11 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                 let mut ex = SimExecutor::from_seed(seed);
                 let mut mirror = drive(
                     &mut ex,
-                    ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+                    ConfigMirror::format(replicas(&devs), init_meta.clone()),
                 )
                 .expect("format");
 
-                // Snapshot every disk's initial durable image (seqno 1 in slot 1).
+                // Snapshot every disk's initial durable image (slot 1 holds seqno 1 @ epoch 2).
                 let init_snaps: Vec<Vec<u8>> = devs.iter().map(|d| d.durable_snapshot()).collect();
 
                 let target_mirror = match mode {
@@ -669,7 +635,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         });
                         mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                         if mode == 1 {
-                            mirror.set_disks(pairs(&devs));
+                            mirror.set_replicas(replicas(&devs));
                         }
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
@@ -687,7 +653,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                             m_ref.update(|m| m.array_name = "partial-seq2".into()).await
                         });
                         mirror = Rc::try_unwrap(m_rc).ok().unwrap();
-                        mirror.retain_disks(|i| i == 0);
+                        mirror.retain_replicas(|i| i == 0);
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
                         let nm = new_meta.clone();
@@ -696,10 +662,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         assert_eq!(s3, 3);
                         drop(m_rc);
 
-                        let p = pairs(&devs);
+                        let reps = replicas(&devs);
                         let assembled = drive(&mut ex, async move {
-                            ConfigMirror::read_agree(p, Vec::<NoHost>::new(), Some(&array_guid))
-                                .await
+                            ConfigMirror::read_agree(reps, Some(&array_guid)).await
                         })
                         .expect("read_agree");
                         let m_rc = Rc::new(assembled);
@@ -721,20 +686,19 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     d.power_cut_deterministic(keep);
                 }
 
-                // Core invariant: EVERY disk whose sole live slot was slot 1 MUST STILL
+                // Core invariant: EVERY disk whose live slot was slot 1 MUST STILL
                 // yield a valid doc (seqno 1 in slot 1, OR seqno 3 in slot 0) — NEVER None!
                 let check_disks: &[usize] = if mode == 2 { &[1, 2] } else { &[0, 1, 2] };
                 for &di in check_disks {
                     let dev = devs[di].clone();
-                    let g = geom();
                     let best = drive(&mut ex, async move {
-                        read_best_with_slot(&dev, &g, Some(&array_guid)).await
+                        read_best_with_slot(&dev, Some(&array_guid)).await
                     })
                     .expect("read_best_with_slot ok");
 
                     let (doc, live_slot) = best.unwrap_or_else(|| {
                         panic!(
-                            "mode {mode} cut {cut} mask {mask_idx} disk {di}: sole live slot clobbered!"
+                            "mode {mode} cut {cut} mask {mask_idx} disk {di}: live slot clobbered!"
                         )
                     });
                     match doc.seqno {
@@ -752,10 +716,10 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         other => panic!("unexpected seqno {other}"),
                     }
 
-                    // Stronger check: slot 1's on-disk bytes on this disk must still be
-                    // untouched byte-for-byte (proving seqno 3 never wrote into slot 1!).
-                    let slot1_start = (DISK_LEN - PAGE - SLOT_BYTES) as usize;
-                    let slot1_end = (DISK_LEN - PAGE) as usize;
+                    // Stronger check: slot 1's on-disk bytes (`[PAGE..2*PAGE]`) on this
+                    // disk must still be untouched byte-for-byte (seqno 3 never touched slot 1).
+                    let slot1_start = PAGE as usize;
+                    let slot1_end = (2 * PAGE) as usize;
                     let after_snap = devs[di].durable_snapshot();
                     assert_eq!(
                         &after_snap[slot1_start..slot1_end],
@@ -784,7 +748,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs), init_meta.clone()),
         )
         .expect("format");
 
@@ -796,8 +760,6 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         let mut edit_id = 1u64;
 
         for z_step in 0..n_zombies {
-            // Advance config before ejecting the next zombie so zombies sit at
-            // distinct stale seqnos (including both even & odd seqno parities).
             let bumps: usize = rng.random_range(1..=2);
             for _ in 0..bumps {
                 edit_id += 1;
@@ -812,16 +774,17 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
             let pick_pos = rng.random_range(0..live.len());
             let disk_idx = live.remove(pick_pos);
             zombies.push(disk_idx);
-            mirror.retain_disks(|i| i != pick_pos);
+            mirror.retain_replicas(|i| i != pick_pos);
 
             // Mark the ejected disk Failed on the surviving mirror.
-            let ejected_guid = init_meta.members[disk_idx].guid;
+            let ejected_guid = init_meta.members[disk_idx].part_uuid;
             let m_rc = Rc::new(mirror);
             let m_ref = m_rc.clone();
             drive(&mut ex, async move {
                 m_ref
                     .update(|m| {
-                        if let Some(mm) = m.members.iter_mut().find(|x| x.guid == ejected_guid) {
+                        if let Some(mm) = m.members.iter_mut().find(|x| x.part_uuid == ejected_guid)
+                        {
                             mm.state = MemberState::Failed;
                         }
                         m.array_name = format!("after-eject-{z_step}");
@@ -835,7 +798,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         // Advance the minority surviving set a couple more times; leave one live
         // disk (if >= 2 live) behind by 1 committed seqno to force real roll-forward work.
         if live.len() >= 2 {
-            mirror.retain_disks(|i| i + 1 < live.len());
+            mirror.retain_replicas(|i| i + 1 < live.len());
             let m_rc = Rc::new(mirror);
             let m_ref = m_rc.clone();
             drive(&mut ex, async move {
@@ -870,9 +833,9 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
             order.swap(i, j);
         }
 
-        let p = pairs_by_indices(&devs, &order);
+        let reps = replicas_by_indices(&devs, &order);
         let mut assembled = drive(&mut ex, async move {
-            ConfigMirror::read_agree(p, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(reps, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("seed {seed}: read_agree failed: {e}"));
 
@@ -897,9 +860,9 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
 
         // Retain only members NOT marked Failed in the adopted config.
         let adopted_meta = assembled.current();
-        assembled.retain_disks(|pos| {
+        assembled.retain_replicas(|pos| {
             let disk_idx = order[pos];
-            let guid = init_meta.members[disk_idx].guid;
+            let guid = init_meta.members[disk_idx].part_uuid;
             adopted_meta
                 .member(guid)
                 .is_some_and(|m| m.state == MemberState::Ok)
@@ -958,19 +921,19 @@ fn split_brain_partitions_detected_as_diverged() {
         let mut ex = SimExecutor::from_seed(seed);
         let _ = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs), init_meta.clone()),
         )
         .expect("format");
 
         // Partition A = 0..split, Partition B = split..n_disks.
-        let pa_disks = pairs(&devs[..split]);
+        let pa_reps = replicas(&devs[..split]);
         let part_a = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pa_disks, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(pa_reps, Some(&array_guid)).await
         })
         .expect("part A agree");
-        let pb_disks = pairs(&devs[split..]);
+        let pb_reps = replicas(&devs[split..]);
         let part_b = drive(&mut ex, async move {
-            ConfigMirror::read_agree(pb_disks, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(pb_reps, Some(&array_guid)).await
         })
         .expect("part B agree");
 
@@ -991,18 +954,8 @@ fn split_brain_partitions_detected_as_diverged() {
                     meta_b.members[1].state = MemberState::Failed;
                 }
                 _ => {
-                    meta_a.replacements = vec![ReplacementMeta {
-                        old: meta_a.members[0].guid,
-                        new: make_guid(0xF1, k as u8, seed),
-                        role: meta_a.members[0].role,
-                        cursor_granule: 0,
-                    }];
-                    meta_b.replacements = vec![ReplacementMeta {
-                        old: meta_b.members[0].guid,
-                        new: make_guid(0xF2, k as u8, seed),
-                        role: meta_b.members[0].role,
-                        cursor_granule: 0,
-                    }];
+                    meta_a.members[0].usable_bytes += 4096;
+                    meta_b.members[1].usable_bytes += 8192;
                 }
             }
             let ar = a_rc.clone();
@@ -1020,9 +973,9 @@ fn split_brain_partitions_detected_as_diverged() {
         for d in &devs {
             arm_write_trap(d);
         }
-        let all_p = pairs(&devs);
+        let all_p = replicas(&devs);
         let res = drive(&mut ex, async move {
-            ConfigMirror::read_agree(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(all_p, Some(&array_guid)).await
         });
         match res {
             Err(ConfigStoreError::Diverged { seqno }) => {
@@ -1038,7 +991,7 @@ fn split_brain_partitions_detected_as_diverged() {
     }
 
     // Contrast: two partitions that independently committed IDENTICAL content at
-    // equal seqno (even with different SVP epochs) are NOT diverged!
+    // equal seqno (even with different SealedPage epochs) are NOT diverged!
     let seed = 0x51A1_BEEF;
     let devs = make_devs(seed, 4);
     let init_meta = make_initial_meta(seed, 3, 1);
@@ -1046,24 +999,24 @@ fn split_brain_partitions_detected_as_diverged() {
     let mut ex = SimExecutor::from_seed(seed);
     let _ = drive(
         &mut ex,
-        ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+        ConfigMirror::format(replicas(&devs), init_meta.clone()),
     )
     .expect("format");
 
     let mut same_next = init_meta;
     same_next.array_name = "identical-content".into();
 
-    let pa_disks = pairs(&devs[..2]);
+    let pa_reps = replicas(&devs[..2]);
     let pa = Rc::new(
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(pa_disks, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(pa_reps, Some(&array_guid)).await
         })
         .unwrap(),
     );
-    let pb_disks = pairs(&devs[2..]);
+    let pb_reps = replicas(&devs[2..]);
     let pb = Rc::new(
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(pb_disks, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::read_agree(pb_reps, Some(&array_guid)).await
         })
         .unwrap(),
     );
@@ -1072,15 +1025,13 @@ fn split_brain_partitions_detected_as_diverged() {
     let pa2 = pa.clone();
     let pb2 = pb.clone();
     drive(&mut ex, async move { pa2.update(|m| *m = n1).await }).unwrap();
-    // Bump pb's epoch differently by failing one write before succeeding? No, just
-    // commit identical doc directly at seqno 2.
     drive(&mut ex, async move { pb2.update(|m| *m = n2).await }).unwrap();
     drop(pa);
     drop(pb);
 
-    let all_p = pairs(&devs);
+    let all_p = replicas(&devs);
     let agreed = drive(&mut ex, async move {
-        ConfigMirror::read_agree(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+        ConfigMirror::read_agree(all_p, Some(&array_guid)).await
     })
     .expect("identical content at equal seqno must agree");
     assert_eq!(agreed.seqno(), 2);
@@ -1097,9 +1048,8 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     let init_meta = make_initial_meta(seed, 3, 1);
     let array_guid = init_meta.array_guid;
 
-    let mut multi_page_meta = init_meta.clone();
-    // ~6 KiB JSON -> 2 blob pages + 1 header page per disk = 12 page writes + 4 flushes.
-    multi_page_meta.array_name = format!("sweep-{}", "Q".repeat(5500));
+    let mut next_meta = init_meta.clone();
+    next_meta.array_name = format!("sweep-{}", "Q".repeat(32));
 
     // --- Part A: Exhaustive mid-update() crash sweep ---
     let update_steps = {
@@ -1108,13 +1058,13 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs), init_meta.clone()),
             )
             .unwrap(),
         );
         let start = ex.step_count();
         let m2 = m.clone();
-        let nm = multi_page_meta.clone();
+        let nm = next_meta.clone();
         drive(&mut ex, async move { m2.update(|x| *x = nm).await }).unwrap();
         ex.step_count() - start
     };
@@ -1130,13 +1080,13 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs), init_meta.clone()),
             )
             .unwrap(),
         );
         {
             let m2 = m.clone();
-            let nm = multi_page_meta.clone();
+            let nm = next_meta.clone();
             ex.spawn(async move {
                 let _ = m2.update(|x| *x = nm).await;
             });
@@ -1151,9 +1101,9 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             d.power_cut();
         }
 
-        let all_p = pairs(&devs);
+        let all_p = replicas(&devs);
         let (assembled, report) = drive(&mut ex, async move {
-            ConfigMirror::assemble(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::assemble(all_p, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("mid-update cut {cut}: assemble failed: {e}"));
 
@@ -1165,7 +1115,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             2 => {
                 assert_eq!(
                     strip_lineage(assembled.current()),
-                    strip_lineage(multi_page_meta.clone())
+                    strip_lineage(next_meta.clone())
                 );
                 saw_new += 1;
                 if report.torn_adopted {
@@ -1180,10 +1130,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let expected_meta = assembled.current();
         for (i, d) in devs.iter().enumerate() {
             let dev = d.clone();
-            let g = geom();
-            let doc = drive(&mut ex, async move {
-                read_best(&dev, &g, Some(&array_guid)).await
-            })
+            let doc = drive(
+                &mut ex,
+                async move { read_best(&dev, Some(&array_guid)).await },
+            )
             .unwrap()
             .unwrap_or_else(|| panic!("cut {cut} disk {i}: missing config after assemble"));
             assert_eq!(doc.seqno, expected_seq);
@@ -1193,14 +1143,12 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     assert!(saw_old > 0 && saw_new > 0 && saw_torn_adopted > 0);
 
     // --- Part B: Exhaustive mid-roll_forward() crash-during-recovery sweep ---
-    // Setup: disk 0 holds seqno 3 (multi-page); disks 1, 2, 3 are stale at seqno 1
-    // (sole valid slot 1, slot 0 blank — same `% 2` parity as seqno 3!).
     let setup_torn_state = |run_seed: u64| -> (Vec<SimDev>, SimExecutor) {
         let devs = make_devs(run_seed, 4);
         let mut ex = SimExecutor::from_seed(run_seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(pairs(&devs), Vec::<NoHost>::new(), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs), init_meta.clone()),
         )
         .unwrap();
         // Skip seqno 2 by failing disk 0 on write.
@@ -1214,11 +1162,11 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             .is_err()
         );
         mirror = Rc::try_unwrap(m).ok().unwrap();
-        // Commit seqno 3 on disk 0 only so disks 1..4 remain at seqno 1 (sole valid slot 1).
-        mirror.retain_disks(|i| i == 0);
+        // Commit seqno 3 on disk 0 only so disks 1..4 remain at seqno 1 (slot 1 live).
+        mirror.retain_replicas(|i| i == 0);
         let m = Rc::new(mirror);
         let m2 = m.clone();
-        let nm = multi_page_meta.clone();
+        let nm = next_meta.clone();
         assert_eq!(
             drive(&mut ex, async move { m2.update(|x| *x = nm).await }).unwrap(),
             3
@@ -1232,10 +1180,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
 
     let rf_steps = {
         let (devs, mut ex) = setup_torn_state(seed);
-        let all_p = pairs(&devs);
+        let all_p = replicas(&devs);
         let m = Rc::new(
             drive(&mut ex, async move {
-                ConfigMirror::read_agree(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+                ConfigMirror::read_agree(all_p, Some(&array_guid)).await
             })
             .unwrap(),
         );
@@ -1246,14 +1194,14 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         assert_eq!(rep.repropagated, vec![1, 2, 3]);
         ex.step_count() - start
     };
-    assert!(rf_steps > 10);
+    assert!(rf_steps > 4);
 
     for cut in 0..=rf_steps {
         let (devs, mut ex) = setup_torn_state(seed ^ cut.wrapping_mul(0x517C));
-        let all_p = pairs(&devs);
+        let all_p = replicas(&devs);
         let m = Rc::new(
             drive(&mut ex, async move {
-                ConfigMirror::read_agree(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+                ConfigMirror::read_agree(all_p, Some(&array_guid)).await
             })
             .unwrap(),
         );
@@ -1274,15 +1222,12 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             d.power_cut();
         }
 
-        // Reboot again: MUST still adopt seqno 3 (monotonic, never rolled back to 1!),
-        // every disk must still have a valid slot (never clobbered!), and second
-        // roll_forward must finish cleanly.
         for (i, d) in devs.iter().enumerate() {
             let dev = d.clone();
-            let g = geom();
-            let pre = drive(&mut ex, async move {
-                read_best(&dev, &g, Some(&array_guid)).await
-            })
+            let pre = drive(
+                &mut ex,
+                async move { read_best(&dev, Some(&array_guid)).await },
+            )
             .unwrap()
             .unwrap_or_else(|| panic!("rf cut {cut} disk {i}: lost sole valid slot!"));
             assert!(
@@ -1292,9 +1237,9 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             );
         }
 
-        let all_p = pairs(&devs);
+        let all_p = replicas(&devs);
         let (final_m, _) = drive(&mut ex, async move {
-            ConfigMirror::assemble(all_p, Vec::<NoHost>::new(), Some(&array_guid)).await
+            ConfigMirror::assemble(all_p, Some(&array_guid)).await
         })
         .unwrap_or_else(|e| panic!("rf cut {cut}: recovery reboot failed: {e}"));
         assert_eq!(
@@ -1304,22 +1249,19 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         );
         assert_eq!(
             strip_lineage(final_m.current()),
-            strip_lineage(multi_page_meta.clone())
+            strip_lineage(next_meta.clone())
         );
 
         for (i, d) in devs.iter().enumerate() {
             let dev = d.clone();
-            let g = geom();
-            let post = drive(&mut ex, async move {
-                read_best(&dev, &g, Some(&array_guid)).await
-            })
+            let post = drive(
+                &mut ex,
+                async move { read_best(&dev, Some(&array_guid)).await },
+            )
             .unwrap()
             .unwrap_or_else(|| panic!("rf cut {cut} disk {i}: missing post-assemble"));
             assert_eq!(post.seqno, 3);
-            assert_eq!(
-                strip_lineage(post.meta),
-                strip_lineage(multi_page_meta.clone())
-            );
+            assert_eq!(strip_lineage(post.meta), strip_lineage(next_meta.clone()));
         }
     }
 }

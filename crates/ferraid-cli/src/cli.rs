@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
-use ferraid_core::meta::{MemberRole, MemberState, MetadataMode};
+use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 
 use crate::render::{self, ColorMode, RenderStyle};
@@ -21,22 +21,26 @@ use ferraid_datapath::disk::planner::check_confirmations;
 
 // ---- Value enums -----------------------------------------------------------
 
-/// CLI value enum for `pool create --mode`.
+/// CLI value enum for `pool create --config-placement`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliMetadataMode {
-    /// Symmetric 2-partition GPT on every member disk (default).
-    #[value(name = "gpt")]
-    Gpt,
-    /// Zero-touch on all disks: config.json + intent_p*.img on host storage.
-    #[value(name = "external")]
-    External,
+pub enum CliConfigPlacement {
+    /// On-disk GPT Partition 2 `ConfigPage` replica on every member + host `config.img` (default).
+    #[value(name = "all")]
+    All,
+    /// On-disk GPT Partition 2 `ConfigPage` replica on parity members only + host `config.img` (1 MiB tail headroom on fresh data disks).
+    #[value(name = "parity")]
+    Parity,
+    /// Host-only `config.img` + `intent_p*.img` replicas (zero ferraid metadata partitions added on member disks).
+    #[value(name = "host")]
+    Host,
 }
 
-impl From<CliMetadataMode> for MetadataMode {
-    fn from(m: CliMetadataMode) -> Self {
-        match m {
-            CliMetadataMode::Gpt => MetadataMode::Gpt,
-            CliMetadataMode::External => MetadataMode::External,
+impl From<CliConfigPlacement> for ConfigPlacement {
+    fn from(p: CliConfigPlacement) -> Self {
+        match p {
+            CliConfigPlacement::All => ConfigPlacement::All,
+            CliConfigPlacement::Parity => ConfigPlacement::Parity,
+            CliConfigPlacement::Host => ConfigPlacement::Host,
         }
     }
 }
@@ -159,7 +163,7 @@ pub struct ServeArgs {
     /// Explicit member device paths (repeatable; skips scanning).
     #[arg(long)]
     pub device: Vec<PathBuf>,
-    /// Directory to scan for member devices (default: /dev/disk/by-id).
+    /// Directory to scan for member devices (default: /sys/block whole block devices).
     #[arg(long)]
     pub scan_dir: Option<PathBuf>,
     /// Override directory for external write-intent logs (`intent_p*.img`).
@@ -168,10 +172,6 @@ pub struct ServeArgs {
     /// Override base directory for `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
     #[arg(long)]
     pub by_ferraid_dir: Option<PathBuf>,
-    /// Peer host config backup directory (repeatable; stores
-    /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
-    #[arg(long = "config-backup")]
-    pub config_backup: Vec<PathBuf>,
     /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
     #[arg(long, value_enum, default_value_t = CliIntentErrorPolicy::DegradeLog)]
     pub intent_error_policy: CliIntentErrorPolicy,
@@ -182,19 +182,18 @@ impl ServeArgs {
         self,
         pool: String,
         run_dir: Option<PathBuf>,
-        host_config_dir: Option<PathBuf>,
+        host_config_dirs: Vec<PathBuf>,
     ) -> PoolServiceConfig {
         PoolServiceConfig {
             pool,
             run_dir,
-            host_config_dir,
+            host_config_dirs,
             by_ferraid_dir: self.by_ferraid_dir,
             devices: self.device,
             scan_dir: self.scan_dir,
             intent_log_dir: self.intent_log_dir,
             allow_degraded: self.allow_degraded,
             read_only: self.read_only,
-            config_backups: self.config_backup,
             external_intent_policy: self.intent_error_policy.into(),
         }
     }
@@ -213,10 +212,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub run_dir: Option<PathBuf>,
 
-    /// Override host config store base directory (default:
-    /// $FERRAID_VAR_DIR/pools or /var/lib/ferraid/pools).
-    #[arg(long, global = true)]
-    pub host_config_dir: Option<PathBuf>,
+    /// Equal host config store base directory (repeatable; stores
+    /// `<dir>/<pool_guid>/config.img`; defaults to $FERRAID_VAR_DIR/pools or
+    /// /var/lib/ferraid/pools).
+    #[arg(long = "host-config-dir", global = true)]
+    pub host_config_dirs: Vec<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -236,7 +236,7 @@ pub enum Command {
         /// Show all known pools in a summary table.
         #[arg(long)]
         all: bool,
-        /// Probe `/dev/disk/by-id` block devices for foreign/unregistered pools (requires root).
+        /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
         #[arg(long)]
         scan_disks: bool,
         /// Telemetry tick cadence in seconds for `--watch` (1..=60, default 1).
@@ -369,10 +369,24 @@ pub enum Command {
         action: PoolCommand,
     },
 
-    /// Member disk administration (`fail`, `replace`, `reattach`, `add`, `remove`, `rename`, `wipe`, `rebind`).
+    /// Member disk administration (`fail`, `replace`, `reattach`, `add`, `remove`, `wipe`, `rebind`).
     Disk {
         #[command(subcommand)]
         action: DiskCommand,
+    },
+
+    /// Inspect A/B `ConfigPage` slots on a disk, GPT Partition 2, `config.img`, or pool target.
+    InspectConfig {
+        /// File path / block device / partition node, OR pool name / unique >=4-char hex GUID prefix.
+        target: String,
+        /// Explicit member device paths (repeatable; used when resolving a pool target).
+        #[arg(long)]
+        device: Vec<PathBuf>,
+        /// Directory to scan for GPT Partition 2 replicas when resolving a pool target.
+        #[arg(long)]
+        scan_dir: Option<PathBuf>,
+        #[command(flatten)]
+        output: OutputArgs,
     },
 
     /// Internal udev helper (`udev-link`).
@@ -404,34 +418,29 @@ pub enum PoolCommand {
         /// Optional device directory to scan for foreign pools.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        /// Probe `/dev/disk/by-id` block devices for foreign/unregistered pools (requires root).
+        /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
         #[arg(long)]
         scan_disks: bool,
         #[command(flatten)]
         output: OutputArgs,
     },
 
-    /// Initialize a new pool (defaults to symmetric `--mode gpt`).
+    /// Initialize a new pool (defaults to `--config-placement all`).
     Create {
         /// Pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
         pool: String,
-        /// Data disk device path (repeatable; order defines d0, d1, ...).
+        /// Data disk device path (repeatable; order defines data-0, data-1, ...).
         #[arg(long, required = true)]
         data: Vec<PathBuf>,
-        /// Parity disk device path (repeatable; order defines p0, p1, ...).
+        /// Parity disk device path (repeatable; order defines parity-0, parity-1, ...).
         #[arg(long, required = true)]
         parity: Vec<PathBuf>,
-        /// Metadata persistence mode (`gpt` or `external`; default: `gpt`).
-        #[arg(long, value_enum, default_value_t = CliMetadataMode::Gpt)]
-        mode: CliMetadataMode,
-        /// Directory for external write-intent logs (`intent_p*.img`),
-        /// supported in both `--mode gpt` and `--mode external`.
+        /// Config replica placement policy (`all`, `parity`, or `host`; default: `all`).
+        #[arg(long, value_enum, default_value_t = CliConfigPlacement::All)]
+        config_placement: CliConfigPlacement,
+        /// Directory for external write-intent logs (`intent_p*.img`).
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
-        /// Peer host config backup directory (repeatable; stores
-        /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
-        #[arg(long = "config-backup")]
-        config_backup: Vec<PathBuf>,
         /// Stripe-lock / background-step granule size in bytes.
         #[arg(long, default_value_t = DEFAULT_GRANULE_SIZE)]
         granule_size: u64,
@@ -460,10 +469,6 @@ pub enum PoolCommand {
         /// Preserve existing parity epochs instead of forcing full parity resync.
         #[arg(long)]
         trust_existing_parity: bool,
-        /// Peer host config backup directory (repeatable; stores
-        /// `<dir>/<pool_guid>/config.json` + `config.tentative.json` as 2PC replicas).
-        #[arg(long = "config-backup")]
-        config_backup: Vec<PathBuf>,
         #[command(flatten)]
         plan: PlanArgs,
         #[command(flatten)]
@@ -589,25 +594,6 @@ pub enum DiskCommand {
         /// Override directory for external write-intent logs.
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
-        #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-
-    /// Rename a member disk in a stopped pool (offline only).
-    Rename {
-        pool: String,
-        /// Existing member name or GUID prefix.
-        disk: String,
-        /// New member name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
-        new_name: String,
-        /// Existing member device paths (offline rename only).
-        #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for member devices (offline rename only).
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
         #[command(flatten)]
         plan: PlanArgs,
         #[command(flatten)]
@@ -765,7 +751,7 @@ fn dispatch_job_control(
     action: JobAction,
     output: OutputArgs,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     crate::cli_control::cmd_job_control(
         pool,
@@ -774,7 +760,7 @@ fn dispatch_job_control(
         output.json,
         output.style(),
         run_dir,
-        host_config_dir,
+        host_config_dirs,
     )
 }
 
@@ -782,7 +768,7 @@ fn dispatch_job_control(
 /// (`0`, `1`, `2`, or `3`).
 pub fn dispatch(cli: Cli) -> Result<u8> {
     let run_dir = cli.run_dir;
-    let host_config_dir = cli.host_config_dir;
+    let host_config_dirs = cli.host_config_dirs;
 
     match cli.command {
         Command::Status {
@@ -804,7 +790,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             interval.saturating_mul(1_000),
             scan_dir.as_deref(),
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Top {
             pool,
@@ -817,7 +803,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             output.color.into(),
             output.json,
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Events {
             pool,
@@ -833,7 +819,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             output.json,
             output.style(),
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Up {
             pool,
@@ -842,7 +828,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             serve,
         } => {
             crate::cli_daemon::cmd_up(
-                serve.into_service_config(pool, run_dir, host_config_dir),
+                serve.into_service_config(pool, run_dir, host_config_dirs),
                 foreground,
                 json,
             )?;
@@ -859,7 +845,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             force,
             timeout,
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
             by_ferraid_dir.as_deref(),
             output.json,
             output.style(),
@@ -876,7 +862,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             output.json,
             output.style(),
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Cancel { pool, job, output } => dispatch_job_control(
             &pool,
@@ -884,7 +870,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             JobAction::Cancel,
             output,
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Pause { pool, job, output } => dispatch_job_control(
             &pool,
@@ -892,7 +878,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             JobAction::Pause,
             output,
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Resume { pool, job, output } => dispatch_job_control(
             &pool,
@@ -900,13 +886,13 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             JobAction::Resume,
             output,
             run_dir.as_deref(),
-            host_config_dir.as_deref(),
+            &host_config_dirs,
         ),
         Command::Serve { pool, serve } => {
             crate::cli_daemon::cmd_serve(serve.into_service_config(
                 pool,
                 run_dir,
-                host_config_dir,
+                host_config_dirs,
             ))?;
             Ok(EXIT_OK)
         }
@@ -918,7 +904,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             } => crate::cli_control::cmd_pool_list(
                 scan_dir.as_deref(),
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
                 scan_disks,
                 output.json,
                 output.style(),
@@ -927,9 +913,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 pool,
                 data,
                 parity,
-                mode,
+                config_placement,
                 intent_log_dir,
-                config_backup,
                 granule_size,
                 region_size,
                 keep_existing_data,
@@ -942,12 +927,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     DataInitMode::Fresh
                 };
                 let opts = ferraid_control::admin::pool_create::CreateOptions {
-                    metadata_mode: mode.into(),
+                    config_placement: config_placement.into(),
                     data_init,
                     force: plan.force,
-                    host_config_dir,
-                    meta_dir: intent_log_dir,
-                    config_mirrors: config_backup,
+                    host_config_dirs,
+                    intent_log_dir,
                     ..Default::default()
                 };
                 crate::cli_offline::cmd_pool_create(
@@ -965,7 +949,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 device,
                 scan_dir,
                 trust_existing_parity,
-                config_backup,
                 plan,
                 output,
             } => crate::cli_offline::cmd_pool_import(
@@ -973,8 +956,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &device,
                 scan_dir,
                 trust_existing_parity,
-                host_config_dir.as_deref(),
-                &config_backup,
+                &host_config_dirs,
                 run_dir.as_deref(),
                 plan.into_confirm(output),
             ),
@@ -991,7 +973,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &device,
                 scan_dir,
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
                 plan.into_confirm(output),
             ),
             PoolCommand::Recover {
@@ -1005,7 +987,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &device,
                 scan_dir,
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
                 plan.into_confirm(output),
             ),
         },
@@ -1020,7 +1002,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &disk,
                 plan.into_confirm(output),
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
             ),
             DiskCommand::Replace {
                 pool,
@@ -1037,7 +1019,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 plan.force,
                 plan.into_confirm(output),
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
             ),
             DiskCommand::Reattach {
                 pool,
@@ -1051,7 +1033,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 no_wait,
                 plan.into_confirm(output),
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
             ),
             DiskCommand::Add {
                 pool,
@@ -1071,8 +1053,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 let opts = ferraid_control::admin::pool_admin::AddOptions {
                     data_init,
                     force: plan.force,
-                    host_config_dir,
-                    meta_dir: intent_log_dir,
+                    host_config_dirs,
+                    intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
                 crate::cli_offline::cmd_disk_add(
@@ -1096,8 +1078,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 output,
             } => {
                 let opts = ferraid_control::admin::pool_admin::RemoveOptions {
-                    host_config_dir,
-                    meta_dir: intent_log_dir,
+                    host_config_dirs,
+                    intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
                 crate::cli_offline::cmd_disk_remove(
@@ -1112,24 +1094,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     plan.into_confirm(output),
                 )
             }
-            DiskCommand::Rename {
-                pool,
-                disk,
-                new_name,
-                device,
-                scan_dir,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_disk_rename(
-                &pool,
-                &disk,
-                &new_name,
-                &device,
-                scan_dir,
-                run_dir.as_deref(),
-                host_config_dir.as_deref(),
-                plan.into_confirm(output),
-            ),
             DiskCommand::Wipe {
                 devices,
                 confirm_pool,
@@ -1140,7 +1104,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &confirm_pool,
                 plan.force,
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
                 plan.into_confirm(output),
             ),
             DiskCommand::Rebind {
@@ -1157,10 +1121,23 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 &device,
                 plan.force,
                 run_dir.as_deref(),
-                host_config_dir.as_deref(),
+                &host_config_dirs,
                 plan.into_confirm(output),
             ),
         },
+        Command::InspectConfig {
+            target,
+            device,
+            scan_dir,
+            output,
+        } => crate::inspect_config::cmd_inspect_config(
+            &target,
+            &device,
+            scan_dir.as_deref(),
+            &host_config_dirs,
+            output.json,
+            output.style(),
+        ),
         Command::Internal { action } => match action {
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;
@@ -1218,9 +1195,9 @@ mod tests {
             "/dev/sda",
             "--parity",
             "/dev/sdb",
-            "--config-backup",
+            "--host-config-dir",
             "/mnt/usb",
-            "--config-backup",
+            "--host-config-dir",
             "/mnt/nas",
             "--keep-existing-data",
             "--intent-log-dir",
@@ -1229,39 +1206,61 @@ mod tests {
             "--yes",
         ])
         .unwrap();
+        assert_eq!(
+            cli.host_config_dirs,
+            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
+        );
         match cli.command {
             Command::Pool {
                 action:
                     PoolCommand::Create {
                         pool,
-                        mode,
+                        config_placement,
                         keep_existing_data,
                         intent_log_dir,
                         plan: PlanArgs { dry_run, yes, .. },
-                        config_backup,
                         ..
                     },
             } => {
                 assert_eq!(pool, "tank");
-                assert_eq!(mode, CliMetadataMode::Gpt);
+                assert_eq!(config_placement, CliConfigPlacement::All);
                 assert!(keep_existing_data && dry_run && yes);
                 assert_eq!(intent_log_dir, Some(PathBuf::from("/mnt/nvme/intents")));
-                assert_eq!(
-                    config_backup,
-                    vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
-                );
             }
             other => panic!("unexpected: {other:?}"),
         }
 
-        // `--mode external` parses cleanly.
-        let ext = Cli::try_parse_from([
+        // `--config-placement parity` and `--config-placement host` parse cleanly.
+        let par = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "create",
+            "parpool",
+            "--config-placement",
+            "parity",
+            "--data",
+            "/dev/sda",
+            "--parity",
+            "/dev/sdb",
+        ])
+        .unwrap();
+        assert!(matches!(
+            par.command,
+            Command::Pool {
+                action: PoolCommand::Create {
+                    config_placement: CliConfigPlacement::Parity,
+                    ..
+                }
+            }
+        ));
+
+        let host = Cli::try_parse_from([
             "ferraid",
             "pool",
             "create",
             "extpool",
-            "--mode",
-            "external",
+            "--config-placement",
+            "host",
             "--data",
             "/dev/sda",
             "--parity",
@@ -1271,10 +1270,10 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(
-            ext.command,
+            host.command,
             Command::Pool {
                 action: PoolCommand::Create {
-                    mode: CliMetadataMode::External,
+                    config_placement: CliConfigPlacement::Host,
                     ..
                 }
             }
@@ -1282,6 +1281,10 @@ mod tests {
 
         // Legacy flags are rejected cleanly.
         for bad in [
+            vec![
+                "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
+                "--mode", "gpt",
+            ],
             vec![
                 "ferraid",
                 "pool",
@@ -1367,6 +1370,33 @@ mod tests {
         assert!(Cli::try_parse_from(["ferraid", "cancel", "scrub"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "serve"]).is_err());
 
+        // Top-level `inspect-config` parses target + options cleanly.
+        let ic = Cli::try_parse_from([
+            "ferraid",
+            "inspect-config",
+            "/dev/sda",
+            "--device",
+            "/dev/sdb",
+            "--scan-dir",
+            "/tmp/devs",
+            "--host-config-dir",
+            "/mnt/usb",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(ic.host_config_dirs, vec![PathBuf::from("/mnt/usb")]);
+        assert!(matches!(
+            ic.command,
+            Command::InspectConfig {
+                ref target,
+                ref device,
+                scan_dir: Some(_),
+                output: OutputArgs { json: true, .. },
+            } if target == "/dev/sda" && device == &[PathBuf::from("/dev/sdb")]
+        ));
+        assert!(Cli::try_parse_from(["ferraid", "inspect-config"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "disk", "rename", "tank", "data-0", "x"]).is_err());
+
         // Valid lifecycle & job control commands parse cleanly with 1:1 `up`/`serve` flags.
         let up_cli = Cli::try_parse_from([
             "ferraid",
@@ -1378,14 +1408,18 @@ mod tests {
             "/mnt/nvme",
             "--intent-error-policy",
             "fail-writes",
-            "--config-backup",
+            "--host-config-dir",
             "/mnt/usb",
-            "--config-backup",
+            "--host-config-dir",
             "/mnt/nas",
             "--run-dir",
             "/tmp/r",
         ])
         .unwrap();
+        assert_eq!(
+            up_cli.host_config_dirs,
+            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
+        );
         assert!(matches!(
             up_cli.command,
             Command::Up {
@@ -1405,10 +1439,11 @@ mod tests {
             "/mnt/nvme",
             "--intent-error-policy",
             "degrade-log",
-            "--config-backup",
+            "--host-config-dir",
             "/mnt/usb",
         ])
         .unwrap();
+        assert_eq!(serve_cli.host_config_dirs, vec![PathBuf::from("/mnt/usb")]);
         assert!(matches!(
             serve_cli.command,
             Command::Serve {

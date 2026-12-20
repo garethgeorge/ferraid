@@ -16,21 +16,20 @@
 //!    `required_confirmations`.
 
 use std::fmt;
-use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use ferraid_core::meta::{Guid, MemberRole, MetadataMode};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
 };
 use sha2::{Digest, Sha256};
 
-use crate::disk::device::{rdev_major_minor, read_sysfs_holders};
+use crate::disk::device::{open_inspect_backing, rdev_major_minor, read_sysfs_holders};
+use crate::disk::host_config::resolve_host_config_dirs;
 use crate::disk::mountinfo;
 use crate::disk::pool_lock::validate_safe_name;
 use crate::disk::preflight::{ForeignSignature, probe_foreign_signatures};
-use crate::io::backing_geometry;
 
 /// Read-only probe snapshot of a single target device, contributing both to
 /// [`compute_target_fingerprint`] and to [`PlanImpact`] derivation.
@@ -41,17 +40,17 @@ pub struct ProbedDevice {
     pub exists: bool,
     pub len_bytes: u64,
     pub signatures: Vec<String>,
-    /// Non-partition-table signatures (filesystems, LVM2 PVs, MDADM, Ferraid anchors).
+    /// Non-partition-table signatures (filesystems, LVM2 PVs, MDADM, Ferraid metadata).
     pub non_ptable_signatures: Vec<String>,
     pub fs_kind: Option<String>,
-    pub has_ferraid_anchor: bool,
+    pub has_ferraid_meta: bool,
     pub mounts: Vec<VdevMount>,
     pub holders: Vec<String>,
 }
 
 /// Probe `path` strictly read-only to capture its device identity (`st_rdev` or
 /// `st_dev+st_ino`), byte length, mounts, sysfs holders, and foreign
-/// signatures/anchors. Never fails on a missing path — records `exists: false`
+/// signatures. Never fails on a missing path — records `exists: false`
 /// so appearance/disappearance between Plan and Execute reliably triggers
 /// [`ConflictReason::StalePlan`].
 pub fn probe_device(path: &Path) -> ProbedDevice {
@@ -66,7 +65,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
             signatures: Vec::new(),
             non_ptable_signatures: Vec::new(),
             fs_kind: None,
-            has_ferraid_anchor: false,
+            has_ferraid_meta: false,
             mounts: Vec::new(),
             holders: Vec::new(),
         };
@@ -82,18 +81,15 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
     };
 
     let mut len_bytes = md.len();
-    let mut logical_bs = 512u64;
     let mut signatures = Vec::new();
     let mut non_ptable_signatures = Vec::new();
     let mut fs_kind = None;
-    let mut has_ferraid_anchor = false;
+    let mut has_ferraid_meta = false;
 
-    if let Ok(file) = File::open(&canon) {
-        if let Ok(geo) = backing_geometry(&file) {
-            len_bytes = geo.size_bytes;
-            logical_bs = 1u64 << geo.logical_bs_shift;
-        }
-        if let Ok(sigs) = probe_foreign_signatures(&file, len_bytes, logical_bs) {
+    if let Ok(backing) = open_inspect_backing(&canon) {
+        len_bytes = backing.len_bytes();
+        let logical_bs = u64::from(backing.logical_bs());
+        if let Ok(sigs) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
             for sig in sigs {
                 let is_ptable_only = matches!(
                     sig,
@@ -103,8 +99,8 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
                     ForeignSignature::Filesystem(fs) if fs_kind.is_none() => {
                         fs_kind = Some(format!("{:?}", fs.kind).to_ascii_lowercase());
                     }
-                    ForeignSignature::FerraidAnchor { .. } => {
-                        has_ferraid_anchor = true;
+                    ForeignSignature::FerraidMetadata { .. } => {
+                        has_ferraid_meta = true;
                     }
                     _ => {}
                 }
@@ -151,7 +147,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         signatures,
         non_ptable_signatures,
         fs_kind,
-        has_ferraid_anchor,
+        has_ferraid_meta,
         mounts,
         holders,
     }
@@ -178,7 +174,7 @@ pub fn compute_target_fingerprint(
     if let Some(g) = pool_guid {
         hasher.update(g.0);
     } else {
-        hasher.update([0u8; 32]);
+        hasher.update([0u8; 16]);
     }
     hasher.update(config_seqno.to_le_bytes());
     hasher.update((sorted.len() as u64).to_le_bytes());
@@ -207,18 +203,6 @@ pub fn compute_target_fingerprint(
     hex_lower(&hasher.finalize())
 }
 
-/// Convenience helper probing a slice of device paths and computing their
-/// deterministic `target_fingerprint`.
-pub fn fingerprint_paths(
-    paths: &[PathBuf],
-    config_seqno: u64,
-    pool_guid: Option<Guid>,
-) -> (Vec<ProbedDevice>, String) {
-    let probed: Vec<ProbedDevice> = paths.iter().map(|p| probe_device(p)).collect();
-    let fp = compute_target_fingerprint(&probed, config_seqno, pool_guid);
-    (probed, fp)
-}
-
 /// Context about a live pool passed to [`derive_online_plan`].
 pub struct OnlinePoolContext<'a> {
     pub pool_name: &'a str,
@@ -242,7 +226,6 @@ fn collect_device_impacts(
     device: &str,
     probed: &ProbedDevice,
     allow_adopt: bool,
-    ignore_ptable_only: bool,
     impacts: &mut Vec<PlanImpact>,
     confirm: &mut ConfirmFlags,
 ) {
@@ -252,19 +235,14 @@ fn collect_device_impacts(
             mounts: probed.mounts.clone(),
         });
     }
-    let sigs: &[String] = if ignore_ptable_only {
-        &probed.non_ptable_signatures
-    } else {
-        &probed.signatures
-    };
-    if allow_adopt && probed.fs_kind.is_some() {
+    if allow_adopt && probed.fs_kind.is_some() && !probed.has_ferraid_meta {
         impacts.push(PlanImpact::AdoptsExistingData {
             device: device.to_string(),
             fstype: probed.fs_kind.clone(),
         });
         confirm.adopt = true;
-    } else if !sigs.is_empty() {
-        for sig in sigs {
+    } else if !probed.signatures.is_empty() {
+        for sig in &probed.signatures {
             impacts.push(PlanImpact::ForeignSignature {
                 device: device.to_string(),
                 signature: sig.clone(),
@@ -314,7 +292,7 @@ pub fn derive_online_plan(
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),
             });
-            collect_device_impacts(new_dev, &probed, false, false, &mut impacts, &mut confirm);
+            collect_device_impacts(new_dev, &probed, false, &mut impacts, &mut confirm);
             probed_devs.push(probed);
             target_paths.push(path);
             format!(
@@ -383,20 +361,12 @@ pub fn derive_offline_plan(
     let summary = match action {
         PlanAction::PoolCreate(spec) => {
             validate_safe_name(&spec.pool).map_err(|e| format!("{e:#}"))?;
-            let ignore_ptable_only = spec.metadata_mode == MetadataMode::External;
             let mut max_data_len = 0u64;
             for d in &spec.data {
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
                 max_data_len = max_data_len.max(probed.len_bytes);
-                collect_device_impacts(
-                    d,
-                    &probed,
-                    true,
-                    ignore_ptable_only,
-                    &mut impacts,
-                    &mut confirm,
-                );
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -407,14 +377,7 @@ pub fn derive_offline_plan(
                     device: par.clone(),
                     detail: "parity disk contents will be overwritten".into(),
                 });
-                collect_device_impacts(
-                    par,
-                    &probed,
-                    false,
-                    ignore_ptable_only,
-                    &mut impacts,
-                    &mut confirm,
-                );
+                collect_device_impacts(par, &probed, false, &mut impacts, &mut confirm);
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -423,9 +386,11 @@ pub fn derive_offline_plan(
                     bytes: max_data_len,
                 });
             }
-            if spec.metadata_mode == MetadataMode::External
-                && spec.parity.len() >= 2
-                && spec.config_backups.is_empty()
+            // Warn when total config replicas across disks and equal
+            // `--host-config-dir` entries leave only a single copy.
+            let host_dirs: Vec<PathBuf> = spec.host_config_dirs.iter().map(PathBuf::from).collect();
+            if spec.config_placement == ConfigPlacement::Host
+                && resolve_host_config_dirs(&host_dirs).len() <= 1
             {
                 impacts.push(PlanImpact::SingleConfigCopyWarning {
                     parity_count: spec.parity.len(),
@@ -460,7 +425,7 @@ pub fn derive_offline_plan(
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
                 max_added = max_added.max(probed.len_bytes);
-                collect_device_impacts(d, &probed, true, false, &mut impacts, &mut confirm);
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -478,10 +443,6 @@ pub fn derive_offline_plan(
             }
             format!("remove disk '{disk}' from pool '{pool}'")
         }
-        PlanAction::DiskRename { disk, new_name } => {
-            validate_safe_name(new_name).map_err(|e| format!("{e:#}"))?;
-            format!("rename disk '{disk}' -> '{new_name}'")
-        }
         PlanAction::DiskWipe { devices } => {
             for d in devices {
                 let p = PathBuf::from(d);
@@ -489,7 +450,7 @@ pub fn derive_offline_plan(
                 target_paths.push(p);
                 impacts.push(PlanImpact::DestroysData {
                     device: d.clone(),
-                    detail: "ferraid metadata anchor and config slots will be erased".into(),
+                    detail: "ferraid config and intent metadata headers will be erased".into(),
                 });
             }
             confirm.confirm_pool = pool_guid.map(|g| g.to_hex());
@@ -635,7 +596,7 @@ mod tests {
     #[test]
     fn fingerprint_and_seqno_drift_return_stale_plan() {
         let img = temp_disk(65536);
-        let pool_guid = Guid([0x42; 32]);
+        let pool_guid = Guid([0x42; 16]);
         let ctx = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
@@ -643,10 +604,10 @@ mod tests {
             parity_cover: 65536,
             healthy_parity_count: 1,
             degraded_member_count: 1,
-            target_member: Some(("d1".into(), MemberRole::Data, None)),
+            target_member: Some(("data-1".into(), MemberRole::Data, None)),
         };
         let action = PlanAction::DiskReplace {
-            disk: "d1".into(),
+            disk: "data-1".into(),
             new_dev: img.path().display().to_string(),
         };
         let preview = derive_online_plan(&action, &ctx).unwrap().plan;
@@ -713,7 +674,7 @@ mod tests {
             let f = OpenOptions::new().write(true).open(dirty.path()).unwrap();
             f.write_all_at(b"XFSB", 0).unwrap();
         }
-        let pool_guid = Guid([0x11; 32]);
+        let pool_guid = Guid([0x11; 16]);
         let ctx = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
@@ -721,10 +682,10 @@ mod tests {
             parity_cover: 65536,
             healthy_parity_count: 1,
             degraded_member_count: 1,
-            target_member: Some(("d0".into(), MemberRole::Data, None)),
+            target_member: Some(("data-0".into(), MemberRole::Data, None)),
         };
         let action = PlanAction::DiskReplace {
-            disk: "d0".into(),
+            disk: "data-0".into(),
             new_dev: dirty.path().display().to_string(),
         };
         let plan = derive_online_plan(&action, &ctx).unwrap().plan;
@@ -757,7 +718,7 @@ mod tests {
             .is_ok()
         );
 
-        // 2. PoolRename and DiskRename are offline-only: rejected online, accepted offline.
+        // 2. PoolRename is offline-only: rejected online, accepted offline.
         let rename = PlanAction::PoolRename {
             pool: "tank".into(),
             new_name: "vault".into(),
@@ -768,15 +729,45 @@ mod tests {
         assert_eq!(off.plan.config_seqno, 2);
         assert!(off.plan.summary.contains("vault"));
 
-        let disk_rename = PlanAction::DiskRename {
-            disk: "d0".into(),
-            new_name: "media0".into(),
-        };
-        assert!(!disk_rename.is_online());
-        assert!(derive_online_plan(&disk_rename, &ctx).is_err());
-        let off_disk = derive_offline_plan(&disk_rename, &[], 2, Some(pool_guid), 0).unwrap();
-        assert_eq!(off_disk.plan.config_seqno, 2);
-        assert!(off_disk.plan.summary.contains("media0"));
+        // 2b. ConfigPlacement::Host with <=1 host config dir emits SingleConfigCopyWarning;
+        // multiple equal `--host-config-dir` entries suppress it.
+        let host_create = PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+            pool: "hostonly".into(),
+            data: Vec::new(),
+            parity: vec!["/dev/null".into()],
+            config_placement: ConfigPlacement::Host,
+            intent_log_dir: None,
+            host_config_dirs: Vec::new(),
+            granule_size: None,
+            region_size: None,
+        });
+        let host_plan = derive_offline_plan(&host_create, &[], 0, None, 0).unwrap();
+        assert!(
+            host_plan
+                .plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::SingleConfigCopyWarning { parity_count: 1 }))
+        );
+
+        let multi_dir_create = PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+            pool: "hostmulti".into(),
+            data: Vec::new(),
+            parity: vec!["/dev/null".into()],
+            config_placement: ConfigPlacement::Host,
+            intent_log_dir: None,
+            host_config_dirs: vec!["/var/lib/ferraid/pools".into(), "/mnt/usb/pools".into()],
+            granule_size: None,
+            region_size: None,
+        });
+        let multi_plan = derive_offline_plan(&multi_dir_create, &[], 0, None, 0).unwrap();
+        assert!(
+            !multi_plan
+                .plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::SingleConfigCopyWarning { .. }))
+        );
 
         // 3. Adopt + confirm_pool direct check_confirmations checks.
         let adopt_only = ConfirmFlags {

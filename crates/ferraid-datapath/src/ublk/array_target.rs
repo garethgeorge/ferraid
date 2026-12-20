@@ -247,7 +247,7 @@ fn vd_queue_fn(
 
 /// Metadata + lock-free guest latency handle for one attached ublk data vdev.
 pub struct VdevInfo {
-    pub name: String,
+    pub label: String,
     pub dev_id: i32,
     pub bdev_path: PathBuf,
     pub symlink_path: Option<PathBuf>,
@@ -271,7 +271,7 @@ pub struct UblkRecoveryContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedVdev {
     pub member_guid: String,
-    pub name: String,
+    pub label: String,
     pub size_bytes: u64,
 }
 
@@ -355,7 +355,7 @@ pub fn validate_recovery_table(
         if entry.dev_id < 0 {
             return RecoveryTableCheck::Invalid(format!(
                 "ublk.json entry {idx} ({}) has negative dev_id {}",
-                entry.name, entry.dev_id
+                entry.label, entry.dev_id
             ));
         }
         if !seen_ids.insert(entry.dev_id) {
@@ -373,7 +373,7 @@ pub fn validate_recovery_table(
         if entry.size_bytes != exp.size_bytes {
             return RecoveryTableCheck::Invalid(format!(
                 "ublk.json slot {idx} ({}) size_bytes {} != expected {}",
-                entry.name, entry.size_bytes, exp.size_bytes
+                entry.label, entry.size_bytes, exp.size_bytes
             ));
         }
         ids.push(entry.dev_id);
@@ -783,11 +783,6 @@ impl Drop for ArrayHandle {
     }
 }
 
-/// Assemble and start the array from the given member device paths.
-pub fn start_array(devices: &[PathBuf]) -> Result<ArrayHandle> {
-    start_array_with_options(devices, coordinator::StartOptions::default())
-}
-
 /// Assemble and start the array with full [`coordinator::StartOptions`].
 pub fn start_array_with_options(
     devices: &[PathBuf],
@@ -839,7 +834,7 @@ pub fn attach_or_recover_vdevs(
         .iter()
         .map(|v| ExpectedVdev {
             member_guid: v.guid.to_hex(),
-            name: v.name.clone(),
+            label: v.label.clone(),
             size_bytes: v.size_bytes,
         })
         .collect();
@@ -964,12 +959,12 @@ pub fn attach_or_recover_vdevs(
     // 3. Create/refresh `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
     if let Some(ref base) = symlink_base_dir {
         for v in &mut vdevs {
-            match ensure_member_symlink(base, &boot.meta.array_name, &v.name, &v.bdev_path) {
+            match ensure_member_symlink(base, &boot.meta.array_name, &v.label, &v.bdev_path) {
                 Ok(link) => v.symlink_path = Some(link),
                 Err(e) => log::warn!(
                     "failed to create member symlink for {}/{}: {e:#}",
                     boot.meta.array_name,
-                    v.name
+                    v.label
                 ),
             }
         }
@@ -985,7 +980,7 @@ pub fn attach_or_recover_vdevs(
     let bindings: Vec<AttachedVdevBinding> = vdevs
         .iter()
         .map(|v| AttachedVdevBinding {
-            name: v.name.clone(),
+            label: v.label.clone(),
             dev_id: v.dev_id,
             bdev_path: v.bdev_path.display().to_string(),
             symlink_path: v.symlink_path.as_ref().map(|p| p.display().to_string()),
@@ -1044,7 +1039,7 @@ fn spawn_all_vdevs(
     let read_only = boot.read_only;
 
     for (i, vspec) in boot.vdevs.iter().enumerate() {
-        let name = &vspec.name;
+        let label = &vspec.label;
         let size = vspec.size_bytes;
         let io_align = vspec.io_align;
         let recover_dev_id = recover_ids.map(|ids| ids[i]);
@@ -1067,14 +1062,14 @@ fn spawn_all_vdevs(
             if let Some(ref path) = pre_start_path {
                 let entry = UblkDeviceEntry {
                     member_guid: pre_start_expected.member_guid.clone(),
-                    name: pre_start_expected.name.clone(),
+                    label: pre_start_expected.label.clone(),
                     dev_id,
                     size_bytes: pre_start_expected.size_bytes,
                 };
                 if let Err(e) = record_vdev_in_ublk_table(path, &pre_start_pool, entry) {
                     log::warn!(
                         "failed to pre-record vdev {} (dev_id={dev_id}) in {}: {e:#}",
-                        pre_start_expected.name,
+                        pre_start_expected.label,
                         path.display()
                     );
                 }
@@ -1102,7 +1097,7 @@ fn spawn_all_vdevs(
         user_recovery_unavailable |= unavail;
 
         vdevs.push(VdevInfo {
-            name: name.clone(),
+            label: label.clone(),
             dev_id,
             bdev_path: PathBuf::from(format!("/dev/ublkb{dev_id}")),
             symlink_path: None,
@@ -1204,13 +1199,13 @@ mod tests {
     fn sample_expected() -> Vec<ExpectedVdev> {
         vec![
             ExpectedVdev {
-                member_guid: "aa".repeat(32),
-                name: "d0".into(),
+                member_guid: "aa".repeat(16),
+                label: "data-0".into(),
                 size_bytes: 16 << 20,
             },
             ExpectedVdev {
-                member_guid: "bb".repeat(32),
-                name: "d1".into(),
+                member_guid: "bb".repeat(16),
+                label: "data-1".into(),
                 size_bytes: 32 << 20,
             },
         ]
@@ -1223,14 +1218,14 @@ mod tests {
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
-                    member_guid: "aa".repeat(32),
-                    name: "d0".into(),
+                    member_guid: "aa".repeat(16),
+                    label: "data-0".into(),
                     dev_id: 2,
                     size_bytes: 16 << 20,
                 },
                 UblkDeviceEntry {
-                    member_guid: "bb".repeat(32),
-                    name: "d1".into(),
+                    member_guid: "bb".repeat(16),
+                    label: "data-1".into(),
                     dev_id: 5,
                     size_bytes: 32 << 20,
                 },
@@ -1378,8 +1373,8 @@ mod tests {
 
         // First vdev recorded before START_DEV creates the table immediately.
         let e0 = UblkDeviceEntry {
-            member_guid: "aa".repeat(32),
-            name: "d0".into(),
+            member_guid: "aa".repeat(16),
+            label: "data-0".into(),
             dev_id: 2,
             size_bytes: 16 << 20,
         };
@@ -1389,8 +1384,8 @@ mod tests {
 
         // Second vdev appends while preserving the first.
         let e1 = UblkDeviceEntry {
-            member_guid: "bb".repeat(32),
-            name: "d1".into(),
+            member_guid: "bb".repeat(16),
+            label: "data-1".into(),
             dev_id: 5,
             size_bytes: 32 << 20,
         };
@@ -1398,9 +1393,9 @@ mod tests {
         let t2 = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(t2.devices, vec![e0.clone(), e1.clone()]);
 
-        // Updating d0 in place (e.g. during user-recovery) preserves sibling d1.
+        // Updating data-0 in place (e.g. during user-recovery) preserves sibling data-1.
         let e0_renamed = UblkDeviceEntry {
-            name: "media0".into(),
+            label: "data-0".into(),
             ..e0
         };
         record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0_renamed.clone()).unwrap();

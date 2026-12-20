@@ -36,12 +36,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MetadataMode, ParityScheme};
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{
-    ConflictReason, DiskOsSnapshot, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse,
-    StatusInfo, StopPhaseKind, VdevMount, VdevStatus,
+    ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
+    StopPhaseKind, VdevMount, VdevStatus,
 };
 use ferraid_proto::status::{EventKind, Severity};
+use ferraid_proto::telemetry::DiskOsSnapshot;
 
 use crate::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
 use crate::control::systemd::{
@@ -50,21 +51,25 @@ use crate::control::systemd::{
 use ferraid_datapath::coordinator::{
     self, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
-use ferraid_datapath::disk::device::DEFAULT_SCAN_DIR;
-use ferraid_datapath::disk::discovery::{self, PoolLocality, ScanDirs, classify_pool_locality};
 use ferraid_datapath::disk::fs_atomic::mon_group_gid;
 use ferraid_datapath::disk::host_config::{
-    find_host_pool, host_pools_dir, host_stores_for_pool, matches_pool_selector, scan_host_configs,
+    effective_intent_dir, host_config_paths_for_pool, lookup_host_pool, matches_pool_selector,
+    resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
     ADMIN_SOCK_FILENAME, BootStartHints, DEFAULT_BY_FERRAID_DIR, MON_SOCK_FILENAME, PoolLockGuard,
     PoolLockedError, RuntimeMeta, admin_sock_path, consume_boot_start_hints, meta_json_path,
-    mon_sock_path, pool_lock_path, pool_run_dir, read_ublk_table, remove_boot_start_hints,
-    remove_pool_symlinks, remove_runtime_meta, remove_ublk_table, resolve_run_dir,
-    scan_runtime_pools, start_opts_json_path, ublk_json_path, validate_safe_name,
-    write_boot_start_hints, write_runtime_meta,
+    mon_sock_path, pool_lock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
+    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools,
+    start_opts_json_path, ublk_json_path, validate_safe_name, write_boot_start_hints,
+    write_runtime_meta,
 };
+use ferraid_datapath::disk::probe::{probe_device_configs, probe_pools_in};
+use ferraid_datapath::disk::rebuild_state::{
+    member_matches_part_uuid, read_rebuild_state, rebuild_state_path,
+};
+use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
 // ---- Structured CLI exit codes ---------------------------------------------
@@ -76,7 +81,7 @@ pub const EXIT_ERR: u8 = 1;
 /// Exit code `2`: needs operator attention (`status`).
 pub const EXIT_ATTENTION: u8 = 2;
 /// Exit code `3`: busy / conflict (mounted vdevs, flock held, stale plan,
-/// unimported foreign pool, unverified nonraid R/W).
+/// unimported foreign pool).
 pub const EXIT_CONFLICT: u8 = 3;
 
 /// Typed CLI error carrying an exact exit code and optional structured
@@ -136,8 +141,8 @@ impl fmt::Display for CliExitError {
 impl std::error::Error for CliExitError {}
 
 /// Classify any [`anyhow::Error`] into `(exit_code, already_printed)` (`3` for
-/// `PoolLockedError`, flock contention, mounted vdevs, stale plans, unimported
-/// foreign pools, and unverified nonraid R/W).
+/// `PoolLockedError`, flock contention, mounted vdevs, stale plans, and
+/// unimported foreign pools).
 pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
     if let Some(exit) = err.downcast_ref::<CliExitError>() {
         return (exit.code, exit.already_printed);
@@ -150,11 +155,13 @@ pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
     if lower.contains("flock contention")
         || lower.contains("already locked")
         || lower.contains("locked by another running ferraid")
+        || lower.contains("o_excl ebusy")
+        || lower.contains("exclusively held by the kernel")
         || lower.contains("already being served by a running daemon")
         || lower.contains("is currently running")
         || lower.contains("foreign pool")
         || lower.contains("foreign (not imported)")
-        || lower.contains("unverified nonraid")
+        || lower.contains("is foreign (")
         || lower.contains("stale plan")
     {
         return (EXIT_CONFLICT, false);
@@ -280,16 +287,11 @@ pub struct KnownPool {
     pub config_seqno: u64,
     pub locality: PoolLocality,
     pub member_paths: BTreeMap<Guid, String>,
-    pub raw_anchor_count: usize,
+    pub config_replica_count: usize,
     pub config_redundancy_warning: Option<String>,
-}
-
-/// Check if a pool socket answers `RpcRequest::Ping` with `RpcResponse::Pong`.
-pub fn socket_answers_ping(sock: &Path) -> bool {
-    matches!(
-        ipc::request_timeout(sock, &RpcRequest::Ping, Some(Duration::from_millis(500))),
-        Ok(RpcResponse::Pong)
-    )
+    /// True when `<pools_base>/<pool_guid>/rebuild.state` exists and targets a
+    /// currently failed member (interrupted disk rebuild pending resume).
+    pub rebuild_pending: bool,
 }
 
 /// Check if a pool answers `RpcRequest::Ping` via either `admin.sock` or
@@ -307,22 +309,23 @@ pub fn socket_answers_ping_read_only(admin_sock: &Path, mon_sock: &Path) -> bool
 }
 
 /// Discover all local pools (live `<run_dir>/pools/*/meta.json` + local stopped
-/// `<var_dir>/pools/*/config.json`), merged by `pool_guid`. Strictly read-only
-/// (zero block-device IO).
-pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> Vec<KnownPool> {
+/// `<dir>/*/config.img` across equal `host_config_dirs`), merged by `pool_guid`.
+/// Strictly read-only (zero member block-device IO).
+pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec<KnownPool> {
     let mut by_guid: BTreeMap<Guid, KnownPool> = BTreeMap::new();
-    let host_base = host_pools_dir(host_config_dir);
+    let host_dirs = resolve_host_config_dirs(host_config_dirs);
+    let intent_base = effective_intent_dir(None, &host_dirs);
 
-    // 1. Local stopped / registered host configs (`/var/lib/ferraid/pools/*/config.json`).
-    for (_path, env) in scan_host_configs(&host_base) {
+    // 1. Local stopped / registered host configs (`<dir>/*/config.img`).
+    for (_path, env) in scan_host_configs_in_dirs(&host_dirs) {
         let guid = env.meta.array_guid;
-        let redundancy_warning = if env.meta.metadata_mode == MetadataMode::External {
-            let stores = host_stores_for_pool(host_config_dir, guid, &[]).unwrap_or_default();
-            let copies = stores.iter().filter(|s| s.config_path().is_file()).count();
+        let redundancy_warning = if env.meta.config_placement == ConfigPlacement::Host {
+            let paths = host_config_paths_for_pool(&host_dirs, guid);
+            let copies = paths.iter().filter(|p| p.is_file()).count();
             if copies <= 1 {
                 let parity_count = env.meta.members_of(MemberRole::Parity).count();
                 Some(format!(
-                    "SingleConfigCopy: external metadata with P={parity_count} parity has only {copies} config.json copy (configure --config-backup)"
+                    "SingleConfigCopy: host-only config placement with P={parity_count} parity has only {copies} config.img copy (pass repeatable --host-config-dir <DIR>)"
                 ))
             } else {
                 None
@@ -332,6 +335,17 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
         };
         let admin_sock = admin_sock_path(run_dir, guid);
         let mon_sock = mon_sock_path(run_dir, guid);
+        let rebuild_pending = read_rebuild_state(&rebuild_state_path(&intent_base, &guid.to_hex()))
+            .ok()
+            .flatten()
+            .is_some_and(|st| {
+                st.array_guid == guid
+                    && env.meta.members.iter().any(|m| {
+                        m.state == MemberState::Failed
+                            && m.role == st.member_role
+                            && member_matches_part_uuid(m, st.old_part_uuid)
+                    })
+            });
         by_guid.insert(
             guid,
             KnownPool {
@@ -345,8 +359,9 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
                 config_seqno: env.seqno,
                 locality: PoolLocality::Local,
                 member_paths: BTreeMap::new(),
-                raw_anchor_count: 0,
+                config_replica_count: 0,
                 config_redundancy_warning: redundancy_warning,
+                rebuild_pending,
             },
         );
     }
@@ -383,8 +398,9 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
                         config_seqno: 0,
                         locality: PoolLocality::Local,
                         member_paths: BTreeMap::new(),
-                        raw_anchor_count: 0,
+                        config_replica_count: 0,
                         config_redundancy_warning: None,
+                        rebuild_pending: false,
                     },
                 );
             }
@@ -404,24 +420,21 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
 /// root) on-disk foreign pools. Strictly read-only.
 pub fn discover_all_pools(
     run_dir: &Path,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     scan_dir: Option<&Path>,
     include_device_scan: bool,
 ) -> Result<Vec<KnownPool>> {
-    let host_base = host_pools_dir(host_config_dir);
+    let host_dirs = resolve_host_config_dirs(host_config_dirs);
     let mut pools: BTreeMap<Guid, KnownPool> = BTreeMap::new();
 
-    for kp in discover_local_pools(run_dir, host_config_dir) {
+    for kp in discover_local_pools(run_dir, &host_dirs) {
         pools.insert(kp.pool_guid, kp);
     }
 
     let explicit_scan = scan_dir.is_some();
-    let dir = scan_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SCAN_DIR));
 
-    if (include_device_scan || explicit_scan) && dir.is_dir() {
-        let groups = match discovery::scan_groups(&dir) {
+    if include_device_scan || explicit_scan {
+        let groups = match probe_pools_in(scan_dir) {
             Ok(g) => g,
             Err(_) if !explicit_scan => BTreeMap::new(),
             Err(e) => return Err(e),
@@ -436,25 +449,33 @@ pub fn discover_all_pools(
                 mon_sock: mon_sock_path(run_dir, guid),
                 meta: None,
                 config_seqno: 0,
-                locality: classify_pool_locality(guid, &host_base),
+                locality: classify_pool_locality(guid, &host_dirs),
                 member_paths: BTreeMap::new(),
-                raw_anchor_count: 0,
+                config_replica_count: 0,
                 config_redundancy_warning: None,
+                rebuild_pending: false,
             });
-            entry.raw_anchor_count += group.members.len();
-            for (p, a) in group.members {
-                entry
-                    .member_paths
-                    .insert(a.disk_guid, p.display().to_string());
-            }
-            if let Some(meta) = group.meta
-                && (entry.meta.is_none() || group.seqno > entry.config_seqno)
-            {
+            if entry.meta.is_none() || group.seqno > entry.config_seqno {
                 entry.config_seqno = group.seqno;
                 if entry.pool_name.is_empty() || !entry.is_live {
-                    entry.pool_name = meta.array_name.clone();
+                    entry.pool_name = group.meta.array_name.clone();
                 }
-                entry.meta = Some(meta);
+                entry.meta = Some(group.meta);
+            }
+            entry.config_replica_count += group.member_paths.len();
+            if let Some(ref meta) = entry.meta {
+                for (p, meta_part_uuid_opt) in group.member_paths {
+                    if let Some(mpu) = meta_part_uuid_opt
+                        && let Some(m) = meta
+                            .members
+                            .iter()
+                            .find(|m| m.has_config && m.meta_part_uuid == mpu)
+                    {
+                        entry
+                            .member_paths
+                            .insert(m.part_uuid, p.display().to_string());
+                    }
+                }
             }
         }
     }
@@ -554,26 +575,14 @@ pub fn match_pool_in_list<'a>(
     }
 }
 
-/// Resolve a local pool target (live or stopped) from `run_dir` +
-/// `host_config_dir`.
-pub fn resolve_local_pool(
-    query: Option<&str>,
-    allow_auto_single: bool,
-    run_dir: &Path,
-    host_config_dir: Option<&Path>,
-) -> Result<KnownPool> {
-    let pools = discover_local_pools(run_dir, host_config_dir);
-    Ok(match_pool_in_list(&pools, query, allow_auto_single)?.clone())
-}
-
 /// Resolve a live running pool's control sockets (`<run_dir>/pools/<guid>/{admin,mon}.sock`).
 pub fn resolve_live_pool(
     query: Option<&str>,
     allow_auto_single: bool,
     run_dir: &Path,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
 ) -> Result<KnownPool> {
-    let pools = discover_local_pools(run_dir, host_config_dir);
+    let pools = discover_local_pools(run_dir, host_config_dirs);
     let live_only: Vec<KnownPool> = pools.iter().filter(|p| p.is_live).cloned().collect();
     if query.is_none() && allow_auto_single {
         if live_only.len() == 1 && pools.len() == 1 {
@@ -606,30 +615,29 @@ pub fn resolve_live_pool(
 pub struct PoolServiceConfig {
     pub pool: String,
     pub run_dir: Option<PathBuf>,
-    pub host_config_dir: Option<PathBuf>,
+    pub host_config_dirs: Vec<PathBuf>,
     pub by_ferraid_dir: Option<PathBuf>,
     pub devices: Vec<PathBuf>,
     pub scan_dir: Option<PathBuf>,
     pub intent_log_dir: Option<PathBuf>,
     pub allow_degraded: bool,
     pub read_only: bool,
-    pub config_backups: Vec<PathBuf>,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
 impl PoolServiceConfig {
+    #[cfg(test)]
     pub fn for_pool(pool: impl Into<String>) -> Self {
         Self {
             pool: pool.into(),
             run_dir: None,
-            host_config_dir: None,
+            host_config_dirs: Vec::new(),
             by_ferraid_dir: None,
             devices: Vec::new(),
             scan_dir: None,
             intent_log_dir: None,
             allow_degraded: false,
             read_only: false,
-            config_backups: Vec::new(),
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
     }
@@ -649,7 +657,7 @@ impl PoolServiceConfig {
                     Some(ExternalIntentErrorPolicy::FailClosed)
                 }
             },
-            config_backups: self.config_backups.clone(),
+            host_config_dirs: self.host_config_dirs.clone(),
             by_ferraid_dir: self.by_ferraid_dir.clone(),
         }
     }
@@ -695,7 +703,7 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         .map(|v| {
             let hists = v.guest_telemetry.snapshot();
             VdevStatus {
-                name: v.name.clone(),
+                label: v.label.clone(),
                 dev_id: v.dev_id,
                 bdev_path: v.bdev_path.clone(),
                 symlink_path: v.symlink_path.clone(),
@@ -782,7 +790,7 @@ impl IpcHandler for PoolIpcHandler {
                         .iter()
                         .filter_map(|v| {
                             let mounts = live_mounts_for_bdev(&v.bdev_path);
-                            (!mounts.is_empty()).then(|| (v.name.clone(), mounts))
+                            (!mounts.is_empty()).then(|| (v.label.clone(), mounts))
                         })
                         .collect();
                     if !mounted.is_empty() {
@@ -1082,9 +1090,9 @@ fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfi
     {
         cfg.external_intent_policy = policy;
     }
-    for backup in hint.config_backups {
-        if !cfg.config_backups.contains(&backup) {
-            cfg.config_backups.push(backup);
+    for dir in hint.host_config_dirs {
+        if !cfg.host_config_dirs.contains(&dir) {
+            cfg.host_config_dirs.push(dir);
         }
     }
     if cfg.by_ferraid_dir.is_none() {
@@ -1136,7 +1144,7 @@ impl PoolService {
         F: FnMut(RecoveryProgressTick),
     {
         let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
-        let host_base = host_pools_dir(cfg.host_config_dir.as_deref());
+        let host_dirs = resolve_host_config_dirs(&cfg.host_config_dirs);
         let query = cfg.pool.trim().to_string();
         ensure!(
             !query.is_empty(),
@@ -1144,69 +1152,45 @@ impl PoolService {
         );
 
         // 1. Pre-boot read-only resolution (exact name or unique >=4-char hex
-        //    GUID prefix) from host configs or explicit/scanned devices.
-        let host_envs = scan_host_configs(&host_base);
-        let matched_host = find_host_pool(&host_envs, &query)?.cloned();
+        //    GUID prefix) from equal host configs or explicit/scanned devices.
+        let matched_host = lookup_host_pool(&query, &host_dirs)?;
 
-        let (mut devices, mut scan_dirs, probed_meta) = if !cfg.devices.is_empty() {
-            let probed = discovery::probe_device_anchors(&cfg.devices);
+        let (mut devices, mut scan_dir, probed_meta) = if !cfg.devices.is_empty() {
+            let probed = probe_device_configs(&cfg.devices);
             (cfg.devices.clone(), None, probed)
         } else if let Some(ref env) = matched_host {
-            let sdirs = cfg.scan_dir.clone().map(|d| ScanDirs {
-                by_id: Some(d),
-                by_partuuid: None,
-                by_parttypeuuid: None,
-            });
             (
                 Vec::new(),
-                sdirs,
+                cfg.scan_dir.clone(),
                 Some((env.meta.array_guid, env.meta.clone())),
             )
         } else {
-            // Try scanning explicit `--scan-dir` (or default) read-only.
-            let dir = discovery::scan_dir_or_default(cfg.scan_dir.clone());
+            // Single read-only scan across host configs and explicit `--scan-dir`
+            // (or `/sys/block`).
             let all_on_disk =
-                discover_all_pools(&run_dir, cfg.host_config_dir.as_deref(), Some(&dir), true)?;
-            if let Ok(found) = match_pool_in_list(&all_on_disk, Some(&query), false) {
-                if found.locality == PoolLocality::Foreign {
-                    let g = found.pool_guid;
-                    return Err(CliExitError::conflict(
-                        format!(
-                            "pool '{}' ({}) is a foreign pool (not imported on this host); \
-                             run `ferraid pool import {}` first",
-                            found.pool_name,
-                            &g.to_hex()[..12],
-                            found.pool_name
-                        ),
-                        Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-                    )
-                    .into());
-                }
-                let located: Vec<PathBuf> =
-                    found.member_paths.values().map(PathBuf::from).collect();
-                let sdirs = cfg.scan_dir.clone().map(|d| ScanDirs {
-                    by_id: Some(d),
-                    by_partuuid: None,
-                    by_parttypeuuid: None,
-                });
-                let probed = found.meta.clone().map(|m| (found.pool_guid, m));
-                (located, sdirs, probed)
-            } else {
-                let located = discovery::locate_pool_devices(&query, &[], cfg.scan_dir.clone())?;
-                let sdirs = cfg.scan_dir.clone().map(|d| ScanDirs {
-                    by_id: Some(d),
-                    by_partuuid: None,
-                    by_parttypeuuid: None,
-                });
-                let probed = discovery::probe_device_anchors(&located);
-                (located, sdirs, probed)
+                discover_all_pools(&run_dir, &host_dirs, cfg.scan_dir.as_deref(), true)?;
+            let found = match_pool_in_list(&all_on_disk, Some(&query), false)?;
+            if found.locality == PoolLocality::Foreign {
+                let g = found.pool_guid;
+                return Err(CliExitError::conflict(
+                    format!(
+                        "pool '{}' ({}) is a foreign pool (not imported on this host); \
+                         run `ferraid pool import {}` first",
+                        found.pool_name,
+                        &g.to_hex()[..12],
+                        found.pool_name
+                    ),
+                    Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
+                )
+                .into());
             }
+            let probed = found.meta.clone().map(|m| (found.pool_guid, m));
+            (Vec::new(), cfg.scan_dir.clone(), probed)
         };
 
         // 2. Pre-flight safety gates BEFORE opening/modifying any disk:
-        //    - Validate pool & member names (`validate_safe_name`)
+        //    - Validate pool name (`validate_safe_name`)
         //    - Refuse `PoolLocality::Foreign` (exit 3)
-        //    - Refuse unverified R/W `NonraidPq` pools (exit 3)
         let pre_meta: Option<&ArrayMeta> = matched_host
             .as_ref()
             .map(|e| &e.meta)
@@ -1225,11 +1209,7 @@ impl PoolService {
                 );
             }
             validate_safe_name(&meta.array_name).context("invalid pool name in config")?;
-            for m in &meta.members {
-                validate_safe_name(&m.name)
-                    .with_context(|| format!("invalid member name '{}' in config", m.name))?;
-            }
-            if classify_pool_locality(meta.array_guid, &host_base) == PoolLocality::Foreign {
+            if classify_pool_locality(meta.array_guid, &host_dirs) == PoolLocality::Foreign {
                 let g = meta.array_guid;
                 return Err(CliExitError::conflict(
                     format!(
@@ -1270,58 +1250,34 @@ impl PoolService {
         }
 
         // Consume one-shot `start_opts.json` hints ONLY after owning `pool.lock`
-        // (and BEFORE checking `NonraidPq && !cfg.read_only` or assembling!).
+        // (and BEFORE assembling!).
         if let Some(guid) = known_guid {
             apply_boot_start_hints(&run_dir, guid, &mut cfg)?;
             if devices.is_empty() && !cfg.devices.is_empty() {
                 devices = cfg.devices.clone();
-                scan_dirs = None;
-            } else if scan_dirs.is_none()
+                scan_dir = None;
+            } else if scan_dir.is_none()
                 && let Some(ref d) = cfg.scan_dir
             {
-                scan_dirs = Some(ScanDirs {
-                    by_id: Some(d.clone()),
-                    by_partuuid: None,
-                    by_parttypeuuid: None,
-                });
+                scan_dir = Some(d.clone());
             }
         }
 
-        if let Some(meta) = pre_meta
-            && meta.parity_scheme == ParityScheme::NonraidPq
-            && !cfg.read_only
-        {
-            return Err(CliExitError::conflict(
-                format!(
-                    "pool '{}' uses nonraid-compat parity and is unverified; start with `--read-only` \
-                     until parity verification support is available",
-                    meta.array_name
-                ),
-                Some(ConflictReason::UnverifiedNonraidPool),
-            )
-            .into());
-        }
-
-        let extra_config_mirrors = cfg.config_backups.clone();
-
+        let host_dirs = resolve_host_config_dirs(&cfg.host_config_dirs);
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
-        let pool_hint = matched_host
-            .as_ref()
-            .map(|e| e.meta.array_guid.to_hex())
-            .or_else(|| Some(query.clone()));
-
-        let start_opts = StartOptions {
-            allow_degraded: cfg.allow_degraded,
-            read_only: cfg.read_only,
-            allow_foreign: false,
-            pool_hint,
-            host_config_dir: cfg.host_config_dir.clone(),
-            extra_config_mirrors,
-            intent_log_dir: cfg.intent_log_dir.clone(),
-            scan_dirs,
-            external_intent_policy: cfg.external_intent_policy,
-            ..Default::default()
-        };
+        let mut start_opts = StartOptions::for_pool(
+            matched_host
+                .as_ref()
+                .map(|e| e.meta.array_guid.to_hex())
+                .unwrap_or_else(|| query.clone()),
+        );
+        start_opts.allow_degraded = cfg.allow_degraded;
+        start_opts.read_only = cfg.read_only;
+        start_opts.allow_foreign = false;
+        start_opts.host_config_dirs = host_dirs.clone();
+        start_opts.intent_log_dir = cfg.intent_log_dir.clone();
+        start_opts.scan_dir = scan_dir;
+        start_opts.external_intent_policy = cfg.external_intent_policy;
 
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
@@ -1330,6 +1286,8 @@ impl PoolService {
             let lower = msg.to_ascii_lowercase();
             if lower.contains("locked by another running ferraid")
                 || lower.contains("flock contention")
+                || lower.contains("o_excl ebusy")
+                || lower.contains("exclusively held by the kernel")
             {
                 anyhow::Error::new(CliExitError::conflict(
                     msg,
@@ -1353,7 +1311,7 @@ impl PoolService {
                 &expected_guid.to_hex()[..12]
             );
         }
-        if classify_pool_locality(boot.meta.array_guid, &host_base) == PoolLocality::Foreign {
+        if classify_pool_locality(boot.meta.array_guid, &host_dirs) == PoolLocality::Foreign {
             let g = boot.meta.array_guid;
             let name = boot.meta.array_name.clone();
             abort_boot(boot);
@@ -1377,32 +1335,6 @@ impl PoolService {
         if let Err(e) = validate_safe_name(&boot.meta.array_name) {
             abort_boot(boot);
             return Err(e.context("invalid pool name in assembled config"));
-        }
-        for m_name in boot
-            .meta
-            .members
-            .iter()
-            .map(|m| m.name.clone())
-            .collect::<Vec<_>>()
-        {
-            if let Err(e) = validate_safe_name(&m_name) {
-                abort_boot(boot);
-                return Err(e.context(format!(
-                    "invalid member name '{m_name}' in assembled config"
-                )));
-            }
-        }
-        if boot.meta.parity_scheme == ParityScheme::NonraidPq && !cfg.read_only {
-            let name = boot.meta.array_name.clone();
-            abort_boot(boot);
-            return Err(CliExitError::conflict(
-                format!(
-                    "pool '{name}' uses nonraid-compat parity and is unverified; start with `--read-only` \
-                     until parity verification support is available"
-                ),
-                Some(ConflictReason::UnverifiedNonraidPool),
-            )
-            .into());
         }
 
         let array_name = boot.meta.array_name.clone();
@@ -1596,7 +1528,7 @@ impl PoolService {
             if let Some(ref sym) = v.symlink_path {
                 println!(
                     "  {} -> {} ({}, {} bytes)",
-                    v.name,
+                    v.label,
                     v.bdev_path.display(),
                     sym.display(),
                     v.size_bytes
@@ -1604,7 +1536,7 @@ impl PoolService {
             } else {
                 println!(
                     "  {} -> {} ({} bytes)",
-                    v.name,
+                    v.label,
                     v.bdev_path.display(),
                     v.size_bytes
                 );
@@ -1618,13 +1550,13 @@ impl PoolService {
                     } else {
                         format!(" at {}", m.dev_path)
                     };
-                    println!("  {} -> (parity, daemon-internal){at}", m.name);
+                    println!("  {} -> (parity, daemon-internal){at}", m.label());
                 }
             }
             for w in &snap.warnings {
                 if let ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count } = w {
                     println!(
-                        "WARNING: SingleConfigCopy: external metadata with P={parity_count} parity has only 1 config.json copy (configure --config-backup)"
+                        "WARNING: SingleConfigCopy: host-only config placement with P={parity_count} parity has only 1 config.img copy (pass repeatable --host-config-dir <DIR>)"
                     );
                 }
             }
@@ -1697,10 +1629,10 @@ where
 {
     let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
 
-    // Refuse foreign pools & unverified nonraid R/W before touching systemd.
+    // Refuse foreign pools before touching systemd.
     let all = discover_all_pools(
         &run_dir,
-        cfg.host_config_dir.as_deref(),
+        &cfg.host_config_dirs,
         cfg.scan_dir.as_deref(),
         true,
     )?;
@@ -1716,22 +1648,6 @@ where
                 target.pool_name
             ),
             Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-        )
-        .into());
-    }
-    if target
-        .meta
-        .as_ref()
-        .is_some_and(|m| m.parity_scheme == ParityScheme::NonraidPq)
-        && !cfg.read_only
-    {
-        return Err(CliExitError::conflict(
-            format!(
-                "pool '{}' uses nonraid-compat parity and is unverified; start with `--read-only` \
-                 until parity verification support is available",
-                target.pool_name
-            ),
-            Some(ConflictReason::UnverifiedNonraidPool),
         )
         .into());
     }
@@ -1840,7 +1756,7 @@ pub fn down_pool<F>(
     force: bool,
     timeout_secs: u64,
     run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
     by_ferraid_dir: Option<&Path>,
     mut on_phase: F,
 ) -> Result<DownOutcome>
@@ -1848,7 +1764,7 @@ where
     F: FnMut(StopPhaseKind, &str),
 {
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_local_pools(&run_dir, host_config_dir);
+    let pools = discover_local_pools(&run_dir, host_config_dirs);
     let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
 
     if !target.is_live {
@@ -1968,9 +1884,9 @@ pub fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String,
         };
         if let Some(entry) = table.devices.iter().find(|d| d.dev_id == dev_id)
             && validate_safe_name(&rmeta.pool_name).is_ok()
-            && validate_safe_name(&entry.name).is_ok()
+            && validate_safe_name(&entry.label).is_ok()
         {
-            return Ok(Some((rmeta.pool_name, entry.name.clone())));
+            return Ok(Some((rmeta.pool_name, entry.label.clone())));
         }
     }
     Ok(None)
@@ -1986,11 +1902,6 @@ pub fn cmd_udev_link(devname: &str, run_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Helper for unit tests and CLI: return `<run_dir>/pools/<guid>` path.
-pub fn pool_runtime_dir_for(run_dir: &Path, guid: Guid) -> PathBuf {
-    pool_run_dir(run_dir, guid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2000,7 +1911,6 @@ mod tests {
         make_disk, sample_array_status, sample_member_status, short_tempdir, tempdir,
         write_test_runtime_meta,
     };
-    use ferraid_core::dev_adapters::WindowedDev;
     use ferraid_core::file_dev::FileDev;
     use ferraid_datapath::disk::pool_lock::{
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
@@ -2008,7 +1918,7 @@ mod tests {
     use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
 
     fn known(name: &str, guid_byte: u8, live: bool) -> KnownPool {
-        let g = Guid([guid_byte; 32]);
+        let g = Guid([guid_byte; 16]);
         KnownPool {
             pool_guid: g,
             pool_name: name.into(),
@@ -2020,16 +1930,17 @@ mod tests {
             config_seqno: 1,
             locality: PoolLocality::Local,
             member_paths: BTreeMap::new(),
-            raw_anchor_count: 0,
+            config_replica_count: 0,
             config_redundancy_warning: None,
+            rebuild_pending: false,
         }
     }
 
     #[test]
     fn target_resolution_exact_prefix_ambiguous_and_auto_single() {
-        let g1 = Guid([0xab; 32]);
-        let mut g2_bytes = [0xab; 32];
-        g2_bytes[31] = 0xcd;
+        let g1 = Guid([0xab; 16]);
+        let mut g2_bytes = [0xab; 16];
+        g2_bytes[15] = 0xcd;
         let g2 = Guid(g2_bytes);
 
         let p1 = KnownPool {
@@ -2080,7 +1991,7 @@ mod tests {
     #[test]
     fn udev_link_reads_ublk_and_meta_without_disk_io() {
         let dir = tempdir();
-        let guid = Guid([0x42; 32]);
+        let guid = Guid([0x42; 16]);
         write_test_runtime_meta(dir.path(), guid, "tank", 9999);
         let table = UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
@@ -2088,14 +1999,14 @@ mod tests {
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
-                    member_guid: Guid([0x01; 32]).to_hex(),
-                    name: "d0".into(),
+                    member_guid: Guid([0x01; 16]).to_hex(),
+                    label: "data-0".into(),
                     dev_id: 3,
                     size_bytes: 1 << 30,
                 },
                 UblkDeviceEntry {
-                    member_guid: Guid([0x02; 32]).to_hex(),
-                    name: "d1".into(),
+                    member_guid: Guid([0x02; 16]).to_hex(),
+                    label: "data-1".into(),
                     dev_id: 7,
                     size_bytes: 1 << 30,
                 },
@@ -2105,11 +2016,11 @@ mod tests {
 
         assert_eq!(
             udev_link_lookup("ublkb3", dir.path()).unwrap(),
-            Some(("tank".into(), "d0".into()))
+            Some(("tank".into(), "data-0".into()))
         );
         assert_eq!(
             udev_link_lookup("/dev/ublkb7", dir.path()).unwrap(),
-            Some(("tank".into(), "d1".into()))
+            Some(("tank".into(), "data-1".into()))
         );
         assert_eq!(udev_link_lookup("ublkb99", dir.path()).unwrap(), None);
         assert_eq!(udev_link_lookup("sda1", dir.path()).unwrap(), None);
@@ -2127,7 +2038,7 @@ mod tests {
         let foreign_err: anyhow::Error = CliExitError::conflict(
             "foreign pool",
             Some(ConflictReason::ForeignPoolNotImported {
-                pool_guid: Guid([0x11; 32]),
+                pool_guid: Guid([0x11; 16]),
             }),
         )
         .into();
@@ -2135,6 +2046,25 @@ mod tests {
 
         let plain_err = anyhow::anyhow!("pool 'missing' not found");
         assert_eq!(classify_error_exit(&plain_err), (EXIT_ERR, false));
+
+        let o_excl_err = anyhow::anyhow!("device /dev/loop0 busy (O_EXCL EBUSY)");
+        assert_eq!(classify_error_exit(&o_excl_err), (EXIT_CONFLICT, false));
+
+        let kernel_held_err = anyhow::anyhow!(
+            "device /dev/sda is exclusively held by the kernel (O_EXCL EBUSY): mounted or in use"
+        );
+        assert_eq!(
+            classify_error_exit(&kernel_held_err),
+            (EXIT_CONFLICT, false)
+        );
+
+        let assemble_foreign_err = anyhow::anyhow!(
+            "pool 'nomad' (11111111-1111-1111-1111-111111111111) is FOREIGN (no config.img in [/var/lib/ferraid/pools]); run `ferraid pool import nomad` to import it before starting"
+        );
+        assert_eq!(
+            classify_error_exit(&assemble_foreign_err),
+            (EXIT_CONFLICT, false)
+        );
     }
 
     #[test]
@@ -2159,9 +2089,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(orig_host.clone()),
+                host_config_dirs: vec![orig_host.clone()],
                 ..Default::default()
             },
         )
@@ -2170,7 +2100,7 @@ mod tests {
         // 1. Foreign pool (not registered in `local_host`) refused with exit 3.
         let mut foreign_cfg = PoolServiceConfig::for_pool("guardpool");
         foreign_cfg.run_dir = Some(run_dir.clone());
-        foreign_cfg.host_config_dir = Some(local_host);
+        foreign_cfg.host_config_dirs = vec![local_host];
         foreign_cfg.devices = vec![d0.clone(), p0.clone()];
         let err = PoolService::run(foreign_cfg).unwrap_err();
         assert_eq!(classify_error_exit(&err).0, EXIT_CONFLICT, "err: {err:#}");
@@ -2180,7 +2110,7 @@ mod tests {
         let _held = PoolLockGuard::acquire(&lock_path).unwrap();
         let mut locked_cfg = PoolServiceConfig::for_pool("guardpool");
         locked_cfg.run_dir = Some(run_dir.clone());
-        locked_cfg.host_config_dir = Some(orig_host);
+        locked_cfg.host_config_dirs = vec![orig_host];
         locked_cfg.devices = vec![d0, p0];
         let err2 = PoolService::run(locked_cfg).unwrap_err();
         assert_eq!(classify_error_exit(&err2).0, EXIT_CONFLICT, "err: {err2:#}");
@@ -2206,9 +2136,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(host_dir.clone()),
+                host_config_dirs: vec![host_dir.clone()],
                 ..Default::default()
             },
         )
@@ -2219,27 +2149,20 @@ mod tests {
             "alpha",
             "beta",
             &devs,
-            Some(&host_dir),
+            std::slice::from_ref(&host_dir),
             Some(&run_dir),
         )
         .unwrap();
         assert_eq!(rr.old_name, "alpha");
         assert_eq!(rr.new_name, "beta");
 
-        let dr = pool_admin::rename_disk_offline(
+        let rec = pool_admin::recover_pool_offline(
             "beta",
-            "d0",
-            "data0",
             &devs,
-            Some(&host_dir),
+            std::slice::from_ref(&host_dir),
             Some(&run_dir),
         )
         .unwrap();
-        assert_eq!(dr.old_name, "d0");
-        assert_eq!(dr.new_name, "data0");
-
-        let rec = pool_admin::recover_pool_offline("beta", &devs, Some(&host_dir), Some(&run_dir))
-            .unwrap();
         assert!(rec.new_seqno > rec.prev_seqno);
 
         // Wrong --confirm-pool must refuse wipe.
@@ -2247,18 +2170,18 @@ mod tests {
             pool_admin::wipe_devices_for_pool(
                 std::slice::from_ref(&p0),
                 "wrongpool",
-                Some(&host_dir),
+                std::slice::from_ref(&host_dir),
                 Some(&run_dir)
             )
             .is_err()
         );
 
-        // Matching GUID prefix wipes parity P2 anchor cleanly.
+        // Matching GUID prefix wipes parity GPT cleanly.
         let prefix = &created.array_guid.to_hex()[..8];
         let wiped = pool_admin::wipe_devices_for_pool(
             std::slice::from_ref(&p0),
             prefix,
-            Some(&host_dir),
+            std::slice::from_ref(&host_dir),
             Some(&run_dir),
         )
         .unwrap();
@@ -2269,7 +2192,7 @@ mod tests {
     fn boot_start_hints_sync_and_merge_into_pool_service_config() {
         let dir = tempdir();
         let run_dir = dir.path().join("run");
-        let guid = Guid([0x55; 32]);
+        let guid = Guid([0x55; 16]);
 
         let mut src = PoolServiceConfig::for_pool(guid.to_hex());
         src.allow_degraded = true;
@@ -2278,7 +2201,7 @@ mod tests {
         src.scan_dir = Some(PathBuf::from("/tmp/devs"));
         src.intent_log_dir = Some(PathBuf::from("/mnt/nvme/intents"));
         src.external_intent_policy = ExternalIntentErrorPolicy::FailClosed;
-        src.config_backups = vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")];
+        src.host_config_dirs = vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")];
         src.by_ferraid_dir = Some(PathBuf::from("/tmp/by-ferraid"));
 
         // Writing non-default hints creates start_opts.json; consuming merges
@@ -2297,7 +2220,7 @@ mod tests {
             dst.external_intent_policy,
             ExternalIntentErrorPolicy::FailClosed
         );
-        assert_eq!(dst.config_backups, src.config_backups);
+        assert_eq!(dst.host_config_dirs, src.host_config_dirs);
         assert_eq!(dst.by_ferraid_dir, src.by_ferraid_dir);
         assert!(!path.exists());
 
@@ -2316,7 +2239,7 @@ mod tests {
     }
 
     #[test]
-    fn online_rpc_rejects_disk_rename_and_executes_disk_fail() {
+    fn online_rpc_rejects_offline_action_and_executes_disk_fail() {
         let dir = tempdir();
         let host_dir = dir.path().join("var");
         std::fs::create_dir_all(&host_dir).unwrap();
@@ -2333,18 +2256,16 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(host_dir.clone()),
+                host_config_dirs: vec![host_dir.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let opts = StartOptions {
-            host_config_dir: Some(host_dir),
-            ..Default::default()
-        };
+        let mut opts = StartOptions::for_pool("renpool");
+        opts.host_config_dirs = vec![host_dir];
         let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
         boot.waiter.wait().unwrap();
         assert_eq!(created.array_guid, boot.meta.array_guid);
@@ -2411,10 +2332,10 @@ mod tests {
             _ => panic!("expected WaitEvents for wait_ms > 0 with since_seq"),
         }
 
-        // 1. PreviewPlan and Execute strictly reject offline-only DiskRename.
-        let rename_action = PlanAction::DiskRename {
-            disk: "d0".into(),
-            new_name: "media0".into(),
+        // 1. PreviewPlan and Execute strictly reject offline-only actions.
+        let rename_action = PlanAction::PoolRename {
+            pool: "renpool".into(),
+            new_name: "beta".into(),
         };
         match handler.handle(
             SocketRole::Admin,
@@ -2429,7 +2350,7 @@ mod tests {
                     "unexpected message: {message}"
                 );
             }
-            _ => panic!("expected InvalidRequest for PreviewPlan DiskRename"),
+            _ => panic!("expected InvalidRequest for PreviewPlan PoolRename"),
         }
         match handler.handle(
             SocketRole::Admin,
@@ -2447,11 +2368,13 @@ mod tests {
                     "unexpected message: {message}"
                 );
             }
-            _ => panic!("expected InvalidRequest for Execute DiskRename"),
+            _ => panic!("expected InvalidRequest for Execute PoolRename"),
         }
 
         // 2. Online PreviewPlan -> Execute DiskFail continues to succeed cleanly.
-        let fail_action = PlanAction::DiskFail { disk: "d0".into() };
+        let fail_action = PlanAction::DiskFail {
+            disk: "data-0".into(),
+        };
         let plan = match handler.handle(
             SocketRole::Admin,
             RpcRequest::PreviewPlan {
@@ -2531,67 +2454,54 @@ mod tests {
         );
     }
 
-    fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid, scheme: ParityScheme) {
-        use ferraid_core::config_store::ConfigMirror;
+    fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
+        use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
         use ferraid_core::meta::{
-            ARRAY_META_FORMAT_VERSION, DataDiskIdentity, MemberMeta, MemberRole, MemberState,
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberRole, MemberState,
         };
-        use ferraid_datapath::disk::host_config::PosixHostConfigStore;
+        use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
 
-        let (d_slot, p_slot) = match scheme {
-            ParityScheme::Native => (None, None),
-            ParityScheme::NonraidPq => (Some(1), Some(0)),
-        };
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            metadata_mode: MetadataMode::External,
-            parity_scheme: scheme,
+            config_placement: ConfigPlacement::Host,
             array_guid: guid,
             array_name: name.into(),
             granule_size: 4096,
             region_size: 65536,
             members: vec![
                 MemberMeta {
-                    guid: Guid([guid.0[0].wrapping_add(1); 32]),
-                    name: "d0".into(),
+                    part_uuid: Guid([guid.0[0].wrapping_add(1); 16]),
                     role: MemberRole::Data,
                     state: MemberState::Ok,
                     usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: d_slot,
+                    slot: 0,
                     parity_epoch: 0,
-                    tail_geom: None,
-                    identity: Some(DataDiskIdentity::from_part_uuid(
-                        "11111111-1111-4111-8111-111111111101",
-                    )),
+                    has_config: false,
+                    meta_part_uuid: Guid::ZERO,
+                    intent_part_uuid: Guid::ZERO,
                 },
                 MemberMeta {
-                    guid: Guid([guid.0[0].wrapping_add(2); 32]),
-                    name: "p0".into(),
+                    part_uuid: Guid([guid.0[0].wrapping_add(2); 16]),
                     role: MemberRole::Parity,
                     state: MemberState::Ok,
                     usable_bytes: 1 << 20,
-                    io_offset: 0,
-                    slot: p_slot,
+                    slot: 0,
                     parity_epoch: 0,
-                    tail_geom: None,
-                    identity: Some(DataDiskIdentity::from_part_uuid(
-                        "11111111-1111-4111-8111-111111111102",
-                    )),
+                    has_config: false,
+                    meta_part_uuid: Guid::ZERO,
+                    intent_part_uuid: Guid::ZERO,
                 },
             ],
-            replacements: Vec::new(),
             lineage: Vec::new(),
         };
-        let host_stores = host_stores_for_pool(Some(host_dir), guid, &[]).unwrap();
-        smol::block_on(
-            ConfigMirror::<WindowedDev<FileDev>, PosixHostConfigStore>::format(
-                Vec::new(),
-                host_stores,
-                meta,
-            ),
-        )
-        .unwrap();
+        let host_paths = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid);
+        let mut replicas = Vec::with_capacity(host_paths.len());
+        for p in host_paths {
+            create_or_ensure_config_img(&p).unwrap();
+            let dev = FileDev::open_locked(&p).unwrap();
+            replicas.push((dev, ReplicaOrigin::Host));
+        }
+        smol::block_on(ConfigMirror::<FileDev>::format(replicas, meta)).unwrap();
     }
 
     #[test]
@@ -2618,9 +2528,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                metadata_mode: MetadataMode::Gpt,
+                config_placement: ConfigPlacement::All,
                 data_init: DataInitMode::Fresh,
-                host_config_dir: Some(orig_host),
+                host_config_dirs: vec![orig_host],
                 ..Default::default()
             },
         )
@@ -2628,7 +2538,7 @@ mod tests {
 
         let mut cfg = PoolServiceConfig::for_pool("foreignup");
         cfg.run_dir = Some(run_dir);
-        cfg.host_config_dir = Some(local_host);
+        cfg.host_config_dirs = vec![local_host];
         cfg.scan_dir = Some(scan_dir);
 
         let err =
@@ -2646,37 +2556,6 @@ mod tests {
     }
 
     #[test]
-    fn cmd_up_with_outcome_refuses_unverified_nonraid_rw_before_systemctl() {
-        let dir = tempdir();
-        let host_dir = dir.path().join("host");
-        let scan_dir = dir.path().join("scan");
-        let run_dir = dir.path().join("run");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        std::fs::create_dir_all(&scan_dir).unwrap();
-        std::fs::create_dir_all(&run_dir).unwrap();
-
-        let guid = Guid([0x41; 32]);
-        seed_external_host_pool(&host_dir, "nonraidup", guid, ParityScheme::NonraidPq);
-
-        let mut cfg = PoolServiceConfig::for_pool("nonraidup");
-        cfg.read_only = false;
-        cfg.run_dir = Some(run_dir);
-        cfg.host_config_dir = Some(host_dir);
-        cfg.scan_dir = Some(scan_dir);
-
-        let err =
-            cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
-        let cli_err = err
-            .downcast_ref::<CliExitError>()
-            .expect("expected CliExitError");
-        assert_eq!(cli_err.code, EXIT_CONFLICT);
-        assert_eq!(
-            cli_err.conflict,
-            Some(ConflictReason::UnverifiedNonraidPool)
-        );
-    }
-
-    #[test]
     fn cmd_up_with_outcome_refuses_already_live_pool_before_systemctl() {
         let run_dir_guard = short_tempdir();
         let dir = tempdir();
@@ -2685,8 +2564,8 @@ mod tests {
         std::fs::create_dir_all(&host_dir).unwrap();
         std::fs::create_dir_all(&scan_dir).unwrap();
 
-        let guid = Guid([0x61; 32]);
-        seed_external_host_pool(&host_dir, "liveup", guid, ParityScheme::Native);
+        let guid = Guid([0x61; 16]);
+        seed_external_host_pool(&host_dir, "liveup", guid);
 
         let admin_sock = admin_sock_path(run_dir_guard.path(), guid);
         let mon_sock = mon_sock_path(run_dir_guard.path(), guid);
@@ -2707,7 +2586,7 @@ mod tests {
 
         let mut cfg = PoolServiceConfig::for_pool("liveup");
         cfg.run_dir = Some(run_dir_guard.path().to_path_buf());
-        cfg.host_config_dir = Some(host_dir);
+        cfg.host_config_dirs = vec![host_dir];
         cfg.scan_dir = Some(scan_dir);
 
         let err =
@@ -2749,12 +2628,12 @@ mod tests {
         guest_telem.write.record_us(220);
         guest_telem.flush.record_us(50);
 
-        let mut status = sample_array_status("peekpool", Guid([0x77; 32]));
+        let mut status = sample_array_status("peekpool", Guid([0x77; 16]));
         status.config_seqno = 4;
         status.parity_cover = 1 << 20;
         status.members = vec![
-            sample_member_status("d0", 0x01, MemberRole::Data, 0, "/dev/null", 1 << 20),
-            sample_member_status("p0", 0x02, MemberRole::Parity, 0, "/dev/null", 1 << 20),
+            sample_member_status(0x01, MemberRole::Data, 0, "/dev/null", 1 << 20),
+            sample_member_status(0x02, MemberRole::Parity, 0, "/dev/null", 1 << 20),
         ];
 
         let snap = CoreSnapshot {
@@ -2764,7 +2643,7 @@ mod tests {
             status,
             disk_telemetry: vec![d_telem, p_telem],
             vdevs: vec![AttachedVdevBinding {
-                name: "d0".into(),
+                label: "data-0".into(),
                 dev_id: 0,
                 bdev_path: "/dev/null".into(),
                 symlink_path: None,

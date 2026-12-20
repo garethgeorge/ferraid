@@ -10,9 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::dev_adapters::WindowedDev;
-use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE};
 use ferraid_sim::testkit::drive as run_to;
 use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
@@ -59,7 +57,9 @@ fn mark_ranges_persist_across_reopen() {
             l.mark_dirty(100..101).await.unwrap();
             l.mark_dirty(4000..4096).await.unwrap();
             // A range straddling into the second bitmap pair.
-            l.mark_dirty(32120..32130).await.unwrap();
+            l.mark_dirty((REGIONS_PER_PAGE - 5)..(REGIONS_PER_PAGE + 5))
+                .await
+                .unwrap();
         });
     }
     let expected = log.dirty_regions();
@@ -321,34 +321,26 @@ fn write_error_leaves_region_clean_then_retry_succeeds() {
 }
 
 /// Test 6b (M2): the exact create/mark/crash/reopen flow of tests 1–2, but
-/// over a `WindowedDev<SimDev>` tail metadata window laid out by
-/// [`MetaGeometry`] — where the log lives in production (one per parity
-/// disk). Proves offset-shifted operation is identical, that a power cut of
-/// the UNDERLYING disk tears the windowed log exactly like a dedicated
-/// device, and that the log never scribbles outside its window (the
+/// over a sliced [`SimDev`] tail metadata window — where an on-disk log lives
+/// (one per parity disk). Proves offset-shifted operation is identical, that a
+/// power cut of the UNDERLYING disk tears the sliced log exactly like a
+/// dedicated device, and that the log never scribbles outside its slice (the
 /// parity-data prefix stays untouched).
 #[test]
 fn windowed_tail_log_survives_underlying_power_cut() {
     let master = 0x0071_7A11;
     const REGION: u64 = 64 * 1024;
 
-    // A 1 MiB "parity disk" with a sim-scale Partition 2 metadata tail (28 KiB).
-    const PART2_LEN: u64 = 28 * 1024;
-    let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
-    let usable_u64 = dev.len_bytes() - PART2_LEN;
-    let meta = MetaParams {
-        config_slot_bytes: 4096,
-    };
-    let geom = MetaGeometry::for_parity(PART2_LEN, usable_u64, REGION, meta).unwrap();
-    let usable = usable_u64 as usize;
     let params = IntentParams::new([0xA5; 16], REGION, 8);
-    assert!(geom.intent_window_len() >= params.device_len_required());
+    let intent_len = params.device_len_required();
+    let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
+    let usable_u64 = dev.len_bytes() - intent_len;
+    let usable = usable_u64 as usize;
 
-    // Create + mark over the Partition 2 intent window.
+    // Create + mark over the dedicated tail intent slice.
     {
         let mut ex = SimExecutor::from_seed(master);
-        let window: WindowedDev<SimDev> =
-            WindowedDev::new(dev.clone(), usable_u64, geom.intent_window_len()).unwrap();
+        let window = dev.slice(usable_u64, intent_len).unwrap();
         let log = Rc::new(run_to(&mut ex, IntentLog::create(window, params.clone())).unwrap());
         let l = log.clone();
         run_to(&mut ex, async move {
@@ -356,12 +348,12 @@ fn windowed_tail_log_survives_underlying_power_cut() {
         });
     }
 
-    // Tear the UNDERLYING disk with a keep-none power cut: the windowed log
+    // Tear the UNDERLYING disk with a keep-none power cut: the sliced log
     // must survive purely on its durable (flushed) pages, exactly as a
     // dedicated device would.
     dev.power_cut_deterministic(|_| false);
 
-    // The log never wrote below its window: the parity-data prefix is
+    // The log never wrote below its slice: the parity-data prefix is
     // untouched (still zero).
     let snap = dev.durable_snapshot();
     assert!(
@@ -369,10 +361,9 @@ fn windowed_tail_log_survives_underlying_power_cut() {
         "intent log scribbled on the parity-data prefix"
     );
 
-    // Reopen through a fresh window over the same disk.
+    // Reopen through a fresh slice over the same disk.
     let mut ex = SimExecutor::from_seed(master + 1);
-    let window: WindowedDev<SimDev> =
-        WindowedDev::new(dev.clone(), usable_u64, geom.intent_window_len()).unwrap();
+    let window = dev.slice(usable_u64, intent_len).unwrap();
     let log = run_to(&mut ex, IntentLog::open(window)).unwrap();
     assert_eq!(log.dirty_regions(), vec![2, 3, 4], "dirty set survives");
     assert_eq!(log.params(), &params, "geometry survives");

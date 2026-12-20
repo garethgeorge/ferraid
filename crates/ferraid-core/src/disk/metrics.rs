@@ -25,7 +25,7 @@ pub enum IoOpKind {
 
 /// Pure, clock-free record of the most recent device or intent-log IO error
 /// observed on a disk. Wall-clock age (`last_error_age_ms`) is tracked outside
-/// `ferraid-common` at the OS boundary.
+/// `ferraid-core` at the OS boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreDiskError {
     pub op: IoOpKind,
@@ -92,7 +92,7 @@ pub struct DiskMetrics {
     /// Physical flush operations issued against this disk.
     pub dev_flushes: u64,
 
-    // Intent-level (attributed via `ParityDiskManager`'s `IntentMeteredDev<M>`)
+    // Intent-level (attributed via `ParityDiskManager`'s `IntentMeteredDev<D>`)
     /// Write-intent log page reads issued for this parity disk.
     pub intent_reads: u64,
     /// Write-intent log page writes issued for this parity disk.

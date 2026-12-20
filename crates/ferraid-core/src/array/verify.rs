@@ -6,8 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::blockdev::{AlignedBuf, BlockDev};
+use crate::parity::{DataShard, ParityShard};
 
-use super::status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
+use super::status::{BoundedSample, OpKind, OpUnit, Progress};
 use super::{ArrayCore, ArrayError};
 
 /// How many mismatched granule indices a verify report keeps verbatim; further
@@ -71,13 +72,7 @@ pub struct VerifyReport {
     pub aborted: bool,
 }
 
-impl OpReport for VerifyReport {
-    fn progress(&self) -> Progress {
-        self.progress
-    }
-}
-
-impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
+impl<D: BlockDev> ArrayCore<D> {
     /// Advance a read-only parity verification sweep by up to `max_granules`
     /// granule positions.
     ///
@@ -125,11 +120,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             (st.report.clone(), bufs)
         };
 
-        struct RestoreVerifyBufs<'a, D: BlockDev, M: BlockDev> {
-            core: &'a ArrayCore<D, M>,
+        struct RestoreVerifyBufs<'a, D: BlockDev> {
+            core: &'a ArrayCore<D>,
             bufs: Option<VerifyBufs>,
         }
-        impl<D: BlockDev, M: BlockDev> Drop for RestoreVerifyBufs<'_, D, M> {
+        impl<D: BlockDev> Drop for RestoreVerifyBufs<'_, D> {
             fn drop(&mut self) {
                 if let Some(bufs) = self.bufs.take()
                     && let Ok(mut slot) = self.core.verify.try_borrow_mut()
@@ -165,11 +160,20 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 }
 
                 let codeword_ok = {
-                    let refs: Vec<&[u8]> = bufs.shards.iter().map(|b| b.as_slice()).collect();
-                    let prefs: Vec<&[u8]> =
-                        bufs.stored_parity.iter().map(|b| b.as_slice()).collect();
+                    let data_shards: Vec<DataShard<'_>> = self
+                        .data
+                        .iter()
+                        .zip(bufs.shards.iter())
+                        .map(|(d, b)| DataShard::new(d.slot(), b.as_slice()))
+                        .collect();
+                    let parity_shards: Vec<ParityShard<'_>> = self
+                        .parity
+                        .iter()
+                        .zip(bufs.stored_parity.iter())
+                        .map(|(p, b)| ParityShard::new(p.kind(), b.as_slice()))
+                        .collect();
                     let mut code = self.code.borrow_mut();
-                    code.verify(&refs, &prefs)?
+                    code.verify(&data_shards, &parity_shards)?
                 };
 
                 if codeword_ok {

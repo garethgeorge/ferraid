@@ -60,20 +60,18 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
 };
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_chacha::ChaCha8Rng;
 
 use crate::dev::MarkovFaultModel;
 use crate::exec::yield_now;
-use crate::testkit::{self, RigParams, SimRig, Wdev};
+use crate::testkit::{self, RigParams, SimRig};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
 #[derive(Debug, Clone)]
@@ -250,8 +248,8 @@ pub struct FuzzSummary {
     pub shape_single_data: u32,
     /// Runs configured with wide `N = 10..=12` and multi-page intent bitmaps.
     pub shape_wide_multipage: u32,
-    /// Runs configured with `P = 4` (Leopard-RS FFT boundary).
-    pub shape_quad_parity: u32,
+    /// Runs configured with `P = 3` (`GF(2^8)` `P+Q+R` parity boundary).
+    pub shape_triple_parity: u32,
     /// Runs configured with extreme ragged aspect skew (`max_len / min_len >= 8x`).
     pub shape_extreme_ragged: u32,
     /// Runs configured with sub-region (1–2 granule) tiny disks.
@@ -319,7 +317,7 @@ impl std::ops::AddAssign for FuzzSummary {
         self.shape_mixed_au += rhs.shape_mixed_au;
         self.shape_single_data += rhs.shape_single_data;
         self.shape_wide_multipage += rhs.shape_wide_multipage;
-        self.shape_quad_parity += rhs.shape_quad_parity;
+        self.shape_triple_parity += rhs.shape_triple_parity;
         self.shape_extreme_ragged += rhs.shape_extreme_ragged;
         self.shape_tiny_subregion += rhs.shape_tiny_subregion;
         self.verify_runs += rhs.verify_runs;
@@ -337,7 +335,7 @@ enum ShapeKind {
     Baseline,
     SingleData,
     WideMultiPage,
-    QuadParity,
+    TripleParity,
     ExtremeRagged,
     TinySubRegion,
 }
@@ -361,20 +359,6 @@ impl Geometry {
             && self.parity_au.iter().all(|&a| a == 512)
     }
 
-    fn meta_part_bytes(&self) -> u64 {
-        if self.intent_regions_override.is_some() {
-            // 36 KiB = 1 anchor + 2 config slots + 6 intent pages (2 header +
-            // 2 bitmap pairs covering > 32,128 regions).
-            36 * 1024
-        } else {
-            testkit::SMALL_META_PART_BYTES
-        }
-    }
-
-    fn meta_params(&self) -> MetaParams {
-        testkit::small_meta()
-    }
-
     fn intent_region_count(&self, pcover: u64) -> u64 {
         let min_rc = pcover.div_ceil(self.region);
         self.intent_regions_override
@@ -382,43 +366,11 @@ impl Geometry {
     }
 
     fn parity_dev_len(&self, pcover: u64) -> u64 {
-        if self.intent_regions_override.is_none() {
-            return testkit::parity_dev_len(pcover, self.region);
-        }
-        let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
-        let part2 = self.meta_part_bytes();
-        let req_intent = device_len_required(self.intent_region_count(pcover));
-        let g = MetaGeometry::for_parity(part2, usable, self.region, self.meta_params())
-            .expect("sim parity meta geometry fits");
-        assert!(
-            g.intent_window_len() >= req_intent,
-            "sim parity intent window {} < required {req_intent}",
-            g.intent_window_len()
-        );
-        usable + part2
+        testkit::parity_dev_len(pcover, self.region)
     }
 
-    fn parity_member(&self, dev: &SimDev) -> Result<Wdev, String> {
-        let part2 = self.meta_part_bytes();
-        let payload_len = dev
-            .len_bytes()
-            .checked_sub(part2)
-            .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
-        let _geom = MetaGeometry::for_parity(part2, payload_len, self.region, self.meta_params())
-            .map_err(|e| format!("meta geometry: {e}"))?;
-        WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
-    }
-
-    fn intent_window(&self, dev: &SimDev) -> Result<Wdev, String> {
-        let part2 = self.meta_part_bytes();
-        let payload_len = dev
-            .len_bytes()
-            .checked_sub(part2)
-            .ok_or_else(|| "parity SimDev shorter than meta partition".to_string())?;
-        let geom = MetaGeometry::for_parity(part2, payload_len, self.region, self.meta_params())
-            .map_err(|e| format!("meta geometry: {e}"))?;
-        WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
-            .map_err(|e| format!("intent window: {e}"))
+    fn intent_dev_len(&self, pcover: u64) -> u64 {
+        device_len_required(self.intent_region_count(pcover))
     }
 
     async fn create_intent(
@@ -426,10 +378,9 @@ impl Geometry {
         dev: &SimDev,
         pcover: u64,
         all_dirty: bool,
-    ) -> Result<IntentLog<Wdev>, String> {
-        let window = self.intent_window(dev)?;
+    ) -> Result<IntentLog<SimDev>, String> {
         let rc = self.intent_region_count(pcover);
-        let log = IntentLog::create(window, IntentParams::new(FUZZ_UUID, self.region, rc))
+        let log = IntentLog::create(dev.clone(), IntentParams::new(FUZZ_UUID, self.region, rc))
             .await
             .map_err(|e| format!("intent create: {e}"))?;
         if all_dirty {
@@ -444,9 +395,8 @@ impl Geometry {
         &self,
         dev: &SimDev,
         pcover: u64,
-    ) -> Result<IntentLog<Wdev>, String> {
-        let window = self.intent_window(dev)?;
-        match IntentLog::open(window).await {
+    ) -> Result<IntentLog<SimDev>, String> {
+        match IntentLog::open(dev.clone()).await {
             Ok(log) => Ok(log),
             Err(IntentError::NoValidHeader) => self.create_intent(dev, pcover, true).await,
             Err(e) => Err(format!("intent open: {e}")),
@@ -521,7 +471,7 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
         match rng.random_range(0..7u32) {
             0 => ShapeKind::SingleData,
             1 => ShapeKind::WideMultiPage,
-            2 => ShapeKind::QuadParity,
+            2 => ShapeKind::TripleParity,
             3 => ShapeKind::ExtremeRagged,
             4 => ShapeKind::TinySubRegion,
             _ => ShapeKind::Baseline,
@@ -530,7 +480,7 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
         match rng.random_range(0..5u32) {
             0 => ShapeKind::SingleData,
             1 => ShapeKind::WideMultiPage,
-            2 => ShapeKind::QuadParity,
+            2 => ShapeKind::TripleParity,
             3 => ShapeKind::ExtremeRagged,
             _ => ShapeKind::TinySubRegion,
         }
@@ -548,12 +498,12 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
             let rm = *[2u64, 4].choose(&mut rng).unwrap();
             (nd, np, 8 * 1024u64, rm, Some(REGIONS_PER_PAGE + 64))
         }
-        ShapeKind::QuadParity => {
-            // N >= 5 guarantees 1..=4 victims AND 5 beyond-tolerance victims
+        ShapeKind::TripleParity => {
+            // N >= 4 guarantees 1..=3 victims AND 4 beyond-tolerance victims
             // leave >= 1 healthy data disk + >= 1 writable parity disk.
-            let nd = rng.random_range(5..=6usize);
+            let nd = rng.random_range(4..=6usize);
             let rm = *[2u64, 4].choose(&mut rng).unwrap();
-            (nd, 4u32, 8 * 1024u64, rm, None)
+            (nd, 3u32, 8 * 1024u64, rm, None)
         }
         ShapeKind::ExtremeRagged => {
             let nd = rng.random_range(2..=4usize);
@@ -621,7 +571,7 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
                 (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
             })
             .collect(),
-        ShapeKind::QuadParity => (0..n_data)
+        ShapeKind::TripleParity => (0..n_data)
             .map(|i| {
                 let align = data_au[i].max(max_par_au) as u64;
                 let gc = rng.random_range(3..=5u64);
@@ -716,29 +666,35 @@ async fn build_rig(seed: u64, geo: &Geometry) -> Result<SimRig, String> {
             )
         })
         .collect();
+    let ilen = geo.intent_dev_len(pc);
+    let intent_devs: Vec<SimDev> = (0..geo.n_parity as usize)
+        .map(|j| SimDev::new(ilen, substream(seed, &format!("intent{j}"))))
+        .collect();
 
     let mut intents = Vec::with_capacity(parity.len());
-    for dev in &parity {
+    for dev in &intent_devs {
         intents.push(geo.create_intent(dev, pc, false).await?);
     }
-    let data_members: Vec<Wdev> = data
+    let data_members: Vec<SimDev> = data
         .iter()
         .zip(&geo.data_lens)
-        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let parity_members: Vec<Wdev> = parity
-        .iter()
-        .map(|p| geo.parity_member(p))
-        .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble: {e}"))?;
-    Ok(SimRig { core, data, parity })
+    Ok(SimRig {
+        core,
+        data,
+        parity,
+        intents: intent_devs,
+    })
 }
 
 async fn reopen_rig(
     geo: &Geometry,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
+    intent_devs: Vec<SimDev>,
 ) -> Result<SimRig, String> {
     if geo.is_baseline_512()
         && data
@@ -746,87 +702,100 @@ async fn reopen_rig(
             .zip(&geo.data_lens)
             .all(|(d, &len)| d.len_bytes() == len)
     {
-        return SimRig::reopen(data, parity, &geo.data_lens, geo.n_parity, rig_params(geo)).await;
+        return SimRig::reopen(
+            data,
+            parity,
+            intent_devs,
+            &geo.data_lens,
+            geo.n_parity,
+            rig_params(geo),
+        )
+        .await;
     }
     let n_data = geo.data_lens.len() as u32;
     let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
         .map_err(|e| format!("layout: {e}"))?;
     let pc = testkit::pcover(&geo.data_lens, geo.granule);
     let mut intents = Vec::with_capacity(parity.len());
-    for dev in &parity {
+    for dev in &intent_devs {
         intents.push(geo.open_or_recreate_intent(dev, pc).await?);
     }
-    let data_members: Vec<Wdev> = data
+    let data_members: Vec<SimDev> = data
         .iter()
         .zip(&geo.data_lens)
-        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let parity_members: Vec<Wdev> = parity
-        .iter()
-        .map(|p| geo.parity_member(p))
-        .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble: {e}"))?;
-    Ok(SimRig { core, data, parity })
+    Ok(SimRig {
+        core,
+        data,
+        parity,
+        intents: intent_devs,
+    })
 }
 
 async fn reopen_rig_degraded(
     geo: &Geometry,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
+    intent_devs: Vec<SimDev>,
     failed_parity: &[usize],
 ) -> Result<SimRig, String> {
     let n_data = geo.data_lens.len() as u32;
     let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
         .map_err(|e| format!("layout: {e}"))?;
     let pc = testkit::pcover(&geo.data_lens, geo.granule);
-    let mut intents: Vec<Option<IntentLog<Wdev>>> = Vec::with_capacity(parity.len());
-    for (j, dev) in parity.iter().enumerate() {
+    let mut intents: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(parity.len());
+    for (j, dev) in intent_devs.iter().enumerate() {
         if failed_parity.contains(&j) {
             intents.push(None);
         } else {
             intents.push(Some(geo.open_or_recreate_intent(dev, pc).await?));
         }
     }
-    let data_members: Vec<Wdev> = data
+    let data_members: Vec<SimDev> = data
         .iter()
         .zip(&geo.data_lens)
-        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let parity_members: Vec<Wdev> = parity
-        .iter()
-        .map(|p| geo.parity_member(p))
-        .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new_with_optional_intents(layout, data_members, parity_members, intents)
+    let core = ArrayCore::new_with_optional_intents(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble degraded: {e}"))?;
-    Ok(SimRig { core, data, parity })
+    Ok(SimRig {
+        core,
+        data,
+        parity,
+        intents: intent_devs,
+    })
 }
 
 async fn reopen_rig_all_dirty(
     geo: &Geometry,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
+    intent_devs: Vec<SimDev>,
 ) -> Result<SimRig, String> {
     let n_data = geo.data_lens.len() as u32;
     let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
         .map_err(|e| format!("layout: {e}"))?;
     let pc = testkit::pcover(&geo.data_lens, geo.granule);
     let mut intents = Vec::with_capacity(parity.len());
-    for dev in &parity {
+    for dev in &intent_devs {
         intents.push(geo.create_intent(dev, pc, true).await?);
     }
-    let data_members: Vec<Wdev> = data
+    let data_members: Vec<SimDev> = data
         .iter()
         .zip(&geo.data_lens)
-        .map(|(d, &len)| WindowedDev::new(d.clone(), 0, len).map_err(|e| format!("data win: {e}")))
+        .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let parity_members: Vec<Wdev> = parity
-        .iter()
-        .map(|p| geo.parity_member(p))
-        .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity_members, intents)
+    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble all-dirty: {e}"))?;
-    Ok(SimRig { core, data, parity })
+    Ok(SimRig {
+        core,
+        data,
+        parity,
+        intents: intent_devs,
+    })
 }
 
 const FUZZ_UUID: [u8; 16] = [0xFA; 16];
@@ -924,7 +893,7 @@ fn plan_lanes(
     seed: u64,
     epoch: u64,
     geo: &Geometry,
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     count: u32,
 ) -> Vec<Lane> {
     let mut rng = substream(seed, &format!("lanes-{epoch}"));
@@ -1032,7 +1001,7 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
     match geo.shape_kind {
         ShapeKind::SingleData => summary.shape_single_data += 1,
         ShapeKind::WideMultiPage => summary.shape_wide_multipage += 1,
-        ShapeKind::QuadParity => summary.shape_quad_parity += 1,
+        ShapeKind::TripleParity => summary.shape_triple_parity += 1,
         ShapeKind::ExtremeRagged => summary.shape_extreme_ragged += 1,
         ShapeKind::TinySubRegion => summary.shape_tiny_subregion += 1,
         ShapeKind::Baseline => {}
@@ -1086,7 +1055,7 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
 type TaskSlot<T> = Rc<RefCell<Option<Result<T, String>>>>;
 
 /// Helper: read `dev_writes` for `target` from `ArrayCore::disk_metrics()`.
-fn disk_dev_writes(core: &ArrayCore<Wdev>, target: DiskRef) -> u64 {
+fn disk_dev_writes(core: &ArrayCore<SimDev>, target: DiskRef) -> u64 {
     core.disk_metrics()
         .into_iter()
         .find(|(d, _)| *d == target)
@@ -1676,7 +1645,7 @@ impl ClearIdleCounters {
 /// `dwell > 0`) so dirty regions actually clear before power cuts.
 fn spawn_clear_idle_task(
     exe: &mut SimExecutor,
-    core: Rc<ArrayCore<Wdev>>,
+    core: Rc<ArrayCore<SimDev>>,
     mut ci_rng: ChaCha8Rng,
     counters: ClearIdleCounters,
 ) {
@@ -1889,12 +1858,16 @@ fn crash_workload(
     h.exe.clear_tasks();
 
     // Reassemble + recover.
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "crash reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -2420,14 +2393,9 @@ fn cancel_rebuild_with_writers(
     );
     match target {
         DiskRef::Data(_) => {
-            let member =
-                WindowedDev::new(spare.clone(), 0, spare.len_bytes()).map_err(|e| Failure {
-                    seed,
-                    context: format!("cancel-rebuild spare window: {e}"),
-                })?;
             h.rig
                 .core
-                .replace_disk(target, member, None)
+                .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
                     seed,
                     context: format!("cancel-rebuild replace: {e}"),
@@ -2435,20 +2403,22 @@ fn cancel_rebuild_with_writers(
         }
         DiskRef::Parity(_) => {
             let (g, pcover) = (h.geo.clone(), h.pcover());
-            let sp = spare.clone();
+            let sp_int = SimDev::new(
+                g.intent_dev_len(pcover),
+                substream(
+                    seed,
+                    &format!("fr-cancel-spare-int-{}", h.summary.fail_rebuilds),
+                ),
+            );
             let log = h
                 .drive(
-                    async move { g.create_intent(&sp, pcover, true).await },
+                    async move { g.create_intent(&sp_int, pcover, true).await },
                     "cancel-rebuild spare intent",
                 )?
                 .map_err(|context| Failure { seed, context })?;
-            let member = h
-                .geo
-                .parity_member(&spare)
-                .map_err(|context| Failure { seed, context })?;
             h.rig
                 .core
-                .replace_disk(target, member, Some(log))
+                .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
                     seed,
                     context: format!("cancel-rebuild replace: {e}"),
@@ -2702,12 +2672,19 @@ fn reopen_recover_resume_at_cursor(
     what: &str,
 ) -> Result<(), Failure> {
     let seed = h.seed;
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     match target {
         DiskRef::Data(i) => {
             let rig = h
-                .drive(async move { reopen_rig(&g, data, parity).await }, what)?
+                .drive(
+                    async move { reopen_rig(&g, data, parity, intents).await },
+                    what,
+                )?
                 .map_err(|context| Failure { seed, context })?;
             h.rig = rig;
             h.rig.core.mark_absent(target);
@@ -2730,9 +2707,9 @@ fn reopen_recover_resume_at_cursor(
             );
             let win_len = h.geo.data_lens[i as usize];
             if check_oob {
-                let bad_win = WindowedDev::new(spare.clone(), 0, win_len).map_err(|e| Failure {
+                let bad_win = spare.slice(0, win_len).map_err(|e| Failure {
                     seed,
-                    context: format!("{what} oob window: {e}"),
+                    context: format!("{what} oob slice: {e}"),
                 })?;
                 let err = h
                     .rig
@@ -2745,9 +2722,9 @@ fn reopen_recover_resume_at_cursor(
                     "{what}: out-of-bounds start_granule was not cleanly rejected: {err:?}"
                 );
             }
-            let win = WindowedDev::new(spare.clone(), 0, win_len).map_err(|e| Failure {
+            let win = spare.slice(0, win_len).map_err(|e| Failure {
                 seed,
-                context: format!("{what} resume window: {e}"),
+                context: format!("{what} resume slice: {e}"),
             })?;
             h.rig
                 .core
@@ -2761,7 +2738,7 @@ fn reopen_recover_resume_at_cursor(
             let fp = vec![j as usize];
             let rig = h
                 .drive(
-                    async move { reopen_rig_degraded(&g, data, parity, &fp).await },
+                    async move { reopen_rig_degraded(&g, data, parity, intents, &fp).await },
                     what,
                 )?
                 .map_err(|context| Failure { seed, context })?;
@@ -2784,14 +2761,10 @@ fn reopen_recover_resume_at_cursor(
                 "{what}: Failed parity spare was written during recovery"
             );
             if check_oob {
-                let bad_mem = h
-                    .geo
-                    .parity_member(spare)
-                    .map_err(|context| Failure { seed, context })?;
                 let err = h
                     .rig
                     .core
-                    .replace_disk_at_cursor(target, bad_mem, None, total + 1);
+                    .replace_disk_at_cursor(target, spare.clone(), None, total + 1);
                 ensure!(
                     h,
                     matches!(err, Err(ArrayError::Geometry(_)))
@@ -2799,23 +2772,19 @@ fn reopen_recover_resume_at_cursor(
                     "{what}: out-of-bounds parity start_granule was not cleanly rejected: {err:?}"
                 );
             }
-            // Format fresh all-dirty intent log on Partition 2 tail only;
-            // Partition 1 [0..pcover) retains flushed granules 0..cursor.
+            // Format fresh all-dirty intent log on standalone intent device;
+            // parity disk [0..pcover) retains flushed granules 0..cursor.
             let (g2, pcover) = (h.geo.clone(), h.pcover());
-            let sp = spare.clone();
+            let sp_int = h.rig.intents[j as usize].clone();
             let ilog = h
                 .drive(
-                    async move { g2.create_intent(&sp, pcover, true).await },
+                    async move { g2.create_intent(&sp_int, pcover, true).await },
                     what,
                 )?
                 .map_err(|context| Failure { seed, context })?;
-            let pmem = h
-                .geo
-                .parity_member(spare)
-                .map_err(|context| Failure { seed, context })?;
             h.rig
                 .core
-                .replace_disk_at_cursor(target, pmem, Some(ilog), cursor)
+                .replace_disk_at_cursor(target, spare.clone(), Some(ilog), cursor)
                 .map_err(|e| Failure {
                     seed,
                     context: format!("{what} parity replace_disk_at_cursor({cursor}): {e}"),
@@ -2977,7 +2946,7 @@ fn multi_crash_checkpoint_rebuild(
 
     // --- Power Cut #2 -> Reopen #2 -> Recover #2 -> Resume at cursor_2 ---
     if cfg.chaos && ckpt_rng.random_bool(0.5) {
-        for d in h.rig.data.iter().chain(&h.rig.parity) {
+        for d in h.rig.data.iter().chain(&h.rig.parity).chain(&h.rig.intents) {
             d.power_cut_reordered(ckpt_rng);
         }
     } else {
@@ -3176,14 +3145,9 @@ fn fail_rebuild_phase(
     );
     match target {
         DiskRef::Data(i) => {
-            let member =
-                WindowedDev::new(spare.clone(), 0, spare.len_bytes()).map_err(|e| Failure {
-                    seed: h.seed,
-                    context: format!("spare window: {e}"),
-                })?;
             h.rig
                 .core
-                .replace_disk(target, member, None)
+                .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
                     seed: h.seed,
                     context: format!("replace: {e}"),
@@ -3191,31 +3155,31 @@ fn fail_rebuild_phase(
             h.rig.data[i as usize] = spare;
         }
         DiskRef::Parity(j) => {
-            // Parity spare: fresh ALL-DIRTY log on its own tail window (the
-            // old log died with the old disk).
+            // Parity spare: fresh ALL-DIRTY standalone intent log.
             let (g, pcover) = (h.geo.clone(), h.pcover());
-            let sp = spare.clone();
+            let sp_int = SimDev::new(
+                g.intent_dev_len(pcover),
+                substream(h.seed, &format!("spare-intent-{}", h.summary.fail_rebuilds)),
+            );
+            let sp_int_c = sp_int.clone();
             let log = h
                 .drive(
-                    async move { g.create_intent(&sp, pcover, true).await },
+                    async move { g.create_intent(&sp_int_c, pcover, true).await },
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
                     seed: h.seed,
                     context,
                 })?;
-            let member = h.geo.parity_member(&spare).map_err(|context| Failure {
-                seed: h.seed,
-                context,
-            })?;
             h.rig
                 .core
-                .replace_disk(target, member, Some(log))
+                .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
                     seed: h.seed,
                     context: format!("replace: {e}"),
                 })?;
             h.rig.parity[j as usize] = spare;
+            h.rig.intents[j as usize] = sp_int;
         }
     }
 
@@ -3273,12 +3237,16 @@ fn fail_rebuild_phase(
             if fr_rng.random_bool(crash_prob) {
                 testkit::power_cut_all(&h.rig);
                 h.exe.clear_tasks();
-                let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+                let (data, parity, intents) = (
+                    h.rig.data.clone(),
+                    h.rig.parity.clone(),
+                    h.rig.intents.clone(),
+                );
                 let g = h.geo.clone();
                 let seed = h.seed;
                 let rig = h
                     .drive(
-                        async move { reopen_rig(&g, data, parity).await },
+                        async move { reopen_rig(&g, data, parity, intents).await },
                         "mid-rebuild reopen",
                     )?
                     .map_err(|context| Failure { seed, context })?;
@@ -3451,14 +3419,9 @@ fn replace_and_rebuild_victim(
     let spare = SimDev::with_atomic_unit(spare_len, spare_au, substream(h.seed, spare_label));
     match target {
         DiskRef::Data(i) => {
-            let member =
-                WindowedDev::new(spare.clone(), 0, spare.len_bytes()).map_err(|e| Failure {
-                    seed: h.seed,
-                    context: format!("spare window ({spare_label}): {e}"),
-                })?;
             h.rig
                 .core
-                .replace_disk(target, member, None)
+                .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
                     seed: h.seed,
                     context: format!("replace ({spare_label}): {e}"),
@@ -3467,28 +3430,29 @@ fn replace_and_rebuild_victim(
         }
         DiskRef::Parity(j) => {
             let (g, pcover) = (h.geo.clone(), h.pcover());
-            let sp = spare.clone();
+            let sp_int = SimDev::new(
+                g.intent_dev_len(pcover),
+                substream(h.seed, &format!("{spare_label}-intent")),
+            );
+            let sp_int_c = sp_int.clone();
             let log = h
                 .drive(
-                    async move { g.create_intent(&sp, pcover, true).await },
+                    async move { g.create_intent(&sp_int_c, pcover, true).await },
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
                     seed: h.seed,
                     context,
                 })?;
-            let member = h.geo.parity_member(&spare).map_err(|context| Failure {
-                seed: h.seed,
-                context,
-            })?;
             h.rig
                 .core
-                .replace_disk(target, member, Some(log))
+                .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
                     seed: h.seed,
                     context: format!("replace ({spare_label}): {e}"),
                 })?;
             h.rig.parity[j as usize] = spare;
+            h.rig.intents[j as usize] = sp_int;
         }
     }
 
@@ -4032,12 +3996,16 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
     }
 
     // Reassemble; re-apply every victim's degraded state BEFORE recover().
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "degraded-crash reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -4386,12 +4354,16 @@ fn chaos_fault_storm_scenario(
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "chaos storm reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -4480,28 +4452,29 @@ fn chaos_mid_rebuild_parity_scenario(
         substream(h.seed, &format!("chaos-spare-{phase_no}-0")),
     );
     let (g, pcover) = (h.geo.clone(), h.pcover());
-    let sp = spare.clone();
+    let sp_int = SimDev::new(
+        g.intent_dev_len(pcover),
+        substream(h.seed, &format!("chaos-spare-int-{phase_no}-0")),
+    );
+    let sp_int_c = sp_int.clone();
     let log = h
         .drive(
-            async move { g.create_intent(&sp, pcover, true).await },
+            async move { g.create_intent(&sp_int_c, pcover, true).await },
             "chaos parity spare intent",
         )?
         .map_err(|context| Failure {
             seed: h.seed,
             context,
         })?;
-    let member = h.geo.parity_member(&spare).map_err(|context| Failure {
-        seed: h.seed,
-        context,
-    })?;
     h.rig
         .core
-        .replace_disk(target, member, Some(log))
+        .replace_disk(target, spare.clone(), Some(log))
         .map_err(|e| Failure {
             seed: h.seed,
             context: format!("chaos parity replace: {e}"),
         })?;
     h.rig.parity[j] = spare;
+    h.rig.intents[j] = sp_int;
 
     // Race partial parity rebuild against live writers + `clear_idle`, then cut.
     h.epoch += 1;
@@ -4577,12 +4550,16 @@ fn chaos_mid_rebuild_parity_scenario(
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "chaos mid-rebuild reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -4688,15 +4665,9 @@ fn chaos_cascaded_rebuild_scenario(
         );
         match target {
             DiskRef::Data(i) => {
-                let m = WindowedDev::new(spare1.clone(), 0, spare1.len_bytes()).map_err(|e| {
-                    Failure {
-                        seed: h.seed,
-                        context: format!("chaos spare1 window: {e}"),
-                    }
-                })?;
                 h.rig
                     .core
-                    .replace_disk(target, m, None)
+                    .replace_disk(target, spare1.clone(), None)
                     .map_err(|e| Failure {
                         seed: h.seed,
                         context: format!("chaos replace1: {e}"),
@@ -4705,28 +4676,29 @@ fn chaos_cascaded_rebuild_scenario(
             }
             DiskRef::Parity(j) => {
                 let (g, pcover) = (h.geo.clone(), h.pcover());
-                let sp = spare1.clone();
+                let sp_int = SimDev::new(
+                    g.intent_dev_len(pcover),
+                    substream(h.seed, &format!("chaos-spare-int-{phase_no}-a1")),
+                );
+                let sp_int_c = sp_int.clone();
                 let log = h
                     .drive(
-                        async move { g.create_intent(&sp, pcover, true).await },
+                        async move { g.create_intent(&sp_int_c, pcover, true).await },
                         "chaos spare1 intent",
                     )?
                     .map_err(|context| Failure {
                         seed: h.seed,
                         context,
                     })?;
-                let m = h.geo.parity_member(&spare1).map_err(|context| Failure {
-                    seed: h.seed,
-                    context,
-                })?;
                 h.rig
                     .core
-                    .replace_disk(target, m, Some(log))
+                    .replace_disk(target, spare1.clone(), Some(log))
                     .map_err(|e| Failure {
                         seed: h.seed,
                         context: format!("chaos replace1: {e}"),
                     })?;
                 h.rig.parity[j as usize] = spare1;
+                h.rig.intents[j as usize] = sp_int;
             }
         }
 
@@ -4806,28 +4778,29 @@ fn chaos_cascaded_rebuild_scenario(
         substream(h.seed, &format!("chaos-spare-{phase_no}-b1")),
     );
     let (g, pcover) = (h.geo.clone(), h.pcover());
-    let sp = spare1.clone();
+    let sp_int = SimDev::new(
+        g.intent_dev_len(pcover),
+        substream(h.seed, &format!("chaos-spare-int-{phase_no}-b1")),
+    );
+    let sp_int_c = sp_int.clone();
     let log = h
         .drive(
-            async move { g.create_intent(&sp, pcover, true).await },
+            async move { g.create_intent(&sp_int_c, pcover, true).await },
             "chaos b1 intent",
         )?
         .map_err(|context| Failure {
             seed: h.seed,
             context,
         })?;
-    let member1 = h.geo.parity_member(&spare1).map_err(|context| Failure {
-        seed: h.seed,
-        context,
-    })?;
     h.rig
         .core
-        .replace_disk(v1, member1, Some(log))
+        .replace_disk(v1, spare1.clone(), Some(log))
         .map_err(|e| Failure {
             seed: h.seed,
             context: format!("chaos b1 replace: {e}"),
         })?;
     h.rig.parity[v1_idx] = spare1;
+    h.rig.intents[v1_idx] = sp_int;
 
     // Step v1 partway, then fail v2 mid-rebuild.
     let core = h.rig.core.clone();
@@ -4904,12 +4877,16 @@ fn chaos_cascaded_rebuild_scenario(
 
     // Reopen: v1's all-dirty parity spare is recovered in full while v2 is
     // re-failed before recovery.
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "chaos cascade reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -5051,17 +5028,21 @@ fn chaos_reordered_cache_scenario(
     let events: Vec<Ev> = events.borrow().clone();
 
     let mut cut_rng = substream(h.seed, &format!("chaos-reord-cut-{phase_no}"));
-    for d in h.rig.data.iter().chain(&h.rig.parity) {
+    for d in h.rig.data.iter().chain(&h.rig.parity).chain(&h.rig.intents) {
         d.power_cut_reordered(&mut cut_rng);
     }
     h.exe.clear_tasks();
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let seed = h.seed;
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "reordered-cache reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -5385,7 +5366,7 @@ fn plan_overlapping_wide_lanes(
     seed: u64,
     label: &str,
     geo: &Geometry,
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     exclude_vdev: Option<usize>,
     count: usize,
 ) -> Vec<Lane> {
@@ -5629,7 +5610,7 @@ fn chaos_straggler_markov_scenario(
     }
 
     if sm_rng.random_bool(0.5) {
-        for d in h.rig.data.iter().chain(&h.rig.parity) {
+        for d in h.rig.data.iter().chain(&h.rig.parity).chain(&h.rig.intents) {
             d.power_cut_reordered(&mut sm_rng);
         }
         h.summary.reordered_cache_cuts += 1;
@@ -5638,11 +5619,15 @@ fn chaos_straggler_markov_scenario(
     }
     h.exe.clear_tasks();
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "straggler-markov stage1 reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -5786,11 +5771,15 @@ fn chaos_straggler_markov_scenario(
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "straggler-markov stage2 reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -5852,14 +5841,13 @@ fn chaos_chained_cascade_scenario(
         h.geo.data_au[d0_idx],
         substream(seed, &format!("cascade-{phase_no}-s1")),
     );
-    let m1 = WindowedDev::new(s1.clone(), 0, h.geo.data_lens[d0_idx]).map_err(|e| Failure {
-        seed,
-        context: format!("cascade s1 window: {e}"),
-    })?;
-    h.rig.core.replace_disk(d0, m1, None).map_err(|e| Failure {
-        seed,
-        context: format!("cascade replace s1: {e}"),
-    })?;
+    h.rig
+        .core
+        .replace_disk(d0, s1.clone(), None)
+        .map_err(|e| Failure {
+            seed,
+            context: format!("cascade replace s1: {e}"),
+        })?;
     h.rig.data[d0_idx] = s1;
 
     let core = h.rig.core.clone();
@@ -5904,12 +5892,16 @@ fn chaos_chained_cascade_scenario(
     h.exe.clear_tasks();
 
     let failed_par: Vec<usize> = if fail_p0 { vec![0] } else { Vec::new() };
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let fp = failed_par.clone();
     let rig = h
         .drive(
-            async move { reopen_rig_degraded(&g, data, parity, &fp).await },
+            async move { reopen_rig_degraded(&g, data, parity, intents, &fp).await },
             "cascade degraded reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -5936,14 +5928,13 @@ fn chaos_chained_cascade_scenario(
         h.geo.data_au[d0_idx],
         substream(seed, &format!("cascade-{phase_no}-s2")),
     );
-    let m2 = WindowedDev::new(s2.clone(), 0, h.geo.data_lens[d0_idx]).map_err(|e| Failure {
-        seed,
-        context: format!("cascade s2 window: {e}"),
-    })?;
-    h.rig.core.replace_disk(d0, m2, None).map_err(|e| Failure {
-        seed,
-        context: format!("cascade replace s2: {e}"),
-    })?;
+    h.rig
+        .core
+        .replace_disk(d0, s2.clone(), None)
+        .map_err(|e| Failure {
+            seed,
+            context: format!("cascade replace s2: {e}"),
+        })?;
     h.rig.data[d0_idx] = s2;
 
     let core = h.rig.core.clone();
@@ -6052,7 +6043,7 @@ fn topology_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         op = 0;
     } else if op == 2 && n_par <= 1 {
         op = 3;
-    } else if op == 3 && n_par >= 4 {
+    } else if op == 3 && n_par >= 3 {
         op = 2;
     }
 
@@ -6108,14 +6099,9 @@ fn topo_add_data_disk(
     if new_pcover > old_pcover {
         h.summary.topo_pcover_grew += 1;
         let needed = h.geo.parity_dev_len(new_pcover);
+        let needed_intent = h.geo.intent_dev_len(new_pcover);
         for (j, pdev) in h.rig.parity.iter_mut().enumerate() {
-            let part2 = h.geo.meta_part_bytes();
-            let fits = pdev.len_bytes().checked_sub(part2).is_some_and(|usable| {
-                usable >= new_pcover
-                    && MetaGeometry::for_parity(part2, usable, h.geo.region, h.geo.meta_params())
-                        .is_ok()
-            });
-            if !fits {
+            if pdev.len_bytes() < needed {
                 *pdev = SimDev::with_atomic_unit(
                     needed,
                     h.geo.parity_au[j],
@@ -6123,13 +6109,25 @@ fn topo_add_data_disk(
                 );
             }
         }
+        for (j, idev) in h.rig.intents.iter_mut().enumerate() {
+            if idev.len_bytes() < needed_intent {
+                *idev = SimDev::new(
+                    needed_intent,
+                    substream(seed, &format!("topo-grow-i-{topo_no}-{j}")),
+                );
+            }
+        }
     }
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo add_data reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -6184,11 +6182,15 @@ fn topo_remove_data_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(), F
     h.geo.data_au.remove(rm);
     h.shadow.remove(rm);
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo remove_data reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -6223,14 +6225,19 @@ fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(),
     for _ in 0..steps {
         let rm_p = trng.random_range(0..h.rig.parity.len());
         h.rig.parity.remove(rm_p);
+        h.rig.intents.remove(rm_p);
         h.geo.parity_au.remove(rm_p);
         h.geo.n_parity -= 1;
 
-        let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+        let (data, parity, intents) = (
+            h.rig.data.clone(),
+            h.rig.parity.clone(),
+            h.rig.intents.clone(),
+        );
         let g = h.geo.clone();
         let rig = h
             .drive(
-                async move { reopen_rig_all_dirty(&g, data, parity).await },
+                async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
                 "topo remove_parity reopen",
             )?
             .map_err(|context| Failure { seed, context })?;
@@ -6253,11 +6260,15 @@ fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(),
         h.verify_shadow("topo remove_parity degraded read-back")?;
 
         // Clean reopen resets the simulated administrative Failed flag.
-        let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+        let (data, parity, intents) = (
+            h.rig.data.clone(),
+            h.rig.parity.clone(),
+            h.rig.intents.clone(),
+        );
         let g = h.geo.clone();
         let rig = h
             .drive(
-                async move { reopen_rig(&g, data, parity).await },
+                async move { reopen_rig(&g, data, parity, intents).await },
                 "topo remove_parity clean reopen",
             )?
             .map_err(|context| Failure { seed, context })?;
@@ -6287,15 +6298,22 @@ fn topo_add_parity_disk(
         new_pau,
         substream(seed, &format!("topo-add-p-{topo_no}")),
     );
+    let ilen = h.geo.intent_dev_len(h.pcover());
+    let new_i = SimDev::new(ilen, substream(seed, &format!("topo-add-i-{topo_no}")));
     h.rig.parity.push(new_p);
+    h.rig.intents.push(new_i);
     h.geo.parity_au.push(new_pau);
     h.geo.n_parity += 1;
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig_all_dirty(&g, data, parity).await },
+            async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo add_parity reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -6319,11 +6337,15 @@ fn topo_add_parity_disk(
     }
     h.verify_shadow("topo add_parity degraded check")?;
 
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "topo add_parity clean reopen",
         )?
         .map_err(|context| Failure { seed, context })?;
@@ -6352,10 +6374,10 @@ fn topo_replace_with_larger_spare(
         h.geo.data_au[i],
         substream(seed, &format!("topo-large-spare-{topo_no}")),
     );
-    // Clamp the spare's member window strictly to the original usable length.
-    let member = WindowedDev::new(spare.clone(), 0, orig_len).map_err(|e| Failure {
+    // Clamp the spare's member slice strictly to the original usable length.
+    let member = spare.slice(0, orig_len).map_err(|e| Failure {
         seed,
-        context: format!("topo larger spare window: {e}"),
+        context: format!("topo larger spare slice: {e}"),
     })?;
     h.rig
         .core
@@ -6420,11 +6442,15 @@ fn topo_replace_with_larger_spare(
     h.audit_durable("topo larger spare audit")?;
 
     // Verify reopen preserves clamping to `orig_len`.
-    let (data, parity) = (h.rig.data.clone(), h.rig.parity.clone());
+    let (data, parity, intents) = (
+        h.rig.data.clone(),
+        h.rig.parity.clone(),
+        h.rig.intents.clone(),
+    );
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity).await },
+            async move { reopen_rig(&g, data, parity, intents).await },
             "topo larger spare reopen",
         )?
         .map_err(|context| Failure { seed, context })?;

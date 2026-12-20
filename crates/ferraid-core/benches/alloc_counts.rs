@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::parity::{DataShard, DataSlot, ParityKind, Shard, ShardMut};
 
 #[path = "support/mod.rs"]
 mod support;
@@ -78,7 +79,7 @@ fn bench(
     mut setup: impl FnMut(),
     mut op: impl FnMut(),
 ) -> Row {
-    // Warm once (fill caches / lazy RS reset) so steady-state is measured.
+    // Warm once (fill pools / caches) so steady-state is measured.
     setup();
     op();
 
@@ -110,7 +111,7 @@ fn noop() {}
 const K4: usize = 4 * 1024;
 const K64: usize = 64 * 1024;
 const K256: usize = 256 * 1024;
-const GEOMS: &[(usize, usize, &str)] = &[(2, 1, "2d1p_xor"), (4, 2, "4d2p_rs")];
+const GEOMS: &[(usize, usize, &str)] = &[(2, 1, "2d1p_p"), (4, 2, "4d2p_pq"), (4, 3, "4d3p_pqr")];
 
 fn main() {
     let n = 1000u64;
@@ -118,27 +119,66 @@ fn main() {
 
     // ---- parity ----
     for &(nd, np, tag) in GEOMS {
-        let (mut code, data, mut parity) = parity_fixture(nd, np, K64);
-        let data_refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
+        let (code, data, mut parity) = parity_fixture(nd, np, K64);
+        let data_shards: Vec<DataShard<'_>> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
         rows.push(bench(format!("parity/encode_64k/{tag}"), n, noop, || {
-            let mut refs: Vec<&mut [u8]> = parity.iter_mut().map(|v| v.as_mut_slice()).collect();
-            code.encode(&data_refs, &mut refs).unwrap();
+            with_parity_mut(&mut parity, |par| {
+                code.encode(&data_shards, par).unwrap();
+            });
         }));
 
+        let slot0 = DataSlot::new(0).unwrap();
         for &sz in &[K4, K64, K256] {
-            let (mut code, _d, mut pdelta) = parity_fixture(nd, np, sz);
+            let (code, _d, mut pdelta) = parity_fixture(nd, np, sz);
             let delta = vec![0x33u8; sz];
             rows.push(bench(
                 format!("parity/encode_delta_{}k/{tag}", sz / 1024),
                 n,
                 noop,
                 || {
-                    let mut refs: Vec<&mut [u8]> =
-                        pdelta.iter_mut().map(|v| v.as_mut_slice()).collect();
-                    code.encode_delta(0, &delta, &mut refs).unwrap();
+                    with_parity_mut(&mut pdelta, |par| {
+                        code.encode_delta(slot0, &delta, par).unwrap();
+                    });
                 },
             ));
         }
+
+        let (mut code, data, mut parity) = parity_fixture(nd, np, K64);
+        let data_shards: Vec<DataShard<'_>> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
+        with_parity_mut(&mut parity, |par| {
+            code.encode(&data_shards, par).unwrap();
+        });
+        let mut present: Vec<Shard<'_>> = Vec::with_capacity(nd + np - 1);
+        for (i, d) in data.iter().enumerate() {
+            if i != 1 {
+                present.push(Shard::data(DataSlot::new(i as u8).unwrap(), d.as_slice()));
+            }
+        }
+        for (j, p) in parity.iter().enumerate() {
+            present.push(Shard::parity(
+                ParityKind::try_from(j as u8).unwrap(),
+                p.as_slice(),
+            ));
+        }
+        let mut missing_buf = vec![0u8; K64];
+        let slot1 = DataSlot::new(1).unwrap();
+        rows.push(bench(
+            format!("parity/reconstruct_64k/{tag}"),
+            n,
+            noop,
+            || {
+                let mut missing = [ShardMut::data(slot1, missing_buf.as_mut_slice())];
+                code.reconstruct(&present, &mut missing).unwrap();
+            },
+        ));
     }
 
     // ---- array write ----

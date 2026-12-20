@@ -9,39 +9,25 @@
 
 use std::rc::Rc;
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
-use ferraid_core::format::svp::PAGE_SIZE;
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaOrigin};
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, DataDiskIdentity, Guid, MemberMeta, MemberRole,
-    MemberState, MetadataMode, ParityScheme,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole,
+    MemberState,
 };
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
 use ferraid_sim::testkit::drive;
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, SimHostStore, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const SLOT_BYTES: u64 = 4 * PAGE;
-const PART2_LEN: u64 = 13 * PAGE;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const USABLE_LEN: u64 = 128 * 1024;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
-fn part2_geom() -> MetaGeometry {
-    MetaGeometry::for_parity(
-        PART2_LEN,
-        USABLE_LEN,
-        REGION,
-        MetaParams {
-            config_slot_bytes: SLOT_BYTES,
-        },
-    )
-    .expect("valid sim dedicated partition")
-}
-
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; 16];
     b[0] = tag;
     b[1] = idx;
     b[2..10].copy_from_slice(&salt.to_le_bytes());
@@ -49,45 +35,38 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
 }
 
 fn gpt_meta(seed: u64, n_parity: usize) -> ArrayMeta {
-    let g = part2_geom();
     let mut members = vec![MemberMeta {
-        guid: make_guid(0xD0, 0, seed),
-        name: "d0".into(),
+        part_uuid: make_guid(0xD0, 0, seed),
         role: MemberRole::Data,
         state: MemberState::Ok,
         usable_bytes: USABLE_LEN,
-        io_offset: 0,
-        slot: None,
+        slot: 0,
         parity_epoch: 0,
-        tail_geom: Some(g),
-        identity: Some(DataDiskIdentity::from_part_uuid(
-            "00000000-0000-4000-8000-000000000001",
-        )),
+        has_config: true,
+        meta_part_uuid: make_guid(0xF0, 0, seed),
+        intent_part_uuid: Guid::ZERO,
     }];
     for j in 0..n_parity {
         members.push(MemberMeta {
-            guid: make_guid(0xE0, j as u8, seed),
-            name: format!("p{j}"),
+            part_uuid: make_guid(0xE0, j as u8, seed),
             role: MemberRole::Parity,
             state: MemberState::Ok,
             usable_bytes: USABLE_LEN,
-            io_offset: 0,
-            slot: None,
+            slot: j as u8,
             parity_epoch: 0,
-            tail_geom: Some(g),
-            identity: None,
+            has_config: true,
+            meta_part_uuid: make_guid(0xF8, j as u8, seed),
+            intent_part_uuid: Guid::ZERO,
         });
     }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        metadata_mode: MetadataMode::Gpt,
-        parity_scheme: ParityScheme::Native,
+        config_placement: ConfigPlacement::All,
         array_guid: make_guid(0xAA, 0, seed),
         array_name: format!("canary-2pc-{seed}"),
         granule_size: GRANULE,
         region_size: REGION,
         members,
-        replacements: vec![],
         lineage: vec![],
     }
 }
@@ -96,24 +75,23 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "2pc-canary");
     let n_parity: usize = rng.random_range(1..=2);
     let n_disks = 1 + n_parity; // d0 + p0..p{n_parity-1}
-    let g = part2_geom();
     let p_devs: Vec<SimDev> = (0..n_disks)
-        .map(|j| SimDev::new(PART2_LEN, substream(seed, &format!("p2-{j}"))))
+        .map(|j| SimDev::new(CONFIG_DEV_BYTES, substream(seed, &format!("p2-{j}"))))
         .collect();
-    let host = SimHostStore::new(substream(seed, "host"));
+    let host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "host"));
     let meta = gpt_meta(seed, n_parity);
     let array_guid = meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);
-    let pairs_all = |devs: &[SimDev]| -> Vec<(SimDev, MetaGeometry)> {
-        devs.iter().map(|d| (d.clone(), g)).collect()
+    let tagged = |devs: &[SimDev], h: &SimDev| -> Vec<(SimDev, ReplicaOrigin)> {
+        devs.iter()
+            .map(|d| (d.clone(), ReplicaOrigin::Disk))
+            .chain(std::iter::once((h.clone(), ReplicaOrigin::Host)))
+            .collect()
     };
 
-    let mirror = drive(
-        &mut ex,
-        ConfigMirror::format(pairs_all(&p_devs), vec![host.clone()], meta),
-    )
-    .expect("format");
+    let mirror =
+        drive(&mut ex, ConfigMirror::format(tagged(&p_devs, &host), meta)).expect("format");
 
     // Step 1: Start update("branch-A") while faulting p1 on Write so ONLY p0
     // receives the first replica write+flush. Under real 2PC, p0 only has
@@ -131,10 +109,9 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Step 2: p0 vanishes! Survivors {p1.., host} assemble (seeing only
     // Committed(1)) and commit a DIFFERENT edit ("branch-B") at seqno 2.
     let (surv, _) = {
-        let surv_disks = pairs_all(&p_devs[1..]);
-        let h = host.clone();
+        let surv_reps = tagged(&p_devs[1..], &host);
         drive(&mut ex, async move {
-            ConfigMirror::assemble(surv_disks, vec![h], Some(&array_guid)).await
+            ConfigMirror::assemble(surv_reps, Some(&array_guid)).await
         })
         .expect("survivors assemble cleanly")
     };
@@ -149,9 +126,9 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Step 3: p0 returns! Under real 2PC Row 3 this succeeds cleanly; under
     // `canary-2pc-skip-prepare` p0 holds Committed(2, "branch-A") vs p1's
     // Committed(2, "branch-B") -> `ConfigStoreError::Diverged { seqno: 2 }`!
-    let all_disks = pairs_all(&p_devs);
+    let all_reps = tagged(&p_devs, &host);
     match drive(&mut ex, async move {
-        ConfigMirror::assemble(all_disks, vec![host], Some(&array_guid)).await
+        ConfigMirror::assemble(all_reps, Some(&array_guid)).await
     }) {
         Ok(_) => Ok(()),
         Err(ConfigStoreError::Diverged { seqno }) => Err(seqno),

@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_control::admin::pool_create;
-use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberState;
@@ -45,6 +45,7 @@ use ferraid_test::array_rig::{
     ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, data_backing_len, parity_backing_len,
 };
 use ferraid_test::fs::{self, FsType};
+use ferraid_test::harness::{LoopDev, wait_rebuild_done};
 use ferraid_test::workload::{self, WorkloadConfig};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -106,7 +107,7 @@ fn dm_flakey_transient_eio() {
     // an EIO from a flakey down-window during that sync would abort startup
     // rather than exercise the storm path. The table is swapped to flakey only
     // after the sync completed and the array stopped cleanly.
-    let loopdev = LoopDev::attach(&d1_backing).expect("losetup flakey backing");
+    let loopdev = LoopDev::attach(&d1_backing, false).expect("losetup flakey backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
     let dm_name = unique_name("ferraid-flakey");
     let linear_table = format!("0 {sectors} linear {} 0", loopdev.path().display());
@@ -117,10 +118,8 @@ fn dm_flakey_transient_eio() {
     // the identity anchors + mirrored config land through the linear table.
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_datapath::coordinator::StartOptions {
-        host_config_dir: Some(pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
+    start_opts.host_config_dirs = vec![pools_dir.clone()];
     let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
     pool_create::format_pool_with_options(
         "dmfault",
@@ -129,7 +128,7 @@ fn dm_flakey_transient_eio() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dir: Some(pools_dir),
+            host_config_dirs: vec![pools_dir],
             ..Default::default()
         },
     )
@@ -150,7 +149,7 @@ fn dm_flakey_transient_eio() {
         .reload(&flakey_table)
         .expect("swap linear table for flakey");
 
-    // Discovery reads d1's anchor + config slots through the flakey target;
+    // Discovery reads d1's ConfigPage slots through the flakey target;
     // an unlucky down-window EIO fails the whole start, so retry a little.
     let handle = start_with_retry(&devices, &start_opts, 3).expect("start array");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
@@ -185,7 +184,7 @@ fn dm_flakey_transient_eio() {
         let spare = dir.join("spare_data1.img");
         make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
         handle
-            .replace("d1", &spare)
+            .replace("data-1", &spare)
             .expect("replace failed flakey member");
         wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
     } else {
@@ -251,7 +250,7 @@ fn dm_dust_silent_bad_sectors() {
     // Covers the max usable data len + the tail metadata reserve (intent log).
     make_sized_file(&p0, parity_backing_len(RAW_DISK, RIG_REGION_SIZE)).expect("create parity0");
 
-    let loopdev = LoopDev::attach(&d1_backing).expect("losetup dust backing");
+    let loopdev = LoopDev::attach(&d1_backing, false).expect("losetup dust backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
     let dm_name = unique_name("ferraid-dust");
     // Table: "0 <sectors> dust <dev> <write_fail_block> <blksz>"; blksz 512.
@@ -261,10 +260,8 @@ fn dm_dust_silent_bad_sectors() {
 
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_datapath::coordinator::StartOptions {
-        host_config_dir: Some(pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
+    start_opts.host_config_dirs = vec![pools_dir.clone()];
     let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
     pool_create::format_pool_with_options(
         "dmfault",
@@ -273,7 +270,7 @@ fn dm_dust_silent_bad_sectors() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dir: Some(pools_dir),
+            host_config_dirs: vec![pools_dir],
             ..Default::default()
         },
     )
@@ -295,7 +292,7 @@ fn dm_dust_silent_bad_sectors() {
 
     // Mark the marker's sectors bad on the dust target and enable failures, so
     // the next read of that region returns EIO from the underlying device.
-    // Under MetadataMode::Gpt, Partition 1 begins at 1 MiB (sector 2048).
+    // Under ConfigPlacement::All, Partition 1 begins at 1 MiB (sector 2048).
     let block = (GPT_PAYLOAD_OFFSET + off) / 512; // 512-byte dust blocks
     for i in 0..(mark.len() as u64 / 512) {
         dust.message(&format!("addbadblock {}", block + i))
@@ -331,7 +328,7 @@ fn dm_dust_silent_bad_sectors() {
     let spare = dir.join("spare_data1.img");
     make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
     handle
-        .replace("d1", &spare)
+        .replace("data-1", &spare)
         .expect("replace failed dust member");
     wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
 
@@ -511,7 +508,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         .expect("create parity0 backing");
 
     // loop + dm declared before `handle`s so the array drops first.
-    let loopdev = LoopDev::attach(&p0_backing).expect("losetup p0 backing");
+    let loopdev = LoopDev::attach(&p0_backing, false).expect("losetup p0 backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
     let dm_name = unique_name("ferraid-dmerror");
     let linear_table = format!("0 {sectors} linear {} 0", loopdev.path().display());
@@ -520,10 +517,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
 
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
-    let start_opts = ferraid_datapath::coordinator::StartOptions {
-        host_config_dir: Some(pools_dir.clone()),
-        ..Default::default()
-    };
+    let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmerror");
+    start_opts.host_config_dirs = vec![pools_dir.clone()];
     let devices = vec![d0.clone(), d1.clone(), dm_path.clone()];
     pool_create::format_pool_with_options(
         "dmerror",
@@ -532,7 +527,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dir: Some(pools_dir),
+            host_config_dirs: vec![pools_dir],
             ..Default::default()
         },
     )
@@ -577,8 +572,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         let st = snap
             .members
             .iter()
-            .find(|m| m.name == "p0")
-            .expect("p0 in status")
+            .find(|m| m.label() == "parity-0")
+            .expect("parity-0 in status")
             .state;
         if st == MemberState::Failed {
             break;
@@ -606,8 +601,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
             .meta
             .members
             .iter()
-            .find(|m| m.name == "p0")
-            .expect("p0 in meta")
+            .find(|m| m.label() == "parity-0")
+            .expect("parity-0 in meta")
             .state,
         MemberState::Failed,
         "a runtime failure must survive restart as config state: failed"
@@ -620,7 +615,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
 
     // reattach: full rebuild onto the same (healed) device, ending healthy —
     // and the marker written while degraded is still served correctly.
-    handle.reattach("p0").expect("reattach accepted");
+    handle.reattach("parity-0").expect("reattach accepted");
     wait_rebuild_done(&handle, par0, Duration::from_secs(180)).expect("rebuild completes");
     let snap = handle.status().expect("status after rebuild");
     assert!(
@@ -785,28 +780,6 @@ fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
         .map(|m| m.health)
 }
 
-/// Poll status until member `disk` is Healthy again and rebuild has retired, or fail.
-fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(snap) = handle.status() {
-            let health = snap
-                .members
-                .iter()
-                .find(|m| m.dref == disk)
-                .map(|m| m.health);
-            if health == Some(DiskHealth::Healthy) && snap.op(OpKind::Rebuild).is_none() {
-                return Ok(());
-            }
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "rebuild of {disk:?} did not finish within {timeout:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Outcome of a raw-write storm against one vdev.
 struct StormOutcome {
     ok: u64,
@@ -919,50 +892,6 @@ fn blockdev_getsz(dev: &Path) -> Result<u64> {
     let s = run_stdout(Command::new("blockdev").arg("--getsz").arg(dev))?;
     s.parse::<u64>()
         .with_context(|| format!("parse sector count {s:?}"))
-}
-
-/// RAII loop device: `losetup --find --show` on construct, `losetup -d` on drop
-/// (retried, since a dm target holding it briefly delays release).
-struct LoopDev {
-    path: PathBuf,
-}
-
-impl LoopDev {
-    fn attach(backing: &Path) -> Result<Self> {
-        let path = run_stdout(
-            Command::new("losetup")
-                .arg("--find")
-                .arg("--show")
-                .arg(backing),
-        )
-        .context("losetup --find --show")?;
-        anyhow::ensure!(!path.is_empty(), "losetup returned no device");
-        Ok(Self {
-            path: PathBuf::from(path),
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for LoopDev {
-    fn drop(&mut self) {
-        for _ in 0..15 {
-            let ok = Command::new("losetup")
-                .arg("-d")
-                .arg(&self.path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        log::warn!("failed to detach loop device {}", self.path.display());
-    }
 }
 
 /// RAII device-mapper device: `dmsetup create` on construct, `dmsetup remove

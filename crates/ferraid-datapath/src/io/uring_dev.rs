@@ -26,6 +26,8 @@ use anyhow::{Context as _, Result};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use io_uring::{IoUring, opcode, types};
 
+use crate::disk::device::{AccessMode, ExclusiveBacking, open_exclusive_backing};
+
 const DOORBELL_USER_DATA: u64 = u64::MAX;
 const CANCEL_USER_DATA: u64 = u64::MAX - 1;
 
@@ -298,46 +300,66 @@ impl Drop for OpFuture {
 pub struct UringDev {
     reactor: UringReactor,
     file: Rc<File>,
+    base: u64,
     len: u64,
     io_align: u32,
 }
 
 impl UringDev {
-    /// Open `path` read-write and acquire a non-blocking exclusive `flock`
-    /// (`LOCK_EX | LOCK_NB`) so two ferraid processes (daemon or offline CLI)
-    /// cannot concurrently modify the same member device regardless of
-    /// `--socket`. Sizing follows the pass-through rules: regular file length
-    /// (512-truncated) or BLKGETSIZE64; alignment 512 for files, logical block
-    /// size for block devices.
+    /// Open `path` exclusively read-write via [`open_exclusive_backing`] and
+    /// bind it to `reactor`.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
-        let (file, len, io_align) = Self::open_backing(path)?;
-        Ok(Self::from_opened(file, len, io_align, reactor))
+        Self::open_exclusive(path, AccessMode::ReadWrite, reactor)
     }
 
-    /// Blocking half of [`Self::open`]: open `path`, acquire a non-blocking
-    /// exclusive `flock`, and query backing geometry (`ioctl`/stat).
-    /// Returns `Send` values so live disk replacement can offload this via
-    /// `smol::unblock` without stalling the coordinator event loop.
-    pub fn open_backing(path: &std::path::Path) -> Result<(File, u64, u32)> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .with_context(|| format!("open {}", path.display()))?;
-        flock_exclusive(&file, path)?;
-        let geo = crate::io::backing_geometry(&file)?;
-        Ok((file, geo.size_bytes, 1u32 << geo.logical_bs_shift))
+    /// Open `path` exclusively with `access` (`O_CLOEXEC | O_DIRECT | O_EXCL` and
+    /// `flock` on block devices; `O_CLOEXEC` and `flock` on regular files) and
+    /// bind it to `reactor`.
+    pub fn open_exclusive(
+        path: &std::path::Path,
+        access: AccessMode,
+        reactor: UringReactor,
+    ) -> Result<Self> {
+        let backing = open_exclusive_backing(path, access)?;
+        Ok(Self::from_exclusive(backing, reactor))
     }
 
-    /// Wrap an already-opened `(file, len, io_align)` from [`Self::open_backing`]
-    /// on the coordinator thread's `UringReactor`.
-    pub fn from_opened(file: File, len: u64, io_align: u32, reactor: UringReactor) -> Self {
+    /// Wrap an already-opened [`ExclusiveBacking`] token on the coordinator
+    /// thread's `UringReactor`. Requiring `ExclusiveBacking` makes it
+    /// compile-time impossible to construct a live `UringDev` without
+    /// `O_DIRECT | O_EXCL` + `flock` on block devices.
+    pub fn from_exclusive(backing: ExclusiveBacking, reactor: UringReactor) -> Self {
+        let len = backing.len_bytes();
+        let io_align = backing.logical_bs().max(512);
+        let file = backing.into_file();
         Self {
             reactor,
             file: Rc::new(file),
+            base: 0,
             len,
             io_align,
         }
+    }
+
+    /// Return a windowed sub-slice `[base, base + len)` backed by the same open
+    /// file and reactor without re-opening or re-acquiring `flock`.
+    pub fn slice(&self, base: u64, len: u64) -> DevResult<Self> {
+        let align = self.io_align as u64;
+        if !base.is_multiple_of(align) || !len.is_multiple_of(align) {
+            return Err(DevError::InvalidRange);
+        }
+        let end = base.checked_add(len).ok_or(DevError::InvalidRange)?;
+        if end > self.len {
+            return Err(DevError::InvalidRange);
+        }
+        let abs_base = self.base.checked_add(base).ok_or(DevError::InvalidRange)?;
+        Ok(Self {
+            reactor: self.reactor.clone(),
+            file: Rc::clone(&self.file),
+            base: abs_base,
+            len,
+            io_align: self.io_align,
+        })
     }
 
     /// `(st_dev, st_ino)` identity of the underlying open file/device, used to
@@ -363,21 +385,6 @@ impl UringDev {
         }
         Ok(())
     }
-}
-
-fn flock_exclusive(file: &File, path: &std::path::Path) -> Result<()> {
-    if let Err(err) =
-        ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
-    {
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            anyhow::bail!(
-                "device {} is locked by another running ferraid process",
-                path.display()
-            );
-        }
-        return Err(err).with_context(|| format!("lock {}", path.display()));
-    }
-    Ok(())
 }
 
 fn map_res(res: i32, want: usize) -> DevResult<()> {
@@ -415,7 +422,7 @@ impl BlockDev for UringDev {
             .reactor
             .submit_op(|ud| {
                 opcode::Read::new(types::Fd(fd), ptr, len)
-                    .offset(off)
+                    .offset(self.base + off)
                     .build()
                     .user_data(ud)
             })
@@ -430,7 +437,7 @@ impl BlockDev for UringDev {
             .reactor
             .submit_op(|ud| {
                 opcode::Write::new(types::Fd(fd), ptr, len)
-                    .offset(off)
+                    .offset(self.base + off)
                     .build()
                     .user_data(ud)
             })
@@ -659,5 +666,60 @@ mod tests {
         assert_eq!(dev.check(8192, 512), Err(DevError::InvalidRange));
         assert_eq!(dev.check(4096, 4608), Err(DevError::InvalidRange));
         assert_eq!(dev.check(u64::MAX - 511, 1024), Err(DevError::InvalidRange));
+    }
+
+    #[test]
+    fn slice_validates_bounds_and_maps_nested_io_offsets() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(32768).unwrap();
+        let reactor = UringReactor::new(16).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let dev = UringDev::open(tmp.path(), reactor.clone()).unwrap();
+
+        // Alignment and range rejections.
+        assert!(matches!(dev.slice(1, 4096), Err(DevError::InvalidRange)));
+        assert!(matches!(dev.slice(4096, 1), Err(DevError::InvalidRange)));
+        assert!(matches!(dev.slice(32768, 512), Err(DevError::InvalidRange)));
+        assert!(matches!(
+            dev.slice(u64::MAX - 511, 1024),
+            Err(DevError::InvalidRange)
+        ));
+
+        let outer = dev.slice(4096, 16384).unwrap();
+        assert_eq!(outer.len_bytes(), 16384);
+        assert_eq!(outer.io_align(), dev.io_align());
+        assert_eq!(outer.dev_inode(), dev.dev_inode());
+
+        let inner = outer.slice(8192, 4096).unwrap();
+        assert_eq!(inner.len_bytes(), 4096);
+
+        let _ = crate::coordinator::drive_to_completion(&exe, &reactor, async move {
+            let mut wbuf = AlignedBuf::new(4096);
+            wbuf.as_mut_slice().fill(0xA5);
+            inner.write_at(0, &wbuf).await.unwrap();
+            inner.flush().await.unwrap();
+
+            // Write goes to physical offset 4096 + 8192 = 12288 on the backing file.
+            let mut rbuf = AlignedBuf::new(4096);
+            dev.read_at(12288, &mut rbuf).await.unwrap();
+            assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+
+            // Neighboring pages remain zero.
+            dev.read_at(8192, &mut rbuf).await.unwrap();
+            assert!(rbuf.as_slice().iter().all(|&b| b == 0));
+
+            // Out-of-bounds read on inner slice fails without corrupting parent.
+            assert_eq!(
+                inner.read_at(4096, &mut rbuf).await,
+                Err(DevError::InvalidRange)
+            );
+
+            // Reads through inner see data written via outer at relative offset 8192.
+            let mut wbuf2 = AlignedBuf::new(4096);
+            wbuf2.as_mut_slice().fill(0x3C);
+            outer.write_at(8192, &wbuf2).await.unwrap();
+            inner.read_at(0, &mut rbuf).await.unwrap();
+            assert_eq!(rbuf.as_slice(), wbuf2.as_slice());
+        });
     }
 }

@@ -1,5 +1,5 @@
 //! VM conformance test for the `ferraid` CLI: drives the REAL `ferraid`
-//! binary end to end with `std::process::Command` — `pool create` (`--mode gpt`,
+//! binary end to end with `std::process::Command` — `pool create` (`--config-placement all`,
 //! `--intent-log-dir`), `pool list` / `status --all`,
 //! `up --foreground --run-dir`, `internal udev-link`, `status` + `--json` +
 //! `--plain` / `--color never` + exit codes (`0`/`2`/`3`), `scrub` /
@@ -27,11 +27,15 @@ use ferraid_control::control::ipc;
 use ferraid_core::array::{OpKind, OpUnit};
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberRole;
+use ferraid_datapath::disk::host_config::{
+    CONFIG_IMG_FILENAME, pool_intent_path, read_verified_config_img,
+};
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
+use ferraid_test::harness::wait_for_ping;
 
 const POOL: &str = "clipool";
 /// Usable bytes per data disk (small keeps the two full parity syncs quick).
@@ -163,15 +167,15 @@ fn pool_cli_end_to_end() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // 1. pool create --mode gpt --yes
+    // 1. pool create --config-placement all --yes
     let out = cli_ok(
         &binary,
         &[
             os("pool"),
             os("create"),
             os(POOL),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -237,7 +241,7 @@ fn pool_cli_end_to_end() {
         .find(|item| item["name"] == POOL)
         .unwrap_or_else(|| panic!("pool '{POOL}' missing from pool list --json:\n{ljout}"));
     assert_eq!(stopped_entry["status"], "stopped");
-    assert_eq!(stopped_entry["metadata_mode"], "gpt");
+    assert_eq!(stopped_entry["config_placement"], "all");
     assert_eq!(stopped_entry["exit_code"], 0);
 
     // 3. up <pool> --foreground --run-dir <run_dir> --device ...
@@ -275,8 +279,8 @@ fn pool_cli_end_to_end() {
                 "udev-link missing ID_FERRAID_POOL for {devname}:\n{udev_out}"
             );
             assert!(
-                udev_out.contains(&format!("ID_FERRAID_MEMBER=d{idx}")),
-                "udev-link missing ID_FERRAID_MEMBER=d{idx} for {devname}:\n{udev_out}"
+                udev_out.contains(&format!("ID_FERRAID_MEMBER=data-{idx}")),
+                "udev-link missing ID_FERRAID_MEMBER=data-{idx} for {devname}:\n{udev_out}"
             );
         }
 
@@ -332,12 +336,15 @@ fn pool_cli_end_to_end() {
         );
         assert!(status_out.contains("healthy"), "status:\n{status_out}");
         assert!(status_out.contains("ARRAY IO"), "status:\n{status_out}");
-        for member in ["d0", "d1", "p0"] {
+        for member in ["data-0", "data-1", "parity-0"] {
             assert!(
-                status_out
-                    .lines()
-                    .any(|l| l.trim_start().starts_with(member)
-                        && (l.contains(" data ") || l.contains(" parity "))),
+                status_out.lines().any(|l| {
+                    let cols: Vec<&str> = l.split_whitespace().collect();
+                    cols.get(1) == Some(&member)
+                        && cols
+                            .get(2)
+                            .is_some_and(|&c| c == "data" || c.starts_with("parity"))
+                }),
                 "status missing member {member} in DISKS table:\n{status_out}"
             );
         }
@@ -552,7 +559,7 @@ fn pool_cli_end_to_end() {
             os("--yes"),
         ],
     );
-    assert!(out.contains("added data disk d2"), "disk add:\n{out}");
+    assert!(out.contains("added data disk data-2"), "disk add:\n{out}");
     assert!(out.contains("FULL parity resync"), "disk add:\n{out}");
 
     // 7. up again BY SCAN; verify resync, marker survival, and fail/replace/reattach.
@@ -584,14 +591,14 @@ fn pool_cli_end_to_end() {
             marker(0x4D),
         );
 
-        // (a) disk fail d1 by NAME.
+        // (a) disk fail data-1 by NAME.
         let out = cli_ok(
             &binary,
             &[
                 os("disk"),
                 os("fail"),
                 os(POOL),
-                os("d1"),
+                os("data-1"),
                 os("--run-dir"),
                 run_dir.as_os_str(),
                 os("--host-config-dir"),
@@ -599,9 +606,12 @@ fn pool_cli_end_to_end() {
                 os("--yes"),
             ],
         );
-        assert!(out.contains("disk d1 marked failed"), "fail d1:\n{out}");
+        assert!(
+            out.contains("disk data-1 marked failed"),
+            "fail data-1:\n{out}"
+        );
 
-        // (b) status on degraded pool exits 2 and reports d1 GUID in JSON; fail by GUID prefix.
+        // (b) status on degraded pool exits 2 and reports data-1 GUID in JSON; fail by GUID prefix.
         let (code, jout, _) = cli_run(
             &binary,
             &[
@@ -622,7 +632,7 @@ fn pool_cli_end_to_end() {
             .status
             .members
             .iter()
-            .find(|m| m.name == "d1")
+            .find(|m| m.label() == "data-1")
             .unwrap()
             .guid
             .to_hex()[..8]
@@ -646,7 +656,7 @@ fn pool_cli_end_to_end() {
             "fail by guid prefix:\n{out}"
         );
 
-        // (c) disk replace d1 onto fresh spare.
+        // (c) disk replace data-1 onto fresh spare.
         let spare = dir.path().join("spare1.img");
         create_sized_file(&spare, data_backing_len(DATA_USABLE)).expect("spare backing file");
         let out = cli_ok(
@@ -655,7 +665,7 @@ fn pool_cli_end_to_end() {
                 os("disk"),
                 os("replace"),
                 os(POOL),
-                os("d1"),
+                os("data-1"),
                 spare.as_os_str(),
                 os("--run-dir"),
                 run_dir.as_os_str(),
@@ -670,14 +680,14 @@ fn pool_cli_end_to_end() {
         })
         .expect("array healthy after replace");
 
-        // (d) fail d1 then disk reattach onto its own recorded device.
+        // (d) fail data-1 then disk reattach onto its own recorded device.
         cli_ok(
             &binary,
             &[
                 os("disk"),
                 os("fail"),
                 os(POOL),
-                os("d1"),
+                os("data-1"),
                 os("--run-dir"),
                 run_dir.as_os_str(),
                 os("--host-config-dir"),
@@ -691,7 +701,7 @@ fn pool_cli_end_to_end() {
                 os("disk"),
                 os("reattach"),
                 os(POOL),
-                os("d1"),
+                os("data-1"),
                 os("--run-dir"),
                 run_dir.as_os_str(),
                 os("--host-config-dir"),
@@ -732,7 +742,7 @@ fn pool_cli_end_to_end() {
     }
 }
 
-/// Exit codes as a monitoring contract: symmetric `--mode gpt` pool exits `0`
+/// Exit codes as a monitoring contract: symmetric `--config-placement all` pool exits `0`
 /// while healthy and `2` once degraded — both while live and after `down`
 /// (stopped degraded pool) — honored identically across `status <pool>`,
 /// `pool list`, human `--plain` / `--color never` (zero `\x1b` ANSI escapes),
@@ -762,7 +772,7 @@ fn status_exit_codes() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // Default `--mode gpt` (clean symmetric GPT).
+    // Default `--config-placement all` (clean symmetric GPT).
     cli_ok(
         &binary,
         &[
@@ -847,14 +857,14 @@ fn status_exit_codes() {
     let (jcode, _, _) = run_status(&["--json"]);
     assert_eq!(jcode, Some(0), "healthy --json status must exit 0");
 
-    // Fail d1 -> degraded -> exit 2 (live human --plain, --color never, and --json).
+    // Fail data-1 -> degraded -> exit 2 (live human --plain, --color never, and --json).
     cli_ok(
         &binary,
         &[
             os("disk"),
             os("fail"),
             os(POOL3),
-            os("d1"),
+            os("data-1"),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -1029,8 +1039,8 @@ fn double_start_refused() {
             os("pool"),
             os("create"),
             os(POOL2),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1138,8 +1148,8 @@ fn remove_end_to_end() {
             os("pool"),
             os("create"),
             os(RPOOL),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1183,14 +1193,14 @@ fn remove_end_to_end() {
             .expect("daemon exits");
     }
 
-    // Remove p1 (parity).
+    // Remove parity-1 (parity).
     let out = cli_ok(
         &binary,
         &[
             os("disk"),
             os("remove"),
             os(RPOOL),
-            os("p1"),
+            os("parity-1"),
             os("--device"),
             d0.as_os_str(),
             os("--device"),
@@ -1207,8 +1217,8 @@ fn remove_end_to_end() {
         ],
     );
     assert!(
-        out.contains("removed parity member p1"),
-        "remove p1:\n{out}"
+        out.contains("removed parity member parity-1"),
+        "remove parity-1:\n{out}"
     );
     assert!(out.contains("FULL parity resync"), "remove p1:\n{out}");
     let seqno1 = parse_seqno(&out);
@@ -1241,14 +1251,14 @@ fn remove_end_to_end() {
             .expect("daemon exits");
     }
 
-    // Remove ok data member d0 must be refused.
+    // Remove ok data member data-0 must be refused.
     let (code, _, text) = cli_run(
         &binary,
         &[
             os("disk"),
             os("remove"),
             os(RPOOL),
-            os("d0"),
+            os("data-0"),
             os("--device"),
             d0.as_os_str(),
             os("--device"),
@@ -1281,7 +1291,7 @@ fn remove_end_to_end() {
                 os("disk"),
                 os("fail"),
                 os(RPOOL),
-                os("d1"),
+                os("data-1"),
                 os("--run-dir"),
                 run_dir.as_os_str(),
                 os("--host-config-dir"),
@@ -1311,7 +1321,7 @@ fn remove_end_to_end() {
             os("disk"),
             os("remove"),
             os(RPOOL),
-            os("d1"),
+            os("data-1"),
             os("--device"),
             d0.as_os_str(),
             os("--device"),
@@ -1323,7 +1333,10 @@ fn remove_end_to_end() {
             os("--yes"),
         ],
     );
-    assert!(out.contains("removed data member d1"), "remove d1:\n{out}");
+    assert!(
+        out.contains("removed data member data-1"),
+        "remove data-1:\n{out}"
+    );
     assert!(parse_seqno(&out) > seqno1);
 
     // Final restart on d0 + p0.
@@ -1395,8 +1408,8 @@ fn add_alternate_run_dir_flock_guard() {
             os("pool"),
             os("create"),
             os(SPOOL),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1591,7 +1604,7 @@ fn unprivileged_pool_list_and_scan_disks_guard() {
     );
 }
 
-/// `--mode gpt --intent-log-dir <DIR>` creates `intent_p0.img` inside `<DIR>`,
+/// `--config-placement all --intent-log-dir <DIR>` creates `intent_p0.img` inside `<DIR>`,
 /// boots, exercises uniform `--json` job control (`scrub --no-wait --json`,
 /// `pause`/`resume`/`cancel --json`, `scrub --verify-only --json`, `down --json`),
 /// and scrubs cleanly.
@@ -1615,7 +1628,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // `--mode gpt --intent-log-dir <DIR>` + job control `--json`
+    // `--config-placement all --intent-log-dir <DIR>` + job control `--json`
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
@@ -1634,8 +1647,8 @@ fn gpt_intent_log_dir_and_job_control_json() {
             os("pool"),
             os("create"),
             os(INT_POOL),
-            os("--mode"),
-            os("gpt"),
+            os("--config-placement"),
+            os("all"),
             os("--intent-log-dir"),
             intent_dir.as_os_str(),
             os("--granule-size"),
@@ -1655,15 +1668,42 @@ fn gpt_intent_log_dir_and_job_control_json() {
             os("--yes"),
         ],
     );
+    let pool_id = std::fs::read_dir(&host_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .expect("pool subdir under host_dir")
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let cfg = read_verified_config_img(&host_dir.join(&pool_id).join(CONFIG_IMG_FILENAME))
+        .expect("verified host config");
+    let p0_id = cfg
+        .meta
+        .members
+        .iter()
+        .find(|m| m.role == MemberRole::Parity)
+        .expect("parity member in config")
+        .part_uuid
+        .to_hex();
     assert!(
-        intent_dir.join("intent_p0.img").is_file(),
-        "`--mode gpt --intent-log-dir` must create intent_p0.img inside intent_dir"
+        pool_intent_path(&intent_dir, &pool_id, &p0_id).is_file(),
+        "`--config-placement all --intent-log-dir` must create intent_<member_id>.img inside <intent_dir>/<pool_id>/"
     );
 
     {
         let devices = [d0.clone(), d1.clone(), p0.clone()];
-        let daemon = DaemonChild::spawn(&binary, INT_POOL, &devices, &run_dir, &host_dir, 2)
-            .expect("spawn intpool daemon");
+        let intent_dir_s = intent_dir.to_string_lossy().into_owned();
+        let daemon = DaemonChild::spawn_with_args(
+            &binary,
+            INT_POOL,
+            &devices,
+            &run_dir,
+            &host_dir,
+            &["--intent-log-dir", &intent_dir_s],
+            2,
+        )
+        .expect("spawn intpool daemon");
         let sock = daemon.socket_path.clone().expect("intpool socket");
         wait_for_ping(&sock, Duration::from_secs(30)).expect("intpool answers ping");
 
@@ -1682,7 +1722,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
             );
             assert!(
                 udev_out.contains(&format!("ID_FERRAID_POOL={INT_POOL}"))
-                    && udev_out.contains(&format!("ID_FERRAID_MEMBER=d{idx}")),
+                    && udev_out.contains(&format!("ID_FERRAID_MEMBER=data-{idx}")),
                 "unexpected udev-link output for {devname}:\n{udev_out}"
             );
         }
@@ -2135,19 +2175,5 @@ fn wait_for_status(
         }
         anyhow::ensure!(Instant::now() < deadline, "status predicate never held");
         std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ipc::request(sock, &RpcRequest::Ping) {
-            Ok(RpcResponse::Pong) => return Ok(()),
-            Ok(other) => anyhow::bail!("unexpected ping reply: {other:?}"),
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(e).context("daemon never answered ping"),
-        }
     }
 }

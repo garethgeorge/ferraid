@@ -12,7 +12,7 @@ vm-shell:
 vm-run *args:
     ./nix/run-vm.sh {{quote(args)}}
 
-# Host build and test (default-members covers ferraid-common + ferraid-sim)
+# Host build and test (default-members covers ferraid-parity, ferraid-core, ferraid-proto, ferraid-sim)
 
 host-test *args:
     cargo test {{args}}
@@ -46,10 +46,18 @@ conformance-faults *args:
 ci: fmt
     cargo build --workspace && cargo test --workspace && cargo clippy --workspace -- -D warnings
 
+# Parity oracle tests (single fearless_simd implementation + Intel ISA-L C oracle)
+
+parity-test:
+    FERRAID_REQUIRE_C_ORACLE=1 cargo test -p ferraid-parity
+
 # Fuzzing (host-native; see crates/ferraid-sim/src/fuzz.rs)
 
 fuzz *args:
     cargo run --release -p ferraid-sim --bin ferraid-fuzz -- {{args}}
+
+fuzz-parity iters="2000":
+    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite parity --iters {{iters}}
 
 fuzz-repro seed:
     cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --seed {{seed}} --iters 1
@@ -63,6 +71,42 @@ fuzz-canary:
 # Proves the fault-injection phase catches a swallowed write error.
 fuzz-canary-write:
     cargo test -p ferraid-sim --release --features canary-ignore-write-error --test fuzz_canary_write
+
+fuzz-canary-clear-idle:
+    cargo test -p ferraid-sim --release --features canary-clear-idle-no-flush --test fuzz_canary_clear_idle
+
+fuzz-canary-rebuild-clear:
+    cargo test -p ferraid-sim --release --features canary-rebuilding-parity-clear --test fuzz_canary_rebuild_clear
+
+fuzz-canary-config:
+    cargo test -p ferraid-sim --release --features canary-config-reuse-seqno --test fuzz_canary_config
+
+fuzz-canary-2pc:
+    cargo test -p ferraid-sim --release --features canary-2pc-skip-prepare --test fuzz_canary_2pc
+
+fuzz-canary-offarray-intent:
+    cargo test -p ferraid-sim --release --features canary-offarray-fail-parity-on-intent-eio --test fuzz_canary_offarray_intent
+
+fuzz-canary-stale-epoch:
+    cargo test -p ferraid-sim --release --features canary-stale-parity-epoch --test fuzz_canary_stale_epoch
+
+fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config fuzz-canary-2pc fuzz-canary-offarray-intent fuzz-canary-stale-epoch
+
+# Coverage-guided libFuzzer (`cargo fuzz` runs on the pinned nightly in shell.nix)
+
+libfuzz target="fuzz_parity" *args:
+    cargo fuzz run {{target}} -- {{args}}
+
+libfuzz-smoke runs="200":
+    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_parity; do \
+        cargo fuzz run "$t" -- -runs={{runs}} || exit 1; \
+    done
+
+# Full regular fuzzing gate (deterministic sim fuzz + parity fuzz + all libFuzzer targets)
+fuzz-all:
+    just fuzz --suite all --iters 200
+    just fuzz-parity 2000
+    just libfuzz-smoke 200
 
 # Code coverage (uses shell.nix for cargo-llvm-cov + version-matched LLVM tools)
 

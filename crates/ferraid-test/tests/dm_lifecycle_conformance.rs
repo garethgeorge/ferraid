@@ -1,6 +1,6 @@
 //! Nightly-tier daemon-LIFECYCLE conformance stories: three timing-dependent
 //! scenarios that a wall-clock simulation cannot reach, driven against the real
-//! `ferraidd` binary over real ublk devices (so `kill -9` is an honest crash).
+//! `ferraid` binary over real ublk devices (so `kill -9` is an honest crash).
 //! All three are `dm_`-prefixed to route them to the nightly `just
 //! conformance-faults` tier alongside `dm_soak_random_walk` (they share its
 //! `DaemonChild`-with-socket-cleanup, whitespace-tolerant status parsing, and
@@ -48,6 +48,7 @@ use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
+use ferraid_test::harness::{cleanup_quiesced_in_run_dir, wait_devices_gone, wait_for_ping};
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Rig pools are always named "rig" (see `ArrayRig`).
@@ -132,7 +133,7 @@ fn stop_via_events(socket: &Path, timeout_ms: u64) -> Result<()> {
 // ===========================================================================
 
 /// Locate the built `ferraid` binary, or build it into an isolated target dir
-/// (`cargo test -p ferraid-test` builds ferraidd's lib, not its bin).
+/// (`cargo test -p ferraid-test` builds `ferraid-cli`'s lib, not its bin).
 fn ferraid_binary() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("FERRAID_BIN")
         && !p.is_empty()
@@ -237,18 +238,6 @@ fn spawn_start(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn {} up --foreground", binary.display()))
-}
-
-fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
-        for (dir, _) in entries {
-            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
-                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
-            }
-        }
-    }
 }
 
 /// A `ferraid up --foreground` child driven to the point where its ublk vdevs
@@ -424,39 +413,6 @@ fn dev_id_from_path(path: &str) -> Option<i32> {
     path.strip_prefix("/dev/ublkb")?.parse().ok()
 }
 
-/// Best-effort wait for killed vdev nodes to vanish (kernel auto-delete; no
-/// USER_RECOVERY). Lingering nodes are logged, not fatal.
-fn wait_devices_gone(dev_ids: &[i32], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let lingering: Vec<i32> = dev_ids
-            .iter()
-            .copied()
-            .filter(|id| Path::new(&format!("/dev/ublkb{id}")).exists())
-            .collect();
-        if lingering.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            log::warn!("ublk devices still present after daemon exit: {lingering:?}");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ipc::request(sock, &RpcRequest::Ping) {
-            Ok(RpcResponse::Pong) => return Ok(()),
-            Ok(other) => anyhow::bail!("unexpected ping reply: {other:?}"),
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(e).context("daemon never answered ping"),
-        }
-    }
-}
-
 fn rpc_status(sock: &Path) -> Result<StatusInfo> {
     match ipc::request(sock, &RpcRequest::Status).context("status rpc")? {
         RpcResponse::Status(info) => Ok(info),
@@ -559,7 +515,7 @@ fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Run the ferraidd CLI (offline verbs), returning combined output; `Err`
+/// Run the `ferraid` CLI (offline verbs), returning combined output; `Err`
 /// carries the output on a non-zero exit.
 fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
     let host_config_dir = var_dir.join("pools");

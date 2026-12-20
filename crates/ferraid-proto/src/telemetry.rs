@@ -1,10 +1,10 @@
 //! Pure, clock-free telemetry value types and rate/histogram math.
 //!
-//! All wall-clock measurements (`Instant::now()`, `SystemTime`) live strictly
-//! in `ferraidd`; this module provides the deterministic value types,
-//! log2-microsecond histograms, rolling rate/write-amplification calculators,
-//! and sliding-window job throughput/ETA estimators shared across `ferraidd`,
-//! `ferraid-sim`, and wire schemas.
+//! All wall-clock measurements (`Instant::now()`, `SystemTime`) live outside
+//! this crate (`ferraid-datapath` / `ferraid-control`); this module provides the
+//! deterministic value types, log2-microsecond histograms, rolling
+//! rate/write-amplification calculators, and sliding-window job throughput/ETA
+//! estimators shared across the daemon, `ferraid-sim`, and wire schemas.
 
 use serde::{Deserialize, Serialize};
 
@@ -191,8 +191,9 @@ impl LatencyHist {
     }
 }
 
-/// Logical IO class tag used by `MeteredUringDev` in `ferraidd` to separate
-/// data, parity, intent-log, and config-mirror latency histograms per device.
+/// Logical IO class tag used by `MeteredUringDev` in `ferraid-datapath` to
+/// separate data, parity, intent-log, and config-mirror latency histograms per
+/// device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IoClass {
@@ -203,14 +204,6 @@ pub enum IoClass {
 }
 
 impl IoClass {
-    /// All four IO classes in canonical order.
-    pub const ALL: [IoClass; 4] = [
-        IoClass::Data,
-        IoClass::Parity,
-        IoClass::Intent,
-        IoClass::Config,
-    ];
-
     /// Dense array index in `0..4`.
     pub const fn index(self) -> usize {
         match self {
@@ -265,8 +258,8 @@ impl ClassLatencyHists {
 
 /// Per-device cumulative latency histograms across all four [`IoClass`]es.
 ///
-/// `Copy` and allocation-free so `ferraidd`'s `MeteredUringDev` can share it
-/// via `Rc<Cell<...>>` with zero `RefCell` borrow-across-await hazards.
+/// `Copy` and allocation-free so `ferraid-datapath`'s `MeteredUringDev` can share
+/// it via `Rc<Cell<...>>` with zero `RefCell` borrow-across-await hazards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevIoClassHist {
     pub data: ClassLatencyHists,
@@ -609,7 +602,7 @@ pub fn compute_array_totals(
     }
 }
 
-// ---- WindowedRate & Sliding-Window RateEstimator ---------------------------
+// ---- WindowedRate & Sliding-Window RateWindow ------------------------------
 
 /// Smoothed throughput and estimated remaining duration for a background job.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,9 +634,6 @@ pub struct RateWindow {
     anchor: Option<(u64, u64)>,
     paused: bool,
 }
-
-/// Alias matching design/call-site terminology (`RateWindow` / `RateEstimator`).
-pub type RateEstimator = RateWindow;
 
 impl Default for RateWindow {
     fn default() -> Self {
@@ -686,11 +676,6 @@ impl RateWindow {
     /// Whether the estimator is currently in the paused state.
     pub const fn is_paused(&self) -> bool {
         self.paused
-    }
-
-    /// Clear all samples and anchor state.
-    pub fn reset(&mut self) {
-        *self = Self::new();
     }
 
     /// Enter paused state: drops the active anchor so the paused wall-clock

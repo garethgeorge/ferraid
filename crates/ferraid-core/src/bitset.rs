@@ -56,6 +56,7 @@ impl Bitset {
     }
 
     /// A bitset of `len` bits, all set (tail bits past `len` stay zero).
+    #[cfg(test)]
     pub fn all_set(len: u64) -> Self {
         let mut s = Self {
             bits: vec![0xFFu8; bytes_for(len)],
@@ -157,11 +158,13 @@ impl Bitset {
     }
 
     /// Clear every bit in `range` (clamped to `len`).
+    #[cfg(test)]
     pub fn clear_range(&mut self, range: Range<u64>) {
         self.apply_range(range, false);
     }
 
     /// Set every bit.
+    #[cfg(test)]
     pub fn set_all(&mut self) {
         self.bits.fill(0xFF);
         self.mask_tail();
@@ -169,6 +172,7 @@ impl Bitset {
     }
 
     /// Clear every bit.
+    #[cfg(test)]
     pub fn clear_all(&mut self) {
         self.bits.fill(0);
         self.ones = 0;

@@ -1,11 +1,11 @@
 //! Shared test scaffolding for the sim tier.
 //!
 //! Both the integration tests (`tests/*`) and the in-crate fuzz harness
-//! (`fuzz.rs`) assemble the same rig: an [`ArrayCore`] whose members are
-//! `WindowedDev<SimDev>` views — data members are zero-based full windows;
-//! each parity member is the usable prefix of its disk, whose tail metadata
-//! window carries that disk's own intent log. This module is the single
-//! source of truth for building that rig, driving futures on the
+//! (`fuzz.rs`) assemble the same rig: an [`ArrayCore<SimDev>`] whose members
+//! are [`SimDev`]s — data members are standalone data devices, parity members
+//! represent the usable parity partition, and each parity member's write-intent
+//! log lives on its own standalone [`SimDev`] (`intents`). This module is the
+//! single source of truth for building that rig, driving futures on the
 //! deterministic executor, and the pure durable-image audits.
 //!
 //! # Determinism contract
@@ -29,17 +29,11 @@ use std::rc::Rc;
 
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::dev_adapters::WindowedDev;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta_region::{MetaGeometry, MetaParams};
-use ferraid_core::parity::ParityCode;
+use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 
 use crate::{RunOutcome, SimDev, SimExecutor, substream};
-
-/// All members are windowed views over `SimDev`s, mirroring production where
-/// everything is `WindowedDev<UringDev>`.
-pub type Wdev = WindowedDev<SimDev>;
 
 /// Geometry + identity knobs shared by every rig builder. `granule`/`region`
 /// are fixed constants in the integration tests and randomized in the fuzz
@@ -62,18 +56,6 @@ impl RigParams {
     }
 }
 
-/// Dedicated Partition 2 length used at sim scale (1 anchor + 2 config slots +
-/// 4 intent pages = 28 KiB).
-pub const SMALL_META_PART_BYTES: u64 = 28 * 1024;
-
-/// Sim-scale Partition 2 metadata params (production uses `MetaParams::default()`;
-/// the geometry formula is the contract, the constants are scale).
-pub fn small_meta() -> MetaParams {
-    MetaParams {
-        config_slot_bytes: 4096,
-    }
-}
-
 /// Granule count covering `len`.
 pub fn granules(len: u64, granule: u64) -> u64 {
     len.div_ceil(granule)
@@ -84,53 +66,28 @@ pub fn pcover(data_lens: &[u64], granule: u64) -> u64 {
     granules(data_lens.iter().copied().max().unwrap(), granule) * granule
 }
 
-/// Smallest parity SimDev length whose Partition 1 payload prefix + dedicated
-/// Partition 2 tail (`SMALL_META_PART_BYTES`) leaves at least `pcover` usable
-/// parity bytes.
-pub fn parity_dev_len(pcover: u64, region: u64) -> u64 {
-    let usable = ferraid_core::layout::align_up(pcover.max(4096), 4096);
-    assert!(
-        MetaGeometry::for_parity(SMALL_META_PART_BYTES, usable, region, small_meta()).is_ok(),
-        "sim parity pcover={pcover} region={region} exceeds SMALL_META_PART_BYTES"
-    );
-    usable + SMALL_META_PART_BYTES
+/// Smallest parity `SimDev` length covering at least `pcover` parity bytes.
+pub fn parity_dev_len(pcover: u64, _region: u64) -> u64 {
+    ferraid_core::layout::align_up(pcover.max(4096), 4096)
 }
 
-/// The parity-data member view (Partition 1 prefix) of one parity SimDev.
-pub fn parity_member(dev: &SimDev, region: u64) -> Result<Wdev, String> {
-    let payload_len = dev
-        .len_bytes()
-        .checked_sub(SMALL_META_PART_BYTES)
-        .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
-    let _geom = MetaGeometry::for_parity(SMALL_META_PART_BYTES, payload_len, region, small_meta())
-        .map_err(|e| format!("meta geometry: {e}"))?;
-    WindowedDev::new(dev.clone(), 0, payload_len).map_err(|e| format!("parity window: {e}"))
+/// Standalone intent `SimDev` size required for `pcover` bytes @ `region` bytes.
+pub fn intent_dev_len(pcover: u64, region: u64) -> u64 {
+    let rc = pcover.div_ceil(region).max(1);
+    ferraid_core::intent::device_len_required(rc)
 }
 
-/// The intent-log window inside Partition 2 of one parity SimDev.
-pub fn parity_intent_window(dev: &SimDev, region: u64) -> Result<Wdev, String> {
-    let payload_len = dev
-        .len_bytes()
-        .checked_sub(SMALL_META_PART_BYTES)
-        .ok_or_else(|| "parity SimDev shorter than SMALL_META_PART_BYTES".to_string())?;
-    let geom = MetaGeometry::for_parity(SMALL_META_PART_BYTES, payload_len, region, small_meta())
-        .map_err(|e| format!("meta geometry: {e}"))?;
-    WindowedDev::new(dev.clone(), payload_len, geom.intent_window_len())
-        .map_err(|e| format!("intent window: {e}"))
-}
-
-/// Format a fresh intent log on `dev`'s Partition 2 window; `all_dirty` marks
-/// every region (the spare-replacement / recreate-after-damage path).
+/// Format a fresh intent log on standalone `dev`; `all_dirty` marks every
+/// region (the spare-replacement / recreate-after-damage path).
 pub async fn create_intent(
     dev: &SimDev,
     region: u64,
     pcover: u64,
     uuid: [u8; 16],
     all_dirty: bool,
-) -> Result<IntentLog<Wdev>, String> {
-    let window = parity_intent_window(dev, region)?;
-    let rc = pcover.div_ceil(region);
-    let log = IntentLog::create(window, IntentParams::new(uuid, region, rc))
+) -> Result<IntentLog<SimDev>, String> {
+    let rc = pcover.div_ceil(region).max(1);
+    let log = IntentLog::create(dev.clone(), IntentParams::new(uuid, region, rc))
         .await
         .map_err(|e| format!("intent create: {e}"))?;
     if all_dirty {
@@ -141,18 +98,16 @@ pub async fn create_intent(
     Ok(log)
 }
 
-/// Reopen one parity disk's own intent log from its Partition 2 window,
-/// mirroring the daemon: a window with no valid header (torn beyond both A/B
-/// slots) is recreated ALL-DIRTY — full recovery for that disk, the safe
-/// direction.
+/// Reopen one parity disk's standalone intent log, mirroring the daemon: a log
+/// with no valid header (torn beyond both A/B slots) is recreated ALL-DIRTY —
+/// full recovery for that disk, the safe direction.
 pub async fn open_or_recreate_intent(
     dev: &SimDev,
     region: u64,
     pcover: u64,
     uuid: [u8; 16],
-) -> Result<IntentLog<Wdev>, String> {
-    let window = parity_intent_window(dev, region)?;
-    match IntentLog::open(window).await {
+) -> Result<IntentLog<SimDev>, String> {
+    match IntentLog::open(dev.clone()).await {
         Ok(log) => Ok(log),
         Err(IntentError::NoValidHeader) => create_intent(dev, region, pcover, uuid, true).await,
         Err(e) => Err(format!("intent open: {e}")),
@@ -163,16 +118,17 @@ pub async fn open_or_recreate_intent(
 /// the oracle inspects). Cheap-clone handles: reconstructing the struct after
 /// a spare swap is just cloning the vecs.
 pub struct SimRig {
-    pub core: Rc<ArrayCore<Wdev>>,
+    pub core: Rc<ArrayCore<SimDev>>,
     pub data: Vec<SimDev>,
     pub parity: Vec<SimDev>,
+    pub intents: Vec<SimDev>,
 }
 
 impl SimRig {
     /// Fresh build from a master seed: data disks draw `data{i}`, parity disks
-    /// draw `parity{j}`; each parity gets a clean intent log on its tail
-    /// window (SimDevs are zeroed, so the codeword is trivially consistent —
-    /// no initial sync needed).
+    /// draw `parity{j}`, and standalone intent devices draw `intent{j}`; each
+    /// parity gets a clean intent log (SimDevs are zeroed, so the codeword is
+    /// trivially consistent — no initial sync needed).
     pub async fn build(
         seed: u64,
         data_lens: &[u64],
@@ -183,15 +139,16 @@ impl SimRig {
     }
 
     /// Reassemble from existing (possibly post-crash) devices, reopening each
-    /// parity disk's own log (recreating all-dirty on a destroyed header).
+    /// parity disk's own intent log (recreating all-dirty on a destroyed header).
     pub async fn reopen(
         data: Vec<SimDev>,
         parity: Vec<SimDev>,
+        intents: Vec<SimDev>,
         data_lens: &[u64],
         n_parity: u32,
         p: RigParams,
     ) -> Result<SimRig, String> {
-        Self::assemble(0, data_lens, n_parity, p, Some((data, parity))).await
+        Self::assemble(0, data_lens, n_parity, p, Some((data, parity, intents))).await
     }
 
     async fn assemble(
@@ -199,15 +156,15 @@ impl SimRig {
         data_lens: &[u64],
         n_parity: u32,
         p: RigParams,
-        devs: Option<(Vec<SimDev>, Vec<SimDev>)>,
+        devs: Option<(Vec<SimDev>, Vec<SimDev>, Vec<SimDev>)>,
     ) -> Result<SimRig, String> {
         let n_data = data_lens.len() as u32;
         let layout = ArrayLayout::new(p.granule, p.region, n_data, n_parity)
             .map_err(|e| format!("layout: {e}"))?;
         let pc = pcover(data_lens, p.granule);
 
-        let (data, parity, fresh) = match devs {
-            Some((d, pp)) => (d, pp, false),
+        let (data, parity, intent_devs, fresh) = match devs {
+            Some((d, pp, ii)) => (d, pp, ii, false),
             None => {
                 let data: Vec<SimDev> = data_lens
                     .iter()
@@ -222,12 +179,20 @@ impl SimRig {
                         )
                     })
                     .collect();
-                (data, parity, true)
+                let intent_devs: Vec<SimDev> = (0..n_parity)
+                    .map(|j| {
+                        SimDev::new(
+                            intent_dev_len(pc, p.region),
+                            substream(seed, &format!("intent{j}")),
+                        )
+                    })
+                    .collect();
+                (data, parity, intent_devs, true)
             }
         };
 
-        let mut intents: Vec<IntentLog<Wdev>> = Vec::with_capacity(parity.len());
-        for dev in &parity {
+        let mut intents: Vec<IntentLog<SimDev>> = Vec::with_capacity(intent_devs.len());
+        for dev in &intent_devs {
             let log = if fresh {
                 create_intent(dev, p.region, pc, p.uuid, false).await?
             } else {
@@ -236,30 +201,26 @@ impl SimRig {
             intents.push(log);
         }
 
-        let data_members: Vec<Wdev> = data
-            .iter()
-            .map(|d| {
-                WindowedDev::new(d.clone(), 0, d.len_bytes())
-                    .map_err(|e| format!("data window: {e}"))
-            })
-            .collect::<Result<_, String>>()?;
-        let parity_members: Vec<Wdev> = parity
-            .iter()
-            .map(|pp| parity_member(pp, p.region))
-            .collect::<Result<_, String>>()?;
-
-        let core = ArrayCore::new(layout, data_members, parity_members, intents)
+        let core = ArrayCore::new(layout, data.clone(), parity.clone(), intents)
             .map_err(|e| format!("assemble: {e}"))?;
 
-        Ok(SimRig { core, data, parity })
+        Ok(SimRig {
+            core,
+            data,
+            parity,
+            intents: intent_devs,
+        })
     }
 }
 
-/// Power-cut every device: the intent logs live ON the parity disks, so one
-/// cut tears each parity disk's data and its own log together — the real
-/// production failure mode.
+/// Power-cut every device (data, parity, and standalone intent logs).
 pub fn power_cut_all(rig: &SimRig) {
-    for d in rig.data.iter().chain(rig.parity.iter()) {
+    for d in rig
+        .data
+        .iter()
+        .chain(rig.parity.iter())
+        .chain(rig.intents.iter())
+    {
         d.power_cut();
     }
 }
@@ -298,7 +259,7 @@ pub fn drive<T: 'static>(ex: &mut SimExecutor, fut: impl Future<Output = T> + 's
 /// `Err(context)` on the first mismatch. Pure over the read path (no direct
 /// RNG), and issues reads in a fixed order, so it is schedule-stable.
 pub async fn verify_all(
-    core: &ArrayCore<Wdev>,
+    core: &ArrayCore<SimDev>,
     data_lens: &[u64],
     shadow: &[Vec<u8>],
     granule: u64,
@@ -352,7 +313,7 @@ pub fn check_parity(
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
-    let mut code = ParityCode::new(data_lens.len(), n_parity).unwrap();
+    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
     for gpos in 0..pc.div_ceil(gsize) {
         let gs = gpos * gsize;
         let span = (pc - gs).min(gsize);
@@ -367,10 +328,20 @@ pub fn check_parity(
                 v
             })
             .collect();
-        let refs: Vec<&[u8]> = shards.iter().map(|v| v.as_slice()).collect();
+        let data_shards: Vec<DataShard<'_>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .collect();
         let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut prefs: Vec<&mut [u8]> = pout.iter_mut().map(|v| v.as_mut_slice()).collect();
-        code.encode(&refs, &mut prefs).unwrap();
+        let mut par_shards: Vec<ParityShardMut<'_>> = pout
+            .iter_mut()
+            .enumerate()
+            .map(|(j, v)| {
+                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+            })
+            .collect();
+        code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
             if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
                 return Err(format!("parity {j} inconsistent at granule {gpos}"));
