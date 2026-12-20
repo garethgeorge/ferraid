@@ -685,7 +685,7 @@ async fn build_rig(seed: u64, geo: &Geometry) -> Result<SimRig, String> {
         .zip(&geo.data_lens)
         .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
+    let core = testkit::open_sim_core(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble: {e}"))?;
     Ok(SimRig {
         core,
@@ -730,7 +730,7 @@ async fn reopen_rig(
         .zip(&geo.data_lens)
         .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
+    let core = testkit::open_sim_core(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble: {e}"))?;
     Ok(SimRig {
         core,
@@ -751,20 +751,33 @@ async fn reopen_rig_degraded(
     let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
         .map_err(|e| format!("layout: {e}"))?;
     let pc = testkit::pcover(&geo.data_lens, geo.granule);
-    let mut intents: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(parity.len());
-    for (j, dev) in intent_devs.iter().enumerate() {
-        if failed_parity.contains(&j) {
-            intents.push(None);
-        } else {
-            intents.push(Some(geo.open_or_recreate_intent(dev, pc).await?));
-        }
-    }
     let data_members: Vec<SimDev> = data
         .iter()
         .zip(&geo.data_lens)
         .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new_with_optional_intents(layout, data_members, parity.clone(), intents)
+    let d_inits = testkit::data_inits(data_members);
+    let mut p_inits = Vec::with_capacity(parity.len());
+    for (j, (pdev, idev)) in parity.iter().zip(intent_devs.iter()).enumerate() {
+        let kind = ferraid_core::parity::ParityKind::try_from(j as u8)
+            .map_err(|e| format!("parity kind: {e}"))?;
+        if failed_parity.contains(&j) {
+            p_inits.push(ferraid_core::array::ParityMemberInit::Failed {
+                kind,
+                len_bytes: pdev.len_bytes(),
+                io_align: pdev.io_align(),
+            });
+        } else {
+            let log = geo.open_or_recreate_intent(idev, pc).await?;
+            p_inits.push(ferraid_core::array::ParityMemberInit::Healthy {
+                kind,
+                dev: pdev.clone(),
+                intent: log,
+            });
+        }
+    }
+    let io_align = testkit::max_io_align(&d_inits, &p_inits);
+    let core = ArrayCore::new(layout, io_align, d_inits, p_inits)
         .map_err(|e| format!("assemble degraded: {e}"))?;
     Ok(SimRig {
         core,
@@ -793,7 +806,7 @@ async fn reopen_rig_all_dirty(
         .zip(&geo.data_lens)
         .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
         .collect::<Result<_, _>>()?;
-    let core = ArrayCore::new(layout, data_members, parity.clone(), intents)
+    let core = testkit::open_sim_core(layout, data_members, parity.clone(), intents)
         .map_err(|e| format!("assemble all-dirty: {e}"))?;
     Ok(SimRig {
         core,

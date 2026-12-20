@@ -6,12 +6,12 @@
 //! proving our external intent resilience tests are genuinely falsifiable.
 #![cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
 
-use ferraid_core::array::{ArrayCore, DiskHealth, ExternalIntentErrorPolicy, IntentLocation};
+use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, IntentLocation};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{drive, open_sim_core};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -39,7 +39,7 @@ fn run_seed(seed: u64, policy: ExternalIntentErrorPolicy) -> Result<(), String> 
         .unwrap()
     };
 
-    let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
+    let core = open_sim_core(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
     core.set_parity_intent_location(0, IntentLocation::External, policy);
 
     // Inject a fatal write EIO on the external host intent device (not the parity HDD).

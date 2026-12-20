@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::blockdev::BLOCK_ALIGN;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
@@ -442,7 +441,11 @@ pub fn add_data_disks_with_options(
     }
 
     let max_logical_bs = pf_reports.iter().map(|r| r.logical_bs).max().unwrap_or(512);
-    let io_align = (BLOCK_ALIGN as u64).max(max_logical_bs).max(2);
+    let io_align = u64::from(lp.meta.io_align);
+    ensure!(
+        max_logical_bs <= io_align,
+        "cannot add disk with logical sector size {max_logical_bs} bytes > pool persisted io_align {io_align} bytes"
+    );
 
     let n_data = lp.meta.members_of(MemberRole::Data).count() + new_data.len();
     let n_parity = lp.meta.members_of(MemberRole::Parity).count();
@@ -733,7 +736,8 @@ fn remove_disk_inner(
             parity_after as u32,
         )
         .map_err(|e| anyhow::anyhow!("invalid geometry after remove: {e}"))?;
-        let parity_cover = layout.required_parity_len_aligned(data_usables, BLOCK_ALIGN as u64);
+        let parity_cover =
+            layout.required_parity_len_aligned(data_usables, u64::from(lp.meta.io_align));
         mark_all_parity_dirty(
             lp,
             parity_cover,
@@ -962,7 +966,8 @@ pub fn import_pool(
         let data_usables = final_meta
             .members_of(MemberRole::Data)
             .map(|m| m.usable_bytes);
-        let parity_cover = layout.required_parity_len_aligned(data_usables, BLOCK_ALIGN as u64);
+        let parity_cover =
+            layout.required_parity_len_aligned(data_usables, u64::from(final_meta.io_align));
         let pool_id = final_meta.array_guid.to_hex();
         for m in final_meta.members_of(MemberRole::Parity) {
             if m.state != MemberState::Ok || m.intent_part_uuid().is_some() {

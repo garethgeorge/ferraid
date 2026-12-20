@@ -13,11 +13,12 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
-use ferraid_core::array::ArrayCore;
+use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::{ArrayLayout, align_up};
+use ferraid_core::meta::DEFAULT_IO_ALIGN;
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 
 // ---- geometry the benches share --------------------------------------------
@@ -144,22 +145,35 @@ pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<Arra
         .collect();
     let parity = compute_parity(&data, num_parity, cover as usize);
 
-    let data_devs: Vec<MemDev> = data.into_iter().map(MemDev::from_vec).collect();
-    let parity_devs: Vec<MemDev> = parity.into_iter().map(MemDev::from_vec).collect();
+    let data_members: Vec<DataMemberInit<MemDev>> = data
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| DataMemberInit::Healthy {
+            slot: DataSlot::new(i as u8).unwrap(),
+            dev: MemDev::from_vec(v),
+        })
+        .collect();
 
     let region_count = cover / REGION;
     let params = IntentParams::new([0xA1; 16], [0xB1; 16], REGION, region_count);
     let intent_len = params.device_len_required();
-    let intents: Vec<IntentLog<MemDev>> = (0..num_parity)
-        .map(|j| {
+    let parity_members: Vec<ParityMemberInit<MemDev>> = parity
+        .into_iter()
+        .enumerate()
+        .map(|(j, v)| {
             let p = IntentParams::new([0xA1; 16], [0xB1 + j as u8; 16], REGION, region_count);
             let dev = MemDev::new(intent_len as usize);
-            block_on(IntentLog::create(dev, p)).unwrap()
+            let intent = block_on(IntentLog::create(dev, p)).unwrap();
+            ParityMemberInit::Healthy {
+                kind: ParityKind::try_from(j as u8).unwrap(),
+                dev: MemDev::from_vec(v),
+                intent,
+            }
         })
         .collect();
 
     let layout = ArrayLayout::new(GRANULE, REGION, num_data as u32, num_parity as u32).unwrap();
-    ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap()
+    ArrayCore::new(layout, DEFAULT_IO_ALIGN, data_members, parity_members).unwrap()
 }
 
 /// A freshly formatted, all-dirty intent log on a spare's tail (parity replace

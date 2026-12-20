@@ -11,7 +11,7 @@
 
 use std::rc::Rc;
 
-use ferraid_core::array::ArrayCore;
+use ferraid_core::array::{ArrayCore, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
@@ -23,7 +23,7 @@ use ferraid_core::meta::{
     MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{data_inits, drive, max_io_align, open_sim_core};
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -205,7 +205,7 @@ impl CanaryRig {
         let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, 1).unwrap();
         let pi = p0_intent.clone();
         let log0 = drive(ex, async move { IntentLog::open(pi).await }).unwrap();
-        let core = ArrayCore::new(
+        let core = open_sim_core(
             layout,
             data_devs.clone(),
             vec![p0_payload.clone()],
@@ -289,16 +289,16 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
     .unwrap();
     drop(m_rc);
 
-    // 2. Land fresh distinct guest writes on d0 while p0 is detached.
+    // 2. Land fresh distinct guest writes on d0 while p0 is detached (no stand-in).
     {
-        let standin = SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin"));
-        let deg_core = ArrayCore::new_with_optional_intents(
-            rig.layout(),
-            rig.data_devs.clone(),
-            vec![standin],
-            vec![None],
-        )
-        .unwrap();
+        let d_inits = data_inits(rig.data_devs.clone());
+        let p_inits = vec![ParityMemberInit::Failed {
+            kind: ParityKind::P,
+            len_bytes: rig.parity_len,
+            io_align: 4096,
+        }];
+        let io_align = max_io_align(&d_inits, &p_inits);
+        let deg_core = ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap();
         let prev = rig.oracle[0][0..8192].to_vec();
         let fresh = make_distinct_buf(&prev, &mut rng);
         rig.oracle[0][0..8192].copy_from_slice(fresh.as_slice());
@@ -352,7 +352,7 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         })
     };
 
-    let core = ArrayCore::new(
+    let core = open_sim_core(
         rig.layout(),
         rig.data_devs.clone(),
         vec![rig.p0_payload.clone()],
@@ -449,7 +449,7 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
         })
     };
 
-    let core = ArrayCore::new(
+    let core = open_sim_core(
         rig.layout(),
         rig.data_devs.clone(),
         vec![rig.p0_payload.clone()],

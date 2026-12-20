@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use anyhow::{Result, bail};
 use ferraid_core::array::IntentLocation;
-use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{AssembleReport, ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
@@ -1151,20 +1151,7 @@ pub fn assemble_for_daemon(
         .meta
         .to_layout()
         .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
-    let io_align = data
-        .iter()
-        .filter_map(|d| d.dev.as_ref().map(|dev| dev.io_align() as u64))
-        .chain(
-            opened
-                .meta
-                .members_of(MemberRole::Parity)
-                .filter_map(|m| opened.present.get(&m.part_uuid.as_guid()))
-                .filter_map(|rc| rc.payload)
-                .filter_map(|c| uring_devs.get(&c.key).map(|d| d.io_align() as u64)),
-        )
-        .max()
-        .unwrap_or(BLOCK_ALIGN as u64)
-        .max(2);
+    let io_align = u64::from(opened.meta.io_align);
     let parity_cover =
         layout.required_parity_len_aligned(data.iter().map(|d| d.payload_len), io_align);
 

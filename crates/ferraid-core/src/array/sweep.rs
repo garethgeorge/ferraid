@@ -418,7 +418,7 @@ impl<D: BlockDev> ArrayCore<D> {
         slot: &SweepSlot<R, ConsistencyBufs>,
         max_granules: u64,
     ) -> Result<R, ArrayError> {
-        if self.all_disks().any(|m| !m.healthy()) {
+        if !self.all_healthy() {
             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
         }
 
@@ -431,17 +431,13 @@ impl<D: BlockDev> ArrayCore<D> {
         let Some((mut step, mut report)) = slot
             .begin_or_try_init(
                 || {
-                    if self.all_disks().any(|m| !m.healthy()) {
+                    if !self.all_healthy() {
                         return None;
                     }
                     Some(R::new_report(total))
                 },
                 Clone::clone,
-                |st, _| {
-                    !self.all_disks().any(|m| !m.healthy())
-                        && max_granules > 0
-                        && st.progress().cursor < total
-                },
+                |st, _| self.all_healthy() && max_granules > 0 && st.progress().cursor < total,
                 || ConsistencyBufs::new(n, p, gsize, R::REPAIRS_PARITY),
             )
             .await
@@ -452,7 +448,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // Re-check health after acquiring `step_lock` (covers the case where a
         // pre-existing run was already active in `slot` when a disk failed
         // while this call waited behind another step).
-        if self.all_disks().any(|m| !m.healthy()) {
+        if !self.all_healthy() {
             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
         }
 

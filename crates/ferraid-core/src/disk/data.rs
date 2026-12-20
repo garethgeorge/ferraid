@@ -31,6 +31,25 @@ impl<D: BlockDev> DataDiskManager<D> {
         }
     }
 
+    /// Construct a permanently failed data slot with no backing device handle.
+    /// Starts in [`DiskHealth::Failed`](crate::array::DiskHealth::Failed) with
+    /// `failed == 1`.
+    pub fn new_failed(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
+        Self {
+            disk: ManagedDisk::new_failed(id, len, io_align),
+            slot,
+        }
+    }
+
+    /// Construct a present-but-`Failed` data slot whose device handle is
+    /// retained solely for `recover()` to read frozen bytes before dropping it.
+    pub fn new_failed_for_recovery(id: DiskRef, slot: DataSlot, dev: D) -> Self {
+        Self {
+            disk: ManagedDisk::new_failed_for_recovery(id, dev),
+            slot,
+        }
+    }
+
     /// Construct an absent data slot with no backing device handle. Starts in
     /// [`DiskHealth::Absent`](crate::array::DiskHealth::Absent) with
     /// `failed == 1` so recovery reconstructs it from survivors.

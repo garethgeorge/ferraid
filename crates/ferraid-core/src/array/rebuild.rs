@@ -92,7 +92,7 @@ impl<D: BlockDev> ArrayCore<D> {
         new_intent: Option<IntentLog<D>>,
         start_granule: u64,
     ) -> Result<(), ArrayError> {
-        let m = self.member(disk);
+        let m = self.member_mut(disk);
         // The target must be out of service: Failed (present but bad) or Absent
         // (a degraded start's vanished disk). Rebuild reconstructs onto the new
         // device either way; swapping in a real device clears the Absent state.
@@ -106,12 +106,21 @@ impl<D: BlockDev> ArrayCore<D> {
         // error self-marked it, an admin failed it, or the spare vanished) can
         // never finish; discard the stale state so it doesn't block this replace.
         self.rebuild
-            .clear_if(|st| match self.member(st.report.target).health() {
+            .clear_if(|st| match self.member_mut(st.report.target).health() {
                 DiskHealth::Failed | DiskHealth::Absent => true,
                 DiskHealth::Rebuilding | DiskHealth::Healthy => false,
             });
         if self.rebuild.is_active() {
             return Err(ArrayError::Geometry("another rebuild is in progress"));
+        }
+        let dev_align = new_dev.io_align();
+        if !dev_align.is_power_of_two()
+            || dev_align < crate::meta::MIN_IO_ALIGN
+            || dev_align > self.io_align
+        {
+            return Err(ArrayError::Geometry(
+                "replacement device io_align exceeds array io_align",
+            ));
         }
         let required = match disk {
             DiskRef::Data(_) => m.len(),
@@ -130,7 +139,7 @@ impl<D: BlockDev> ArrayCore<D> {
             ));
         }
         // Validate intent geometry BEFORE mutating any disk state so the
-        // intent + device swap below is atomic.
+        // algebraic state transition below is atomic.
         let parity_swap = match (disk, new_intent) {
             (DiskRef::Data(_), None) => None,
             (DiskRef::Data(_), Some(_)) => {
@@ -151,13 +160,15 @@ impl<D: BlockDev> ArrayCore<D> {
                 Some((j as usize, intent))
             }
         };
-        // Both `replace_log` and `replace_dev` are infallible `Rc` swaps
+        // Atomically install the spare and transition directly into Rebuilding
         // (no `RefCell` borrow is ever held across `.await`).
-        if let Some((j, intent)) = parity_swap {
-            self.parity[j].replace_log(intent);
+        match (disk, parity_swap) {
+            (DiskRef::Data(i), None) => self.data[i as usize].install_rebuilding(new_dev),
+            (DiskRef::Parity(_), Some((j, intent))) => {
+                self.parity[j].install_rebuilding(new_dev, intent);
+            }
+            _ => unreachable!("validated above"),
         }
-        m.replace_dev(new_dev);
-        m.set_health(DiskHealth::Rebuilding);
         let bufs = (start_granule < total).then(|| {
             RebuildBufs::new(
                 self.data.len() + self.parity.len(),
@@ -199,14 +210,7 @@ impl<D: BlockDev> ArrayCore<D> {
     pub fn cancel_rebuild(&self) -> Option<RebuildReport> {
         let st = self.rebuild.cancel()?;
         let report = self.refresh_report(st.report, st.read_errors_base);
-        let target = self.member(report.target);
-        if target.health() == DiskHealth::Rebuilding {
-            target.set_health(DiskHealth::Failed);
-        }
-        target.drop_dev();
-        if let DiskRef::Parity(j) = report.target {
-            self.parity[j as usize].drop_intent();
-        }
+        self.member_mut(report.target).cancel_rebuilding();
         Some(report)
     }
 
@@ -228,7 +232,7 @@ impl<D: BlockDev> ArrayCore<D> {
         bufs: &mut RebuildBufs,
     ) -> Result<(), ArrayError> {
         let g = self.layout.granule_size();
-        let target = self.member(target_ref);
+        let target = self.member_mut(target_ref);
         let gstart = self.layout.granule_start(granule);
         let _guard = self.locks.lock(granule..granule + 1).await;
         tok.ensure_current()?;
@@ -272,13 +276,10 @@ impl<D: BlockDev> ArrayCore<D> {
         target: DiskRef,
     ) {
         if step.is_current()
-            && self.member(target).health() != DiskHealth::Rebuilding
+            && self.member_mut(target).health() != DiskHealth::Rebuilding
             && step.abort_if_current()
         {
-            self.member(target).drop_dev();
-            if let DiskRef::Parity(j) = target {
-                self.parity[j as usize].drop_intent();
-            }
+            self.member_mut(target).release_dead_handles();
         }
     }
 
@@ -327,7 +328,7 @@ impl<D: BlockDev> ArrayCore<D> {
         read_errors_base: u64,
         max_granules: u64,
     ) -> Result<RebuildReport, ArrayError> {
-        let target = self.member(report.target);
+        let target = self.member_mut(report.target);
         let total = report.progress.total;
         let target_idx = match report.target {
             DiskRef::Data(i) => i as usize,
@@ -369,7 +370,8 @@ impl<D: BlockDev> ArrayCore<D> {
                 return Err(ArrayError::Dev(DevError::Dead));
             }
             step.finish()?;
-            target.set_health(DiskHealth::Healthy);
+            let promoted = target.promote_rebuilding_to_healthy();
+            debug_assert!(promoted);
             log::info!("rebuild of {:?} complete ({total} granules)", report.target,);
         }
         Ok(report)
@@ -421,7 +423,7 @@ impl<D: BlockDev> ArrayCore<D> {
         let g = self.layout.granule_size();
         let gpr = self.layout.granules_per_region();
         let total = self.parity_cover.div_ceil(g);
-        let target = self.member(target_ref);
+        let target = self.member_mut(target_ref);
         let target_idx = self.data.len() + parity_slot as usize;
 
         step.ensure_current()?;

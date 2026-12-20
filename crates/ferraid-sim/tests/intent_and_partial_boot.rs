@@ -37,7 +37,7 @@ use ferraid_core::intent::{
 };
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{drive, open_sim_core};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -180,7 +180,7 @@ fn build_exact_rig(
         logs.push(log);
     }
 
-    let core = ArrayCore::new(layout, data.clone(), parity.clone(), logs).unwrap();
+    let core = open_sim_core(layout, data.clone(), parity.clone(), logs).unwrap();
     assert_eq!(core.parity_cover(), expected_pc);
     ExactRig {
         core,
@@ -231,7 +231,7 @@ fn reopen_exact_rig(
         };
         logs.push(log);
     }
-    ArrayCore::new(layout, data, parity, logs).unwrap()
+    open_sim_core(layout, data, parity, logs).unwrap()
 }
 
 // ============================================================================
@@ -257,7 +257,7 @@ fn partial_final_granule_p1_4k_sweep() {
             IntentLog::create(idev, IntentParams::new(UUID, [0xB0; 16], REGION_64K, 3)).await
         })
         .unwrap();
-        let err = match ArrayCore::new(layout, vec![d0, d1], vec![small_p], vec![log]) {
+        let err = match open_sim_core(layout, vec![d0, d1], vec![small_p], vec![log]) {
             Ok(_) => panic!("128 KiB parity must fail for 132 KiB max data"),
             Err(e) => e,
         };

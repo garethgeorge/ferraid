@@ -1,6 +1,5 @@
-//! One managed physical disk: its device, cached length, health state, and
-//! per-disk metrics, plus the IO helpers. Shared by composition by
-//! `DataDiskManager` and `ParityDiskManager` (each embeds a `ManagedDisk`).
+//! One managed physical data disk: its device, cached length, health state, and
+//! per-disk metrics, plus the guarded IO helpers.
 //!
 //! A disk fails *itself* on a fatal device error: every IO method
 //! (`read_at`/`write_at`/`flush`, and `read_zero_extended` through them)
@@ -9,6 +8,12 @@
 //! `is_fatal() -> mark_failed` dance — they only decide *policy* (retry,
 //! skip-and-degrade, or abort); the health transition and the
 //! `disks_failed` count live on the disk that produced the error.
+//!
+//! Health transitions are restricted to explicit state-machine operations
+//! ([`Self::fail`], [`Self::mark_failed`], [`Self::mark_failed_for_recovery`],
+//! [`Self::mark_absent`], [`Self::install_rebuilding`],
+//! [`Self::promote_rebuilding_to_healthy`], [`Self::cancel_rebuilding`]);
+//! arbitrary raw `set_health` writes are intentionally absent.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -43,19 +48,16 @@ pub struct ManagedDisk<D: BlockDev> {
     /// This disk's identity (role + role-local index), used for failure
     /// logging and metric attribution.
     id: DiskRef,
-    /// `Rc`-wrapped device inside a `RefCell` so `replace_dev` can swap in a
-    /// spare without ever conflicting with in-flight IO: every async IO method
-    /// clones the `Rc` and drops the `RefCell` borrow BEFORE `.await`. `None`
-    /// once the disk fails or becomes absent so its backing fd/handle drops
-    /// immediately.
+    /// `Rc`-wrapped device inside a `RefCell` so `install_rebuilding` can swap
+    /// in a spare without ever conflicting with in-flight IO: every async IO
+    /// method clones the `Rc` and drops the `RefCell` borrow BEFORE `.await`.
+    /// `None` once the disk fails (outside recovery-retained data) or becomes
+    /// absent so its backing fd/handle drops immediately.
     dev: RefCell<Option<Rc<D>>>,
     len: Cell<u64>,
     io_align: Cell<u32>,
     health: Cell<DiskHealth>,
-    /// Shared `Rc<Cell<DiskMetrics>>` so `ParityDiskManager`'s
-    /// `IntentMeteredDev<M>` updates the exact same metrics cell without any
-    /// `RefCell` borrow across `.await`.
-    metrics: Rc<Cell<DiskMetrics>>,
+    metrics: Cell<DiskMetrics>,
 }
 
 impl<D: BlockDev> ManagedDisk<D> {
@@ -68,7 +70,42 @@ impl<D: BlockDev> ManagedDisk<D> {
             len: Cell::new(len),
             io_align: Cell::new(io_align),
             health: Cell::new(DiskHealth::Healthy),
-            metrics: Rc::new(Cell::new(DiskMetrics::default())),
+            metrics: Cell::new(DiskMetrics::default()),
+        }
+    }
+
+    /// Construct a failed disk slot with no underlying device handle.
+    /// Starts in [`DiskHealth::Failed`] with `metrics.failed == 1`.
+    pub fn new_failed(id: DiskRef, len: u64, io_align: u32) -> Self {
+        Self {
+            id,
+            dev: RefCell::new(None),
+            len: Cell::new(len),
+            io_align: Cell::new(io_align),
+            health: Cell::new(DiskHealth::Failed),
+            metrics: Cell::new(DiskMetrics {
+                failed: 1,
+                ..DiskMetrics::default()
+            }),
+        }
+    }
+
+    /// Construct a present-but-`Failed` data disk whose handle is retained
+    /// solely so `recover()` can read its frozen bytes before dropping the
+    /// handle on recovery completion.
+    pub fn new_failed_for_recovery(id: DiskRef, dev: D) -> Self {
+        let len = dev.len_bytes();
+        let io_align = dev.io_align();
+        Self {
+            id,
+            dev: RefCell::new(Some(Rc::new(dev))),
+            len: Cell::new(len),
+            io_align: Cell::new(io_align),
+            health: Cell::new(DiskHealth::Failed),
+            metrics: Cell::new(DiskMetrics {
+                failed: 1,
+                ..DiskMetrics::default()
+            }),
         }
     }
 
@@ -83,10 +120,10 @@ impl<D: BlockDev> ManagedDisk<D> {
             len: Cell::new(len),
             io_align: Cell::new(io_align),
             health: Cell::new(DiskHealth::Absent),
-            metrics: Rc::new(Cell::new(DiskMetrics {
+            metrics: Cell::new(DiskMetrics {
                 failed: 1,
                 ..DiskMetrics::default()
-            })),
+            }),
         }
     }
 
@@ -104,25 +141,18 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.health.get()
     }
 
-    pub fn set_health(&self, h: DiskHealth) {
-        self.health.set(h);
-    }
-
     pub fn healthy(&self) -> bool {
         self.health.get() == DiskHealth::Healthy
     }
 
     /// The device is absent (a degraded start where the disk vanished): its
-    /// slot holds an inert placeholder whose bytes are not the truth, so
-    /// recovery reconstructs this disk instead of reading it. Transient — the
-    /// disk must be replaced or reattached. See [`DiskHealth::Absent`].
+    /// slot holds no backing device so recovery reconstructs this disk instead
+    /// of reading it. See [`DiskHealth::Absent`].
     pub fn is_absent(&self) -> bool {
         self.health.get() == DiskHealth::Absent
     }
 
-    /// Failed/absent disks take no writes; Healthy and Rebuilding ones do. The
-    /// data-vs-parity difference in what "writable" means for guest writes
-    /// lives in the role managers; this is the raw "device is live" predicate.
+    /// Failed/absent disks take no writes; Healthy and Rebuilding ones do.
     pub fn writable(&self) -> bool {
         matches!(
             self.health.get(),
@@ -137,7 +167,8 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Release the underlying device handle (`Rc<D>`). Any in-flight async IO
     /// already holds its own cloned `Rc<D>` and completes cleanly.
     pub fn drop_dev(&self) {
-        *self.dev.borrow_mut() = None;
+        let evicted = self.dev.borrow_mut().take();
+        drop(evicted);
     }
 
     /// True if a device handle is currently installed in this slot.
@@ -147,12 +178,6 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     pub fn metrics(&self) -> DiskMetrics {
         self.metrics.get()
-    }
-
-    /// Clone of the shared `Rc<Cell<DiskMetrics>>` handle (used by
-    /// `ParityDiskManager`'s `IntentMeteredDev`).
-    pub fn shared_metrics(&self) -> Rc<Cell<DiskMetrics>> {
-        Rc::clone(&self.metrics)
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
@@ -240,10 +265,10 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.mark_failed(&DevError::Dead);
     }
 
-    /// Mark this disk ABSENT: its device is gone and its placeholder bytes are
-    /// not the truth, so recovery reconstructs it instead of reading it (see
-    /// [`DiskHealth::Absent`]). Counts as a failure for status/stats on the
-    /// first edge from a live state, like [`Self::mark_failed`].
+    /// Mark this disk ABSENT: its device is gone so recovery reconstructs it
+    /// instead of reading it (see [`DiskHealth::Absent`]). Counts as a failure
+    /// for status/stats on the first edge from a live state, like
+    /// [`Self::mark_failed`].
     pub fn mark_absent(&self) {
         if self.health.get() != DiskHealth::Absent {
             if self.health.get() != DiskHealth::Failed {
@@ -258,10 +283,39 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.drop_dev();
     }
 
+    /// Atomically install a replacement spare device and enter
+    /// [`DiskHealth::Rebuilding`]. Keeps this data member's fixed logical vdev
+    /// length while updating `io_align` to the replacement device's alignment.
+    pub fn install_rebuilding(&self, new: D) {
+        self.io_align.set(new.io_align());
+        let evicted = self.dev.borrow_mut().replace(Rc::new(new));
+        self.health.set(DiskHealth::Rebuilding);
+        drop(evicted);
+    }
+
+    /// Promote a `Rebuilding` disk to [`DiskHealth::Healthy`] once its rebuild
+    /// has flushed durably. Returns `true` iff the disk was `Rebuilding`.
+    pub fn promote_rebuilding_to_healthy(&self) -> bool {
+        if self.health.get() == DiskHealth::Rebuilding {
+            self.health.set(DiskHealth::Healthy);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel an active rebuild: transition `Rebuilding -> Failed` without
+    /// inflating `metrics.failed` and immediately release the spare handle.
+    pub fn cancel_rebuilding(&self) {
+        if self.health.get() == DiskHealth::Rebuilding {
+            self.health.set(DiskHealth::Failed);
+        }
+        self.drop_dev();
+    }
+
     /// Record a device IO error (bumping this disk's read/write error counter,
     /// transient counter, `last_error`, and — if fatal — marking the disk
-    /// `Failed`). Intent IO errors are recorded exclusively by
-    /// `IntentMeteredDev`.
+    /// `Failed`).
     fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
         let core_err = CoreDiskError::from_dev_error(op, offset, err);
         self.bump(|m| {
@@ -286,7 +340,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// disk's error counter + `last_error`; a fatal error ([`DevError::is_fatal`])
     /// additionally marks this disk Failed before it propagates.
     ///
-    /// If `self.dev` was swapped to a newer spare via [`Self::replace_dev`]
+    /// If `self.dev` was swapped to a newer spare via [`Self::install_rebuilding`]
     /// while `dev`'s IO was still in flight, a late error from the evicted
     /// handle is returned to its caller without failing the replacement spare.
     fn fail_on_fatal(
@@ -354,19 +408,6 @@ impl<D: BlockDev> ManagedDisk<D> {
         }
         buf.as_mut_slice()[avail..].fill(0);
         Ok(())
-    }
-
-    /// Swap in a fresh device. Infallible because no IO method holds a
-    /// `RefCell` borrow across `.await` (in-flight ops hold their own `Rc`
-    /// clone of the old device). For parity members, updates the cached length
-    /// to the replacement's length; data members keep their fixed logical vdev
-    /// length. The caller is responsible for the subsequent `set_health`.
-    pub fn replace_dev(&self, new: D) {
-        self.io_align.set(new.io_align());
-        if matches!(self.id, DiskRef::Parity(_)) {
-            self.len.set(new.len_bytes());
-        }
-        *self.dev.borrow_mut() = Some(Rc::new(new));
     }
 }
 

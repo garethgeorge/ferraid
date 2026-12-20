@@ -27,7 +27,7 @@ use std::task::{Context, Poll, Waker};
 
 use ferraid_core::array::{
     ArrayCore, ArrayError, ArrayStats, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
-    OpKind, VERIFY_MISMATCH_SAMPLE_CAP,
+    OpKind, ParityMemberInit, VERIFY_MISMATCH_SAMPLE_CAP,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
@@ -36,11 +36,12 @@ use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::parity::ParityKind;
 use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_proto::telemetry::{LatencyHist, compute_array_totals, compute_disk_rates};
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, open_or_recreate_intent,
-    parity_dev_len, pcover, verify_all,
+    RigParams, SimRig, check_parity, create_intent, data_inits, drive, intent_dev_len,
+    max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, verify_all,
 };
 use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -550,7 +551,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
             })
             .unwrap()
         };
-        let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
+        let core = open_sim_core(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
         core.set_parity_intent_location(0, IntentLocation::External, policy);
 
         intent_dev.set_fault_all(fault_op, FaultAction::ErrIo { transient: false });
@@ -595,7 +596,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
         })
         .unwrap()
     };
-    let core = ArrayCore::new(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
+    let core = open_sim_core(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
     intent_dev.set_fault_all(DevOp::Write, FaultAction::ErrIo { transient: false });
 
     let wbuf = make_buf(4096, &mut rng);
@@ -648,7 +649,7 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
                 .unwrap()
             })
             .collect();
-        let core = ArrayCore::new(layout, d_devs.clone(), p_devs.clone(), intents).unwrap();
+        let core = open_sim_core(layout, d_devs.clone(), p_devs.clone(), intents).unwrap();
 
         // Populate data including the 4 KiB partial final granule [64 KiB..68 KiB).
         let wbuf = make_buf(4096, &mut rng);
@@ -1186,13 +1187,21 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             open_or_recreate_intent(&i1_clone, REGION, pc, UUID).await
         })
         .unwrap();
-        let reopened_core = ArrayCore::new_with_optional_intents(
-            layout,
-            rig.data.clone(),
-            rig.parity.clone(),
-            vec![None, Some(p1_log)],
-        )
-        .unwrap();
+        let d_inits = data_inits(rig.data.clone());
+        let p_inits = vec![
+            ParityMemberInit::Failed {
+                kind: ParityKind::P,
+                len_bytes: rig.parity[0].len_bytes(),
+                io_align: rig.parity[0].io_align(),
+            },
+            ParityMemberInit::Healthy {
+                kind: ParityKind::Q,
+                dev: rig.parity[1].clone(),
+                intent: p1_log,
+            },
+        ];
+        let io_align = max_io_align(&d_inits, &p_inits);
+        let reopened_core = ArrayCore::new(layout, io_align, d_inits, p_inits).unwrap();
         assert_eq!(health_for(&reopened_core, target), DiskHealth::Failed);
 
         let sp_cl2 = spare_intent.clone();

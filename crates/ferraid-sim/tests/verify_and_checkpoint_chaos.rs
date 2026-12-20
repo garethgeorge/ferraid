@@ -19,19 +19,20 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::parity::ParityKind;
 use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_sim::exec::yield_now;
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, open_or_recreate_intent,
-    parity_dev_len, pcover, power_cut_all, verify_all,
+    RigParams, SimRig, check_parity, create_intent, data_inits, drive, intent_dev_len,
+    max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, power_cut_all,
+    verify_all,
 };
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
@@ -894,7 +895,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 .unwrap();
                 intents.push(ilog);
             }
-            let core = ArrayCore::new(layout, data.clone(), parity.clone(), intents).unwrap();
+            let core = open_sim_core(layout, data.clone(), parity.clone(), intents).unwrap();
             SimRig {
                 core,
                 data,
@@ -1208,19 +1209,27 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                                   parity: Vec<SimDev>,
                                   intent_devs: Vec<SimDev>| {
             let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
-            let mut intents: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity as usize);
-            intents.push(None);
-            for idev in &intent_devs[1..] {
+            let d_inits = data_inits(data.clone());
+            let mut p_inits = Vec::with_capacity(n_parity as usize);
+            p_inits.push(ParityMemberInit::Failed {
+                kind: ParityKind::P,
+                len_bytes: parity[0].len_bytes(),
+                io_align: parity[0].io_align(),
+            });
+            for (idx, (pdev, idev)) in parity[1..].iter().zip(intent_devs[1..].iter()).enumerate() {
                 let i_cl = idev.clone();
                 let ilog = drive(ex, async move {
                     open_or_recreate_intent(&i_cl, REGION, pc, UUID).await
                 })
                 .unwrap();
-                intents.push(Some(ilog));
+                p_inits.push(ParityMemberInit::Healthy {
+                    kind: ParityKind::try_from((idx + 1) as u8).unwrap(),
+                    dev: pdev.clone(),
+                    intent: ilog,
+                });
             }
-            let core =
-                ArrayCore::new_with_optional_intents(layout, data.clone(), parity.clone(), intents)
-                    .unwrap();
+            let io_align = max_io_align(&d_inits, &p_inits);
+            let core = ArrayCore::new(layout, io_align, d_inits, p_inits).unwrap();
             SimRig {
                 core,
                 data,

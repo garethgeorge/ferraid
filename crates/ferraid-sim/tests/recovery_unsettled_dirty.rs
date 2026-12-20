@@ -17,13 +17,13 @@
 
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, DiskSlot};
+use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::{RigParams, SimRig, check_parity, drive, power_cut_all};
+use ferraid_sim::testkit::{RigParams, SimRig, check_parity, drive, max_io_align, power_cut_all};
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -56,44 +56,38 @@ async fn open_with_absent_data(
     let n_data = data.len();
     let n_parity = parity.len();
     let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, n_parity as u32).unwrap();
-    let data_slots_cfg: Vec<DiskSlot<SimDev>> = data
+    let data_inits: Vec<DataMemberInit<SimDev>> = data
         .iter()
         .enumerate()
         .map(|(i, d)| {
+            let slot = DataSlot::new(i as u8).unwrap();
             if absent_data.contains(&i) {
-                DiskSlot::Absent {
+                DataMemberInit::Absent {
+                    slot,
                     len_bytes: data_lens[i],
+                    io_align: d.io_align(),
                 }
             } else {
-                DiskSlot::Present(d.clone())
+                DataMemberInit::Healthy {
+                    slot,
+                    dev: d.clone(),
+                }
             }
         })
         .collect();
-    let parity_slots_cfg: Vec<DiskSlot<SimDev>> = parity
-        .iter()
-        .map(|p| DiskSlot::Present(p.clone()))
-        .collect();
-    let mut opened_intents = Vec::with_capacity(n_parity);
-    for dev in intents {
-        opened_intents.push(Some(
-            IntentLog::open(dev.clone()).await.expect("open intent log"),
-        ));
+    let mut parity_inits = Vec::with_capacity(n_parity);
+    for (j, (pdev, idev)) in parity.iter().zip(intents.iter()).enumerate() {
+        let log = IntentLog::open(idev.clone())
+            .await
+            .expect("open intent log");
+        parity_inits.push(ParityMemberInit::Healthy {
+            kind: ParityKind::try_from(j as u8).unwrap(),
+            dev: pdev.clone(),
+            intent: log,
+        });
     }
-    let data_slots: Vec<DataSlot> = (0..n_data)
-        .map(|i| DataSlot::new(i as u8).unwrap())
-        .collect();
-    let parity_kinds: Vec<ParityKind> = (0..n_parity)
-        .map(|j| ParityKind::try_from(j as u8).unwrap())
-        .collect();
-    ArrayCore::new_with_member_slots(
-        layout,
-        data_slots_cfg,
-        parity_slots_cfg,
-        opened_intents,
-        &data_slots,
-        &parity_kinds,
-    )
-    .expect("assemble core")
+    let io_align = max_io_align(&data_inits, &parity_inits);
+    ArrayCore::new(layout, io_align, data_inits, parity_inits).expect("assemble core")
 }
 
 #[test]

@@ -54,9 +54,10 @@ use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::layout::ArrayLayout;
+use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
 use crate::parity::{
-    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind,
-    ParityShardMut, Shard, ShardId, ShardMut,
+    DataShard, DataSlot, ParityCode, ParityError, ParityKind, ParityShardMut, Shard, ShardId,
+    ShardMut,
 };
 use crate::range_lock::RangeLockTable;
 
@@ -192,7 +193,7 @@ impl DiskHealth {
 
 use crate::blockdev::DevResult;
 pub use crate::disk::parity::{ExternalIntentErrorPolicy, IntentLocation};
-use crate::disk::{DataDiskManager, DiskMetrics, ManagedDisk, ParityDiskManager};
+use crate::disk::{DataDiskManager, DiskMetrics, ParityDiskManager};
 use std::cell::Cell;
 
 // The background sweeps live in their own submodules; each owns its state +
@@ -279,41 +280,223 @@ mod flush_proof {
 
 use flush_proof::{AllWritableFlushedProof, ParityFlushedProof};
 
-/// Initial backing handle for one member slot passed to
-/// [`ArrayCore::new_with_member_slots`].
-///
-/// Absent members carry only their logical `len_bytes` (from array metadata)
-/// and hold no backing device handle (`ManagedDisk::new_absent`). Their
-/// `io_align` inherits the array's derived alignment (the maximum across
-/// present members, falling back to [`crate::blockdev::BLOCK_ALIGN`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiskSlot<D> {
-    Present(D),
-    Absent { len_bytes: u64 },
+/// Initial per-member configuration for a data slot passed to [`ArrayCore::new`].
+#[derive(Debug)]
+pub enum DataMemberInit<D> {
+    /// Present, healthy data disk at validated `GF(2^8)` `slot`.
+    Healthy { slot: DataSlot, dev: D },
+    /// Present data disk already marked `Failed` in config whose handle is
+    /// retained solely so `recover()` can read its frozen bytes before dropping
+    /// it on recovery completion.
+    FailedForRecovery { slot: DataSlot, dev: D },
+    /// Permanently failed data disk with no open device handle (starts in
+    /// [`DiskHealth::Failed`] with `metrics.failed == 1`).
+    Failed {
+        slot: DataSlot,
+        len_bytes: u64,
+        io_align: u32,
+    },
+    /// Vanished/absent data disk at degraded boot (starts in
+    /// [`DiskHealth::Absent`] with `metrics.failed == 1`, no backing handle;
+    /// recovery reconstructs its shards from survivors).
+    Absent {
+        slot: DataSlot,
+        len_bytes: u64,
+        io_align: u32,
+    },
 }
 
-impl<D: BlockDev> DiskSlot<D> {
-    /// Logical byte length of this member slot.
-    pub fn len_bytes(&self) -> u64 {
+impl<D: BlockDev> DataMemberInit<D> {
+    /// Configured `GF(2^8)` data slot.
+    pub fn slot(&self) -> DataSlot {
         match self {
-            DiskSlot::Present(d) => d.len_bytes(),
-            DiskSlot::Absent { len_bytes } => *len_bytes,
+            Self::Healthy { slot, .. }
+            | Self::FailedForRecovery { slot, .. }
+            | Self::Failed { slot, .. }
+            | Self::Absent { slot, .. } => *slot,
         }
     }
 
-    /// Physical `io_align` if this slot holds a present device.
-    fn present_io_align(&self) -> Option<u32> {
+    /// Logical byte length of this data member.
+    pub fn len_bytes(&self) -> u64 {
         match self {
-            DiskSlot::Present(d) => Some(d.io_align()),
-            DiskSlot::Absent { .. } => None,
+            Self::Healthy { dev, .. } | Self::FailedForRecovery { dev, .. } => dev.len_bytes(),
+            Self::Failed { len_bytes, .. } | Self::Absent { len_bytes, .. } => *len_bytes,
+        }
+    }
+
+    /// Member logical I/O alignment in bytes.
+    pub fn io_align(&self) -> u32 {
+        match self {
+            Self::Healthy { dev, .. } | Self::FailedForRecovery { dev, .. } => dev.io_align(),
+            Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
+        }
+    }
+}
+
+/// Initial per-member configuration for a parity slot passed to [`ArrayCore::new`].
+///
+/// Invalid boot combinations — such as an absent parity disk supplying an
+/// intent log, or a failed parity disk taking a device handle only to drop it
+/// — are unrepresentable at compile time (`P2-C11`).
+// Cold-path boot descriptor (at most `MAX_PARITY == 3` items, consumed once by `ArrayCore::new`).
+#[allow(clippy::large_enum_variant)]
+pub enum ParityMemberInit<D: BlockDev> {
+    /// Present, healthy parity disk paired with its opened write-intent log.
+    Healthy {
+        kind: ParityKind,
+        dev: D,
+        intent: IntentLog<D>,
+    },
+    /// Already-failed parity disk (starts in [`DiskHealth::Failed`] with
+    /// `metrics.failed == 1`, zero backing device or intent log handle).
+    Failed {
+        kind: ParityKind,
+        len_bytes: u64,
+        io_align: u32,
+    },
+    /// Vanished/absent parity disk at degraded boot (starts in
+    /// [`DiskHealth::Absent`] with `metrics.failed == 1`, zero backing device
+    /// or intent log handle).
+    Absent {
+        kind: ParityKind,
+        len_bytes: u64,
+        io_align: u32,
+    },
+}
+
+impl<D: BlockDev> ParityMemberInit<D> {
+    /// Configured parity syndrome kind (`P`, `Q`, or `R`).
+    pub fn kind(&self) -> ParityKind {
+        match self {
+            Self::Healthy { kind, .. } | Self::Failed { kind, .. } | Self::Absent { kind, .. } => {
+                *kind
+            }
+        }
+    }
+
+    /// Logical byte length of this parity member.
+    pub fn len_bytes(&self) -> u64 {
+        match self {
+            Self::Healthy { dev, .. } => dev.len_bytes(),
+            Self::Failed { len_bytes, .. } | Self::Absent { len_bytes, .. } => *len_bytes,
+        }
+    }
+
+    /// Member logical I/O alignment in bytes.
+    pub fn io_align(&self) -> u32 {
+        match self {
+            Self::Healthy { dev, .. } => dev.io_align(),
+            Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
+        }
+    }
+}
+
+/// Typed borrowed handle to one member disk (data or parity) inside
+/// [`ArrayCore`], routing every health transition and I/O operation through
+/// the role-specific manager so parity handle cleanup can never be bypassed.
+pub(super) enum MemberMut<'a, D: BlockDev> {
+    Data(&'a DataDiskManager<D>),
+    Parity(&'a ParityDiskManager<D>),
+}
+
+impl<D: BlockDev> Clone for MemberMut<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: BlockDev> Copy for MemberMut<'_, D> {}
+
+impl<D: BlockDev> MemberMut<'_, D> {
+    pub(super) fn id(self) -> DiskRef {
+        match self {
+            Self::Data(d) => d.id(),
+            Self::Parity(p) => p.id(),
+        }
+    }
+
+    pub(super) fn len(self) -> u64 {
+        match self {
+            Self::Data(d) => d.len(),
+            Self::Parity(p) => p.len(),
+        }
+    }
+
+    pub(super) fn health(self) -> DiskHealth {
+        match self {
+            Self::Data(d) => d.health(),
+            Self::Parity(p) => p.health(),
+        }
+    }
+
+    pub(super) fn healthy(self) -> bool {
+        match self {
+            Self::Data(d) => d.healthy(),
+            Self::Parity(p) => p.healthy(),
+        }
+    }
+
+    pub(super) fn metrics(self) -> DiskMetrics {
+        match self {
+            Self::Data(d) => d.metrics(),
+            Self::Parity(p) => p.metrics(),
+        }
+    }
+
+    pub(super) fn note_reconstructed(self) {
+        match self {
+            Self::Data(d) => d.note_reconstructed(),
+            Self::Parity(p) => p.note_reconstructed(),
+        }
+    }
+
+    pub(super) fn cancel_rebuilding(self) {
+        match self {
+            Self::Data(d) => d.cancel_rebuilding(),
+            Self::Parity(p) => p.cancel_rebuilding(),
+        }
+    }
+
+    pub(super) fn promote_rebuilding_to_healthy(self) -> bool {
+        match self {
+            Self::Data(d) => d.promote_rebuilding_to_healthy(),
+            Self::Parity(p) => p.promote_rebuilding_to_healthy(),
+        }
+    }
+
+    pub(super) fn release_dead_handles(self) {
+        match self {
+            Self::Data(d) => d.drop_dev(),
+            Self::Parity(p) => {
+                debug_assert!(!p.has_dev() && !p.has_intent());
+            }
+        }
+    }
+
+    pub(super) async fn write_at(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        match self {
+            Self::Data(d) => d.write_at(off, buf).await,
+            Self::Parity(p) => p.write_at(off, buf).await,
+        }
+    }
+
+    pub(super) async fn flush(self) -> DevResult<()> {
+        match self {
+            Self::Data(d) => d.flush().await,
+            Self::Parity(p) => p.flush().await,
         }
     }
 }
 
 pub struct ArrayCore<D: BlockDev> {
     layout: ArrayLayout,
+    /// Persisted pool-level I/O alignment (`ArrayMeta::io_align`). Governs
+    /// `parity_cover = align_up(max data len, io_align)` across degraded boots
+    /// and hot replacements (`P2-C1`).
+    io_align: u32,
     data: Vec<DataDiskManager<D>>,
-    /// Each parity disk owns its own write-intent log (see `ParityDiskManager`).
+    /// Each parity disk owns its own algebraic state and write-intent log.
     parity: Vec<ParityDiskManager<D>>,
     /// IO-aligned parity coverage: `align_up(max data len, io_align)`.
     parity_cover: u64,
@@ -344,209 +527,133 @@ pub struct ArrayCore<D: BlockDev> {
 }
 
 impl<D: BlockDev> ArrayCore<D> {
+    /// Construct an [`ArrayCore`] from validated [`DataMemberInit`] and
+    /// [`ParityMemberInit`] descriptors and the pool's persisted `io_align`
+    /// (`ArrayMeta::io_align`).
+    ///
+    /// `parity_cover` is derived strictly as `align_up(max_data_len, io_align)`,
+    /// making it invariant across degraded boots where higher-alignment disks
+    /// (e.g. 4Kn) are temporarily absent (`P2-C1`).
     pub fn new(
         layout: ArrayLayout,
-        data_devs: Vec<D>,
-        parity_devs: Vec<D>,
-        intents: Vec<IntentLog<D>>,
+        io_align: u32,
+        data_members: Vec<DataMemberInit<D>>,
+        parity_members: Vec<ParityMemberInit<D>>,
     ) -> Result<Rc<Self>, ArrayError> {
-        Self::new_with_optional_intents(
-            layout,
-            data_devs,
-            parity_devs,
-            intents.into_iter().map(Some).collect(),
-        )
-    }
-
-    /// Construct an `ArrayCore` where parity slots that are already `Failed`
-    /// at boot (dead drives or inert stand-ins) may supply `None` instead of
-    /// opening/formatting an intent log. Any `None` parity slot starts
-    /// `DiskHealth::Failed` immediately so zero IO ever reaches it until
-    /// `replace_disk` installs a fresh device and intent log.
-    ///
-    /// Assigns dense 0-based `GF(2^8)` slots `0..N` for data and `0..P` for
-    /// parity (`P/Q/R`).
-    pub fn new_with_optional_intents(
-        layout: ArrayLayout,
-        data_devs: Vec<D>,
-        parity_devs: Vec<D>,
-        intents: Vec<Option<IntentLog<D>>>,
-    ) -> Result<Rc<Self>, ArrayError> {
-        if data_devs.len() != layout.num_data() as usize {
+        if data_members.len() != layout.num_data() as usize {
             return Err(ArrayError::Geometry("data device count != layout"));
         }
-        if parity_devs.len() != layout.num_parity() as usize {
+        if parity_members.len() != layout.num_parity() as usize {
             return Err(ArrayError::Geometry("parity device count != layout"));
         }
-        if data_devs.len() > MAX_DATA_DISKS || parity_devs.len() > MAX_PARITY {
-            return Err(ArrayError::Parity(ParityError::UnsupportedShardCount {
-                num_data: data_devs.len(),
-                num_parity: parity_devs.len(),
-            }));
+        let g = layout.granule_size();
+        if !io_align.is_power_of_two()
+            || !(MIN_IO_ALIGN..=MAX_IO_ALIGN).contains(&io_align)
+            || (io_align as u64) > g
+        {
+            return Err(ArrayError::Geometry("unsupported array io_align"));
         }
-        let data_slots: Vec<DataSlot> = (0..data_devs.len())
-            .map(|i| DataSlot::new(i as u8))
-            .collect::<Result<Vec<_>, _>>()?;
-        let parity_kinds: Vec<ParityKind> = (0..parity_devs.len())
-            .map(|j| ParityKind::try_from(j as u8))
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::new_with_slots(
-            layout,
-            data_devs,
-            parity_devs,
-            intents,
-            &data_slots,
-            &parity_kinds,
-        )
-    }
-
-    /// Construct an `ArrayCore` with explicit 0-based `GF(2^8)` [`DataSlot`]s
-    /// (`0..=254`, e.g. sparse Unraid `disk1 = 0, disk3 = 2`) and [`ParityKind`]s
-    /// (`P`, `Q`, `R`, including `Q`-only or `P+R` subsets), plus optional
-    /// per-parity intent logs (`None` for already-`Failed` parity slots at boot).
-    pub fn new_with_slots(
-        layout: ArrayLayout,
-        data_devs: Vec<D>,
-        parity_devs: Vec<D>,
-        intents: Vec<Option<IntentLog<D>>>,
-        data_slots: &[DataSlot],
-        parity_kinds: &[ParityKind],
-    ) -> Result<Rc<Self>, ArrayError> {
-        Self::new_with_member_slots(
-            layout,
-            data_devs.into_iter().map(DiskSlot::Present).collect(),
-            parity_devs.into_iter().map(DiskSlot::Present).collect(),
-            intents,
-            data_slots,
-            parity_kinds,
-        )
-    }
-
-    /// Construct an `ArrayCore` with explicit [`DiskSlot`]s (allowing absent
-    /// data and parity members without placeholder devices), 0-based `GF(2^8)`
-    /// [`DataSlot`]s, [`ParityKind`]s, and optional per-parity intent logs.
-    ///
-    /// - A [`DiskSlot::Absent`] data or parity member starts in
-    ///   [`DiskHealth::Absent`] with `metrics.failed == 1` and no backing
-    ///   device handle.
-    /// - A [`DiskSlot::Absent`] parity member must supply `None` in `intents`.
-    /// - A [`DiskSlot::Present`] parity member with `None` in `intents` starts
-    ///   [`DiskHealth::Failed`] with zero IO issued to it until replaced.
-    pub fn new_with_member_slots(
-        layout: ArrayLayout,
-        data_devs: Vec<DiskSlot<D>>,
-        parity_devs: Vec<DiskSlot<D>>,
-        intents: Vec<Option<IntentLog<D>>>,
-        data_slots: &[DataSlot],
-        parity_kinds: &[ParityKind],
-    ) -> Result<Rc<Self>, ArrayError> {
-        if data_devs.len() != layout.num_data() as usize {
-            return Err(ArrayError::Geometry("data device count != layout"));
-        }
-        if parity_devs.len() != layout.num_parity() as usize {
-            return Err(ArrayError::Geometry("parity device count != layout"));
-        }
-        if intents.len() != parity_devs.len() {
-            return Err(ArrayError::Geometry("intent log count != parity count"));
-        }
-        if data_slots.len() != data_devs.len() {
-            return Err(ArrayError::Geometry("data slot count != data device count"));
-        }
-        if parity_kinds.len() != parity_devs.len() {
-            return Err(ArrayError::Geometry(
-                "parity kind count != parity device count",
-            ));
-        }
-        for (p, intent) in parity_devs.iter().zip(intents.iter()) {
-            if matches!(p, DiskSlot::Absent { .. }) && intent.is_some() {
+        for m_align in data_members
+            .iter()
+            .map(DataMemberInit::io_align)
+            .chain(parity_members.iter().map(ParityMemberInit::io_align))
+        {
+            if !m_align.is_power_of_two() || m_align < MIN_IO_ALIGN || m_align > io_align {
                 return Err(ArrayError::Geometry(
-                    "absent parity slot must not supply an intent log",
+                    "member io_align invalid or exceeds array io_align",
                 ));
             }
         }
-        let g = layout.granule_size();
-        let max_data_len = data_devs.iter().map(|d| d.len_bytes()).max().unwrap_or(0);
-        let io_align = data_devs
+
+        let max_data_len = data_members
             .iter()
-            .chain(parity_devs.iter())
-            .filter_map(|d| d.present_io_align().map(|a| a as u64))
+            .map(DataMemberInit::len_bytes)
             .max()
-            .unwrap_or(crate::blockdev::BLOCK_ALIGN as u64)
-            .max(2);
-        if !io_align.is_power_of_two() || io_align > g {
-            return Err(ArrayError::Geometry("unsupported device io_align"));
-        }
-        let parity_cover = crate::layout::align_up(max_data_len, io_align);
-        if parity_devs.iter().any(|p| p.len_bytes() < parity_cover) {
+            .unwrap_or(0);
+        let parity_cover = crate::layout::align_up(max_data_len, io_align as u64);
+        if parity_members.iter().any(|p| p.len_bytes() < parity_cover) {
             return Err(ArrayError::Geometry(
                 "parity device smaller than aligned max data length",
             ));
         }
-        let code = ParityCode::with_slots(data_slots, parity_kinds).map_err(ArrayError::Parity)?;
-        for intent in intents.iter().flatten() {
-            if intent.params().region_size() != layout.region_size() {
-                return Err(ArrayError::Geometry("intent log region size != layout"));
-            }
-            if intent.params().region_count() < parity_cover.div_ceil(layout.region_size()) {
-                return Err(ArrayError::Geometry("intent log covers too few regions"));
+
+        let data_slots: Vec<DataSlot> = data_members.iter().map(DataMemberInit::slot).collect();
+        let parity_kinds: Vec<ParityKind> =
+            parity_members.iter().map(ParityMemberInit::kind).collect();
+        let code =
+            ParityCode::with_slots(&data_slots, &parity_kinds).map_err(ArrayError::Parity)?;
+
+        let min_regions = parity_cover.div_ceil(layout.region_size());
+        for p in &parity_members {
+            if let ParityMemberInit::Healthy { intent, .. } = p {
+                if intent.params().region_size() != layout.region_size() {
+                    return Err(ArrayError::Geometry("intent log region size != layout"));
+                }
+                if intent.params().region_count() < min_regions {
+                    return Err(ArrayError::Geometry("intent log covers too few regions"));
+                }
             }
         }
 
-        let absent_align = io_align as u32;
-        let data = data_devs
+        let data: Vec<DataDiskManager<D>> = data_members
             .into_iter()
-            .zip(data_slots.iter().copied())
             .enumerate()
-            .map(|(i, (d, slot))| match d {
-                DiskSlot::Present(dev) => {
-                    DataDiskManager::with_slot(DiskRef::Data(i as u32), slot, dev)
+            .map(|(i, init)| {
+                let id = DiskRef::Data(i as u32);
+                match init {
+                    DataMemberInit::Healthy { slot, dev } => {
+                        DataDiskManager::with_slot(id, slot, dev)
+                    }
+                    DataMemberInit::FailedForRecovery { slot, dev } => {
+                        DataDiskManager::new_failed_for_recovery(id, slot, dev)
+                    }
+                    DataMemberInit::Failed {
+                        slot,
+                        len_bytes,
+                        io_align,
+                    } => DataDiskManager::new_failed(id, slot, len_bytes, io_align),
+                    DataMemberInit::Absent {
+                        slot,
+                        len_bytes,
+                        io_align,
+                    } => DataDiskManager::new_absent(id, slot, len_bytes, io_align),
                 }
-                DiskSlot::Absent { len_bytes } => DataDiskManager::new_absent(
-                    DiskRef::Data(i as u32),
-                    slot,
-                    len_bytes,
-                    absent_align,
-                ),
             })
             .collect();
-        let parity: Vec<ParityDiskManager<D>> = parity_devs
+
+        let parity: Vec<ParityDiskManager<D>> = parity_members
             .into_iter()
-            .zip(intents)
-            .zip(parity_kinds.iter().copied())
             .enumerate()
-            .map(|(j, ((d, intent), kind))| match (d, intent) {
-                (DiskSlot::Present(dev), Some(log)) => {
-                    ParityDiskManager::with_kind(DiskRef::Parity(j as u32), kind, dev, log)
-                }
-                (DiskSlot::Present(dev), None) => {
-                    ParityDiskManager::new_failed_without_intent_with_kind(
-                        DiskRef::Parity(j as u32),
-                        kind,
-                        dev,
-                    )
-                }
-                (DiskSlot::Absent { len_bytes }, None) => {
-                    ParityDiskManager::new_absent_without_intent_with_kind(
-                        DiskRef::Parity(j as u32),
+            .map(|(j, init)| {
+                let id = DiskRef::Parity(j as u32);
+                match init {
+                    ParityMemberInit::Healthy { kind, dev, intent } => {
+                        ParityDiskManager::new_healthy(id, kind, dev, intent)
+                    }
+                    ParityMemberInit::Failed {
                         kind,
                         len_bytes,
-                        absent_align,
-                    )
-                }
-                (DiskSlot::Absent { .. }, Some(_)) => {
-                    unreachable!("validated above")
+                        io_align,
+                    } => ParityDiskManager::new_failed(id, kind, len_bytes, io_align),
+                    ParityMemberInit::Absent {
+                        kind,
+                        len_bytes,
+                        io_align,
+                    } => ParityDiskManager::new_absent(id, kind, len_bytes, io_align),
                 }
             })
             .collect();
+
         let region_count = parity
             .iter()
             .map(|p| p.region_count())
             .max()
             .unwrap_or(0)
-            .max(parity_cover.div_ceil(layout.region_size()));
+            .max(min_regions);
 
         Ok(Rc::new(Self {
             layout,
+            io_align,
             data,
             parity,
             parity_cover,
@@ -568,6 +675,11 @@ impl<D: BlockDev> ArrayCore<D> {
 
     pub fn layout(&self) -> &ArrayLayout {
         &self.layout
+    }
+
+    /// Persisted pool-level I/O alignment in bytes (`ArrayMeta::io_align`).
+    pub fn io_align(&self) -> u32 {
+        self.io_align
     }
 
     /// IO-aligned byte extent covered by parity (`align_up(max data len, io_align)`).
@@ -620,7 +732,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// never accumulated in a global bag.
     pub fn stats(&self) -> ArrayStats {
         let mut out = ArrayStats::default();
-        for d in self.all_disks() {
+        for d in self.all_members() {
             let m = d.metrics();
             out.guest_reads += m.guest_reads;
             out.guest_writes += m.guest_writes;
@@ -651,16 +763,21 @@ impl<D: BlockDev> ArrayCore<D> {
     /// by the disk that produced them; this is the un-summed form of
     /// [`Self::stats`], for per-member status).
     pub fn disk_metrics(&self) -> Vec<(DiskRef, DiskMetrics)> {
-        self.all_disks().map(|d| (d.id(), d.metrics())).collect()
+        self.all_members().map(|d| (d.id(), d.metrics())).collect()
     }
 
-    /// Every disk (data then parity) as `&ManagedDisk`, for health and metric
-    /// aggregation.
-    fn all_disks(&self) -> impl Iterator<Item = &ManagedDisk<D>> {
+    /// Every member (data then parity) as a typed [`MemberMut`], for health
+    /// and metric aggregation without exposing `&ManagedDisk` on parity slots.
+    fn all_members(&self) -> impl Iterator<Item = MemberMut<'_, D>> {
         self.data
             .iter()
-            .map(|d| &**d)
-            .chain(self.parity.iter().map(|p| &**p))
+            .map(MemberMut::Data)
+            .chain(self.parity.iter().map(MemberMut::Parity))
+    }
+
+    /// True iff every data and parity member is strictly [`DiskHealth::Healthy`].
+    pub(super) fn all_healthy(&self) -> bool {
+        self.all_members().all(MemberMut::healthy)
     }
 
     /// Live (non-Failed) parity disks — those that take writes, intent marks,
@@ -753,10 +870,10 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    fn member(&self, disk: DiskRef) -> &ManagedDisk<D> {
+    pub(super) fn member_mut(&self, disk: DiskRef) -> MemberMut<'_, D> {
         match disk {
-            DiskRef::Data(i) => &self.data[i as usize],
-            DiskRef::Parity(j) => &self.parity[j as usize],
+            DiskRef::Data(i) => MemberMut::Data(&self.data[i as usize]),
+            DiskRef::Parity(j) => MemberMut::Parity(&self.parity[j as usize]),
         }
     }
 
@@ -787,7 +904,7 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     pub fn health(&self) -> Vec<(DiskRef, DiskHealth)> {
-        self.all_disks().map(|d| (d.id(), d.health())).collect()
+        self.all_members().map(|d| (d.id(), d.health())).collect()
     }
 
     /// Current health of data disk `vdev`, with zero heap allocations.
@@ -798,7 +915,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Number of member disks currently in [`DiskHealth::Failed`], with zero
     /// heap allocations.
     pub fn failed_disk_count(&self) -> usize {
-        self.all_disks()
+        self.all_members()
             .filter(|d| d.health() == DiskHealth::Failed)
             .count()
     }
@@ -842,8 +959,10 @@ impl<D: BlockDev> ArrayCore<D> {
         }
     }
 
-    /// Release all device (and parity intent) handles on members currently in
+    /// Release retained recovery device handles on data members currently in
     /// `Failed` or `Absent` state (called once `recover_step` finishes).
+    /// Parity members in `Failed` or `Absent` already hold zero handles by
+    /// construction of [`crate::disk::ParitySlotState`].
     pub(super) fn release_failed_devices(&self) {
         for d in &self.data {
             if matches!(d.health(), DiskHealth::Failed | DiskHealth::Absent) {
@@ -852,8 +971,7 @@ impl<D: BlockDev> ArrayCore<D> {
         }
         for p in &self.parity {
             if matches!(p.health(), DiskHealth::Failed | DiskHealth::Absent) {
-                p.drop_dev();
-                p.drop_intent();
+                debug_assert!(!p.has_dev() && !p.has_intent());
             }
         }
     }
@@ -1188,7 +1306,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Full settle for clean shutdown: flush every device, then clear every
     /// strictly-healthy parity member's log and record its clean shutdown (the
-    /// flush-first/clear-last invariant — see [`Self::flush_all_writable`]).
+    /// flush-first/clear-last invariant — see `flush_all_writable`).
     /// The caller guarantees quiescence (no in-flight writes).
     pub async fn settle(&self) -> Result<(), ArrayError> {
         let proof = self.flush_all_writable().await?;
@@ -1465,7 +1583,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 } else {
                     DiskRef::Parity((idx - n) as u32)
                 };
-                self.member(d).note_reconstructed();
+                self.member_mut(d).note_reconstructed();
             }
         }
         Ok(missing_count)
@@ -1584,7 +1702,7 @@ impl<D: BlockDev> ArrayCore<D> {
         let out: Vec<(DiskRef, PooledBuf<'_>)> =
             missing_ids.into_iter().zip(missing_bufs).collect();
         for (d, _) in &out {
-            self.member(*d).note_reconstructed();
+            self.member_mut(*d).note_reconstructed();
         }
         Ok(out)
     }
@@ -1635,8 +1753,35 @@ impl<D: BlockDev> ArrayCore<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::ManagedDisk;
     use crate::intent::IntentParams;
+    use crate::meta::DEFAULT_IO_ALIGN;
     use crate::test_support::MemDev;
+
+    fn dense_data<D>(devs: Vec<D>) -> Vec<DataMemberInit<D>> {
+        devs.into_iter()
+            .enumerate()
+            .map(|(i, dev)| DataMemberInit::Healthy {
+                slot: DataSlot::new(i as u8).unwrap(),
+                dev,
+            })
+            .collect()
+    }
+
+    fn dense_parity<D: BlockDev>(
+        devs: Vec<D>,
+        intents: Vec<IntentLog<D>>,
+    ) -> Vec<ParityMemberInit<D>> {
+        devs.into_iter()
+            .zip(intents)
+            .enumerate()
+            .map(|(j, (dev, intent))| ParityMemberInit::Healthy {
+                kind: ParityKind::try_from(j as u8).unwrap(),
+                dev,
+                intent,
+            })
+            .collect()
+    }
 
     fn make_array(n_data: usize, n_parity: usize) -> (Rc<ArrayCore<MemDev>>, MemDev) {
         let granule = 4096u64;
@@ -1664,7 +1809,13 @@ mod tests {
             .map(|_| smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap())
             .collect();
         (
-            ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap(),
+            ArrayCore::new(
+                layout,
+                DEFAULT_IO_ALIGN,
+                dense_data(data_devs),
+                dense_parity(parity_devs, intents),
+            )
+            .unwrap(),
             d0_handle,
         )
     }
@@ -1866,7 +2017,13 @@ mod tests {
             intents.push(log);
         }
 
-        let core = ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap();
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(data_devs),
+            dense_parity(parity_devs, intents),
+        )
+        .unwrap();
         TrackedArray {
             core,
             data_probes,
@@ -2098,13 +2255,23 @@ mod tests {
         let intents: Vec<_> = (0..2)
             .map(|_| {
                 let (m, _) = DropCountingDev::new(params.device_len_required() as usize);
-                Some(smol::block_on(IntentLog::create(m, params.clone())).unwrap())
+                smol::block_on(IntentLog::create(m, params.clone())).unwrap()
             })
             .collect();
 
-        let core =
-            ArrayCore::new_with_slots(layout, data_devs, parity_devs, intents, &d_slots, &p_kinds)
-                .unwrap();
+        let data_inits: Vec<_> = data_devs
+            .into_iter()
+            .zip(d_slots)
+            .map(|(dev, slot)| DataMemberInit::Healthy { slot, dev })
+            .collect();
+        let parity_inits: Vec<_> = parity_devs
+            .into_iter()
+            .zip(intents)
+            .zip(p_kinds)
+            .map(|((dev, intent), kind)| ParityMemberInit::Healthy { kind, dev, intent })
+            .collect();
+
+        let core = ArrayCore::new(layout, DEFAULT_IO_ALIGN, data_inits, parity_inits).unwrap();
 
         // Write across all 3 data disks using in-place `apply_delta`.
         for v in 0..3 {
@@ -2134,13 +2301,18 @@ mod tests {
         let (p1, _) = DropCountingDev::new(disk_len);
         let (m1, _) = DropCountingDev::new(params.device_len_required() as usize);
         let log1 = smol::block_on(IntentLog::create(m1, params)).unwrap();
-        let q_only = ArrayCore::new_with_slots(
+        let q_only = ArrayCore::new(
             layout1,
-            vec![d1],
-            vec![p1],
-            vec![Some(log1)],
-            &[DataSlot::new(2).unwrap()],
-            &[ParityKind::Q],
+            DEFAULT_IO_ALIGN,
+            vec![DataMemberInit::Healthy {
+                slot: DataSlot::new(2).unwrap(),
+                dev: d1,
+            }],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::Q,
+                dev: p1,
+                intent: log1,
+            }],
         )
         .unwrap();
         let mut wq = AlignedBuf::new(4096);
@@ -2193,8 +2365,13 @@ mod tests {
         let p0 = MemDev::with_align(disk_len, 4096);
         let m0 = MemDev::with_align(params.device_len_required() as usize, 4096);
         let log0 = smol::block_on(IntentLog::create(m0.clone(), params.clone())).unwrap();
-        let core =
-            ArrayCore::new(layout, vec![d0.clone(), d1], vec![p0.clone()], vec![log0]).unwrap();
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0.clone(), d1]),
+            dense_parity(vec![p0.clone()], vec![log0]),
+        )
+        .unwrap();
 
         let mut w0 = AlignedBuf::new(4096);
         w0.as_mut_slice().fill(0xAA);
@@ -2204,20 +2381,27 @@ mod tests {
         smol::block_on(core.write(1, 0, &w1)).unwrap();
         smol::block_on(core.settle()).unwrap();
 
-        // Reopen with data-1 completely absent via DiskSlot::Absent.
+        // Reopen with data-1 completely absent via DataMemberInit::Absent.
         let reopened_log = smol::block_on(IntentLog::open(m0)).unwrap();
-        let reopened = ArrayCore::new_with_member_slots(
+        let reopened = ArrayCore::new(
             layout,
+            DEFAULT_IO_ALIGN,
             vec![
-                DiskSlot::Present(d0.clone()),
-                DiskSlot::Absent {
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0.clone(),
+                },
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(1).unwrap(),
                     len_bytes: disk_len as u64,
+                    io_align: DEFAULT_IO_ALIGN,
                 },
             ],
-            vec![DiskSlot::Present(p0.clone())],
-            vec![Some(reopened_log)],
-            &[DataSlot::new(0).unwrap(), DataSlot::new(1).unwrap()],
-            &[ParityKind::P],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0.clone(),
+                intent: reopened_log,
+            }],
         )
         .unwrap();
 
@@ -2233,25 +2417,42 @@ mod tests {
         smol::block_on(reopened.read(1, 0, &mut r1)).unwrap();
         assert_eq!(r1.as_slice(), &[0x5A; 4096]);
 
-        // Absent parity slot with Some(intent) is rejected.
-        let m_bad = MemDev::with_align(params.device_len_required() as usize, 4096);
-        let log_bad = smol::block_on(IntentLog::create(m_bad, params)).unwrap();
-        let err = ArrayCore::new_with_member_slots(
-            layout,
+        // Booting with ParityMemberInit::Failed and ParityMemberInit::Absent carries zero handles.
+        let layout2 = ArrayLayout::new(4096, 16384, 2, 2).unwrap();
+        let degraded = ArrayCore::new(
+            layout2,
+            DEFAULT_IO_ALIGN,
             vec![
-                DiskSlot::Present(d0),
-                DiskSlot::Absent {
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0,
+                },
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(1).unwrap(),
                     len_bytes: disk_len as u64,
+                    io_align: DEFAULT_IO_ALIGN,
                 },
             ],
-            vec![DiskSlot::Absent {
-                len_bytes: disk_len as u64,
-            }],
-            vec![Some(log_bad)],
-            &[DataSlot::new(0).unwrap(), DataSlot::new(1).unwrap()],
-            &[ParityKind::P],
-        );
-        assert!(matches!(err, Err(ArrayError::Geometry(_))));
+            vec![
+                ParityMemberInit::Failed {
+                    kind: ParityKind::P,
+                    len_bytes: disk_len as u64,
+                    io_align: DEFAULT_IO_ALIGN,
+                },
+                ParityMemberInit::Absent {
+                    kind: ParityKind::Q,
+                    len_bytes: disk_len as u64,
+                    io_align: DEFAULT_IO_ALIGN,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(degraded.parity[0].health(), DiskHealth::Failed);
+        assert!(!degraded.parity[0].has_dev() && !degraded.parity[0].has_intent());
+        assert_eq!(degraded.parity[0].metrics().failed, 1);
+        assert_eq!(degraded.parity[1].health(), DiskHealth::Absent);
+        assert!(!degraded.parity[1].has_dev() && !degraded.parity[1].has_intent());
+        assert_eq!(degraded.parity[1].metrics().failed, 1);
     }
 
     #[test]
@@ -2514,7 +2715,13 @@ mod tests {
                 smol::block_on(IntentLog::create(GatedDev::new(ilen), params.clone())).unwrap()
             })
             .collect();
-        let core = ArrayCore::new(layout, data_devs.clone(), parity_devs.clone(), intents).unwrap();
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(data_devs.clone()),
+            dense_parity(parity_devs.clone(), intents),
+        )
+        .unwrap();
         (core, data_devs, parity_devs)
     }
 
@@ -2761,5 +2968,270 @@ mod tests {
             core2.verify_report().is_none() && !core2.verify.is_active(),
             "degraded waiter must not install a phantom active verify"
         );
+    }
+
+    /// `BlockDev` holding a sentinel `Rc<()>` so `ArrayCore` handle-drop tests
+    /// prove exact `Rc::strong_count == 1` release on every parity transition.
+    struct RcTrackedDev {
+        inner: MemDev,
+        _token: Rc<()>,
+    }
+
+    impl RcTrackedDev {
+        fn new(len: usize, align: u32) -> (Self, Rc<()>, MemDev) {
+            let token = Rc::new(());
+            let inner = MemDev::with_align(len, align);
+            let dev = Self {
+                inner: inner.clone(),
+                _token: Rc::clone(&token),
+            };
+            (dev, token, inner)
+        }
+    }
+
+    impl BlockDev for RcTrackedDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            self.inner.read_at(off, buf).await
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            self.inner.write_at(off, buf).await
+        }
+        async fn flush(&self) -> DevResult<()> {
+            self.inner.flush().await
+        }
+    }
+
+    #[test]
+    fn parity_fail_absent_and_cancel_drop_handles_to_rc_strong_count_1() {
+        let disk_len = 32 * 1024usize;
+        let layout = ArrayLayout::new(4096, 8192, 2, 2).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
+        let ilen = params.device_len_required() as usize;
+
+        let (d0, _, _) = RcTrackedDev::new(disk_len, 4096);
+        let (d1, _, _) = RcTrackedDev::new(disk_len, 4096);
+        let (p0, p0_tok, _p0_mem) = RcTrackedDev::new(disk_len, 4096);
+        let (i0, i0_tok, _i0_mem) = RcTrackedDev::new(ilen, 4096);
+        let (p1, p1_tok, p1_mem) = RcTrackedDev::new(disk_len, 4096);
+        let (i1, i1_tok, _i1_mem) = RcTrackedDev::new(ilen, 4096);
+
+        let log0 = smol::block_on(IntentLog::create(i0, params.clone())).unwrap();
+        let log1 = smol::block_on(IntentLog::create(i1, params.clone())).unwrap();
+
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0, d1]),
+            dense_parity(vec![p0, p1], vec![log0, log1]),
+        )
+        .unwrap();
+
+        assert_eq!(Rc::strong_count(&p0_tok), 2);
+        assert_eq!(Rc::strong_count(&i0_tok), 2);
+        assert_eq!(Rc::strong_count(&p1_tok), 2);
+        assert_eq!(Rc::strong_count(&i1_tok), 2);
+
+        // 1. Administrative fail_disk drops both parity dev and intent to Rc::strong_count == 1.
+        core.fail_disk(DiskRef::Parity(0));
+        assert_eq!(Rc::strong_count(&p0_tok), 1);
+        assert_eq!(Rc::strong_count(&i0_tok), 1);
+
+        // 2. Replace Parity(0) then cancel_rebuild drops both spare handles to Rc::strong_count == 1.
+        let (sp_dev, sp_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
+        let (sp_i, sp_i_tok, _) = RcTrackedDev::new(ilen, 4096);
+        let sp_log = smol::block_on(IntentLog::create(sp_i, params.clone())).unwrap();
+        core.replace_disk(DiskRef::Parity(0), sp_dev, Some(sp_log))
+            .unwrap();
+        assert_eq!(Rc::strong_count(&sp_dev_tok), 2);
+        assert_eq!(Rc::strong_count(&sp_i_tok), 2);
+        assert!(core.cancel_rebuild().is_some());
+        assert_eq!(Rc::strong_count(&sp_dev_tok), 1);
+        assert_eq!(Rc::strong_count(&sp_i_tok), 1);
+
+        // 3. Replace Parity(0) then mark_absent drops both spare handles to Rc::strong_count == 1.
+        let (sp2_dev, sp2_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
+        let (sp2_i, sp2_i_tok, _) = RcTrackedDev::new(ilen, 4096);
+        let sp2_log = smol::block_on(IntentLog::create(sp2_i, params.clone())).unwrap();
+        core.replace_disk(DiskRef::Parity(0), sp2_dev, Some(sp2_log))
+            .unwrap();
+        core.mark_absent(DiskRef::Parity(0));
+        assert_eq!(Rc::strong_count(&sp2_dev_tok), 1);
+        assert_eq!(Rc::strong_count(&sp2_i_tok), 1);
+
+        // 4. Fatal payload write error on Parity(1) drops both handles to Rc::strong_count == 1.
+        p1_mem.set_fail_write(Some(DevError::Io {
+            errno: 5,
+            transient: false,
+        }));
+        let mut wbuf = AlignedBuf::new(4096);
+        wbuf.as_mut_slice().fill(0x7E);
+        smol::block_on(core.write(0, 0, &wbuf)).unwrap();
+        assert_eq!(Rc::strong_count(&p1_tok), 1);
+        assert_eq!(Rc::strong_count(&i1_tok), 1);
+        assert_eq!(core.parity[1].health(), DiskHealth::Failed);
+
+        // 5. Fatal OnDisk intent write error on a fresh spare drops both handles to Rc::strong_count == 1.
+        let (sp3_dev, sp3_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
+        let (sp3_i, sp3_i_tok, sp3_i_mem) = RcTrackedDev::new(ilen, 4096);
+        let sp3_log = smol::block_on(IntentLog::create(sp3_i, params)).unwrap();
+        core.replace_disk(DiskRef::Parity(1), sp3_dev, Some(sp3_log))
+            .unwrap();
+        assert_eq!(Rc::strong_count(&sp3_dev_tok), 2);
+        assert_eq!(Rc::strong_count(&sp3_i_tok), 2);
+        sp3_i_mem.set_fail_write(Some(DevError::Io {
+            errno: 5,
+            transient: false,
+        }));
+        smol::block_on(core.write(0, 8192, &wbuf)).unwrap();
+        assert_eq!(Rc::strong_count(&sp3_dev_tok), 1);
+        assert_eq!(Rc::strong_count(&sp3_i_tok), 1);
+        assert_eq!(core.parity[1].health(), DiskHealth::Failed);
+    }
+
+    #[test]
+    fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_granule() {
+        // P2-C1 regression test:
+        // Pool has persisted io_align = 4096, 64 KiB granules, 64 KiB regions.
+        // - Data(0): 512 B logical sector, ragged length = 64 KiB + 512 B (NOT 4 KiB aligned!)
+        // - Data(1): 4096 B (4Kn), length = 64 KiB + 4096 B
+        // - Parity(0): 512 B logical sector, length = 64 KiB + 4096 B (aligned parity_cover)
+        //
+        // Step 1: Populate full healthy array, writing into the tail granule on both disks.
+        let granule = 65536u64;
+        let region = 65536u64;
+        let d0_len = granule + 512;
+        let d1_len = granule + 4096;
+        let p0_len = granule + 4096;
+        let layout = ArrayLayout::new(granule, region, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, 2);
+        let ilen = params.device_len_required() as usize;
+
+        let d0 = MemDev::with_align(d0_len as usize, 512);
+        let d1 = MemDev::with_align(d1_len as usize, 4096);
+        let p0 = MemDev::with_align(p0_len as usize, 512);
+        let i0 = MemDev::with_align(ilen, 512);
+        let log0 = smol::block_on(IntentLog::create(i0.clone(), params.clone())).unwrap();
+
+        let core0 = ArrayCore::new(
+            layout,
+            4096,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0.clone(),
+                },
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0.clone(),
+                intent: log0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(core0.parity_cover(), granule + 4096);
+
+        let mut tail_d0 = AlignedBuf::new(512);
+        tail_d0.as_mut_slice().fill(0xAB);
+        let mut tail_d1 = AlignedBuf::new(4096);
+        tail_d1.as_mut_slice().fill(0xCD);
+        smol::block_on(core0.write(0, granule, &tail_d0)).unwrap();
+        smol::block_on(core0.write(1, granule, &tail_d1)).unwrap();
+        smol::block_on(core0.settle()).unwrap();
+
+        // Step 2: Degraded boot where ONLY 512 B disks (d0 and p0) are present;
+        // d1 (4Kn) is Absent. Even though every present disk has io_align=512,
+        // persisted io_align=4096 keeps parity_cover = 64 KiB + 4096 B!
+        let reopened_log = smol::block_on(IntentLog::open(i0)).unwrap();
+        let deg = ArrayCore::new(
+            layout,
+            4096,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0.clone(),
+                },
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(1).unwrap(),
+                    len_bytes: d1_len,
+                    io_align: 4096,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0.clone(),
+                intent: reopened_log,
+            }],
+        )
+        .unwrap();
+        assert_eq!(deg.io_align(), 4096);
+        assert_eq!(deg.parity_cover(), granule + 4096);
+
+        // Step 3: Replace absent d1 with a 4Kn spare -> tail granule rebuild writes
+        // 4096 bytes cleanly and restores exact 0xCD payload without InvalidRange!
+        let d1_spare = MemDev::with_align(d1_len as usize, 4096);
+        deg.replace_disk(DiskRef::Data(1), d1_spare, None).unwrap();
+        let rb_d1 = smol::block_on(deg.rebuild_step(16)).unwrap();
+        assert!(rb_d1.progress.done);
+        assert_eq!(deg.data[1].health(), DiskHealth::Healthy);
+
+        let mut read_d1_tail = AlignedBuf::new(4096);
+        smol::block_on(deg.read(1, granule, &mut read_d1_tail)).unwrap();
+        assert_eq!(read_d1_tail.as_slice(), &[0xCD; 4096]);
+
+        // Step 4: Now fail 512 B p0 and replace it with a 4Kn parity spare!
+        // Because parity_cover remained 64 KiB + 4096 B (never shrunk to +512 B),
+        // parity rebuild writes the full 4096 B tail granule cleanly to the 4Kn spare.
+        deg.fail_disk(DiskRef::Parity(0));
+        let p0_4k_spare = MemDev::with_align(p0_len as usize, 4096);
+        let i0_4k = MemDev::with_align(ilen, 4096);
+        let p0_log = smol::block_on(IntentLog::create(i0_4k, params.clone())).unwrap();
+        deg.replace_disk(DiskRef::Parity(0), p0_4k_spare, Some(p0_log))
+            .unwrap();
+        let rb_p0 = smol::block_on(deg.rebuild_step(16)).unwrap();
+        assert!(rb_p0.progress.done);
+        assert_eq!(deg.parity[0].health(), DiskHealth::Healthy);
+
+        let ver = smol::block_on(deg.verify_step(16)).unwrap();
+        assert!(ver.progress.done);
+        assert_eq!(ver.mismatched_granules, 0);
+
+        // Step 5: A 512 B-only array (io_align = 512) cleanly rejects a 4Kn spare
+        // at replace_disk time rather than failing mid-rebuild on the tail granule.
+        let i_512 = MemDev::with_align(ilen, 512);
+        let log_512 = smol::block_on(IntentLog::create(i_512, params)).unwrap();
+        let array_512 = ArrayCore::new(
+            ArrayLayout::new(granule, region, 1, 1).unwrap(),
+            512,
+            vec![DataMemberInit::Healthy {
+                slot: DataSlot::new(0).unwrap(),
+                dev: d0,
+            }],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0,
+                intent: log_512,
+            }],
+        )
+        .unwrap();
+        assert_eq!(array_512.parity_cover(), d0_len);
+        array_512.fail_disk(DiskRef::Data(0));
+        let err = array_512
+            .replace_disk(
+                DiskRef::Data(0),
+                MemDev::with_align((granule + 4096) as usize, 4096),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ArrayError::Geometry(_)));
     }
 }

@@ -33,7 +33,7 @@
 
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::array::{ArrayCore, DiskHealth, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
@@ -45,7 +45,7 @@ use ferraid_core::meta::{
     MemberRole, MemberRoleSpec, MemberState, MetaError, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{data_inits, drive, max_io_align, open_sim_core};
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -414,7 +414,7 @@ impl GptRig {
         let logs: Vec<IntentLog<SimDev>> = (0..self.parity_metas.len())
             .map(|j| self.open_intent(ex, j))
             .collect();
-        ArrayCore::new(
+        open_sim_core(
             self.layout(),
             self.data_devs.clone(),
             self.parity_payloads.clone(),
@@ -543,17 +543,16 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     );
     drop(m_rc);
 
-    // Step 3: Land fresh guest writes while p0 is absent (inert stand-in in parity slot 0).
+    // Step 3: Land fresh guest writes while p0 is absent (no stand-in dev handle).
     {
-        let standin_p0 =
-            SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin-p0"));
-        let deg_core = ArrayCore::new_with_optional_intents(
-            rig.layout(),
-            rig.data_devs.clone(),
-            vec![standin_p0],
-            vec![None],
-        )
-        .unwrap();
+        let d_inits = data_inits(rig.data_devs.clone());
+        let p_inits = vec![ParityMemberInit::Failed {
+            kind: ParityKind::P,
+            len_bytes: rig.parity_len,
+            io_align: 4096,
+        }];
+        let io_align = max_io_align(&d_inits, &p_inits);
+        let deg_core = ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap();
         assert_eq!(
             deg_core
                 .health()
@@ -645,15 +644,16 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
             .matches_expected(&expected_epoch_1)
     );
 
-    let standin_before_reattach =
-        SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "standin-reattach"));
-    let rebuild_core = ArrayCore::new_with_optional_intents(
-        rig.layout(),
-        rig.data_devs.clone(),
-        vec![standin_before_reattach],
-        vec![None],
-    )
-    .unwrap();
+    let rebuild_core = {
+        let d_inits = data_inits(rig.data_devs.clone());
+        let p_inits = vec![ParityMemberInit::Failed {
+            kind: ParityKind::P,
+            len_bytes: rig.parity_len,
+            io_align: 4096,
+        }];
+        let io_align = max_io_align(&d_inits, &p_inits);
+        ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap()
+    };
     rebuild_core
         .replace_disk(
             DiskRef::Parity(0),
@@ -763,15 +763,14 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         assert_eq!(p0_cfg.state, MemberState::Ok);
         assert_eq!(p0_cfg.parity_epoch(), 0);
 
-        let standin_p0 = SimDev::with_atomic_unit(rig.parity_len, 4096, substream(seed, "ro-st"));
-        let ro_core = ArrayCore::new_with_optional_intents(
-            rig.layout(),
-            rig.data_devs.clone(),
-            vec![standin_p0],
-            vec![None],
-        )
-        .unwrap();
-        ro_core.mark_absent(DiskRef::Parity(0));
+        let d_inits = data_inits(rig.data_devs.clone());
+        let p_inits = vec![ParityMemberInit::Absent {
+            kind: ParityKind::P,
+            len_bytes: rig.parity_len,
+            io_align: 4096,
+        }];
+        let io_align = max_io_align(&d_inits, &p_inits);
+        let ro_core = ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap();
         assert_eq!(
             ro_core
                 .health()
@@ -815,7 +814,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         "epoch-0 clean IntentLog must be accepted after --read-only degraded boot"
     );
 
-    let core = ArrayCore::new(
+    let core = open_sim_core(
         rig.layout(),
         rig.data_devs.clone(),
         rig.parity_payloads.clone(),
@@ -985,7 +984,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             recreated_logs.push(log1);
         }
 
-        let core = ArrayCore::new(
+        let core = open_sim_core(
             rig.layout(),
             rig.data_devs.clone(),
             rig.parity_payloads.clone(),
@@ -1162,24 +1161,26 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
     // Phase 4: Land fresh distinct guest writes while `absent_indices` are detached.
     {
-        let mut pdevs = Vec::with_capacity(n_parity);
-        let mut logs: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity);
+        let d_inits = data_inits(rig.data_devs.clone());
+        let mut p_inits = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
+            let kind = ParityKind::try_from(j as u8).unwrap();
             if absent_indices.contains(&j) {
-                pdevs.push(SimDev::with_atomic_unit(
-                    rig.parity_len,
-                    4096,
-                    substream(seed, &format!("standin-p{j}")),
-                ));
-                logs.push(None);
+                p_inits.push(ParityMemberInit::Failed {
+                    kind,
+                    len_bytes: rig.parity_len,
+                    io_align: 4096,
+                });
             } else {
-                pdevs.push(rig.parity_payloads[j].clone());
-                logs.push(Some(rig.open_intent(&mut ex, j)));
+                p_inits.push(ParityMemberInit::Healthy {
+                    kind,
+                    dev: rig.parity_payloads[j].clone(),
+                    intent: rig.open_intent(&mut ex, j),
+                });
             }
         }
-        let deg_core =
-            ArrayCore::new_with_optional_intents(rig.layout(), rig.data_devs.clone(), pdevs, logs)
-                .unwrap();
+        let io_align = max_io_align(&d_inits, &p_inits);
+        let deg_core = ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap();
 
         let absent_ops: usize = rng.random_range(1..=6);
         for _ in 0..absent_ops {
@@ -1245,24 +1246,26 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     }
 
     // Phase 6: Rebuild every fenced parity member at parity_epoch == 1 and verify oracle + degraded read.
-    let mut pdevs = Vec::with_capacity(n_parity);
-    let mut logs: Vec<Option<IntentLog<SimDev>>> = Vec::with_capacity(n_parity);
+    let d_inits = data_inits(rig.data_devs.clone());
+    let mut p_inits = Vec::with_capacity(n_parity);
     for j in 0..n_parity {
+        let kind = ParityKind::try_from(j as u8).unwrap();
         if absent_indices.contains(&j) {
-            pdevs.push(SimDev::with_atomic_unit(
-                rig.parity_len,
-                4096,
-                substream(seed, &format!("rebuild-st-{j}")),
-            ));
-            logs.push(None);
+            p_inits.push(ParityMemberInit::Failed {
+                kind,
+                len_bytes: rig.parity_len,
+                io_align: 4096,
+            });
         } else {
-            pdevs.push(rig.parity_payloads[j].clone());
-            logs.push(Some(rig.open_intent(&mut ex, j)));
+            p_inits.push(ParityMemberInit::Healthy {
+                kind,
+                dev: rig.parity_payloads[j].clone(),
+                intent: rig.open_intent(&mut ex, j),
+            });
         }
     }
-    let core =
-        ArrayCore::new_with_optional_intents(rig.layout(), rig.data_devs.clone(), pdevs, logs)
-            .unwrap();
+    let io_align = max_io_align(&d_inits, &p_inits);
+    let core = ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap();
 
     for &j in &absent_indices {
         let new_log = rig.create_all_dirty_intent(&mut ex, j, 1);

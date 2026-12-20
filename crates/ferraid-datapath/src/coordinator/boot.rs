@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{
-    ArrayCore, DiskHealth, DiskSlot, ExternalIntentErrorPolicy, IntentLocation,
+    ArrayCore, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
+    ParityMemberInit,
 };
-use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
 use ferraid_core::config_store::{ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
@@ -402,59 +402,39 @@ pub(super) fn assemble_core(
     // `ferraid-obs` across threads).
     let mut dev_telemetry: BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>> = BTreeMap::new();
 
-    // Data members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Data),
-    // or DiskSlot::Absent when absent on boot.
-    let mut data: Vec<DiskSlot<Dev>> = Vec::with_capacity(assembly.data.len());
+    // Data members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Data).
+    let mut data_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.data.len());
     for (i, md) in assembly.data.iter().enumerate() {
         let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
         dev_telemetry.insert(DiskRef::Data(i as u32), Arc::clone(&telem));
-        let slot = match md.dev {
-            Some(ref dev) => DiskSlot::Present(MeteredUringDev::with_telemetry(
-                dev.clone(),
-                telem,
-                IoClass::Data,
-            )),
-            None => DiskSlot::Absent {
-                len_bytes: md.payload_len,
-            },
-        };
-        data.push(slot);
+        let dev = md
+            .dev
+            .as_ref()
+            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Data));
+        data_devs.push(dev);
     }
     let vdev_sizes: Vec<u64> = assembly.data.iter().map(|md| md.payload_len).collect();
 
-    // Parity members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Parity),
-    // or DiskSlot::Absent when absent on boot.
-    let mut parity: Vec<DiskSlot<Dev>> = Vec::with_capacity(assembly.parity.len());
+    // Parity members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Parity).
+    let mut parity_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.parity.len());
     let mut parity_telems: Vec<Arc<AtomicDiskTelemetry>> =
         Vec::with_capacity(assembly.parity.len());
     for (j, md) in assembly.parity.iter().enumerate() {
         let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
         dev_telemetry.insert(DiskRef::Parity(j as u32), Arc::clone(&telem));
         parity_telems.push(Arc::clone(&telem));
-        let slot = match md.dev {
-            Some(ref dev) => DiskSlot::Present(MeteredUringDev::with_telemetry(
-                dev.clone(),
-                telem,
-                IoClass::Parity,
-            )),
-            None => DiskSlot::Absent {
-                len_bytes: md.payload_len,
-            },
-        };
-        parity.push(slot);
+        let dev = md
+            .dev
+            .as_ref()
+            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Parity));
+        parity_devs.push(dev);
     }
 
-    let io_align = data
-        .iter()
-        .chain(parity.iter())
-        .filter_map(|slot| match slot {
-            DiskSlot::Present(d) => Some(d.io_align() as u64),
-            DiskSlot::Absent { .. } => None,
-        })
-        .max()
-        .unwrap_or(BLOCK_ALIGN as u64)
-        .max(2);
-    let parity_cover = layout.required_parity_len_aligned(vdev_sizes.iter().copied(), io_align);
+    // Derive parity coverage from the persisted `ArrayMeta.io_align` so a
+    // degraded 512 B boot can never shrink coverage below a 4 KiB member's tail.
+    let io_align = meta.io_align;
+    let parity_cover =
+        layout.required_parity_len_aligned(vdev_sizes.iter().copied(), u64::from(io_align));
 
     let array_guid_hex = array_guid.to_hex();
     let intent_log_dir = assembly.intent_log_dir.clone();
@@ -658,26 +638,63 @@ pub(super) fn assemble_core(
     })??;
 
     let intent_missing: Vec<bool> = intents.iter().map(Option::is_none).collect();
-    let data_slots: Vec<DataSlot> = assembly
-        .data
-        .iter()
-        .map(|md| {
-            DataSlot::new(md.member.slot())
-                .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let parity_kinds: Vec<ParityKind> = assembly
-        .parity
-        .iter()
-        .map(|md| {
-            ParityKind::try_from(md.member.slot()).map_err(|e| {
-                anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot())
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let core: Rc<Core> =
-        ArrayCore::new_with_member_slots(layout, data, parity, intents, &data_slots, &parity_kinds)
-            .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
+    let mut data_inits: Vec<DataMemberInit<Dev>> = Vec::with_capacity(assembly.data.len());
+    for (md, dev) in assembly.data.iter().zip(data_devs) {
+        let slot = DataSlot::new(md.member.slot())
+            .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot()))?;
+        let init = match dev {
+            None => DataMemberInit::Absent {
+                slot,
+                len_bytes: md.payload_len,
+                io_align,
+            },
+            Some(_) if md.member.state == MemberState::Failed && opts.read_only => {
+                DataMemberInit::Failed {
+                    slot,
+                    len_bytes: md.payload_len,
+                    io_align,
+                }
+            }
+            Some(dev) if md.member.state == MemberState::Failed => {
+                DataMemberInit::FailedForRecovery { slot, dev }
+            }
+            Some(dev) => DataMemberInit::Healthy { slot, dev },
+        };
+        data_inits.push(init);
+    }
+
+    let mut parity_inits: Vec<ParityMemberInit<Dev>> = Vec::with_capacity(assembly.parity.len());
+    for ((md, dev), intent) in assembly.parity.iter().zip(parity_devs).zip(intents) {
+        let kind = ParityKind::try_from(md.member.slot())
+            .map_err(|e| anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot()))?;
+        let is_absent = md.dev.is_none();
+        let init = if is_absent && md.member.state == MemberState::Ok && opts.read_only {
+            ParityMemberInit::Absent {
+                kind,
+                len_bytes: md.payload_len,
+                io_align,
+            }
+        } else if md.member.state == MemberState::Failed || is_absent {
+            ParityMemberInit::Failed {
+                kind,
+                len_bytes: md.payload_len,
+                io_align,
+            }
+        } else {
+            match (dev, intent) {
+                (Some(dev), Some(intent)) => ParityMemberInit::Healthy { kind, dev, intent },
+                _ => ParityMemberInit::Failed {
+                    kind,
+                    len_bytes: md.payload_len,
+                    io_align,
+                },
+            }
+        };
+        parity_inits.push(init);
+    }
+
+    let core: Rc<Core> = ArrayCore::new(layout, io_align, data_inits, parity_inits)
+        .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
 
     for (j, loc) in locations.into_iter().enumerate() {
         if let Some(loc) = loc {
@@ -703,15 +720,13 @@ pub(super) fn assemble_core(
         })
         .collect();
 
-    for (i, md) in assembly.data.iter().enumerate() {
-        let dref = DiskRef::Data(i as u32);
+    for md in &assembly.data {
         if md.dev.is_none() {
             log::warn!(
                 "data member {} is absent — reads reconstruct via parity; \
                  `replace` it to restore redundancy",
                 md.member.label()
             );
-            core.mark_absent(dref);
             if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::AbsentOnBoot);
             }
@@ -721,26 +736,18 @@ pub(super) fn assemble_core(
                  `replace`/`reattach` it to restore redundancy",
                 md.member.label()
             );
-            if opts.read_only {
-                core.fail_disk(dref);
-            } else {
-                core.fail_disk_for_recovery(dref);
-            }
             if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::ConfigFailed);
             }
         }
     }
     for (j, md) in assembly.parity.iter().enumerate() {
-        let dref = DiskRef::Parity(j as u32);
         let is_absent = md.dev.is_none();
         if is_absent && md.member.state == MemberState::Ok && opts.read_only {
-            core.mark_absent(dref);
             if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::AbsentOnBoot);
             }
         } else if md.member.state == MemberState::Failed || is_absent || intent_missing[j] {
-            core.fail_disk(dref);
             let reason = if is_absent {
                 FailureReason::AbsentOnBoot
             } else {

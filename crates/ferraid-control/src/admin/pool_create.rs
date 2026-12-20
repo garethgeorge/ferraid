@@ -27,8 +27,8 @@ use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
-    MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_IO_ALIGN, MIN_IO_ALIGN,
+    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
@@ -220,13 +220,25 @@ pub fn format_pool_with_options(
     }
 
     let max_logical_bs = pf_reports.iter().map(|r| r.logical_bs).max().unwrap_or(512);
-    let effective_io_align = if opts.io_align == 0 {
+    let effective_io_align_u64 = if opts.io_align == 0 {
         BLOCK_ALIGN as u64
     } else {
         opts.io_align
     }
-    .max(max_logical_bs)
-    .max(2);
+    .max(max_logical_bs);
+    let effective_io_align = u32::try_from(effective_io_align_u64)
+        .ok()
+        .filter(|&a| {
+            a.is_power_of_two()
+                && (MIN_IO_ALIGN..=MAX_IO_ALIGN).contains(&a)
+                && u64::from(a) <= granule_size
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "effective io_align ({effective_io_align_u64}) must be a power of two in \
+                 {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= granule_size ({granule_size})"
+            )
+        })?;
 
     // ---- 2. Lock and plan every member before writing any byte ----
     let mut planned: Vec<(MemberRole, usize, PathBuf, PlannedMember)> =
@@ -288,7 +300,7 @@ pub fn format_pool_with_options(
             .iter()
             .filter(|(r, _, _, _)| *r == MemberRole::Data)
             .map(|(_, _, _, pm)| pm.usable_bytes()),
-        effective_io_align,
+        u64::from(effective_io_align),
     );
 
     for (role, idx, path, pm) in &planned {
@@ -410,7 +422,7 @@ pub fn format_pool_with_options(
         array_name: pool_name,
         granule_size,
         region_size,
-        io_align: DEFAULT_IO_ALIGN,
+        io_align: effective_io_align,
         expected_host_replicas: 0,
         members,
         lineage: Vec::new(),

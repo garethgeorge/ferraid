@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
+use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaId};
@@ -38,8 +38,8 @@ use ferraid_core::meta::{
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, parity_dev_len, pcover,
-    verify_all,
+    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, max_io_align,
+    open_sim_core, parity_dev_len, parity_inits, pcover, verify_all,
 };
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream, yield_now};
 use rand::Rng;
@@ -387,8 +387,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             intents.push(log);
         }
         let layout = ArrayLayout::new(GRANULE, REGION, N_DATA as u32, N_PARITY).unwrap();
-        ArrayCore::new(layout, data.to_vec(), parity.to_vec(), intents)
-            .expect("wide ArrayCore::new")
+        open_sim_core(layout, data.to_vec(), parity.to_vec(), intents).expect("wide ArrayCore::new")
     };
 
     let core = build_core(&mut ex, &data_devs, &parity_devs, &intent_devs, true);
@@ -709,7 +708,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let layout = ArrayLayout::new(GRANULE, REGION, 3, 1).unwrap();
         let data_devs = vec![d0, d1, d2];
         let parity_devs = vec![p0];
-        let core = ArrayCore::new(
+        let core = open_sim_core(
             layout,
             data_devs.clone(),
             parity_devs.clone(),
@@ -818,7 +817,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let layout = ArrayLayout::new(GRANULE, REGION, 3, 2).unwrap();
         let mut data_devs = vec![d0, d1, d2];
         let parity_devs = vec![p0, p1];
-        let core = ArrayCore::new(layout, data_devs.clone(), parity_devs.clone(), intents)
+        let core = open_sim_core(layout, data_devs.clone(), parity_devs.clone(), intents)
             .expect("subcase B build");
 
         // Even the 512e data disks MUST advertise 4096 because Parity(1) is 4Kn!
@@ -1181,7 +1180,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .map(|(d, &ulen)| d.slice(0, ulen).unwrap())
             .collect();
         let parity_wins: Vec<SimDev> = raw_parity.iter().map(|p| p.slice(0, pc).unwrap()).collect();
-        let core = ArrayCore::new(layout, data_wins, parity_wins, intents).expect("coord core");
+        let core = open_sim_core(layout, data_wins, parity_wins, intents).expect("coord core");
 
         // Shared mutable state across concurrent tasks on our single-threaded SimExecutor.
         let shadow: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(
@@ -1669,7 +1668,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 .expect("reopen intent post-crash");
                 reopened_intents.push(log);
             }
-            let reopened_core = ArrayCore::new(
+            let reopened_core = open_sim_core(
                 layout,
                 ld.iter()
                     .zip(&data_usable_lens)
@@ -1751,9 +1750,9 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
             // 2. Reopen ArrayCore using adopted config + device availability: any member
             //    that is dead, Failed in config, or was mid-rebuild (not yet committed Healthy)
-            //    starts as `Absent` (with inert stand-in / None intent for parity).
+            //    starts as `Absent` (no stand-in device handles).
             let mut absent_refs: Vec<DiskRef> = Vec::new();
-            let mut d_wins: Vec<SimDev> = Vec::with_capacity(n_data);
+            let mut d_inits: Vec<DataMemberInit<SimDev>> = Vec::with_capacity(n_data);
             for i in 0..n_data {
                 let dref = DiskRef::Data(i as u32);
                 let was_ok = pre_health
@@ -1762,20 +1761,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let cfg_ok = adopted
                     .members_with_refs()
                     .any(|(m, r)| r == dref && m.state == MemberState::Ok);
+                let slot = DataSlot::new(i as u8).unwrap();
                 if ld[i].is_dead() || !was_ok || !cfg_ok {
                     absent_refs.push(dref);
-                    d_wins.push(SimDev::new(
-                        data_usable_lens[i],
-                        substream(seed, &format!("standin-d{i}")),
-                    ));
+                    d_inits.push(DataMemberInit::Absent {
+                        slot,
+                        len_bytes: data_usable_lens[i],
+                        io_align: ld[i].io_align(),
+                    });
                 } else {
-                    d_wins.push(ld[i].slice(0, data_usable_lens[i]).unwrap());
+                    d_inits.push(DataMemberInit::Healthy {
+                        slot,
+                        dev: ld[i].slice(0, data_usable_lens[i]).unwrap(),
+                    });
                 }
             }
 
-            let mut p_wins: Vec<SimDev> = Vec::with_capacity(N_PARITY as usize);
-            let mut p_intents: Vec<Option<IntentLog<SimDev>>> =
-                Vec::with_capacity(N_PARITY as usize);
+            let mut p_inits: Vec<ParityMemberInit<SimDev>> = Vec::with_capacity(N_PARITY as usize);
             for j in 0..N_PARITY as usize {
                 let dref = DiskRef::Parity(j as u32);
                 let was_ok = pre_health
@@ -1784,10 +1786,14 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let cfg_ok = adopted
                     .members_with_refs()
                     .any(|(m, r)| r == dref && m.state == MemberState::Ok);
+                let kind = ParityKind::try_from(j as u8).unwrap();
                 if lp[j].is_dead() || !was_ok || !cfg_ok {
                     absent_refs.push(dref);
-                    p_wins.push(SimDev::new(pc, substream(seed, &format!("standin-p{j}"))));
-                    p_intents.push(None);
+                    p_inits.push(ParityMemberInit::Absent {
+                        kind,
+                        len_bytes: pc,
+                        io_align: lp[j].io_align(),
+                    });
                 } else {
                     let idev_cl = li[j].clone();
                     let rc = pc.div_ceil(REGION);
@@ -1807,17 +1813,17 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         }
                     })
                     .expect("reopen healthy parity intent");
-                    p_wins.push(lp[j].slice(0, pc).unwrap());
-                    p_intents.push(Some(log));
+                    p_inits.push(ParityMemberInit::Healthy {
+                        kind,
+                        dev: lp[j].slice(0, pc).unwrap(),
+                        intent: log,
+                    });
                 }
             }
 
-            let reopened_core =
-                ArrayCore::new_with_optional_intents(layout, d_wins, p_wins, p_intents)
-                    .expect("reopen mid-lifecycle core");
-            for &dref in &absent_refs {
-                reopened_core.mark_absent(dref);
-            }
+            let io_align = max_io_align(&d_inits, &p_inits);
+            let reopened_core = ArrayCore::new(layout, io_align, d_inits, p_inits)
+                .expect("reopen mid-lifecycle core");
 
             // Crash recovery must complete cleanly without panicking!
             let rec = {
@@ -1960,16 +1966,21 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
         "region 1 must be dirty on Parity(0) after power cut"
     );
 
-    let standin0 = SimDev::new(4096, substream(SEED, "standin0"));
     let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
-    let reopened = ArrayCore::new(
-        layout,
-        vec![standin0, data_devs[1].clone()],
-        vec![parity_devs[0].clone()],
-        vec![reopened_intent],
-    )
-    .unwrap();
-    reopened.mark_absent(DiskRef::Data(0));
+    let d_inits = vec![
+        DataMemberInit::Absent {
+            slot: DataSlot::new(0).unwrap(),
+            len_bytes: 4096,
+            io_align: data_devs[0].io_align(),
+        },
+        DataMemberInit::Healthy {
+            slot: DataSlot::new(1).unwrap(),
+            dev: data_devs[1].clone(),
+        },
+    ];
+    let p_inits = parity_inits(vec![parity_devs[0].clone()], vec![reopened_intent]);
+    let io_align = max_io_align(&d_inits, &p_inits);
+    let reopened = ArrayCore::new(layout, io_align, d_inits, p_inits).unwrap();
 
     // Run crash recovery!
     let rec = {

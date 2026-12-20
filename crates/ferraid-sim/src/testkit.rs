@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
-use ferraid_core::array::ArrayCore;
+use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
@@ -209,7 +209,7 @@ impl SimRig {
             intents.push(log);
         }
 
-        let core = ArrayCore::new(layout, data.clone(), parity.clone(), intents)
+        let core = open_sim_core(layout, data.clone(), parity.clone(), intents)
             .map_err(|e| format!("assemble: {e}"))?;
 
         Ok(SimRig {
@@ -219,6 +219,56 @@ impl SimRig {
             intents: intent_devs,
         })
     }
+}
+
+/// Wrap healthy data [`SimDev`]s as [`DataMemberInit::Healthy`] with contiguous slots.
+pub fn data_inits(devs: Vec<SimDev>) -> Vec<DataMemberInit<SimDev>> {
+    devs.into_iter()
+        .enumerate()
+        .map(|(i, dev)| DataMemberInit::Healthy {
+            slot: DataSlot::new(i as u8).expect("valid data slot"),
+            dev,
+        })
+        .collect()
+}
+
+/// Wrap healthy parity [`SimDev`]s + [`IntentLog`]s as [`ParityMemberInit::Healthy`].
+pub fn parity_inits(
+    devs: Vec<SimDev>,
+    intents: Vec<IntentLog<SimDev>>,
+) -> Vec<ParityMemberInit<SimDev>> {
+    devs.into_iter()
+        .zip(intents)
+        .enumerate()
+        .map(|(j, (dev, intent))| ParityMemberInit::Healthy {
+            kind: ParityKind::try_from(j as u8).expect("valid parity kind"),
+            dev,
+            intent,
+        })
+        .collect()
+}
+
+/// Maximum `io_align` across all init members (minimum `512`).
+pub fn max_io_align(data: &[DataMemberInit<SimDev>], parity: &[ParityMemberInit<SimDev>]) -> u32 {
+    data.iter()
+        .map(DataMemberInit::io_align)
+        .chain(parity.iter().map(ParityMemberInit::io_align))
+        .max()
+        .unwrap_or(512)
+}
+
+/// Assemble a healthy [`ArrayCore<SimDev>`] with `io_align` inferred as the
+/// max member alignment (so both 512B-only tail tests and 4Kn/mixed tests match).
+pub fn open_sim_core(
+    layout: ArrayLayout,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+    intents: Vec<IntentLog<SimDev>>,
+) -> Result<Rc<ArrayCore<SimDev>>, ArrayError> {
+    let d_inits = data_inits(data);
+    let p_inits = parity_inits(parity, intents);
+    let io_align = max_io_align(&d_inits, &p_inits);
+    ArrayCore::new(layout, io_align, d_inits, p_inits)
 }
 
 /// Power-cut every device (data, parity, and standalone intent logs).
