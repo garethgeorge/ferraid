@@ -927,11 +927,10 @@ fn resolve_resume_plan(
         }
     };
 
-    if let Some(cand) = resume_candidates.iter().find(|c| {
-        (!rstate.new_meta_part_uuid.is_zero()
-            && c.meta_part_uuid == Some(rstate.new_meta_part_uuid))
-            || c.part_uuid == Some(rstate.new_part_uuid)
-    }) {
+    if let Some(cand) = resume_candidates
+        .iter()
+        .find(|c| c.part_uuid == Some(rstate.new_part_uuid))
+    {
         let expected_payload_uuid = PartUuid::try_from(rstate.new_part_uuid)
             .map_err(|e| anyhow::anyhow!("rebuild.state has invalid new_part_uuid: {e}"))?;
         let expected_meta_uuid = PartUuid::try_new(rstate.new_meta_part_uuid);

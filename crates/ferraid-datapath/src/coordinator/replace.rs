@@ -39,15 +39,12 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
 use super::{CoordState, Dev};
-use crate::disk::device::{
-    DEFAULT_PARTUUID_DIR, ExclusiveBacking, ReadWrite, device_key_for,
-    lookup_kernel_partition_table_by_path, open_exclusive_backing, resolve_parent_dev_num,
-};
+use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::remove_file_synced;
-use crate::disk::gpt::{
-    FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
-};
 use crate::disk::host_config::pool_intent_path;
+use crate::disk::intent_resolve::{
+    SpareIntentResolution, resolve_on_held_spare_or_partuuid, verify_intent_header_owner,
+};
 use crate::disk::member_format::{
     PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, format_parity_intent,
     intent_params_with_epoch, open_parity_intent, placement_tail_policy, prepare_spare_disk,
@@ -280,6 +277,10 @@ impl ReplaceJob {
                 .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
             let spare_lbs = u64::from(dev.io_align()).max(512);
             let spare_len = dev.len_bytes();
+            let array_guid = self.state.boot.array_guid;
+            let spare_part_typed = PartUuid::try_from(spare_part_uuid)
+                .map_err(|e| format!("invalid spare part_uuid {spare_part_uuid}: {e}"))?;
+            let member_label = self.disk.clone();
             enum FoundPart {
                 SameSpareSlice {
                     off: u64,
@@ -293,60 +294,48 @@ impl ReplaceJob {
             let probe = self
                 .state
                 .run_offload(move || -> Result<Option<FoundPart>, String> {
-                    let spare_md = spare_file.metadata().ok();
-                    let spare_id = spare_md.as_ref().and_then(device_key_for);
-                    let spare_is_block = spare_id.is_some_and(|(_, _, is_blk)| is_blk);
-                    if let Some(tbl) =
-                        try_read_gpt_any_lbs(&spare_file, spare_len, spare_lbs, spare_is_block)
-                        && let Some(part) = tbl.partitions.iter().find(|p| {
-                            p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
-                                && p.part_uuid_guid() == desired_uuid
-                        })
-                    {
-                        let off = part.start_bytes(tbl.logical_bs);
-                        let len = part.len_bytes(tbl.logical_bs);
-                        if off.checked_add(len).is_some_and(|e| e <= spare_len) {
-                            return Ok(Some(FoundPart::SameSpareSlice { off, len }));
+                    let resolved = resolve_on_held_spare_or_partuuid(
+                        &member_label,
+                        desired_uuid,
+                        &spare_file,
+                        spare_len,
+                        spare_lbs,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    match resolved {
+                        Some(SpareIntentResolution::SameSpareSlice { off, len }) => {
+                            verify_intent_header_owner(
+                                &spare_file,
+                                spare_lbs,
+                                off,
+                                len,
+                                array_guid,
+                                spare_part_typed,
+                                &member_label,
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            Ok(Some(FoundPart::SameSpareSlice { off, len }))
                         }
-                    }
-                    let link = PathBuf::from(DEFAULT_PARTUUID_DIR).join(desired_uuid.to_string());
-                    if let Ok(canon) = std::fs::canonicalize(&link)
-                        && let Ok(md) = std::fs::metadata(&canon)
-                        && let Some((key, dev_num, is_block)) = device_key_for(&md)
-                    {
-                        let spare_key = spare_id.map(|x| x.0);
-                        let spare_dev = spare_id.map(|x| x.1);
-                        let spare_parent = spare_dev.and_then(|d| resolve_parent_dev_num(d.0, d.1));
-                        let parent = if is_block {
-                            resolve_parent_dev_num(dev_num.0, dev_num.1)
-                        } else {
-                            None
-                        };
-                        if is_block
-                            && let Some(id) = lookup_kernel_partition_table_by_path(&canon)
-                            && !id
-                                .gpt_type_guid
-                                .eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID)
-                        {
-                            return Err(format!(
-                                "dedicated intent partition {} has wrong type {}",
-                                canon.display(),
-                                id.gpt_type_guid
-                            ));
+                        Some(SpareIntentResolution::ExternalPath(target)) => {
+                            let backing = open_exclusive_backing::<ReadWrite>(&target.path)
+                                .map_err(|e| format!("open {}: {e:#}", target.path.display()))?;
+                            verify_intent_header_owner(
+                                backing.as_file(),
+                                u64::from(backing.logical_bs()),
+                                0,
+                                backing.len_bytes(),
+                                array_guid,
+                                spare_part_typed,
+                                &member_label,
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            Ok(Some(FoundPart::ExternalDev {
+                                backing,
+                                loc: target.location,
+                            }))
                         }
-                        let same_disk = spare_key == Some(key)
-                            || (spare_parent.is_some() && spare_parent == parent)
-                            || (spare_dev.is_some() && parent == spare_dev);
-                        let loc = if same_disk {
-                            IntentLocation::OnDisk
-                        } else {
-                            IntentLocation::External
-                        };
-                        let backing = open_exclusive_backing::<ReadWrite>(&canon)
-                            .map_err(|e| format!("open {}: {e:#}", canon.display()))?;
-                        return Ok(Some(FoundPart::ExternalDev { backing, loc }));
+                        None => Ok(None),
                     }
-                    Ok(None)
                 })
                 .await
                 .map_err(|e| format!("offload dedicated intent probe failed: {e}"))??;
