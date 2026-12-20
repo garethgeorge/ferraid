@@ -789,7 +789,16 @@ impl ReplaceJob {
                 let new_meta_part_uuid = prepared.new_meta_part_uuid;
                 let new_intent_part_uuid = prepared.new_intent_part_uuid;
                 let add_res = if let Some(ref p2_dev) = prepared.fanout_meta {
-                    state.config.add_replica(new_part_uuid, p2_dev.clone())
+                    match PartUuid::try_from(new_meta_part_uuid) {
+                        Ok(meta_pu) => {
+                            state
+                                .config
+                                .add_replica(new_part_uuid, meta_pu, p2_dev.clone())
+                        }
+                        Err(e) => Err(format!(
+                            "invalid replacement meta_part_uuid {new_meta_part_uuid}: {e}"
+                        )),
+                    }
                 } else {
                     Ok(())
                 };

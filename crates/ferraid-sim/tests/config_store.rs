@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaOrigin,
-    canonical_meta_hash, read_best, read_both_slots, write_slot,
+    CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId, canonical_meta_hash,
+    read_best, read_both_slots, write_slot,
 };
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
@@ -93,11 +93,22 @@ fn make_disks(master: u64, n: usize) -> Vec<SimDev> {
 }
 
 /// Tagged disk replica set over clones of `devs` (SimDev clones share state, so
-/// originals stay usable for inspection and crashes).
-fn mirror_set(devs: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+/// originals stay usable for inspection and crashes). Uses `meta_with_members`'s
+/// exact `meta_part_uuid` (`part_uuid(offset + i + 0x41)`) for each disk.
+fn mirror_set_from(devs: &[SimDev], offset: usize) -> Vec<(SimDev, ReplicaId)> {
     devs.iter()
-        .map(|d| (d.clone(), ReplicaOrigin::Disk))
+        .enumerate()
+        .map(|(i, d)| {
+            (
+                d.clone(),
+                ReplicaId::Disk(part_uuid(((offset + i) as u8) + 0x41)),
+            )
+        })
         .collect()
+}
+
+fn mirror_set(devs: &[SimDev]) -> Vec<(SimDev, ReplicaId)> {
+    mirror_set_from(devs, 0)
 }
 
 /// `read_best` on one disk, driven to completion on `ex`.
@@ -478,7 +489,7 @@ fn inspect_config_device_roundtrip_and_rejections() {
         let d = dev.clone();
         let m = meta.clone();
         run_to(&mut ex, async move {
-            ConfigMirror::format(vec![(d, ReplicaOrigin::Disk)], m).await
+            ConfigMirror::format(vec![(d, ReplicaId::Disk(part_uuid(0x41)))], m).await
         })
         .expect("format");
     }
@@ -721,7 +732,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     assert!(res.is_err(), "edit_C must fail on disk 1");
     devs[1].clear_fault_all(OpKind::Write);
 
-    mirror.set_replicas(mirror_set(&devs[1..3]));
+    mirror.set_replicas(mirror_set_from(&devs[1..3], 1));
     let seq_d = run_to(&mut ex, async move {
         mirror
             .update(|d| d.array_name = PoolName::new("edit-D").expect("valid pool name"))

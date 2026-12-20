@@ -24,7 +24,7 @@ use std::rc::Rc;
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{
@@ -932,13 +932,16 @@ struct CoordinatorConfig {
     lock: AsyncMutex,
     mirror: RefCell<Rc<ConfigMirror<SimDev>>>,
     fanout_guids: RefCell<Vec<PartUuid>>,
-    all_disks: RefCell<Vec<(PartUuid, SimDev, u64)>>,
+    all_disks: RefCell<Vec<(PartUuid, PartUuid, SimDev, u64)>>,
     commits: Cell<u64>,
 }
 
 impl CoordinatorConfig {
-    fn new(mirror: ConfigMirror<SimDev>, initial_disks: Vec<(PartUuid, SimDev, u64)>) -> Rc<Self> {
-        let guids: Vec<PartUuid> = initial_disks.iter().map(|(g, _, _)| *g).collect();
+    fn new(
+        mirror: ConfigMirror<SimDev>,
+        initial_disks: Vec<(PartUuid, PartUuid, SimDev, u64)>,
+    ) -> Rc<Self> {
+        let guids: Vec<PartUuid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
         Rc::new(Self {
             lock: AsyncMutex::new(),
             mirror: RefCell::new(Rc::new(mirror)),
@@ -972,7 +975,7 @@ impl CoordinatorConfig {
                 Err((
                     Some(FailedReplica {
                         index: failed_idx,
-                        origin: ReplicaOrigin::Disk,
+                        id: ReplicaId::Disk(_),
                     }),
                     _err,
                 )) => {
@@ -1004,24 +1007,28 @@ impl CoordinatorConfig {
     async fn add_peer_and_commit(
         &self,
         new_guid: PartUuid,
+        new_meta_guid: PartUuid,
         new_dev: SimDev,
         new_usable: u64,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
         {
             let _guard = self.lock.lock().await;
-            self.all_disks
-                .borrow_mut()
-                .push((new_guid, new_dev.clone(), new_usable));
+            self.all_disks.borrow_mut().push((
+                new_guid,
+                new_meta_guid,
+                new_dev.clone(),
+                new_usable,
+            ));
             let mut guids = self.fanout_guids.borrow_mut();
             guids.push(new_guid);
-            let live_set: Vec<(SimDev, ReplicaOrigin)> = {
+            let live_set: Vec<(SimDev, ReplicaId)> = {
                 let all = self.all_disks.borrow();
                 guids
                     .iter()
                     .map(|g| {
-                        let (_, d, ulen) = all.iter().find(|(ag, _, _)| ag == g).unwrap();
-                        (coord_part2_win(d, *ulen), ReplicaOrigin::Disk)
+                        let (_, mu, d, ulen) = all.iter().find(|(ag, _, _, _)| ag == g).unwrap();
+                        (coord_part2_win(d, *ulen), ReplicaId::Disk(*mu))
                     })
                     .collect()
             };
@@ -1106,21 +1113,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 slices.
         let mut members = Vec::with_capacity(n_data + N_PARITY as usize);
         let mut slot_guids_map: BTreeMap<DiskRef, PartUuid> = BTreeMap::new();
-        let mut init_disk_entries: Vec<(PartUuid, SimDev, u64)> = Vec::new();
+        let mut init_disk_entries: Vec<(PartUuid, PartUuid, SimDev, u64)> = Vec::new();
         for i in 0..n_data {
             let guid = coord_part_uuid(seed, 0xD0, i as u8);
+            let meta_guid = coord_part_uuid(seed, 0xA0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
             members.push(MemberMeta::new_data(
                 guid,
                 DataSlot::new(i as u8).expect("valid data slot"),
                 MemberState::Ok,
                 data_usable_lens[i],
-                Some(coord_part_uuid(seed, 0xA0, i as u8)),
+                Some(meta_guid),
             ));
-            init_disk_entries.push((guid, raw_data[i].clone(), data_usable_lens[i]));
+            init_disk_entries.push((guid, meta_guid, raw_data[i].clone(), data_usable_lens[i]));
         }
         for (j, p_dev) in raw_parity.iter().enumerate().take(N_PARITY as usize) {
             let guid = coord_part_uuid(seed, 0xE0, j as u8);
+            let meta_guid = coord_part_uuid(seed, 0xB0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
             members.push(MemberMeta::new_parity(
                 guid,
@@ -1128,10 +1137,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 MemberState::Ok,
                 pc,
                 0,
-                Some(coord_part_uuid(seed, 0xB0, j as u8)),
+                Some(meta_guid),
                 None,
             ));
-            init_disk_entries.push((guid, p_dev.clone(), pc));
+            init_disk_entries.push((guid, meta_guid, p_dev.clone(), pc));
         }
 
         let init_meta = ArrayMeta {
@@ -1146,9 +1155,9 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             members,
             lineage: vec![],
         };
-        let fmt_pairs: Vec<(SimDev, ReplicaOrigin)> = init_disk_entries
+        let fmt_pairs: Vec<(SimDev, ReplicaId)> = init_disk_entries
             .iter()
-            .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
+            .map(|(_, mu, d, ulen)| (coord_part2_win(d, *ulen), ReplicaId::Disk(*mu)))
             .collect();
         let mirror = drive(&mut ex, ConfigMirror::format(fmt_pairs, init_meta))
             .expect("coord format config");
@@ -1455,14 +1464,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 }
 
                 // Atomic completion commit: attach spare #2 to ConfigMirror fan-out & swap GUID!
+                let spare2_meta_guid = coord_part_uuid(seed, 0xC2, 2);
                 cfg_c
-                    .add_peer_and_commit(spare2_guid, spare2, spare2_usable, |meta| {
-                        if let Some(mm) = meta.members.iter_mut().find(|m| m.part_uuid == old_guid)
-                        {
-                            mm.part_uuid = spare2_guid;
-                            mm.state = MemberState::Ok;
-                        }
-                    })
+                    .add_peer_and_commit(
+                        spare2_guid,
+                        spare2_meta_guid,
+                        spare2,
+                        spare2_usable,
+                        |meta| {
+                            if let Some(mm) =
+                                meta.members.iter_mut().find(|m| m.part_uuid == old_guid)
+                            {
+                                mm.part_uuid = spare2_guid;
+                                mm.meta_part_uuid = Some(spare2_meta_guid);
+                                mm.state = MemberState::Ok;
+                            }
+                        },
+                    )
                     .await
                     .expect("complete spare #2 swap commit");
                 *rstate.borrow_mut() = None;
@@ -1513,14 +1531,23 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         break;
                     }
                 }
+                let spare3_meta_guid = coord_part_uuid(seed, 0xC3, 3);
                 cfg_c
-                    .add_peer_and_commit(spare3_guid, spare3, spare3_usable, |meta| {
-                        if let Some(mm) = meta.members.iter_mut().find(|m| m.part_uuid == old2_guid)
-                        {
-                            mm.part_uuid = spare3_guid;
-                            mm.state = MemberState::Ok;
-                        }
-                    })
+                    .add_peer_and_commit(
+                        spare3_guid,
+                        spare3_meta_guid,
+                        spare3,
+                        spare3_usable,
+                        |meta| {
+                            if let Some(mm) =
+                                meta.members.iter_mut().find(|m| m.part_uuid == old2_guid)
+                            {
+                                mm.part_uuid = spare3_guid;
+                                mm.meta_part_uuid = Some(spare3_meta_guid);
+                                mm.state = MemberState::Ok;
+                            }
+                        },
+                    )
                     .await
                     .expect("complete spare #3 swap commit");
                 *rstate.borrow_mut() = None;
@@ -1553,12 +1580,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             assert!(core.health().iter().all(|&(_, h)| h == DiskHealth::Healthy));
 
             // Audit config agreement across ALL non-dead disks (no divergence!).
-            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaId)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
+                .filter(|(_, _, d, _)| !d.is_dead())
+                .map(|(_, mu, d, ulen)| (coord_part2_win(d, *ulen), ReplicaId::Disk(*mu)))
                 .collect();
             let agreed = drive(&mut ex, async move {
                 ConfigMirror::read_agree(surviving_cfg_disks, Some(&array_guid)).await
@@ -1606,12 +1633,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             }
 
             // 1. Reboot config assembly across all non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaId)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
+                .filter(|(_, _, d, _)| !d.is_dead())
+                .map(|(_, mu, d, ulen)| (coord_part2_win(d, *ulen), ReplicaId::Disk(*mu)))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
                 ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await
@@ -1696,7 +1723,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             let mut li = live_intents.borrow().clone();
             drop(core);
 
-            for (_, d, _) in cfg.all_disks.borrow().iter() {
+            for (_, _, d, _) in cfg.all_disks.borrow().iter() {
                 if !d.is_dead() {
                     d.power_cut();
                 }
@@ -1708,12 +1735,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             }
 
             // 1. Config assembly across ALL non-dead disks (must NEVER Diverge!).
-            let surviving_cfg_disks: Vec<(SimDev, ReplicaOrigin)> = cfg
+            let surviving_cfg_disks: Vec<(SimDev, ReplicaId)> = cfg
                 .all_disks
                 .borrow()
                 .iter()
-                .filter(|(_, d, _)| !d.is_dead())
-                .map(|(_, d, ulen)| (coord_part2_win(d, *ulen), ReplicaOrigin::Disk))
+                .filter(|(_, _, d, _)| !d.is_dead())
+                .map(|(_, mu, d, ulen)| (coord_part2_win(d, *ulen), ReplicaId::Disk(*mu)))
                 .collect();
             let (reassembled_cfg, _) = drive(&mut ex, async move {
                 ConfigMirror::assemble(surviving_cfg_disks, Some(&array_guid)).await

@@ -16,7 +16,7 @@ use ferraid_core::array::{
     ArrayCore, DiskHealth, DiskSlot, ExternalIntentErrorPolicy, IntentLocation,
 };
 use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
-use ferraid_core::config_store::{ConfigStoreError, FailedReplica, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
@@ -269,7 +269,7 @@ pub(super) fn assemble_core(
                 Err((
                     Some(FailedReplica {
                         index,
-                        origin: ReplicaOrigin::Host,
+                        id: ReplicaId::Host(_),
                     }),
                     ConfigStoreError::Dev(e),
                 )) if mirror.total_replicas() > 1 => {
@@ -340,7 +340,7 @@ pub(super) fn assemble_core(
                 Err((
                     Some(FailedReplica {
                         index,
-                        origin: ReplicaOrigin::Host,
+                        id: ReplicaId::Host(_),
                     }),
                     ConfigStoreError::Dev(e),
                 )) if mirror.total_replicas() > 1 => {

@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
@@ -85,18 +85,28 @@ fn run_seed(seed: u64) -> Result<(), u64> {
         .collect();
     let host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "host"));
     let meta = gpt_meta(seed, n_parity);
+    let disk_meta_ids: Vec<PartUuid> = meta
+        .members
+        .iter()
+        .filter_map(|m| m.meta_part_uuid)
+        .collect();
     let array_guid = meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);
-    let tagged = |devs: &[SimDev], h: &SimDev| -> Vec<(SimDev, ReplicaOrigin)> {
+    let tagged = |devs: &[SimDev], ids: &[PartUuid], h: &SimDev| -> Vec<(SimDev, ReplicaId)> {
+        assert_eq!(devs.len(), ids.len());
         devs.iter()
-            .map(|d| (d.clone(), ReplicaOrigin::Disk))
-            .chain(std::iter::once((h.clone(), ReplicaOrigin::Host)))
+            .zip(ids.iter())
+            .map(|(d, &meta_uuid)| (d.clone(), ReplicaId::Disk(meta_uuid)))
+            .chain(std::iter::once((h.clone(), ReplicaId::Host(0))))
             .collect()
     };
 
-    let mirror =
-        drive(&mut ex, ConfigMirror::format(tagged(&p_devs, &host), meta)).expect("format");
+    let mirror = drive(
+        &mut ex,
+        ConfigMirror::format(tagged(&p_devs, &disk_meta_ids, &host), meta),
+    )
+    .expect("format");
 
     // Step 1: Start update("branch-A") while faulting p1 on Write so ONLY p0
     // receives the first replica write+flush. Under real 2PC, p0 only has
@@ -115,7 +125,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Step 2: p0 vanishes! Survivors {p1.., host} assemble (seeing only
     // Committed(1)) and commit a DIFFERENT edit ("branch-B") at seqno 2.
     let (surv, _) = {
-        let surv_reps = tagged(&p_devs[1..], &host);
+        let surv_reps = tagged(&p_devs[1..], &disk_meta_ids[1..], &host);
         drive(&mut ex, async move {
             ConfigMirror::assemble(surv_reps, Some(&array_guid)).await
         })
@@ -133,7 +143,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Step 3: p0 returns! Under real 2PC Row 3 this succeeds cleanly; under
     // `canary-2pc-skip-prepare` p0 holds Committed(2, "branch-A") vs p1's
     // Committed(2, "branch-B") -> `ConfigStoreError::Diverged { seqno: 2 }`!
-    let all_reps = tagged(&p_devs, &host);
+    let all_reps = tagged(&p_devs, &disk_meta_ids, &host);
     match drive(&mut ex, async move {
         ConfigMirror::assemble(all_reps, Some(&array_guid)).await
     }) {

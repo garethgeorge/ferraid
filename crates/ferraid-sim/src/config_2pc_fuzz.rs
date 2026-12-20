@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin,
+    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
     read_best, read_both_slots,
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
@@ -132,21 +132,40 @@ fn make_config_devs(seed: u64, prefix: &str, count: usize) -> Vec<SimDev> {
         .collect()
 }
 
-fn tagged_replicas(disks: &[SimDev], hosts: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+fn disk_meta_ids(meta: &ArrayMeta) -> Vec<PartUuid> {
+    meta.members
+        .iter()
+        .filter_map(|m| m.meta_part_uuid)
+        .collect()
+}
+
+fn tagged_replicas(
+    disks: &[SimDev],
+    disk_ids: &[PartUuid],
+    hosts: &[SimDev],
+) -> Vec<(SimDev, ReplicaId)> {
+    assert_eq!(disks.len(), disk_ids.len());
     disks
         .iter()
-        .map(|d| (d.clone(), ReplicaOrigin::Disk))
-        .chain(hosts.iter().map(|h| (h.clone(), ReplicaOrigin::Host)))
+        .zip(disk_ids.iter())
+        .map(|(d, &meta_uuid)| (d.clone(), ReplicaId::Disk(meta_uuid)))
+        .chain(
+            hosts
+                .iter()
+                .enumerate()
+                .map(|(j, h)| (h.clone(), ReplicaId::Host(j))),
+        )
         .collect()
 }
 
 fn assemble_all(
     ex: &mut SimExecutor,
     disks: &[SimDev],
+    disk_ids: &[PartUuid],
     hosts: &[SimDev],
     expect_guid: PoolGuid,
 ) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
-    let replicas = tagged_replicas(disks, hosts);
+    let replicas = tagged_replicas(disks, disk_ids, hosts);
     drive(ex, async move {
         ConfigMirror::assemble(replicas, Some(&expect_guid)).await
     })
@@ -156,6 +175,7 @@ struct VerifyTarget<'a> {
     seed: u64,
     array_guid: PoolGuid,
     disks: &'a [SimDev],
+    disk_ids: &'a [PartUuid],
     hosts: &'a [SimDev],
     model: &'a BTreeMap<u64, PoolName>,
 }
@@ -198,7 +218,7 @@ fn verify_converged_state(
             ),
         });
     }
-    for (idx, (dev, origin)) in tagged_replicas(target.disks, target.hosts)
+    for (idx, (dev, origin)) in tagged_replicas(target.disks, target.disk_ids, target.hosts)
         .into_iter()
         .enumerate()
     {
@@ -283,13 +303,17 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
             make_doc(seed, n_data, n_parity, ConfigPlacement::All),
         )
     };
+    let disk_ids = disk_meta_ids(&init_meta);
     let hosts = make_config_devs(seed, "host", n_hosts);
     let array_guid = init_meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);
     let mut mirror = drive(
         &mut ex,
-        ConfigMirror::format(tagged_replicas(&disks, &hosts), init_meta.clone()),
+        ConfigMirror::format(
+            tagged_replicas(&disks, &disk_ids, &hosts),
+            init_meta.clone(),
+        ),
     )
     .map_err(|e| Failure {
         seed,
@@ -339,6 +363,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         seed,
                         array_guid,
                         disks: &disks,
+                        disk_ids: &disk_ids,
                         hosts: &hosts,
                         model: &model,
                     },
@@ -368,7 +393,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         &hosts[j],
                         FailedReplica {
                             index: disks.len() + j,
-                            origin: ReplicaOrigin::Host,
+                            id: ReplicaId::Host(j),
                         },
                     )
                 } else {
@@ -377,7 +402,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         &disks[i],
                         FailedReplica {
                             index: i,
-                            origin: ReplicaOrigin::Disk,
+                            id: ReplicaId::Disk(disk_ids[i]),
                         },
                     )
                 };
@@ -428,14 +453,14 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 let mut dropped_host: Option<usize> = None;
                 let mut dropped_any = false;
                 if !transient && rng.random_bool(0.5) {
-                    match expected_victim.origin {
-                        ReplicaOrigin::Host if surviving.host_count() >= 2 => {
+                    match expected_victim.id {
+                        ReplicaId::Host(_) if surviving.host_count() >= 2 => {
                             let drop_idx = expected_victim.index;
                             surviving.retain_replicas(|idx| idx != drop_idx);
                             dropped_host = Some(drop_idx - disks.len());
                             dropped_any = true;
                         }
-                        ReplicaOrigin::Disk if surviving.disk_count() >= 2 => {
+                        ReplicaId::Disk(_) if surviving.disk_count() >= 2 => {
                             let drop_idx = expected_victim.index;
                             surviving.retain_replicas(|idx| idx != drop_idx);
                             dropped_any = true;
@@ -482,7 +507,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 }
 
                 let mirror_ro = drive(&mut ex, {
-                    let replicas = tagged_replicas(&disks, &hosts);
+                    let replicas = tagged_replicas(&disks, &disk_ids, &hosts);
                     async move { ConfigMirror::read_agree(replicas, Some(&array_guid)).await }
                 })
                 .map_err(|e| Failure {
@@ -526,6 +551,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         seed,
                         array_guid,
                         disks: &disks,
+                        disk_ids: &disk_ids,
                         hosts: &hosts,
                         model: &model,
                     },
@@ -597,8 +623,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     }
                 }
 
-                let (reassembled, _) =
-                    assemble_all(&mut ex, &disks, &hosts, array_guid).map_err(|e| Failure {
+                let (reassembled, _) = assemble_all(&mut ex, &disks, &disk_ids, &hosts, array_guid)
+                    .map_err(|e| Failure {
                         seed,
                         context: format!("round {round} post-cut assemble failed: {e}"),
                     })?;
@@ -607,6 +633,7 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         seed,
                         array_guid,
                         disks: &disks,
+                        disk_ids: &disk_ids,
                         hosts: &hosts,
                         model: &model,
                     },

@@ -35,7 +35,7 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
@@ -186,8 +186,10 @@ struct GptRig {
     region_count: u64,
     data_devs: Vec<SimDev>,
     data_metas: Vec<SimDev>,
+    data_meta_guids: Vec<PartUuid>,
     parity_payloads: Vec<SimDev>,
     parity_metas: Vec<SimDev>,
+    parity_meta_guids: Vec<PartUuid>,
     parity_intents: Vec<SimDev>,
     parity_guids: Vec<PartUuid>,
     host: SimDev,
@@ -240,28 +242,34 @@ impl GptRig {
 
         let mut members = Vec::with_capacity(data_lens.len() + n_parity);
         let mut data_guids = Vec::with_capacity(data_lens.len());
+        let mut data_meta_guids = Vec::with_capacity(data_lens.len());
         for (i, &len) in data_lens.iter().enumerate() {
             let dguid = make_part_uuid(0xD0, i as u8, seed);
+            let dmeta = make_part_uuid(0xF0, i as u8, seed);
             data_guids.push(dguid);
+            data_meta_guids.push(dmeta);
             members.push(MemberMeta::new_data(
                 dguid,
                 DataSlot::new(i as u8).expect("valid data slot"),
                 MemberState::Ok,
                 len,
-                Some(make_part_uuid(0xF0, i as u8, seed)),
+                Some(dmeta),
             ));
         }
         let mut parity_guids = Vec::with_capacity(n_parity);
+        let mut parity_meta_guids = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
             let pguid = make_part_uuid(0xE0, j as u8, seed);
+            let pmeta = make_part_uuid(0xF8, j as u8, seed);
             parity_guids.push(pguid);
+            parity_meta_guids.push(pmeta);
             members.push(MemberMeta::new_parity(
                 pguid,
                 ParityKind::try_from(j as u8).expect("valid parity kind"),
                 MemberState::Ok,
                 parity_len,
                 0,
-                Some(make_part_uuid(0xF8, j as u8, seed)),
+                Some(pmeta),
                 Some(make_part_uuid(0xE8, j as u8, seed)),
             ));
         }
@@ -297,16 +305,18 @@ impl GptRig {
         }
 
         // Format initial config (seqno == 1) across ALL member 8 KiB Partition 2s + host replica.
-        let mut replicas: Vec<(SimDev, ReplicaOrigin)> = data_metas
+        let mut replicas: Vec<(SimDev, ReplicaId)> = data_metas
             .iter()
-            .map(|d| (d.clone(), ReplicaOrigin::Disk))
+            .zip(data_meta_guids.iter())
+            .map(|(d, &mu)| (d.clone(), ReplicaId::Disk(mu)))
             .collect();
         replicas.extend(
             parity_metas
                 .iter()
-                .map(|d| (d.clone(), ReplicaOrigin::Disk)),
+                .zip(parity_meta_guids.iter())
+                .map(|(d, &mu)| (d.clone(), ReplicaId::Disk(mu))),
         );
-        replicas.push((host.clone(), ReplicaOrigin::Host));
+        replicas.push((host.clone(), ReplicaId::Host(0)));
         let mirror = drive(
             ex,
             async move { ConfigMirror::format(replicas, meta).await },
@@ -326,8 +336,10 @@ impl GptRig {
             region_count,
             data_devs,
             data_metas,
+            data_meta_guids,
             parity_payloads,
             parity_metas,
+            parity_meta_guids,
             parity_intents,
             parity_guids,
             host,
@@ -359,22 +371,20 @@ impl GptRig {
         .with_epoch(epoch)
     }
 
-    fn meta_replicas(
-        &self,
-        parity_indices: &[usize],
-        host: &SimDev,
-    ) -> Vec<(SimDev, ReplicaOrigin)> {
-        let mut out: Vec<(SimDev, ReplicaOrigin)> = self
+    fn meta_replicas(&self, parity_indices: &[usize], host: &SimDev) -> Vec<(SimDev, ReplicaId)> {
+        let mut out: Vec<(SimDev, ReplicaId)> = self
             .data_metas
             .iter()
-            .map(|d| (d.clone(), ReplicaOrigin::Disk))
+            .zip(self.data_meta_guids.iter())
+            .map(|(d, &mu)| (d.clone(), ReplicaId::Disk(mu)))
             .collect();
-        out.extend(
-            parity_indices
-                .iter()
-                .map(|&j| (self.parity_metas[j].clone(), ReplicaOrigin::Disk)),
-        );
-        out.push((host.clone(), ReplicaOrigin::Host));
+        out.extend(parity_indices.iter().map(|&j| {
+            (
+                self.parity_metas[j].clone(),
+                ReplicaId::Disk(self.parity_meta_guids[j]),
+            )
+        }));
+        out.push((host.clone(), ReplicaId::Host(0)));
         out
     }
 
@@ -502,7 +512,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaId::Host(0))], Some(&ag)).await
         })
         .expect("host-only read_agree for P=1 degraded boot")
     };
@@ -745,7 +755,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         let ro_mirror = drive(&mut ex, async move {
-            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaId::Host(0))], Some(&ag)).await
         })
         .expect("host-only read_agree for RO degraded boot");
         assert_eq!(ro_mirror.seqno(), 1);

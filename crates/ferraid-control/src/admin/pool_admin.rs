@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
@@ -69,8 +69,8 @@ pub struct LocatedPool {
     pub meta: ArrayMeta,
     /// Its committed seqno.
     pub seqno: u64,
-    /// Unified monomorphized config mirror (`ReplicaOrigin::Disk` Partition 2
-    /// slices followed by `ReplicaOrigin::Host` `config.img` replicas).
+    /// Unified monomorphized config mirror (`ReplicaId::Disk(meta_part_uuid)`
+    /// Partition 2 slices followed by `ReplicaId::Host(idx)` `config.img` replicas).
     pub mirror: ConfigMirror<FileDev>,
     /// Tags aligned 1:1 with `mirror.replicas()`.
     pub mirror_tags: Vec<MirrorReplicaTag>,
@@ -239,11 +239,11 @@ fn open_pool_locked(
 fn sync_and_commit_offline_update(
     lp: &mut LocatedPool,
     exclude: Option<Guid>,
-    extra: Vec<(Guid, FileDev)>,
+    extra: Vec<(Guid, PartUuid, FileDev)>,
     context: &str,
     edit: impl FnOnce(&mut ArrayMeta),
 ) -> Result<(u64, usize)> {
-    let extra_guids: BTreeSet<Guid> = extra.iter().map(|(g, _)| *g).collect();
+    let extra_guids: BTreeSet<Guid> = extra.iter().map(|(g, _, _)| *g).collect();
     let keep_mask: Vec<bool> = lp
         .mirror_tags
         .iter()
@@ -269,8 +269,8 @@ fn sync_and_commit_offline_update(
         keep
     });
 
-    for (guid, dev) in extra {
-        lp.mirror.push_replica(dev, ReplicaOrigin::Disk);
+    for (guid, meta_pu, dev) in extra {
+        lp.mirror.push_replica(dev, ReplicaId::Disk(meta_pu));
         lp.mirror_tags.push(MirrorReplicaTag::Disk(guid));
     }
 
@@ -504,7 +504,7 @@ pub fn add_data_disks_with_options(
 
     let mut new_members = Vec::with_capacity(new_data.len());
     let mut added = Vec::with_capacity(new_data.len());
-    let mut extra_mirror_disks: Vec<(Guid, FileDev)> = Vec::new();
+    let mut extra_mirror_disks: Vec<(Guid, PartUuid, FileDev)> = Vec::new();
     let mut held_locks: Vec<ExclusiveBacking> = Vec::new();
     let mut wrote_block_gpt = false;
 
@@ -516,10 +516,6 @@ pub fn add_data_disks_with_options(
                 let fmt = commit_gpt_member(path, &lock, &plan)
                     .with_context(|| format!("format added disk {}", path.display()))?;
                 wrote_block_gpt |= fmt.wrote_block_gpt;
-                if let Some(p2_slice) = fmt.p2_slice {
-                    extra_mirror_disks.push((fmt.part_uuid, p2_slice));
-                }
-                added.push((label, fmt.part_uuid, path.clone()));
                 let part_uuid = PartUuid::try_from(fmt.part_uuid)
                     .context("added disk partition GUID must be non-zero")?;
                 let meta_part_uuid = fmt
@@ -527,6 +523,12 @@ pub fn add_data_disks_with_options(
                     .then(|| PartUuid::try_from(fmt.meta_part_uuid))
                     .transpose()
                     .context("added disk meta partition GUID must be non-zero")?;
+                if let Some(p2_slice) = fmt.p2_slice {
+                    let meta_pu = meta_part_uuid
+                        .context("formatted Partition 2 slice missing meta_part_uuid")?;
+                    extra_mirror_disks.push((fmt.part_uuid, meta_pu, p2_slice));
+                }
+                added.push((label, fmt.part_uuid, path.clone()));
                 new_members.push(MemberMeta::new_data(
                     part_uuid,
                     DataSlot::new(slot)
@@ -870,10 +872,26 @@ pub fn import_pool(
 
     // Open each distinct backing device once with LOCK_EX and slice Partition 2.
     let mut locked_devs: BTreeMap<DeviceKey, FileDev> = BTreeMap::new();
-    let mut replica_inputs: Vec<(FileDev, ReplicaOrigin)> = Vec::new();
+    let mut replica_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
     let mut replica_meta_uuids: Vec<Option<Guid>> = Vec::new();
 
     for rep in &reps {
+        let meta_pu = rep
+            .part_uuid
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "metadata partition {} is missing PARTUUID",
+                    rep.path.display()
+                )
+            })
+            .and_then(|u| {
+                PartUuid::try_from(u).with_context(|| {
+                    format!(
+                        "metadata partition {} has zero PARTUUID",
+                        rep.path.display()
+                    )
+                })
+            })?;
         let fdev = if let Some(d) = locked_devs.get(&rep.key) {
             d.clone()
         } else {
@@ -886,18 +904,18 @@ pub fn import_pool(
         let slice = fdev
             .slice(rep.slice_off, rep.slice_len)
             .map_err(|e| anyhow::anyhow!("metadata slice on {}: {e}", rep.path.display()))?;
-        replica_inputs.push((slice, ReplicaOrigin::Disk));
-        replica_meta_uuids.push(rep.part_uuid);
+        replica_inputs.push((slice, ReplicaId::Disk(meta_pu)));
+        replica_meta_uuids.push(Some(meta_pu.as_guid()));
     }
 
     let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
 
-    for cfg_path in &cfg_paths {
+    for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         create_or_ensure_config_img(cfg_path)?;
         let hdev = open_exclusive_backing(cfg_path, AccessMode::ReadWrite)
             .with_context(|| format!("lock host config {}", cfg_path.display()))?
             .into_file_dev()?;
-        replica_inputs.push((hdev, ReplicaOrigin::Host));
+        replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
         replica_meta_uuids.push(None);
     }
 

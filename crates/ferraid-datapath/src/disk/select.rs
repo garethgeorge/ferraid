@@ -375,7 +375,7 @@ mod tests {
     use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
     use crate::disk::host_config::{create_or_ensure_config_img, host_config_path};
     use crate::test_support::{make_sparse, tempdir};
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
@@ -454,7 +454,7 @@ mod tests {
             .slice(p2_off, p2_len)
             .unwrap();
         smol::block_on(ConfigMirror::format(
-            vec![(p2_dev, ReplicaOrigin::Disk)],
+            vec![(p2_dev, ReplicaId::Disk(m.meta_part_uuid.unwrap()))],
             meta.clone(),
         ))
         .unwrap();
@@ -542,7 +542,7 @@ mod tests {
         let cfg_b = host_config_path(&host_b.join(g_beta.to_hex()));
         create_or_ensure_config_img(&cfg_b).unwrap();
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaOrigin::Host)],
+            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
             m_beta,
         ))
         .unwrap();

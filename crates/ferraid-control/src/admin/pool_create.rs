@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
@@ -310,7 +310,7 @@ pub fn format_pool_with_options(
 
     let mut members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(planned.len());
-    let mut mirror_replicas: Vec<(FileDev, ReplicaOrigin)> = Vec::new();
+    let mut mirror_replicas: Vec<(FileDev, ReplicaId)> = Vec::new();
     let mut held_locks: Vec<ExclusiveBacking> = Vec::new();
     let mut wrote_block_gpt = false;
 
@@ -361,7 +361,9 @@ pub fn format_pool_with_options(
                     ),
                 });
                 if let Some(p2_slice) = fmt.p2_slice {
-                    mirror_replicas.push((p2_slice, ReplicaOrigin::Disk));
+                    let meta_pu = meta_part_uuid
+                        .context("formatted Partition 2 slice missing meta_part_uuid")?;
+                    mirror_replicas.push((p2_slice, ReplicaId::Disk(meta_pu)));
                 }
                 held_locks.push(lock);
             }
@@ -420,12 +422,12 @@ pub fn format_pool_with_options(
     let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
     let pool_id = array_guid.to_hex();
     let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
-    for cfg_path in &cfg_paths {
+    for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         create_or_ensure_config_img(cfg_path)?;
         let host_dev = open_exclusive_backing(cfg_path, AccessMode::ReadWrite)
             .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
             .into_file_dev()?;
-        mirror_replicas.push((host_dev, ReplicaOrigin::Host));
+        mirror_replicas.push((host_dev, ReplicaId::Host(host_idx)));
     }
 
     let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
@@ -590,7 +592,8 @@ mod tests {
             let p2_slice = fdev
                 .slice(layout.p2_start.unwrap(), layout.p2_len.unwrap())
                 .unwrap();
-            p2_devs.push((p2_slice, ReplicaOrigin::Disk));
+            let meta_pu = PartUuid::try_from(layout.p2_part_uuid.unwrap()).unwrap();
+            p2_devs.push((p2_slice, ReplicaId::Disk(meta_pu)));
         }
 
         // Assemble strictly from the two DATA disks alone (simulating lost parity + wiped host dir!).

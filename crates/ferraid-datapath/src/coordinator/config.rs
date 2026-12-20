@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use ferraid_core::async_mutex::AsyncMutex;
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin};
-use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, PartUuid};
 use ferraid_proto::status::MetadataStatus;
 
 use super::mailbox::{EventfdDoorbell, wake_doorbell};
@@ -51,10 +51,10 @@ impl ConfigManager {
             mirror_tags.len(),
             "ConfigManager::new requires 1:1 mirror replicas and tags"
         );
-        for ((_, origin), tag) in mirror.replicas().zip(mirror_tags.iter()) {
-            match (origin, tag) {
-                (ReplicaOrigin::Disk, MirrorReplicaTag::Disk(_))
-                | (ReplicaOrigin::Host, MirrorReplicaTag::Host(_)) => {}
+        for ((_, id), tag) in mirror.replicas().zip(mirror_tags.iter()) {
+            match (id, tag) {
+                (ReplicaId::Disk(_), MirrorReplicaTag::Disk(_))
+                | (ReplicaId::Host(_), MirrorReplicaTag::Host(_)) => {}
                 _ => panic!("ConfigManager::new tag origin mismatch with mirror"),
             }
         }
@@ -102,7 +102,7 @@ impl ConfigManager {
         self.mirror_tags.borrow().len()
     }
 
-    /// Active host `config.img` paths aligned with `ReplicaOrigin::Host` replicas.
+    /// Active host `config.img` paths aligned with `ReplicaId::Host` replicas.
     pub(crate) fn host_paths(&self) -> Vec<PathBuf> {
         self.mirror_tags
             .borrow()
@@ -135,7 +135,12 @@ impl ConfigManager {
     /// Append a disk Partition 2 replica to `mirror` + `mirror_tags` while
     /// preserving every surviving replica's cached `ab` slot state. If
     /// `part_uuid` is already present, replaces it without disturbing siblings.
-    pub(crate) fn add_replica(&self, part_uuid: Guid, p2_dev: UringDev) -> Result<(), String> {
+    pub(crate) fn add_replica(
+        &self,
+        part_uuid: Guid,
+        meta_part_uuid: PartUuid,
+        p2_dev: UringDev,
+    ) -> Result<(), String> {
         let mut mirror_slot = self.mirror.borrow_mut();
         let Some(ref mut mirror) = *mirror_slot else {
             return Err("config mirror unavailable (commit in flight)".into());
@@ -151,7 +156,7 @@ impl ConfigManager {
                 |t| !matches!(t, MirrorReplicaTag::Disk(g) if *g == part_uuid),
             );
         }
-        mirror.push_replica(p2_dev, ReplicaOrigin::Disk);
+        mirror.push_replica(p2_dev, ReplicaId::Disk(meta_part_uuid));
         tags.push(MirrorReplicaTag::Disk(part_uuid));
         Ok(())
     }
@@ -293,7 +298,7 @@ pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
             Err((
                 Some(FailedReplica {
                     index,
-                    origin: ReplicaOrigin::Disk,
+                    id: ReplicaId::Disk(_),
                 }),
                 _,
             )) => match tags.get(*index) {
@@ -316,7 +321,7 @@ pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
                 // `mirror.seqno()`. Do NOT re-run `edit` or fail the commit.
                 if let Some(FailedReplica {
                     index,
-                    origin: ReplicaOrigin::Host,
+                    id: ReplicaId::Host(_),
                 }) = failed
                     && mirror.total_replicas() > 1
                 {
@@ -337,7 +342,7 @@ pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
             Err((
                 Some(FailedReplica {
                     index,
-                    origin: ReplicaOrigin::Disk,
+                    id: ReplicaId::Disk(_),
                 }),
                 ConfigStoreError::Dev(e),
             )) if e.is_fatal() => {
@@ -355,7 +360,7 @@ pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
             Err((
                 Some(FailedReplica {
                     index,
-                    origin: ReplicaOrigin::Host,
+                    id: ReplicaId::Host(_),
                 }),
                 err,
             )) => {
@@ -489,11 +494,13 @@ mod tests {
         let cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
         create_or_ensure_config_img(&cfg_img).unwrap();
         let host_dev = FileDev::open_locked(&cfg_img).unwrap();
+        let m0 = PartUuid::try_from(fmt0.meta_part_uuid).unwrap();
+        let m1 = PartUuid::try_from(fmt1.meta_part_uuid).unwrap();
         smol::block_on(ConfigMirror::format(
             vec![
-                (fmt0.p2_slice.unwrap(), ReplicaOrigin::Disk),
-                (fmt1.p2_slice.unwrap(), ReplicaOrigin::Disk),
-                (host_dev, ReplicaOrigin::Host),
+                (fmt0.p2_slice.unwrap(), ReplicaId::Disk(m0)),
+                (fmt1.p2_slice.unwrap(), ReplicaId::Disk(m1)),
+                (host_dev, ReplicaId::Host(0)),
             ],
             doc.clone(),
         ))
@@ -553,12 +560,14 @@ mod tests {
         let s0 = p2_slice(&d0, &dev0);
         let s1 = p2_slice(&p0, &dev1);
 
+        let m0 = doc0.members[0].meta_part_uuid.unwrap();
+        let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let mgr = drive_to_completion(&exe, &reactor, async move {
             let (mirror, rep) = ConfigMirror::assemble(
                 vec![
-                    (s0, ReplicaOrigin::Disk),
-                    (s1, ReplicaOrigin::Disk),
-                    (host_dev, ReplicaOrigin::Host),
+                    (s0, ReplicaId::Disk(m0)),
+                    (s1, ReplicaId::Disk(m1)),
+                    (host_dev, ReplicaId::Host(0)),
                 ],
                 Some(&array_guid),
             )
@@ -629,7 +638,7 @@ mod tests {
         let mut decoy_base = mgr.current().0;
         decoy_base.array_name = PoolName::new("decoy-pre").unwrap();
         let decoy_mirror = smol::block_on(ConfigMirror::format(
-            vec![(scratch_dev, ReplicaOrigin::Disk)],
+            vec![(scratch_dev, ReplicaId::Disk(m0))],
             decoy_base,
         ))
         .unwrap();
@@ -668,11 +677,16 @@ mod tests {
         assert_eq!(mgr.disk_replica_count(), 2);
 
         // Re-assembling `[d0, p0]` cleanly agrees on `tank-warm` at seqno 4.
+        let recheck_m0 = doc0.members[0].meta_part_uuid.unwrap();
+        let recheck_m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (recheck, _) = drive_to_completion(&exe, &reactor, async move {
             let s0 = p2_slice(&d0, &dev0);
             let s1 = p2_slice(&p0, &dev1);
             ConfigMirror::assemble(
-                vec![(s0, ReplicaOrigin::Disk), (s1, ReplicaOrigin::Disk)],
+                vec![
+                    (s0, ReplicaId::Disk(recheck_m0)),
+                    (s1, ReplicaId::Disk(recheck_m1)),
+                ],
                 Some(&array_guid),
             )
             .await
@@ -762,14 +776,16 @@ mod tests {
             .unwrap();
         let host_f = FileDev::open(&cfg_img, true).unwrap();
 
+        let m0 = doc0.members[0].meta_part_uuid.unwrap();
+        let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (mirror, _) = smol::block_on(ConfigMirror::assemble(
             vec![
-                (FaultOnWriteDev::new(s0, None, 0), ReplicaOrigin::Disk),
-                (FaultOnWriteDev::new(s1, None, 0), ReplicaOrigin::Disk),
+                (FaultOnWriteDev::new(s0, None, 0), ReplicaId::Disk(m0)),
+                (FaultOnWriteDev::new(s1, None, 0), ReplicaId::Disk(m1)),
                 // Fail Phase 1 write on the host replica with EIO.
                 (
                     FaultOnWriteDev::new(host_f, Some(1), libc::EIO),
-                    ReplicaOrigin::Host,
+                    ReplicaId::Host(0),
                 ),
             ],
             Some(&array_guid),
@@ -886,8 +902,8 @@ mod tests {
 
         smol::block_on(ConfigMirror::format(
             vec![
-                (FileDev::open(&cfg0, true).unwrap(), ReplicaOrigin::Host),
-                (FileDev::open(&cfg1, true).unwrap(), ReplicaOrigin::Host),
+                (FileDev::open(&cfg0, true).unwrap(), ReplicaId::Host(0)),
+                (FileDev::open(&cfg1, true).unwrap(), ReplicaId::Host(1)),
             ],
             doc.clone(),
         ))
@@ -897,11 +913,11 @@ mod tests {
             vec![
                 (
                     FaultOnWriteDev::new(FileDev::open(&cfg0, true).unwrap(), None, 0),
-                    ReplicaOrigin::Host,
+                    ReplicaId::Host(0),
                 ),
                 (
                     FaultOnWriteDev::new(FileDev::open(&cfg1, true).unwrap(), Some(1), libc::EIO),
-                    ReplicaOrigin::Host,
+                    ReplicaId::Host(1),
                 ),
             ],
             Some(&array_guid),
@@ -1023,15 +1039,17 @@ mod tests {
             .slice(l1.p2_start.unwrap(), l1.p2_len.unwrap())
             .unwrap();
 
+        let m0 = doc0.members[0].meta_part_uuid.unwrap();
+        let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (mirror, _) = smol::block_on(ConfigMirror::assemble(
             vec![
                 // Track 3A A/B ConfigPage writes 1 page in Phase 1 (Tentative)
                 // and 1 page in Phase 2 (Committed): write #2 hits Phase 2!
                 (
                     FaultOnWriteDev::new(s0, Some(2), libc::EIO),
-                    ReplicaOrigin::Disk,
+                    ReplicaId::Disk(m0),
                 ),
-                (FaultOnWriteDev::new(s1, None, 0), ReplicaOrigin::Disk),
+                (FaultOnWriteDev::new(s1, None, 0), ReplicaId::Disk(m1)),
             ],
             Some(&array_guid),
         ))

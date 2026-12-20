@@ -1070,7 +1070,7 @@ fn read_urandom(buf: &mut [u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::temp_disk;
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, MemberMeta, MemberState, PartUuid,
@@ -1222,7 +1222,10 @@ mod tests {
         };
         let p2_slice = res.p2_slice.as_ref().unwrap().clone();
         smol::block_on(ConfigMirror::format(
-            vec![(p2_slice, ReplicaOrigin::Disk)],
+            vec![(
+                p2_slice,
+                ReplicaId::Disk(PartUuid::try_from(res.meta_part_uuid).unwrap()),
+            )],
             meta,
         ))
         .unwrap();

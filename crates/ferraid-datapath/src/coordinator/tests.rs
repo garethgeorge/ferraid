@@ -10,7 +10,7 @@ use crate::test_support::{make_sparse, tempdir};
 
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::meta::{
@@ -146,14 +146,14 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
             plan_gpt_member(path, &lock, MemberRole::Data, false, has_d_cfg, res_d, name).unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         let p2_slice = fmt.p2_slice.unwrap();
-        mirror_replicas.push((p2_slice, ReplicaOrigin::Disk));
+        let meta_pu = PartUuid::try_from(fmt.meta_part_uuid).unwrap();
+        mirror_replicas.push((p2_slice, ReplicaId::Disk(meta_pu)));
         members.push(MemberMeta::new_data(
             PartUuid::try_from(fmt.part_uuid).unwrap(),
             DataSlot::new(i as u8).unwrap(),
             MemberState::Ok,
             fmt.usable_bytes,
-            fmt.has_config
-                .then(|| PartUuid::try_from(fmt.meta_part_uuid).unwrap()),
+            fmt.has_config.then_some(meta_pu),
         ));
     }
 
@@ -183,16 +183,15 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
     let p1_start = p_fmt.p1_start;
     let p1_len = p_fmt.usable_bytes;
-    mirror_replicas.push((p_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
+    let p_meta_pu = PartUuid::try_from(p_fmt.meta_part_uuid).unwrap();
+    mirror_replicas.push((p_fmt.p2_slice.unwrap(), ReplicaId::Disk(p_meta_pu)));
     members.push(MemberMeta::new_parity(
         PartUuid::try_from(p0_guid).unwrap(),
         ParityKind::P,
         MemberState::Ok,
         p1_len,
         0,
-        p_fmt
-            .has_config
-            .then(|| PartUuid::try_from(p_fmt.meta_part_uuid).unwrap()),
+        p_fmt.has_config.then_some(p_meta_pu),
         None,
     ));
 
@@ -212,7 +211,7 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
 
     let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
     create_or_ensure_config_img(&cfg_img).unwrap();
-    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host));
+    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0)));
     smol::block_on(ConfigMirror::format(mirror_replicas, meta)).unwrap();
 
     GptFixture {
@@ -752,7 +751,7 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
     create_or_ensure_config_img(&cfg_img).unwrap();
     smol::block_on(ConfigMirror::format(
-        vec![(FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host)],
+        vec![(FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0))],
         meta,
     ))
     .unwrap();
@@ -1512,14 +1511,14 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         )
         .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
-        mirror_replicas.push((fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
+        let meta_pu = PartUuid::try_from(fmt.meta_part_uuid).unwrap();
+        mirror_replicas.push((fmt.p2_slice.unwrap(), ReplicaId::Disk(meta_pu)));
         members.push(MemberMeta::new_data(
             PartUuid::try_from(fmt.part_uuid).unwrap(),
             DataSlot::new(i as u8).unwrap(),
             MemberState::Ok,
             fmt.usable_bytes,
-            fmt.has_config
-                .then(|| PartUuid::try_from(fmt.meta_part_uuid).unwrap()),
+            fmt.has_config.then_some(meta_pu),
         ));
     }
     let usable = members[0].usable_bytes;
@@ -1586,14 +1585,15 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &p0_iparams,
     ))
     .unwrap();
-    mirror_replicas.push((p0_p2_slice, ReplicaOrigin::Disk));
+    let p0_meta_pu = PartUuid::try_from(p0_p2.part_uuid_guid()).unwrap();
+    mirror_replicas.push((p0_p2_slice, ReplicaId::Disk(p0_meta_pu)));
     members.push(MemberMeta::new_parity(
         PartUuid::try_from(p0_p1.part_uuid_guid()).unwrap(),
         ParityKind::P,
         MemberState::Ok,
         p0_p1.len_bytes(lbs),
         0,
-        Some(PartUuid::try_from(p0_p2.part_uuid_guid()).unwrap()),
+        Some(p0_meta_pu),
         Some(PartUuid::try_from(p0_p3.part_uuid_guid()).unwrap()),
     ));
 
@@ -1651,16 +1651,15 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &q0_iparams,
     ))
     .unwrap();
-    mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
+    let q0_meta_pu = PartUuid::try_from(q0_fmt.meta_part_uuid).unwrap();
+    mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaId::Disk(q0_meta_pu)));
     members.push(MemberMeta::new_parity(
         PartUuid::try_from(q0_fmt.part_uuid).unwrap(),
         ParityKind::Q,
         MemberState::Ok,
         q0_fmt.usable_bytes,
         0,
-        q0_fmt
-            .has_config
-            .then(|| PartUuid::try_from(q0_fmt.meta_part_uuid).unwrap()),
+        q0_fmt.has_config.then_some(q0_meta_pu),
         Some(PartUuid::try_from(nvme_p1.part_uuid_guid()).unwrap()),
     ));
 
@@ -1679,7 +1678,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     meta.validate().unwrap();
     let cfg_img = host_config_path(&pools_dir.join(array_guid.to_hex()));
     create_or_ensure_config_img(&cfg_img).unwrap();
-    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaOrigin::Host));
+    mirror_replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0)));
     smol::block_on(ConfigMirror::format(mirror_replicas, meta)).unwrap();
 
     // Boot cleanly, write region 0, and simulate failing parity-0.

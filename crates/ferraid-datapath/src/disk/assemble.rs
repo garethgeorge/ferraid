@@ -19,7 +19,7 @@ use std::rc::Rc;
 use anyhow::{Result, bail};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
-use ferraid_core::config_store::{AssembleReport, ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{AssembleReport, ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
     ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid,
@@ -580,12 +580,26 @@ fn open_pool_locked(
         AccessMode::ReadWrite
     };
     let mut store = BackingStore::new();
-    let mut mirror_inputs: Vec<(FileDev, ReplicaOrigin)> = Vec::new();
+    let mut mirror_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
     let mut mirror_coords: Vec<SliceCoord> = Vec::new();
     let mut replica_tags: Vec<MirrorReplicaTag> = Vec::new();
     let mut opened_disk_reps: Vec<ProbedConfigSlice> = Vec::new();
 
     for rep in &selected.disk_config_slices {
+        let meta_uuid = match rep.part_uuid.and_then(|u| PartUuid::try_from(u).ok()) {
+            Some(u) => u,
+            None => {
+                let msg = format!(
+                    "GPT Partition 2 {} is missing a valid non-zero metadata partition UUID",
+                    rep.path.display()
+                );
+                if opts.allow_degraded {
+                    log::warn!("degraded probe: skipping {msg}");
+                    continue;
+                }
+                anyhow::bail!("{msg}");
+            }
+        };
         match store.slice_file_dev(
             rep.key,
             &rep.path,
@@ -595,13 +609,13 @@ fn open_pool_locked(
             true,
         ) {
             Ok(slice) => {
-                mirror_inputs.push((slice, ReplicaOrigin::Disk));
+                mirror_inputs.push((slice, ReplicaId::Disk(meta_uuid)));
                 mirror_coords.push(SliceCoord {
                     key: rep.key,
                     off: rep.slice_off,
                     len: rep.slice_len,
                 });
-                replica_tags.push(MirrorReplicaTag::Disk(rep.part_uuid.unwrap_or(Guid::ZERO)));
+                replica_tags.push(MirrorReplicaTag::Disk(meta_uuid.as_guid()));
                 opened_disk_reps.push(rep.clone());
             }
             Err(e) if opts.allow_degraded && !is_lock_contention(&e) => {
@@ -617,6 +631,7 @@ fn open_pool_locked(
     // Symmetric equal-directory handling: warn/continue on non-contention error
     // across ANY host config directory; propagate lock contention immediately.
     let mut host_paths: Vec<PathBuf> = Vec::new();
+    let mut host_idx = 0usize;
     let host_exclusive = mode.always_exclusive() || !read_only;
     for cfg_path in &selected.host_config_paths {
         if !read_only {
@@ -652,7 +667,8 @@ fn open_pool_locked(
         };
         match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
             Ok((hdev, len)) => {
-                mirror_inputs.push((hdev, ReplicaOrigin::Host));
+                mirror_inputs.push((hdev, ReplicaId::Host(host_idx)));
+                host_idx += 1;
                 mirror_coords.push(SliceCoord { key, off: 0, len });
                 replica_tags.push(MirrorReplicaTag::Host(cfg_path.clone()));
                 host_paths.push(cfg_path.clone());
@@ -1414,13 +1430,17 @@ mod tests {
 
         let mut mirror_inputs = Vec::new();
         for (p, off, len) in p2_slices {
+            let layout = crate::disk::member_format::find_member_gpt_layout(&p)
+                .unwrap()
+                .unwrap();
+            let meta_uuid = PartUuid::try_from(layout.p2_part_uuid.unwrap()).unwrap();
             let dev = FileDev::open(&p, true).unwrap().slice(off, len).unwrap();
-            mirror_inputs.push((dev, ReplicaOrigin::Disk));
+            mirror_inputs.push((dev, ReplicaId::Disk(meta_uuid)));
         }
-        for dir in host_dirs {
+        for (h_idx, dir) in host_dirs.iter().enumerate() {
             let cfg = host_config_path(&dir.join(pool_guid.to_hex()));
             create_or_ensure_config_img(&cfg).unwrap();
-            mirror_inputs.push((FileDev::open(&cfg, true).unwrap(), ReplicaOrigin::Host));
+            mirror_inputs.push((FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(h_idx)));
         }
         smol::block_on(ConfigMirror::format(mirror_inputs, meta)).unwrap();
 

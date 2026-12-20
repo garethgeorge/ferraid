@@ -35,7 +35,7 @@ use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_po
 use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin, read_best};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
@@ -441,22 +441,21 @@ fn format_gpt_on_p2(
     ensure!(!data_specs.is_empty() && !parity_specs.is_empty());
     let array_guid = generate_guid()?;
     let mut members = Vec::with_capacity(data_specs.len() + parity_specs.len());
-    let mut replicas: Vec<(FileDev, ReplicaOrigin)> =
+    let mut replicas: Vec<(FileDev, ReplicaId)> =
         Vec::with_capacity(data_specs.len() + parity_specs.len() + 1);
 
     for (i, d) in data_specs.iter().enumerate() {
         let d2_fdev = FileDev::open(&d.p2_dev_path, true)
             .with_context(|| format!("open data P2 {}", d.p2_dev_path.display()))?;
-        replicas.push((d2_fdev, ReplicaOrigin::Disk));
+        let d_meta_uuid =
+            PartUuid::try_new(d.meta_part_uuid).context("data meta_part_uuid must be non-zero")?;
+        replicas.push((d2_fdev, ReplicaId::Disk(d_meta_uuid)));
         members.push(MemberMeta::new_data(
             PartUuid::try_new(d.part_uuid).context("data part_uuid must be non-zero")?,
             DataSlot::new(i as u8).map_err(|e| anyhow::anyhow!("invalid data slot: {e}"))?,
             MemberState::Ok,
             d.p1_len,
-            Some(
-                PartUuid::try_new(d.meta_part_uuid)
-                    .context("data meta_part_uuid must be non-zero")?,
-            ),
+            Some(d_meta_uuid),
         ));
     }
 
@@ -474,7 +473,9 @@ fn format_gpt_on_p2(
             .with_context(|| format!("format host intent file {}", ipath.display()))?;
 
         parity_guids.push(p.part_uuid);
-        replicas.push((p2_fdev, ReplicaOrigin::Disk));
+        let p_meta_uuid = PartUuid::try_new(p.meta_part_uuid)
+            .context("parity meta_part_uuid must be non-zero")?;
+        replicas.push((p2_fdev, ReplicaId::Disk(p_meta_uuid)));
         members.push(MemberMeta::new_parity(
             PartUuid::try_new(p.part_uuid).context("parity part_uuid must be non-zero")?,
             ParityKind::try_from(j as u8)
@@ -482,10 +483,7 @@ fn format_gpt_on_p2(
             MemberState::Ok,
             p.p1_len,
             0,
-            Some(
-                PartUuid::try_new(p.meta_part_uuid)
-                    .context("parity meta_part_uuid must be non-zero")?,
-            ),
+            Some(p_meta_uuid),
             None,
         ));
     }
@@ -506,11 +504,14 @@ fn format_gpt_on_p2(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("ArrayMeta::validate: {e}"))?;
 
-    for cfg_path in host_config_paths_for_pool(&[pools_dir.to_path_buf()], array_guid) {
+    for (host_idx, cfg_path) in host_config_paths_for_pool(&[pools_dir.to_path_buf()], array_guid)
+        .into_iter()
+        .enumerate()
+    {
         create_or_ensure_config_img(&cfg_path)?;
         let hdev = FileDev::open(&cfg_path, true)
             .with_context(|| format!("open host config {}", cfg_path.display()))?;
-        replicas.push((hdev, ReplicaOrigin::Host));
+        replicas.push((hdev, ReplicaId::Host(host_idx)));
     }
 
     block_on(ConfigMirror::format(replicas, meta))
@@ -824,9 +825,10 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
         PoolLocality::Local
     );
 
-    let host_devs: Vec<(FileDev, ReplicaOrigin)> = cfg_paths
+    let host_devs: Vec<(FileDev, ReplicaId)> = cfg_paths
         .iter()
-        .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
+        .enumerate()
+        .map(|(idx, p)| (FileDev::open(p, true).unwrap(), ReplicaId::Host(idx)))
         .collect();
     let expect_guid = PoolGuid::try_new(array_guid).unwrap();
     let (mirror, assemble_report) =
@@ -849,9 +851,10 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
     );
     let cfg_paths2 = host_config_paths_for_pool(&host_dirs, array_guid);
     create_or_ensure_config_img(&cfg_paths2[0]).unwrap();
-    let host_devs2: Vec<(FileDev, ReplicaOrigin)> = cfg_paths2
+    let host_devs2: Vec<(FileDev, ReplicaId)> = cfg_paths2
         .iter()
-        .map(|p| (FileDev::open(p, true).unwrap(), ReplicaOrigin::Host))
+        .enumerate()
+        .map(|(idx, p)| (FileDev::open(p, true).unwrap(), ReplicaId::Host(idx)))
         .collect();
     let (mirror2, assemble_report2) =
         block_on(ConfigMirror::assemble(host_devs2, Some(&expect_guid))).unwrap();
@@ -1641,12 +1644,24 @@ fn doc1_foreign_import_roundtrip() {
         let p0_p2_fdev = FileDev::open(&p0_p2, true).unwrap();
         let host_fdev = FileDev::open(&host_cfg, true).unwrap();
         let expect_guid = PoolGuid::try_new(array_guid).unwrap();
+        let d0_meta_uuid = PartUuid::try_new(
+            d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
+        )
+        .unwrap();
+        let d1_meta_uuid = PartUuid::try_new(
+            d1_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
+        )
+        .unwrap();
+        let p0_meta_uuid = PartUuid::try_new(
+            p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
+        )
+        .unwrap();
         let (mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
-                (d0_p2_fdev, ReplicaOrigin::Disk),
-                (d1_p2_fdev, ReplicaOrigin::Disk),
-                (p0_p2_fdev, ReplicaOrigin::Disk),
-                (host_fdev, ReplicaOrigin::Host),
+                (d0_p2_fdev, ReplicaId::Disk(d0_meta_uuid)),
+                (d1_p2_fdev, ReplicaId::Disk(d1_meta_uuid)),
+                (p0_p2_fdev, ReplicaId::Disk(p0_meta_uuid)),
+                (host_fdev, ReplicaId::Host(0)),
             ],
             Some(&expect_guid),
         ))

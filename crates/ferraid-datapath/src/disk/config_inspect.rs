@@ -242,7 +242,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::config_page::SlotInspectStatus;
     use ferraid_core::meta::{
@@ -309,8 +309,8 @@ mod tests {
         let meta = make_meta(pool_guid, "mirrored-pool");
         smol::block_on(ConfigMirror::format(
             vec![
-                (FileDev::open(&cfg_a, true).unwrap(), ReplicaOrigin::Host),
-                (FileDev::open(&cfg_b, true).unwrap(), ReplicaOrigin::Host),
+                (FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0)),
+                (FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(1)),
             ],
             meta,
         ))
@@ -361,7 +361,7 @@ mod tests {
 
         let locked = FileDev::open_locked(&cfg).unwrap();
         smol::block_on(ConfigMirror::format(
-            vec![(locked.clone(), ReplicaOrigin::Host)],
+            vec![(locked.clone(), ReplicaId::Host(0))],
             make_meta(pool_guid, "locked-pool"),
         ))
         .unwrap();

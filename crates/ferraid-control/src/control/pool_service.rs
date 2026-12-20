@@ -2463,7 +2463,7 @@ mod tests {
     }
 
     fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
-        use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
             PartUuid, PoolGuid, PoolName,
@@ -2501,10 +2501,10 @@ mod tests {
         };
         let host_paths = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid);
         let mut replicas = Vec::with_capacity(host_paths.len());
-        for p in host_paths {
+        for (host_idx, p) in host_paths.into_iter().enumerate() {
             create_or_ensure_config_img(&p).unwrap();
             let dev = FileDev::open_locked(&p).unwrap();
-            replicas.push((dev, ReplicaOrigin::Host));
+            replicas.push((dev, ReplicaId::Host(host_idx)));
         }
         smol::block_on(ConfigMirror::<FileDev>::format(replicas, meta)).unwrap();
     }

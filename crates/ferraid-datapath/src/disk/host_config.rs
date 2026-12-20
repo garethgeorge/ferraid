@@ -425,7 +425,7 @@ mod tests {
     use crate::io::uring_dev::{UringDev, UringReactor};
     use crate::test_support::tempdir;
     use ferraid_core::blockdev::BlockDev;
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
@@ -538,7 +538,7 @@ mod tests {
         let exe = std::rc::Rc::new(smol::LocalExecutor::new());
         let cfg_path_async = cfg_path.clone();
         let seq = crate::coordinator::drive_to_completion(&exe, &reactor, async move {
-            let mirror = ConfigMirror::format(vec![(udev, ReplicaOrigin::Host)], meta.clone())
+            let mirror = ConfigMirror::format(vec![(udev, ReplicaId::Host(0))], meta.clone())
                 .await
                 .unwrap();
             let s2 = mirror
@@ -575,10 +575,11 @@ mod tests {
         create_or_ensure_config_img(&host_cfg).unwrap();
         let h_dev = FileDev::open(&host_cfg, true).unwrap();
 
+        let p0_meta_pu = meta.members[1].meta_part_uuid.unwrap();
         let _mirror = smol::block_on(ConfigMirror::format(
             vec![
-                (p0_dev.clone(), ReplicaOrigin::Disk),
-                (h_dev.clone(), ReplicaOrigin::Host),
+                (p0_dev.clone(), ReplicaId::Disk(p0_meta_pu)),
+                (h_dev.clone(), ReplicaId::Host(0)),
             ],
             meta,
         ))
@@ -589,7 +590,10 @@ mod tests {
 
         let expected_guid = PoolGuid::try_from(pool_guid).unwrap();
         let (reopened, report) = smol::block_on(ConfigMirror::assemble(
-            vec![(p0_dev, ReplicaOrigin::Disk), (h_dev, ReplicaOrigin::Host)],
+            vec![
+                (p0_dev, ReplicaId::Disk(p0_meta_pu)),
+                (h_dev, ReplicaId::Host(0)),
+            ],
             Some(&expected_guid),
         ))
         .unwrap();
@@ -620,8 +624,8 @@ mod tests {
         // seqno 1 on both dirs, then seqno 2 only on dir_b.
         let m1_mirror = smol::block_on(ConfigMirror::format(
             vec![
-                (FileDev::open(&p1_a, true).unwrap(), ReplicaOrigin::Host),
-                (FileDev::open(&p1_b, true).unwrap(), ReplicaOrigin::Host),
+                (FileDev::open(&p1_a, true).unwrap(), ReplicaId::Host(0)),
+                (FileDev::open(&p1_b, true).unwrap(), ReplicaId::Host(1)),
             ],
             make_meta(g1, "pool-one-old", ConfigPlacement::Host),
         ))
@@ -631,7 +635,7 @@ mod tests {
 
         let expected_g1 = PoolGuid::try_from(g1).unwrap();
         let dir_b_mirror = smol::block_on(ConfigMirror::assemble(
-            vec![(FileDev::open(&p1_b, true).unwrap(), ReplicaOrigin::Host)],
+            vec![(FileDev::open(&p1_b, true).unwrap(), ReplicaId::Host(0))],
             Some(&expected_g1),
         ))
         .unwrap()
@@ -642,7 +646,7 @@ mod tests {
         .unwrap();
 
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&p2_b, true).unwrap(), ReplicaOrigin::Host)],
+            vec![(FileDev::open(&p2_b, true).unwrap(), ReplicaId::Host(0))],
             make_meta(g2, "pool-two", ConfigPlacement::Host),
         ))
         .unwrap();
@@ -720,12 +724,12 @@ mod tests {
             create_or_ensure_config_img(p).unwrap();
         }
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&p_a, true).unwrap(), ReplicaOrigin::Host)],
+            vec![(FileDev::open(&p_a, true).unwrap(), ReplicaId::Host(0))],
             make_meta(g_a, "alpha", ConfigPlacement::Host),
         ))
         .unwrap();
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&p_b, true).unwrap(), ReplicaOrigin::Host)],
+            vec![(FileDev::open(&p_b, true).unwrap(), ReplicaId::Host(0))],
             make_meta(g_b, "abcd1122", ConfigPlacement::Host),
         ))
         .unwrap();

@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ReplicaOrigin, read_best, read_both_slots,
+    CommitPhase, ConfigMirror, ReplicaId, read_best, read_both_slots,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -430,6 +430,8 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
             write_page_durable(&h0c, (p as u64) * PAGE, &p0).await;
         });
     }
+    let baseline_m0 = baseline.members[0].meta_part_uuid.expect("d0 meta uuid");
+    let baseline_m1 = baseline.members[1].meta_part_uuid.expect("d1 meta uuid");
     drive(&mut ex, {
         let d0c = d0.clone();
         let d1c = d1.clone();
@@ -439,9 +441,9 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
             let _ = read_both_slots(&d1c, Some(&baseline_guid)).await;
             let _ = ConfigMirror::read_agree(
                 vec![
-                    (d0c, ReplicaOrigin::Disk),
-                    (d1c, ReplicaOrigin::Disk),
-                    (h0c, ReplicaOrigin::Host),
+                    (d0c, ReplicaId::Disk(baseline_m0)),
+                    (d1c, ReplicaId::Disk(baseline_m1)),
+                    (h0c, ReplicaId::Host(0)),
                 ],
                 None,
             )
@@ -465,6 +467,12 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         .unwrap_or(baseline);
     let hdr_guid = meta.array_guid;
 
+    let m0 = meta.members[0]
+        .meta_part_uuid
+        .unwrap_or_else(|| sample_part_uuid(0x50));
+    let m1 = meta.members[1]
+        .meta_part_uuid
+        .unwrap_or_else(|| sample_part_uuid(0x60));
     let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, phase, Hash128::ZERO)
         .expect("baseline/validated meta encodes cleanly");
     let mut slot1_page = [0u8; PAGE_SIZE];
@@ -488,9 +496,9 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
             let _ = read_best(&d1c, Some(&hdr_guid)).await;
             let _ = ConfigMirror::read_agree(
                 vec![
-                    (d0c, ReplicaOrigin::Disk),
-                    (d1c, ReplicaOrigin::Disk),
-                    (h0c, ReplicaOrigin::Host),
+                    (d0c, ReplicaId::Disk(m0)),
+                    (d1c, ReplicaId::Disk(m1)),
+                    (h0c, ReplicaId::Host(0)),
                 ],
                 Some(&hdr_guid),
             )

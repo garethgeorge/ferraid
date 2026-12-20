@@ -17,8 +17,7 @@
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, ReplicaOrigin, read_best, read_both_slots,
-    write_slot,
+    CommitPhase, ConfigMirror, ConfigStoreError, ReplicaId, read_best, read_both_slots, write_slot,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -1163,10 +1162,12 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
             CONFIG_BYTES,
             substream(hostile_seqno ^ hostile_epoch, "stale"),
         );
+        let m0 = valid_meta.members[0].meta_part_uuid.expect("m0 meta uuid");
+        let m1 = valid_meta.members[1].meta_part_uuid.expect("m1 meta uuid");
         let res = drive(&mut ex, async move {
             write_page_durable(&d, 0, &sealed).await;
             match ConfigMirror::read_agree(
-                vec![(d, ReplicaOrigin::Disk), (d_stale, ReplicaOrigin::Disk)],
+                vec![(d, ReplicaId::Disk(m0)), (d_stale, ReplicaId::Disk(m1))],
                 Some(&array_guid),
             )
             .await
@@ -1232,6 +1233,8 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
         let mut p1 = vec![0u8; PAGE_SIZE];
         rng.fill(p1.as_mut_slice());
 
+        let m0 = m.members[0].meta_part_uuid.expect("m0 meta uuid");
+        let m1 = m.members[1].meta_part_uuid.expect("m1 meta uuid");
         drive(&mut ex, async move {
             write_slot(&d1, 1, 1, 1, CommitPhase::Committed, Hash128::ZERO, &m)
                 .await
@@ -1246,9 +1249,9 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
             let _ = inspect_config_device(&d2).await;
             let _ = ConfigMirror::read_agree(
                 vec![
-                    (d1, ReplicaOrigin::Disk),
-                    (d2, ReplicaOrigin::Disk),
-                    (hd, ReplicaOrigin::Host),
+                    (d1, ReplicaId::Disk(m0)),
+                    (d2, ReplicaId::Disk(m1)),
+                    (hd, ReplicaId::Host(0)),
                 ],
                 Some(&array_guid),
             )

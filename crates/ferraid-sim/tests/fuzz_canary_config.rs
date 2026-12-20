@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberState, PartUuid, PoolGuid, PoolName,
@@ -104,10 +104,13 @@ fn inject_fault(dev: &SimDev, rng: &mut ChaCha8Rng) {
 fn run_seed(seed: u64) -> Result<(), u64> {
     let mut rng: ChaCha8Rng = substream(seed, "config-canary");
     let n_disks = 3 + next_usize(&mut rng, 3); // 3..=5 disks
-    let all_disks: Vec<(SimDev, ReplicaOrigin)> = (0..n_disks)
+    let all_disks: Vec<(SimDev, ReplicaId)> = (0..n_disks)
         .map(|i| {
             let dev_rng = substream(seed, &format!("dev-{i}"));
-            (SimDev::new(DEV_LEN, dev_rng), ReplicaOrigin::Disk)
+            (
+                SimDev::new(DEV_LEN, dev_rng),
+                ReplicaId::Disk(part_uuid((i as u8) + 0x41)),
+            )
         })
         .collect();
 
@@ -141,7 +144,7 @@ fn run_seed(seed: u64) -> Result<(), u64> {
             if let Err((
                 Some(FailedReplica {
                     index: failed_pos,
-                    origin: ReplicaOrigin::Disk,
+                    id: ReplicaId::Disk(_),
                 }),
                 _,
             )) = res

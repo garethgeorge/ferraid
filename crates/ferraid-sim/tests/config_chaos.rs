@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::config_store::{
-    ConfigMirror, ConfigStoreError, FailedReplica, ReplicaOrigin, read_best, read_best_with_slot,
+    ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId, read_best, read_best_with_slot,
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
@@ -107,16 +107,38 @@ fn make_devs(seed: u64, n: usize) -> Vec<SimDev> {
         .collect()
 }
 
-fn replicas(devs: &[SimDev]) -> Vec<(SimDev, ReplicaOrigin)> {
+fn disk_meta_uuid(meta: &ArrayMeta, idx: usize) -> PartUuid {
+    meta.members[idx]
+        .meta_part_uuid
+        .expect("disk meta_part_uuid")
+}
+
+fn replicas(devs: &[SimDev], meta: &ArrayMeta) -> Vec<(SimDev, ReplicaId)> {
+    assert_eq!(devs.len(), meta.members.len());
     devs.iter()
-        .map(|d| (d.clone(), ReplicaOrigin::Disk))
+        .enumerate()
+        .map(|(i, d)| (d.clone(), ReplicaId::Disk(disk_meta_uuid(meta, i))))
         .collect()
 }
 
-fn replicas_by_indices(devs: &[SimDev], indices: &[usize]) -> Vec<(SimDev, ReplicaOrigin)> {
+fn replicas_range(
+    devs: &[SimDev],
+    meta: &ArrayMeta,
+    range: std::ops::Range<usize>,
+) -> Vec<(SimDev, ReplicaId)> {
+    range
+        .map(|i| (devs[i].clone(), ReplicaId::Disk(disk_meta_uuid(meta, i))))
+        .collect()
+}
+
+fn replicas_by_indices(
+    devs: &[SimDev],
+    meta: &ArrayMeta,
+    indices: &[usize],
+) -> Vec<(SimDev, ReplicaId)> {
     indices
         .iter()
-        .map(|&i| (devs[i].clone(), ReplicaOrigin::Disk))
+        .map(|&i| (devs[i].clone(), ReplicaId::Disk(disk_meta_uuid(meta, i))))
         .collect()
 }
 
@@ -201,7 +223,7 @@ fn multi_seed_config_mirror_chaos() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(replicas(&devs), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
         )
         .unwrap_or_else(|e| panic!("seed {seed}: format failed: {e}"));
 
@@ -209,7 +231,7 @@ fn multi_seed_config_mirror_chaos() {
         // Because `next_seqno` is strictly monotonic, no two distinct ArrayMetas
         // may ever share a seqno.
         let mut seqno_model: BTreeMap<u64, ArrayMeta> = BTreeMap::new();
-        seqno_model.insert(1, init_meta);
+        seqno_model.insert(1, init_meta.clone());
         let mut expected_next_seqno: u64 = 2;
         let mut committed_seqno: u64 = 1;
 
@@ -297,7 +319,7 @@ fn multi_seed_config_mirror_chaos() {
                             Err((
                                 Some(FailedReplica {
                                     index: failed_idx,
-                                    origin: ReplicaOrigin::Disk,
+                                    id: ReplicaId::Disk(_),
                                 }),
                                 ConfigStoreError::Dev(_),
                             )) => {
@@ -325,10 +347,11 @@ fn multi_seed_config_mirror_chaos() {
                             } else {
                                 let removed = active.remove(victim_pos);
                                 zombies.push(removed);
-                                mirror.set_replicas(replicas_by_indices(&devs, &active));
+                                mirror
+                                    .set_replicas(replicas_by_indices(&devs, &init_meta, &active));
                             }
                         } else if rng.random_bool(0.3) {
-                            mirror.set_replicas(replicas_by_indices(&devs, &active));
+                            mirror.set_replicas(replicas_by_indices(&devs, &init_meta, &active));
                         }
                     }
 
@@ -419,7 +442,7 @@ fn multi_seed_config_mirror_chaos() {
                         arm_write_trap(d);
                     }
 
-                    let all_reps = replicas_by_indices(&devs, &all_indices);
+                    let all_reps = replicas_by_indices(&devs, &init_meta, &all_indices);
                     let mut reassembled = drive(&mut ex, async move {
                         ConfigMirror::read_agree(all_reps, Some(&array_guid)).await
                     })
@@ -512,7 +535,7 @@ fn multi_seed_config_mirror_chaos() {
         }
 
         // Final full-set `read_agree` sanity check (including zombies): never Diverged.
-        let all_reps = replicas(&devs);
+        let all_reps = replicas(&devs, &init_meta);
         let final_agree = drive(&mut ex, async move {
             ConfigMirror::read_agree(all_reps, Some(&array_guid)).await
         })
@@ -552,7 +575,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             let mut ex = SimExecutor::from_seed(seed);
             let mut mirror = drive(
                 &mut ex,
-                ConfigMirror::format(replicas(&devs), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
             )
             .expect("format");
             let step_start = match mode {
@@ -571,7 +594,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     assert!(err.is_err());
                     mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                     if mode == 1 {
-                        mirror.set_replicas(replicas(&devs));
+                        mirror.set_replicas(replicas(&devs, &init_meta));
                     }
                     let start = ex.step_count();
                     let m_rc = Rc::new(mirror);
@@ -605,7 +628,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     assert_eq!(s3, 3);
                     drop(m_rc);
 
-                    let reps = replicas(&devs);
+                    let reps = replicas(&devs, &init_meta);
                     let assembled = drive(&mut ex, async move {
                         ConfigMirror::read_agree(reps, Some(&array_guid)).await
                     })
@@ -641,7 +664,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                 let mut ex = SimExecutor::from_seed(seed);
                 let mut mirror = drive(
                     &mut ex,
-                    ConfigMirror::format(replicas(&devs), init_meta.clone()),
+                    ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
                 )
                 .expect("format");
 
@@ -663,7 +686,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         });
                         mirror = Rc::try_unwrap(m_rc).ok().unwrap();
                         if mode == 1 {
-                            mirror.set_replicas(replicas(&devs));
+                            mirror.set_replicas(replicas(&devs, &init_meta));
                         }
                         let m_rc = Rc::new(mirror);
                         let m_ref = m_rc.clone();
@@ -695,7 +718,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         assert_eq!(s3, 3);
                         drop(m_rc);
 
-                        let reps = replicas(&devs);
+                        let reps = replicas(&devs, &init_meta);
                         let assembled = drive(&mut ex, async move {
                             ConfigMirror::read_agree(reps, Some(&array_guid)).await
                         })
@@ -781,7 +804,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(replicas(&devs), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
         )
         .expect("format");
 
@@ -870,7 +893,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
             order.swap(i, j);
         }
 
-        let reps = replicas_by_indices(&devs, &order);
+        let reps = replicas_by_indices(&devs, &init_meta, &order);
         let mut assembled = drive(&mut ex, async move {
             ConfigMirror::read_agree(reps, Some(&array_guid)).await
         })
@@ -960,17 +983,17 @@ fn split_brain_partitions_detected_as_diverged() {
         let mut ex = SimExecutor::from_seed(seed);
         let _ = drive(
             &mut ex,
-            ConfigMirror::format(replicas(&devs), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
         )
         .expect("format");
 
         // Partition A = 0..split, Partition B = split..n_disks.
-        let pa_reps = replicas(&devs[..split]);
+        let pa_reps = replicas_range(&devs, &init_meta, 0..split);
         let part_a = drive(&mut ex, async move {
             ConfigMirror::read_agree(pa_reps, Some(&array_guid)).await
         })
         .expect("part A agree");
-        let pb_reps = replicas(&devs[split..]);
+        let pb_reps = replicas_range(&devs, &init_meta, split..n_disks);
         let part_b = drive(&mut ex, async move {
             ConfigMirror::read_agree(pb_reps, Some(&array_guid)).await
         })
@@ -1014,7 +1037,7 @@ fn split_brain_partitions_detected_as_diverged() {
         for d in &devs {
             arm_write_trap(d);
         }
-        let all_p = replicas(&devs);
+        let all_p = replicas(&devs, &init_meta);
         let res = drive(&mut ex, async move {
             ConfigMirror::read_agree(all_p, Some(&array_guid)).await
         });
@@ -1040,21 +1063,21 @@ fn split_brain_partitions_detected_as_diverged() {
     let mut ex = SimExecutor::from_seed(seed);
     let _ = drive(
         &mut ex,
-        ConfigMirror::format(replicas(&devs), init_meta.clone()),
+        ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
     )
     .expect("format");
 
-    let mut same_next = init_meta;
+    let mut same_next = init_meta.clone();
     same_next.array_name = PoolName::new("identical-content").expect("valid pool name");
 
-    let pa_reps = replicas(&devs[..2]);
+    let pa_reps = replicas_range(&devs, &init_meta, 0..2);
     let pa = Rc::new(
         drive(&mut ex, async move {
             ConfigMirror::read_agree(pa_reps, Some(&array_guid)).await
         })
         .unwrap(),
     );
-    let pb_reps = replicas(&devs[2..]);
+    let pb_reps = replicas_range(&devs, &init_meta, 2..4);
     let pb = Rc::new(
         drive(&mut ex, async move {
             ConfigMirror::read_agree(pb_reps, Some(&array_guid)).await
@@ -1070,7 +1093,7 @@ fn split_brain_partitions_detected_as_diverged() {
     drop(pa);
     drop(pb);
 
-    let all_p = replicas(&devs);
+    let all_p = replicas(&devs, &init_meta);
     let agreed = drive(&mut ex, async move {
         ConfigMirror::read_agree(all_p, Some(&array_guid)).await
     })
@@ -1100,7 +1123,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(replicas(&devs), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
             )
             .unwrap(),
         );
@@ -1122,7 +1145,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let m = Rc::new(
             drive(
                 &mut ex,
-                ConfigMirror::format(replicas(&devs), init_meta.clone()),
+                ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
             )
             .unwrap(),
         );
@@ -1143,7 +1166,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             d.power_cut();
         }
 
-        let all_p = replicas(&devs);
+        let all_p = replicas(&devs, &init_meta);
         let (assembled, report) = drive(&mut ex, async move {
             ConfigMirror::assemble(all_p, Some(&array_guid)).await
         })
@@ -1190,7 +1213,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         let mut ex = SimExecutor::from_seed(run_seed);
         let mut mirror = drive(
             &mut ex,
-            ConfigMirror::format(replicas(&devs), init_meta.clone()),
+            ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
         )
         .unwrap();
         // Skip seqno 2 by failing disk 0 on write.
@@ -1223,7 +1246,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
 
     let rf_steps = {
         let (devs, mut ex) = setup_torn_state(seed);
-        let all_p = replicas(&devs);
+        let all_p = replicas(&devs, &init_meta);
         let m = Rc::new(
             drive(&mut ex, async move {
                 ConfigMirror::read_agree(all_p, Some(&array_guid)).await
@@ -1241,7 +1264,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
 
     for cut in 0..=rf_steps {
         let (devs, mut ex) = setup_torn_state(seed ^ cut.wrapping_mul(0x517C));
-        let all_p = replicas(&devs);
+        let all_p = replicas(&devs, &init_meta);
         let m = Rc::new(
             drive(&mut ex, async move {
                 ConfigMirror::read_agree(all_p, Some(&array_guid)).await
@@ -1280,7 +1303,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             );
         }
 
-        let all_p = replicas(&devs);
+        let all_p = replicas(&devs, &init_meta);
         let (final_m, _) = drive(&mut ex, async move {
             ConfigMirror::assemble(all_p, Some(&array_guid)).await
         })

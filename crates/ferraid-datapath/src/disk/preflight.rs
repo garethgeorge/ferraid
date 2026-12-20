@@ -881,7 +881,7 @@ mod tests {
         DEFAULT_META_PARTITION_BYTES, generate_gpt_uuid, plan_member_gpt, write_gpt_layout,
     };
     use crate::test_support::{make_sparse, temp_disk, tempdir};
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::intent::{IntentLog, IntentParams};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
@@ -951,7 +951,12 @@ mod tests {
             let dev = FileDev::open(tmp.path(), true).unwrap();
             let ag = Guid([0x11; 16]);
             let meta = sample_meta(ag, Guid([0x21; 16]), Guid([0x22; 16]));
-            smol::block_on(ConfigMirror::format(vec![(dev, ReplicaOrigin::Disk)], meta)).unwrap();
+            let meta_pu = meta.members[1].meta_part_uuid.unwrap();
+            smol::block_on(ConfigMirror::format(
+                vec![(dev, ReplicaId::Disk(meta_pu))],
+                meta,
+            ))
+            .unwrap();
 
             let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
             assert_eq!(
@@ -1008,8 +1013,9 @@ mod tests {
             let p2_dev = dev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
             let ag = Guid([0xAA; 16]);
             let meta = sample_meta(ag, p1.part_uuid_guid(), p2.part_uuid_guid());
+            let meta_pu = PartUuid::try_from(p2.part_uuid_guid()).unwrap();
             smol::block_on(ConfigMirror::format(
-                vec![(p2_dev, ReplicaOrigin::Disk)],
+                vec![(p2_dev, ReplicaId::Disk(meta_pu))],
                 meta,
             ))
             .unwrap();
@@ -1234,7 +1240,12 @@ mod tests {
         {
             let dev = FileDev::open(existing_ferraid.path(), true).unwrap();
             let meta = sample_meta(Guid([1; 16]), Guid([2; 16]), Guid([3; 16]));
-            smol::block_on(ConfigMirror::format(vec![(dev, ReplicaOrigin::Disk)], meta)).unwrap();
+            let meta_pu = meta.members[1].meta_part_uuid.unwrap();
+            smol::block_on(ConfigMirror::format(
+                vec![(dev, ReplicaId::Disk(meta_pu))],
+                meta,
+            ))
+            .unwrap();
         }
 
         let default = PreflightOpts::default();

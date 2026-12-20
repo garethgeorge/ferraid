@@ -516,7 +516,7 @@ mod tests {
     use super::*;
     use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
     use crate::test_support::{make_sparse, tempdir};
-    use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
@@ -560,7 +560,10 @@ mod tests {
             .slice(p2_off, p2_len)
             .unwrap();
         smol::block_on(ConfigMirror::format(
-            vec![(p2_dev, ReplicaOrigin::Disk)],
+            vec![(
+                p2_dev,
+                ReplicaId::Disk(PartUuid::try_from(meta_uuid).unwrap()),
+            )],
             meta.clone(),
         ))
         .unwrap();

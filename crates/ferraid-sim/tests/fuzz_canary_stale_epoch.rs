@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, ReplicaOrigin};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
@@ -98,8 +98,10 @@ struct CanaryRig {
     region_count: u64,
     data_devs: Vec<SimDev>,
     data_metas: Vec<SimDev>,
+    data_meta_guids: Vec<PartUuid>,
     p0_payload: SimDev,
     p0_meta: SimDev,
+    p0_meta_guid: PartUuid,
     p0_intent: SimDev,
     host: SimDev,
     oracle: Vec<Vec<u8>>,
@@ -131,22 +133,26 @@ impl CanaryRig {
         let host = SimDev::new(CONFIG_DEV_BYTES, substream(seed, "host"));
 
         let mut members = Vec::with_capacity(n_data + 1);
+        let mut data_meta_guids = Vec::with_capacity(n_data);
         for i in 0..n_data {
+            let dmeta = make_part_uuid(0xF0, i as u8, seed);
+            data_meta_guids.push(dmeta);
             members.push(MemberMeta::new_data(
                 make_part_uuid(0xD0, i as u8, seed),
                 DataSlot::new(i as u8).expect("valid data slot"),
                 MemberState::Ok,
                 disk_len,
-                Some(make_part_uuid(0xF0, i as u8, seed)),
+                Some(dmeta),
             ));
         }
+        let p0_meta_guid = make_part_uuid(0xF8, 0, seed);
         members.push(MemberMeta::new_parity(
             p0_guid,
             ParityKind::P,
             MemberState::Ok,
             parity_len,
             0,
-            Some(make_part_uuid(0xF8, 0, seed)),
+            Some(p0_meta_guid),
             Some(make_part_uuid(0xE8, 0, seed)),
         ));
 
@@ -178,12 +184,13 @@ impl CanaryRig {
             });
         }
         {
-            let mut replicas: Vec<(SimDev, ReplicaOrigin)> = data_metas
+            let mut replicas: Vec<(SimDev, ReplicaId)> = data_metas
                 .iter()
-                .map(|d| (d.clone(), ReplicaOrigin::Disk))
+                .zip(data_meta_guids.iter())
+                .map(|(d, &mu)| (d.clone(), ReplicaId::Disk(mu)))
                 .collect();
-            replicas.push((p0_meta.clone(), ReplicaOrigin::Disk));
-            replicas.push((host.clone(), ReplicaOrigin::Host));
+            replicas.push((p0_meta.clone(), ReplicaId::Disk(p0_meta_guid)));
+            replicas.push((host.clone(), ReplicaId::Host(0)));
             let mirror = drive(
                 ex,
                 async move { ConfigMirror::format(replicas, meta).await },
@@ -224,22 +231,25 @@ impl CanaryRig {
             region_count,
             data_devs,
             data_metas,
+            data_meta_guids,
             p0_payload,
             p0_meta,
+            p0_meta_guid,
             p0_intent,
             host,
             oracle,
         }
     }
 
-    fn all_meta_replicas(&self, host: &SimDev) -> Vec<(SimDev, ReplicaOrigin)> {
-        let mut out: Vec<(SimDev, ReplicaOrigin)> = self
+    fn all_meta_replicas(&self, host: &SimDev) -> Vec<(SimDev, ReplicaId)> {
+        let mut out: Vec<(SimDev, ReplicaId)> = self
             .data_metas
             .iter()
-            .map(|d| (d.clone(), ReplicaOrigin::Disk))
+            .zip(self.data_meta_guids.iter())
+            .map(|(d, &mu)| (d.clone(), ReplicaId::Disk(mu)))
             .collect();
-        out.push((self.p0_meta.clone(), ReplicaOrigin::Disk));
-        out.push((host.clone(), ReplicaOrigin::Host));
+        out.push((self.p0_meta.clone(), ReplicaId::Disk(self.p0_meta_guid)));
+        out.push((host.clone(), ReplicaId::Host(0)));
         out
     }
 
@@ -262,7 +272,7 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         let h = rig.host.clone();
         let ag = rig.array_guid;
         drive(&mut ex, async move {
-            ConfigMirror::read_agree(vec![(h, ReplicaOrigin::Host)], Some(&ag)).await
+            ConfigMirror::read_agree(vec![(h, ReplicaId::Host(0))], Some(&ag)).await
         })
         .unwrap()
     };
