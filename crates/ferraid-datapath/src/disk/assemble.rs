@@ -38,7 +38,7 @@ use crate::disk::host_config::{
     resolve_host_config_dirs,
 };
 use crate::disk::identity_bind::{self, CandidateDevice, bind_array_members, guid_eq};
-use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlice};
+use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlice, SliceOrigin};
 use crate::disk::select::{PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
@@ -342,19 +342,19 @@ fn try_open_partition_leaf_for_member(
     if !is_block_partition(&canon) {
         return Ok(None);
     }
-    let Some((pu, gpt_type_guid, _)) = lookup_kernel_partition_table_by_path(&canon) else {
+    let Some(id) = lookup_kernel_partition_table_by_path(&canon) else {
         return Ok(None);
     };
-    if Guid::parse(&pu).ok() != Some(m.part_uuid.as_guid()) {
+    if id.part_uuid != m.part_uuid {
         return Ok(None);
     }
     let invalid_type = match m.role() {
-        MemberRole::Data => gpt_type_guid.as_deref().is_some_and(|g| {
-            guid_eq(g, FERRAID_META_TYPE_GUID)
-                || guid_eq(g, FERRAID_PARITY_TYPE_GUID)
-                || guid_eq(g, FERRAID_INTENT_TYPE_GUID)
-        }),
-        MemberRole::Parity => is_special_gpt_type(gpt_type_guid.as_deref()),
+        MemberRole::Data => {
+            guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
+                || guid_eq(&id.gpt_type_guid, FERRAID_PARITY_TYPE_GUID)
+                || guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID)
+        }
+        MemberRole::Parity => is_special_gpt_type(Some(id.gpt_type_guid.as_str())),
     };
     if invalid_type {
         return Ok(None);
@@ -434,10 +434,9 @@ fn resolve_parity_intent_part(
                     slice.gpt_type_guid
                 );
             }
-            let slice_parent = if slice.part_num.is_some() {
-                Some(disk.dev_num)
-            } else {
-                disk.parent_dev_num
+            let slice_parent = match slice.origin {
+                SliceOrigin::GptVirtual => Some(disk.dev_num),
+                SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
             };
             let same_disk = parity_key == Some(disk.key)
                 || (parity_parent.is_some() && parity_parent == slice_parent)
@@ -468,17 +467,14 @@ fn resolve_parity_intent_part(
             .then(|| resolve_parent_dev_num(dev_num.0, dev_num.1))
             .flatten();
         if let Some(parent) = parent_dev_num
-            && let Some((_, gpt_type, _)) =
-                lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
-            && !gpt_type
-                .as_deref()
-                .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+            && let Some(id) = lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
+            && !guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID)
         {
             bail!(
-                "parity member '{}' intent partition {uuid_str} ({}) has GPT type {:?}, expected {FERRAID_INTENT_TYPE_GUID}",
+                "parity member '{}' intent partition {uuid_str} ({}) has GPT type {}, expected {FERRAID_INTENT_TYPE_GUID}",
                 m.label(),
                 canon.display(),
-                gpt_type
+                id.gpt_type_guid
             );
         }
         let same_disk = parity_key == Some(key)
@@ -506,11 +502,10 @@ fn find_slice_for_candidate<'a>(
     disks: &'a [ProbedDisk],
     cand: &CandidateDevice,
 ) -> Option<(&'a ProbedDisk, &'a ProbedSlice)> {
-    let cand_pu = cand.part_uuid.as_deref().and_then(|s| Guid::parse(s).ok());
     for disk in disks {
         for slice in &disk.slices {
             if slice.path == cand.path
-                && slice.part_uuid == cand_pu
+                && slice.part_uuid == cand.part_uuid
                 && slice.slice_len == cand.dev_len_bytes
             {
                 return Some((disk, slice));
@@ -799,10 +794,9 @@ fn open_pool_locked(
             }
 
             let intent_part = if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-                let slice_parent = if slice.part_num.is_some() {
-                    Some(disk.dev_num)
-                } else {
-                    disk.parent_dev_num
+                let slice_parent = match slice.origin {
+                    SliceOrigin::GptVirtual => Some(disk.dev_num),
+                    SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
                 };
                 resolve_parity_intent_part(
                     m,
@@ -1340,21 +1334,21 @@ mod tests {
         let disk_len: u64 = 20 << 20;
         let lbs: u64 = 512;
         make_sparse(path, disk_len);
-        let parts = plan_member_gpt(disk_len, lbs, role, label, pool_name, has_cfg, 0).unwrap();
-        let pu = parts[0].part_uuid_guid();
-        let p1_len = parts[0].len_bytes(lbs);
-        let (mu, p2_coord) = if has_cfg {
-            (
-                parts[1].part_uuid_guid(),
+        let planned = plan_member_gpt(disk_len, lbs, role, label, pool_name, has_cfg, 0).unwrap();
+        let pu = planned.payload.part_uuid_guid();
+        let p1_len = planned.payload.len_bytes(lbs);
+        let (mu, p2_coord) = match planned.meta {
+            Some(ref meta) => (
+                meta.part_uuid_guid(),
                 Some((
                     path.to_path_buf(),
-                    parts[1].start_bytes(lbs),
-                    parts[1].len_bytes(lbs),
+                    meta.start_bytes(lbs),
+                    meta.len_bytes(lbs),
                 )),
-            )
-        } else {
-            (Guid::ZERO, None)
+            ),
+            None => (Guid::ZERO, None),
         };
+        let parts = planned.partitions();
         let f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1429,7 +1423,7 @@ mod tests {
             let layout = crate::disk::member_format::find_member_gpt_layout(&p)
                 .unwrap()
                 .unwrap();
-            let meta_uuid = PartUuid::try_from(layout.p2_part_uuid.unwrap()).unwrap();
+            let meta_uuid = layout.meta_part_uuid.unwrap();
             let dev = FileDev::open(&p, true).unwrap().slice(off, len).unwrap();
             mirror_inputs.push((dev, ReplicaId::Disk(meta_uuid)));
         }

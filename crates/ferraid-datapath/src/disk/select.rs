@@ -429,7 +429,7 @@ mod tests {
         let lbs: u64 = 512;
         make_sparse(path, disk_len);
         let m = &meta.members[member_idx];
-        let mut parts = plan_member_gpt(
+        let mut planned = plan_member_gpt(
             disk_len,
             lbs,
             m.role(),
@@ -439,10 +439,12 @@ mod tests {
             0,
         )
         .unwrap();
-        parts[0].part_uuid = *m.part_uuid.as_bytes();
-        parts[1].part_uuid = *m.meta_part_uuid.unwrap().as_bytes();
-        let p2_off = parts[1].start_bytes(lbs);
-        let p2_len = parts[1].len_bytes(lbs);
+        planned.payload.part_uuid = *m.part_uuid.as_bytes();
+        let meta_part = planned.meta.as_mut().unwrap();
+        meta_part.part_uuid = *m.meta_part_uuid.unwrap().as_bytes();
+        let p2_off = meta_part.start_bytes(lbs);
+        let p2_len = meta_part.len_bytes(lbs);
+        let parts = planned.partitions();
         let f = OpenOptions::new()
             .read(true)
             .write(true)

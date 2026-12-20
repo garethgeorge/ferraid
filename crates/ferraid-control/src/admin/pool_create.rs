@@ -28,7 +28,7 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_IO_ALIGN, MIN_IO_ALIGN,
-    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+    MemberMeta, MemberRole, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
@@ -340,22 +340,17 @@ pub fn format_pool_with_options(
                 let fmt = commit_gpt_member(&path, &lock, &plan)
                     .with_context(|| format!("format member {label} ({})", path.display()))?;
                 wrote_block_gpt |= fmt.wrote_block_gpt;
-                let meta_bytes = fmt.p2_len.unwrap_or(0);
+                let meta_bytes = fmt.meta_len.unwrap_or(0);
+                let part_uuid = fmt.part_uuid;
+                let meta_part_uuid = fmt.meta_part_uuid;
                 report_disks.push(FormatDiskReport {
                     label,
-                    guid: fmt.part_uuid,
+                    guid: part_uuid.as_guid(),
                     path,
                     role,
                     usable_bytes: fmt.usable_bytes,
                     meta_bytes,
                 });
-                let part_uuid = PartUuid::try_from(fmt.part_uuid)
-                    .context("member partition GUID must be non-zero")?;
-                let meta_part_uuid = fmt
-                    .has_config
-                    .then(|| PartUuid::try_from(fmt.meta_part_uuid))
-                    .transpose()
-                    .context("member meta partition GUID must be non-zero")?;
                 members.push(match role {
                     MemberRole::Data => MemberMeta::new_data(
                         part_uuid,
@@ -376,24 +371,23 @@ pub fn format_pool_with_options(
                         None,
                     ),
                 });
-                if let Some(p2_slice) = fmt.p2_slice {
+                if let Some(meta_slice) = fmt.meta_slice {
                     let meta_pu = meta_part_uuid
-                        .context("formatted Partition 2 slice missing meta_part_uuid")?;
-                    mirror_replicas.push((p2_slice, ReplicaId::Disk(meta_pu)));
+                        .context("formatted meta partition slice missing meta_part_uuid")?;
+                    mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
                 }
                 held_locks.push(lock);
             }
             PlannedMember::ZeroTouch { _lock, probed } => {
+                let part_uuid = probed.part_uuid;
                 report_disks.push(FormatDiskReport {
                     label,
-                    guid: probed.part_uuid,
+                    guid: part_uuid.as_guid(),
                     path,
                     role,
                     usable_bytes: probed.usable_bytes,
                     meta_bytes: 0,
                 });
-                let part_uuid = PartUuid::try_from(probed.part_uuid)
-                    .context("member partition GUID must be non-zero")?;
                 members.push(match role {
                     MemberRole::Data => MemberMeta::new_data(
                         part_uuid,
@@ -531,28 +525,11 @@ mod tests {
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::FileExt;
     use std::path::Path;
+    use xxhash_rust::xxh3::xxh3_128;
 
-    fn file_digest(path: &Path) -> [u64; 4] {
+    fn file_digest(path: &Path) -> u128 {
         let bytes = std::fs::read(path).unwrap();
-        let mut h = [
-            0x6a09_e667_f3bc_c908u64,
-            0xbb67_ae85_84ca_a73bu64,
-            0x3c6e_f372_fe94_f82bu64,
-            0xa54f_f53a_5f1d_36f1u64,
-        ];
-        for (i, chunk) in bytes.chunks(8).enumerate() {
-            let mut v = 0u64;
-            for (k, &b) in chunk.iter().enumerate() {
-                v |= u64::from(b) << (k * 8);
-            }
-            let lane = i & 3;
-            h[lane] = h[lane]
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add(v ^ (i as u64));
-            h[lane] = h[lane].rotate_left(27);
-        }
-        h[0] ^= bytes.len() as u64;
-        h
+        xxh3_128(&bytes)
     }
 
     // 20 MiB equal-sized disks: P1 = 18 MiB on both data & parity, P2 = 1 MiB.
@@ -603,15 +580,15 @@ mod tests {
         for (i, path) in data.iter().chain(parity.iter()).enumerate() {
             let layout = find_member_gpt_layout(path).unwrap().expect("member GPT");
             assert_eq!(layout.partition_count, 2);
-            assert_eq!(layout.p1_len, rep.disks[i].usable_bytes);
-            assert_eq!(layout.p1_is_ferraid_parity, i >= 2);
-            assert_eq!(layout.p1_part_uuid, rep.disks[i].guid);
-            assert_eq!(layout.p2_len, Some(DEFAULT_META_PARTITION_BYTES));
+            assert_eq!(layout.payload_len, rep.disks[i].usable_bytes);
+            assert_eq!(layout.payload_is_ferraid_parity, i >= 2);
+            assert_eq!(layout.payload_part_uuid.as_guid(), rep.disks[i].guid);
+            assert_eq!(layout.meta_len, Some(DEFAULT_META_PARTITION_BYTES));
             let fdev = FileDev::open(path, false).unwrap();
             let p2_slice = fdev
-                .slice(layout.p2_start.unwrap(), layout.p2_len.unwrap())
+                .slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
                 .unwrap();
-            let meta_pu = PartUuid::try_from(layout.p2_part_uuid.unwrap()).unwrap();
+            let meta_pu = layout.meta_part_uuid.unwrap();
             p2_devs.push((p2_slice, ReplicaId::Disk(meta_pu)));
         }
 
@@ -750,9 +727,9 @@ mod tests {
         let layout = find_member_gpt_layout(&d0).unwrap().unwrap();
         assert_eq!(layout.disk_guid, orig_disk_guid);
         assert_eq!(layout.partition_count, 2);
-        assert_eq!(layout.p1_part_uuid.to_string(), orig_p1_uuid);
-        assert_eq!(layout.p1_start, p1_start);
-        assert_eq!(layout.p1_len, p1_len);
+        assert_eq!(layout.payload_part_uuid.to_string(), orig_p1_uuid);
+        assert_eq!(layout.payload_start, p1_start);
+        assert_eq!(layout.payload_len, p1_len);
         let mut p1_entry_after = [0u8; 128];
         df.read_exact_at(&mut p1_entry_after, 1024).unwrap();
         assert_eq!(p1_entry_after, p1_entry_before);

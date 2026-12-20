@@ -145,15 +145,15 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
         let plan =
             plan_gpt_member(path, &lock, MemberRole::Data, false, has_d_cfg, res_d, name).unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
-        let p2_slice = fmt.p2_slice.unwrap();
-        let meta_pu = PartUuid::try_from(fmt.meta_part_uuid).unwrap();
-        mirror_replicas.push((p2_slice, ReplicaId::Disk(meta_pu)));
+        let meta_slice = fmt.meta_slice.unwrap();
+        let meta_pu = fmt.meta_part_uuid.unwrap();
+        mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
         members.push(MemberMeta::new_data(
-            PartUuid::try_from(fmt.part_uuid).unwrap(),
+            fmt.part_uuid,
             DataSlot::new(i as u8).unwrap(),
             MemberState::Ok,
             fmt.usable_bytes,
-            fmt.has_config.then_some(meta_pu),
+            fmt.meta_part_uuid,
         ));
     }
 
@@ -172,8 +172,13 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     .unwrap();
     let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
     let p0_guid = p_fmt.part_uuid;
-    let iparams =
-        intent_params_with_epoch(*array_guid.as_bytes(), p0_guid.0, region, parity_cover, 0);
+    let iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        *p0_guid.as_bytes(),
+        region,
+        parity_cover,
+        0,
+    );
     format_host_intent_file(
         &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p0_guid.to_hex()),
         &iparams,
@@ -181,17 +186,17 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     .unwrap();
     assert_eq!(members[0].usable_bytes, p_fmt.usable_bytes);
     assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
-    let p1_start = p_fmt.p1_start;
+    let p1_start = p_fmt.payload_start;
     let p1_len = p_fmt.usable_bytes;
-    let p_meta_pu = PartUuid::try_from(p_fmt.meta_part_uuid).unwrap();
-    mirror_replicas.push((p_fmt.p2_slice.unwrap(), ReplicaId::Disk(p_meta_pu)));
+    let p_meta_pu = p_fmt.meta_part_uuid.unwrap();
+    mirror_replicas.push((p_fmt.meta_slice.unwrap(), ReplicaId::Disk(p_meta_pu)));
     members.push(MemberMeta::new_parity(
-        PartUuid::try_from(p0_guid).unwrap(),
+        p0_guid,
         ParityKind::P,
         MemberState::Ok,
         p1_len,
         0,
-        p_fmt.has_config.then_some(p_meta_pu),
+        p_fmt.meta_part_uuid,
         None,
     ));
 
@@ -222,7 +227,7 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
         d1,
         p0,
         array_guid,
-        p0_guid,
+        p0_guid: p0_guid.as_guid(),
         p1_start,
         p1_len,
         region_size: region,
@@ -421,7 +426,10 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert_eq!(spare_layout.partition_count, 2);
     let spare_fdev = FileDev::open(&d1_spare, false).unwrap();
     let spare_p2 = spare_fdev
-        .slice(spare_layout.p2_start.unwrap(), spare_layout.p2_len.unwrap())
+        .slice(
+            spare_layout.meta_start.unwrap(),
+            spare_layout.meta_len.unwrap(),
+        )
         .unwrap();
     let spare_rep = smol::block_on(inspect_config_device(&spare_p2)).unwrap();
     assert!(
@@ -702,14 +710,21 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     let d0_tbl = write_test_gpt_linux_p1(&d0, disk_len, "d0");
     let d1_tbl = write_test_gpt_linux_p1(&d1, disk_len, "d1");
     let p0_tbl = write_test_gpt_linux_p1(&p0, disk_len, "p0");
-    let usable_len = d0_tbl.partition(1).unwrap().len_bytes(512);
+    let usable_len = d0_tbl
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap()
+        .len_bytes(512);
     let d0 = fs::canonicalize(&d0).unwrap();
     let d1 = fs::canonicalize(&d1).unwrap();
     let p0 = fs::canonicalize(&p0).unwrap();
 
     let array_guid = generate_guid().unwrap();
     let make_member = |role: MemberRole, slot: u8, tbl: &crate::disk::gpt::GptTable| {
-        let part_uuid = PartUuid::try_from(tbl.partition(1).unwrap().part_uuid_guid()).unwrap();
+        let part_uuid = tbl
+            .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+            .unwrap()
+            .part_uuid_typed()
+            .unwrap();
         match role {
             MemberRole::Data => MemberMeta::new_data(
                 part_uuid,
@@ -829,7 +844,7 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         assert!(
             find_member_gpt_layout(p)
                 .unwrap()
-                .is_some_and(|l| l.p2_part_uuid.is_none()),
+                .is_some_and(|l| l.meta_part_uuid.is_none()),
             "host-only placement must not allocate Partition 2 on {}",
             p.display()
         );
@@ -871,7 +886,7 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     assert!(
         find_member_gpt_layout(&p0_new)
             .unwrap()
-            .is_some_and(|l| l.p2_part_uuid.is_none()),
+            .is_some_and(|l| l.meta_part_uuid.is_none()),
         "host-only replacement spare must not carry Partition 2"
     );
 
@@ -1287,9 +1302,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     )
     .unwrap();
     let fmt = commit_gpt_member(&resume_spare, &lock, &plan).unwrap();
-    let sp1_start = fmt.p1_start;
-    let new_part_uuid = fmt.part_uuid;
-    let new_meta_part_uuid = fmt.meta_part_uuid;
+    let sp1_start = fmt.payload_start;
+    let new_part_uuid = fmt.part_uuid.as_guid();
+    let new_meta_part_uuid = fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
     let iparams = intent_params_with_epoch(
         *fx.array_guid.as_bytes(),
         new_part_uuid.0,
@@ -1402,9 +1417,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     )
     .unwrap();
     let ep_fmt = commit_gpt_member(&ep_spare, &lock, &ep_plan).unwrap();
-    let ep_p1_start = ep_fmt.p1_start;
-    let ep_part_uuid = ep_fmt.part_uuid;
-    let ep_meta_part_uuid = ep_fmt.meta_part_uuid;
+    let ep_p1_start = ep_fmt.payload_start;
+    let ep_part_uuid = ep_fmt.part_uuid.as_guid();
+    let ep_meta_part_uuid = ep_fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
     let ep_iparams = intent_params_with_epoch(
         *fx_ep.array_guid.as_bytes(),
         ep_part_uuid.0,
@@ -1511,14 +1526,14 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         )
         .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
-        let meta_pu = PartUuid::try_from(fmt.meta_part_uuid).unwrap();
-        mirror_replicas.push((fmt.p2_slice.unwrap(), ReplicaId::Disk(meta_pu)));
+        let meta_pu = fmt.meta_part_uuid.unwrap();
+        mirror_replicas.push((fmt.meta_slice.unwrap(), ReplicaId::Disk(meta_pu)));
         members.push(MemberMeta::new_data(
-            PartUuid::try_from(fmt.part_uuid).unwrap(),
+            fmt.part_uuid,
             DataSlot::new(i as u8).unwrap(),
             MemberState::Ok,
             fmt.usable_bytes,
-            fmt.has_config.then_some(meta_pu),
+            fmt.meta_part_uuid,
         ));
     }
     let usable = members[0].usable_bytes;
@@ -1563,9 +1578,15 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &p0_specs,
     )
     .unwrap();
-    let p0_p1 = p0_tbl.partition(1).unwrap();
-    let p0_p2 = p0_tbl.partition(2).unwrap();
-    let p0_p3 = p0_tbl.partition(3).unwrap();
+    let p0_p1 = p0_tbl
+        .find_unique_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)
+        .unwrap();
+    let p0_p2 = p0_tbl
+        .find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+        .unwrap();
+    let p0_p3 = p0_tbl
+        .find_unique_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)
+        .unwrap();
     let p0_fdev = FileDev::open(&p0, true).unwrap();
     let p0_p2_slice = p0_fdev
         .slice(p0_p2.start_bytes(lbs), p0_p2.len_bytes(lbs))
@@ -1634,14 +1655,16 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &nvme_specs,
     )
     .unwrap();
-    let nvme_p1 = nvme_tbl.partition(1).unwrap();
+    let nvme_p1 = nvme_tbl
+        .find_unique_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)
+        .unwrap();
     let nvme_fdev = FileDev::open(&nvme, true).unwrap();
     let nvme_slice = nvme_fdev
         .slice(nvme_p1.start_bytes(lbs), nvme_p1.len_bytes(lbs))
         .unwrap();
     let q0_iparams = intent_params_with_epoch(
         *array_guid.as_bytes(),
-        q0_fmt.part_uuid.0,
+        *q0_fmt.part_uuid.as_bytes(),
         region,
         usable,
         0,
@@ -1651,16 +1674,16 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &q0_iparams,
     ))
     .unwrap();
-    let q0_meta_pu = PartUuid::try_from(q0_fmt.meta_part_uuid).unwrap();
-    mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaId::Disk(q0_meta_pu)));
+    let q0_meta_pu = q0_fmt.meta_part_uuid.unwrap();
+    mirror_replicas.push((q0_fmt.meta_slice.unwrap(), ReplicaId::Disk(q0_meta_pu)));
     members.push(MemberMeta::new_parity(
-        PartUuid::try_from(q0_fmt.part_uuid).unwrap(),
+        q0_fmt.part_uuid,
         ParityKind::Q,
         MemberState::Ok,
         q0_fmt.usable_bytes,
         0,
-        q0_fmt.has_config.then_some(q0_meta_pu),
-        Some(PartUuid::try_from(nvme_p1.part_uuid_guid()).unwrap()),
+        q0_fmt.meta_part_uuid,
+        Some(nvme_p1.part_uuid_typed().unwrap()),
     ));
 
     let meta = ArrayMeta {
@@ -1715,8 +1738,8 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     )
     .unwrap();
     let sp_fmt = commit_gpt_member(&p0_spare, &sp_lock, &sp_plan).unwrap();
-    let sp_part_uuid = sp_fmt.part_uuid;
-    let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
+    let sp_part_uuid = sp_fmt.part_uuid.as_guid();
+    let sp_meta_part_uuid = sp_fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
     drop(sp_fmt);
     drop(sp_lock);
     let sp_iparams =

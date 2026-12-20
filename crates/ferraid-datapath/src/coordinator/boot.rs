@@ -39,8 +39,7 @@ use crate::disk::assemble::{
 use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::member_format::{
-    ensure_external_intent_file, format_parity_intent, generate_guid, intent_params_with_epoch,
-    open_parity_intent,
+    ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
 use crate::disk::rebuild_state::{
     member_matches_part_uuid, read_rebuild_state, rebuild_state_path, remove_rebuild_state,
@@ -187,7 +186,8 @@ pub(super) struct MatchedResumeSpare {
     pub(super) dref: DiskRef,
     pub(super) role: MemberRole,
     pub(super) old_guid: Guid,
-    pub(super) spare_guid: Guid,
+    pub(super) expected_payload_uuid: PartUuid,
+    pub(super) expected_meta_uuid: Option<PartUuid>,
     pub(super) cursor_granule: u64,
     pub(super) recompute_regions: Vec<u64>,
     pub(super) new_intent_part_uuid: Guid,
@@ -932,16 +932,16 @@ fn resolve_resume_plan(
             && c.meta_part_uuid == Some(rstate.new_meta_part_uuid))
             || c.part_uuid == Some(rstate.new_part_uuid)
     }) {
-        let spare_guid = match cand.part_uuid {
-            Some(g) => g,
-            None => generate_guid()?,
-        };
+        let expected_payload_uuid = PartUuid::try_from(rstate.new_part_uuid)
+            .map_err(|e| anyhow::anyhow!("rebuild.state has invalid new_part_uuid: {e}"))?;
+        let expected_meta_uuid = PartUuid::try_new(rstate.new_meta_part_uuid);
         return Ok(Some(MatchedResumeSpare {
             member_label: old_label,
             dref,
             role: old_m.role(),
             old_guid: old_m.part_uuid.as_guid(),
-            spare_guid,
+            expected_payload_uuid,
+            expected_meta_uuid,
             cursor_granule,
             recompute_regions,
             new_intent_part_uuid: rstate.new_intent_part_uuid,
@@ -966,7 +966,9 @@ fn resolve_resume_plan(
                 dref,
                 role: old_m.role(),
                 old_guid: old_m.part_uuid.as_guid(),
-                spare_guid: generate_guid()?,
+                expected_payload_uuid: old_m.part_uuid,
+                expected_meta_uuid: PartUuid::try_new(rstate.new_meta_part_uuid)
+                    .or(old_m.meta_part_uuid),
                 cursor_granule,
                 recompute_regions,
                 new_intent_part_uuid: rstate.new_intent_part_uuid,

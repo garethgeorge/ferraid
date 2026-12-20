@@ -23,7 +23,7 @@ use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReplicaKind {
     ConfigImg,
-    GptPartition2,
+    GptMetaPartition,
     PartitionOrRaw,
 }
 
@@ -31,7 +31,7 @@ impl ConfigReplicaKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ConfigImg => "config_img",
-            Self::GptPartition2 => "gpt_partition_2",
+            Self::GptMetaPartition => "gpt_meta_partition",
             Self::PartitionOrRaw => "partition_or_raw",
         }
     }
@@ -111,7 +111,7 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
             .into_iter()
             .map(|s| ConfigReplicaLocation {
                 path: path.to_path_buf(),
-                kind: ConfigReplicaKind::GptPartition2,
+                kind: ConfigReplicaKind::GptMetaPartition,
                 disk_guid: Some(disk_guid.clone()),
                 part_uuid: Some(s.part_uuid_guid()),
                 slice_offset: Some(s.start_bytes(tl)),
@@ -202,7 +202,7 @@ pub fn resolve_config_replica_locations(
                     kind: if whole {
                         ConfigReplicaKind::PartitionOrRaw
                     } else {
-                        ConfigReplicaKind::GptPartition2
+                        ConfigReplicaKind::GptMetaPartition
                     },
                     disk_guid: rep.disk_guid,
                     part_uuid: rep.part_uuid,
@@ -451,5 +451,91 @@ mod tests {
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, cfg);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
+    }
+
+    #[test]
+    fn gpt_meta_partition_in_non_slot_2_reports_gpt_meta_partition_kind() {
+        use crate::disk::gpt::{
+            EFI_SYSTEM_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            generate_gpt_uuid, write_gpt_layout,
+        };
+        use crate::test_support::make_sparse;
+        use std::fs::OpenOptions;
+
+        let tmp = tempdir();
+        let disk_path = tmp.path().join("non_slot2_meta.img");
+        let dev_len = 16u64 << 20;
+        let lbs = 512u64;
+        make_sparse(&disk_path, dev_len);
+
+        let esp_uuid = generate_gpt_uuid().unwrap();
+        let data_uuid = generate_gpt_uuid().unwrap();
+        let meta_uuid = generate_gpt_uuid().unwrap();
+        let specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: EFI_SYSTEM_TYPE_GUID_BYTES,
+                part_uuid: esp_uuid,
+                first_lba: (1 << 20) / lbs,
+                last_lba: (2 << 20) / lbs - 1,
+                attributes: 0,
+                name: "esp".into(),
+            },
+            GptPartition {
+                part_num: 3,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: data_uuid,
+                first_lba: (2 << 20) / lbs,
+                last_lba: (10 << 20) / lbs - 1,
+                attributes: 0,
+                name: "data".into(),
+            },
+            GptPartition {
+                part_num: 4,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: meta_uuid,
+                first_lba: (10 << 20) / lbs,
+                last_lba: (11 << 20) / lbs - 1,
+                attributes: 0,
+                name: "ferraid-meta-slot4".into(),
+            },
+        ];
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .unwrap();
+        let tbl = write_gpt_layout(&f, dev_len, lbs, generate_gpt_uuid().unwrap(), &specs).unwrap();
+        let meta_part = tbl
+            .find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .unwrap();
+        let meta_pu = meta_part.part_uuid_typed().unwrap();
+        let slice = FileDev::from_file(f)
+            .unwrap()
+            .slice(meta_part.start_bytes(lbs), meta_part.len_bytes(lbs))
+            .unwrap();
+        let pool_guid = guid(88);
+        smol::block_on(ConfigMirror::format(
+            vec![(slice, ReplicaId::Disk(meta_pu))],
+            make_meta(pool_guid, "slot4-pool"),
+        ))
+        .unwrap();
+
+        let locs =
+            resolve_config_replica_locations(disk_path.to_str().unwrap(), &[], None, &[]).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].kind, ConfigReplicaKind::GptMetaPartition);
+        assert_eq!(locs[0].kind.as_str(), "gpt_meta_partition");
+        assert_eq!(
+            serde_json::to_string(&locs[0].kind).unwrap(),
+            "\"gpt_meta_partition\""
+        );
+        assert_eq!(locs[0].part_uuid, Some(meta_pu.as_guid()));
+
+        let rep = inspect_config_location(&locs[0]).unwrap();
+        assert!(matches!(
+            rep.slots[rep.active_slot.unwrap()],
+            SlotInspectStatus::Valid(ref d) if d.meta.array_name == "slot4-pool"
+        ));
     }
 }

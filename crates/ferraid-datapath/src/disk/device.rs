@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::file_dev::FileDev;
+use ferraid_core::meta::PartUuid;
 
-use crate::disk::gpt::read_gpt;
+use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
 use crate::io::backing_geometry;
 
 /// Default device-scan directory: stable-by-id symlinks to every disk and
@@ -580,42 +581,101 @@ pub fn scan_whole_block_devices() -> Vec<PathBuf> {
     scan_whole_block_devices_in(Path::new("/sys/block"), Path::new("/dev"))
 }
 
-/// Best-effort lookup of `(part_uuid, gpt_type_guid, disk_guid)` for a
-/// Linux kernel block partition node by reading its parent whole disk's GPT.
-pub fn lookup_kernel_partition_table(
+/// Verified GPT identity of a Linux kernel block partition node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelPartitionIdentity {
+    pub part_uuid: PartUuid,
+    pub gpt_type_guid: String,
+    pub disk_guid: String,
+}
+
+/// Linux sysfs `/sys/dev/block/<maj>:<min>/{start,size}` values are ALWAYS
+/// reported in 512-byte sectors, even on 4Kn disks.
+const SYSFS_SECTOR_BYTES: u64 = 512;
+
+/// Pure verification of a kernel partition node's sysfs
+/// `(part_num, start_512, size_512)` against its parent whole disk's parsed
+/// [`GptTable`]. Rejects stale kernel partition tables whenever the sysfs byte
+/// range does not exactly match the GPT entry's byte bounds.
+pub(crate) fn verify_kernel_partition_in_gpt(
+    gpt: &GptTable,
+    part_num: u32,
+    sysfs_start_sectors: u64,
+    sysfs_size_sectors: u64,
+) -> Option<KernelPartitionIdentity> {
+    let part = gpt.partition_for_kernel_slot(part_num)?;
+    let sysfs_start_bytes = sysfs_start_sectors.checked_mul(SYSFS_SECTOR_BYTES)?;
+    let sysfs_len_bytes = sysfs_size_sectors.checked_mul(SYSFS_SECTOR_BYTES)?;
+    let gpt_start_bytes = part.start_bytes(gpt.logical_bs);
+    let gpt_len_bytes = part.len_bytes(gpt.logical_bs);
+    if sysfs_start_bytes != gpt_start_bytes || sysfs_len_bytes != gpt_len_bytes {
+        log::warn!(
+            "stale kernel partition slot {part_num}: sysfs [{sysfs_start_bytes}..+{sysfs_len_bytes}] \
+             != parent GPT [{gpt_start_bytes}..+{gpt_len_bytes}]"
+        );
+        return None;
+    }
+    let part_uuid = part.part_uuid_typed()?;
+    Some(KernelPartitionIdentity {
+        part_uuid,
+        gpt_type_guid: part.type_guid_str(),
+        disk_guid: gpt.disk_guid_str(),
+    })
+}
+
+/// Look up and verify the GPT identity of a kernel block partition node under
+/// custom `sysfs_root` / `dev_root` trees.
+pub fn lookup_kernel_partition_table_in(
+    sysfs_root: &Path,
+    dev_root: &Path,
     maj: u32,
     min: u32,
     parent: (u32, u32),
-) -> Option<(String, Option<String>, String)> {
-    let part_num: u32 = fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/partition"))
+) -> Option<KernelPartitionIdentity> {
+    let part_dir = sysfs_root.join("dev/block").join(format!("{maj}:{min}"));
+    let part_num: u32 = fs::read_to_string(part_dir.join("partition"))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    let devname = read_sysfs_devname(&PathBuf::from(format!(
-        "/sys/dev/block/{}:{}",
-        parent.0, parent.1
-    )))?;
-    let parent_backing = open_inspect_backing(&PathBuf::from("/dev").join(devname)).ok()?;
-    let gpt = read_gpt(
+    let sysfs_start: u64 = fs::read_to_string(part_dir.join("start"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let sysfs_size: u64 = fs::read_to_string(part_dir.join("size"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let parent_dir = sysfs_root
+        .join("dev/block")
+        .join(format!("{}:{}", parent.0, parent.1));
+    let devname = read_sysfs_devname(&parent_dir)?;
+    let parent_backing = open_inspect_backing(&dev_root.join(devname)).ok()?;
+    let gpt = try_read_gpt_any_lbs(
         parent_backing.as_file(),
         parent_backing.len_bytes(),
         u64::from(parent_backing.logical_bs()),
-    )
-    .ok()??;
-    let part = gpt.partition(part_num)?;
-    Some((
-        part.part_uuid_str(),
-        Some(part.type_guid_str()),
-        gpt.disk_guid_str(),
-    ))
+        parent_backing.is_block(),
+    )?;
+    verify_kernel_partition_in_gpt(&gpt, part_num, sysfs_start, sysfs_size)
+}
+
+/// Best-effort lookup of verified GPT identity for a Linux kernel block
+/// partition node by reading its parent whole disk's GPT and cross-checking
+/// `/sys/dev/block/<maj>:<min>/{start,size}` (in 512-byte sectors).
+pub fn lookup_kernel_partition_table(
+    maj: u32,
+    min: u32,
+    parent: (u32, u32),
+) -> Option<KernelPartitionIdentity> {
+    lookup_kernel_partition_table_in(Path::new("/sys"), Path::new("/dev"), maj, min, parent)
 }
 
 /// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
-/// device path. Returns `(part_uuid, gpt_type_guid, disk_guid)`.
-pub fn lookup_kernel_partition_table_by_path(
-    path: &Path,
-) -> Option<(String, Option<String>, String)> {
+/// device path.
+pub fn lookup_kernel_partition_table_by_path(path: &Path) -> Option<KernelPartitionIdentity> {
     let md = fs::metadata(path).ok()?;
     if !md.file_type().is_block_device() {
         return None;
@@ -842,5 +902,114 @@ mod tests {
             "found unwrapped FileDev::open / FileDev::open_locked in production code:\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    fn kernel_partition_lookup_cross_checks_sysfs_512b_sectors_including_4kn() {
+        use crate::disk::gpt::{
+            GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
+        };
+
+        for &lbs in &[512u64, 4096u64] {
+            let dir = tempfile::tempdir().unwrap();
+            let sys_root = dir.path().join("sys");
+            let dev_root = dir.path().join("dev");
+            fs::create_dir_all(sys_root.join("dev/block/8:0")).unwrap();
+            fs::create_dir_all(sys_root.join("dev/block/8:3")).unwrap();
+            fs::create_dir_all(&dev_root).unwrap();
+
+            let dev_len = 16u64 << 20;
+            let disk_path = dev_root.join("sda");
+            let disk_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&disk_path)
+                .unwrap();
+            disk_file.set_len(dev_len).unwrap();
+
+            let part_start_bytes = 2u64 << 20;
+            let part_len_bytes = 4u64 << 20;
+            let part_uuid = generate_gpt_uuid().unwrap();
+            let disk_guid = generate_gpt_uuid().unwrap();
+            let spec = GptPartition {
+                part_num: 3,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid,
+                first_lba: part_start_bytes / lbs,
+                last_lba: (part_start_bytes + part_len_bytes) / lbs - 1,
+                attributes: 0,
+                name: "data-slot3".into(),
+            };
+            let written = write_gpt_layout(&disk_file, dev_len, lbs, disk_guid, &[spec]).unwrap();
+            drop(disk_file);
+
+            fs::write(sys_root.join("dev/block/8:0/uevent"), "DEVNAME=sda\n").unwrap();
+            fs::write(sys_root.join("dev/block/8:3/partition"), "3\n").unwrap();
+
+            // Exact sysfs 512-byte sector bounds MUST match even on 4Kn GPT!
+            let start_512 = part_start_bytes / 512;
+            let size_512 = part_len_bytes / 512;
+            fs::write(
+                sys_root.join("dev/block/8:3/start"),
+                format!("{start_512}\n"),
+            )
+            .unwrap();
+            fs::write(sys_root.join("dev/block/8:3/size"), format!("{size_512}\n")).unwrap();
+
+            let id = lookup_kernel_partition_table_in(&sys_root, &dev_root, 8, 3, (8, 0))
+                .expect("matching 512B sysfs bounds must succeed");
+            assert_eq!(
+                id.part_uuid,
+                written.partitions[0].part_uuid_typed().unwrap()
+            );
+            assert_eq!(id.disk_guid, written.disk_guid_str());
+
+            // Mismatched sysfs start (e.g., stale kernel partition table) rejected.
+            fs::write(
+                sys_root.join("dev/block/8:3/start"),
+                format!("{}\n", start_512 + 1),
+            )
+            .unwrap();
+            assert!(
+                lookup_kernel_partition_table_in(&sys_root, &dev_root, 8, 3, (8, 0)).is_none(),
+                "mismatched sysfs start must reject stale kernel partition (lbs={lbs})"
+            );
+
+            // On 4Kn, raw 4096-byte LBAs in sysfs would NOT match 512-byte sector math.
+            if lbs == 4096 {
+                fs::write(
+                    sys_root.join("dev/block/8:3/start"),
+                    format!("{}\n", part_start_bytes / 4096),
+                )
+                .unwrap();
+                fs::write(
+                    sys_root.join("dev/block/8:3/size"),
+                    format!("{}\n", part_len_bytes / 4096),
+                )
+                .unwrap();
+                assert!(
+                    lookup_kernel_partition_table_in(&sys_root, &dev_root, 8, 3, (8, 0)).is_none(),
+                    "4Kn sysfs values must always be scaled by 512, never logical_bs"
+                );
+            }
+
+            // Mismatched sysfs size rejected.
+            fs::write(
+                sys_root.join("dev/block/8:3/start"),
+                format!("{start_512}\n"),
+            )
+            .unwrap();
+            fs::write(
+                sys_root.join("dev/block/8:3/size"),
+                format!("{}\n", size_512 - 8),
+            )
+            .unwrap();
+            assert!(
+                lookup_kernel_partition_table_in(&sys_root, &dev_root, 8, 3, (8, 0)).is_none(),
+                "mismatched sysfs size must reject stale kernel partition (lbs={lbs})"
+            );
+        }
     }
 }

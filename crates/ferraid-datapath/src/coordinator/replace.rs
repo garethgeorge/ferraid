@@ -66,19 +66,20 @@ struct PreparedSpare {
     new_intent_part_uuid: Guid,
     intent_location: IntentLocation,
     new_intent_path: Option<PathBuf>,
-    new_part_uuid: Guid,
-    new_meta_part_uuid: Guid,
+    new_part_uuid: PartUuid,
+    new_meta_part_uuid: Option<PartUuid>,
 }
 
 pub(crate) struct ReplaceParams {
     pub(crate) disk: String,
     pub(crate) resolved: (DiskRef, Guid, MemberRole),
-    pub(crate) spare_guid: Guid,
     pub(crate) dev: UringDev,
     pub(crate) spare_path_buf: PathBuf,
     pub(crate) self_replace: bool,
     pub(crate) start_granule: u64,
     pub(crate) recompute_regions: Vec<u64>,
+    pub(crate) expected_payload_uuid: Option<PartUuid>,
+    pub(crate) expected_meta_uuid: Option<PartUuid>,
     pub(crate) target_intent_part_uuid: Guid,
     pub(crate) resuming: bool,
 }
@@ -90,7 +91,6 @@ pub(crate) struct ReplaceJob {
     role: MemberRole,
     old_guid: Guid,
     old_member: MemberMeta,
-    spare_guid: Guid,
     dev: UringDev,
     spare_telem: Arc<AtomicDiskTelemetry>,
     spare_path_buf: PathBuf,
@@ -98,6 +98,8 @@ pub(crate) struct ReplaceJob {
     self_replace: bool,
     start_granule: u64,
     recompute_regions: Vec<u64>,
+    expected_payload_uuid: Option<PartUuid>,
+    expected_meta_uuid: Option<PartUuid>,
     target_intent_part_uuid: Guid,
     resuming: bool,
     config_placement: ConfigPlacement,
@@ -143,7 +145,6 @@ impl ReplaceJob {
             role,
             old_guid,
             old_member,
-            spare_guid: params.spare_guid,
             dev: params.dev,
             spare_telem,
             spare_path_buf: params.spare_path_buf,
@@ -151,6 +152,8 @@ impl ReplaceJob {
             self_replace: params.self_replace,
             start_granule: params.start_granule.min(total_granules),
             recompute_regions: params.recompute_regions,
+            expected_payload_uuid: params.expected_payload_uuid,
+            expected_meta_uuid: params.expected_meta_uuid,
             target_intent_part_uuid: params.target_intent_part_uuid,
             resuming: params.resuming,
             config_placement: doc.config_placement,
@@ -200,8 +203,8 @@ impl ReplaceJob {
 
     fn build_rebuild_state(
         &self,
-        new_part_uuid: Guid,
-        new_meta_part_uuid: Guid,
+        new_part_uuid: PartUuid,
+        new_meta_part_uuid: Option<PartUuid>,
         new_intent_part_uuid: Guid,
         cursor_granule: u64,
         clean_pause: bool,
@@ -211,8 +214,8 @@ impl ReplaceJob {
             member_role: self.role,
             clean_pause,
             old_part_uuid: member_part_uuid(&self.old_member),
-            new_part_uuid,
-            new_meta_part_uuid,
+            new_part_uuid: new_part_uuid.as_guid(),
+            new_meta_part_uuid: new_meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid),
             new_intent_part_uuid,
             cursor_granule,
             parity_epoch: self.old_member.parity_epoch(),
@@ -328,16 +331,15 @@ impl ReplaceJob {
                             None
                         };
                         if is_block
-                            && let Some((_pu, tg, _dg)) =
-                                lookup_kernel_partition_table_by_path(&canon)
-                            && !tg
-                                .as_deref()
-                                .is_some_and(|g| g.eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID))
+                            && let Some(id) = lookup_kernel_partition_table_by_path(&canon)
+                            && !id
+                                .gpt_type_guid
+                                .eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID)
                         {
                             return Err(format!(
-                                "dedicated intent partition {} has wrong type {:?}",
+                                "dedicated intent partition {} has wrong type {}",
                                 canon.display(),
-                                tg
+                                id.gpt_type_guid
                             ));
                         }
                         let same_disk = spare_key == Some(key)
@@ -449,6 +451,16 @@ impl ReplaceJob {
 
         let (has_config, reserve_tail_bytes) =
             placement_tail_policy(self.config_placement, self.role);
+        let (expected_payload_uuid, expected_meta_uuid) = if self.resuming {
+            (self.expected_payload_uuid, self.expected_meta_uuid)
+        } else if self.self_replace {
+            (
+                Some(self.old_member.part_uuid),
+                self.old_member.meta_part_uuid,
+            )
+        } else {
+            (None, None)
+        };
         let req = SparePrepRequest {
             role: self.role,
             spare_path: self.spare_path_buf.clone(),
@@ -459,11 +471,8 @@ impl ReplaceJob {
             reserve_tail_bytes,
             self_replace: self.self_replace,
             resuming: self.resuming,
-            old_part_uuid: self.old_member.part_uuid.as_guid(),
-            old_meta_part_uuid: self
-                .old_member
-                .meta_part_uuid
-                .map_or(Guid::ZERO, PartUuid::as_guid),
+            expected_payload_uuid,
+            expected_meta_uuid,
             array_name: self.array_name.clone(),
             separate_meta_path: self.state.meta_path(self.old_guid),
         };
@@ -478,23 +487,23 @@ impl ReplaceJob {
                 reused_existing,
                 part_uuid,
                 meta_part_uuid,
-                p1_start,
-                p1_len: _,
-                p2_range,
+                payload_start,
+                payload_len: _,
+                meta_range,
             } => {
-                let fanout_meta = if let Some((p2_start, p2_len)) = p2_range {
-                    let p2_dev = self
+                let fanout_meta = if let Some((meta_start, meta_len)) = meta_range {
+                    let meta_dev = self
                         .dev
-                        .slice(p2_start, p2_len)
-                        .map_err(|e| format!("member P2 slice: {e}"))?;
+                        .slice(meta_start, meta_len)
+                        .map_err(|e| format!("member metadata slice: {e}"))?;
                     if reused_existing {
-                        self.check_foreign_config_on(&p2_dev).await?;
+                        self.check_foreign_config_on(&meta_dev).await?;
                     }
-                    Some(p2_dev)
+                    Some(meta_dev)
                 } else {
                     None
                 };
-                let member_dev = self.metered_payload(p1_start, self.required_len)?;
+                let member_dev = self.metered_payload(payload_start, self.required_len)?;
                 let prepared = PreparedSpare {
                     has_config: fanout_meta.is_some(),
                     fanout_meta,
@@ -513,10 +522,10 @@ impl ReplaceJob {
                 payload_len: _,
                 separate_meta,
             } => {
-                let (fanout_meta, meta_path) = if let Some((p2_path, p2_backing)) = separate_meta {
-                    let p2_dev = UringDev::from_exclusive(p2_backing, self.state.reactor.clone());
-                    self.check_foreign_config_on(&p2_dev).await?;
-                    (Some(p2_dev), Some(p2_path))
+                let (fanout_meta, meta_path) = if let Some((m_path, m_backing)) = separate_meta {
+                    let meta_dev = UringDev::from_exclusive(m_backing, self.state.reactor.clone());
+                    self.check_foreign_config_on(&meta_dev).await?;
+                    (Some(meta_dev), Some(m_path))
                 } else {
                     (None, None)
                 };
@@ -539,9 +548,9 @@ impl ReplaceJob {
         let intent = match self.dref {
             DiskRef::Data(_) => None,
             DiskRef::Parity(_) => {
-                let member_iparams = self.member_iparams(prepared.new_part_uuid);
+                let member_iparams = self.member_iparams(prepared.new_part_uuid.as_guid());
                 let (log, intent_uuid, intent_loc, intent_path) = self
-                    .prepare_parity_intent(&member_iparams, prepared.new_part_uuid)
+                    .prepare_parity_intent(&member_iparams, prepared.new_part_uuid.as_guid())
                     .await?;
                 prepared.new_intent_part_uuid = intent_uuid;
                 prepared.intent_location = intent_loc;
@@ -772,7 +781,6 @@ impl ReplaceJob {
             disk,
             role,
             old_guid,
-            spare_guid,
             dev,
             spare_path,
             required_len,
@@ -784,20 +792,19 @@ impl ReplaceJob {
         let spare_inode = dev.dev_inode();
         let (report, error, aborted) = match outcome {
             StepJobOutcome::Done(report) => {
-                let new_part_uuid = prepared.new_part_uuid;
+                let new_part_typed = prepared.new_part_uuid;
+                let new_part_uuid = new_part_typed.as_guid();
                 let has_config = prepared.has_config;
                 let new_meta_part_uuid = prepared.new_meta_part_uuid;
                 let new_intent_part_uuid = prepared.new_intent_part_uuid;
-                let add_res = if let Some(ref p2_dev) = prepared.fanout_meta {
-                    match PartUuid::try_from(new_meta_part_uuid) {
-                        Ok(meta_pu) => {
+                let add_res = if let Some(ref meta_dev) = prepared.fanout_meta {
+                    match new_meta_part_uuid {
+                        Some(meta_pu) => {
                             state
                                 .config
-                                .add_replica(new_part_uuid, meta_pu, p2_dev.clone())
+                                .add_replica(new_part_uuid, meta_pu, meta_dev.clone())
                         }
-                        Err(e) => Err(format!(
-                            "invalid replacement meta_part_uuid {new_meta_part_uuid}: {e}"
-                        )),
+                        None => Err("missing replacement meta_part_uuid for config replica".into()),
                     }
                 } else {
                     Ok(())
@@ -810,23 +817,16 @@ impl ReplaceJob {
                         "rebuild completed but adding spare config replica failed: {e}"
                     ))
                 } else {
-                    let _ = spare_guid;
-                    let new_part_res = PartUuid::try_from(new_part_uuid)
-                        .map_err(|e| format!("invalid replacement part_uuid {new_part_uuid}: {e}"));
                     let new_meta_res = if has_config {
-                        PartUuid::try_from(new_meta_part_uuid)
+                        new_meta_part_uuid
                             .map(Some)
-                            .map_err(|e| {
-                                format!(
-                                    "invalid replacement meta_part_uuid {new_meta_part_uuid}: {e}"
-                                )
-                            })
+                            .ok_or_else(|| "missing replacement meta_part_uuid".to_string())
                     } else {
                         Ok(None)
                     };
                     let new_intent_part = PartUuid::try_new(new_intent_part_uuid);
-                    let commit = match (new_part_res, new_meta_res) {
-                        (Ok(new_part_typed), Ok(new_meta_typed)) => {
+                    let commit = match new_meta_res {
+                        Ok(new_meta_typed) => {
                             state
                                 .commit_config(|m| {
                                     if let Some(mm) = m
@@ -849,7 +849,7 @@ impl ReplaceJob {
                                 })
                                 .await
                         }
-                        (Err(e), _) | (_, Err(e)) => Err(e),
+                        Err(e) => Err(e),
                     };
                     match commit {
                         Ok(seqno) => {

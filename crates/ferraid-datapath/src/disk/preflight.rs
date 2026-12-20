@@ -995,7 +995,7 @@ mod tests {
             let lbs = 512u64;
             let tmp = temp_disk(dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
-            let specs = plan_member_gpt(
+            let planned = plan_member_gpt(
                 dev_len,
                 lbs,
                 MemberRole::Parity,
@@ -1005,9 +1005,14 @@ mod tests {
                 DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
+            let specs = planned.partitions();
             let table = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
-            let p1 = table.partition(1).unwrap();
-            let p2 = table.partition(2).unwrap();
+            let p1 = table
+                .find_by_part_uuid(planned.payload.part_uuid_guid())
+                .unwrap();
+            let p2 = table
+                .find_by_part_uuid(planned.meta.as_ref().unwrap().part_uuid_guid())
+                .unwrap();
 
             let dev = FileDev::open(tmp.path(), true).unwrap();
             let p2_dev = dev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();

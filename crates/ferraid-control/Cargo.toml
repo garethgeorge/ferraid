@@ -19,3 +19,4 @@ event-listener = { workspace = true }
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
+xxhash-rust = { workspace = true }

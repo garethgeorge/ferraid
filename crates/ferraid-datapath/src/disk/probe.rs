@@ -22,13 +22,21 @@ use crate::disk::gpt::{
 };
 use crate::disk::identity_bind::{CandidateDevice, DevNum, guid_eq};
 
-/// One non-metadata slice (payload partition, intent partition, or whole raw
-/// device/image) discovered on a [`ProbedDisk`].
+/// How a [`ProbedSlice`] was obtained from its backing device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceOrigin {
+    /// Virtually sliced from a whole disk/image using its UEFI GPT table.
+    GptVirtual,
+    /// Explicitly supplied Linux kernel block partition leaf node.
+    KernelPartitionLeaf,
+}
+
+/// One non-metadata slice (payload partition or intent partition) discovered
+/// on a [`ProbedDisk`].
 #[derive(Debug, Clone)]
 pub struct ProbedSlice {
-    /// GPT partition number when virtually sliced from a whole disk/image;
-    /// `None` for explicit kernel partition leaves or raw non-GPT devices.
-    pub part_num: Option<u32>,
+    /// Whether this slice comes from a virtual GPT window or a kernel partition leaf.
+    pub origin: SliceOrigin,
     /// Canonical path to the backing device or image file.
     pub path: PathBuf,
     /// Byte offset inside `path` where this slice starts.
@@ -97,12 +105,11 @@ impl ProbedDisk {
                 path: s.path.clone(),
                 dev_len_bytes: s.slice_len,
                 dev_num: self.dev_num,
-                parent_dev_num: if s.part_num.is_some() {
-                    Some(self.dev_num)
-                } else {
-                    self.parent_dev_num
+                parent_dev_num: match s.origin {
+                    SliceOrigin::GptVirtual => Some(self.dev_num),
+                    SliceOrigin::KernelPartitionLeaf => self.parent_dev_num,
                 },
-                part_uuid: s.part_uuid.map(|g| g.to_string()),
+                part_uuid: s.part_uuid,
                 disk_guid: s.disk_guid.clone().or_else(|| self.disk_guid.clone()),
                 gpt_type_guid: s.gpt_type_guid.clone(),
             })
@@ -256,11 +263,16 @@ pub fn probe_one_path(
     // and do NOT open/lock its parent whole disk.
     if is_partition {
         let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
-        let (part_uuid_str, gpt_type_guid, disk_guid) = parent_dev_num
+        let (part_uuid, gpt_type_guid, disk_guid) = parent_dev_num
             .and_then(|p| lookup_kernel_partition_table(dev_num.0, dev_num.1, p))
-            .map(|(pu, tg, dg)| (Some(pu), tg, Some(dg)))
+            .map(|id| {
+                (
+                    Some(id.part_uuid.as_guid()),
+                    Some(id.gpt_type_guid),
+                    Some(id.disk_guid),
+                )
+            })
             .unwrap_or((None, None, None));
-        let part_uuid = part_uuid_str.as_deref().and_then(|s| Guid::parse(s).ok());
         let fdev = match backing.into_file_dev() {
             Ok(d) => d,
             Err(e) if skip_unreadable => {
@@ -296,7 +308,7 @@ pub fn probe_one_path(
             });
         } else {
             slices.push(ProbedSlice {
-                part_num: None,
+                origin: SliceOrigin::KernelPartitionLeaf,
                 path: canon.clone(),
                 slice_off: 0,
                 slice_len: dev_len,
@@ -368,7 +380,7 @@ pub fn probe_one_path(
                 });
             } else {
                 slices.push(ProbedSlice {
-                    part_num: Some(part.part_num),
+                    origin: SliceOrigin::GptVirtual,
                     path: canon.clone(),
                     slice_off: p_start,
                     slice_len: p_len,
@@ -400,33 +412,19 @@ pub fn probe_one_path(
     } else {
         None
     };
-    let (slices, config_slices) = if let Some(decoded) = direct_decoded {
-        (
-            Vec::new(),
-            vec![ProbedConfigSlice {
-                key,
-                path: canon.clone(),
-                slice_off: 0,
-                slice_len: dev_len,
-                dev_len_bytes: dev_len,
-                part_uuid: None,
-                disk_guid: None,
-                decoded: Some(decoded),
-            }],
-        )
+    let config_slices = if let Some(decoded) = direct_decoded {
+        vec![ProbedConfigSlice {
+            key,
+            path: canon.clone(),
+            slice_off: 0,
+            slice_len: dev_len,
+            dev_len_bytes: dev_len,
+            part_uuid: None,
+            disk_guid: None,
+            decoded: Some(decoded),
+        }]
     } else {
-        (
-            vec![ProbedSlice {
-                part_num: None,
-                path: canon.clone(),
-                slice_off: 0,
-                slice_len: dev_len,
-                part_uuid: None,
-                gpt_type_guid: None,
-                disk_guid: None,
-            }],
-            Vec::new(),
-        )
+        Vec::new()
     };
 
     Ok(Some(ProbedDisk {
@@ -439,7 +437,7 @@ pub fn probe_one_path(
         is_block,
         is_partition,
         disk_guid: None,
-        slices,
+        slices: Vec::new(),
         config_slices,
     }))
 }
@@ -554,12 +552,14 @@ mod tests {
         let disk_len: u64 = 20 << 20;
         let lbs: u64 = 512;
         make_sparse(path, disk_len);
-        let mut parts =
+        let mut planned =
             plan_member_gpt(disk_len, lbs, role, "ferraid-member", "tank", true, 0).unwrap();
-        parts[0].part_uuid = part_uuid.0;
-        parts[1].part_uuid = meta_uuid.0;
-        let p2_off = parts[1].start_bytes(lbs);
-        let p2_len = parts[1].len_bytes(lbs);
+        planned.payload.part_uuid = part_uuid.0;
+        let meta_part = planned.meta.as_mut().unwrap();
+        meta_part.part_uuid = meta_uuid.0;
+        let p2_off = meta_part.start_bytes(lbs);
+        let p2_len = meta_part.len_bytes(lbs);
+        let parts = planned.partitions();
         let f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -635,7 +635,7 @@ mod tests {
             assert_eq!(disk.config_slices.len(), 1);
             assert!(!disk.config_slices[0].is_whole_container());
             assert_eq!(disk.slices.len(), 1);
-            assert_eq!(disk.slices[0].part_num, Some(1));
+            assert_eq!(disk.slices[0].origin, SliceOrigin::GptVirtual);
 
             // Every CandidateDevice keeps the REAL disk dev_num (no wrapping_add(part_num)).
             let cands = disk.to_bind_candidates();

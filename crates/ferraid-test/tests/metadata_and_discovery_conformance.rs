@@ -550,7 +550,8 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         true,
         DEFAULT_META_PARTITION_BYTES,
     )
-    .unwrap();
+    .unwrap()
+    .partitions();
     let p_a_specs = plan_member_gpt(
         RAW_DISK_BYTES,
         lbs,
@@ -560,11 +561,14 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         true,
         DEFAULT_META_PARTITION_BYTES,
     )
-    .unwrap();
+    .unwrap()
+    .partitions();
     let d_a_tbl = write_and_verify_gpt_file(&d_a, RAW_DISK_BYTES, lbs, &d_a_specs).unwrap();
     let p_a_tbl = write_and_verify_gpt_file(&p_a, RAW_DISK_BYTES, lbs, &p_a_specs).unwrap();
 
-    let d_a_p1 = d_a_tbl.partition(1).unwrap();
+    let d_a_p1 = d_a_tbl
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap();
     let d_a_p2 = d_a_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
     let p_a_p1 = p_a_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
     let p_a_p2 = p_a_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0];
@@ -671,7 +675,9 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
     )
     .unwrap();
     let d_b_before = write_and_verify_gpt_file(&d_b, RAW_DISK_BYTES, lbs, &d_b_init_specs).unwrap();
-    let d_b_p1 = d_b_before.partition(1).unwrap();
+    let d_b_p1 = d_b_before
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap();
     {
         let f = OpenOptions::new().write(true).open(&d_b).unwrap();
         f.write_all_at(&marker(0xD1), d_b_p1.start_bytes(lbs) + MARK_OFF)
@@ -705,7 +711,10 @@ fn doc1_gpt_sfdisk_verify_nonroot() {
         .unwrap()
         .unwrap();
     assert_eq!(d_b_after.disk_guid, d_b_before.disk_guid);
-    assert_eq!(d_b_after.partition(1), d_b_before.partition(1));
+    assert_eq!(
+        d_b_after.find_by_part_uuid(d_b_p1.part_uuid_guid()),
+        Some(d_b_p1)
+    );
     assert_eq!(
         d_b_after.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].len_bytes(lbs),
         DEFAULT_META_PARTITION_BYTES
@@ -758,7 +767,9 @@ fn doc1_external_secondary_mirror_recovery_nonroot() {
     create_sized_file(&p0, len).unwrap();
     let d0_specs = plan_existing_single_part_gpt(len, 512, "ext-d0", 0).unwrap();
     let d0_tbl = write_and_verify_gpt_file(&d0, len, 512, &d0_specs).unwrap();
-    let d0_p1 = d0_tbl.partition(1).unwrap();
+    let d0_p1 = d0_tbl
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap();
     {
         let f = OpenOptions::new().write(true).open(&d0).unwrap();
         f.write_all_at(&marker(0xE1), d0_p1.start_bytes(512) + (1 << 20))
@@ -1037,7 +1048,9 @@ fn doc1_gpt_symmetric_partition_verification() {
     )
     .unwrap();
     let db_tbl_before = write_and_verify_gpt_file(&db_img, RAW_DISK_BYTES, lbs, &db_specs).unwrap();
-    let db_p1 = db_tbl_before.partition(1).unwrap();
+    let db_p1 = db_tbl_before
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap();
 
     // Write sentinel payload inside data P1 and record its bytes before appending P2.
     let sentinel = marker(0xB1);
@@ -1065,11 +1078,14 @@ fn doc1_gpt_symmetric_partition_verification() {
         RAW_DISK_BYTES,
         lbs,
         db_tbl_before.disk_guid,
-        &appended,
+        &appended.all_partitions,
     )
     .unwrap();
     assert_eq!(db_tbl_after.disk_guid, db_tbl_before.disk_guid);
-    assert_eq!(db_tbl_after.partition(1), db_tbl_before.partition(1));
+    assert_eq!(
+        db_tbl_after.find_by_part_uuid(db_p1.part_uuid_guid()),
+        Some(db_p1)
+    );
 
     let loop_db = LoopDev::attach_partscan(&db_img).expect("losetup appended data");
     let _db_p1_dev = loop_db.wait_part(1).expect("loop appended p1");
@@ -1120,7 +1136,10 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     .unwrap();
     let d_tbl_before =
         write_and_verify_gpt_file(&data_img, XFS_DISK_BYTES, lbs, &d_init_specs).unwrap();
-    let d_p1_len = d_tbl_before.partition(1).unwrap().len_bytes(lbs);
+    let d_p1_before = d_tbl_before
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .unwrap();
+    let d_p1_len = d_p1_before.len_bytes(lbs);
 
     let loop_d = LoopDev::attach_partscan(&data_img).expect("attach data loop");
     let d_p1_dev = loop_d.wait_part(1).expect("data p1");
@@ -1168,7 +1187,10 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         .unwrap()
         .unwrap();
     assert_eq!(d_tbl_after.disk_guid, d_tbl_before.disk_guid);
-    assert_eq!(d_tbl_after.partition(1), d_tbl_before.partition(1));
+    assert_eq!(
+        d_tbl_after.find_by_part_uuid(d_p1_before.part_uuid_guid()),
+        Some(d_p1_before)
+    );
     assert_eq!(
         FileDev::open(&p_p1_dev, false).unwrap().len_bytes(),
         d_p1_len
@@ -1507,7 +1529,8 @@ fn doc1_foreign_import_roundtrip() {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap(),
+        .unwrap()
+        .partitions(),
     )
     .unwrap();
     let d1_tbl = write_and_verify_gpt_file(
@@ -1523,7 +1546,8 @@ fn doc1_foreign_import_roundtrip() {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap(),
+        .unwrap()
+        .partitions(),
     )
     .unwrap();
     let p0_tbl = write_and_verify_gpt_file(
@@ -1539,7 +1563,8 @@ fn doc1_foreign_import_roundtrip() {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap(),
+        .unwrap()
+        .partitions(),
     )
     .unwrap();
 
@@ -1564,14 +1589,20 @@ fn doc1_foreign_import_roundtrip() {
         &[
             DataLoopSpec {
                 p1_len,
-                part_uuid: d0_tbl.partition(1).unwrap().part_uuid_guid(),
+                part_uuid: d0_tbl
+                    .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+                    .unwrap()
+                    .part_uuid_guid(),
                 meta_part_uuid: d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
                     .part_uuid_guid(),
                 p2_dev_path: d0_p2.clone(),
             },
             DataLoopSpec {
                 p1_len,
-                part_uuid: d1_tbl.partition(1).unwrap().part_uuid_guid(),
+                part_uuid: d1_tbl
+                    .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+                    .unwrap()
+                    .part_uuid_guid(),
                 meta_part_uuid: d1_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
                     .part_uuid_guid(),
                 p2_dev_path: d1_p2.clone(),
@@ -1777,7 +1808,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap(),
+        .unwrap()
+        .partitions(),
     )
     .unwrap();
     let p0_tbl = write_and_verify_gpt_file(
@@ -1793,7 +1825,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap(),
+        .unwrap()
+        .partitions(),
     )
     .unwrap();
 
@@ -1813,7 +1846,10 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         &pools_dir,
         &[DataLoopSpec {
             p1_len,
-            part_uuid: d0_tbl.partition(1).unwrap().part_uuid_guid(),
+            part_uuid: d0_tbl
+                .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+                .unwrap()
+                .part_uuid_guid(),
             meta_part_uuid: d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
             p2_dev_path: d0_p2.clone(),
         }],
@@ -2070,7 +2106,9 @@ fn doc1_external_secondary_mirror_recovery() {
     ] {
         let specs = plan_existing_single_part_gpt(RAW_DISK_BYTES, lbs, label, 0).unwrap();
         let tbl = write_and_verify_gpt_file(img, RAW_DISK_BYTES, lbs, &specs).unwrap();
-        let p1 = tbl.partition(1).unwrap();
+        let p1 = tbl
+            .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+            .unwrap();
         let f = OpenOptions::new().write(true).open(img).unwrap();
         f.write_all_at(sentinel, p1.start_bytes(lbs) + MARK_OFF)
             .unwrap();

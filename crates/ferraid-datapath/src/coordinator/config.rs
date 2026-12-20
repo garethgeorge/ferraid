@@ -473,19 +473,19 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(fmt0.part_uuid).unwrap(),
+                    fmt0.part_uuid,
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     fmt0.usable_bytes.min(fmt1.usable_bytes),
-                    PartUuid::try_new(fmt0.meta_part_uuid),
+                    fmt0.meta_part_uuid,
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(fmt1.part_uuid).unwrap(),
+                    fmt1.part_uuid,
                     ParityKind::P,
                     MemberState::Ok,
                     fmt0.usable_bytes.min(fmt1.usable_bytes),
                     0,
-                    PartUuid::try_new(fmt1.meta_part_uuid),
+                    fmt1.meta_part_uuid,
                     None,
                 ),
             ],
@@ -494,23 +494,27 @@ mod tests {
         let cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
         create_or_ensure_config_img(&cfg_img).unwrap();
         let host_dev = FileDev::open_locked(&cfg_img).unwrap();
-        let m0 = PartUuid::try_from(fmt0.meta_part_uuid).unwrap();
-        let m1 = PartUuid::try_from(fmt1.meta_part_uuid).unwrap();
+        let m0 = fmt0.meta_part_uuid.unwrap();
+        let m1 = fmt1.meta_part_uuid.unwrap();
         smol::block_on(ConfigMirror::format(
             vec![
-                (fmt0.p2_slice.unwrap(), ReplicaId::Disk(m0)),
-                (fmt1.p2_slice.unwrap(), ReplicaId::Disk(m1)),
+                (fmt0.meta_slice.unwrap(), ReplicaId::Disk(m0)),
+                (fmt1.meta_slice.unwrap(), ReplicaId::Disk(m1)),
                 (host_dev, ReplicaId::Host(0)),
             ],
             doc.clone(),
         ))
         .unwrap();
-        (doc, cfg_img, (fmt0.part_uuid, fmt1.part_uuid))
+        (
+            doc,
+            cfg_img,
+            (fmt0.part_uuid.as_guid(), fmt1.part_uuid.as_guid()),
+        )
     }
 
     fn p2_slice(path: &Path, dev: &UringDev) -> UringDev {
         let layout = find_member_gpt_layout(path).unwrap().unwrap();
-        dev.slice(layout.p2_start.unwrap(), layout.p2_len.unwrap())
+        dev.slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
             .unwrap()
     }
 
@@ -631,7 +635,7 @@ mod tests {
         // slot tracking stayed intact, committing `seqno 4` overwrites that
         // inactive slot directly without reading slots.
         let layout0 = find_member_gpt_layout(&d0).unwrap().unwrap();
-        let p2_len0 = layout0.p2_len.unwrap();
+        let p2_len0 = layout0.meta_len.unwrap();
         let scratch_path = dir.path().join("decoy_p2.img");
         make_sparse(&scratch_path, p2_len0);
         let scratch_dev = FileDev::open(&scratch_path, true).unwrap();
@@ -660,7 +664,7 @@ mod tests {
             .unwrap();
         let d0_rw = std::fs::OpenOptions::new().write(true).open(&d0).unwrap();
         d0_rw
-            .write_all_at(&decoy_buf, layout0.p2_start.unwrap() + target_slot_off)
+            .write_all_at(&decoy_buf, layout0.meta_start.unwrap() + target_slot_off)
             .unwrap();
         d0_rw.sync_all().unwrap();
 
@@ -768,11 +772,11 @@ mod tests {
         let l1 = find_member_gpt_layout(&p0).unwrap().unwrap();
         let s0 = FileDev::open(&d0, true)
             .unwrap()
-            .slice(l0.p2_start.unwrap(), l0.p2_len.unwrap())
+            .slice(l0.meta_start.unwrap(), l0.meta_len.unwrap())
             .unwrap();
         let s1 = FileDev::open(&p0, true)
             .unwrap()
-            .slice(l1.p2_start.unwrap(), l1.p2_len.unwrap())
+            .slice(l1.meta_start.unwrap(), l1.meta_len.unwrap())
             .unwrap();
         let host_f = FileDev::open(&cfg_img, true).unwrap();
 
@@ -1032,11 +1036,11 @@ mod tests {
         let l1 = find_member_gpt_layout(&p0).unwrap().unwrap();
         let s0 = FileDev::open(&d0, true)
             .unwrap()
-            .slice(l0.p2_start.unwrap(), l0.p2_len.unwrap())
+            .slice(l0.meta_start.unwrap(), l0.meta_len.unwrap())
             .unwrap();
         let s1 = FileDev::open(&p0, true)
             .unwrap()
-            .slice(l1.p2_start.unwrap(), l1.p2_len.unwrap())
+            .slice(l1.meta_start.unwrap(), l1.meta_len.unwrap())
             .unwrap();
 
         let m0 = doc0.members[0].meta_part_uuid.unwrap();

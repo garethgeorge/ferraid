@@ -1346,15 +1346,21 @@ mod tests {
         make_disk(&p0, 8 << 20);
         make_gpt_disk(&d0_new, 8 << 20, "d0_new");
         make_gpt_disk(&d0_new2, 8 << 20, "d0_new2");
-        let d0_orig_p1 = find_member_gpt_layout(&d0).unwrap().unwrap().p1_part_uuid;
+        let d0_orig_p1 = find_member_gpt_layout(&d0)
+            .unwrap()
+            .unwrap()
+            .payload_part_uuid
+            .as_guid();
         let d0_new_p1 = find_member_gpt_layout(&d0_new)
             .unwrap()
             .unwrap()
-            .p1_part_uuid;
+            .payload_part_uuid
+            .as_guid();
         let d0_new2_p1 = find_member_gpt_layout(&d0_new2)
             .unwrap()
             .unwrap()
-            .p1_part_uuid;
+            .payload_part_uuid
+            .as_guid();
 
         let created = pool_create::format_pool_with_options(
             "extrebind",

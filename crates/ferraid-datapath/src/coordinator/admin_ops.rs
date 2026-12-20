@@ -330,14 +330,12 @@ impl CoordState {
 
                     let backing = open_exclusive_backing(&path_bg, AccessMode::ReadWrite)
                         .map_err(|e| format!("{e:#}"))?;
-                    let spare_guid = crate::disk::member_format::generate_guid()
-                        .map_err(|e| format!("{e:#}"))?;
-                    Ok::<_, String>((backing, spare_guid, self_replace))
+                    Ok::<_, String>((backing, self_replace))
                 })
                 .await
                 .map_err(|e| format!("offload spare preflight failed: {e}"));
 
-            let (backing, spare_guid, self_replace) = match open_res {
+            let (backing, self_replace) = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     state.jobs.rebuild.abort();
@@ -352,12 +350,13 @@ impl CoordState {
                 ReplaceParams {
                     disk,
                     resolved,
-                    spare_guid,
                     dev,
                     spare_path_buf: path,
                     self_replace,
                     start_granule: 0,
                     recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
                     target_intent_part_uuid: Guid::ZERO,
                     resuming: false,
                 },
@@ -415,12 +414,13 @@ impl CoordState {
                 ReplaceParams {
                     disk: plan.member_label,
                     resolved: (plan.dref, plan.old_guid, plan.role),
-                    spare_guid: plan.spare_guid,
                     dev,
                     spare_path_buf: plan.spare_path,
                     self_replace: plan.self_replace,
                     start_granule: cursor_granule,
                     recompute_regions: plan.recompute_regions,
+                    expected_payload_uuid: Some(plan.expected_payload_uuid),
+                    expected_meta_uuid: plan.expected_meta_uuid,
                     target_intent_part_uuid: plan.new_intent_part_uuid,
                     resuming: true,
                 },

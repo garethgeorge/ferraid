@@ -380,7 +380,7 @@ mod tests {
             EXIT_OK
         );
         let text = String::from_utf8(human_disk).unwrap();
-        assert!(text.contains("gpt_partition_2"), "got:\n{text}");
+        assert!(text.contains("gpt_meta_partition"), "got:\n{text}");
         assert!(text.contains("active_slot=A"), "got:\n{text}");
         assert!(text.contains("VALID (ACTIVE)"), "got:\n{text}");
         assert!(text.contains("seqno=2"), "got:\n{text}");
@@ -394,10 +394,10 @@ mod tests {
         let layout = find_member_gpt_layout(&d0).unwrap().unwrap();
         let p2_copy = dir.path().join("p2_raw.bin");
         {
-            let mut p2_bytes = vec![0u8; layout.p2_len.unwrap() as usize];
+            let mut p2_bytes = vec![0u8; layout.meta_len.unwrap() as usize];
             std::fs::File::open(&d0)
                 .unwrap()
-                .read_exact_at(&mut p2_bytes, layout.p2_start.unwrap())
+                .read_exact_at(&mut p2_bytes, layout.meta_start.unwrap())
                 .unwrap();
             std::fs::write(&p2_copy, p2_bytes).unwrap();
         }
@@ -549,7 +549,7 @@ mod tests {
         .unwrap();
         assert_eq!(by_pool.replicas.len(), 2);
         assert_eq!(by_pool.replicas[0].source_kind, "config_img");
-        assert_eq!(by_pool.replicas[1].source_kind, "gpt_partition_2");
+        assert_eq!(by_pool.replicas[1].source_kind, "gpt_meta_partition");
 
         // Fresh zeroed 8 KiB file -> both slots Blank, active_slot None.
         let blank_cfg = dir.path().join("config.img");

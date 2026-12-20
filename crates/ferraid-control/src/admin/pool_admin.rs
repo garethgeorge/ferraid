@@ -519,19 +519,14 @@ pub fn add_data_disks_with_options(
                 let fmt = commit_gpt_member(path, &lock, &plan)
                     .with_context(|| format!("format added disk {}", path.display()))?;
                 wrote_block_gpt |= fmt.wrote_block_gpt;
-                let part_uuid = PartUuid::try_from(fmt.part_uuid)
-                    .context("added disk partition GUID must be non-zero")?;
-                let meta_part_uuid = fmt
-                    .has_config
-                    .then(|| PartUuid::try_from(fmt.meta_part_uuid))
-                    .transpose()
-                    .context("added disk meta partition GUID must be non-zero")?;
-                if let Some(p2_slice) = fmt.p2_slice {
+                let part_uuid = fmt.part_uuid;
+                let meta_part_uuid = fmt.meta_part_uuid;
+                if let Some(meta_slice) = fmt.meta_slice {
                     let meta_pu = meta_part_uuid
-                        .context("formatted Partition 2 slice missing meta_part_uuid")?;
-                    extra_mirror_disks.push((fmt.part_uuid, meta_pu, p2_slice));
+                        .context("formatted meta partition slice missing meta_part_uuid")?;
+                    extra_mirror_disks.push((part_uuid.as_guid(), meta_pu, meta_slice));
                 }
-                added.push((label, fmt.part_uuid, path.clone()));
+                added.push((label, part_uuid.as_guid(), path.clone()));
                 new_members.push(MemberMeta::new_data(
                     part_uuid,
                     DataSlot::new(slot)
@@ -543,9 +538,8 @@ pub fn add_data_disks_with_options(
                 held_locks.push(lock);
             }
             PlannedAddDisk::ZeroTouch { _lock, probed } => {
-                added.push((label, probed.part_uuid, path.clone()));
-                let part_uuid = PartUuid::try_from(probed.part_uuid)
-                    .context("added disk partition GUID must be non-zero")?;
+                let part_uuid = probed.part_uuid;
+                added.push((label, part_uuid.as_guid(), path.clone()));
                 new_members.push(MemberMeta::new_data(
                     part_uuid,
                     DataSlot::new(slot)
@@ -1109,8 +1103,7 @@ pub fn rebind_disks_with_devices(
 
         updates.push((
             member.part_uuid,
-            PartUuid::try_from(probed.part_uuid)
-                .context("rebind target partition GUID must be non-zero")?,
+            probed.part_uuid,
             member.label(),
             new_path.clone(),
         ));
@@ -1339,7 +1332,7 @@ mod tests {
     fn open_p2_slice(path: &Path, rw: bool) -> FileDev {
         let layout = find_member_gpt_layout(path).unwrap().expect("GPT present");
         let dev = FileDev::open(path, rw).unwrap();
-        dev.slice(layout.p2_start.unwrap(), layout.p2_len.unwrap())
+        dev.slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
             .unwrap()
     }
 
@@ -2125,7 +2118,7 @@ mod tests {
         .err()
         .expect("raw adopt add must be refused");
         assert!(
-            format!("{err_raw:#}").contains("valid GPT"),
+            format!("{err_raw:#}").contains("valid UEFI GPT"),
             "unexpected raw add error: {err_raw:#}"
         );
 

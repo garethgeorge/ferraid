@@ -52,8 +52,8 @@ pub struct CandidateDevice {
     /// Parent whole-disk `(major, minor)` if this candidate is a partition;
     /// `None` for whole disks (and regular test files).
     pub parent_dev_num: Option<DevNum>,
-    /// GPT `UniquePartitionGUID` (hyphenated lowercase UUID), if any.
-    pub part_uuid: Option<String>,
+    /// GPT `UniquePartitionGUID`, if any.
+    pub part_uuid: Option<Guid>,
     /// GPT `DiskGUID` (hyphenated lowercase UUID), if any (diagnostic only).
     pub disk_guid: Option<String>,
     /// GPT partition `PartitionTypeGUID` (hyphenated), if known.
@@ -96,7 +96,9 @@ pub enum BindError {
 /// Format a candidate's identifying tuple for operator diagnostics:
 /// `(path, major:minor, len, part_uuid, disk_guid)`.
 pub fn format_candidate(c: &CandidateDevice) -> String {
-    let part = c.part_uuid.as_deref().unwrap_or("none");
+    let part = c
+        .part_uuid
+        .map_or_else(|| "none".to_string(), |g| g.to_string());
     let dg = c.disk_guid.as_deref().unwrap_or("none");
     format!(
         "(path={}, dev={}:{}, len={}, part_uuid={}, disk_guid={})",
@@ -214,11 +216,11 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice) -> PairEval {
         }
     }
 
-    let Some(cand_guid) = cand.part_uuid.as_deref().and_then(|s| Guid::parse(s).ok()) else {
+    let Some(cand_guid) = cand.part_uuid else {
         return PairEval::NoMatch;
     };
 
-    if cand_guid != member.part_uuid.as_guid() {
+    if cand_guid.is_zero() || cand_guid != member.part_uuid.as_guid() {
         return PairEval::NoMatch;
     }
 
@@ -372,14 +374,14 @@ mod tests {
 
         let mut c0 = cand("/dev/sda1", (8, 1));
         c0.parent_dev_num = Some((8, 0));
-        c0.part_uuid = Some("11111111-1111-4111-8111-11111111111A".into());
+        c0.part_uuid = Some(Guid::parse("11111111-1111-4111-8111-11111111111A").unwrap());
 
         let mut c_whole = cand("/dev/sda", (8, 0));
         c_whole.disk_guid = Some("22222222-2222-4222-8222-222222222222".into());
 
         let mut c1 = cand("/dev/sdb1", (8, 17));
         c1.parent_dev_num = Some((8, 16));
-        c1.part_uuid = Some("33333333333343338333333333333333".into());
+        c1.part_uuid = Some(Guid::parse("33333333333343338333333333333333").unwrap());
 
         let res = bind_members(&[m0, m1], &[c_whole, c1, c0]);
         assert!(res.is_ok(), "unexpected errors: {:?}", res.errors);
@@ -399,7 +401,7 @@ mod tests {
         let mut shrunk = cand("/dev/sda1", (8, 1));
         shrunk.parent_dev_num = Some((8, 0));
         shrunk.dev_len_bytes = DISK_LEN - 4096;
-        shrunk.part_uuid = Some(g.to_string());
+        shrunk.part_uuid = Some(g);
         let res = bind_members(std::slice::from_ref(&m), std::slice::from_ref(&shrunk));
         assert!(!res.is_ok());
         assert!(matches!(
@@ -424,7 +426,7 @@ mod tests {
 
         let mut other = cand("/dev/sdb1", (8, 17));
         other.parent_dev_num = Some((8, 16));
-        other.part_uuid = Some(guid(99).to_string());
+        other.part_uuid = Some(guid(99));
 
         let res = bind_members(&[m0.clone(), m1.clone()], &[other]);
         assert!(res.is_ok(), "unexpected errors: {:?}", res.errors);
@@ -445,10 +447,10 @@ mod tests {
 
         let mut orig = cand("/dev/sda1", (8, 1));
         orig.parent_dev_num = Some((8, 0));
-        orig.part_uuid = Some(g.to_string());
+        orig.part_uuid = Some(g);
         let mut clone = cand("/dev/sdb1", (8, 17));
         clone.parent_dev_num = Some((8, 16));
-        clone.part_uuid = Some(g.to_string());
+        clone.part_uuid = Some(g);
 
         let res_amb = bind_members(std::slice::from_ref(&m0), &[orig.clone(), clone]);
         assert!(!res_amb.is_ok());
@@ -470,7 +472,7 @@ mod tests {
         let m_data = data_member(2, g2);
         let mut c_parity_type = cand("/dev/sdf1", (8, 81));
         c_parity_type.parent_dev_num = Some((8, 80));
-        c_parity_type.part_uuid = Some(g2.to_string());
+        c_parity_type.part_uuid = Some(g2);
         c_parity_type.gpt_type_guid = Some(FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase());
         let res_pt = bind_members(&[m_data], &[c_parity_type]);
         assert!(res_pt.is_ok());

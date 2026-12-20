@@ -89,6 +89,7 @@ pub(crate) fn write_test_gpt_p1(
         attributes,
         name: name.into(),
     };
+    let p1_guid = p1.part_uuid_guid();
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -99,7 +100,7 @@ pub(crate) fn write_test_gpt_p1(
     f.read_exact_at(&mut entry, 2 * LBS).unwrap();
     (
         table.disk_guid_str(),
-        table.partition(1).unwrap().part_uuid_str(),
+        table.find_by_part_uuid(p1_guid).unwrap().part_uuid_str(),
         entry,
     )
 }

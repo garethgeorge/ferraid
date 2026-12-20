@@ -3,11 +3,11 @@
 //! Zero external crates:
 //! - Table-driven IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`)
 //! - Protective MBR (LBA 0) + Primary GPT (LBA 1..) + Backup GPT (last LBAs)
-//! - 1 MiB-aligned GPT planning ([`plan_member_gpt`]: Partition 1 payload +
-//!   optional 1 MiB tail Partition 2 config replica, with bit-for-bit identical
-//!   Partition 1 sizes on equal-sized data and parity disks when reserving
+//! - 1 MiB-aligned GPT planning ([`plan_member_gpt`]: payload partition +
+//!   optional 1 MiB tail config replica partition, with bit-for-bit identical
+//!   payload sizes on equal-sized data and parity disks when reserving
 //!   tail headroom under `--config-placement parity`)
-//! - Non-destructive Partition 2 append in any free GPT slack `>= 8 KiB` for
+//! - Non-destructive config-partition append in any free GPT slack `>= 8 KiB` for
 //!   `--keep-existing-data` ([`plan_append_meta_partition`])
 //! - Safe `BLKRRPART` partition-table reread helper (no-op on regular files)
 
@@ -21,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::layout::align_down;
-use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::meta::{Guid, MemberRole, PartUuid};
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -82,6 +82,55 @@ pub const FERRAID_META_TYPE_GUID_BYTES: [u8; 16] = [
 pub const FERRAID_INTENT_TYPE_GUID_BYTES: [u8; 16] = [
     0x72, 0x72, 0x65, 0x66, 0x69, 0x61, 0x69, 0x44, 0x80, 0x00, 0x69, 0x6e, 0x74, 0x65, 0x6e, 0x74,
 ];
+
+/// EFI System Partition (ESP) GPT type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+#[cfg(any(test, feature = "test-utils"))]
+pub const EFI_SYSTEM_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+
+/// Mixed-endian on-disk UEFI GPT bytes for EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+pub const EFI_SYSTEM_TYPE_GUID_BYTES: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// BIOS Boot Partition GPT type GUID (`21686148-6449-6E6F-744E-656564454649`).
+#[cfg(any(test, feature = "test-utils"))]
+pub const BIOS_BOOT_TYPE_GUID: &str = "21686148-6449-6E6F-744E-656564454649";
+
+/// Mixed-endian on-disk UEFI GPT bytes for BIOS Boot Partition (`21686148-6449-6E6F-744E-656564454649`).
+pub const BIOS_BOOT_TYPE_GUID_BYTES: [u8; 16] = [
+    0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49,
+];
+
+/// Microsoft Reserved Partition (MSR) GPT type GUID (`E3C9E316-0B5C-4DB8-817D-F92DF00215AE`).
+#[cfg(any(test, feature = "test-utils"))]
+pub const MICROSOFT_RESERVED_TYPE_GUID: &str = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE";
+
+/// Mixed-endian on-disk UEFI GPT bytes for Microsoft Reserved Partition (`E3C9E316-0B5C-4DB8-817D-F92DF00215AE`).
+pub const MICROSOFT_RESERVED_TYPE_GUID_BYTES: [u8; 16] = [
+    0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
+];
+
+/// Linux Swap Partition GPT type GUID (`0657FD6D-A4AB-43C4-84E5-0933C84B4F4F`).
+#[cfg(any(test, feature = "test-utils"))]
+pub const LINUX_SWAP_TYPE_GUID: &str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F";
+
+/// Mixed-endian on-disk UEFI GPT bytes for Linux Swap Partition (`0657FD6D-A4AB-43C4-84E5-0933C84B4F4F`).
+pub const LINUX_SWAP_TYPE_GUID_BYTES: [u8; 16] = [
+    0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F,
+];
+
+/// True when `type_guid` is a Ferraid internal type (parity/meta/intent) or a
+/// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap)
+/// that must never be auto-selected as an adoptable data payload.
+pub fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
+    *type_guid == FERRAID_PARITY_TYPE_GUID_BYTES
+        || *type_guid == FERRAID_META_TYPE_GUID_BYTES
+        || *type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
+        || *type_guid == EFI_SYSTEM_TYPE_GUID_BYTES
+        || *type_guid == BIOS_BOOT_TYPE_GUID_BYTES
+        || *type_guid == MICROSOFT_RESERVED_TYPE_GUID_BYTES
+        || *type_guid == LINUX_SWAP_TYPE_GUID_BYTES
+}
 
 /// Parse a canonical hyphenated GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
 /// into its 16-byte UEFI GPT mixed-endian representation (first three groups
@@ -232,6 +281,11 @@ impl GptPartition {
     pub fn part_uuid_guid(&self) -> Guid {
         gpt_bytes_to_guid(&self.part_uuid)
     }
+
+    /// UniquePartitionGUID converted to a validated non-zero [`PartUuid`].
+    pub fn part_uuid_typed(&self) -> Option<PartUuid> {
+        PartUuid::try_new(self.part_uuid_guid())
+    }
 }
 
 /// Validated UEFI GPT table read from or written to a disk.
@@ -255,9 +309,24 @@ impl GptTable {
         format_gpt_guid(&self.disk_guid)
     }
 
-    /// Look up a partition by its 1-based partition number.
-    pub fn partition(&self, part_num: u32) -> Option<&GptPartition> {
+    /// Look up a partition by its 1-based kernel slot index.
+    ///
+    /// Restricted to `pub(crate)` and intended ONLY for
+    /// [`crate::disk::device::verify_kernel_partition_in_gpt`], which
+    /// cross-checks the kernel's sysfs `start`/`size` (512-byte sectors)
+    /// against the GPT partition bounds.
+    pub(crate) fn partition_for_kernel_slot(&self, part_num: u32) -> Option<&GptPartition> {
         self.partitions.iter().find(|p| p.part_num == part_num)
+    }
+
+    /// Look up a partition by its canonical [`PartUuid`] or [`Guid`].
+    /// Returns `None` for the all-zero [`Guid`].
+    pub fn find_by_part_uuid(&self, uuid: impl Into<Guid>) -> Option<&GptPartition> {
+        let guid = uuid.into();
+        if guid.is_zero() {
+            return None;
+        }
+        self.partitions.iter().find(|p| p.part_uuid_guid() == guid)
     }
 
     /// Return all partitions carrying the given mixed-endian type GUID.
@@ -266,6 +335,17 @@ impl GptTable {
             .iter()
             .filter(|p| p.type_guid == *type_guid)
             .collect()
+    }
+
+    /// Return the unique partition carrying the given mixed-endian type GUID,
+    /// or `None` if zero or multiple partitions match.
+    pub fn find_unique_by_type(&self, type_guid: &[u8; 16]) -> Option<&GptPartition> {
+        let mut matches = self.partitions.iter().filter(|p| p.type_guid == *type_guid);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 }
 
@@ -858,31 +938,63 @@ pub fn write_gpt_layout(
 
 // ---- Member GPT Layout Planners ------------------------------------------
 
-/// Default dedicated Partition 2 config replica size on freshly formatted
+/// Default dedicated metadata config replica size on freshly formatted
 /// member disks (`1 MiB`, 1 MiB-aligned).
 pub const DEFAULT_META_PARTITION_BYTES: u64 = GPT_ALIGN_1MIB;
+
+/// Typed GPT layout planned for a freshly formatted member disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFreshGpt {
+    /// Payload partition (data or parity).
+    pub payload: GptPartition,
+    /// Optional dedicated `FERRAID_META_TYPE_GUID` config replica partition.
+    pub meta: Option<GptPartition>,
+}
+
+impl PlannedFreshGpt {
+    /// Return all planned partitions in slot order for [`write_gpt_layout`].
+    pub fn partitions(&self) -> Vec<GptPartition> {
+        let mut out = Vec::with_capacity(if self.meta.is_some() { 2 } else { 1 });
+        out.push(self.payload.clone());
+        if let Some(ref m) = self.meta {
+            out.push(m.clone());
+        }
+        out
+    }
+}
+
+/// Typed GPT layout planned when non-destructively appending a
+/// `FERRAID_META_TYPE_GUID` partition to an existing UEFI GPT disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedAppendMeta {
+    /// Complete sorted partition list (existing entries preserved verbatim
+    /// plus `meta`) ready for [`write_gpt_layout`].
+    pub all_partitions: Vec<GptPartition>,
+    /// Newly appended `FERRAID_META_TYPE_GUID` partition entry.
+    pub meta: GptPartition,
+}
 
 /// Plan a 1 MiB-aligned UEFI GPT layout for a freshly formatted member disk
 /// (data or parity):
 ///
-/// - Partition 1 (`[1 MiB .. p1_end)`):
+/// - Payload partition (`[1 MiB .. payload_end)`):
 ///   - `MemberRole::Data`: `LINUX_FILESYSTEM_TYPE_GUID_BYTES`
 ///   - `MemberRole::Parity`: `FERRAID_PARITY_TYPE_GUID_BYTES`
-/// - When `has_config == true`, Partition 2 (`[p1_end .. tail_end)`, exact
-///   `DEFAULT_META_PARTITION_BYTES` = 1 MiB): `FERRAID_META_TYPE_GUID_BYTES`.
+/// - When `has_config == true`, metadata partition (`[payload_end .. tail_end)`,
+///   exact `DEFAULT_META_PARTITION_BYTES` = 1 MiB): `FERRAID_META_TYPE_GUID_BYTES`.
 /// - When `has_config == false` and `reserve_tail_bytes > 0` (e.g. a data
 ///   disk under `ConfigPlacement::Parity`), reserves `reserve_tail_bytes` at
 ///   the aligned tail so equal-sized data and parity disks get bit-for-bit
-///   identical Partition 1 bounds (`data_p1_len == parity_p1_len`).
+///   identical payload bounds.
 pub fn plan_member_gpt(
     dev_len: u64,
     logical_bs: u64,
     role: MemberRole,
-    part1_label: &str,
+    payload_label: &str,
     pool_name: &str,
     has_config: bool,
     reserve_tail_bytes: u64,
-) -> Result<Vec<GptPartition>> {
+) -> Result<PlannedFreshGpt> {
     let (_, _, first_usable_lba, last_usable_lba) = standard_gpt_bounds(dev_len, logical_bs)?;
     let tail_bytes = if has_config {
         reserve_tail_bytes.max(DEFAULT_META_PARTITION_BYTES)
@@ -896,52 +1008,54 @@ pub fn plan_member_gpt(
 
     let usable_end_bytes = (last_usable_lba + 1) * logical_bs;
     let tail_end = align_down(usable_end_bytes, GPT_ALIGN_1MIB);
-    let p1_end = tail_end.checked_sub(tail_bytes).ok_or_else(|| {
+    let payload_end = tail_end.checked_sub(tail_bytes).ok_or_else(|| {
         anyhow::anyhow!("disk too small ({dev_len} B) for {tail_bytes} B tail reservation")
     })?;
-    let p1_start = GPT_ALIGN_1MIB;
+    let payload_start = GPT_ALIGN_1MIB;
     ensure!(
-        p1_end > p1_start,
-        "disk too small ({dev_len} B): no room for Partition 1 before {tail_bytes} B tail"
+        payload_end > payload_start,
+        "disk too small ({dev_len} B): no room for payload partition before {tail_bytes} B tail"
     );
 
-    let p1_first_lba = p1_start / logical_bs;
-    let p1_last_lba = p1_end / logical_bs - 1;
+    let payload_first_lba = payload_start / logical_bs;
+    let payload_last_lba = payload_end / logical_bs - 1;
     let tail_last_lba = tail_end / logical_bs - 1;
     ensure!(
-        p1_first_lba >= first_usable_lba && tail_last_lba <= last_usable_lba,
+        payload_first_lba >= first_usable_lba && tail_last_lba <= last_usable_lba,
         "planned partitions outside usable bounds {first_usable_lba}..={last_usable_lba}"
     );
 
-    let p1_type = match role {
+    let payload_type = match role {
         MemberRole::Data => LINUX_FILESYSTEM_TYPE_GUID_BYTES,
         MemberRole::Parity => FERRAID_PARITY_TYPE_GUID_BYTES,
     };
 
-    let mut parts = vec![GptPartition {
+    let payload = GptPartition {
         part_num: 1,
-        type_guid: p1_type,
+        type_guid: payload_type,
         part_uuid: generate_gpt_uuid()?,
-        first_lba: p1_first_lba,
-        last_lba: p1_last_lba,
+        first_lba: payload_first_lba,
+        last_lba: payload_last_lba,
         attributes: 0,
-        name: part1_label.to_string(),
-    }];
+        name: payload_label.to_string(),
+    };
 
-    if has_config {
-        let p2_first_lba = p1_end / logical_bs;
-        parts.push(GptPartition {
+    let meta = if has_config {
+        let meta_first_lba = payload_end / logical_bs;
+        Some(GptPartition {
             part_num: 2,
             type_guid: FERRAID_META_TYPE_GUID_BYTES,
             part_uuid: generate_gpt_uuid()?,
-            first_lba: p2_first_lba,
+            first_lba: meta_first_lba,
             last_lba: tail_last_lba,
             attributes: 0,
             name: format!("ferraid-meta-{pool_name}"),
-        });
-    }
+        })
+    } else {
+        None
+    };
 
-    Ok(parts)
+    Ok(PlannedFreshGpt { payload, meta })
 }
 
 /// Non-destructively append a dedicated `FERRAID_META_TYPE_GUID` config
@@ -952,8 +1066,8 @@ pub fn plan_member_gpt(
 /// 1. A 1 MiB-aligned `1 MiB` (`DEFAULT_META_PARTITION_BYTES`) window (tail
 ///    gap preferred, then any interior or head gap).
 /// 2. Any 4 KiB-aligned slack window of `8 KiB ..= 1 MiB` (e.g. a head gap
-///    between `first_usable_lba` and Partition 1 at `1 MiB`, or a smaller tail
-///    gap).
+///    between `first_usable_lba` and the first partition at `1 MiB`, or a
+///    smaller tail gap).
 ///
 /// - Preserves EVERY existing partition entry verbatim (`part_num`, `type_guid`,
 ///   `part_uuid`, `first_lba`, `last_lba`, `attributes`, `name`).
@@ -965,7 +1079,7 @@ pub fn plan_member_gpt(
 pub fn plan_append_meta_partition(
     existing: &GptTable,
     pool_name: &str,
-) -> Result<Vec<GptPartition>> {
+) -> Result<PlannedAppendMeta> {
     validate_logical_bs(existing.logical_bs)?;
     ensure!(
         existing
@@ -998,8 +1112,7 @@ pub fn plan_append_meta_partition(
         .saturating_add(1)
         .saturating_mul(lbs);
 
-    // Collect free byte gaps: tail gap first (conventional Partition 2 tail),
-    // then head / interior gaps in ascending order.
+    // Collect free byte gaps: tail gap first, then head / interior gaps in ascending order.
     let mut gaps: Vec<(u64, u64, bool)> = Vec::new();
     let mut cur = usable_start_bytes;
     let mut non_tail: Vec<(u64, u64, bool)> = Vec::new();
@@ -1039,7 +1152,7 @@ pub fn plan_append_meta_partition(
         }
     });
 
-    let Some((p2_start, p2_end)) = cand_1m.or(cand_4k) else {
+    let Some((meta_start, meta_end)) = cand_1m.or(cand_4k) else {
         let max_gap = gaps
             .iter()
             .map(|&(s, e, _)| e.saturating_sub(s))
@@ -1052,33 +1165,37 @@ pub fn plan_append_meta_partition(
         );
     };
 
-    let p2_first_lba = p2_start / lbs;
-    let p2_last_lba = p2_end / lbs - 1;
+    let meta_first_lba = meta_start / lbs;
+    let meta_last_lba = meta_end / lbs - 1;
     ensure!(
-        p2_first_lba >= existing.first_usable_lba
-            && p2_last_lba <= existing.last_usable_lba
+        meta_first_lba >= existing.first_usable_lba
+            && meta_last_lba <= existing.last_usable_lba
             && occupied
                 .iter()
-                .all(|&(fs, ls)| p2_last_lba < fs || p2_first_lba > ls),
-        "planned appended metadata partition {p2_first_lba}..={p2_last_lba} conflicts with \
+                .all(|&(fs, ls)| meta_last_lba < fs || meta_first_lba > ls),
+        "planned appended metadata partition {meta_first_lba}..={meta_last_lba} conflicts with \
          existing partitions or usable bounds {}..={}",
         existing.first_usable_lba,
         existing.last_usable_lba
     );
 
-    let mut parts = Vec::with_capacity(existing.partitions.len() + 1);
-    parts.extend_from_slice(&existing.partitions);
-    parts.push(GptPartition {
+    let meta = GptPartition {
         part_num: next_part_num,
         type_guid: FERRAID_META_TYPE_GUID_BYTES,
         part_uuid: generate_gpt_uuid()?,
-        first_lba: p2_first_lba,
-        last_lba: p2_last_lba,
+        first_lba: meta_first_lba,
+        last_lba: meta_last_lba,
         attributes: 0,
         name: format!("ferraid-meta-{pool_name}"),
-    });
-    parts.sort_by_key(|p| p.part_num);
-    Ok(parts)
+    };
+    let mut all_partitions = Vec::with_capacity(existing.partitions.len() + 1);
+    all_partitions.extend_from_slice(&existing.partitions);
+    all_partitions.push(meta.clone());
+    all_partitions.sort_by_key(|p| p.part_num);
+    Ok(PlannedAppendMeta {
+        all_partitions,
+        meta,
+    })
 }
 
 // ---- Kernel partition table reread ---------------------------------------
@@ -1160,6 +1277,34 @@ mod tests {
             Some(FERRAID_INTENT_TYPE_GUID_BYTES)
         );
         assert_eq!(
+            parse_gpt_guid(EFI_SYSTEM_TYPE_GUID),
+            Some(EFI_SYSTEM_TYPE_GUID_BYTES)
+        );
+        assert_eq!(
+            parse_gpt_guid(BIOS_BOOT_TYPE_GUID),
+            Some(BIOS_BOOT_TYPE_GUID_BYTES)
+        );
+        assert_eq!(
+            parse_gpt_guid(MICROSOFT_RESERVED_TYPE_GUID),
+            Some(MICROSOFT_RESERVED_TYPE_GUID_BYTES)
+        );
+        assert_eq!(
+            parse_gpt_guid(LINUX_SWAP_TYPE_GUID),
+            Some(LINUX_SWAP_TYPE_GUID_BYTES)
+        );
+        assert!(is_non_adoptable_gpt_type(&EFI_SYSTEM_TYPE_GUID_BYTES));
+        assert!(is_non_adoptable_gpt_type(&BIOS_BOOT_TYPE_GUID_BYTES));
+        assert!(is_non_adoptable_gpt_type(
+            &MICROSOFT_RESERVED_TYPE_GUID_BYTES
+        ));
+        assert!(is_non_adoptable_gpt_type(&LINUX_SWAP_TYPE_GUID_BYTES));
+        assert!(is_non_adoptable_gpt_type(&FERRAID_PARITY_TYPE_GUID_BYTES));
+        assert!(is_non_adoptable_gpt_type(&FERRAID_META_TYPE_GUID_BYTES));
+        assert!(is_non_adoptable_gpt_type(&FERRAID_INTENT_TYPE_GUID_BYTES));
+        assert!(!is_non_adoptable_gpt_type(
+            &LINUX_FILESYSTEM_TYPE_GUID_BYTES
+        ));
+        assert_eq!(
             format_gpt_guid(&FERRAID_PARITY_TYPE_GUID_BYTES),
             FERRAID_PARITY_TYPE_GUID.to_ascii_lowercase()
         );
@@ -1202,7 +1347,7 @@ mod tests {
             let dev_len = 64 << 20; // 64 MiB
             let tmp = temp_disk(dev_len);
             let disk_guid = generate_gpt_uuid().unwrap();
-            let specs = plan_member_gpt(
+            let planned = plan_member_gpt(
                 dev_len,
                 lbs,
                 MemberRole::Parity,
@@ -1212,6 +1357,7 @@ mod tests {
                 DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
+            let specs = planned.partitions();
 
             let written = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
             assert_eq!(written.logical_bs, lbs);
@@ -1267,7 +1413,8 @@ mod tests {
             true,
             DEFAULT_META_PARTITION_BYTES,
         )
-        .unwrap();
+        .unwrap()
+        .partitions();
         let written = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
 
         // Corrupt one byte in Primary GPT header (breaks header CRC32).
@@ -1313,7 +1460,7 @@ mod tests {
         ];
 
         for (dev_len, lbs) in cases {
-            let data_specs = plan_member_gpt(
+            let data_plan = plan_member_gpt(
                 dev_len,
                 lbs,
                 MemberRole::Data,
@@ -1323,7 +1470,7 @@ mod tests {
                 DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
-            let parity_specs = plan_member_gpt(
+            let parity_plan = plan_member_gpt(
                 dev_len,
                 lbs,
                 MemberRole::Parity,
@@ -1334,13 +1481,10 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(data_specs.len(), 2);
-            assert_eq!(parity_specs.len(), 2);
-
-            let dp1 = &data_specs[0];
-            let dp2 = &data_specs[1];
-            let pp1 = &parity_specs[0];
-            let pp2 = &parity_specs[1];
+            let dp1 = &data_plan.payload;
+            let dp2 = data_plan.meta.as_ref().expect("data meta partition");
+            let pp1 = &parity_plan.payload;
+            let pp2 = parity_plan.meta.as_ref().expect("parity meta partition");
 
             // Partition numbers & types.
             assert_eq!(dp1.part_num, 1);
@@ -1356,7 +1500,7 @@ mod tests {
             assert_eq!(pp2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
             assert_eq!(pp2.name, "ferraid-meta-pool0");
 
-            // Exact symmetric alignment & byte-identical data_p1_len == parity_p1_len and P2 bounds!
+            // Exact symmetric alignment & byte-identical data payload == parity payload and meta bounds!
             assert_eq!(dp1.start_bytes(lbs), GPT_ALIGN_1MIB);
             assert_eq!(pp1.start_bytes(lbs), GPT_ALIGN_1MIB);
             assert_eq!(dp1.first_lba, pp1.first_lba);
@@ -1370,11 +1514,11 @@ mod tests {
             assert_eq!(pp2.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
             assert_eq!(pp2.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
 
-            // Backup GPT stays completely intact above Partition 2.
+            // Backup GPT stays completely intact above metadata partition.
             let (_, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
             assert!(pp2.last_lba <= last_usable);
 
-            // Parity-placement mode omits P2 on data while reserving identical 1 MiB tail headroom.
+            // Parity-placement mode omits meta on data while reserving identical 1 MiB tail headroom.
             let parity_only_data = plan_member_gpt(
                 dev_len,
                 lbs,
@@ -1385,10 +1529,10 @@ mod tests {
                 DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
-            assert_eq!(parity_only_data.len(), 1);
-            assert_eq!(parity_only_data[0].len_bytes(lbs), pp1.len_bytes(lbs));
+            assert!(parity_only_data.meta.is_none());
+            assert_eq!(parity_only_data.payload.len_bytes(lbs), pp1.len_bytes(lbs));
 
-            // Host-placement mode omits P2 and tail headroom on all disks.
+            // Host-placement mode omits meta and tail headroom on all disks.
             let host_only_data = plan_member_gpt(
                 dev_len,
                 lbs,
@@ -1399,9 +1543,9 @@ mod tests {
                 0,
             )
             .unwrap();
-            assert_eq!(host_only_data.len(), 1);
+            assert!(host_only_data.meta.is_none());
             assert_eq!(
-                host_only_data[0].len_bytes(lbs),
+                host_only_data.payload.len_bytes(lbs),
                 pp1.len_bytes(lbs) + DEFAULT_META_PARTITION_BYTES
             );
         }
@@ -1438,28 +1582,31 @@ mod tests {
                 .write_all_at(&tail_pattern, p1_end - tail_pattern.len() as u64)
                 .unwrap();
 
-            let appended_specs = plan_append_meta_partition(&initial_table, "keeppool").unwrap();
-            assert_eq!(appended_specs.len(), 2);
+            let appended = plan_append_meta_partition(&initial_table, "keeppool").unwrap();
+            assert_eq!(appended.all_partitions.len(), 2);
             let updated_table = write_gpt_layout(
                 tmp.as_file(),
                 dev_len,
                 lbs,
                 initial_table.disk_guid,
-                &appended_specs,
+                &appended.all_partitions,
             )
             .unwrap();
 
-            // DiskGUID and EVERY Partition 1 field must be preserved verbatim.
+            // DiskGUID and EVERY payload partition field must be preserved verbatim.
+            let orig_p1_guid = gpt_bytes_to_guid(&orig_p1_uuid);
             assert_eq!(updated_table.disk_guid, orig_disk_guid);
-            let p1_before = initial_table.partition(1).unwrap();
-            let p1_after = updated_table.partition(1).unwrap();
+            let p1_before = initial_table.find_by_part_uuid(orig_p1_guid).unwrap();
+            let p1_after = updated_table.find_by_part_uuid(orig_p1_guid).unwrap();
             assert_eq!(p1_after, p1_before);
             assert_eq!(p1_after.attributes, 0x0000_0000_0000_0005);
             assert_eq!(p1_after.name, "existing-user-data");
             assert_eq!(p1_after.part_uuid, orig_p1_uuid);
 
-            // Partition 2 sits strictly after Partition 1 with exact 1 MiB size.
-            let p2 = updated_table.partition(2).unwrap();
+            // Appended metadata partition sits strictly after payload with exact 1 MiB size.
+            let p2 = updated_table
+                .find_by_part_uuid(appended.meta.part_uuid_guid())
+                .unwrap();
             assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
             assert_eq!(p2.name, "ferraid-meta-keeppool");
             assert!(p2.first_lba > p1_after.last_lba);
@@ -1505,8 +1652,8 @@ mod tests {
                 }],
             };
             let appended = plan_append_meta_partition(&full_tail_table, "headgap").unwrap();
-            assert_eq!(appended.len(), 2);
-            let p2 = appended.iter().find(|p| p.part_num == 2).unwrap();
+            assert_eq!(appended.all_partitions.len(), 2);
+            let p2 = &appended.meta;
             assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
             assert!(p2.len_bytes(lbs) >= CONFIG_MIN_BYTES);
             assert!(p2.first_lba >= first_usable);
@@ -1590,7 +1737,8 @@ mod tests {
                         true,
                         DEFAULT_META_PARTITION_BYTES,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .partitions(),
                 ),
                 (
                     "parity",
@@ -1603,7 +1751,8 @@ mod tests {
                         true,
                         DEFAULT_META_PARTITION_BYTES,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .partitions(),
                 ),
             ];
 
@@ -1718,7 +1867,8 @@ mod tests {
                 true,
                 DEFAULT_META_PARTITION_BYTES,
             )
-            .unwrap();
+            .unwrap()
+            .partitions();
             write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
             tmp
         };
@@ -1811,7 +1961,8 @@ mod tests {
                 false,
                 0,
             )
-            .unwrap();
+            .unwrap()
+            .partitions();
             write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
             tmp
         };

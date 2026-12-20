@@ -212,7 +212,9 @@ fn array_eject_readable() {
         let gpt = ferraid_datapath::disk::gpt::read_gpt_at(&f, len, 512, 1)
             .expect("read GPT")
             .expect("GPT table on ejected data disk");
-        let p1 = gpt.partition(1).expect("Partition 1 on ejected data disk");
+        let p1 = gpt
+            .find_unique_by_type(&ferraid_datapath::disk::gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+            .expect("data payload partition on ejected data disk");
         (p1.start_bytes(gpt.logical_bs), p1.len_bytes(gpt.logical_bs))
     };
     let md = tempfile::tempdir().unwrap();

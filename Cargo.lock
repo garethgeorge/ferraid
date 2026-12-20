@@ -760,6 +760,7 @@ dependencies = [
  "sha2",
  "smol",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]

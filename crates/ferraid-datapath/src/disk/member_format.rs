@@ -39,7 +39,7 @@ use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, SealedPage};
 use ferraid_core::intent::{IntentError, IntentHeaderPage, IntentLog, IntentParams};
 use ferraid_core::layout::align_down;
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, PartUuid};
 
 use crate::disk::device::{
     AccessMode, ExclusiveBacking, is_block_partition, lookup_kernel_partition_table_by_path,
@@ -240,13 +240,57 @@ pub async fn open_parity_intent<D: BlockDev>(
 
 // ---- High-level member probing, planning, formatting, wipe & spare prep --
 
+/// Select the unique adoptable data payload partition from `table`, filtering
+/// out Ferraid internal types (parity/meta/intent) and firmware/non-data
+/// partitions (ESP, BIOS Boot, MSR, Linux Swap).
+///
+/// Matches purely by partition type regardless of GPT slot index. Errors with
+/// candidate `part_uuid`s if zero or multiple adoptable partitions exist.
+pub fn select_single_adoptable_payload<'a>(
+    table: &'a gpt::GptTable,
+    path: &Path,
+) -> Result<&'a gpt::GptPartition> {
+    let candidates: Vec<&gpt::GptPartition> = table
+        .partitions
+        .iter()
+        .filter(|p| !gpt::is_non_adoptable_gpt_type(&p.type_guid))
+        .collect();
+    match candidates.as_slice() {
+        [] => bail!(
+            "GPT disk {} has no adoptable data partition \
+             (only Ferraid special, firmware, or swap partitions found)",
+            path.display()
+        ),
+        [only] => Ok(only),
+        many => {
+            let list = many
+                .iter()
+                .map(|p| {
+                    format!(
+                        "part_uuid={} (type={})",
+                        p.part_uuid_str(),
+                        p.type_guid_str()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "GPT disk {} has {} adoptable data partitions; specify a partition device directly \
+                 (candidates: {list})",
+                path.display(),
+                many.len()
+            );
+        }
+    }
+}
+
 /// Probed zero-touch payload bounds and GPT `part_uuid` for an adopted disk
 /// or kernel partition node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZeroTouchMember {
     pub usable_bytes: u64,
-    pub p1_len: u64,
-    pub part_uuid: Guid,
+    pub payload_len: u64,
+    pub part_uuid: PartUuid,
 }
 
 /// Inspect `path` (held exclusively via `backing`) for zero-touch
@@ -274,7 +318,7 @@ fn probe_zero_touch_member_inner(
 ) -> Result<ZeroTouchMember> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-    // 1. Kernel partition node: read parent GPT for PARTUUID.
+    // 1. Kernel partition node: read and cross-check parent GPT for PARTUUID.
     if is_part {
         let usable_bytes = align_down(dev_len, BLOCK_ALIGN as u64);
         ensure!(
@@ -282,56 +326,55 @@ fn probe_zero_touch_member_inner(
             "partition {} ({dev_len} B) is smaller than {BLOCK_ALIGN} B",
             path.display()
         );
-        let (part_uuid_str, _tg, _dg) =
-            lookup_kernel_partition_table_by_path(&canon).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "partition {} has no valid GPT parent partition table (MBR is unsupported)",
-                    path.display()
-                )
-            })?;
-        let part_uuid = Guid::parse(&part_uuid_str).map_err(|e| {
+        let id = lookup_kernel_partition_table_by_path(&canon).ok_or_else(|| {
             anyhow::anyhow!(
-                "invalid GPT PARTUUID '{part_uuid_str}' on {}: {e}",
+                "partition {} has no verified GPT parent partition entry (MBR or stale kernel partition table is unsupported)",
                 path.display()
             )
         })?;
         return Ok(ZeroTouchMember {
             usable_bytes,
-            p1_len: dev_len,
-            part_uuid,
+            payload_len: dev_len,
+            part_uuid: id.part_uuid,
         });
     }
 
-    // 2. Whole disk or regular `.img` file carrying a valid GPT with Partition 1.
-    if let Some(gpt) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block)
-        && let Some(p1) = gpt.partition(1)
-    {
-        let tl = gpt.logical_bs;
-        let p1_start = p1.start_bytes(tl);
-        let p1_len = p1.len_bytes(tl);
-        ensure!(
-            p1_start.checked_add(p1_len).is_some_and(|e| e <= dev_len),
-            "adopted GPT disk {} Partition 1 [{p1_start}..{}) exceeds device length {dev_len}",
-            path.display(),
-            p1_start.saturating_add(p1_len)
-        );
-        let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
-        ensure!(
-            usable_bytes > 0,
-            "adopted GPT disk {} Partition 1 ({p1_len} B) is smaller than {BLOCK_ALIGN} B",
+    // 2. Whole disk or regular `.img` file carrying a valid GPT with a unique adoptable payload.
+    let Some(gpt) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block) else {
+        bail!(
+            "device {} has no valid UEFI GPT (GPT-only v2 does not support MBR or raw unpartitioned disks)",
             path.display()
         );
-        return Ok(ZeroTouchMember {
-            usable_bytes,
-            p1_len,
-            part_uuid: p1.part_uuid_guid(),
-        });
-    }
-
-    bail!(
-        "device {} has no valid GPT Partition 1 (GPT-only v2 does not support MBR or raw unpartitioned disks)",
+    };
+    let payload = select_single_adoptable_payload(&gpt, path)?;
+    let part_uuid = payload.part_uuid_typed().ok_or_else(|| {
+        anyhow::anyhow!(
+            "adopted GPT disk {} payload partition has all-zero PARTUUID",
+            path.display()
+        )
+    })?;
+    let tl = gpt.logical_bs;
+    let payload_start = payload.start_bytes(tl);
+    let payload_len = payload.len_bytes(tl);
+    ensure!(
+        payload_start
+            .checked_add(payload_len)
+            .is_some_and(|e| e <= dev_len),
+        "adopted GPT disk {} payload partition {part_uuid} [{payload_start}..{}) exceeds device length {dev_len}",
+        path.display(),
+        payload_start.saturating_add(payload_len)
+    );
+    let usable_bytes = align_down(payload_len, BLOCK_ALIGN as u64);
+    ensure!(
+        usable_bytes > 0,
+        "adopted GPT disk {} payload partition {part_uuid} ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
         path.display()
     );
+    Ok(ZeroTouchMember {
+        usable_bytes,
+        payload_len,
+        part_uuid,
+    })
 }
 
 /// Validated GPT layout plan for a member disk (`Phase A` of create/add).
@@ -340,33 +383,33 @@ pub struct PlannedGptMember {
     role: MemberRole,
     has_config: bool,
     wrote_gpt: bool,
-    part_uuid: Guid,
+    pub payload_part_uuid: PartUuid,
+    pub meta_part_uuid: Option<PartUuid>,
     disk_guid: [u8; 16],
-    p1_part_num: u32,
     specs: Vec<gpt::GptPartition>,
     pub dev_len: u64,
     pub logical_bs: u64,
-    pub p1_start: u64,
-    pub p1_len: u64,
-    pub p2_len: u64,
+    pub payload_start: u64,
+    pub payload_len: u64,
+    pub meta_len: u64,
     pub usable_bytes: u64,
 }
 
 /// Materialized member layout returned by [`commit_gpt_member`].
 pub struct FormattedMember {
-    pub part_uuid: Guid,
-    pub meta_part_uuid: Guid,
+    pub part_uuid: PartUuid,
+    pub meta_part_uuid: Option<PartUuid>,
     pub has_config: bool,
-    pub p1_start: u64,
-    pub p1_len: u64,
-    pub p2_start: Option<u64>,
-    pub p2_len: Option<u64>,
+    pub payload_start: u64,
+    pub payload_len: u64,
+    pub meta_start: Option<u64>,
+    pub meta_len: Option<u64>,
     pub usable_bytes: u64,
-    pub p2_slice: Option<ferraid_core::file_dev::FileDev>,
+    pub meta_slice: Option<ferraid_core::file_dev::FileDev>,
     pub wrote_block_gpt: bool,
 }
 
-fn member_p1_label(role: MemberRole, pool_name: &str) -> String {
+fn member_payload_label(role: MemberRole, pool_name: &str) -> String {
     match role {
         MemberRole::Data => format!("ferraid-data-{pool_name}"),
         MemberRole::Parity => format!("ferraid-parity-{pool_name}"),
@@ -375,13 +418,15 @@ fn member_p1_label(role: MemberRole, pool_name: &str) -> String {
 
 /// Plan a member disk's GPT layout without mutating the disk (`Phase A`).
 ///
-/// - Fresh (`adopt == false`): formats 1 MiB-aligned Partition 1 plus tail
-///   Partition 2 (`1 MiB`) when `has_config == true`, or reserves
+/// - Fresh (`adopt == false`): formats a 1 MiB-aligned payload partition plus a
+///   tail metadata partition (`1 MiB`) when `has_config == true`, or reserves
 ///   `reserve_tail_bytes` headroom when `has_config == false`.
-/// - Adopted (`adopt == true`): preserves Partition 1 verbatim; when
-///   `has_config == true`, appends Partition 2 in available GPT slack `>= 8 KiB`;
-///   when `has_config == false`, leaves the partition table completely untouched
-///   (supports both whole GPT disks/images and kernel partition nodes).
+/// - Adopted (`adopt == true`): locates the unique adoptable payload partition
+///   by type (preserving it verbatim regardless of GPT slot index); when
+///   `has_config == true`, appends a `FERRAID_META_TYPE_GUID` partition in
+///   available GPT slack `>= 8 KiB`; when `has_config == false`, leaves the
+///   partition table completely untouched (supports both whole GPT disks/images
+///   and kernel partition nodes).
 pub fn plan_gpt_member(
     path: &Path,
     backing: &ExclusiveBacking,
@@ -415,15 +460,15 @@ pub fn plan_gpt_member(
                 role,
                 has_config: false,
                 wrote_gpt: false,
-                part_uuid: probed.part_uuid,
+                payload_part_uuid: probed.part_uuid,
+                meta_part_uuid: None,
                 disk_guid: [0u8; 16],
-                p1_part_num: 1,
                 specs: Vec::new(),
                 dev_len,
                 logical_bs,
-                p1_start: 0,
-                p1_len: probed.p1_len,
-                p2_len: 0,
+                payload_start: 0,
+                payload_len: probed.payload_len,
+                meta_len: 0,
                 usable_bytes: probed.usable_bytes,
             });
         }
@@ -435,21 +480,27 @@ pub fn plan_gpt_member(
             );
         };
         let tl = existing.logical_bs;
-        let p1 = existing.partition(1).ok_or_else(|| {
-            anyhow::anyhow!("data disk ({}) GPT has no Partition 1", path.display())
+        let payload = select_single_adoptable_payload(&existing, path)?;
+        let payload_part_uuid = payload.part_uuid_typed().ok_or_else(|| {
+            anyhow::anyhow!(
+                "data disk ({}) payload partition has all-zero PARTUUID",
+                path.display()
+            )
         })?;
-        let p1_start = p1.start_bytes(tl);
-        let p1_len = p1.len_bytes(tl);
+        let payload_start = payload.start_bytes(tl);
+        let payload_len = payload.len_bytes(tl);
         ensure!(
-            p1_start.saturating_add(p1_len) <= dev_len,
-            "data disk ({}) Partition 1 [{p1_start}..{}) exceeds device length {dev_len}",
+            payload_start
+                .checked_add(payload_len)
+                .is_some_and(|e| e <= dev_len),
+            "data disk ({}) payload partition {payload_part_uuid} [{payload_start}..{}) exceeds device length {dev_len}",
             path.display(),
-            p1_start.saturating_add(p1_len),
+            payload_start.saturating_add(payload_len),
         );
-        let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
+        let usable_bytes = align_down(payload_len, BLOCK_ALIGN as u64);
         ensure!(
             usable_bytes > 0,
-            "data disk ({}) Partition 1 ({p1_len} B) is smaller than {BLOCK_ALIGN} B",
+            "data disk ({}) payload partition {payload_part_uuid} ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
             path.display()
         );
 
@@ -458,48 +509,50 @@ pub fn plan_gpt_member(
                 role,
                 has_config: false,
                 wrote_gpt: false,
-                part_uuid: p1.part_uuid_guid(),
+                payload_part_uuid,
+                meta_part_uuid: None,
                 disk_guid: existing.disk_guid,
-                p1_part_num: p1.part_num,
                 specs: existing.partitions,
                 dev_len,
                 logical_bs: tl,
-                p1_start,
-                p1_len,
-                p2_len: 0,
+                payload_start,
+                payload_len,
+                meta_len: 0,
                 usable_bytes,
             });
         }
 
-        let specs = plan_append_meta_partition(&existing, pool_name).with_context(|| {
+        let appended = plan_append_meta_partition(&existing, pool_name).with_context(|| {
             format!(
-                "plan Partition 2 append for existing disk ({})",
+                "plan metadata partition append for existing disk ({})",
                 path.display()
             )
         })?;
-        let p2_spec = specs
-            .iter()
-            .find(|s| s.type_guid == FERRAID_META_TYPE_GUID_BYTES)
-            .ok_or_else(|| anyhow::anyhow!("planned append missing metadata partition"))?;
-        let p2_len = p2_spec.len_bytes(tl);
+        let meta_part_uuid = appended.meta.part_uuid_typed().ok_or_else(|| {
+            anyhow::anyhow!(
+                "planned metadata partition on {} has all-zero PARTUUID",
+                path.display()
+            )
+        })?;
+        let meta_len = appended.meta.len_bytes(tl);
         ensure!(
-            p2_len >= CONFIG_MIN_BYTES,
-            "data disk ({}) Partition 2 ({p2_len} B) smaller than {CONFIG_MIN_BYTES} B",
+            meta_len >= CONFIG_MIN_BYTES,
+            "data disk ({}) metadata partition ({meta_len} B) smaller than {CONFIG_MIN_BYTES} B",
             path.display()
         );
         return Ok(PlannedGptMember {
             role,
             has_config: true,
             wrote_gpt: true,
-            part_uuid: p1.part_uuid_guid(),
+            payload_part_uuid,
+            meta_part_uuid: Some(meta_part_uuid),
             disk_guid: existing.disk_guid,
-            p1_part_num: p1.part_num,
-            specs,
+            specs: appended.all_partitions,
             dev_len,
             logical_bs: tl,
-            p1_start,
-            p1_len,
-            p2_len,
+            payload_start,
+            payload_len,
+            meta_len,
             usable_bytes,
         });
     }
@@ -511,49 +564,64 @@ pub fn plan_gpt_member(
         path.display()
     );
 
-    let p1_label = member_p1_label(role, pool_name);
-    let specs = plan_member_gpt(
+    let payload_label = member_payload_label(role, pool_name);
+    let planned = plan_member_gpt(
         dev_len,
         logical_bs,
         role,
-        &p1_label,
+        &payload_label,
         pool_name,
         has_config,
         reserve_tail_bytes,
     )
     .with_context(|| format!("plan GPT for disk ({})", path.display()))?;
-    let p1_start = specs[0].start_bytes(logical_bs);
-    let p1_len = specs[0].len_bytes(logical_bs);
-    let usable_bytes = align_down(p1_len, BLOCK_ALIGN as u64);
+    let payload_part_uuid = planned.payload.part_uuid_typed().ok_or_else(|| {
+        anyhow::anyhow!(
+            "planned payload partition on {} has all-zero PARTUUID",
+            path.display()
+        )
+    })?;
+    let payload_start = planned.payload.start_bytes(logical_bs);
+    let payload_len = planned.payload.len_bytes(logical_bs);
+    let usable_bytes = align_down(payload_len, BLOCK_ALIGN as u64);
     ensure!(
         usable_bytes > 0,
-        "disk ({}) Partition 1 ({p1_len} B) is smaller than {BLOCK_ALIGN} B",
+        "disk ({}) payload partition ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
         path.display()
     );
-    let p2_spec = specs
-        .iter()
-        .find(|s| s.type_guid == FERRAID_META_TYPE_GUID_BYTES);
-    let p2_len = p2_spec.map_or(0, |s| s.len_bytes(logical_bs));
+    let (meta_part_uuid, meta_len) = match planned.meta {
+        Some(ref meta) => {
+            let mu = meta.part_uuid_typed().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "planned metadata partition on {} has all-zero PARTUUID",
+                    path.display()
+                )
+            })?;
+            (Some(mu), meta.len_bytes(logical_bs))
+        }
+        None => (None, 0),
+    };
 
     Ok(PlannedGptMember {
         role,
         has_config,
         wrote_gpt: true,
-        part_uuid: specs[0].part_uuid_guid(),
+        payload_part_uuid,
+        meta_part_uuid,
         disk_guid: generate_gpt_uuid()?,
-        p1_part_num: 1,
-        specs,
+        specs: planned.partitions(),
         dev_len,
         logical_bs,
-        p1_start,
-        p1_len,
-        p2_len,
+        payload_start,
+        payload_len,
+        meta_len,
         usable_bytes,
     })
 }
 
 /// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) if
-/// modified, and open/slice Partition 2 when `has_config == true` (`Phase B`).
+/// modified, and open/slice the metadata partition when `has_config == true`
+/// (`Phase B`). Locates both partitions strictly by their planned GUIDs.
 pub fn commit_gpt_member(
     path: &Path,
     backing: &ExclusiveBacking,
@@ -561,15 +629,15 @@ pub fn commit_gpt_member(
 ) -> Result<FormattedMember> {
     if !plan.wrote_gpt {
         return Ok(FormattedMember {
-            part_uuid: plan.part_uuid,
-            meta_part_uuid: Guid::ZERO,
+            part_uuid: plan.payload_part_uuid,
+            meta_part_uuid: None,
             has_config: false,
-            p1_start: plan.p1_start,
-            p1_len: plan.p1_len,
-            p2_start: None,
-            p2_len: None,
+            payload_start: plan.payload_start,
+            payload_len: plan.payload_len,
+            meta_start: None,
+            meta_len: None,
             usable_bytes: plan.usable_bytes,
-            p2_slice: None,
+            meta_slice: None,
             wrote_block_gpt: false,
         });
     }
@@ -588,43 +656,56 @@ pub fn commit_gpt_member(
         log::debug!("BLKRRPART on {} skipped: {e:#}", path.display());
     }
 
-    let p1 = table
-        .partition(plan.p1_part_num)
-        .ok_or_else(|| anyhow::anyhow!("written GPT missing Partition {}", plan.p1_part_num))?;
-    let p1_start = p1.start_bytes(plan.logical_bs);
-    let p1_len = p1.len_bytes(plan.logical_bs);
+    let payload = table
+        .find_by_part_uuid(plan.payload_part_uuid)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "written GPT on {} missing planned payload partition {}",
+                path.display(),
+                plan.payload_part_uuid
+            )
+        })?;
+    let payload_start = payload.start_bytes(plan.logical_bs);
+    let payload_len = payload.len_bytes(plan.logical_bs);
 
-    let (p2_start, p2_len, meta_part_uuid, p2_slice) = if plan.has_config {
-        let p2 = table
-            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("written GPT missing Partition 2"))?;
-        let s = p2.start_bytes(plan.logical_bs);
-        let l = p2.len_bytes(plan.logical_bs);
-        debug_assert_eq!(l, plan.p2_len);
+    let (meta_start, meta_len, meta_part_uuid, meta_slice) = if plan.has_config {
+        let expected_meta_uuid = plan.meta_part_uuid.ok_or_else(|| {
+            anyhow::anyhow!(
+                "plan with has_config=true on {} missing planned meta_part_uuid",
+                path.display()
+            )
+        })?;
+        let meta = table.find_by_part_uuid(expected_meta_uuid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "written GPT on {} missing planned metadata partition {expected_meta_uuid}",
+                path.display()
+            )
+        })?;
+        let s = meta.start_bytes(plan.logical_bs);
+        let l = meta.len_bytes(plan.logical_bs);
+        debug_assert_eq!(l, plan.meta_len);
         let fdev = backing
             .clone_file_dev()
             .with_context(|| format!("clone member disk fd ({})", path.display()))?;
         let slice = fdev
             .slice(s, l)
-            .map_err(|e| anyhow::anyhow!("P2 slice on {}: {e}", path.display()))?;
-        (Some(s), Some(l), p2.part_uuid_guid(), Some(slice))
+            .map_err(|e| anyhow::anyhow!("metadata slice on {}: {e}", path.display()))?;
+        (Some(s), Some(l), Some(expected_meta_uuid), Some(slice))
     } else {
-        (None, None, Guid::ZERO, None)
+        (None, None, None, None)
     };
 
     let _ = plan.role;
     Ok(FormattedMember {
-        part_uuid: p1.part_uuid_guid(),
+        part_uuid: plan.payload_part_uuid,
         meta_part_uuid,
         has_config: plan.has_config,
-        p1_start,
-        p1_len,
-        p2_start,
-        p2_len,
+        payload_start,
+        payload_len,
+        meta_start,
+        meta_len,
         usable_bytes: plan.usable_bytes,
-        p2_slice,
+        meta_slice,
         wrote_block_gpt,
     })
 }
@@ -635,13 +716,13 @@ pub struct MemberGptLayout {
     pub logical_bs: u64,
     pub disk_guid: String,
     pub partition_count: usize,
-    pub p1_start: u64,
-    pub p1_len: u64,
-    pub p1_part_uuid: Guid,
-    pub p1_is_ferraid_parity: bool,
-    pub p2_start: Option<u64>,
-    pub p2_len: Option<u64>,
-    pub p2_part_uuid: Option<Guid>,
+    pub payload_start: u64,
+    pub payload_len: u64,
+    pub payload_part_uuid: PartUuid,
+    pub payload_is_ferraid_parity: bool,
+    pub meta_start: Option<u64>,
+    pub meta_len: Option<u64>,
+    pub meta_part_uuid: Option<PartUuid>,
 }
 
 fn read_member_gpt_table(path: &Path) -> Result<Option<gpt::GptTable>> {
@@ -654,7 +735,7 @@ fn read_member_gpt_table(path: &Path) -> Result<Option<gpt::GptTable>> {
     ))
 }
 
-/// One `FERRAID_META_TYPE_GUID` Partition 2 byte range discovered on a GPT disk.
+/// One `FERRAID_META_TYPE_GUID` config-partition byte range discovered on a GPT disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GptConfigSlice {
     pub start_bytes: u64,
@@ -670,7 +751,7 @@ pub struct GptConfigInfo {
 }
 
 /// Probe a disk or image file read-only for a UEFI GPT table and return
-/// any `FERRAID_META_TYPE_GUID` Partition 2 slices present. Returns `Ok(None)`
+/// any `FERRAID_META_TYPE_GUID` metadata slices present. Returns `Ok(None)`
 /// when `path` has no valid GPT partition table (e.g., raw `config.img` or
 /// kernel partition block node).
 pub fn inspect_gpt_config_slices(path: &Path) -> Result<Option<GptConfigInfo>> {
@@ -693,34 +774,54 @@ pub fn inspect_gpt_config_slices(path: &Path) -> Result<Option<GptConfigInfo>> {
     }))
 }
 
-/// Read-only inspection of a disk / image for a GPT member layout.
-/// Returns `Ok(None)` if no valid GPT or no payload Partition 1 exists.
+fn extract_member_gpt_layout(
+    table: &gpt::GptTable,
+    path: &Path,
+    expected_payload_uuid: Option<PartUuid>,
+) -> Option<MemberGptLayout> {
+    let payload = match expected_payload_uuid {
+        Some(pu) => table.find_by_part_uuid(pu)?,
+        None => table
+            .find_unique_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)
+            .or_else(|| select_single_adoptable_payload(table, path).ok())?,
+    };
+    let payload_part_uuid = payload.part_uuid_typed()?;
+    let meta = table.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES);
+    let tl = table.logical_bs;
+    Some(MemberGptLayout {
+        logical_bs: tl,
+        disk_guid: table.disk_guid_str(),
+        partition_count: table.partitions.len(),
+        payload_start: payload.start_bytes(tl),
+        payload_len: payload.len_bytes(tl),
+        payload_part_uuid,
+        payload_is_ferraid_parity: payload.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES,
+        meta_start: meta.map(|p| p.start_bytes(tl)),
+        meta_len: meta.map(|p| p.len_bytes(tl)),
+        meta_part_uuid: meta.and_then(gpt::GptPartition::part_uuid_typed),
+    })
+}
+
+/// Read-only inspection of a disk / image for a GPT member layout whose
+/// payload partition carries `payload_uuid`.
+pub fn find_member_gpt_layout_by_uuid(
+    path: &Path,
+    payload_uuid: PartUuid,
+) -> Result<Option<MemberGptLayout>> {
+    let Some(table) = read_member_gpt_table(path)? else {
+        return Ok(None);
+    };
+    Ok(extract_member_gpt_layout(&table, path, Some(payload_uuid)))
+}
+
+/// Read-only inspection of a disk / image for a unique GPT member layout
+/// (unique `FERRAID_PARITY_TYPE_GUID` or unique adoptable payload partition,
+/// matched strictly by type with zero slot-1 fallback).
 pub fn find_member_gpt_layout(path: &Path) -> Result<Option<MemberGptLayout>> {
     let Some(table) = read_member_gpt_table(path)? else {
         return Ok(None);
     };
-    let p1 = select_member_gpt_p1(&table, MemberRole::Parity, None)
-        .or_else(|| select_member_gpt_p1(&table, MemberRole::Data, None));
-    let Some(p1) = p1 else {
-        return Ok(None);
-    };
-    let p2 = table
-        .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-        .into_iter()
-        .next();
-    let tl = table.logical_bs;
-    Ok(Some(MemberGptLayout {
-        logical_bs: tl,
-        disk_guid: table.disk_guid_str(),
-        partition_count: table.partitions.len(),
-        p1_start: p1.start_bytes(tl),
-        p1_len: p1.len_bytes(tl),
-        p1_part_uuid: p1.part_uuid_guid(),
-        p1_is_ferraid_parity: p1.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES,
-        p2_start: p2.map(|p| p.start_bytes(tl)),
-        p2_len: p2.map(|p| p.len_bytes(tl)),
-        p2_part_uuid: p2.map(gpt::GptPartition::part_uuid_guid),
-    }))
+    Ok(extract_member_gpt_layout(&table, path, None))
 }
 
 fn has_ferraid_sealed_header(file: &File, base: u64, len: u64) -> bool {
@@ -831,56 +932,48 @@ pub struct SparePrepRequest {
     pub reserve_tail_bytes: u64,
     pub self_replace: bool,
     pub resuming: bool,
-    pub old_part_uuid: Guid,
-    pub old_meta_part_uuid: Guid,
+    /// Expected payload `UniquePartitionGUID` when reusing an existing GPT
+    /// (`Some(rstate.new_part_uuid)` on resume; `Some(old_member.part_uuid)`
+    /// on self-replace; `None` on fresh replacement).
+    pub expected_payload_uuid: Option<PartUuid>,
+    /// Expected metadata `UniquePartitionGUID` when reusing an existing GPT
+    /// carrying config (`Some(rstate.new_meta_part_uuid)` on resume;
+    /// `old_member.meta_part_uuid` on self-replace; `None` otherwise).
+    pub expected_meta_uuid: Option<PartUuid>,
     pub array_name: String,
     pub separate_meta_path: Option<PathBuf>,
 }
 
 /// Result of single-pass [`prepare_spare_disk`] returned to coordinator replace.
 pub enum PreparedSpareLayout {
-    /// Whole disk or `.img` formatted or reused with GPT Partition 1 (+ optional Partition 2).
+    /// Whole disk or `.img` formatted or reused with a GPT payload partition
+    /// (+ optional metadata partition).
     WholeDisk {
         reused_existing: bool,
-        part_uuid: Guid,
-        meta_part_uuid: Guid,
-        p1_start: u64,
-        p1_len: u64,
-        p2_range: Option<(u64, u64)>,
+        part_uuid: PartUuid,
+        meta_part_uuid: Option<PartUuid>,
+        payload_start: u64,
+        payload_len: u64,
+        meta_range: Option<(u64, u64)>,
     },
-    /// Kernel Partition 1 node bound directly (+ optional sibling Partition 2 node).
+    /// Kernel partition node bound directly (+ optional sibling metadata node).
     PartitionNode {
-        part_uuid: Guid,
-        meta_part_uuid: Guid,
+        part_uuid: PartUuid,
+        meta_part_uuid: Option<PartUuid>,
         payload_len: u64,
         separate_meta: Option<(PathBuf, ExclusiveBacking)>,
     },
 }
 
-fn select_member_gpt_p1(
-    table: &gpt::GptTable,
-    role: MemberRole,
-    expected_part_uuid: Option<Guid>,
-) -> Option<&gpt::GptPartition> {
-    let is_payload_part = |p: &gpt::GptPartition| {
-        p.type_guid != FERRAID_META_TYPE_GUID_BYTES && p.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES
-    };
-    if let Some(pu) = expected_part_uuid
-        && !pu.is_zero()
-        && let Some(p) = table
-            .partitions
-            .iter()
-            .find(|p| is_payload_part(p) && p.part_uuid_guid() == pu)
+fn is_valid_payload_partition(p: &gpt::GptPartition, role: MemberRole) -> bool {
+    if p.type_guid == FERRAID_META_TYPE_GUID_BYTES || p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
     {
-        return Some(p);
+        return false;
     }
-    if role == MemberRole::Parity {
-        let p1s = table.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES);
-        if p1s.len() == 1 {
-            return Some(p1s[0]);
-        }
+    if role == MemberRole::Data && p.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES {
+        return false;
     }
-    table.partition(1).filter(|p| is_payload_part(p))
+    true
 }
 
 fn reusable_member_gpt(
@@ -888,25 +981,30 @@ fn reusable_member_gpt(
     role: MemberRole,
     required_len: u64,
     has_config: bool,
-    expected_part_uuid: Option<Guid>,
+    expected_payload_uuid: PartUuid,
+    expected_meta_uuid: Option<PartUuid>,
 ) -> Option<(&gpt::GptPartition, Option<&gpt::GptPartition>)> {
-    let p1 = select_member_gpt_p1(table, role, expected_part_uuid)?;
+    // Match strictly by expected payload GUID — zero slot-1 fallback.
+    let payload = table
+        .find_by_part_uuid(expected_payload_uuid)
+        .filter(|p| is_valid_payload_partition(p, role))?;
     let tl = table.logical_bs;
-    if p1.len_bytes(tl) < required_len {
+    if payload.len_bytes(tl) < required_len {
         return None;
     }
     if !has_config {
-        return Some((p1, None));
+        return Some((payload, None));
     }
-    let p2s = table.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
-    if p2s.len() != 1 {
+    let meta = match expected_meta_uuid {
+        Some(mu) => table
+            .find_by_part_uuid(mu)
+            .filter(|p| p.type_guid == FERRAID_META_TYPE_GUID_BYTES)?,
+        None => table.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)?,
+    };
+    if meta.len_bytes(tl) < CONFIG_MIN_BYTES {
         return None;
     }
-    let p2 = p2s[0];
-    if p2.len_bytes(tl) < CONFIG_MIN_BYTES {
-        return None;
-    }
-    Some((p1, Some(p2)))
+    Some((payload, Some(meta)))
 }
 
 /// Validate AND prepare a replacement / self-reattached / resumed spare disk
@@ -916,7 +1014,7 @@ pub fn prepare_spare_disk(
 ) -> std::result::Result<PreparedSpareLayout, String> {
     let is_part = is_block_partition(&req.spare_path);
 
-    // Case A: kernel partition node (self-reattach with P2 sibling, or no-config partition).
+    // Case A: kernel partition node (self-reattach with sibling metadata node, or no-config partition).
     // Note: the caller (ReplaceJob) already holds the ExclusiveBacking (O_EXCL + flock)
     // on `req.spare_path`, so we inspect read-only locklessly here.
     if is_part {
@@ -931,6 +1029,16 @@ pub fn prepare_spare_disk(
             insp.is_partition(),
         )
         .map_err(|e| format!("{e:#}"))?;
+        if req.resuming
+            && let Some(expected_pu) = req.expected_payload_uuid
+            && probed.part_uuid != expected_pu
+        {
+            return Err(format!(
+                "resumed partition {} carries part_uuid {} != expected {expected_pu}",
+                req.spare_path.display(),
+                probed.part_uuid
+            ));
+        }
         if probed.usable_bytes < req.required_len {
             return Err(format!(
                 "partition {} too small: {} < {}",
@@ -944,36 +1052,36 @@ pub fn prepare_spare_disk(
             if !req.self_replace {
                 return Err(format!(
                     "replacement device {} is a partition node; this pool requires a whole disk \
-                     to format Partition 1 + Partition 2",
+                     to format payload + metadata partitions",
                     req.spare_path.display()
                 ));
             }
-            let Some(ref p2_path) = req.separate_meta_path else {
+            let Some(ref meta_path) = req.separate_meta_path else {
                 return Err(format!(
-                    "reattach Partition 1 {} missing separate Partition 2 path",
+                    "reattach payload partition {} missing separate metadata partition path",
                     req.spare_path.display()
                 ));
             };
-            let p2_backing = open_exclusive_backing(p2_path, AccessMode::ReadWrite)
-                .map_err(|e| format!("open Partition 2 {}: {e:#}", p2_path.display()))?;
-            let p2_len = p2_backing.len_bytes();
-            if p2_len < CONFIG_MIN_BYTES {
+            let meta_backing = open_exclusive_backing(meta_path, AccessMode::ReadWrite)
+                .map_err(|e| format!("open metadata partition {}: {e:#}", meta_path.display()))?;
+            let meta_len = meta_backing.len_bytes();
+            if meta_len < CONFIG_MIN_BYTES {
                 return Err(format!(
-                    "Partition 2 {} too small ({p2_len} B < {CONFIG_MIN_BYTES} B)",
-                    p2_path.display()
+                    "metadata partition {} too small ({meta_len} B < {CONFIG_MIN_BYTES} B)",
+                    meta_path.display()
                 ));
             }
             return Ok(PreparedSpareLayout::PartitionNode {
                 part_uuid: probed.part_uuid,
-                meta_part_uuid: req.old_meta_part_uuid,
+                meta_part_uuid: req.expected_meta_uuid,
                 payload_len: probed.usable_bytes,
-                separate_meta: Some((p2_path.clone(), p2_backing)),
+                separate_meta: Some((meta_path.clone(), meta_backing)),
             });
         }
 
         return Ok(PreparedSpareLayout::PartitionNode {
             part_uuid: probed.part_uuid,
-            meta_part_uuid: Guid::ZERO,
+            meta_part_uuid: None,
             payload_len: probed.usable_bytes,
             separate_meta: None,
         });
@@ -999,55 +1107,89 @@ pub fn prepare_spare_disk(
             .map_err(|e| format!("open spare {}: {e}", req.spare_path.display()))?
     };
 
-    if (req.self_replace || req.resuming)
-        && let Some(table) = try_read_gpt_any_lbs(&file, req.dev_len, req.logical_bs, is_block)
-        && let Some((p1, p2_opt)) = reusable_member_gpt(
-            &table,
-            req.role,
-            req.required_len,
-            req.has_config,
-            Some(req.old_part_uuid),
-        )
-    {
-        let tl = table.logical_bs;
-        return Ok(PreparedSpareLayout::WholeDisk {
-            reused_existing: true,
-            part_uuid: p1.part_uuid_guid(),
-            meta_part_uuid: p2_opt.map_or(Guid::ZERO, gpt::GptPartition::part_uuid_guid),
-            p1_start: p1.start_bytes(tl),
-            p1_len: p1.len_bytes(tl),
-            p2_range: p2_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
-        });
+    if req.self_replace || req.resuming {
+        if let Some(expected_pu) = req.expected_payload_uuid
+            && let Some(table) = try_read_gpt_any_lbs(&file, req.dev_len, req.logical_bs, is_block)
+            && let Some((payload, meta_opt)) = reusable_member_gpt(
+                &table,
+                req.role,
+                req.required_len,
+                req.has_config,
+                expected_pu,
+                req.expected_meta_uuid,
+            )
+        {
+            let tl = table.logical_bs;
+            let part_uuid = payload
+                .part_uuid_typed()
+                .ok_or_else(|| "reused payload partition has all-zero PARTUUID".to_string())?;
+            let meta_part_uuid = match meta_opt {
+                Some(m) => Some(m.part_uuid_typed().ok_or_else(|| {
+                    "reused metadata partition has all-zero PARTUUID".to_string()
+                })?),
+                None => None,
+            };
+            return Ok(PreparedSpareLayout::WholeDisk {
+                reused_existing: true,
+                part_uuid,
+                meta_part_uuid,
+                payload_start: payload.start_bytes(tl),
+                payload_len: payload.len_bytes(tl),
+                meta_range: meta_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
+            });
+        }
+        // Resuming an interrupted rebuild MUST NEVER silently reformat the
+        // spare (doing so would destroy granules 0..start_granule).
+        if req.resuming {
+            return Err(format!(
+                "resumed spare {} does not carry expected GPT payload partition {:?} \
+                 (or required metadata partition); refusing to reformat mid-rebuild",
+                req.spare_path.display(),
+                req.expected_payload_uuid
+            ));
+        }
     }
 
-    let p1_label = member_p1_label(req.role, &req.array_name);
-    let specs = plan_member_gpt(
+    let payload_label = member_payload_label(req.role, &req.array_name);
+    let planned = plan_member_gpt(
         req.dev_len,
         req.logical_bs,
         req.role,
-        &p1_label,
+        &payload_label,
         &req.array_name,
         req.has_config,
         req.reserve_tail_bytes,
     )
     .map_err(|e| {
         format!(
-            "replacement GPT disk {} too small ({} bytes) for Partition 1 ({} bytes): {e:#}",
+            "replacement GPT disk {} too small ({} bytes) for payload ({} bytes): {e:#}",
             req.spare_path.display(),
             req.dev_len,
             req.required_len
         )
     })?;
-    let p1_len = specs[0].len_bytes(req.logical_bs);
-    if p1_len < req.required_len {
+    let planned_payload_len = planned.payload.len_bytes(req.logical_bs);
+    if planned_payload_len < req.required_len {
         return Err(format!(
-            "spare {} too small: GPT Partition 1 is {p1_len} bytes, {} required",
+            "spare {} too small: GPT payload partition is {planned_payload_len} bytes, {} required",
             req.spare_path.display(),
             req.required_len
         ));
     }
+    let planned_payload_uuid = planned
+        .payload
+        .part_uuid_typed()
+        .ok_or_else(|| "planned payload partition has all-zero PARTUUID".to_string())?;
+    let planned_meta_uuid = match planned.meta {
+        Some(ref meta) => Some(
+            meta.part_uuid_typed()
+                .ok_or_else(|| "planned metadata partition has all-zero PARTUUID".to_string())?,
+        ),
+        None => None,
+    };
 
     let disk_guid = generate_gpt_uuid().map_err(|e| format!("{e:#}"))?;
+    let specs = planned.partitions();
     let table = write_gpt_layout(&file, req.dev_len, req.logical_bs, disk_guid, &specs)
         .map_err(|e| format!("write GPT: {e:#}"))?;
     if let Err(e) = reread_partition_table(&file) {
@@ -1058,26 +1200,26 @@ pub fn prepare_spare_disk(
     }
 
     let tl = table.logical_bs;
-    let p1 = select_member_gpt_p1(&table, req.role, None)
-        .ok_or_else(|| "spare GPT missing payload Partition 1".to_string())?;
-    let p2_opt = if req.has_config {
-        Some(
+    let payload = table
+        .find_by_part_uuid(planned_payload_uuid)
+        .ok_or_else(|| {
+            format!("spare GPT missing written payload partition {planned_payload_uuid}")
+        })?;
+    let meta_opt = match planned_meta_uuid {
+        Some(mu) => Some(
             table
-                .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-                .into_iter()
-                .next()
-                .ok_or_else(|| "spare GPT missing metadata Partition 2".to_string())?,
-        )
-    } else {
-        None
+                .find_by_part_uuid(mu)
+                .ok_or_else(|| format!("spare GPT missing written metadata partition {mu}"))?,
+        ),
+        None => None,
     };
     Ok(PreparedSpareLayout::WholeDisk {
         reused_existing: false,
-        part_uuid: p1.part_uuid_guid(),
-        meta_part_uuid: p2_opt.map_or(Guid::ZERO, gpt::GptPartition::part_uuid_guid),
-        p1_start: p1.start_bytes(tl),
-        p1_len: p1.len_bytes(tl),
-        p2_range: p2_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
+        part_uuid: planned_payload_uuid,
+        meta_part_uuid: planned_meta_uuid,
+        payload_start: payload.start_bytes(tl),
+        payload_len: payload.len_bytes(tl),
+        meta_range: meta_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
     })
 }
 
@@ -1221,8 +1363,7 @@ mod tests {
         let res = commit_gpt_member(disk.path(), &lock, &plan).unwrap();
         drop(lock);
         assert!(res.has_config);
-        assert!(!res.part_uuid.is_zero());
-        assert!(!res.meta_part_uuid.is_zero());
+        let meta_pu = res.meta_part_uuid.expect("metadata partition UUID");
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
@@ -1242,23 +1383,20 @@ mod tests {
                     None,
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(res.part_uuid).unwrap(),
+                    res.part_uuid,
                     ParityKind::P,
                     MemberState::Ok,
                     res.usable_bytes,
                     0,
-                    Some(PartUuid::try_from(res.meta_part_uuid).unwrap()),
+                    Some(meta_pu),
                     None,
                 ),
             ],
             lineage: Vec::new(),
         };
-        let p2_slice = res.p2_slice.as_ref().unwrap().clone();
+        let meta_slice = res.meta_slice.as_ref().unwrap().clone();
         smol::block_on(ConfigMirror::format(
-            vec![(
-                p2_slice,
-                ReplicaId::Disk(PartUuid::try_from(res.meta_part_uuid).unwrap()),
-            )],
+            vec![(meta_slice, ReplicaId::Disk(meta_pu))],
             meta,
         ))
         .unwrap();
@@ -1267,17 +1405,466 @@ mod tests {
             .unwrap()
             .expect("GPT layout present");
         assert_eq!(layout.partition_count, 2);
-        assert!(layout.p1_is_ferraid_parity);
-        assert_eq!(layout.p2_start, res.p2_start);
-        assert_eq!(layout.p2_len, res.p2_len);
+        assert!(layout.payload_is_ferraid_parity);
+        assert_eq!(layout.payload_part_uuid, res.part_uuid);
+        assert_eq!(layout.meta_start, res.meta_start);
+        assert_eq!(layout.meta_len, res.meta_len);
+        assert_eq!(layout.meta_part_uuid, Some(meta_pu));
         drop(res);
 
         assert!(wipe_member_disk(disk.path()).unwrap());
         let fdev = FileDev::open(disk.path(), false).unwrap();
         let slice = fdev
-            .slice(layout.p2_start.unwrap(), layout.p2_len.unwrap())
+            .slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
             .unwrap();
         assert!(smol::block_on(read_best(&slice, None)).unwrap().is_none());
         assert!(!wipe_member_disk(disk.path()).unwrap());
+    }
+
+    #[test]
+    fn adopt_selects_unique_non_firmware_payload_regardless_of_slot() {
+        use crate::disk::gpt::{
+            EFI_SYSTEM_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            LINUX_SWAP_TYPE_GUID_BYTES,
+        };
+
+        let dev_len = 16u64 << 20;
+        let lbs = 512u64;
+
+        // (a) ESP in slot 1 + Linux data in slot 3 -> adopts slot 3 (NOT ESP).
+        {
+            let disk = temp_disk(dev_len);
+            let esp_uuid = generate_gpt_uuid().unwrap();
+            let data_uuid = generate_gpt_uuid().unwrap();
+            let specs = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: EFI_SYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: esp_uuid,
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "esp".into(),
+                },
+                GptPartition {
+                    part_num: 3,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: data_uuid,
+                    first_lba: (2 << 20) / lbs,
+                    last_lba: (10 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "linux-data".into(),
+                },
+            ];
+            write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &specs,
+            )
+            .unwrap();
+            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+            assert_eq!(
+                probed.part_uuid.as_guid(),
+                gpt::gpt_bytes_to_guid(&data_uuid)
+            );
+            assert_eq!(probed.payload_len, 8 << 20);
+        }
+
+        // (b) ESP in slot 1 + 2 Linux data partitions -> errors listing BOTH part_uuids.
+        {
+            let disk = temp_disk(dev_len);
+            let data_a = generate_gpt_uuid().unwrap();
+            let data_b = generate_gpt_uuid().unwrap();
+            let specs = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: EFI_SYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "esp".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: data_a,
+                    first_lba: (2 << 20) / lbs,
+                    last_lba: (6 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "data-a".into(),
+                },
+                GptPartition {
+                    part_num: 3,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: data_b,
+                    first_lba: (6 << 20) / lbs,
+                    last_lba: (10 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "data-b".into(),
+                },
+            ];
+            write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &specs,
+            )
+            .unwrap();
+            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let err = probe_zero_touch_member(disk.path(), &lock).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&gpt::format_gpt_guid(&data_a))
+                    && msg.contains(&gpt::format_gpt_guid(&data_b)),
+                "ambiguity error must list both candidate part_uuids: {msg}"
+            );
+        }
+
+        // (c) FERRAID_META_TYPE_GUID in slot 1 + data in slot 2 -> adopts slot 2.
+        {
+            let disk = temp_disk(dev_len);
+            let data_uuid = generate_gpt_uuid().unwrap();
+            let specs = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "meta".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: data_uuid,
+                    first_lba: (2 << 20) / lbs,
+                    last_lba: (10 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "data".into(),
+                },
+            ];
+            write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &specs,
+            )
+            .unwrap();
+            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+            assert_eq!(
+                probed.part_uuid.as_guid(),
+                gpt::gpt_bytes_to_guid(&data_uuid)
+            );
+        }
+
+        // (d) Linux Swap in slot 1 + data in slot 2 -> adopts slot 2 (NOT swap).
+        {
+            let disk = temp_disk(dev_len);
+            let data_uuid = generate_gpt_uuid().unwrap();
+            let specs = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_SWAP_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "swap".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: data_uuid,
+                    first_lba: (2 << 20) / lbs,
+                    last_lba: (10 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "data".into(),
+                },
+            ];
+            write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &specs,
+            )
+            .unwrap();
+            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+            assert_eq!(
+                probed.part_uuid.as_guid(),
+                gpt::gpt_bytes_to_guid(&data_uuid)
+            );
+        }
+    }
+
+    #[test]
+    fn plan_and_commit_adopt_data_in_slot_3_appends_meta_with_exact_guids() {
+        use crate::disk::gpt::{
+            BIOS_BOOT_TYPE_GUID_BYTES, EFI_SYSTEM_TYPE_GUID_BYTES, GptPartition,
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        };
+
+        let dev_len = 16u64 << 20;
+        let lbs = 512u64;
+
+        // Case 1: slots 1 & 2 occupied by ESP + BIOS Boot, data in slot 3 -> meta appended into slot 4.
+        // Case 2: slots 1 & 2 free, data in slot 3 -> meta appended into free slot 1.
+        for occupy_1_2 in [true, false] {
+            let disk = temp_disk(dev_len);
+            let data_uuid = generate_gpt_uuid().unwrap();
+            let data_part_uuid = PartUuid::try_new(gpt::gpt_bytes_to_guid(&data_uuid)).unwrap();
+            let mut specs = Vec::new();
+            if occupy_1_2 {
+                specs.push(GptPartition {
+                    part_num: 1,
+                    type_guid: EFI_SYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "esp".into(),
+                });
+                specs.push(GptPartition {
+                    part_num: 2,
+                    type_guid: BIOS_BOOT_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: (2 << 20) / lbs,
+                    last_lba: (3 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "bios".into(),
+                });
+            }
+            specs.push(GptPartition {
+                part_num: 3,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: data_uuid,
+                first_lba: (3 << 20) / lbs,
+                last_lba: (11 << 20) / lbs - 1,
+                attributes: 0,
+                name: "data-slot3".into(),
+            });
+            let orig_disk_guid = generate_gpt_uuid().unwrap();
+            write_gpt_layout(disk.as_file(), dev_len, lbs, orig_disk_guid, &specs).unwrap();
+
+            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let plan = plan_gpt_member(
+                disk.path(),
+                &lock,
+                MemberRole::Data,
+                true,
+                true,
+                0,
+                "adoptpool",
+            )
+            .unwrap();
+            assert_eq!(plan.payload_part_uuid, data_part_uuid);
+            let planned_meta_uuid = plan.meta_part_uuid.expect("planned meta UUID");
+
+            let fmt = commit_gpt_member(disk.path(), &lock, &plan).unwrap();
+            drop(lock);
+            assert_eq!(fmt.part_uuid, data_part_uuid);
+            assert_eq!(fmt.meta_part_uuid, Some(planned_meta_uuid));
+            assert_eq!(fmt.payload_start, 3 << 20);
+            assert_eq!(fmt.payload_len, 8 << 20);
+            assert!(fmt.meta_slice.is_some());
+
+            // Verify on-disk GPT carries exact GUIDs and preserved slot 3 + expected meta slot.
+            let tbl = read_member_gpt_table(disk.path()).unwrap().unwrap();
+            assert_eq!(tbl.disk_guid, orig_disk_guid);
+            let on_disk_payload = tbl.find_by_part_uuid(data_part_uuid).unwrap();
+            assert_eq!(on_disk_payload.part_num, 3);
+            let on_disk_meta = tbl.find_by_part_uuid(planned_meta_uuid).unwrap();
+            assert_eq!(on_disk_meta.part_num, if occupy_1_2 { 4 } else { 1 });
+
+            // Write ArrayMeta referencing exact GUIDs into the meta slice and verify readback.
+            let meta = ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: ConfigPlacement::All,
+                array_guid: PoolGuid::try_from(generate_guid().unwrap()).unwrap(),
+                array_name: PoolName::new("adoptpool").unwrap(),
+                granule_size: 4096,
+                region_size: REGION,
+                io_align: DEFAULT_IO_ALIGN,
+                expected_host_replicas: 0,
+                members: vec![
+                    MemberMeta::new_data(
+                        fmt.part_uuid,
+                        DataSlot::new(0).unwrap(),
+                        MemberState::Ok,
+                        fmt.usable_bytes,
+                        fmt.meta_part_uuid,
+                    ),
+                    MemberMeta::new_parity(
+                        PartUuid::from_bytes([0x55; 16]).unwrap(),
+                        ParityKind::P,
+                        MemberState::Ok,
+                        fmt.usable_bytes,
+                        0,
+                        None,
+                        None,
+                    ),
+                ],
+                lineage: Vec::new(),
+            };
+            smol::block_on(ConfigMirror::format(
+                vec![(fmt.meta_slice.unwrap(), ReplicaId::Disk(planned_meta_uuid))],
+                meta,
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
+        use crate::disk::gpt::{
+            EFI_SYSTEM_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        };
+
+        let dev_len = 16u64 << 20;
+        let lbs = 512u64;
+        let disk = temp_disk(dev_len);
+
+        let dummy_slot1_uuid = generate_gpt_uuid().unwrap();
+        let resumed_payload_raw = generate_gpt_uuid().unwrap();
+        let resumed_meta_raw = generate_gpt_uuid().unwrap();
+        let resumed_payload_uuid =
+            PartUuid::try_new(gpt::gpt_bytes_to_guid(&resumed_payload_raw)).unwrap();
+        let resumed_meta_uuid =
+            PartUuid::try_new(gpt::gpt_bytes_to_guid(&resumed_meta_raw)).unwrap();
+
+        let payload_start = 4u64 << 20;
+        let payload_len = 8u64 << 20;
+        let meta_start = 12u64 << 20;
+        let meta_len = 1u64 << 20;
+
+        let specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: EFI_SYSTEM_TYPE_GUID_BYTES,
+                part_uuid: dummy_slot1_uuid,
+                first_lba: (1 << 20) / lbs,
+                last_lba: (2 << 20) / lbs - 1,
+                attributes: 0,
+                name: "dummy-slot-1".into(),
+            },
+            GptPartition {
+                part_num: 3,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: resumed_payload_raw,
+                first_lba: payload_start / lbs,
+                last_lba: (payload_start + payload_len) / lbs - 1,
+                attributes: 0,
+                name: "resumed-spare-slot-3".into(),
+            },
+            GptPartition {
+                part_num: 4,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: resumed_meta_raw,
+                first_lba: meta_start / lbs,
+                last_lba: (meta_start + meta_len) / lbs - 1,
+                attributes: 0,
+                name: "resumed-meta-slot-4".into(),
+            },
+        ];
+        write_gpt_layout(
+            disk.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &specs,
+        )
+        .unwrap();
+
+        // Populate granules 0..start_granule (first 64 KiB of slot 3 payload)
+        // with a recognizable sentinel pattern and snapshot primary GPT bytes.
+        let sentinel = vec![0x5Au8; 64 << 10];
+        disk.as_file()
+            .write_all_at(&sentinel, payload_start)
+            .unwrap();
+        let mut gpt_head_before = vec![0u8; (34 * lbs) as usize];
+        disk.as_file()
+            .read_exact_at(&mut gpt_head_before, 0)
+            .unwrap();
+
+        let req = SparePrepRequest {
+            role: MemberRole::Data,
+            spare_path: disk.path().to_path_buf(),
+            dev_len,
+            logical_bs: lbs,
+            required_len: payload_len,
+            has_config: true,
+            reserve_tail_bytes: DEFAULT_META_PARTITION_BYTES,
+            self_replace: false,
+            resuming: true,
+            expected_payload_uuid: Some(resumed_payload_uuid),
+            expected_meta_uuid: Some(resumed_meta_uuid),
+            array_name: "resumepool".into(),
+            separate_meta_path: None,
+        };
+
+        let layout = prepare_spare_disk(&req).expect("resume in slot 3 must succeed");
+        match layout {
+            PreparedSpareLayout::WholeDisk {
+                reused_existing,
+                part_uuid,
+                meta_part_uuid,
+                payload_start: got_start,
+                payload_len: got_len,
+                meta_range,
+            } => {
+                assert!(reused_existing, "resumed spare must reuse existing GPT");
+                assert_eq!(part_uuid, resumed_payload_uuid);
+                assert_eq!(meta_part_uuid, Some(resumed_meta_uuid));
+                assert_eq!(got_start, payload_start);
+                assert_eq!(got_len, payload_len);
+                assert_eq!(meta_range, Some((meta_start, meta_len)));
+            }
+            PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+        }
+
+        // Primary GPT sectors and granules 0..start_granule must be byte-for-byte untouched!
+        let mut gpt_head_after = vec![0u8; gpt_head_before.len()];
+        disk.as_file()
+            .read_exact_at(&mut gpt_head_after, 0)
+            .unwrap();
+        assert_eq!(gpt_head_after, gpt_head_before, "GPT must not be rewritten");
+
+        let mut got_sentinel = vec![0u8; sentinel.len()];
+        disk.as_file()
+            .read_exact_at(&mut got_sentinel, payload_start)
+            .unwrap();
+        assert_eq!(
+            got_sentinel, sentinel,
+            "granules 0..start_granule must stay untouched"
+        );
+
+        // Resuming with a non-matching expected_payload_uuid MUST fail without reformatting!
+        let bad_req = SparePrepRequest {
+            expected_payload_uuid: Some(PartUuid::from_bytes([0x99; 16]).unwrap()),
+            ..req
+        };
+        let err = prepare_spare_disk(&bad_req)
+            .err()
+            .expect("mismatched resume UUID must fail");
+        assert!(
+            err.contains("refusing to reformat mid-rebuild"),
+            "unexpected error: {err}"
+        );
+        disk.as_file()
+            .read_exact_at(&mut gpt_head_after, 0)
+            .unwrap();
+        assert_eq!(
+            gpt_head_after, gpt_head_before,
+            "failed resume must not mutate GPT"
+        );
     }
 }
