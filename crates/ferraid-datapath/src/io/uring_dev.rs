@@ -26,7 +26,7 @@ use anyhow::{Context as _, Result};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use io_uring::{IoUring, opcode, types};
 
-use crate::disk::device::{AccessMode, ExclusiveBacking, open_exclusive_backing};
+use crate::disk::device::{AccessMode, AnyExclusiveBacking, open_exclusive_backing_any};
 
 const DOORBELL_USER_DATA: u64 = u64::MAX;
 const CANCEL_USER_DATA: u64 = u64::MAX - 1;
@@ -372,7 +372,7 @@ pub struct UringDev {
 }
 
 impl UringDev {
-    /// Open `path` exclusively read-write via [`open_exclusive_backing`] and
+    /// Open `path` exclusively read-write via [`open_exclusive_backing_any`] and
     /// bind it to `reactor`.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
         Self::open_exclusive(path, AccessMode::ReadWrite, reactor)
@@ -386,15 +386,17 @@ impl UringDev {
         access: AccessMode,
         reactor: UringReactor,
     ) -> Result<Self> {
-        let backing = open_exclusive_backing(path, access)?;
+        let backing = open_exclusive_backing_any(path, access)?;
         Ok(Self::from_exclusive(backing, reactor))
     }
 
-    /// Wrap an already-opened [`ExclusiveBacking`] token on the coordinator
-    /// thread's `UringReactor`. Requiring `ExclusiveBacking` makes it
-    /// compile-time impossible to construct a live `UringDev` without
-    /// `O_DIRECT | O_EXCL` + `flock` on block devices.
-    pub fn from_exclusive(backing: ExclusiveBacking, reactor: UringReactor) -> Self {
+    /// Wrap an already-opened exclusive backing token (`ExclusiveBacking<M>` or
+    /// [`AnyExclusiveBacking`]) on the coordinator thread's `UringReactor`.
+    /// Requiring an exclusive backing token makes it compile-time impossible to
+    /// construct a live `UringDev` without `O_DIRECT | O_EXCL` + `flock` on
+    /// block devices.
+    pub fn from_exclusive(backing: impl Into<AnyExclusiveBacking>, reactor: UringReactor) -> Self {
+        let backing = backing.into();
         let len = backing.len_bytes();
         let io_align = backing.logical_bs().max(512);
         let file = backing.into_file();
@@ -405,6 +407,15 @@ impl UringDev {
             len,
             io_align,
         }
+    }
+
+    /// Duplicate the underlying exclusively-locked file descriptor for
+    /// offloaded cold-path inspection (e.g. post-attach GPT intent-partition
+    /// discovery) without re-opening by path.
+    pub fn try_clone_file(&self) -> Result<File> {
+        self.file
+            .try_clone()
+            .context("clone UringDev backing file descriptor")
     }
 
     /// Return a windowed sub-slice `[base, base + len)` backed by the same open

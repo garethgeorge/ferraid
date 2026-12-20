@@ -22,7 +22,7 @@ use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
 use ferraid_proto::status::{CompletedJob, FailureReason, MetadataStatus, PoolWarning};
 
-use crate::disk::device::{AccessMode, open_exclusive_backing};
+use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::gpt::{
     DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
     FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
@@ -141,7 +141,7 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     let mut mirror_replicas = Vec::new();
     let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
     for (i, path) in [&d0, &d1].iter().enumerate() {
-        let lock = open_exclusive_backing(path, AccessMode::ReadWrite).unwrap();
+        let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
         let plan =
             plan_gpt_member(path, &lock, MemberRole::Data, false, has_d_cfg, res_d, name).unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
@@ -158,7 +158,7 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     }
 
     let parity_cover = members[0].usable_bytes;
-    let p_lock = open_exclusive_backing(&p0, AccessMode::ReadWrite).unwrap();
+    let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
     let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let p_plan = plan_gpt_member(
         &p0,
@@ -1289,7 +1289,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     // Part B: deterministic cursor resume AND parity_epoch fencing validation.
     let resume_spare = fx._dir.path().join("p0_resume_spare.img");
     make_sparse(&resume_spare, file_len);
-    let lock = open_exclusive_backing(&resume_spare, AccessMode::ReadWrite).unwrap();
+    let lock = open_exclusive_backing::<ReadWrite>(&resume_spare).unwrap();
     let (has_c, res_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let plan = plan_gpt_member(
         &resume_spare,
@@ -1404,7 +1404,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     let ep_spare = fx_ep._dir.path().join("p0_epoch_spare.img");
     make_sparse(&ep_spare, fs::metadata(&fx_ep.p0).unwrap().len());
-    let lock = open_exclusive_backing(&ep_spare, AccessMode::ReadWrite).unwrap();
+    let lock = open_exclusive_backing::<ReadWrite>(&ep_spare).unwrap();
     let (has_ep_c, res_ep_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let ep_plan = plan_gpt_member(
         &ep_spare,
@@ -1514,7 +1514,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let mut mirror_replicas = Vec::new();
     let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
     for (i, path) in [&d0, &d1].iter().enumerate() {
-        let lock = open_exclusive_backing(path, AccessMode::ReadWrite).unwrap();
+        let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
         let plan = plan_gpt_member(
             path,
             &lock,
@@ -1619,7 +1619,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     ));
 
     // Format q0 with standard GPT P1+P2, and dedicated FERRAID_INTENT_TYPE_GUID on nvme_intent.img (External).
-    let q0_lock = open_exclusive_backing(&q0, AccessMode::ReadWrite).unwrap();
+    let q0_lock = open_exclusive_backing::<ReadWrite>(&q0).unwrap();
     let (has_q_cfg, res_q) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let q0_plan = plan_gpt_member(
         &q0,
@@ -1725,7 +1725,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     // and recompute region 0 on p0_spare!
     let p0_spare = dir.path().join("p0_crash_spare.img");
     make_sparse(&p0_spare, disk_len);
-    let sp_lock = open_exclusive_backing(&p0_spare, AccessMode::ReadWrite).unwrap();
+    let sp_lock = open_exclusive_backing::<ReadWrite>(&p0_spare).unwrap();
     let (has_sp_c, res_sp_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let sp_plan = plan_gpt_member(
         &p0_spare,

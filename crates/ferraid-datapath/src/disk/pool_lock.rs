@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,7 +18,8 @@ use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
 
 use crate::disk::fs_atomic::{
-    ensure_dir_mode, fsync_dir, mon_group_gid, read_json_opt, remove_file_synced, write_json_atomic,
+    ensure_dir_mode, ensure_dir_mode_with_group_fallback, fsync_dir, mon_group_gid, read_json_opt,
+    remove_file_synced, write_json_atomic,
 };
 
 /// Process-local lock serializing atomic read-modify-write updates to
@@ -613,40 +614,7 @@ fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
         ensure_dir_mode(pools_dir, RUN_DIR_MODE)?;
     }
 
-    let existed = pool_dir.exists();
-    fs::create_dir_all(pool_dir).with_context(|| format!("create dir {}", pool_dir.display()))?;
-    let dir_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(pool_dir)
-        .with_context(|| format!("open dir {}", pool_dir.display()))?;
-    let gid_applied = mon_group_gid().is_some_and(|gid| match fchown(&dir_file, None, Some(gid)) {
-        Ok(()) => true,
-        Err(e) => {
-            log::debug!(
-                "best-effort chgrp {} to gid {gid} failed: {e}",
-                pool_dir.display()
-            );
-            false
-        }
-    });
-    let mode = if gid_applied {
-        POOL_DIR_MON_MODE
-    } else {
-        RUN_DIR_MODE
-    };
-    dir_file
-        .set_permissions(Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {:04o} dir {}", mode, pool_dir.display()))?;
-    if !existed {
-        let _ = dir_file.sync_all();
-        if let Some(parent) = pool_dir.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            best_effort_fsync_dir(parent);
-        }
-    }
-    Ok(())
+    ensure_dir_mode_with_group_fallback(pool_dir, POOL_DIR_MON_MODE, RUN_DIR_MODE, mon_group_gid())
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -27,11 +28,56 @@ pub const DEFAULT_SCAN_DIR: &str = "/dev/disk/by-id";
 /// Default udev `/dev/disk/by-partuuid` symlink directory.
 pub const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
-/// Requested access mode for [`open_exclusive_backing`].
+/// Runtime access mode selector for [`open_exclusive_backing_any`] and
+/// [`AnyExclusiveBacking`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
     ReadOnly,
     ReadWrite,
+}
+
+mod sealed {
+    use super::{AccessKind, AnyExclusiveBacking, ExclusiveBacking, ReadOnly, ReadWrite};
+
+    pub trait AccessKindSealed: Sized {
+        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking
+        where
+            Self: AccessKind;
+    }
+
+    impl AccessKindSealed for ReadOnly {
+        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking {
+            AnyExclusiveBacking::Ro(backing)
+        }
+    }
+
+    impl AccessKindSealed for ReadWrite {
+        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking {
+            AnyExclusiveBacking::Rw(backing)
+        }
+    }
+}
+
+/// Compile-time access capability marker for [`ExclusiveBacking`] and
+/// [`crate::disk::preflight::VerifiedTarget`].
+pub trait AccessKind: sealed::AccessKindSealed + Copy + 'static {
+    const MODE: AccessMode;
+}
+
+/// Read-only exclusive backing capability (`O_RDONLY` + `O_EXCL`/`flock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadOnly;
+
+/// Read-write exclusive backing capability (`O_RDWR` + `O_EXCL`/`flock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadWrite;
+
+impl AccessKind for ReadOnly {
+    const MODE: AccessMode = AccessMode::ReadOnly;
+}
+
+impl AccessKind for ReadWrite {
+    const MODE: AccessMode = AccessMode::ReadWrite;
 }
 
 /// Validated identity and geometry of an opened backing store.
@@ -46,76 +92,36 @@ pub struct BackingIdentity {
     pub dev_num: (u32, u32),
 }
 
-/// Opaque exclusive backing handle. Constructible ONLY via
-/// [`open_exclusive_backing`].
-///
-/// - On Linux block devices: `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant
-///   `flock(LOCK_EX | LOCK_NB)`.
-/// - On regular files: `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`
-///   (no `O_DIRECT`/`O_EXCL` so `tmpfs` tests and host `config.img` work).
-pub struct ExclusiveBacking {
+struct BackingInner {
     file: File,
-    access: AccessMode,
     identity: BackingIdentity,
 }
 
-impl ExclusiveBacking {
-    pub fn as_file(&self) -> &File {
+impl BackingInner {
+    fn as_file(&self) -> &File {
         &self.file
     }
 
-    pub fn access(&self) -> AccessMode {
-        self.access
-    }
-
-    pub fn identity(&self) -> BackingIdentity {
+    fn identity(&self) -> BackingIdentity {
         self.identity
     }
 
-    pub fn is_block(&self) -> bool {
-        self.identity.is_block
-    }
-
-    pub fn is_partition(&self) -> bool {
-        self.identity.is_partition
-    }
-
-    pub fn len_bytes(&self) -> u64 {
-        self.identity.len_bytes
-    }
-
-    pub fn logical_bs(&self) -> u32 {
-        self.identity.logical_bs
-    }
-
-    pub fn physical_bs(&self) -> u32 {
-        self.identity.physical_bs
-    }
-
-    pub fn key(&self) -> DeviceKey {
-        self.identity.key
-    }
-
-    pub fn dev_num(&self) -> (u32, u32) {
-        self.identity.dev_num
-    }
-
-    pub fn into_file(self) -> File {
+    fn into_file(self) -> File {
         self.file
     }
 
-    pub fn into_file_dev(self) -> Result<FileDev> {
+    fn into_file_dev(self) -> Result<FileDev> {
         let align = self.identity.logical_bs.max(512);
         FileDev::from_file_with_align(self.file, align)
             .with_context(|| format!("wrap {} as FileDev (align={align})", self.identity.key))
     }
 
-    pub fn clone_file_dev(&self) -> Result<FileDev> {
+    fn clone_file_dev(&self, kind: &str) -> Result<FileDev> {
         let align = self.identity.logical_bs.max(512);
         let cloned = self
             .file
             .try_clone()
-            .with_context(|| format!("clone backing fd for {}", self.identity.key))?;
+            .with_context(|| format!("clone {kind} fd for {}", self.identity.key))?;
         FileDev::from_file_with_align(cloned, align).with_context(|| {
             format!(
                 "wrap cloned {} as FileDev (align={align})",
@@ -124,8 +130,200 @@ impl ExclusiveBacking {
         })
     }
 
-    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+    fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         read_aligned_at(&self.file, u64::from(self.identity.logical_bs), offset, dst)
+    }
+}
+
+/// Opaque compile-time capability-typed exclusive backing handle. Constructible
+/// ONLY via [`open_exclusive_backing`].
+///
+/// - `ExclusiveBacking<ReadWrite>` is required by destructive disk mutations
+///   (`commit_gpt_member`, `wipe_member_disk_locked`, `prepare_spare_disk`).
+/// - `ExclusiveBacking<ReadOnly>` proves an exclusive read-only lock without
+///   write capability.
+/// - On Linux block devices: `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant
+///   `flock(LOCK_EX | LOCK_NB)`.
+/// - On regular files: `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`
+///   (no `O_DIRECT`/`O_EXCL` so `tmpfs` tests and host `config.img` work).
+pub struct ExclusiveBacking<M: AccessKind> {
+    inner: BackingInner,
+    _access: PhantomData<M>,
+}
+
+impl<M: AccessKind> ExclusiveBacking<M> {
+    pub fn as_file(&self) -> &File {
+        self.inner.as_file()
+    }
+
+    pub fn access(&self) -> AccessMode {
+        M::MODE
+    }
+
+    pub fn identity(&self) -> BackingIdentity {
+        self.inner.identity()
+    }
+
+    pub fn is_block(&self) -> bool {
+        self.inner.identity.is_block
+    }
+
+    pub fn is_partition(&self) -> bool {
+        self.inner.identity.is_partition
+    }
+
+    pub fn len_bytes(&self) -> u64 {
+        self.inner.identity.len_bytes
+    }
+
+    pub fn logical_bs(&self) -> u32 {
+        self.inner.identity.logical_bs
+    }
+
+    pub fn physical_bs(&self) -> u32 {
+        self.inner.identity.physical_bs
+    }
+
+    pub fn key(&self) -> DeviceKey {
+        self.inner.identity.key
+    }
+
+    pub fn dev_num(&self) -> (u32, u32) {
+        self.inner.identity.dev_num
+    }
+
+    pub fn into_file(self) -> File {
+        self.inner.into_file()
+    }
+
+    pub fn into_file_dev(self) -> Result<FileDev> {
+        self.inner.into_file_dev()
+    }
+
+    pub fn clone_file_dev(&self) -> Result<FileDev> {
+        self.inner.clone_file_dev("backing")
+    }
+
+    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.inner.read_aligned_at(offset, dst)
+    }
+
+    pub fn into_any(self) -> AnyExclusiveBacking {
+        M::wrap_any(self)
+    }
+}
+
+/// Thin runtime bridge storing mixed `ReadOnly` / `ReadWrite` exclusive handles
+/// (e.g. `BackingStore` during pool assembly or `UringDev::from_exclusive`),
+/// while preserving the distinction so `Ro` handles can never silently be
+/// treated as `Rw`.
+pub enum AnyExclusiveBacking {
+    Ro(ExclusiveBacking<ReadOnly>),
+    Rw(ExclusiveBacking<ReadWrite>),
+}
+
+impl<M: AccessKind> From<ExclusiveBacking<M>> for AnyExclusiveBacking {
+    fn from(backing: ExclusiveBacking<M>) -> Self {
+        backing.into_any()
+    }
+}
+
+impl AnyExclusiveBacking {
+    fn inner(&self) -> &BackingInner {
+        match self {
+            Self::Ro(b) => &b.inner,
+            Self::Rw(b) => &b.inner,
+        }
+    }
+
+    fn into_inner(self) -> BackingInner {
+        match self {
+            Self::Ro(b) => b.inner,
+            Self::Rw(b) => b.inner,
+        }
+    }
+
+    pub fn as_file(&self) -> &File {
+        self.inner().as_file()
+    }
+
+    pub fn access(&self) -> AccessMode {
+        match self {
+            Self::Ro(_) => AccessMode::ReadOnly,
+            Self::Rw(_) => AccessMode::ReadWrite,
+        }
+    }
+
+    pub fn identity(&self) -> BackingIdentity {
+        self.inner().identity()
+    }
+
+    pub fn is_block(&self) -> bool {
+        self.inner().identity.is_block
+    }
+
+    pub fn is_partition(&self) -> bool {
+        self.inner().identity.is_partition
+    }
+
+    pub fn len_bytes(&self) -> u64 {
+        self.inner().identity.len_bytes
+    }
+
+    pub fn logical_bs(&self) -> u32 {
+        self.inner().identity.logical_bs
+    }
+
+    pub fn physical_bs(&self) -> u32 {
+        self.inner().identity.physical_bs
+    }
+
+    pub fn key(&self) -> DeviceKey {
+        self.inner().identity.key
+    }
+
+    pub fn dev_num(&self) -> (u32, u32) {
+        self.inner().identity.dev_num
+    }
+
+    pub fn into_file(self) -> File {
+        self.into_inner().into_file()
+    }
+
+    pub fn into_file_dev(self) -> Result<FileDev> {
+        self.into_inner().into_file_dev()
+    }
+
+    pub fn clone_file_dev(&self) -> Result<FileDev> {
+        self.inner().clone_file_dev("backing")
+    }
+
+    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.inner().read_aligned_at(offset, dst)
+    }
+
+    pub fn as_rw(&self) -> Option<&ExclusiveBacking<ReadWrite>> {
+        match self {
+            Self::Rw(b) => Some(b),
+            Self::Ro(_) => None,
+        }
+    }
+
+    pub fn as_ro(&self) -> Option<&ExclusiveBacking<ReadOnly>> {
+        match self {
+            Self::Ro(b) => Some(b),
+            Self::Rw(_) => None,
+        }
+    }
+
+    pub fn into_rw(self) -> Result<ExclusiveBacking<ReadWrite>> {
+        match self {
+            Self::Rw(b) => Ok(b),
+            Self::Ro(b) => bail!(
+                "backing {} was opened read-only; read-write capability required",
+                b.key()
+            ),
+        }
     }
 }
 
@@ -136,73 +334,60 @@ impl ExclusiveBacking {
 ///   zero `O_EXCL`).
 /// - On regular files: `O_RDONLY | O_CLOEXEC`.
 pub struct InspectBacking {
-    file: File,
-    identity: BackingIdentity,
+    inner: BackingInner,
 }
 
 impl InspectBacking {
     pub fn as_file(&self) -> &File {
-        &self.file
+        self.inner.as_file()
     }
 
     pub fn identity(&self) -> BackingIdentity {
-        self.identity
+        self.inner.identity()
     }
 
     pub fn is_block(&self) -> bool {
-        self.identity.is_block
+        self.inner.identity.is_block
     }
 
     pub fn is_partition(&self) -> bool {
-        self.identity.is_partition
+        self.inner.identity.is_partition
     }
 
     pub fn len_bytes(&self) -> u64 {
-        self.identity.len_bytes
+        self.inner.identity.len_bytes
     }
 
     pub fn logical_bs(&self) -> u32 {
-        self.identity.logical_bs
+        self.inner.identity.logical_bs
     }
 
     pub fn physical_bs(&self) -> u32 {
-        self.identity.physical_bs
+        self.inner.identity.physical_bs
     }
 
     pub fn key(&self) -> DeviceKey {
-        self.identity.key
+        self.inner.identity.key
     }
 
     pub fn dev_num(&self) -> (u32, u32) {
-        self.identity.dev_num
+        self.inner.identity.dev_num
     }
 
     pub fn into_file(self) -> File {
-        self.file
+        self.inner.into_file()
     }
 
     pub fn into_file_dev(self) -> Result<FileDev> {
-        let align = self.identity.logical_bs.max(512);
-        FileDev::from_file_with_align(self.file, align)
-            .with_context(|| format!("wrap {} as FileDev (align={align})", self.identity.key))
+        self.inner.into_file_dev()
     }
 
     pub fn clone_file_dev(&self) -> Result<FileDev> {
-        let align = self.identity.logical_bs.max(512);
-        let cloned = self
-            .file
-            .try_clone()
-            .with_context(|| format!("clone inspect fd for {}", self.identity.key))?;
-        FileDev::from_file_with_align(cloned, align).with_context(|| {
-            format!(
-                "wrap cloned {} as FileDev (align={align})",
-                self.identity.key
-            )
-        })
+        self.inner.clone_file_dev("inspect")
     }
 
     pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        read_aligned_at(&self.file, u64::from(self.identity.logical_bs), offset, dst)
+        self.inner.read_aligned_at(offset, dst)
     }
 }
 
@@ -271,12 +456,7 @@ fn inspect_opened_identity(
     })
 }
 
-/// Open `path` exclusively for member I/O, formatting, or preflight checks.
-///
-/// Block devices are opened with `O_CLOEXEC | O_DIRECT | O_EXCL` plus
-/// udev-tolerant `flock(LOCK_EX | LOCK_NB)`. Regular files are opened with
-/// `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`.
-pub fn open_exclusive_backing(path: &Path, access: AccessMode) -> Result<ExclusiveBacking> {
+fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
     let pre_md = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     let ft = pre_md.file_type();
     let is_block = ft.is_block_device();
@@ -315,11 +495,34 @@ pub fn open_exclusive_backing(path: &Path, access: AccessMode) -> Result<Exclusi
     flock_exclusive_fd(&file, path)?;
 
     let identity = inspect_opened_identity(&file, path, is_block, "open")?;
+    Ok(BackingInner { file, identity })
+}
+
+/// Open `path` exclusively with compile-time capability `M` ([`ReadOnly`] or
+/// [`ReadWrite`]) for member I/O, formatting, or preflight checks.
+///
+/// Block devices are opened with `O_CLOEXEC | O_DIRECT | O_EXCL` plus
+/// udev-tolerant `flock(LOCK_EX | LOCK_NB)`. Regular files are opened with
+/// `O_CLOEXEC` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`.
+pub fn open_exclusive_backing<M: AccessKind>(path: &Path) -> Result<ExclusiveBacking<M>> {
+    let inner = open_exclusive_inner(path, M::MODE)?;
     Ok(ExclusiveBacking {
-        file,
-        access,
-        identity,
+        inner,
+        _access: PhantomData,
     })
+}
+
+/// Open `path` exclusively with runtime-selected `access`, returning
+/// [`AnyExclusiveBacking`].
+pub fn open_exclusive_backing_any(path: &Path, access: AccessMode) -> Result<AnyExclusiveBacking> {
+    match access {
+        AccessMode::ReadOnly => {
+            open_exclusive_backing::<ReadOnly>(path).map(AnyExclusiveBacking::Ro)
+        }
+        AccessMode::ReadWrite => {
+            open_exclusive_backing::<ReadWrite>(path).map(AnyExclusiveBacking::Rw)
+        }
+    }
 }
 
 /// Open `path` strictly read-only and locklessly for discovery/inspection.
@@ -345,7 +548,9 @@ pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
         .with_context(|| format!("open {} read-only for inspection", path.display()))?;
 
     let identity = inspect_opened_identity(&file, path, is_block, "inspection open")?;
-    Ok(InspectBacking { file, identity })
+    Ok(InspectBacking {
+        inner: BackingInner { file, identity },
+    })
 }
 
 /// Canonical deduplication key for scanned block devices and regular test
@@ -724,7 +929,7 @@ mod tests {
         let path = dir.path().join("member.img");
         fs::File::create(&path).unwrap().set_len(16 * 1024).unwrap();
 
-        let rw = open_exclusive_backing(&path, AccessMode::ReadWrite).unwrap();
+        let rw = open_exclusive_backing::<ReadWrite>(&path).unwrap();
         assert_eq!(rw.access(), AccessMode::ReadWrite);
         assert!(!rw.is_block());
         assert!(!rw.is_partition());
@@ -735,14 +940,14 @@ mod tests {
         assert_eq!(rw.identity().physical_bs, 4096);
 
         // Second exclusive open (RW or RO) fails with "flock contention".
-        let err_rw = open_exclusive_backing(&path, AccessMode::ReadWrite)
+        let err_rw = open_exclusive_backing::<ReadWrite>(&path)
             .err()
             .expect("expected flock contention");
         assert!(
             format!("{err_rw:#}").contains("flock contention"),
             "unexpected error: {err_rw:#}"
         );
-        let err_ro = open_exclusive_backing(&path, AccessMode::ReadOnly)
+        let err_ro = open_exclusive_backing::<ReadOnly>(&path)
             .err()
             .expect("expected flock contention");
         assert!(
@@ -756,11 +961,18 @@ mod tests {
         drop(fdev);
         drop(rw);
 
-        // Reopen RO after release succeeds.
-        let ro = open_exclusive_backing(&path, AccessMode::ReadOnly).unwrap();
+        // Reopen RO after release succeeds, and AnyExclusiveBacking::into_rw rejects RO.
+        let ro = open_exclusive_backing::<ReadOnly>(&path).unwrap();
         assert_eq!(ro.access(), AccessMode::ReadOnly);
-        let fdev = ro.into_file_dev().unwrap();
+        let any_ro: AnyExclusiveBacking = ro.into();
+        assert!(any_ro.as_rw().is_none());
+        assert!(any_ro.as_ro().is_some());
+        let fdev = any_ro.into_file_dev().unwrap();
         assert_eq!(fdev.len_bytes(), 16 * 1024);
+        drop(fdev);
+
+        let any_ro2 = open_exclusive_backing_any(&path, AccessMode::ReadOnly).unwrap();
+        assert!(any_ro2.into_rw().is_err());
     }
 
     #[test]
@@ -776,7 +988,7 @@ mod tests {
         f.write_all_at(&pattern, 0).unwrap();
         drop(f);
 
-        let _excl = open_exclusive_backing(&path, AccessMode::ReadWrite).unwrap();
+        let _excl = open_exclusive_backing::<ReadWrite>(&path).unwrap();
         let insp = open_inspect_backing(&path).unwrap();
         assert!(!insp.is_block());
         assert_eq!(insp.len_bytes(), len as u64);
@@ -849,14 +1061,29 @@ mod tests {
 
     #[test]
     fn no_unwrapped_file_dev_opens_in_production() {
-        fn visit(dir: &Path, hits: &mut Vec<String>) {
+        fn is_raw_open_allowlisted(crates_dir: &Path, path: &Path) -> bool {
+            let Ok(rel) = path.strip_prefix(crates_dir) else {
+                return false;
+            };
+            matches!(
+                rel.to_str(),
+                Some(
+                    "ferraid-datapath/src/disk/device.rs"
+                        | "ferraid-datapath/src/disk/fs_atomic.rs"
+                        | "ferraid-datapath/src/disk/pool_lock.rs"
+                        | "ferraid-datapath/src/ublk/passthrough.rs"
+                )
+            )
+        }
+
+        fn visit(crates_dir: &Path, dir: &Path, hits: &mut Vec<String>) {
             let Ok(entries) = fs::read_dir(dir) else {
                 return;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    visit(&path, hits);
+                    visit(crates_dir, &path, hits);
                     continue;
                 }
                 if path.extension().and_then(|e| e.to_str()) != Some("rs") {
@@ -866,15 +1093,12 @@ mod tests {
                 if matches!(file_name, Some("tests.rs" | "test_support.rs")) {
                     continue;
                 }
-                if file_name == Some("device.rs")
-                    && path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        == Some("disk")
-                {
+                let is_device_rs = path.strip_prefix(crates_dir).ok().and_then(Path::to_str)
+                    == Some("ferraid-datapath/src/disk/device.rs");
+                if is_device_rs {
                     continue;
                 }
+                let allow_raw_open = is_raw_open_allowlisted(crates_dir, &path);
                 let Ok(src) = fs::read_to_string(&path) else {
                     continue;
                 };
@@ -889,17 +1113,37 @@ mod tests {
                     {
                         hits.push(format!("{}:{}: {trimmed}", path.display(), lineno + 1));
                     }
+                    if !allow_raw_open
+                        && (trimmed.contains("OpenOptions::new(")
+                            || trimmed.contains("File::create(")
+                            || trimmed.contains("File::create_new(")
+                            || trimmed.contains("File::options("))
+                    {
+                        hits.push(format!(
+                            "{}:{}: disallowed raw file open: {trimmed}",
+                            path.display(),
+                            lineno + 1
+                        ));
+                    }
                 }
             }
         }
 
         let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut hits = Vec::new();
-        visit(&crates_dir.join("ferraid-datapath/src"), &mut hits);
-        visit(&crates_dir.join("ferraid-control/src"), &mut hits);
+        visit(
+            crates_dir,
+            &crates_dir.join("ferraid-datapath/src"),
+            &mut hits,
+        );
+        visit(
+            crates_dir,
+            &crates_dir.join("ferraid-control/src"),
+            &mut hits,
+        );
         assert!(
             hits.is_empty(),
-            "found unwrapped FileDev::open / FileDev::open_locked in production code:\n{}",
+            "found unwrapped FileDev::open / FileDev::open_locked or raw file opens in production code:\n{}",
             hits.join("\n")
         );
     }

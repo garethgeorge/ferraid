@@ -33,11 +33,11 @@ use super::jobs::{
 use super::mailbox::{CoordRpcError, ExecuteOutcome};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
-use crate::disk::device::{AccessMode, open_exclusive_backing};
+use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::planner::{
     OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
 };
-use crate::io::uring_dev::UringDev;
+use crate::disk::preflight::{PreflightOpts, TargetRole, VerifiedTarget, preflight_locked_backing};
 
 #[derive(Clone, Copy)]
 enum SweepKind {
@@ -310,32 +310,36 @@ impl CoordState {
 
             let open_res = state
                 .run_offload(move || {
-                    let target_inode = std::fs::metadata(&path_bg)
+                    let backing = open_exclusive_backing::<ReadWrite>(&path_bg)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let target_inode = backing
+                        .as_file()
+                        .metadata()
                         .ok()
                         .map(|md| (md.dev(), md.ino()));
                     let self_replace = target_inode.is_some() && target_inode == old_inode;
 
-                    if !self_replace {
+                    let verified = if self_replace {
+                        VerifiedTarget::for_existing_member(path_bg, backing)
+                    } else {
                         let target_role = match role {
-                            MemberRole::Data => crate::disk::preflight::TargetRole::DataReplace,
-                            MemberRole::Parity => crate::disk::preflight::TargetRole::Parity,
+                            MemberRole::Data => TargetRole::DataReplace,
+                            MemberRole::Parity => TargetRole::Parity,
                         };
-                        crate::disk::preflight::preflight_check_target(
+                        preflight_locked_backing(
                             &path_bg,
+                            backing,
                             target_role,
-                            crate::disk::preflight::PreflightOpts::default(),
+                            PreflightOpts::default(),
                         )
-                        .map_err(|e| format!("{e:#}"))?;
                     }
-
-                    let backing = open_exclusive_backing(&path_bg, AccessMode::ReadWrite)
-                        .map_err(|e| format!("{e:#}"))?;
-                    Ok::<_, String>((backing, self_replace))
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok::<_, String>((verified, self_replace))
                 })
                 .await
                 .map_err(|e| format!("offload spare preflight failed: {e}"));
 
-            let (backing, self_replace) = match open_res {
+            let (target, self_replace) = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     state.jobs.rebuild.abort();
@@ -344,13 +348,11 @@ impl CoordState {
                 }
             };
 
-            let dev = UringDev::from_exclusive(backing, state.reactor.clone());
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
                     disk,
                     resolved,
-                    dev,
                     spare_path_buf: path,
                     self_replace,
                     start_granule: 0,
@@ -368,7 +370,7 @@ impl CoordState {
                     return;
                 }
             };
-            job.run(reply).await;
+            job.run(target, reply).await;
         });
     }
 
@@ -388,12 +390,14 @@ impl CoordState {
             let spare_path = plan.spare_path.clone();
             let open_res = state
                 .run_offload(move || {
-                    open_exclusive_backing(&spare_path, AccessMode::ReadWrite)
+                    let backing = open_exclusive_backing::<ReadWrite>(&spare_path)
+                        .map_err(|e| format!("{e:#}"))?;
+                    VerifiedTarget::for_existing_member(spare_path, backing)
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .map_err(|e| format!("{e}"));
-            let backing = match open_res {
+            let target = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     state.jobs.rebuild.abort();
@@ -405,7 +409,6 @@ impl CoordState {
                     return;
                 }
             };
-            let dev = UringDev::from_exclusive(backing, state.reactor.clone());
             let disk_name = plan.member_label.clone();
             let spare_display = plan.spare_path.clone();
             let cursor_granule = plan.cursor_granule;
@@ -414,7 +417,6 @@ impl CoordState {
                 ReplaceParams {
                     disk: plan.member_label,
                     resolved: (plan.dref, plan.old_guid, plan.role),
-                    dev,
                     spare_path_buf: plan.spare_path,
                     self_replace: plan.self_replace,
                     start_granule: cursor_granule,
@@ -438,7 +440,7 @@ impl CoordState {
                 "resuming checkpointed rebuild for {disk_name} from granule {cursor_granule} onto {}",
                 spare_display.display()
             );
-            job.run(move |res| {
+            job.run(target, move |res| {
                 if let Err(e) = res {
                     log::error!("resumed rebuild of {disk_name} failed to start: {e}");
                 }

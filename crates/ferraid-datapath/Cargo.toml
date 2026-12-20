@@ -17,7 +17,7 @@ libublk = { workspace = true }
 io-uring = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
-sha2 = { workspace = true }
+xxhash-rust = { workspace = true }
 smol = { workspace = true }
 event-listener = { workspace = true }
 

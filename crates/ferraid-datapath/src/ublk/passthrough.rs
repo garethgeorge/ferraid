@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread::JoinHandle;
 
-use crate::disk::device::{AccessMode, open_exclusive_backing};
+use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::io::backing_geometry;
 
 /// Fixed-file slot of the backing store on the queue ring. Slot 0 is always
@@ -128,7 +128,7 @@ impl PassthroughDevice {
             spec,
             move || {
                 let backing = if config.direct_io {
-                    open_exclusive_backing(&config.backing_path, AccessMode::ReadWrite)
+                    open_exclusive_backing::<ReadWrite>(&config.backing_path)
                         .with_context(|| {
                             format!("open backing store {}", config.backing_path.display())
                         })?

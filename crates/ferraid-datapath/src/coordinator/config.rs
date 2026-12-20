@@ -404,7 +404,7 @@ pub(super) fn compute_metadata_status(
 mod tests {
     use super::*;
     use crate::coordinator::boot::drive_to_completion;
-    use crate::disk::device::{AccessMode, open_exclusive_backing};
+    use crate::disk::device::{ReadWrite, open_exclusive_backing};
     use crate::disk::host_config::{CONFIG_IMG_FILENAME, create_or_ensure_config_img};
     use crate::disk::member_format::{
         commit_gpt_member, find_member_gpt_layout, placement_tail_policy, plan_gpt_member,
@@ -434,8 +434,8 @@ mod tests {
         make_sparse(d0_path, 32 << 20);
         make_sparse(p0_path, 32 << 20);
 
-        let f0 = open_exclusive_backing(d0_path, AccessMode::ReadWrite).unwrap();
-        let f1 = open_exclusive_backing(p0_path, AccessMode::ReadWrite).unwrap();
+        let f0 = open_exclusive_backing::<ReadWrite>(d0_path).unwrap();
+        let f1 = open_exclusive_backing::<ReadWrite>(p0_path).unwrap();
         let (has_c0, res0) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
         let (has_c1, res1) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
         let plan0 = plan_gpt_member(

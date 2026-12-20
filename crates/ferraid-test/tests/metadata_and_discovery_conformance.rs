@@ -45,6 +45,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_datapath::coordinator::StartOptions;
+use ferraid_datapath::disk::device::ReadOnly;
 use ferraid_datapath::disk::gpt::{
     DEFAULT_META_PARTITION_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
     FERRAID_PARITY_TYPE_GUID, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
@@ -60,7 +61,7 @@ use ferraid_datapath::disk::member_format::{
 };
 use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
-    preflight_check_target,
+    preflight_and_lock,
 };
 use ferraid_datapath::disk::probe::probe_pools_in;
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
@@ -1413,15 +1414,15 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
             ..Default::default()
         };
         assert!(
-            preflight_check_target(&loop_m_p1, TargetRole::DataAdd, force_opts).is_err(),
+            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::DataAdd, force_opts).is_err(),
             "mounted partition MUST be refused even with --force"
         );
         assert!(
-            preflight_check_target(&loop_m_p1, TargetRole::Parity, force_opts).is_err(),
+            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::Parity, force_opts).is_err(),
             "mounted partition as parity MUST be refused even with --force"
         );
         assert!(
-            preflight_check_target(loop_m.path(), TargetRole::Parity, force_opts).is_err(),
+            preflight_and_lock::<ReadOnly>(loop_m.path(), TargetRole::Parity, force_opts).is_err(),
             "parent whole disk of mounted partition MUST be refused even with --force"
         );
 
@@ -1436,11 +1437,12 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
             ..Default::default()
         };
         assert!(
-            preflight_check_target(loop_h.path(), TargetRole::Parity, force_opts).is_err(),
+            preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::Parity, force_opts).is_err(),
             "dm-held disk MUST be refused as parity even with --force"
         );
         assert!(
-            preflight_check_target(loop_h.path(), TargetRole::DataReplace, force_opts).is_err(),
+            preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::DataReplace, force_opts)
+                .is_err(),
             "dm-held disk MUST be refused as replace target even with --force"
         );
         drop(dm);
@@ -1448,21 +1450,25 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
 
     // Once dm holder is removed, blank disk passes cleanly.
     let blank_rep =
-        preflight_check_target(loop_h.path(), TargetRole::Parity, PreflightOpts::default())
-            .expect("blank unheld disk must pass preflight");
+        preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::Parity, PreflightOpts::default())
+            .expect("blank unheld disk must pass preflight")
+            .into_parts()
+            .1;
     assert_eq!(blank_rep.action, PlannedAction::FormatTarget);
     assert!(blank_rep.signatures.is_empty());
 
     // (d) Unmounted XFS partition: refused without adopt/force, permitted with adopt=true!
     assert!(
-        preflight_check_target(&loop_m_p1, TargetRole::DataAdd, PreflightOpts::default()).is_err(),
+        preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::DataAdd, PreflightOpts::default())
+            .is_err(),
         "unmounted XFS must be refused with adopt=false, force=false"
     );
     assert!(
-        preflight_check_target(&loop_m_p1, TargetRole::Parity, PreflightOpts::default()).is_err(),
+        preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::Parity, PreflightOpts::default())
+            .is_err(),
         "unmounted XFS must be refused as parity without force"
     );
-    let adopt_rep = preflight_check_target(
+    let adopt_rep = preflight_and_lock::<ReadOnly>(
         &loop_m_p1,
         TargetRole::DataAdd,
         PreflightOpts {
@@ -1470,7 +1476,9 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
             ..Default::default()
         },
     )
-    .expect("unmounted XFS must be permitted with adopt=true");
+    .expect("unmounted XFS must be permitted with adopt=true")
+    .into_parts()
+    .1;
     assert_eq!(adopt_rep.action, PlannedAction::AdoptZeroTouch);
     assert_eq!(
         adopt_rep.fs_sig.as_ref().map(|f| &f.kind),
@@ -1482,7 +1490,7 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
             .iter()
             .any(|s| matches!(s, ForeignSignature::Filesystem(f) if f.kind == FsKind::Xfs))
     );
-    let force_rep = preflight_check_target(
+    let force_rep = preflight_and_lock::<ReadOnly>(
         &loop_m_p1,
         TargetRole::DataAdd,
         PreflightOpts {
@@ -1490,7 +1498,9 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
             ..Default::default()
         },
     )
-    .expect("unmounted XFS with force=true must permit wipe");
+    .expect("unmounted XFS with force=true must permit wipe")
+    .into_parts()
+    .1;
     assert_eq!(force_rep.action, PlannedAction::CreateFreshGpt);
 }
 

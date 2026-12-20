@@ -693,6 +693,7 @@ fn parse_gpt_from_header(
 /// `header_lba`. Returns `Ok(None)` if no valid GPT is present at `header_lba`
 /// (wrong magic, bad header CRC32, bad array CRC32, or malformed bounds).
 /// Genuine OS IO errors are returned as `Err`.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn read_gpt_at(
     file: &File,
     dev_len: u64,
@@ -706,45 +707,12 @@ pub fn read_gpt_at(
     parse_gpt_from_header(file, dev_len, logical_bs, header_lba, &hdr)
 }
 
-/// Read and validate the UEFI GPT from `file`, validating signature
-/// (`"EFI PART"`), header CRC32, and partition-entry array CRC32.
-///
-/// Checks the Primary GPT at LBA 1 first; if missing or corrupt, cleanly falls
-/// back to the Backup GPT at `total_lbas - 1`. Returns `Ok(None)` if neither
-/// holds a valid GPT.
-pub fn read_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<Option<GptTable>> {
-    validate_logical_bs(logical_bs)?;
-    let total_lbas = dev_len / logical_bs;
-    if total_lbas < 6 {
-        return Ok(None);
-    }
-
-    if let Some(primary) = read_gpt_at(file, dev_len, logical_bs, 1)? {
-        return Ok(Some(primary));
-    }
-
-    let backup_lba = total_lbas - 1;
-    if let Some(backup) = read_gpt_at(file, dev_len, logical_bs, backup_lba)? {
-        log::warn!(
-            "primary GPT at LBA 1 missing or invalid; using valid backup GPT at LBA {backup_lba}"
-        );
-        return Ok(Some(backup));
-    }
-
-    Ok(None)
-}
-
-/// Single-pass GPT probe: checks Primary (LBA 1) and Backup (last LBA)
-/// `"EFI PART"` signatures and validates Primary (falling back to Backup)
-/// without re-reading either header sector.
-pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe> {
-    if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
-        return Ok(GptProbe {
-            primary_sig: false,
-            backup_sig: false,
-            table: None,
-        });
-    }
+fn read_or_probe_gpt(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    probe_backup_sig: bool,
+) -> Result<GptProbe> {
     let total_lbas = dev_len / logical_bs;
     if total_lbas < 2 {
         return Ok(GptProbe {
@@ -765,7 +733,8 @@ pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe>
     };
 
     let backup_lba = total_lbas - 1;
-    let backup_hdr = if backup_lba != 1 {
+    let need_backup = backup_lba != 1 && (probe_backup_sig || (table.is_none() && total_lbas >= 6));
+    let backup_hdr = if need_backup {
         read_gpt_header_sector(file, dev_len, logical_bs, backup_lba)?
     } else {
         None
@@ -788,6 +757,34 @@ pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe>
         backup_sig,
         table,
     })
+}
+
+/// Read and validate the UEFI GPT from `file`, validating signature
+/// (`"EFI PART"`), header CRC32, and partition-entry array CRC32.
+///
+/// Checks the Primary GPT at LBA 1 first; if missing or corrupt, cleanly falls
+/// back to the Backup GPT at `total_lbas - 1`. Returns `Ok(None)` if neither
+/// holds a valid GPT.
+pub fn read_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<Option<GptTable>> {
+    validate_logical_bs(logical_bs)?;
+    if dev_len / logical_bs < 6 {
+        return Ok(None);
+    }
+    Ok(read_or_probe_gpt(file, dev_len, logical_bs, false)?.table)
+}
+
+/// Single-pass GPT probe: checks Primary (LBA 1) and Backup (last LBA)
+/// `"EFI PART"` signatures and validates Primary (falling back to Backup)
+/// without re-reading either header sector.
+pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe> {
+    if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
+        return Ok(GptProbe {
+            primary_sig: false,
+            backup_sig: false,
+            table: None,
+        });
+    }
+    read_or_probe_gpt(file, dev_len, logical_bs, true)
 }
 
 // ---- Writer --------------------------------------------------------------

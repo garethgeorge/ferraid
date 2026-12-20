@@ -6,7 +6,7 @@
 //! 1. **Preview:** Read-only probe of target devices (`st_rdev` or
 //!    `(st_dev, st_ino)`, byte length, `/proc/self/mountinfo` mounts,
 //!    `/sys/dev/block/.../holders`, foreign signatures / ferraid anchors) +
-//!    current pool `config_seqno`. Produces a deterministic SHA-256
+//!    current pool `config_seqno`. Produces a deterministic XXH3-128
 //!    `target_fingerprint`, structured [`PlanImpact`]s, and required
 //!    [`ConfirmFlags`] wrapped in an [`ActionPlan`] (zero server-side state).
 //! 2. **Execute (compare-and-swap):** Re-derives the live [`ActionPlan`] right
@@ -23,13 +23,15 @@ use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
 };
-use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::disk::device::{open_inspect_backing, rdev_major_minor, read_sysfs_holders};
 use crate::disk::host_config::resolve_host_config_dirs;
 use crate::disk::mountinfo;
 use crate::disk::pool_lock::validate_safe_name;
-use crate::disk::preflight::{ForeignSignature, probe_foreign_signatures};
+use crate::disk::preflight::{
+    ForeignSignature, SignatureSummary, classify_signatures, probe_foreign_signatures,
+};
 
 /// Read-only probe snapshot of a single target device, contributing both to
 /// [`compute_target_fingerprint`] and to [`PlanImpact`] derivation.
@@ -44,6 +46,7 @@ pub struct ProbedDevice {
     pub non_ptable_signatures: Vec<String>,
     pub fs_kind: Option<String>,
     pub has_ferraid_meta: bool,
+    pub sig_summary: SignatureSummary,
     pub mounts: Vec<VdevMount>,
     pub holders: Vec<String>,
 }
@@ -66,6 +69,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
             non_ptable_signatures: Vec::new(),
             fs_kind: None,
             has_ferraid_meta: false,
+            sig_summary: classify_signatures(&[]),
             mounts: Vec::new(),
             holders: Vec::new(),
         };
@@ -83,27 +87,18 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
     let mut len_bytes = md.len();
     let mut signatures = Vec::new();
     let mut non_ptable_signatures = Vec::new();
-    let mut fs_kind = None;
-    let mut has_ferraid_meta = false;
+    let mut sig_summary = classify_signatures(&[]);
 
     if let Ok(backing) = open_inspect_backing(&canon) {
         len_bytes = backing.len_bytes();
         let logical_bs = u64::from(backing.logical_bs());
         if let Ok(sigs) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
+            sig_summary = classify_signatures(&sigs);
             for sig in sigs {
                 let is_ptable_only = matches!(
                     sig,
                     ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
                 );
-                match &sig {
-                    ForeignSignature::Filesystem(fs) if fs_kind.is_none() => {
-                        fs_kind = Some(format!("{:?}", fs.kind).to_ascii_lowercase());
-                    }
-                    ForeignSignature::FerraidMetadata { .. } => {
-                        has_ferraid_meta = true;
-                    }
-                    _ => {}
-                }
                 let s = sig.to_string();
                 if !is_ptable_only {
                     non_ptable_signatures.push(s.clone());
@@ -116,6 +111,11 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
             non_ptable_signatures.dedup();
         }
     }
+    let fs_kind = sig_summary
+        .fs_sig
+        .as_ref()
+        .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
+    let has_ferraid_meta = sig_summary.has_ferraid;
 
     let mounts = if is_block {
         mountinfo::mounts_for_bdev(&canon)
@@ -148,14 +148,16 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         non_ptable_signatures,
         fs_kind,
         has_ferraid_meta,
+        sig_summary,
         mounts,
         holders,
     }
 }
 
-/// Compute the deterministic lowercase hex SHA-256 `target_fingerprint` over
-/// `pool_guid` (if any), `config_seqno`, and sorted [`ProbedDevice`] identities
-/// (`st_rdev`/`st_dev+st_ino`, length, anchors/signatures, mounts, holders).
+/// Compute the deterministic 32-char lowercase hex XXH3-128 `target_fingerprint`
+/// over `pool_guid` (if any), `config_seqno`, and sorted [`ProbedDevice`]
+/// identities (`st_rdev`/`st_dev+st_ino`, length, anchors/signatures, mounts,
+/// holders).
 pub fn compute_target_fingerprint(
     probed: &[ProbedDevice],
     config_seqno: u64,
@@ -169,38 +171,38 @@ pub fn compute_target_fingerprint(
     });
     sorted.dedup_by(|a, b| a.canonical_key == b.canonical_key && a.exists == b.exists);
 
-    let mut hasher = Sha256::new();
+    let mut hasher = Xxh3::new();
     hasher.update(b"ferraid-plan-fp\0");
     if let Some(g) = pool_guid {
-        hasher.update(g.0);
+        hasher.update(&g.0);
     } else {
-        hasher.update([0u8; 16]);
+        hasher.update(&[0u8; 16]);
     }
-    hasher.update(config_seqno.to_le_bytes());
-    hasher.update((sorted.len() as u64).to_le_bytes());
+    hasher.update(&config_seqno.to_le_bytes());
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
 
     for dev in sorted {
-        hasher.update(if dev.exists { [1u8] } else { [0u8] });
+        hasher.update(if dev.exists { &[1u8] } else { &[0u8] });
         hash_str(&mut hasher, &dev.canonical_key);
-        hasher.update(dev.len_bytes.to_le_bytes());
-        hasher.update((dev.signatures.len() as u64).to_le_bytes());
+        hasher.update(&dev.len_bytes.to_le_bytes());
+        hasher.update(&(dev.signatures.len() as u64).to_le_bytes());
         for s in &dev.signatures {
             hash_str(&mut hasher, s);
         }
-        hasher.update((dev.mounts.len() as u64).to_le_bytes());
+        hasher.update(&(dev.mounts.len() as u64).to_le_bytes());
         for m in &dev.mounts {
             hash_str(&mut hasher, &m.mountpoint);
             hash_str(&mut hasher, &m.fstype);
-            hasher.update([u8::from(m.read_only)]);
+            hasher.update(&[u8::from(m.read_only)]);
             hash_str(&mut hasher, &m.source);
         }
-        hasher.update((dev.holders.len() as u64).to_le_bytes());
+        hasher.update(&(dev.holders.len() as u64).to_le_bytes());
         for h in &dev.holders {
             hash_str(&mut hasher, h);
         }
     }
 
-    hex_lower(&hasher.finalize())
+    format!("{:032x}", hasher.digest128())
 }
 
 /// Context about a live pool passed to [`derive_online_plan`].
@@ -235,7 +237,7 @@ fn collect_device_impacts(
             mounts: probed.mounts.clone(),
         });
     }
-    if allow_adopt && probed.fs_kind.is_some() && !probed.has_ferraid_meta {
+    if allow_adopt && probed.sig_summary.is_adoptable_existing() {
         impacts.push(PlanImpact::AdoptsExistingData {
             device: device.to_string(),
             fstype: probed.fs_kind.clone(),
@@ -572,18 +574,9 @@ pub fn verify_stateless_plan(
         .map_err(PlanVerifyError::MissingConfirmation)
 }
 
-fn hash_str(hasher: &mut Sha256, s: &str) {
-    hasher.update((s.len() as u64).to_le_bytes());
+fn hash_str(hasher: &mut Xxh3, s: &str) {
+    hasher.update(&(s.len() as u64).to_le_bytes());
     hasher.update(s.as_bytes());
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
-        out.push(char::from_digit((b & 0x0f) as u32, 16).expect("nibble"));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -613,7 +606,7 @@ mod tests {
         let preview = derive_online_plan(&action, &ctx).unwrap().plan;
         assert!(!preview.required_confirmations.force);
         assert_eq!(preview.config_seqno, 5);
-        assert_eq!(preview.target_fingerprint.len(), 64);
+        assert_eq!(preview.target_fingerprint.len(), 32);
 
         // Unchanged live state passes verification.
         assert!(
@@ -827,5 +820,96 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn hybrid_xfs_with_lvm2_mdadm_or_legacy_mbr_requires_force_not_adopt() {
+        let make_create = |path: &Path| {
+            PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                pool: "tank".into(),
+                data: vec![path.display().to_string()],
+                parity: Vec::new(),
+                config_placement: ConfigPlacement::Host,
+                intent_log_dir: None,
+                host_config_dirs: Vec::new(),
+                granule_size: None,
+                region_size: None,
+            })
+        };
+
+        // Pure XFS adopts with `--keep-existing-data` (no `--force` required).
+        let xfs_only = temp_disk(65536);
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(xfs_only.path())
+                .unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+        }
+        let xfs_plan = derive_offline_plan(&make_create(xfs_only.path()), &[], 0, None, 0)
+            .unwrap()
+            .plan;
+        assert!(xfs_plan.required_confirmations.adopt);
+        assert!(!xfs_plan.required_confirmations.force);
+
+        // Hybrid XFS + LVM2 PV must reject adopt-only and require `--force`.
+        let xfs_lvm = temp_disk(65536);
+        {
+            let f = OpenOptions::new().write(true).open(xfs_lvm.path()).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+            f.write_all_at(b"LABELONE", 512).unwrap();
+            f.write_all_at(b"LVM2 001", 512 + 24).unwrap();
+        }
+        let lvm_plan = derive_offline_plan(&make_create(xfs_lvm.path()), &[], 0, None, 0)
+            .unwrap()
+            .plan;
+        assert!(
+            !lvm_plan.required_confirmations.adopt,
+            "hybrid XFS + LVM2 must NOT set adopt confirmation"
+        );
+        assert!(
+            lvm_plan.required_confirmations.force,
+            "hybrid XFS + LVM2 MUST require --force"
+        );
+        assert!(
+            verify_stateless_plan(
+                &lvm_plan,
+                &lvm_plan.target_fingerprint,
+                0,
+                &ConfirmFlags {
+                    adopt: true,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Hybrid XFS + mdadm 1.x must reject adopt-only and require `--force`.
+        let xfs_md = temp_disk(65536);
+        {
+            let f = OpenOptions::new().write(true).open(xfs_md.path()).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+            f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 4096).unwrap();
+            f.write_all_at(&1u32.to_le_bytes(), 4100).unwrap();
+        }
+        let md_plan = derive_offline_plan(&make_create(xfs_md.path()), &[], 0, None, 0)
+            .unwrap()
+            .plan;
+        assert!(!md_plan.required_confirmations.adopt);
+        assert!(md_plan.required_confirmations.force);
+
+        // Hybrid XFS + legacy MBR must reject adopt-only and require `--force`.
+        let xfs_mbr = temp_disk(65536);
+        {
+            let f = OpenOptions::new().write(true).open(xfs_mbr.path()).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+            f.write_all_at(&[0x83], 446 + 4).unwrap();
+            f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+        }
+        let mbr_plan = derive_offline_plan(&make_create(xfs_mbr.path()), &[], 0, None, 0)
+            .unwrap()
+            .plan;
+        assert!(!mbr_plan.required_confirmations.adopt);
+        assert!(mbr_plan.required_confirmations.force);
     }
 }

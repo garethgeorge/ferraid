@@ -40,9 +40,8 @@ use ferraid_proto::telemetry::IoClass;
 use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
 use super::{CoordState, Dev};
 use crate::disk::device::{
-    AccessMode, DEFAULT_PARTUUID_DIR, ExclusiveBacking, device_key_for,
-    lookup_kernel_partition_table_by_path, open_exclusive_backing, open_inspect_backing,
-    resolve_parent_dev_num,
+    DEFAULT_PARTUUID_DIR, ExclusiveBacking, ReadWrite, device_key_for,
+    lookup_kernel_partition_table_by_path, open_exclusive_backing, resolve_parent_dev_num,
 };
 use crate::disk::fs_atomic::remove_file_synced;
 use crate::disk::gpt::{
@@ -50,9 +49,10 @@ use crate::disk::gpt::{
 };
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::member_format::{
-    PreparedSpareLayout, SparePrepRequest, ensure_external_intent_file, format_parity_intent,
+    PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, format_parity_intent,
     intent_params_with_epoch, open_parity_intent, placement_tail_policy, prepare_spare_disk,
 };
+use crate::disk::preflight::VerifiedTarget;
 use crate::disk::rebuild_state::{
     member_part_uuid, rebuild_state_path, remove_rebuild_state, write_rebuild_state,
 };
@@ -60,6 +60,7 @@ use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringDev;
 
 struct PreparedSpare {
+    dev: UringDev,
     fanout_meta: Option<UringDev>,
     has_config: bool,
     meta_path: Option<PathBuf>,
@@ -73,7 +74,6 @@ struct PreparedSpare {
 pub(crate) struct ReplaceParams {
     pub(crate) disk: String,
     pub(crate) resolved: (DiskRef, Guid, MemberRole),
-    pub(crate) dev: UringDev,
     pub(crate) spare_path_buf: PathBuf,
     pub(crate) self_replace: bool,
     pub(crate) start_granule: u64,
@@ -91,9 +91,7 @@ pub(crate) struct ReplaceJob {
     role: MemberRole,
     old_guid: Guid,
     old_member: MemberMeta,
-    dev: UringDev,
     spare_telem: Arc<AtomicDiskTelemetry>,
-    spare_path_buf: PathBuf,
     spare_path: String,
     self_replace: bool,
     start_granule: u64,
@@ -145,9 +143,7 @@ impl ReplaceJob {
             role,
             old_guid,
             old_member,
-            dev: params.dev,
             spare_telem,
-            spare_path_buf: params.spare_path_buf,
             spare_path,
             self_replace: params.self_replace,
             start_granule: params.start_granule.min(total_granules),
@@ -175,16 +171,12 @@ impl ReplaceJob {
         )
     }
 
-    fn spare_logical_bs(&self) -> u64 {
-        u64::from(self.dev.io_align()).max(512)
-    }
-
-    fn metered_payload(&self, base: u64, len: u64) -> Result<Dev, String> {
+    fn metered_payload(&self, dev: &UringDev, base: u64, len: u64) -> Result<Dev, String> {
         let class = match self.role {
             MemberRole::Data => IoClass::Data,
             MemberRole::Parity => IoClass::Parity,
         };
-        let sliced = self.dev.slice(base, len).map_err(|e| e.to_string())?;
+        let sliced = dev.slice(base, len).map_err(|e| e.to_string())?;
         Ok(MeteredUringDev::with_telemetry(
             sliced,
             Arc::clone(&self.spare_telem),
@@ -268,6 +260,7 @@ impl ReplaceJob {
 
     async fn prepare_parity_intent(
         &self,
+        dev: &UringDev,
         member_iparams: &IntentParams,
         spare_part_uuid: Guid,
     ) -> Result<(IntentLog<Dev>, Guid, IntentLocation, Option<PathBuf>), String> {
@@ -282,29 +275,29 @@ impl ReplaceJob {
         };
 
         if !desired_uuid.is_zero() {
-            let spare_path = self.spare_path_buf.clone();
-            let spare_lbs = self.spare_logical_bs();
-            let spare_len = self.dev.len_bytes();
+            let spare_file = dev
+                .try_clone_file()
+                .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
+            let spare_lbs = u64::from(dev.io_align()).max(512);
+            let spare_len = dev.len_bytes();
             enum FoundPart {
                 SameSpareSlice {
                     off: u64,
                     len: u64,
                 },
                 ExternalDev {
-                    backing: ExclusiveBacking,
+                    backing: ExclusiveBacking<ReadWrite>,
                     loc: IntentLocation,
                 },
             }
             let probe = self
                 .state
                 .run_offload(move || -> Result<Option<FoundPart>, String> {
-                    if let Ok(insp) = open_inspect_backing(&spare_path)
-                        && let Some(tbl) = try_read_gpt_any_lbs(
-                            insp.as_file(),
-                            spare_len,
-                            spare_lbs,
-                            insp.is_block(),
-                        )
+                    let spare_md = spare_file.metadata().ok();
+                    let spare_id = spare_md.as_ref().and_then(device_key_for);
+                    let spare_is_block = spare_id.is_some_and(|(_, _, is_blk)| is_blk);
+                    if let Some(tbl) =
+                        try_read_gpt_any_lbs(&spare_file, spare_len, spare_lbs, spare_is_block)
                         && let Some(part) = tbl.partitions.iter().find(|p| {
                             p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
                                 && p.part_uuid_guid() == desired_uuid
@@ -321,9 +314,8 @@ impl ReplaceJob {
                         && let Ok(md) = std::fs::metadata(&canon)
                         && let Some((key, dev_num, is_block)) = device_key_for(&md)
                     {
-                        let spare_md = std::fs::metadata(&spare_path).ok();
-                        let spare_key = spare_md.as_ref().and_then(device_key_for).map(|x| x.0);
-                        let spare_dev = spare_md.as_ref().and_then(device_key_for).map(|x| x.1);
+                        let spare_key = spare_id.map(|x| x.0);
+                        let spare_dev = spare_id.map(|x| x.1);
                         let spare_parent = spare_dev.and_then(|d| resolve_parent_dev_num(d.0, d.1));
                         let parent = if is_block {
                             resolve_parent_dev_num(dev_num.0, dev_num.1)
@@ -350,7 +342,7 @@ impl ReplaceJob {
                         } else {
                             IntentLocation::External
                         };
-                        let backing = open_exclusive_backing(&canon, AccessMode::ReadWrite)
+                        let backing = open_exclusive_backing::<ReadWrite>(&canon)
                             .map_err(|e| format!("open {}: {e:#}", canon.display()))?;
                         return Ok(Some(FoundPart::ExternalDev { backing, loc }));
                     }
@@ -362,7 +354,7 @@ impl ReplaceJob {
             if let Some(found) = probe {
                 let (idev, base, len, loc) = match found {
                     FoundPart::SameSpareSlice { off, len } => {
-                        (self.dev.clone(), off, len, IntentLocation::OnDisk)
+                        (dev.clone(), off, len, IntentLocation::OnDisk)
                     }
                     FoundPart::ExternalDev { backing, loc } => {
                         let len = backing.len_bytes();
@@ -411,7 +403,7 @@ impl ReplaceJob {
             .run_offload(move || {
                 ensure_external_intent_file(&intent_path_bg, req_intent_len)
                     .map_err(|e| format!("{e:#}"))?;
-                open_exclusive_backing(&intent_path_bg, AccessMode::ReadWrite)
+                open_exclusive_backing::<ReadWrite>(&intent_path_bg)
                     .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))
             })
             .await
@@ -446,7 +438,10 @@ impl ReplaceJob {
         Ok((log, Guid::ZERO, IntentLocation::External, Some(intent_path)))
     }
 
-    async fn prep_and_swap(&self) -> Result<PreparedSpare, String> {
+    async fn prep_and_swap(
+        &self,
+        target: VerifiedTarget<ReadWrite>,
+    ) -> Result<PreparedSpare, String> {
         self.check_target_failed().await?;
 
         let (has_config, reserve_tail_bytes) =
@@ -461,11 +456,8 @@ impl ReplaceJob {
         } else {
             (None, None)
         };
-        let req = SparePrepRequest {
+        let spec = SparePrepSpec {
             role: self.role,
-            spare_path: self.spare_path_buf.clone(),
-            dev_len: self.dev.len_bytes(),
-            logical_bs: self.spare_logical_bs(),
             required_len: self.required_len,
             has_config,
             reserve_tail_bytes,
@@ -476,11 +468,16 @@ impl ReplaceJob {
             array_name: self.array_name.clone(),
             separate_meta_path: self.state.meta_path(self.old_guid),
         };
-        let layout = self
+        let (target, layout) = self
             .state
-            .run_offload(move || prepare_spare_disk(&req))
+            .run_offload(move || {
+                let layout = prepare_spare_disk(&target, &spec)?;
+                Ok::<_, String>((target, layout))
+            })
             .await
             .map_err(|e| format!("offload spare prep failed: {e}"))??;
+
+        let dev = UringDev::from_exclusive(target.into_backing(), self.state.reactor.clone());
 
         let (member_dev, prepared): (Dev, PreparedSpare) = match layout {
             PreparedSpareLayout::WholeDisk {
@@ -492,8 +489,7 @@ impl ReplaceJob {
                 meta_range,
             } => {
                 let fanout_meta = if let Some((meta_start, meta_len)) = meta_range {
-                    let meta_dev = self
-                        .dev
+                    let meta_dev = dev
                         .slice(meta_start, meta_len)
                         .map_err(|e| format!("member metadata slice: {e}"))?;
                     if reused_existing {
@@ -503,8 +499,9 @@ impl ReplaceJob {
                 } else {
                     None
                 };
-                let member_dev = self.metered_payload(payload_start, self.required_len)?;
+                let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
                 let prepared = PreparedSpare {
+                    dev,
                     has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path: None,
@@ -529,8 +526,9 @@ impl ReplaceJob {
                 } else {
                     (None, None)
                 };
-                let member_dev = self.metered_payload(0, self.required_len)?;
+                let member_dev = self.metered_payload(&dev, 0, self.required_len)?;
                 let prepared = PreparedSpare {
+                    dev,
                     has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path,
@@ -550,7 +548,11 @@ impl ReplaceJob {
             DiskRef::Parity(_) => {
                 let member_iparams = self.member_iparams(prepared.new_part_uuid.as_guid());
                 let (log, intent_uuid, intent_loc, intent_path) = self
-                    .prepare_parity_intent(&member_iparams, prepared.new_part_uuid.as_guid())
+                    .prepare_parity_intent(
+                        &prepared.dev,
+                        &member_iparams,
+                        prepared.new_part_uuid.as_guid(),
+                    )
                     .await?;
                 prepared.new_intent_part_uuid = intent_uuid;
                 prepared.intent_location = intent_loc;
@@ -627,7 +629,7 @@ impl ReplaceJob {
     }
 
     async fn flush_and_checkpoint(&self, prepared: &PreparedSpare, cursor: u64) {
-        if let Err(e) = self.dev.flush().await {
+        if let Err(e) = prepared.dev.flush().await {
             log::warn!(
                 "rebuild checkpoint flush of {} at granule {cursor} failed: {e}",
                 self.disk
@@ -637,7 +639,7 @@ impl ReplaceJob {
         self.write_checkpoint(prepared, cursor, false).await;
     }
 
-    async fn flush_all_for_clean_pause(&self) -> bool {
+    async fn flush_all_for_clean_pause(&self, prepared: &PreparedSpare) -> bool {
         let core_ok = match self.state.core.flush_all().await {
             Ok(()) => true,
             Err(e) => {
@@ -645,7 +647,7 @@ impl ReplaceJob {
                 false
             }
         };
-        let spare_ok = match self.dev.flush().await {
+        let spare_ok = match prepared.dev.flush().await {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("clean-pause spare flush for {} failed: {e}", self.disk);
@@ -707,7 +709,7 @@ impl ReplaceJob {
                 let was_paused = &was_paused;
                 async move {
                     if paused_now || shutdown_now {
-                        let clean = self.flush_all_for_clean_pause().await;
+                        let clean = self.flush_all_for_clean_pause(prepared).await;
                         self.write_checkpoint(prepared, cursor, clean).await;
                         last_ckpt.set((cursor, Instant::now()));
                         if paused_now {
@@ -726,8 +728,12 @@ impl ReplaceJob {
     /// Run the whole replacement, invoking `on_accept` as soon as
     /// `prep_and_swap` accepts or rejects (BEFORE driving the background
     /// rebuild loop).
-    pub(crate) async fn run(self, on_accept: impl FnOnce(Result<(), String>)) {
-        let prepared = match self.prep_and_swap().await {
+    pub(crate) async fn run(
+        self,
+        target: VerifiedTarget<ReadWrite>,
+        on_accept: impl FnOnce(Result<(), String>),
+    ) {
+        let prepared = match self.prep_and_swap(target).await {
             Err(e) => {
                 let state = Rc::clone(&self.state);
                 drop(self);
@@ -769,7 +775,7 @@ impl ReplaceJob {
         };
 
         if let StepJobOutcome::Interrupted(ref last) = outcome {
-            let clean = self.flush_all_for_clean_pause().await;
+            let clean = self.flush_all_for_clean_pause(&prepared).await;
             let cursor = last
                 .as_ref()
                 .map_or(self.start_granule, |r| r.progress.cursor);
@@ -781,7 +787,6 @@ impl ReplaceJob {
             disk,
             role,
             old_guid,
-            dev,
             spare_path,
             required_len,
             start_granule,
@@ -789,7 +794,7 @@ impl ReplaceJob {
             ..
         } = self;
         let dev_path = spare_path.clone();
-        let spare_inode = dev.dev_inode();
+        let spare_inode = prepared.dev.dev_inode();
         let (report, error, aborted) = match outcome {
             StepJobOutcome::Done(report) => {
                 let new_part_typed = prepared.new_part_uuid;
@@ -914,7 +919,6 @@ impl ReplaceJob {
                 (report, err, false)
             }
             StepJobOutcome::Cancelled(last) => {
-                drop(dev);
                 let ipath = prepared.new_intent_path.clone();
                 drop(prepared);
                 let _ = state
@@ -934,7 +938,6 @@ impl ReplaceJob {
             }
             StepJobOutcome::Interrupted(last) => {
                 let _ = start_granule;
-                drop(dev);
                 drop(prepared);
                 log::info!(
                     "rebuild of {disk} interrupted by shutdown; resumes from rebuild.state on next start"
@@ -946,7 +949,6 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
-                drop(dev);
                 let ipath = prepared.new_intent_path.clone();
                 drop(prepared);
                 let _ = state

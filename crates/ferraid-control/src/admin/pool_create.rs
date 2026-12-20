@@ -33,7 +33,8 @@ use ferraid_core::meta::{
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
 use ferraid_datapath::disk::device::{
-    AccessMode, ExclusiveBacking, is_block_partition, open_exclusive_backing,
+    AnyExclusiveBacking, ExclusiveBacking, ReadOnly, ReadWrite, is_block_partition,
+    open_exclusive_backing,
 };
 use ferraid_datapath::disk::host_config::{
     create_or_ensure_config_img, effective_intent_dir, host_config_paths_for_pool,
@@ -44,7 +45,7 @@ use ferraid_datapath::disk::member_format::{
     intent_params_with_epoch, placement_tail_policy, plan_gpt_member, probe_zero_touch_member,
 };
 use ferraid_datapath::disk::preflight::{
-    PreflightOpts, PreflightReport, TargetRole, dedup_canonical_devices, preflight_check_target,
+    PreflightOpts, TargetRole, VerifiedTarget, dedup_canonical_devices, preflight_and_lock,
 };
 
 /// How member disks are initialized during `create` or `add`.
@@ -133,11 +134,11 @@ pub struct FormatReport {
 
 enum PlannedMember {
     GptFormat {
-        lock: ExclusiveBacking,
+        lock: ExclusiveBacking<ReadWrite>,
         plan: PlannedGptMember,
     },
     ZeroTouch {
-        _lock: ExclusiveBacking,
+        _lock: ExclusiveBacking<ReadOnly>,
         probed: ZeroTouchMember,
     },
 }
@@ -199,28 +200,85 @@ pub fn format_pool_with_options(
         force: opts.force,
     };
 
-    let mut pf_reports: Vec<PreflightReport> = Vec::with_capacity(all_paths.len());
-    for (role, prefix, paths, pf_opts) in [
-        ("data", "data", data, data_pf),
-        ("parity", "parity", parity, parity_pf),
+    enum LockedTarget {
+        ZeroTouch(VerifiedTarget<ReadOnly>),
+        GptFormat {
+            target: VerifiedTarget<ReadWrite>,
+            adopt_role: bool,
+            has_config: bool,
+            reserve_tail: u64,
+        },
+    }
+
+    impl LockedTarget {
+        fn logical_bs(&self) -> u64 {
+            match self {
+                LockedTarget::ZeroTouch(t) => t.report().logical_bs,
+                LockedTarget::GptFormat { target, .. } => target.report().logical_bs,
+            }
+        }
+    }
+
+    let mut locked_targets: Vec<(MemberRole, usize, PathBuf, LockedTarget)> =
+        Vec::with_capacity(all_paths.len());
+    for (role, role_name, prefix, paths, pf_opts) in [
+        (MemberRole::Data, "data", "data", data, data_pf),
+        (MemberRole::Parity, "parity", "parity", parity, parity_pf),
     ] {
-        let target_role = if role == "data" {
+        let target_role = if role == MemberRole::Data {
             TargetRole::DataAdd
         } else {
             TargetRole::Parity
         };
+        let (has_config, reserve_tail) = placement_tail_policy(opts.config_placement, role);
+        let adopt_role = role == MemberRole::Data && opts.data_init == DataInitMode::Adopt;
+
         for (idx, path) in paths.iter().enumerate() {
-            let rep = preflight_check_target(path, target_role, pf_opts).with_context(|| {
-                format!(
-                    "pre-flight check failed for {role} disk {prefix}-{idx} ({})",
-                    path.display()
-                )
-            })?;
-            pf_reports.push(rep);
+            let label = format!("{prefix}-{idx}");
+            let is_part = is_block_partition(path);
+            if has_config && is_part {
+                bail!(
+                    "{label} ({}) is a partition node; --config-placement {} requires whole disks \
+                     on {} members for Partition 2 — pass the whole disk or use --config-placement host",
+                    path.display(),
+                    opts.config_placement,
+                    role_name
+                );
+            }
+            let zero_touch = (adopt_role && !has_config) || (!has_config && is_part);
+            let lt = if zero_touch {
+                let target = preflight_and_lock::<ReadOnly>(path, target_role, pf_opts)
+                    .with_context(|| {
+                        format!(
+                            "pre-flight check failed for {role_name} disk {label} ({})",
+                            path.display()
+                        )
+                    })?;
+                LockedTarget::ZeroTouch(target)
+            } else {
+                let target = preflight_and_lock::<ReadWrite>(path, target_role, pf_opts)
+                    .with_context(|| {
+                        format!(
+                            "pre-flight check failed for {role_name} disk {label} ({})",
+                            path.display()
+                        )
+                    })?;
+                LockedTarget::GptFormat {
+                    target,
+                    adopt_role,
+                    has_config,
+                    reserve_tail,
+                }
+            };
+            locked_targets.push((role, idx, path.clone(), lt));
         }
     }
 
-    let max_logical_bs = pf_reports.iter().map(|r| r.logical_bs).max().unwrap_or(512);
+    let max_logical_bs = locked_targets
+        .iter()
+        .map(|(_, _, _, lt)| lt.logical_bs())
+        .max()
+        .unwrap_or(512);
     let effective_io_align_u64 = if opts.io_align == 0 {
         match opts.data_init {
             DataInitMode::Fresh => BLOCK_ALIGN as u64,
@@ -244,47 +302,34 @@ pub fn format_pool_with_options(
             )
         })?;
 
-    // ---- 2. Lock and plan every member before writing any byte ----
+    // ---- 2. Plan every member from its held lock before writing any byte ----
     let mut planned: Vec<(MemberRole, usize, PathBuf, PlannedMember)> =
-        Vec::with_capacity(all_paths.len());
+        Vec::with_capacity(locked_targets.len());
 
-    for (role, paths) in [(MemberRole::Data, data), (MemberRole::Parity, parity)] {
-        let (has_config, reserve_tail) = placement_tail_policy(opts.config_placement, role);
-        let adopt_role = role == MemberRole::Data && opts.data_init == DataInitMode::Adopt;
-
-        for (idx, path) in paths.iter().enumerate() {
-            let label = match role {
-                MemberRole::Data => format!("data-{idx}"),
-                MemberRole::Parity => format!("parity-{idx}"),
-            };
-            let is_part = is_block_partition(path);
-            if has_config && is_part {
-                bail!(
-                    "{label} ({}) is a partition node; --config-placement {} requires whole disks \
-                     on {} members for Partition 2 — pass the whole disk or use --config-placement host",
-                    path.display(),
-                    opts.config_placement,
-                    match role {
-                        MemberRole::Data => "data",
-                        MemberRole::Parity => "parity",
-                    }
-                );
-            }
-            let zero_touch = (adopt_role && !has_config) || (!has_config && is_part);
-            let pm = if zero_touch {
-                let lock = open_exclusive_backing(path, AccessMode::ReadOnly)
-                    .with_context(|| format!("lock {label} ({}) read-only", path.display()))?;
-                let probed = probe_zero_touch_member(path, &lock)
+    for (role, idx, path, lt) in locked_targets {
+        let label = match role {
+            MemberRole::Data => format!("data-{idx}"),
+            MemberRole::Parity => format!("parity-{idx}"),
+        };
+        let pm = match lt {
+            LockedTarget::ZeroTouch(target) => {
+                let lock = target.into_backing();
+                let probed = probe_zero_touch_member(&path, &lock)
                     .with_context(|| format!("inspect {label} ({})", path.display()))?;
                 PlannedMember::ZeroTouch {
                     _lock: lock,
                     probed,
                 }
-            } else {
-                let lock = open_exclusive_backing(path, AccessMode::ReadWrite)
-                    .with_context(|| format!("lock {label} ({})", path.display()))?;
+            }
+            LockedTarget::GptFormat {
+                target,
+                adopt_role,
+                has_config,
+                reserve_tail,
+            } => {
+                let lock = target.into_backing();
                 let plan = plan_gpt_member(
-                    path,
+                    &path,
                     &lock,
                     role,
                     adopt_role,
@@ -294,9 +339,9 @@ pub fn format_pool_with_options(
                 )
                 .with_context(|| format!("{label} ({})", path.display()))?;
                 PlannedMember::GptFormat { lock, plan }
-            };
-            planned.push((role, idx, path.clone(), pm));
-        }
+            }
+        };
+        planned.push((role, idx, path, pm));
     }
 
     let parity_cover = layout.required_parity_len_aligned(
@@ -327,7 +372,7 @@ pub fn format_pool_with_options(
     let mut members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(planned.len());
     let mut mirror_replicas: Vec<(FileDev, ReplicaId)> = Vec::new();
-    let mut held_locks: Vec<ExclusiveBacking> = Vec::new();
+    let mut held_locks: Vec<AnyExclusiveBacking> = Vec::new();
     let mut wrote_block_gpt = false;
 
     for (role, idx, path, pm) in planned {
@@ -376,7 +421,7 @@ pub fn format_pool_with_options(
                         .context("formatted meta partition slice missing meta_part_uuid")?;
                     mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
                 }
-                held_locks.push(lock);
+                held_locks.push(lock.into());
             }
             PlannedMember::ZeroTouch { _lock, probed } => {
                 let part_uuid = probed.part_uuid;
@@ -408,7 +453,7 @@ pub fn format_pool_with_options(
                         None,
                     ),
                 });
-                held_locks.push(_lock);
+                held_locks.push(_lock.into());
             }
         }
     }
@@ -437,7 +482,7 @@ pub fn format_pool_with_options(
     // ---- 4. Format equal host `config.img` replicas and intent logs ----
     for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         create_or_ensure_config_img(cfg_path)?;
-        let host_dev = open_exclusive_backing(cfg_path, AccessMode::ReadWrite)
+        let host_dev = open_exclusive_backing::<ReadWrite>(cfg_path)
             .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
             .into_file_dev()?;
         mirror_replicas.push((host_dev, ReplicaId::Host(host_idx)));
@@ -770,7 +815,10 @@ mod tests {
         )
         .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("valid UEFI GPT"), "got: {msg}");
+        assert!(
+            msg.contains("legacy MBR") && msg.contains("refusing adoption"),
+            "got: {msg}"
+        );
     }
 
     #[test]

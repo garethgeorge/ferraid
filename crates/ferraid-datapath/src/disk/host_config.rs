@@ -13,9 +13,8 @@
 //!   (never `LOCK_EX`) so it works concurrently against a running daemon.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +24,8 @@ use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::Guid;
 
 use crate::disk::device::{InspectBacking, open_inspect_backing};
-use crate::disk::fs_atomic::{ensure_dir_mode_with_group, fsync_dir, mon_group_gid};
+use crate::disk::fs_atomic::{RegularFileSize, ensure_sized_regular_file, mon_group_gid};
+use crate::disk::select::select_by_pool_selector;
 
 /// Production base directory for host-side pool config replicas.
 pub const DEFAULT_POOLS_DIR: &str = "/var/lib/ferraid/pools";
@@ -118,63 +118,21 @@ pub fn pool_intent_path(intent_dir: &Path, pool_id: &str, member_id: &str) -> Pa
 /// durably sized (`set_len(8192)` + `sync_all()` + `fsync_dir(parent)`) BEFORE
 /// opening via `FileDev` / `UringDev`.
 pub fn create_or_ensure_config_img(path: &Path) -> Result<()> {
-    let parent = path
+    let _parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("config.img path has no parent: {}", path.display()))?;
     let gid = mon_group_gid();
-    ensure_dir_mode_with_group(parent, DIR_MODE, gid)
-        .with_context(|| format!("create config.img dir {}", parent.display()))?;
-
-    let (file, created) = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(path)
-    {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-                .open(path)
-                .with_context(|| format!("open existing {}", path.display()))?;
-            (f, false)
-        }
-        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
-    };
-
-    let meta = file
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("host config path {} is not a regular file", path.display());
-    }
-    if let Some(gid) = gid
-        && let Err(e) = fchown(&file, None, Some(gid))
-    {
-        log::debug!(
-            "best-effort chgrp {} to gid {gid} failed: {e}",
-            path.display()
-        );
-    }
-    file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
-        .with_context(|| format!("chmod {:04o} {}", FILE_MODE, path.display()))?;
-
-    let cur_len = meta.len();
-    if cur_len != CONFIG_IMG_BYTES || created {
-        if cur_len != CONFIG_IMG_BYTES {
-            file.set_len(CONFIG_IMG_BYTES)
-                .with_context(|| format!("set_len({CONFIG_IMG_BYTES}) on {}", path.display()))?;
-        }
-        file.sync_all()
-            .with_context(|| format!("sync {}", path.display()))?;
-        fsync_dir(parent)?;
-    }
-    Ok(())
+    ensure_sized_regular_file(
+        path,
+        RegularFileSize::Exact(CONFIG_IMG_BYTES),
+        FILE_MODE,
+        DIR_MODE,
+        gid,
+        gid,
+        true,
+    )
+    .with_context(|| format!("ensure host config.img {}", path.display()))
 }
 
 // ---- Offline read-only discovery & selector matching -----------------------
@@ -376,54 +334,42 @@ pub fn find_host_pool<'a>(
         bail!("pool selector must not be empty");
     }
 
-    let by_name: Vec<&DecodedConfigPage> = configs
-        .iter()
-        .map(|(_, p)| p)
-        .filter(|p| p.meta.array_name == query)
-        .collect();
-    if by_name.len() == 1 {
-        return Ok(Some(by_name[0]));
-    }
-    if by_name.len() > 1 {
-        bail!("multiple host-registered pools named '{query}'; disambiguate by GUID prefix");
-    }
-
-    let q_lower = query.to_ascii_lowercase();
-    if let Some((_, page)) = configs.iter().find(|(_, p)| {
-        p.meta.array_guid.to_hex() == q_lower || p.meta.array_guid.to_string() == q_lower
-    }) {
-        return Ok(Some(page));
-    }
-
-    if let Some(prefix) = normalized_hex_prefix(query) {
-        let hits: Vec<&DecodedConfigPage> = configs
+    let matches = select_by_pool_selector(
+        configs
             .iter()
-            .map(|(_, p)| p)
-            .filter(|p| p.meta.array_guid.to_hex().starts_with(&prefix))
-            .collect();
-        match hits.len() {
-            1 => return Ok(Some(hits[0])),
-            n if n > 1 => {
-                let cands: Vec<String> = hits
+            .map(|(_, p)| (p.meta.array_guid.as_guid(), p.meta.array_name.as_str())),
+        query,
+    );
+    match matches.as_slice() {
+        [] => Ok(None),
+        [(guid, _)] => Ok(configs
+            .iter()
+            .find(|(_, p)| p.meta.array_guid.as_guid() == *guid)
+            .map(|(_, p)| p)),
+        many => {
+            if many.iter().all(|(g, _)| *g == many[0].0) {
+                let guid = many[0].0;
+                return Ok(configs
                     .iter()
-                    .map(|p| {
-                        format!(
-                            "{} ({})",
-                            p.meta.array_name,
-                            &p.meta.array_guid.to_hex()[..12]
-                        )
-                    })
-                    .collect();
+                    .find(|(_, p)| p.meta.array_guid.as_guid() == guid)
+                    .map(|(_, p)| p));
+            }
+            if many.iter().all(|(_, name)| name == query) {
                 bail!(
-                    "ambiguous pool GUID prefix '{query}' matches {n} pools: {}",
-                    cands.join(", ")
+                    "multiple host-registered pools named '{query}'; disambiguate by GUID prefix"
                 );
             }
-            _ => {}
+            let cands: Vec<String> = many
+                .iter()
+                .map(|(g, name)| format!("{name} ({})", &g.to_hex()[..12]))
+                .collect();
+            bail!(
+                "ambiguous pool GUID prefix '{query}' matches {} pools: {}",
+                many.len(),
+                cands.join(", ")
+            );
         }
     }
-
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -439,6 +385,7 @@ mod tests {
         MemberState, PartUuid, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
+    use std::os::unix::fs::PermissionsExt;
 
     fn guid(seed: u8) -> Guid {
         let mut b = [0u8; 16];

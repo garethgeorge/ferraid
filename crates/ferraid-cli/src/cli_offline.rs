@@ -774,7 +774,7 @@ mod tests {
     use ferraid_proto::rpc::ConflictReason;
 
     #[test]
-    fn offline_rename_plans_use_stateless_sha256_fingerprint_and_seqno() {
+    fn offline_rename_plans_use_stateless_xxh3_fingerprint_and_seqno() {
         let guid = Some(Guid([0x9a; 16]));
 
         let p_act = PlanAction::PoolRename {
@@ -783,7 +783,7 @@ mod tests {
         };
         let p_plan = derive_offline_plan(&p_act, &[], 7, guid, 0).unwrap().plan;
         assert_eq!(p_plan.config_seqno, 7);
-        assert_eq!(p_plan.target_fingerprint.len(), 64);
+        assert_eq!(p_plan.target_fingerprint.len(), 32);
         assert!(
             p_plan
                 .target_fingerprint

@@ -37,7 +37,8 @@ use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT};
 use crate::admin::pool_create::{DataInitMode, best_effort_udevadm_settle};
 use ferraid_datapath::disk::assemble::{MirrorReplicaTag, OpenPoolOptions, open_offline_pool};
 use ferraid_datapath::disk::device::{
-    AccessMode, DeviceKey, ExclusiveBacking, is_block_partition, open_exclusive_backing,
+    AnyExclusiveBacking, DeviceKey, ExclusiveBacking, ReadOnly, ReadWrite, is_block_partition,
+    open_exclusive_backing,
 };
 use ferraid_datapath::disk::host_config::{
     create_or_ensure_config_img, effective_intent_dir, host_config_paths_for_pool,
@@ -50,8 +51,8 @@ use ferraid_datapath::disk::member_format::{
     plan_gpt_member, probe_zero_touch_member, wipe_member_disk, wipe_member_disk_locked,
 };
 use ferraid_datapath::disk::preflight::{
-    PreflightOpts, TargetRole, check_mounts_and_holders, dedup_canonical_devices,
-    preflight_check_target,
+    PreflightOpts, TargetRole, VerifiedTarget, check_mounts_and_holders_for_backing,
+    dedup_canonical_devices, preflight_and_lock,
 };
 use ferraid_datapath::disk::probe::{ProbeOptions, group_probed_pools, probe_disks};
 use ferraid_datapath::disk::rebuild_state::{
@@ -357,11 +358,11 @@ pub struct AddReport {
 
 enum PlannedAddDisk {
     GptFormat {
-        lock: ExclusiveBacking,
+        lock: ExclusiveBacking<ReadWrite>,
         plan: PlannedGptMember,
     },
     ZeroTouch {
-        _lock: ExclusiveBacking,
+        _lock: ExclusiveBacking<ReadOnly>,
         probed: ZeroTouchMember,
     },
 }
@@ -428,19 +429,61 @@ pub fn add_data_disks_with_options(
     check_paths.extend(new_data.iter().cloned());
     dedup_canonical_devices(&check_paths)?;
 
-    // Pre-flight check every new data disk BEFORE touching any disk.
+    // Single-open pre-flight + exclusive lock for every new data disk BEFORE touching any disk.
     let adopt = opts.data_init == DataInitMode::Adopt;
     let pf_opts = PreflightOpts {
         adopt,
         force: opts.force,
     };
-    let mut pf_reports = Vec::with_capacity(new_data.len());
-    for path in new_data {
-        let rep = preflight_check_target(path, TargetRole::DataAdd, pf_opts)?;
-        pf_reports.push(rep);
+    let (has_config, reserve_tail) =
+        placement_tail_policy(lp.meta.config_placement, MemberRole::Data);
+
+    enum LockedAddTarget {
+        ZeroTouch(VerifiedTarget<ReadOnly>),
+        GptFormat(VerifiedTarget<ReadWrite>),
     }
 
-    let max_logical_bs = pf_reports.iter().map(|r| r.logical_bs).max().unwrap_or(512);
+    impl LockedAddTarget {
+        fn logical_bs(&self) -> u64 {
+            match self {
+                LockedAddTarget::ZeroTouch(t) => t.report().logical_bs,
+                LockedAddTarget::GptFormat(t) => t.report().logical_bs,
+            }
+        }
+    }
+
+    let mut locked_targets: Vec<LockedAddTarget> = Vec::with_capacity(new_data.len());
+    for path in new_data {
+        let is_part = is_block_partition(path);
+        if has_config && is_part {
+            bail!(
+                "{} is a partition node; --config-placement {} requires whole disks on data members",
+                path.display(),
+                lp.meta.config_placement
+            );
+        }
+        let zero_touch = (adopt && !has_config) || (!has_config && is_part);
+        let lt = if zero_touch {
+            LockedAddTarget::ZeroTouch(preflight_and_lock::<ReadOnly>(
+                path,
+                TargetRole::DataAdd,
+                pf_opts,
+            )?)
+        } else {
+            LockedAddTarget::GptFormat(preflight_and_lock::<ReadWrite>(
+                path,
+                TargetRole::DataAdd,
+                pf_opts,
+            )?)
+        };
+        locked_targets.push(lt);
+    }
+
+    let max_logical_bs = locked_targets
+        .iter()
+        .map(LockedAddTarget::logical_bs)
+        .max()
+        .unwrap_or(512);
     let io_align = u64::from(lp.meta.io_align);
     ensure!(
         max_logical_bs <= io_align,
@@ -462,38 +505,30 @@ pub fn add_data_disks_with_options(
     )
     .map_err(|e| anyhow::anyhow!("invalid geometry after add: {e}"))?;
 
-    let (has_config, reserve_tail) =
-        placement_tail_policy(lp.meta.config_placement, MemberRole::Data);
     let mut planned: Vec<PlannedAddDisk> = Vec::with_capacity(new_data.len());
-    for path in new_data {
-        let is_part = is_block_partition(path);
-        if has_config && is_part {
-            bail!(
-                "{} is a partition node; --config-placement {} requires whole disks on data members",
-                path.display(),
-                lp.meta.config_placement
-            );
-        }
-        let zero_touch = (adopt && !has_config) || (!has_config && is_part);
-        let item = if zero_touch {
-            let lock = open_exclusive_backing(path, AccessMode::ReadOnly)?;
-            let probed = probe_zero_touch_member(path, &lock)?;
-            PlannedAddDisk::ZeroTouch {
-                _lock: lock,
-                probed,
+    for (path, lt) in new_data.iter().zip(locked_targets) {
+        let item = match lt {
+            LockedAddTarget::ZeroTouch(target) => {
+                let lock = target.into_backing();
+                let probed = probe_zero_touch_member(path, &lock)?;
+                PlannedAddDisk::ZeroTouch {
+                    _lock: lock,
+                    probed,
+                }
             }
-        } else {
-            let lock = open_exclusive_backing(path, AccessMode::ReadWrite)?;
-            let plan = plan_gpt_member(
-                path,
-                &lock,
-                MemberRole::Data,
-                adopt,
-                has_config,
-                reserve_tail,
-                &lp.meta.array_name,
-            )?;
-            PlannedAddDisk::GptFormat { lock, plan }
+            LockedAddTarget::GptFormat(target) => {
+                let lock = target.into_backing();
+                let plan = plan_gpt_member(
+                    path,
+                    &lock,
+                    MemberRole::Data,
+                    adopt,
+                    has_config,
+                    reserve_tail,
+                    &lp.meta.array_name,
+                )?;
+                PlannedAddDisk::GptFormat { lock, plan }
+            }
         };
         planned.push(item);
     }
@@ -508,7 +543,7 @@ pub fn add_data_disks_with_options(
     let mut new_members = Vec::with_capacity(new_data.len());
     let mut added = Vec::with_capacity(new_data.len());
     let mut extra_mirror_disks: Vec<(Guid, PartUuid, FileDev)> = Vec::new();
-    let mut held_locks: Vec<ExclusiveBacking> = Vec::new();
+    let mut held_locks: Vec<AnyExclusiveBacking> = Vec::new();
     let mut wrote_block_gpt = false;
 
     for (idx, (path, item)) in new_data.iter().zip(planned).enumerate() {
@@ -535,7 +570,7 @@ pub fn add_data_disks_with_options(
                     fmt.usable_bytes,
                     meta_part_uuid,
                 ));
-                held_locks.push(lock);
+                held_locks.push(lock.into());
             }
             PlannedAddDisk::ZeroTouch { _lock, probed } => {
                 let part_uuid = probed.part_uuid;
@@ -548,7 +583,7 @@ pub fn add_data_disks_with_options(
                     probed.usable_bytes,
                     None,
                 ));
-                held_locks.push(_lock);
+                held_locks.push(_lock.into());
             }
         }
     }
@@ -893,7 +928,7 @@ pub fn import_pool(
         let fdev = if let Some(d) = locked_devs.get(&rep.key) {
             d.clone()
         } else {
-            let d = open_exclusive_backing(&rep.path, AccessMode::ReadWrite)
+            let d = open_exclusive_backing::<ReadWrite>(&rep.path)
                 .with_context(|| format!("lock/open {}", rep.path.display()))?
                 .into_file_dev()?;
             locked_devs.insert(rep.key, d.clone());
@@ -910,7 +945,7 @@ pub fn import_pool(
 
     for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         create_or_ensure_config_img(cfg_path)?;
-        let hdev = open_exclusive_backing(cfg_path, AccessMode::ReadWrite)
+        let hdev = open_exclusive_backing::<ReadWrite>(cfg_path)
             .with_context(|| format!("lock host config {}", cfg_path.display()))?
             .into_file_dev()?;
         replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
@@ -987,7 +1022,7 @@ pub fn import_pool(
                     m.parity_epoch(),
                 );
                 ensure_external_intent_file(&ipath, iparams.device_len_required())?;
-                let idev = open_exclusive_backing(&ipath, AccessMode::ReadWrite)
+                let idev = open_exclusive_backing::<ReadWrite>(&ipath)
                     .with_context(|| format!("open imported intent file {}", ipath.display()))?
                     .into_file_dev()?;
                 let log = smol::block_on(IntentLog::create(idev, iparams))
@@ -1056,7 +1091,7 @@ pub fn rebind_disks_with_devices(
 
     let mut seen_guids = BTreeSet::new();
     let mut updates: Vec<(PartUuid, PartUuid, String, PathBuf)> = Vec::with_capacity(maps.len());
-    let mut locks: Vec<ExclusiveBacking> = Vec::with_capacity(maps.len());
+    let mut locks: Vec<ExclusiveBacking<ReadOnly>> = Vec::with_capacity(maps.len());
 
     for (spec, new_path) in maps {
         let member = lp
@@ -1081,14 +1116,14 @@ pub fn rebind_disks_with_devices(
             adopt: !force,
             force,
         };
-        preflight_check_target(new_path, TargetRole::DataAdd, pf_opts).with_context(|| {
-            format!(
-                "pre-flight check failed for rebind target {}",
-                new_path.display()
-            )
-        })?;
-
-        let ro_lock = open_exclusive_backing(new_path, AccessMode::ReadOnly)?;
+        let target = preflight_and_lock::<ReadOnly>(new_path, TargetRole::DataAdd, pf_opts)
+            .with_context(|| {
+                format!(
+                    "pre-flight check failed for rebind target {}",
+                    new_path.display()
+                )
+            })?;
+        let ro_lock = target.into_backing();
         let probed = probe_zero_touch_member(new_path, &ro_lock)?;
         locks.push(ro_lock);
 
@@ -1249,12 +1284,12 @@ pub fn wipe_devices_for_pool(
     );
     dedup_canonical_devices(devices)?;
 
-    let probe_locks: Vec<ExclusiveBacking> = devices
+    let probe_locks: Vec<ExclusiveBacking<ReadWrite>> = devices
         .iter()
-        .map(|d| open_exclusive_backing(d, AccessMode::ReadWrite))
+        .map(|d| open_exclusive_backing::<ReadWrite>(d))
         .collect::<Result<Vec<_>>>()?;
-    for d in devices {
-        check_mounts_and_holders(d)
+    for (d, backing) in devices.iter().zip(probe_locks.iter()) {
+        check_mounts_and_holders_for_backing(d, backing)
             .with_context(|| format!("mount/holder check on {}", d.display()))?;
     }
 

@@ -29,29 +29,28 @@
 //! never import GPT internals directly.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::{AlignedBuf, BLOCK_ALIGN, BlockDev, DevError};
-use ferraid_core::config_store::read_best;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
-use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, SealedPage};
-use ferraid_core::intent::{IntentError, IntentHeaderPage, IntentLog, IntentParams};
+use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, PartUuid};
 
 use crate::disk::device::{
-    AccessMode, ExclusiveBacking, is_block_partition, lookup_kernel_partition_table_by_path,
+    AccessKind, ExclusiveBacking, ReadWrite, lookup_kernel_partition_table_by_path,
     open_exclusive_backing, open_inspect_backing,
 };
-use crate::disk::fs_atomic::{ensure_dir_mode_with_group, mon_group_gid};
+use crate::disk::fs_atomic::{RegularFileSize, ensure_sized_regular_file, mon_group_gid};
 use crate::disk::gpt::{
     self, DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES,
     FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid,
     plan_append_meta_partition, plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs,
     write_gpt_layout,
 };
+use crate::disk::preflight::{VerifiedTarget, has_ferraid_sealed_header};
 
 /// Tail reservation policy (`(has_config, reserve_tail_bytes)`) for a fresh
 /// disk of `role` under `placement`.
@@ -106,72 +105,23 @@ pub async fn format_parity_intent<D: BlockDev>(
 /// at least `min_len` bytes long (without truncating an already-large-enough
 /// existing file), creating ancestor directories with mode `0750`.
 pub fn ensure_external_intent_file(path: &Path, min_len: u64) -> Result<()> {
-    use std::io;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    use crate::disk::fs_atomic::fsync_dir;
-
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        ensure_dir_mode_with_group(parent, 0o750, mon_group_gid())
-            .with_context(|| format!("create intent dir {}", parent.display()))?;
-    }
-    let (f, created) = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(path)
-    {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(path)
-                .with_context(|| {
-                    format!("open existing external intent file {}", path.display())
-                })?;
-            (f, false)
-        }
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("create external intent file {}", path.display()));
-        }
-    };
-    let meta = f
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "external intent path {} is not a regular file",
-            path.display()
-        );
-    }
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 external intent file {}", path.display()))?;
-    let cur_len = meta.len();
-    if cur_len < min_len || created {
-        if cur_len < min_len {
-            f.set_len(min_len)
-                .with_context(|| format!("size external intent file {}", path.display()))?;
-        }
-        f.sync_all()
-            .with_context(|| format!("sync external intent file {}", path.display()))?;
-        if let Some(parent) = parent {
-            fsync_dir(parent)?;
-        }
-    }
-    Ok(())
+    ensure_sized_regular_file(
+        path,
+        RegularFileSize::AtLeast(min_len),
+        0o600,
+        0o750,
+        mon_group_gid(),
+        None,
+        false,
+    )
+    .with_context(|| format!("ensure external intent file {}", path.display()))
 }
 
 /// Create/size a parity member's host intent file at `path` and durably
 /// format + mark all regions dirty.
 pub fn format_host_intent_file(path: &Path, iparams: &IntentParams) -> Result<()> {
     ensure_external_intent_file(path, iparams.device_len_required())?;
-    let idev = open_exclusive_backing(path, AccessMode::ReadWrite)
+    let idev = open_exclusive_backing::<ReadWrite>(path)
         .with_context(|| format!("open host intent file {}", path.display()))?
         .into_file_dev()?;
     smol::block_on(format_parity_intent(idev, iparams))
@@ -297,7 +247,10 @@ pub struct ZeroTouchMember {
 /// [`ZeroTouchMember`] geometry and GPT `part_uuid`.
 ///
 /// Raw unpartitioned disks/files and legacy MBR disks are rejected cleanly.
-pub fn probe_zero_touch_member(path: &Path, backing: &ExclusiveBacking) -> Result<ZeroTouchMember> {
+pub fn probe_zero_touch_member<M: AccessKind>(
+    path: &Path,
+    backing: &ExclusiveBacking<M>,
+) -> Result<ZeroTouchMember> {
     probe_zero_touch_member_inner(
         path,
         backing.as_file(),
@@ -427,9 +380,9 @@ fn member_payload_label(role: MemberRole, pool_name: &str) -> String {
 ///   available GPT slack `>= 8 KiB`; when `has_config == false`, leaves the
 ///   partition table completely untouched (supports both whole GPT disks/images
 ///   and kernel partition nodes).
-pub fn plan_gpt_member(
+pub fn plan_gpt_member<M: AccessKind>(
     path: &Path,
-    backing: &ExclusiveBacking,
+    backing: &ExclusiveBacking<M>,
     role: MemberRole,
     adopt: bool,
     has_config: bool,
@@ -622,9 +575,11 @@ pub fn plan_gpt_member(
 /// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) if
 /// modified, and open/slice the metadata partition when `has_config == true`
 /// (`Phase B`). Locates both partitions strictly by their planned GUIDs.
+///
+/// Compile-time gated on `&ExclusiveBacking<ReadWrite>`.
 pub fn commit_gpt_member(
     path: &Path,
-    backing: &ExclusiveBacking,
+    backing: &ExclusiveBacking<ReadWrite>,
     plan: &PlannedGptMember,
 ) -> Result<FormattedMember> {
     if !plan.wrote_gpt {
@@ -824,27 +779,6 @@ pub fn find_member_gpt_layout(path: &Path) -> Result<Option<MemberGptLayout>> {
     Ok(extract_member_gpt_layout(&table, path, None))
 }
 
-fn has_ferraid_sealed_header(file: &File, base: u64, len: u64) -> bool {
-    let slots = if len >= CONFIG_MIN_BYTES {
-        2u64
-    } else if len >= PAGE_SIZE as u64 {
-        1u64
-    } else {
-        0u64
-    };
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    for slot in 0..slots {
-        let off = base + slot * PAGE_SIZE as u64;
-        if file.read_exact_at(buf.as_mut_slice(), off).is_ok()
-            && (buf[..8] == FORMAT_MAGIC && buf[8..12] == FORMAT_VERSION.to_le_bytes()
-                || SealedPage::open::<IntentHeaderPage>(buf.as_slice()).is_some())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 async fn zero_ab_header_pages<D: BlockDev>(
     dev: &D,
     zero_page: &AlignedBuf,
@@ -859,11 +793,11 @@ async fn zero_ab_header_pages<D: BlockDev>(
 }
 
 /// Zero all Ferraid v2 `ConfigPage` and `IntentHeaderPage` A/B pairs on an
-/// already-locked [`ExclusiveBacking`] (supporting BOTH a direct Partition 2 /
-/// intent partition node AND a whole disk / `.img` whose GPT contains
-/// `FERRAID_META_TYPE_GUID` / `FERRAID_INTENT_TYPE_GUID` partitions). Returns
-/// `Ok(true)` if at least one metadata container was wiped.
-pub fn wipe_member_disk_locked(backing: &ExclusiveBacking) -> Result<bool> {
+/// already-locked [`ExclusiveBacking<ReadWrite>`] (supporting BOTH a direct
+/// Partition 2 / intent partition node AND a whole disk / `.img` whose GPT
+/// contains `FERRAID_META_TYPE_GUID` / `FERRAID_INTENT_TYPE_GUID` partitions).
+/// Returns `Ok(true)` if at least one metadata container was wiped.
+pub fn wipe_member_disk_locked(backing: &ExclusiveBacking<ReadWrite>) -> Result<bool> {
     let file = backing.as_file();
     let len = backing.len_bytes();
     let lbs = u64::from(backing.logical_bs());
@@ -877,10 +811,7 @@ pub fn wipe_member_disk_locked(backing: &ExclusiveBacking) -> Result<bool> {
     let zero_page = AlignedBuf::new(PAGE_SIZE);
 
     // 1. Direct ConfigPage / IntentHeaderPage container on `backing`.
-    let direct_is_cfg = fdev.len_bytes() >= CONFIG_MIN_BYTES
-        && smol::block_on(read_best(&fdev, None)).is_ok_and(|o| o.is_some());
-    let direct_is_sealed = direct_is_cfg || has_ferraid_sealed_header(file, 0, len);
-    if direct_is_sealed {
+    if has_ferraid_sealed_header(file, lbs, &fdev, 0, len) {
         smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
             .map_err(|e| anyhow::anyhow!("zero metadata on {key}: {e}"))?;
         wiped = true;
@@ -895,15 +826,12 @@ pub fn wipe_member_disk_locked(backing: &ExclusiveBacking) -> Result<bool> {
             let p_len = part.len_bytes(gpt.logical_bs);
             if p_start.saturating_add(p_len) <= len
                 && let Ok(slice) = fdev.slice(p_start, p_len)
+                && has_ferraid_sealed_header(file, lbs, &fdev, p_start, p_len)
             {
-                let has_cfg = p_len >= CONFIG_MIN_BYTES
-                    && smol::block_on(read_best(&slice, None)).is_ok_and(|o| o.is_some());
-                if has_cfg || has_ferraid_sealed_header(file, p_start, p_len) {
-                    smol::block_on(zero_ab_header_pages(&slice, &zero_page)).map_err(|e| {
-                        anyhow::anyhow!("zero GPT part {} metadata on {key}: {e}", part.part_num)
-                    })?;
-                    wiped = true;
-                }
+                smol::block_on(zero_ab_header_pages(&slice, &zero_page)).map_err(|e| {
+                    anyhow::anyhow!("zero GPT part {} metadata on {key}: {e}", part.part_num)
+                })?;
+                wiped = true;
             }
         }
     }
@@ -912,21 +840,19 @@ pub fn wipe_member_disk_locked(backing: &ExclusiveBacking) -> Result<bool> {
 }
 
 /// Zero all Ferraid v2 `ConfigPage` and `IntentHeaderPage` A/B pairs at `path`.
-/// Acquires an exclusive lock via [`open_exclusive_backing`] and delegates to
-/// [`wipe_member_disk_locked`].
+/// Acquires an exclusive read-write lock via [`open_exclusive_backing`] and
+/// delegates to [`wipe_member_disk_locked`].
 pub fn wipe_member_disk(path: &Path) -> Result<bool> {
-    let backing = open_exclusive_backing(path, AccessMode::ReadWrite)?;
+    let backing = open_exclusive_backing::<ReadWrite>(path)?;
     wipe_member_disk_locked(&backing)
 }
 
-/// Request parameters for single-pass offloaded live spare preparation
-/// ([`prepare_spare_disk`]).
+/// Specification parameters for single-pass offloaded live spare preparation
+/// ([`prepare_spare_disk`]). Geometry and backing file descriptor come strictly
+/// from the caller's held [`VerifiedTarget<ReadWrite>`].
 #[derive(Debug, Clone)]
-pub struct SparePrepRequest {
+pub struct SparePrepSpec {
     pub role: MemberRole,
-    pub spare_path: PathBuf,
-    pub dev_len: u64,
-    pub logical_bs: u64,
     pub required_len: u64,
     pub has_config: bool,
     pub reserve_tail_bytes: u64,
@@ -961,7 +887,7 @@ pub enum PreparedSpareLayout {
         part_uuid: PartUuid,
         meta_part_uuid: Option<PartUuid>,
         payload_len: u64,
-        separate_meta: Option<(PathBuf, ExclusiveBacking)>,
+        separate_meta: Option<(PathBuf, ExclusiveBacking<ReadWrite>)>,
     },
 }
 
@@ -1008,61 +934,58 @@ fn reusable_member_gpt(
 }
 
 /// Validate AND prepare a replacement / self-reattached / resumed spare disk
-/// in a single blocking pass (called via `smol::unblock`).
+/// in a single blocking pass (called via `smol::unblock`), operating strictly
+/// on the caller's held [`VerifiedTarget<ReadWrite>`] file descriptor (zero
+/// `&Path` reopens of the spare target).
 pub fn prepare_spare_disk(
-    req: &SparePrepRequest,
+    target: &VerifiedTarget<ReadWrite>,
+    spec: &SparePrepSpec,
 ) -> std::result::Result<PreparedSpareLayout, String> {
-    let is_part = is_block_partition(&req.spare_path);
+    let backing = target.backing();
+    let spare_path = target.path();
+    let is_part = backing.is_partition();
+    let is_block = backing.is_block();
+    let dev_len = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs()).max(512);
+    let file = backing.as_file();
 
     // Case A: kernel partition node (self-reattach with sibling metadata node, or no-config partition).
-    // Note: the caller (ReplaceJob) already holds the ExclusiveBacking (O_EXCL + flock)
-    // on `req.spare_path`, so we inspect read-only locklessly here.
     if is_part {
-        let insp = open_inspect_backing(&req.spare_path)
-            .map_err(|e| format!("open spare {}: {e:#}", req.spare_path.display()))?;
-        let probed = probe_zero_touch_member_inner(
-            &req.spare_path,
-            insp.as_file(),
-            insp.len_bytes(),
-            u64::from(insp.logical_bs()),
-            insp.is_block(),
-            insp.is_partition(),
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        if req.resuming
-            && let Some(expected_pu) = req.expected_payload_uuid
+        let probed = probe_zero_touch_member(spare_path, backing).map_err(|e| format!("{e:#}"))?;
+        if spec.resuming
+            && let Some(expected_pu) = spec.expected_payload_uuid
             && probed.part_uuid != expected_pu
         {
             return Err(format!(
                 "resumed partition {} carries part_uuid {} != expected {expected_pu}",
-                req.spare_path.display(),
+                spare_path.display(),
                 probed.part_uuid
             ));
         }
-        if probed.usable_bytes < req.required_len {
+        if probed.usable_bytes < spec.required_len {
             return Err(format!(
                 "partition {} too small: {} < {}",
-                req.spare_path.display(),
+                spare_path.display(),
                 probed.usable_bytes,
-                req.required_len
+                spec.required_len
             ));
         }
 
-        if req.has_config {
-            if !req.self_replace {
+        if spec.has_config {
+            if !spec.self_replace {
                 return Err(format!(
                     "replacement device {} is a partition node; this pool requires a whole disk \
                      to format payload + metadata partitions",
-                    req.spare_path.display()
+                    spare_path.display()
                 ));
             }
-            let Some(ref meta_path) = req.separate_meta_path else {
+            let Some(ref meta_path) = spec.separate_meta_path else {
                 return Err(format!(
                     "reattach payload partition {} missing separate metadata partition path",
-                    req.spare_path.display()
+                    spare_path.display()
                 ));
             };
-            let meta_backing = open_exclusive_backing(meta_path, AccessMode::ReadWrite)
+            let meta_backing = open_exclusive_backing::<ReadWrite>(meta_path)
                 .map_err(|e| format!("open metadata partition {}: {e:#}", meta_path.display()))?;
             let meta_len = meta_backing.len_bytes();
             if meta_len < CONFIG_MIN_BYTES {
@@ -1073,7 +996,7 @@ pub fn prepare_spare_disk(
             }
             return Ok(PreparedSpareLayout::PartitionNode {
                 part_uuid: probed.part_uuid,
-                meta_part_uuid: req.expected_meta_uuid,
+                meta_part_uuid: spec.expected_meta_uuid,
                 payload_len: probed.usable_bytes,
                 separate_meta: Some((meta_path.clone(), meta_backing)),
             });
@@ -1087,36 +1010,17 @@ pub fn prepare_spare_disk(
         });
     }
 
-    // Case B: whole disk or `.img` file.
-    // The caller (ReplaceJob) already holds ExclusiveBacking (O_EXCL + flock)
-    // on `req.spare_path`; open a secondary O_DIRECT descriptor (without
-    // re-taking O_EXCL/flock) solely to run GPT read/write off-loop.
-    let is_block = std::fs::metadata(&req.spare_path)
-        .map(|m| {
-            use std::os::unix::fs::FileTypeExt;
-            m.file_type().is_block_device()
-        })
-        .unwrap_or(false);
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | if is_block { libc::O_DIRECT } else { 0 })
-            .open(&req.spare_path)
-            .map_err(|e| format!("open spare {}: {e}", req.spare_path.display()))?
-    };
-
-    if req.self_replace || req.resuming {
-        if let Some(expected_pu) = req.expected_payload_uuid
-            && let Some(table) = try_read_gpt_any_lbs(&file, req.dev_len, req.logical_bs, is_block)
+    // Case B: whole disk or `.img` file — operate strictly on the held locked fd.
+    if spec.self_replace || spec.resuming {
+        if let Some(expected_pu) = spec.expected_payload_uuid
+            && let Some(table) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block)
             && let Some((payload, meta_opt)) = reusable_member_gpt(
                 &table,
-                req.role,
-                req.required_len,
-                req.has_config,
+                spec.role,
+                spec.required_len,
+                spec.has_config,
                 expected_pu,
-                req.expected_meta_uuid,
+                spec.expected_meta_uuid,
             )
         {
             let tl = table.logical_bs;
@@ -1140,40 +1044,39 @@ pub fn prepare_spare_disk(
         }
         // Resuming an interrupted rebuild MUST NEVER silently reformat the
         // spare (doing so would destroy granules 0..start_granule).
-        if req.resuming {
+        if spec.resuming {
             return Err(format!(
                 "resumed spare {} does not carry expected GPT payload partition {:?} \
                  (or required metadata partition); refusing to reformat mid-rebuild",
-                req.spare_path.display(),
-                req.expected_payload_uuid
+                spare_path.display(),
+                spec.expected_payload_uuid
             ));
         }
     }
 
-    let payload_label = member_payload_label(req.role, &req.array_name);
+    let payload_label = member_payload_label(spec.role, &spec.array_name);
     let planned = plan_member_gpt(
-        req.dev_len,
-        req.logical_bs,
-        req.role,
+        dev_len,
+        logical_bs,
+        spec.role,
         &payload_label,
-        &req.array_name,
-        req.has_config,
-        req.reserve_tail_bytes,
+        &spec.array_name,
+        spec.has_config,
+        spec.reserve_tail_bytes,
     )
     .map_err(|e| {
         format!(
-            "replacement GPT disk {} too small ({} bytes) for payload ({} bytes): {e:#}",
-            req.spare_path.display(),
-            req.dev_len,
-            req.required_len
+            "replacement GPT disk {} too small ({dev_len} bytes) for payload ({} bytes): {e:#}",
+            spare_path.display(),
+            spec.required_len
         )
     })?;
-    let planned_payload_len = planned.payload.len_bytes(req.logical_bs);
-    if planned_payload_len < req.required_len {
+    let planned_payload_len = planned.payload.len_bytes(logical_bs);
+    if planned_payload_len < spec.required_len {
         return Err(format!(
             "spare {} too small: GPT payload partition is {planned_payload_len} bytes, {} required",
-            req.spare_path.display(),
-            req.required_len
+            spare_path.display(),
+            spec.required_len
         ));
     }
     let planned_payload_uuid = planned
@@ -1190,13 +1093,10 @@ pub fn prepare_spare_disk(
 
     let disk_guid = generate_gpt_uuid().map_err(|e| format!("{e:#}"))?;
     let specs = planned.partitions();
-    let table = write_gpt_layout(&file, req.dev_len, req.logical_bs, disk_guid, &specs)
+    let table = write_gpt_layout(file, dev_len, logical_bs, disk_guid, &specs)
         .map_err(|e| format!("write GPT: {e:#}"))?;
-    if let Err(e) = reread_partition_table(&file) {
-        log::debug!(
-            "BLKRRPART on spare {} skipped: {e:#}",
-            req.spare_path.display()
-        );
+    if let Err(e) = reread_partition_table(file) {
+        log::debug!("BLKRRPART on spare {} skipped: {e:#}", spare_path.display());
     }
 
     let tl = table.logical_bs;
@@ -1244,14 +1144,16 @@ fn read_urandom(buf: &mut [u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::preflight::{PreflightOpts, TargetRole, preflight_and_lock};
     use crate::test_support::temp_disk;
-    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best};
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, MemberMeta, MemberState, PartUuid,
         PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
+    use std::os::unix::fs::FileExt;
 
     const REGION: u64 = 16384;
 
@@ -1349,7 +1251,7 @@ mod tests {
         let disk = temp_disk(disk_len);
         let array_guid = generate_guid().unwrap();
 
-        let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+        let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
         let plan = plan_gpt_member(
             disk.path(),
             &lock,
@@ -1464,7 +1366,7 @@ mod tests {
                 &specs,
             )
             .unwrap();
-            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
             let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
             assert_eq!(
                 probed.part_uuid.as_guid(),
@@ -1515,7 +1417,7 @@ mod tests {
                 &specs,
             )
             .unwrap();
-            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
             let err = probe_zero_touch_member(disk.path(), &lock).unwrap_err();
             let msg = format!("{err:#}");
             assert!(
@@ -1557,7 +1459,7 @@ mod tests {
                 &specs,
             )
             .unwrap();
-            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
             let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
             assert_eq!(
                 probed.part_uuid.as_guid(),
@@ -1597,7 +1499,7 @@ mod tests {
                 &specs,
             )
             .unwrap();
-            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
             let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
             assert_eq!(
                 probed.part_uuid.as_guid(),
@@ -1655,7 +1557,7 @@ mod tests {
             let orig_disk_guid = generate_gpt_uuid().unwrap();
             write_gpt_layout(disk.as_file(), dev_len, lbs, orig_disk_guid, &specs).unwrap();
 
-            let lock = open_exclusive_backing(disk.path(), AccessMode::ReadWrite).unwrap();
+            let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
             let plan = plan_gpt_member(
                 disk.path(),
                 &lock,
@@ -1795,11 +1697,8 @@ mod tests {
             .read_exact_at(&mut gpt_head_before, 0)
             .unwrap();
 
-        let req = SparePrepRequest {
+        let spec = SparePrepSpec {
             role: MemberRole::Data,
-            spare_path: disk.path().to_path_buf(),
-            dev_len,
-            logical_bs: lbs,
             required_len: payload_len,
             has_config: true,
             reserve_tail_bytes: DEFAULT_META_PARTITION_BYTES,
@@ -1810,8 +1709,13 @@ mod tests {
             array_name: "resumepool".into(),
             separate_meta_path: None,
         };
+        let target = VerifiedTarget::for_existing_member(
+            disk.path().to_path_buf(),
+            open_exclusive_backing::<ReadWrite>(disk.path()).unwrap(),
+        )
+        .unwrap();
 
-        let layout = prepare_spare_disk(&req).expect("resume in slot 3 must succeed");
+        let layout = prepare_spare_disk(&target, &spec).expect("resume in slot 3 must succeed");
         match layout {
             PreparedSpareLayout::WholeDisk {
                 reused_existing,
@@ -1848,11 +1752,11 @@ mod tests {
         );
 
         // Resuming with a non-matching expected_payload_uuid MUST fail without reformatting!
-        let bad_req = SparePrepRequest {
+        let bad_spec = SparePrepSpec {
             expected_payload_uuid: Some(PartUuid::from_bytes([0x99; 16]).unwrap()),
-            ..req
+            ..spec
         };
-        let err = prepare_spare_disk(&bad_req)
+        let err = prepare_spare_disk(&target, &bad_spec)
             .err()
             .expect("mismatched resume UUID must fail");
         assert!(
@@ -1865,6 +1769,131 @@ mod tests {
         assert_eq!(
             gpt_head_after, gpt_head_before,
             "failed resume must not mutate GPT"
+        );
+    }
+
+    #[test]
+    fn single_exclusive_rw_token_flows_from_preflight_through_plan_and_commit() {
+        let disk = temp_disk(16 << 20);
+        let target = preflight_and_lock::<ReadWrite>(
+            disk.path(),
+            TargetRole::DataAdd,
+            PreflightOpts::default(),
+        )
+        .unwrap();
+
+        // Exclusive lock stays continuously held from preflight through plan + commit.
+        assert!(
+            open_exclusive_backing::<ReadWrite>(disk.path()).is_err(),
+            "lock must stay held immediately after preflight_and_lock"
+        );
+
+        let plan = plan_gpt_member(
+            target.path(),
+            target.backing(),
+            MemberRole::Data,
+            false,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
+            "singleopen",
+        )
+        .unwrap();
+        assert!(
+            open_exclusive_backing::<ReadWrite>(disk.path()).is_err(),
+            "lock must stay held across plan_gpt_member"
+        );
+
+        let fmt = commit_gpt_member(target.path(), target.backing(), &plan).unwrap();
+        assert!(
+            open_exclusive_backing::<ReadWrite>(disk.path()).is_err(),
+            "lock must stay held across commit_gpt_member"
+        );
+        assert_eq!(fmt.part_uuid, plan.payload_part_uuid);
+        assert!(fmt.meta_part_uuid.is_some());
+
+        // Verify the GPT was written directly to the held descriptor.
+        let tbl = try_read_gpt_any_lbs(
+            target.backing().as_file(),
+            target.backing().len_bytes(),
+            u64::from(target.backing().logical_bs()),
+            target.backing().is_block(),
+        )
+        .expect("committed GPT readable through held fd");
+        assert!(tbl.find_by_part_uuid(fmt.part_uuid).is_some());
+
+        drop(fmt);
+        drop(target);
+        // Once dropped, lock is released.
+        assert!(open_exclusive_backing::<ReadWrite>(disk.path()).is_ok());
+    }
+
+    #[test]
+    fn prepare_spare_disk_formats_strictly_through_held_fd_immune_to_path_swap() {
+        use crate::test_support::tempdir;
+
+        let dir = tempdir();
+        let spare_path = dir.path().join("spare.img");
+        let decoy_path = dir.path().join("decoy.img");
+        let dev_len = 16u64 << 20;
+
+        {
+            let f = std::fs::File::create(&spare_path).unwrap();
+            f.set_len(dev_len).unwrap();
+            let d = std::fs::File::create(&decoy_path).unwrap();
+            d.set_len(dev_len).unwrap();
+        }
+
+        // Single-open preflight locks the original `spare.img` inode.
+        let target = preflight_and_lock::<ReadWrite>(
+            &spare_path,
+            TargetRole::DataReplace,
+            PreflightOpts::default(),
+        )
+        .unwrap();
+
+        // Simulate a TOCTOU path swap: replace `spare.img` with `decoy.img` on disk!
+        std::fs::rename(&decoy_path, &spare_path).unwrap();
+
+        let spec = SparePrepSpec {
+            role: MemberRole::Data,
+            required_len: 8 << 20,
+            has_config: true,
+            reserve_tail_bytes: DEFAULT_META_PARTITION_BYTES,
+            self_replace: false,
+            resuming: false,
+            expected_payload_uuid: None,
+            expected_meta_uuid: None,
+            array_name: "p05pool".into(),
+            separate_meta_path: None,
+        };
+        let layout = prepare_spare_disk(&target, &spec).expect("prepare_spare_disk must succeed");
+        let payload_pu = match layout {
+            PreparedSpareLayout::WholeDisk {
+                reused_existing,
+                part_uuid,
+                ..
+            } => {
+                assert!(!reused_existing);
+                part_uuid
+            }
+            PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+        };
+
+        // The held fd received the formatted GPT...
+        let held_gpt = try_read_gpt_any_lbs(
+            target.backing().as_file(),
+            target.backing().len_bytes(),
+            u64::from(target.backing().logical_bs()),
+            target.backing().is_block(),
+        )
+        .expect("held fd must carry freshly written GPT");
+        assert!(held_gpt.find_by_part_uuid(payload_pu).is_some());
+
+        // ...while the swapped-in decoy file at `spare_path` stayed completely untouched!
+        let decoy_gpt = read_member_gpt_table(&spare_path).unwrap();
+        assert!(
+            decoy_gpt.is_none(),
+            "prepare_spare_disk must NEVER open or write to the swapped path"
         );
     }
 }

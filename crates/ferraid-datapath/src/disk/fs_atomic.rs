@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -29,6 +29,18 @@ pub fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
 /// `group_gid` when `Some`. Failures to `chgrp` (e.g. in unprivileged tests)
 /// are ignored with a debug log.
 pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>) -> Result<()> {
+    ensure_dir_mode_with_group_fallback(path, mode, mode, group_gid)
+}
+
+/// Like [`ensure_dir_mode_with_group`], applying `group_mode` when `chgrp` to
+/// `group_gid` succeeds and `fallback_mode` otherwise (e.g. `0o750` when the
+/// monitoring group is applied vs `0o700` when absent or unprivileged).
+pub fn ensure_dir_mode_with_group_fallback(
+    path: &Path,
+    group_mode: u32,
+    fallback_mode: u32,
+    group_gid: Option<u32>,
+) -> Result<()> {
     let existed = path.exists();
     fs::create_dir_all(path).with_context(|| format!("create dir {}", path.display()))?;
     let dir_file = OpenOptions::new()
@@ -36,14 +48,21 @@ pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("open dir {}", path.display()))?;
-    if let Some(gid) = group_gid
-        && let Err(e) = fchown(&dir_file, None, Some(gid))
-    {
-        log::debug!(
-            "best-effort chgrp {} to gid {gid} failed: {e}",
-            path.display()
-        );
-    }
+    let gid_applied = group_gid.is_some_and(|gid| match fchown(&dir_file, None, Some(gid)) {
+        Ok(()) => true,
+        Err(e) => {
+            log::debug!(
+                "best-effort chgrp {} to gid {gid} failed: {e}",
+                path.display()
+            );
+            false
+        }
+    });
+    let mode = if gid_applied {
+        group_mode
+    } else {
+        fallback_mode
+    };
     dir_file
         .set_permissions(fs::Permissions::from_mode(mode))
         .with_context(|| format!("chmod {:04o} dir {}", mode, path.display()))?;
@@ -53,6 +72,98 @@ pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>
             && !parent.as_os_str().is_empty()
         {
             let _ = fsync_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+/// Required regular-file length policy for [`ensure_sized_regular_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegularFileSize {
+    /// Set file length to the exact byte count (e.g. 8 KiB `config.img`).
+    Exact(u64),
+    /// Grow file to at least `min_len` bytes without truncating larger files
+    /// (e.g. host `intent_*.img`).
+    AtLeast(u64),
+}
+
+/// Ensure a regular file at `path` exists (creating parent directories with
+/// `dir_mode` and optional `dir_group_gid`), apply optional `file_group_gid`
+/// and `file_mode` via open-fd `fchown`/`fchmod`, enforce `size`, and durably
+/// `sync_all` + `fsync_dir(parent)` whenever created or resized.
+///
+/// Opens newly created files with `O_CREAT | O_EXCL | O_CLOEXEC` (mode `0600`)
+/// and existing files with `O_CLOEXEC` (plus `O_NOFOLLOW` when `nofollow` is
+/// `true`).
+pub fn ensure_sized_regular_file(
+    path: &Path,
+    size: RegularFileSize,
+    file_mode: u32,
+    dir_mode: u32,
+    dir_group_gid: Option<u32>,
+    file_group_gid: Option<u32>,
+    nofollow: bool,
+) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        ensure_dir_mode_with_group(parent, dir_mode, dir_group_gid)
+            .with_context(|| format!("create parent dir {}", parent.display()))?;
+    }
+
+    let (file, created) = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let existing_flags = libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(existing_flags)
+                .open(path)
+                .with_context(|| format!("open existing {}", path.display()))?;
+            (f, false)
+        }
+        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    };
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("path {} is not a regular file", path.display());
+    }
+    if let Some(gid) = file_group_gid
+        && let Err(e) = fchown(&file, None, Some(gid))
+    {
+        log::debug!(
+            "best-effort chgrp {} to gid {gid} failed: {e}",
+            path.display()
+        );
+    }
+    file.set_permissions(fs::Permissions::from_mode(file_mode))
+        .with_context(|| format!("chmod {:04o} {}", file_mode, path.display()))?;
+
+    let cur_len = meta.len();
+    let target_len = match size {
+        RegularFileSize::Exact(len) if cur_len != len => Some(len),
+        RegularFileSize::AtLeast(min_len) if cur_len < min_len => Some(min_len),
+        _ => None,
+    };
+    if target_len.is_some() || created {
+        if let Some(len) = target_len {
+            file.set_len(len)
+                .with_context(|| format!("set_len({len}) on {}", path.display()))?;
+        }
+        file.sync_all()
+            .with_context(|| format!("sync {}", path.display()))?;
+        if let Some(parent) = parent {
+            fsync_dir(parent)?;
         }
     }
     Ok(())

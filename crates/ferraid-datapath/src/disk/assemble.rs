@@ -1,9 +1,9 @@
 //! Unified pool assembly for daemon boot ([`assemble_for_daemon`]) and offline
 //! administration ([`open_offline_pool`]).
 //!
-//! Uses a single non-generic `open_pool_locked` core over [`ExclusiveBacking`]
+//! Uses a single non-generic `open_pool_locked` core over [`AnyExclusiveBacking`]
 //! (never `O_EXCL` double-opening). Daemon assembly upgrades the held
-//! `ExclusiveBacking` tokens directly to `UringDev` via
+//! `AnyExclusiveBacking` tokens directly to `UringDev` via
 //! [`UringDev::from_exclusive`] and transforms the assembled
 //! [`ConfigMirror<FileDev>`] via [`ConfigMirror::try_map_devs`].
 //!
@@ -26,9 +26,9 @@ use ferraid_core::meta::{
 };
 
 use crate::disk::device::{
-    AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, ExclusiveBacking, device_key_for,
+    AccessMode, AnyExclusiveBacking, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for,
     is_block_partition, lookup_kernel_partition_table, lookup_kernel_partition_table_by_path,
-    open_exclusive_backing, open_inspect_backing, resolve_parent_dev_num,
+    open_exclusive_backing_any, open_inspect_backing, resolve_parent_dev_num,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, FERRAID_PARITY_TYPE_GUID,
@@ -220,7 +220,7 @@ struct SliceCoord {
 }
 
 struct BackingStore {
-    exclusive: BTreeMap<DeviceKey, ExclusiveBacking>,
+    exclusive: BTreeMap<DeviceKey, AnyExclusiveBacking>,
     inspect: BTreeMap<DeviceKey, FileDev>,
 }
 
@@ -240,6 +240,12 @@ impl BackingStore {
         exclusive: bool,
     ) -> Result<(FileDev, u64)> {
         if let Some(b) = self.exclusive.get(&key) {
+            if access == AccessMode::ReadWrite && b.access() == AccessMode::ReadOnly {
+                bail!(
+                    "device {} ({key}) was already opened exclusively read-only; cannot upgrade cached handle to read-write",
+                    path.display()
+                );
+            }
             return Ok((b.clone_file_dev()?, b.len_bytes()));
         }
         if let Some(f) = self.inspect.get(&key) {
@@ -252,7 +258,7 @@ impl BackingStore {
             return Ok((f.clone(), f.len_bytes()));
         }
         if exclusive {
-            let b = open_exclusive_backing(path, access)?;
+            let b = open_exclusive_backing_any(path, access)?;
             let len = b.len_bytes();
             let fdev = b.clone_file_dev()?;
             self.exclusive.insert(key, b);
@@ -1018,7 +1024,7 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         .store
         .exclusive
         .into_values()
-        .map(ExclusiveBacking::into_file_dev)
+        .map(AnyExclusiveBacking::into_file_dev)
         .collect::<Result<Vec<_>>>()?;
 
     Ok(OfflinePool {
@@ -1555,5 +1561,41 @@ mod tests {
         let p_off = off.disks.get(&p_pu).unwrap();
         assert!(p_off.dev.is_some());
         assert!(p_off.meta_dev.is_some());
+    }
+
+    #[test]
+    fn backing_store_refuses_upgrading_cached_ro_handle_to_rw() {
+        let tmp = tempdir();
+        let path = tmp.path().join("disk.img");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(16 * 1024).unwrap();
+        let md = f.metadata().unwrap();
+        drop(f);
+        let (key, _, _) = device_key_for(&md).unwrap();
+
+        let mut store = BackingStore::new();
+        // First open cached as ReadOnly.
+        let (_ro_dev, len) = store
+            .open_file_dev(key, &path, AccessMode::ReadOnly, true)
+            .unwrap();
+        assert_eq!(len, 16 * 1024);
+
+        // Second ReadOnly request reuses the cached handle cleanly.
+        assert!(
+            store
+                .open_file_dev(key, &path, AccessMode::ReadOnly, true)
+                .is_ok()
+        );
+
+        // Requesting ReadWrite for the same cached ReadOnly key MUST fail rather
+        // than returning a read-only fd.
+        let err = store
+            .open_file_dev(key, &path, AccessMode::ReadWrite, true)
+            .err()
+            .expect("cached Ro handle must not satisfy Rw request");
+        assert!(
+            format!("{err:#}").contains("read-only"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -31,8 +31,9 @@ use ferraid_core::intent::IntentHeaderPage;
 use ferraid_core::meta::{FsKind, FsSignature, Guid};
 
 use crate::disk::device::{
-    AccessMode, collect_related_block_devs_in, open_exclusive_backing, rdev_major_minor,
-    read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
+    AccessKind, DeviceKey, ExclusiveBacking, collect_related_block_devs_in, device_key_for,
+    open_exclusive_backing, rdev_major_minor, read_aligned_at, read_sysfs_holders_in,
+    resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
@@ -369,7 +370,7 @@ fn probe_mdadm(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<u64>
     Ok(None)
 }
 
-fn probe_sealed_config_or_intent(
+pub(crate) fn probe_sealed_config_or_intent(
     file: &File,
     logical_bs: u64,
     fdev: &FileDev,
@@ -408,6 +409,41 @@ fn probe_sealed_config_or_intent(
         }
     }
     None
+}
+
+/// Returns `true` if `[base, base + len)` carries either a valid Ferraid
+/// `ConfigPage`/`IntentHeaderPage` (via [`probe_sealed_config_or_intent`]) OR
+/// an unverified/damaged v2 Ferraid `FORMAT_MAGIC` + `FORMAT_VERSION` header
+/// in either A/B slot (so `wipe_member_disk_locked` also clears corrupt
+/// Ferraid headers).
+pub(crate) fn has_ferraid_sealed_header(
+    file: &File,
+    logical_bs: u64,
+    fdev: &FileDev,
+    base: u64,
+    len: u64,
+) -> bool {
+    if probe_sealed_config_or_intent(file, logical_bs, fdev, base, len).is_some() {
+        return true;
+    }
+    let slots = if len >= CONFIG_MIN_BYTES {
+        2u64
+    } else if len >= PAGE_SIZE as u64 {
+        1u64
+    } else {
+        0u64
+    };
+    let mut buf = AlignedBuf::new(PAGE_SIZE);
+    for slot in 0..slots {
+        let off = base + slot * PAGE_SIZE as u64;
+        if read_aligned_at(file, logical_bs, off, buf.as_mut_slice()).is_ok()
+            && buf[..8] == FORMAT_MAGIC
+            && buf[8..12] == FORMAT_VERSION.to_le_bytes()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strictly read-only signature probe across fixed small offsets.
@@ -512,27 +548,11 @@ pub fn probe_foreign_signatures(
 
 // ---- Canonical device deduplication & parent/child conflict checks -------
 
-/// Canonical kernel identity of a target device or test image file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CanonicalDevId {
-    Block { major: u32, minor: u32 },
-    File { dev: u64, ino: u64 },
-}
-
-impl fmt::Display for CanonicalDevId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CanonicalDevId::Block { major, minor } => write!(f, "block {major}:{minor}"),
-            CanonicalDevId::File { dev, ino } => write!(f, "file dev={dev} ino={ino}"),
-        }
-    }
-}
-
 /// Resolved identity and optional parent block device for one input path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalDeviceInfo {
     pub path: PathBuf,
-    pub id: CanonicalDevId,
+    pub id: DeviceKey,
     /// For a partition block device, its parent whole-disk `(major, minor)`.
     pub parent: Option<(u32, u32)>,
 }
@@ -541,7 +561,7 @@ pub struct CanonicalDeviceInfo {
 /// duplicate canonical device identity OR parent whole-disk paired with one of
 /// its child partitions.
 pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Result<()> {
-    let mut seen: BTreeMap<CanonicalDevId, &Path> = BTreeMap::new();
+    let mut seen: BTreeMap<DeviceKey, &Path> = BTreeMap::new();
     for dev in devices {
         if let Some(prev) = seen.insert(dev.id, dev.path.as_path()) {
             bail!(
@@ -555,10 +575,7 @@ pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Resu
 
     for dev in devices {
         if let Some((pmaj, pmin)) = dev.parent {
-            let parent_id = CanonicalDevId::Block {
-                major: pmaj,
-                minor: pmin,
-            };
+            let parent_id = DeviceKey::Block(pmaj, pmin);
             if let Some(parent_path) = seen.get(&parent_id) {
                 bail!(
                     "conflicting whole-disk and partition targets: '{}' ({}) is a partition of '{}' ({parent_id})",
@@ -581,30 +598,20 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
     let mut infos = Vec::with_capacity(paths.len());
     for path in paths {
         let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-        let ft = meta.file_type();
-        if ft.is_block_device() {
-            let (major, minor) = rdev_major_minor(meta.rdev());
-            let parent = resolve_parent_dev_num_in(sysfs_root, major, minor);
-            infos.push(CanonicalDeviceInfo {
-                path: path.clone(),
-                id: CanonicalDevId::Block { major, minor },
-                parent,
-            });
-        } else if ft.is_file() {
-            infos.push(CanonicalDeviceInfo {
-                path: path.clone(),
-                id: CanonicalDevId::File {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                },
-                parent: None,
-            });
-        } else {
+        let Some((id, (major, minor), is_block)) = device_key_for(&meta) else {
             bail!(
                 "unsupported target type for {} (expected block device or regular file)",
                 path.display()
             );
-        }
+        };
+        let parent = is_block
+            .then(|| resolve_parent_dev_num_in(sysfs_root, major, minor))
+            .flatten();
+        infos.push(CanonicalDeviceInfo {
+            path: path.clone(),
+            id,
+            parent,
+        });
     }
     check_canonical_device_conflicts(&infos)
 }
@@ -658,6 +665,29 @@ fn check_mounts_and_holders_with_roots(
     Ok(())
 }
 
+/// Unconditionally refuse if `backing` (or any parent whole disk / child
+/// partition of `backing`) is mounted in `/proc/self/mountinfo` or has active
+/// kernel holders under `/sys/dev/block/<maj>:<min>/holders/`, using the
+/// opened descriptor's `dev_num()` (zero path-based TOCTOU).
+///
+/// Never bypassable by `--force`. Safe no-op on regular files.
+pub fn check_mounts_and_holders_for_backing<M: AccessKind>(
+    path: &Path,
+    backing: &ExclusiveBacking<M>,
+) -> Result<()> {
+    if !backing.is_block() {
+        return Ok(());
+    }
+    let (major, minor) = backing.dev_num();
+    check_mounts_and_holders_with_roots(
+        path,
+        major,
+        minor,
+        Path::new("/sys"),
+        Path::new("/proc/self/mountinfo"),
+    )
+}
+
 /// Unconditionally refuse if `path` (or any parent whole disk / child
 /// partition of `path`) is mounted in `/proc/self/mountinfo` or has active
 /// kernel holders under `/sys/dev/block/<maj>:<min>/holders/`.
@@ -678,7 +708,66 @@ pub fn check_mounts_and_holders(path: &Path) -> Result<()> {
     )
 }
 
-// ---- Target role, options, and full pre-flight enforcement ---------------
+// ---- Shared pure signature classification --------------------------------
+
+/// Pure classification of probed [`ForeignSignature`]s shared by preflight
+/// enforcement ([`evaluate_policy`]) and anti-TOCTOU plan derivation
+/// ([`crate::disk::planner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureSummary {
+    pub is_blank: bool,
+    pub has_ferraid: bool,
+    pub has_lvm2: bool,
+    pub has_mdadm: bool,
+    pub has_legacy_mbr: bool,
+    pub has_gpt: bool,
+    pub fs_sig: Option<FsSignature>,
+}
+
+impl SignatureSummary {
+    /// True when the disk contains signatures incompatible with
+    /// `--keep-existing-data` adoption (Ferraid metadata, LVM2 PV, mdadm
+    /// superblock, or legacy non-protective MBR).
+    pub fn blocks_adopt(&self) -> bool {
+        self.has_ferraid || self.has_lvm2 || self.has_mdadm || self.has_legacy_mbr
+    }
+
+    /// True when the disk carries non-blank adoptable existing data
+    /// (a direct filesystem or clean GPT without Ferraid/LVM2/mdadm/legacy MBR).
+    pub fn is_adoptable_existing(&self) -> bool {
+        !self.is_blank && !self.blocks_adopt() && (self.fs_sig.is_some() || self.has_gpt)
+    }
+}
+
+/// Classify a slice of probed [`ForeignSignature`]s into a [`SignatureSummary`].
+pub fn classify_signatures(signatures: &[ForeignSignature]) -> SignatureSummary {
+    let mut summary = SignatureSummary {
+        is_blank: signatures.is_empty(),
+        has_ferraid: false,
+        has_lvm2: false,
+        has_mdadm: false,
+        has_legacy_mbr: false,
+        has_gpt: false,
+        fs_sig: None,
+    };
+    for sig in signatures {
+        match sig {
+            ForeignSignature::FerraidMetadata { .. } => summary.has_ferraid = true,
+            ForeignSignature::Lvm2Pv => summary.has_lvm2 = true,
+            ForeignSignature::Mdadm { .. } => summary.has_mdadm = true,
+            ForeignSignature::Mbr { protective: false } => summary.has_legacy_mbr = true,
+            ForeignSignature::Mbr { protective: true } => {}
+            ForeignSignature::Gpt { .. } => summary.has_gpt = true,
+            ForeignSignature::Filesystem(fs) if summary.fs_sig.is_none() => {
+                summary.fs_sig = Some(fs.clone());
+            }
+            ForeignSignature::Filesystem(_) => {}
+        }
+    }
+    summary
+}
+
+// ---- Target role, options, and single-open pre-flight enforcement --------
 
 /// Role of the target device in the pending administrative command
 /// (drives the role x signature safety matrix).
@@ -693,7 +782,7 @@ pub enum TargetRole {
 }
 
 /// Caller flags governing non-blank signature handling in
-/// [`preflight_check_target`]. Note that mount, holder, `flock`, and `O_EXCL`
+/// [`preflight_and_lock`]. Note that mount, holder, `flock`, and `O_EXCL`
 /// guards are **unconditional** and ignore `force`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreflightOpts {
@@ -705,7 +794,8 @@ pub struct PreflightOpts {
     pub force: bool,
 }
 
-/// Permitted action decided by [`preflight_check_target`] from target role, flags, and on-disk signatures.
+/// Permitted action decided by [`preflight_and_lock`] from target role, flags,
+/// and on-disk signatures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlannedAction {
     /// Blank (or forced) data disk: create a standard 1 MiB-aligned GPT layout.
@@ -716,7 +806,7 @@ pub enum PlannedAction {
     FormatTarget,
 }
 
-/// Result of a passing [`preflight_check_target`] inspection.
+/// Result of a passing [`preflight_and_lock`] inspection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightReport {
     pub path: PathBuf,
@@ -728,22 +818,74 @@ pub struct PreflightReport {
     pub action: PlannedAction,
 }
 
+/// Single-open capability token proving `path` has been opened exclusively
+/// (`O_EXCL` + `flock`), verified free of active mounts and sysfs holders via
+/// its opened `dev_num()`, and passed policy checks.
+///
+/// Destructive member operations (`prepare_spare_disk`, etc.) operate strictly
+/// through the held fd carried by this token, eliminating TOCTOU reopens.
+pub struct VerifiedTarget<M: AccessKind> {
+    path: PathBuf,
+    backing: ExclusiveBacking<M>,
+    report: PreflightReport,
+}
+
+impl<M: AccessKind> VerifiedTarget<M> {
+    /// Construct a verified token for an existing pool member being reattached
+    /// (`self_replace`) or resumed (`rebuild.state`), bypassing foreign-signature
+    /// refusal while STILL enforcing unconditional mount and sysfs-holder checks
+    /// on the opened `backing.dev_num()`.
+    pub fn for_existing_member(path: PathBuf, backing: ExclusiveBacking<M>) -> Result<Self> {
+        check_mounts_and_holders_for_backing(&path, &backing)?;
+        let report = PreflightReport {
+            path: path.clone(),
+            dev_len: backing.len_bytes(),
+            logical_bs: u64::from(backing.logical_bs()),
+            is_block_device: backing.is_block(),
+            signatures: Vec::new(),
+            fs_sig: None,
+            action: PlannedAction::FormatTarget,
+        };
+        Ok(Self {
+            path,
+            backing,
+            report,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn backing(&self) -> &ExclusiveBacking<M> {
+        &self.backing
+    }
+
+    pub fn report(&self) -> &PreflightReport {
+        &self.report
+    }
+
+    pub fn into_backing(self) -> ExclusiveBacking<M> {
+        self.backing
+    }
+
+    pub fn into_parts(self) -> (ExclusiveBacking<M>, PreflightReport) {
+        (self.backing, self.report)
+    }
+}
+
 fn evaluate_policy(
     path: &Path,
     role: TargetRole,
     opts: PreflightOpts,
     signatures: &[ForeignSignature],
+    summary: &SignatureSummary,
 ) -> Result<PlannedAction> {
     ensure!(
         !(opts.adopt && opts.force),
         "{}: --keep-existing-data and --force are mutually exclusive",
         path.display()
     );
-
-    let has_ferraid = signatures
-        .iter()
-        .any(|s| matches!(s, ForeignSignature::FerraidMetadata { .. }));
-    let is_blank = signatures.is_empty();
 
     let sig_summary = || {
         signatures
@@ -755,13 +897,13 @@ fn evaluate_policy(
 
     match role {
         TargetRole::DataAdd => {
-            if is_blank {
+            if summary.is_blank {
                 if opts.adopt {
                     Ok(PlannedAction::AdoptZeroTouch)
                 } else {
                     Ok(PlannedAction::CreateFreshGpt)
                 }
-            } else if has_ferraid {
+            } else if summary.has_ferraid {
                 if opts.force {
                     Ok(PlannedAction::CreateFreshGpt)
                 } else {
@@ -773,6 +915,14 @@ fn evaluate_policy(
                     );
                 }
             } else if opts.adopt {
+                if !summary.is_adoptable_existing() {
+                    bail!(
+                        "{} contains signature(s) incompatible with --keep-existing-data ({}); \
+                         refusing adoption (pass --force to wipe instead)",
+                        path.display(),
+                        sig_summary()
+                    );
+                }
                 Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
                 Ok(PlannedAction::CreateFreshGpt)
@@ -786,9 +936,9 @@ fn evaluate_policy(
             }
         }
         TargetRole::Parity => {
-            if is_blank {
+            if summary.is_blank {
                 Ok(PlannedAction::FormatTarget)
-            } else if has_ferraid {
+            } else if summary.has_ferraid {
                 if opts.force {
                     Ok(PlannedAction::FormatTarget)
                 } else {
@@ -810,9 +960,9 @@ fn evaluate_policy(
             }
         }
         TargetRole::DataReplace => {
-            if is_blank || opts.force {
+            if summary.is_blank || opts.force {
                 Ok(PlannedAction::FormatTarget)
-            } else if has_ferraid {
+            } else if summary.has_ferraid {
                 bail!(
                     "{} contains existing Ferraid member metadata ({}); \
                      refusing replacement target without --force",
@@ -830,46 +980,64 @@ fn evaluate_policy(
     }
 }
 
-/// Run the full pre-flight safety pipeline on a single target path:
-/// 1. Unconditional mount & sysfs holder guard (`check_mounts_and_holders`)
-/// 2. Non-blocking `flock(LOCK_EX | LOCK_NB)` + block-device `O_RDONLY | O_EXCL` probe
-/// 3. Strictly read-only signature & filesystem probe
-/// 4. Role × signature enforcement matrix
-pub fn preflight_check_target(
+/// Run the full pre-flight safety pipeline on an already-opened
+/// [`ExclusiveBacking`] token without re-opening `path`:
+/// 1. Unconditional mount & sysfs holder guard via `backing.dev_num()`
+/// 2. Strictly read-only signature & filesystem probe on `backing.as_file()`
+/// 3. Role × signature enforcement matrix via [`classify_signatures`]
+pub fn preflight_locked_backing<M: AccessKind>(
     path: &Path,
+    backing: ExclusiveBacking<M>,
     role: TargetRole,
     opts: PreflightOpts,
-) -> Result<PreflightReport> {
-    // 1. Unconditional mount & holder checks (NEVER bypassable by --force).
-    check_mounts_and_holders(path)?;
+) -> Result<VerifiedTarget<M>> {
+    // 1. Unconditional mount & holder checks via opened dev_num (NEVER bypassable).
+    check_mounts_and_holders_for_backing(path, &backing)?;
 
-    // 2. Open read-only exclusively (`O_CLOEXEC | O_DIRECT | O_EXCL` + `flock` on
-    //    block devices; `O_CLOEXEC` + `flock` on regular files).
-    let backing = open_exclusive_backing(path, AccessMode::ReadOnly)
-        .with_context(|| format!("open {} for pre-flight check", path.display()))?;
     let is_block_device = backing.is_block();
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
 
-    // 3. Strictly read-only signature & filesystem probe.
+    // 2. Strictly read-only signature & filesystem probe on the held fd.
     let signatures = probe_foreign_signatures(backing.as_file(), dev_len, logical_bs)?;
-    let fs_sig = signatures.iter().find_map(|s| match s {
-        ForeignSignature::Filesystem(fs) => Some(fs.clone()),
-        _ => None,
-    });
+    let summary = classify_signatures(&signatures);
 
-    // 4. Enforce role x signature safety matrix.
-    let action = evaluate_policy(path, role, opts, &signatures)?;
+    // 3. Enforce role x signature safety matrix.
+    let action = evaluate_policy(path, role, opts, &signatures, &summary)?;
 
-    Ok(PreflightReport {
+    let report = PreflightReport {
         path: path.to_path_buf(),
         dev_len,
         logical_bs,
         is_block_device,
         signatures,
-        fs_sig,
+        fs_sig: summary.fs_sig,
         action,
+    };
+
+    Ok(VerifiedTarget {
+        path: path.to_path_buf(),
+        backing,
+        report,
     })
+}
+
+/// Single-open pre-flight safety pipeline on `path`:
+/// 1. Acquire exclusive handle (`O_EXCL` + `flock` on block devices; `flock` on
+///    regular files) with compile-time access capability `M` ([`ReadOnly`] or
+///    [`ReadWrite`]).
+/// 2. Check mounts & sysfs holders via `backing.dev_num()` (zero path TOCTOU).
+/// 3. Probe signatures strictly on `backing.as_file()`.
+/// 4. Enforce role × signature matrix and return [`VerifiedTarget<M>`] carrying
+///    the held exclusive descriptor directly into subsequent planning/formatting.
+pub fn preflight_and_lock<M: AccessKind>(
+    path: &Path,
+    role: TargetRole,
+    opts: PreflightOpts,
+) -> Result<VerifiedTarget<M>> {
+    let backing = open_exclusive_backing::<M>(path)
+        .with_context(|| format!("open {} for pre-flight check", path.display()))?;
+    preflight_locked_backing(path, backing, role, opts)
 }
 
 // ---- Tests ---------------------------------------------------------------
@@ -1070,12 +1238,12 @@ mod tests {
         let dup_block = vec![
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/sda"),
-                id: CanonicalDevId::Block { major: 8, minor: 0 },
+                id: DeviceKey::Block(8, 0),
                 parent: None,
             },
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/disk/by-id/ata-DISK0"),
-                id: CanonicalDevId::Block { major: 8, minor: 0 },
+                id: DeviceKey::Block(8, 0),
                 parent: None,
             },
         ];
@@ -1085,12 +1253,12 @@ mod tests {
         let parent_child = vec![
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/sda"),
-                id: CanonicalDevId::Block { major: 8, minor: 0 },
+                id: DeviceKey::Block(8, 0),
                 parent: None,
             },
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/sda1"),
-                id: CanonicalDevId::Block { major: 8, minor: 1 },
+                id: DeviceKey::Block(8, 1),
                 parent: Some((8, 0)),
             },
         ];
@@ -1104,12 +1272,12 @@ mod tests {
         let two_parts = vec![
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/sda1"),
-                id: CanonicalDevId::Block { major: 8, minor: 1 },
+                id: DeviceKey::Block(8, 1),
                 parent: Some((8, 0)),
             },
             CanonicalDeviceInfo {
                 path: PathBuf::from("/dev/sda2"),
-                id: CanonicalDevId::Block { major: 8, minor: 2 },
+                id: DeviceKey::Block(8, 2),
                 parent: Some((8, 0)),
             },
         ];
@@ -1211,10 +1379,12 @@ mod tests {
 
     #[test]
     fn flock_contention_refused_even_with_force() {
+        use crate::disk::device::{ReadOnly, ReadWrite};
+
         let tmp = temp_disk(1 << 20);
         let held = FileDev::open_locked(tmp.path()).unwrap();
 
-        let err = preflight_check_target(
+        let err = preflight_and_lock::<ReadWrite>(
             tmp.path(),
             TargetRole::Parity,
             PreflightOpts {
@@ -1222,18 +1392,34 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap_err();
+        .err()
+        .expect("flock contention must fail");
         assert!(format!("{err:#}").contains("flock contention"));
 
         drop(held);
-        // After releasing lock, blank target passes.
-        let rep = preflight_check_target(tmp.path(), TargetRole::Parity, PreflightOpts::default())
-            .unwrap();
-        assert_eq!(rep.action, PlannedAction::FormatTarget);
+        // After releasing lock, blank target passes and holds lock until dropped.
+        let verified = preflight_and_lock::<ReadOnly>(
+            tmp.path(),
+            TargetRole::Parity,
+            PreflightOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(verified.report().action, PlannedAction::FormatTarget);
+        assert!(
+            open_exclusive_backing::<ReadWrite>(tmp.path()).is_err(),
+            "VerifiedTarget must retain exclusive flock while alive"
+        );
+        drop(verified);
     }
 
     #[test]
     fn enforcement_policy_matrix() {
+        use crate::disk::device::ReadOnly;
+
+        let check = |path: &Path, role: TargetRole, opts: PreflightOpts| {
+            preflight_and_lock::<ReadOnly>(path, role, opts).map(|t| t.into_parts().1)
+        };
+
         // Prepare 3 regular-file fixtures: Blank, XFS (foreign), Ferraid Config.
         let blank = temp_disk(1 << 20);
 
@@ -1272,77 +1458,69 @@ mod tests {
 
         // --- Row 1: DataAdd (create / add) ---
         assert_eq!(
-            preflight_check_target(blank.path(), TargetRole::DataAdd, default)
+            check(blank.path(), TargetRole::DataAdd, default)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
-        // Legacy MBR overwrite refused unless --force (or --keep-existing-data).
-        assert!(preflight_check_target(mbr_only.path(), TargetRole::DataAdd, default).is_err());
+        // Legacy MBR overwrite refused unless --force; also refused under --keep-existing-data.
+        assert!(check(mbr_only.path(), TargetRole::DataAdd, default).is_err());
+        assert!(check(mbr_only.path(), TargetRole::DataAdd, adopt).is_err());
         assert_eq!(
-            preflight_check_target(mbr_only.path(), TargetRole::DataAdd, force)
+            check(mbr_only.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
         // Foreign on DataAdd: refused by default; allowed with --keep-existing-data or --force.
-        assert!(preflight_check_target(foreign.path(), TargetRole::DataAdd, default).is_err());
-        let adopted_rep =
-            preflight_check_target(foreign.path(), TargetRole::DataAdd, adopt).unwrap();
+        assert!(check(foreign.path(), TargetRole::DataAdd, default).is_err());
+        let adopted_rep = check(foreign.path(), TargetRole::DataAdd, adopt).unwrap();
         assert_eq!(adopted_rep.action, PlannedAction::AdoptZeroTouch);
         assert_eq!(adopted_rep.fs_sig.as_ref().unwrap().kind, FsKind::Xfs);
         assert_eq!(
-            preflight_check_target(foreign.path(), TargetRole::DataAdd, force)
+            check(foreign.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
         // Existing Ferraid metadata on DataAdd: refused by default AND with --keep-existing-data; needs --force.
-        assert!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, default).is_err()
-        );
-        assert!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, adopt).is_err()
-        );
+        assert!(check(existing_ferraid.path(), TargetRole::DataAdd, default).is_err());
+        assert!(check(existing_ferraid.path(), TargetRole::DataAdd, adopt).is_err());
         assert_eq!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::DataAdd, force)
+            check(existing_ferraid.path(), TargetRole::DataAdd, force)
                 .unwrap()
                 .action,
             PlannedAction::CreateFreshGpt
         );
         // Mutual exclusion of --keep-existing-data && --force.
-        assert!(preflight_check_target(foreign.path(), TargetRole::DataAdd, both).is_err());
+        assert!(check(foreign.path(), TargetRole::DataAdd, both).is_err());
 
         // --- Row 2: Parity (create / add / replace) ---
         assert_eq!(
-            preflight_check_target(blank.path(), TargetRole::Parity, default)
+            check(blank.path(), TargetRole::Parity, default)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(mbr_only.path(), TargetRole::Parity, default).is_err());
+        assert!(check(mbr_only.path(), TargetRole::Parity, default).is_err());
         assert_eq!(
-            preflight_check_target(mbr_only.path(), TargetRole::Parity, force)
+            check(mbr_only.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(foreign.path(), TargetRole::Parity, default).is_err());
-        assert!(preflight_check_target(foreign.path(), TargetRole::Parity, adopt).is_err());
+        assert!(check(foreign.path(), TargetRole::Parity, default).is_err());
+        assert!(check(foreign.path(), TargetRole::Parity, adopt).is_err());
         assert_eq!(
-            preflight_check_target(foreign.path(), TargetRole::Parity, force)
+            check(foreign.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, default).is_err()
-        );
-        assert!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, adopt).is_err()
-        );
+        assert!(check(existing_ferraid.path(), TargetRole::Parity, default).is_err());
+        assert!(check(existing_ferraid.path(), TargetRole::Parity, adopt).is_err());
         assert_eq!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::Parity, force)
+            check(existing_ferraid.path(), TargetRole::Parity, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
@@ -1350,28 +1528,85 @@ mod tests {
 
         // --- Row 3: DataReplace ---
         assert_eq!(
-            preflight_check_target(blank.path(), TargetRole::DataReplace, default)
+            check(blank.path(), TargetRole::DataReplace, default)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
-        assert!(preflight_check_target(foreign.path(), TargetRole::DataReplace, default).is_err());
-        assert!(preflight_check_target(foreign.path(), TargetRole::DataReplace, adopt).is_err());
+        assert!(check(foreign.path(), TargetRole::DataReplace, default).is_err());
+        assert!(check(foreign.path(), TargetRole::DataReplace, adopt).is_err());
         assert_eq!(
-            preflight_check_target(foreign.path(), TargetRole::DataReplace, force)
+            check(foreign.path(), TargetRole::DataReplace, force)
                 .unwrap()
                 .action,
             PlannedAction::FormatTarget
         );
+        assert!(check(existing_ferraid.path(), TargetRole::DataReplace, default).is_err());
+        assert_eq!(
+            check(existing_ferraid.path(), TargetRole::DataReplace, force)
+                .unwrap()
+                .action,
+            PlannedAction::FormatTarget
+        );
+    }
+
+    #[test]
+    fn hybrid_xfs_with_lvm2_mdadm_or_legacy_mbr_rejects_adopt() {
+        use crate::disk::device::ReadOnly;
+
+        let adopt = PreflightOpts {
+            adopt: true,
+            force: false,
+        };
+        let force = PreflightOpts {
+            adopt: false,
+            force: true,
+        };
+
+        // (a) Hybrid XFS + LVM2 PV
+        let xfs_lvm = temp_disk(1 << 20);
+        xfs_lvm.as_file().write_all_at(b"XFSB", 0).unwrap();
+        xfs_lvm.as_file().write_all_at(b"LABELONE", 512).unwrap();
+        xfs_lvm
+            .as_file()
+            .write_all_at(b"LVM2 001", 512 + 24)
+            .unwrap();
         assert!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::DataReplace, default)
-                .is_err()
+            preflight_and_lock::<ReadOnly>(xfs_lvm.path(), TargetRole::DataAdd, adopt).is_err(),
+            "hybrid XFS + LVM2 must reject --keep-existing-data"
         );
         assert_eq!(
-            preflight_check_target(existing_ferraid.path(), TargetRole::DataReplace, force)
+            preflight_and_lock::<ReadOnly>(xfs_lvm.path(), TargetRole::DataAdd, force)
                 .unwrap()
+                .report()
                 .action,
-            PlannedAction::FormatTarget
+            PlannedAction::CreateFreshGpt
+        );
+
+        // (b) Hybrid XFS + mdadm 1.x
+        let xfs_md = temp_disk(1 << 20);
+        xfs_md.as_file().write_all_at(b"XFSB", 0).unwrap();
+        xfs_md
+            .as_file()
+            .write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 4096)
+            .unwrap();
+        xfs_md
+            .as_file()
+            .write_all_at(&1u32.to_le_bytes(), 4100)
+            .unwrap();
+        assert!(
+            preflight_and_lock::<ReadOnly>(xfs_md.path(), TargetRole::DataAdd, adopt).is_err(),
+            "hybrid XFS + mdadm must reject --keep-existing-data"
+        );
+
+        // (c) Hybrid XFS + legacy non-protective MBR
+        let xfs_mbr = temp_disk(1 << 20);
+        xfs_mbr.as_file().write_all_at(b"XFSB", 0).unwrap();
+        xfs_mbr.as_file().write_all_at(&[0x83], 446 + 4).unwrap();
+        xfs_mbr.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
+        assert!(
+            preflight_and_lock::<ReadOnly>(xfs_mbr.path(), TargetRole::DataAdd, adopt).is_err(),
+            "hybrid XFS + legacy MBR must reject --keep-existing-data"
         );
     }
 }
