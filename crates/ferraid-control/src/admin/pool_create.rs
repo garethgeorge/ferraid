@@ -154,6 +154,71 @@ impl PlannedMember {
     }
 }
 
+/// Tracks newly created host files and directories so any error before
+/// `disarm()` cleans them up in reverse order.
+pub(crate) struct HostFileStaging {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl HostFileStaging {
+    pub(crate) fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn stage_config_img(&mut self, cfg_path: &Path) -> Result<FileDev> {
+        let dir_existed = cfg_path.parent().is_some_and(Path::exists);
+        let file_existed = cfg_path.exists();
+        create_or_ensure_config_img(cfg_path)?;
+        self.record(cfg_path, file_existed, dir_existed);
+        open_exclusive_backing::<ReadWrite>(cfg_path)
+            .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
+            .into_file_dev()
+    }
+
+    pub(crate) fn stage_intent_file(&mut self, ipath: &Path, min_len: u64) -> Result<FileDev> {
+        let dir_existed = ipath.parent().is_some_and(Path::exists);
+        let file_existed = ipath.exists();
+        ensure_external_intent_file(ipath, min_len)?;
+        self.record(ipath, file_existed, dir_existed);
+        open_exclusive_backing::<ReadWrite>(ipath)
+            .with_context(|| format!("lock host intent file {}", ipath.display()))?
+            .into_file_dev()
+    }
+
+    fn record(&mut self, path: &Path, file_existed: bool, dir_existed: bool) {
+        if !file_existed {
+            self.files.push(path.to_path_buf());
+        }
+        if !dir_existed && let Some(parent) = path.parent() {
+            self.dirs.push(parent.to_path_buf());
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostFileStaging {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for f in self.files.drain(..).rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in self.dirs.drain(..).rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
 /// Format or adopt a new pool according to `opts`, enforcing pre-flight safety
 /// guards BEFORE any write.
 pub fn format_pool_with_options(
@@ -435,66 +500,30 @@ pub fn format_pool_with_options(
         .validate()
         .map_err(|e| anyhow::anyhow!("generated config invalid: {e}"))?;
 
-    // Track newly created host files so a failure before committing cleans them up
-    // while leaving every member disk byte-for-byte untouched.
-    let mut created_host_files: Vec<PathBuf> = Vec::new();
-    let mut created_host_dirs: Vec<PathBuf> = Vec::new();
+    // RAII staging guard declared BEFORE open fds/mirrors so any failure through
+    // `commit_gpt_member`, `format_parity_intent`, or `ConfigMirror::format`
+    // closes handles first and then removes newly created host files/dirs.
+    let mut staging = HostFileStaging::new();
     let mut preopened_hosts: Vec<(usize, FileDev)> = Vec::with_capacity(cfg_paths.len());
     let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
 
-    let stage_res: Result<()> = (|| {
-        for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
-            let dir_existed = cfg_path.parent().is_some_and(Path::exists);
-            let file_existed = cfg_path.exists();
-            create_or_ensure_config_img(cfg_path)?;
-            if !file_existed {
-                created_host_files.push(cfg_path.clone());
-            }
-            if !dir_existed && let Some(parent) = cfg_path.parent() {
-                created_host_dirs.push(parent.to_path_buf());
-            }
-            let host_dev = open_exclusive_backing::<ReadWrite>(cfg_path)
-                .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
-                .into_file_dev()?;
-            preopened_hosts.push((host_idx, host_dev));
-        }
+    for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
+        let host_dev = staging.stage_config_img(cfg_path)?;
+        preopened_hosts.push((host_idx, host_dev));
+    }
 
-        let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
-        for m in staged_meta.members_of(MemberRole::Parity) {
-            let iparams = intent_params_with_epoch(
-                *array_guid.as_bytes(),
-                *m.part_uuid.as_bytes(),
-                region_size,
-                parity_cover,
-                0,
-            );
-            let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-            let dir_existed = ipath.parent().is_some_and(Path::exists);
-            let file_existed = ipath.exists();
-            ensure_external_intent_file(&ipath, iparams.device_len_required())?;
-            if !file_existed {
-                created_host_files.push(ipath.clone());
-            }
-            if !dir_existed && let Some(parent) = ipath.parent() {
-                created_host_dirs.push(parent.to_path_buf());
-            }
-            let idev = open_exclusive_backing::<ReadWrite>(&ipath)
-                .with_context(|| format!("lock host intent file {}", ipath.display()))?
-                .into_file_dev()?;
-            preopened_intents.push((iparams, idev));
-        }
-        Ok(())
-    })();
-    if let Err(e) = stage_res {
-        drop(preopened_intents);
-        drop(preopened_hosts);
-        for f in created_host_files {
-            let _ = std::fs::remove_file(f);
-        }
-        for d in created_host_dirs {
-            let _ = std::fs::remove_dir(d);
-        }
-        return Err(e);
+    let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
+    for m in staged_meta.members_of(MemberRole::Parity) {
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *m.part_uuid.as_bytes(),
+            region_size,
+            parity_cover,
+            0,
+        );
+        let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
+        let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
+        preopened_intents.push((iparams, idev));
     }
 
     // ---- 4. Commit member GPT layouts & collect replica handles ----
@@ -612,6 +641,7 @@ pub fn format_pool_with_options(
 
     let mirror = smol::block_on(ConfigMirror::format(mirror_replicas, meta))
         .map_err(|e| anyhow::anyhow!("write mirrored config: {e}"))?;
+    staging.disarm();
     let total_copies = mirror.total_replicas();
     drop(mirror);
 

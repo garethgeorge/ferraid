@@ -320,6 +320,15 @@ impl ReplaceJob {
                         Some(SpareIntentResolution::ExternalPath(target)) => {
                             let backing = open_exclusive_backing::<ReadWrite>(&target.path)
                                 .map_err(|e| format!("open {}: {e:#}", target.path.display()))?;
+                            if backing.key() != target.key {
+                                return Err(format!(
+                                    "intent partition {} device identity changed before claim \
+                                     (expected {}, opened {})",
+                                    target.path.display(),
+                                    target.key,
+                                    backing.key()
+                                ));
+                            }
                             verify_intent_header_owner(
                                 backing.as_file(),
                                 u64::from(backing.logical_bs()),
@@ -551,7 +560,6 @@ impl ReplaceJob {
             }
         };
 
-        self.state.config.lock().await.remove_replica(self.old_guid);
         if !self.resuming {
             let init_state = self.build_rebuild_state(
                 prepared.new_part_uuid,
@@ -584,6 +592,8 @@ impl ReplaceJob {
             }
             return Err(e.to_string());
         }
+
+        self.state.config.lock().await.remove_replica(self.old_guid);
 
         if let DiskRef::Parity(j) = self.dref {
             self.state.core.set_parity_intent_location(

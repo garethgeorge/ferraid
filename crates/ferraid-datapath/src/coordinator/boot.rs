@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -204,14 +203,11 @@ pub(super) struct BootAssembly {
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
 }
 
-/// Generate a random non-zero per-boot identifier from `/dev/urandom` so
+/// Generate a random non-zero per-boot identifier from `getrandom(2)` so
 /// rapid restarts or backward wall-clock jumps never collide.
 pub(super) fn generate_boot_id() -> Result<u64> {
     let mut buf = [0u8; 8];
-    std::fs::File::open("/dev/urandom")
-        .context("open /dev/urandom for boot_id")?
-        .read_exact(&mut buf)
-        .context("read /dev/urandom for boot_id")?;
+    crate::disk::device::fill_random_bytes(&mut buf).context("generate random boot_id")?;
     let id = u64::from_ne_bytes(buf);
     Ok(if id == 0 { 1 } else { id })
 }
@@ -1041,19 +1037,25 @@ fn drive_with_doorbell_loop<T: 'static>(
                         }
                     }
                 }
-            } else if !armed {
-                reactor.arm_doorbell(
+            } else if !armed
+                && let Err(e) = reactor.arm_doorbell(
                     doorbell.as_raw_fd(),
                     doorbell_buf.as_mut() as *mut u64 as *mut u8,
-                )?;
+                )
+            {
+                reactor.cancel_and_drain();
+                return Err(e);
             }
             return Ok(v);
         }
         if !armed {
-            reactor.arm_doorbell(
+            if let Err(e) = reactor.arm_doorbell(
                 doorbell.as_raw_fd(),
                 doorbell_buf.as_mut() as *mut u64 as *mut u8,
-            )?;
+            ) {
+                reactor.cancel_and_drain();
+                return Err(e);
+            }
             armed = true;
         }
         match reactor.submit_and_drain() {

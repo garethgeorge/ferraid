@@ -411,41 +411,6 @@ pub(crate) fn probe_sealed_config_or_intent(
     None
 }
 
-/// Returns `true` if `[base, base + len)` carries either a valid Ferraid
-/// `ConfigPage`/`IntentHeaderPage` (via [`probe_sealed_config_or_intent`]) OR
-/// an unverified/damaged v2 Ferraid `FORMAT_MAGIC` + `FORMAT_VERSION` header
-/// in either A/B slot (so `wipe_member_disk_locked` also clears corrupt
-/// Ferraid headers).
-pub(crate) fn has_ferraid_sealed_header(
-    file: &File,
-    logical_bs: u64,
-    fdev: &FileDev,
-    base: u64,
-    len: u64,
-) -> bool {
-    if probe_sealed_config_or_intent(file, logical_bs, fdev, base, len).is_some() {
-        return true;
-    }
-    let slots = if len >= CONFIG_MIN_BYTES {
-        2u64
-    } else if len >= PAGE_SIZE as u64 {
-        1u64
-    } else {
-        0u64
-    };
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    for slot in 0..slots {
-        let off = base + slot * PAGE_SIZE as u64;
-        if read_aligned_at(file, logical_bs, off, buf.as_mut_slice()).is_ok()
-            && buf[..8] == FORMAT_MAGIC
-            && buf[8..12] == FORMAT_VERSION.to_le_bytes()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Strictly read-only signature probe across fixed small offsets.
 ///
 /// Issues **zero writes** and never mutates the file cursor (uses `pread`).

@@ -19,7 +19,9 @@ use std::rc::Rc;
 use anyhow::{Result, bail};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{AssembleReport, ConfigMirror, ReplicaId};
+use ferraid_core::config_store::{
+    AssembleReport, CommitPhase, ConfigMirror, DecodedConfigPage, ReplicaId, read_best,
+};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
     ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid,
@@ -28,14 +30,14 @@ use ferraid_core::meta::{
 use crate::disk::device::{
     AccessMode, AnyExclusiveBacking, DEFAULT_PARTUUID_DIR, DeviceKey,
     collect_related_block_devs_in, device_key_for, is_block_partition,
-    lookup_kernel_partition_table_by_path, open_exclusive_backing_any, open_inspect_backing,
-    resolve_parent_dev_num,
+    lookup_kernel_partition_for_dev, lookup_kernel_partition_table_by_path,
+    open_exclusive_backing_any, open_inspect_backing, resolve_parent_dev_num,
 };
 use crate::disk::gpt::{
     BIOS_BOOT_TYPE_GUID_BYTES, EFI_SYSTEM_TYPE_GUID_BYTES, FERRAID_INTENT_TYPE_GUID,
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID, LINUX_SWAP_TYPE_GUID_BYTES, MICROSOFT_RESERVED_TYPE_GUID_BYTES,
-    gpt_bytes_to_guid,
+    FERRAID_PARITY_TYPE_GUID, GptTable, LINUX_SWAP_TYPE_GUID_BYTES,
+    MICROSOFT_RESERVED_TYPE_GUID_BYTES, gpt_bytes_to_guid, try_read_gpt_any_lbs,
 };
 use crate::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, effective_intent_dir,
@@ -242,6 +244,10 @@ struct SliceCoord {
 struct BackingStore {
     exclusive: BTreeMap<DeviceKey, AnyExclusiveBacking>,
     inspect: BTreeMap<DeviceKey, FileDev>,
+    /// Cached UEFI GPT table parsed directly from each exclusively claimed
+    /// backing fd (`None` for non-GPT backings such as kernel partition leaves
+    /// or host `config.img` files).
+    verified_gpts: BTreeMap<DeviceKey, Option<GptTable>>,
 }
 
 impl BackingStore {
@@ -249,6 +255,7 @@ impl BackingStore {
         Self {
             exclusive: BTreeMap::new(),
             inspect: BTreeMap::new(),
+            verified_gpts: BTreeMap::new(),
         }
     }
 
@@ -279,12 +286,25 @@ impl BackingStore {
         }
         if exclusive {
             let b = open_exclusive_backing_any(path, access)?;
+            anyhow::ensure!(
+                b.key() == key,
+                "device identity changed while claiming {} (expected {key}, opened {}); retry assembly",
+                path.display(),
+                b.key()
+            );
             let len = b.len_bytes();
             let fdev = b.clone_file_dev()?;
             self.exclusive.insert(key, b);
             Ok((fdev, len))
         } else {
-            let fdev = open_inspect_backing(path)?.into_file_dev()?;
+            let b = open_inspect_backing(path)?;
+            anyhow::ensure!(
+                b.key() == key,
+                "device identity changed while inspecting {} (expected {key}, opened {}); retry assembly",
+                path.display(),
+                b.key()
+            );
+            let fdev = b.into_file_dev()?;
             let len = fdev.len_bytes();
             self.inspect.insert(key, fdev.clone());
             Ok((fdev, len))
@@ -303,6 +323,117 @@ impl BackingStore {
         let (base, _) = self.open_file_dev(key, path, access, exclusive)?;
         base.slice(off, len)
             .map_err(|e| anyhow::anyhow!("file slice [{}..{}): {e}", off, off.saturating_add(len)))
+    }
+
+    fn verified_gpt(&mut self, key: DeviceKey) -> Option<&GptTable> {
+        if !self.verified_gpts.contains_key(&key) {
+            let parsed = self.exclusive.get(&key).and_then(|b| {
+                try_read_gpt_any_lbs(
+                    b.as_file(),
+                    b.len_bytes(),
+                    u64::from(b.logical_bs()),
+                    b.is_block(),
+                )
+            });
+            self.verified_gpts.insert(key, parsed);
+        }
+        self.verified_gpts.get(&key).and_then(Option::as_ref)
+    }
+
+    /// Re-verify a Phase 2 claimed slice directly against the held exclusive fd
+    /// (preventing GPT/partition layout TOCTOU between lockless Phase 1 probe
+    /// and exclusive Phase 2 claim).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_claimed_slice(
+        &mut self,
+        key: DeviceKey,
+        path: &Path,
+        expected_part_uuid: PartUuid,
+        expected_off: u64,
+        expected_len: u64,
+        expected_type_guid: Option<&str>,
+        whole_container: bool,
+    ) -> Result<()> {
+        let (is_part, dev_num, dev_len) = {
+            let b = self.exclusive.get(&key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "internal error: slice {} ({key}) not held exclusively during verification",
+                    path.display()
+                )
+            })?;
+            (b.is_partition(), b.dev_num(), b.len_bytes())
+        };
+
+        if whole_container {
+            if is_part {
+                let id = lookup_kernel_partition_for_dev(dev_num).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "claimed kernel partition {} ({expected_part_uuid}) lost verified parent GPT entry; retry assembly",
+                        path.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    id.part_uuid == expected_part_uuid,
+                    "claimed kernel partition {} PARTUUID changed after probe (expected {expected_part_uuid}, got {}); retry assembly",
+                    path.display(),
+                    id.part_uuid
+                );
+                if let Some(ty) = expected_type_guid {
+                    anyhow::ensure!(
+                        guid_eq(&id.gpt_type_guid, ty),
+                        "claimed kernel partition {} GPT type changed after probe (expected {ty}, got {}); retry assembly",
+                        path.display(),
+                        id.gpt_type_guid
+                    );
+                }
+                anyhow::ensure!(
+                    expected_off == 0 && dev_len == expected_len,
+                    "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
+                    path.display()
+                );
+            } else {
+                anyhow::ensure!(
+                    expected_off
+                        .checked_add(expected_len)
+                        .is_some_and(|end| end <= dev_len),
+                    "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
+                    path.display(),
+                    expected_off.saturating_add(expected_len)
+                );
+            }
+            return Ok(());
+        }
+
+        let gpt = self.verified_gpt(key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
+                path.display()
+            )
+        })?;
+        let part = gpt.find_by_part_uuid(expected_part_uuid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
+                path.display()
+            )
+        })?;
+        let actual_off = part.start_bytes(gpt.logical_bs);
+        let actual_len = part.len_bytes(gpt.logical_bs);
+        anyhow::ensure!(
+            actual_off == expected_off && actual_len == expected_len,
+            "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
+             (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
+            path.display()
+        );
+        if let Some(ty) = expected_type_guid {
+            let actual_ty = part.type_guid_str();
+            anyhow::ensure!(
+                guid_eq(&actual_ty, ty),
+                "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
+                 (expected {ty}, got {actual_ty}); retry assembly",
+                path.display()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -413,6 +544,7 @@ fn try_open_partition_leaf_for_member(
     };
     let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
+    store.verify_claimed_slice(key, &canon, m.part_uuid, 0, dev_len, None, true)?;
     let usable = m.usable_bytes;
     anyhow::ensure!(
         usable <= dev_len,
@@ -473,6 +605,15 @@ fn open_parity_intent_part(
 
     let (_, dev_len) = store.open_file_dev(resolved.key, &resolved.path, access, true)?;
     let slice_len = resolved.slice_len.unwrap_or(dev_len);
+    store.verify_claimed_slice(
+        resolved.key,
+        &resolved.path,
+        intent_uuid,
+        resolved.slice_off,
+        slice_len,
+        Some(FERRAID_INTENT_TYPE_GUID),
+        resolved.slice_len.is_none(),
+    )?;
     if let Some(backing) = store.exclusive.get(&resolved.key) {
         verify_intent_header_owner(
             backing.as_file(),
@@ -529,16 +670,86 @@ fn check_phase_drift(
     Ok(())
 }
 
-/// Phase 1 (strictly lockless RO consensus): open discovered disk config slices
-/// and *existing* host `config.img` files via [`open_inspect_backing`] (zero
-/// `flock`, zero `O_EXCL`, NEVER calls `create_or_ensure_config_img`) and run
-/// [`ConfigMirror::read_agree`] to determine the active `ArrayMeta` and `seqno`.
+/// Compute the allowed active `Ok` disk `meta_part_uuid` set for Phase 1
+/// lockless consensus so stale/ejected or forked spares and `Failed` members
+/// never poison `ConfigMirror::read_agree` or trigger deterministic drift
+/// between Phase 1 and Phase 2.
+///
+/// Critical 2PC rule: when `best_page` is `Tentative(S+1)`, also union the `Ok`
+/// `meta_part_uuid`s from every `Committed(S)` page at `seqno == S` across disk
+/// and host replicas so a torn prepare replacing/failing a member still sees
+/// the full `Committed(S)` membership and discards cleanly instead of falsely
+/// rolling forward.
+fn phase1_allowed_disk_meta_uuids(
+    best_page: &DecodedConfigPage,
+    disk_config_slices: &[ProbedConfigSlice],
+    host_config_paths: &[PathBuf],
+) -> BTreeSet<Guid> {
+    let mut allowed: BTreeSet<Guid> = best_page
+        .meta
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Ok)
+        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .collect();
+
+    if best_page.phase == CommitPhase::Tentative
+        && let Some(prev_seqno) = best_page.seqno.checked_sub(1)
+    {
+        for rep in disk_config_slices {
+            if let Some(ref d) = rep.decoded
+                && d.phase == CommitPhase::Committed
+                && d.seqno == prev_seqno
+            {
+                for m in &d.meta.members {
+                    if m.state == MemberState::Ok
+                        && let Some(mpu) = m.meta_part_uuid
+                    {
+                        allowed.insert(mpu.as_guid());
+                    }
+                }
+            }
+        }
+        for cfg_path in host_config_paths {
+            if !cfg_path.is_file() {
+                continue;
+            }
+            if let Ok(b) = open_inspect_backing(cfg_path)
+                && let Ok(fdev) = b.into_file_dev()
+                && let Ok(Some(d)) = smol::block_on(read_best(&fdev, None))
+                && d.phase == CommitPhase::Committed
+                && d.seqno == prev_seqno
+                && d.meta.array_guid == best_page.meta.array_guid
+            {
+                for m in &d.meta.members {
+                    if m.state == MemberState::Ok
+                        && let Some(mpu) = m.meta_part_uuid
+                    {
+                        allowed.insert(mpu.as_guid());
+                    }
+                }
+            }
+        }
+    }
+
+    allowed
+}
+
+/// Phase 1 (strictly lockless RO consensus): open active discovered disk config
+/// slices (filtered to `Ok` `meta_part_uuid`s, with `Committed(S)` union under
+/// `Tentative(S+1)`) and *existing* host `config.img` files via
+/// [`open_inspect_backing`] (zero `flock`, zero `O_EXCL`, NEVER calls
+/// `create_or_ensure_config_img`) and run [`ConfigMirror::read_agree`] to
+/// determine the active `ArrayMeta` and `seqno`.
 fn phase1_lockless_consensus(
     array_guid: Guid,
+    best_page: &DecodedConfigPage,
     disk_config_slices: &[ProbedConfigSlice],
     host_config_paths: &[PathBuf],
     allow_degraded: bool,
 ) -> Result<(ArrayMeta, u64)> {
+    let allowed_meta_uuids =
+        phase1_allowed_disk_meta_uuids(best_page, disk_config_slices, host_config_paths);
     let mut ro_store = BackingStore::new();
     let mut ro_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
 
@@ -557,6 +768,9 @@ fn phase1_lockless_consensus(
                 anyhow::bail!("{msg}");
             }
         };
+        if !allowed_meta_uuids.contains(&meta_uuid.as_guid()) {
+            continue;
+        }
         match ro_store.slice_file_dev(
             rep.key,
             &rep.path,
@@ -662,6 +876,7 @@ fn open_pool_locked(
     // ---- Phase 1: strictly lockless RO read_agree (zero locks, zero host file creation) ----
     let (p1_meta, p1_seqno) = phase1_lockless_consensus(
         array_guid,
+        &selected.best_page,
         &selected.disk_config_slices,
         &selected.host_config_paths,
         opts.allow_degraded,
@@ -750,28 +965,6 @@ fn open_pool_locked(
         {
             rw_keys.insert(rep.key);
         }
-        if let Some(intent_uuid) = target.intent_part_uuid() {
-            let anchor = if let Some(binding) = bind_res.binding_for(target.part_uuid.as_guid())
-                && let Some((disk, slice)) =
-                    find_slice_for_candidate(&selected.disks, &binding.candidate)
-            {
-                ParityDiskAnchor {
-                    key: Some(disk.key),
-                    dev_num: Some(disk.dev_num),
-                    parent_dev_num: match slice.origin {
-                        SliceOrigin::GptVirtual => Some(disk.dev_num),
-                        SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
-                    },
-                }
-            } else {
-                ParityDiskAnchor::default()
-            };
-            if let Ok(Some(resolved)) =
-                resolve_from_probed_disks(&target.label(), intent_uuid, &anchor, &selected.disks)
-            {
-                rw_keys.insert(resolved.key);
-            }
-        }
     }
 
     let rep_access = if read_only {
@@ -798,6 +991,15 @@ fn open_pool_locked(
             true,
         ) {
             Ok(slice) => {
+                store.verify_claimed_slice(
+                    rep.key,
+                    &rep.path,
+                    meta_uuid,
+                    rep.slice_off,
+                    rep.slice_len,
+                    Some(FERRAID_META_TYPE_GUID),
+                    rep.is_whole_container(),
+                )?;
                 mirror_inputs.push((slice, ReplicaId::Disk(meta_uuid)));
                 mirror_coords.push(SliceCoord {
                     key: rep.key,
@@ -958,7 +1160,17 @@ fn open_pool_locked(
                 })?;
             let p_access = payload_access_for(disk.key);
             match store.open_file_dev(disk.key, &slice.path, p_access, true) {
-                Ok(_) => {}
+                Ok(_) => {
+                    store.verify_claimed_slice(
+                        disk.key,
+                        &slice.path,
+                        m.part_uuid,
+                        slice.slice_off,
+                        slice.slice_len,
+                        None,
+                        slice.origin == SliceOrigin::KernelPartitionLeaf,
+                    )?;
+                }
                 Err(e) if !m.has_config() && is_kernel_ebusy(&e) => {
                     if let Some(rc) = try_open_partition_leaf_for_member(
                         array_guid,
@@ -2213,5 +2425,311 @@ mod tests {
                 .any(|c| c.spare_path == spare_b && c.part_uuid == Some(data2_guid)),
             "multi-slice spare must emit slot 2 payload without .find() truncation: {cands:?}"
         );
+    }
+
+    #[test]
+    fn f3_phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
+        use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+        use crate::disk::member_format::{
+            commit_gpt_member, find_member_gpt_layout, placement_tail_policy, plan_gpt_member,
+        };
+        use ferraid_core::blockdev::AlignedBuf;
+        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::sealed::PAGE_SIZE;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+
+        // Part A: A forked stale/ejected spare carrying the same `array_guid`
+        // at seqno 2 with a conflicting document/lineage must NOT poison Phase 1
+        // `read_agree` or block assembly of the active pool.
+        let dir = tempdir();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let stale = dir.path().join("stale_fork.img");
+        let host_dir = dir.path().join("pools");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        for p in [&d0, &p0, &stale] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(16 << 20).unwrap();
+        }
+
+        let format_disk = |path: &Path, role: MemberRole| {
+            let b =
+                crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(path)
+                    .unwrap();
+            let (has_c, res) = placement_tail_policy(ConfigPlacement::All, role);
+            let plan = plan_gpt_member(path, &b, role, false, has_c, res, "f3pool").unwrap();
+            commit_gpt_member(path, &b, &plan).unwrap()
+        };
+        let fmt_d0 = format_disk(&d0, MemberRole::Data);
+        let fmt_p0 = format_disk(&p0, MemberRole::Parity);
+        let fmt_stale = format_disk(&stale, MemberRole::Data);
+
+        let array_guid = PoolGuid::from_bytes([0xF3; 16]).unwrap();
+        let usable = fmt_d0.usable_bytes.min(fmt_p0.usable_bytes);
+        let doc1 = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid,
+            array_name: PoolName::new("f3pool").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    fmt_d0.part_uuid,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    usable,
+                    fmt_d0.meta_part_uuid,
+                ),
+                MemberMeta::new_parity(
+                    fmt_p0.part_uuid,
+                    ParityKind::P,
+                    MemberState::Ok,
+                    usable,
+                    0,
+                    fmt_p0.meta_part_uuid,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+        let cfg_path = host_dir.join(array_guid.to_hex()).join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&cfg_path).unwrap();
+
+        let m_d0 = fmt_d0.meta_part_uuid.unwrap();
+        let m_p0 = fmt_p0.meta_part_uuid.unwrap();
+        let m_stale = fmt_stale.meta_part_uuid.unwrap();
+
+        let mut mirror = smol::block_on(ConfigMirror::format(
+            vec![
+                (fmt_d0.meta_slice.unwrap(), ReplicaId::Disk(m_d0)),
+                (fmt_p0.meta_slice.unwrap(), ReplicaId::Disk(m_p0)),
+                (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            doc1.clone(),
+        ))
+        .unwrap();
+        // Advance active pool to seqno 2 (`live-v2`).
+        smol::block_on(mirror.update(|m| {
+            m.array_name = PoolName::new("f3pool-v2").unwrap();
+        }))
+        .unwrap();
+        drop(mirror);
+
+        // Stamp `stale_fork` with a FORKED seqno-2 config (different lineage & name)
+        // for the SAME `array_guid` while NOT listed in `f3pool-v2`'s active members.
+        let mut stale_doc = doc1.clone();
+        stale_doc.members[0].part_uuid = fmt_stale.part_uuid;
+        stale_doc.members[0].meta_part_uuid = Some(m_stale);
+        let mut stale_mirror = smol::block_on(ConfigMirror::format(
+            vec![(fmt_stale.meta_slice.unwrap(), ReplicaId::Disk(m_stale))],
+            stale_doc,
+        ))
+        .unwrap();
+        smol::block_on(stale_mirror.update(|m| {
+            m.array_name = PoolName::new("f3pool-fork").unwrap();
+        }))
+        .unwrap();
+        drop(stale_mirror);
+
+        let mut opts = OpenPoolOptions::for_pool("f3pool-v2");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let opened = open_offline_pool(&[d0.clone(), p0.clone(), stale.clone()], &opts)
+            .expect("forked stale spare must be excluded in Phase 1 and must not block assembly");
+        assert_eq!(opened.seqno, 2);
+        assert_eq!(opened.meta.array_name, "f3pool-v2");
+        assert_eq!(opened.mirror.disk_count(), 2);
+        drop(opened);
+
+        // Part B: Torn prepare `Tentative(S+1)` marking `p0` Failed written ONLY
+        // to `d0` while `p0` + `host` remain at `Committed(S)` (`p0` still Ok).
+        // Phase 1 must union `Committed(S)` Ok meta_part_uuids so `p0` participates
+        // and the torn prepare is cleanly discarded back to `Committed(S)`.
+        let d0_layout = find_member_gpt_layout(&d0).unwrap().unwrap();
+        let d0_meta = FileDev::open(&d0, true)
+            .unwrap()
+            .slice(d0_layout.meta_start.unwrap(), d0_layout.meta_len.unwrap())
+            .unwrap();
+        let (d0_best, active_slot) = smol::block_on(
+            ferraid_core::config_store::read_best_with_slot(&d0_meta, Some(&array_guid)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(d0_best.seqno, 2);
+        let inactive_slot = 1 - active_slot;
+        let mut torn_meta = d0_best.meta.clone();
+        torn_meta.members[1].state = MemberState::Failed;
+        let page = ConfigPage::encode_page(
+            &torn_meta,
+            3,
+            d0_best.epoch + 1,
+            CommitPhase::Tentative,
+            d0_best.payload_hash,
+        )
+        .unwrap();
+        let mut buf = AlignedBuf::new(PAGE_SIZE);
+        buf.as_mut_slice().copy_from_slice(&page);
+        smol::block_on(async {
+            d0_meta
+                .write_at(u64::from(inactive_slot) * PAGE_SIZE as u64, &buf)
+                .await
+                .unwrap();
+            d0_meta.flush().await.unwrap();
+        });
+        drop(d0_meta);
+
+        // `open_offline_pool` must NOT falsely adopt `Tentative(3)` and must NOT hit
+        // phase drift; it discards torn `Tentative(3)` and keeps `p0` Ok at seqno 2.
+        let mut opts_torn = OpenPoolOptions::for_pool("f3pool-v2");
+        opts_torn.host_config_dirs = vec![host_dir];
+        let recovered = open_offline_pool(&[d0, p0], &opts_torn).expect(
+            "torn Tentative(S+1) marking p0 Failed must discard cleanly via Committed(S) union",
+        );
+        assert_eq!(recovered.seqno, 2);
+        assert_eq!(recovered.meta.members[1].state, MemberState::Ok);
+        assert_eq!(recovered.mirror.disk_count(), 2);
+        let _ = DEFAULT_META_PARTITION_BYTES;
+    }
+
+    #[test]
+    fn f2_and_f4_backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
+        use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+        use crate::disk::member_format::{
+            commit_gpt_member, placement_tail_policy, plan_gpt_member,
+        };
+
+        let dir = tempdir();
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        for p in [&d0, &d1] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(16 << 20).unwrap();
+        }
+        let mut fmt = {
+            let b =
+                crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&d0)
+                    .unwrap();
+            let (has_c, res) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+            let plan =
+                plan_gpt_member(&d0, &b, MemberRole::Data, false, has_c, res, "f4pool").unwrap();
+            commit_gpt_member(&d0, &b, &plan).unwrap()
+        };
+        drop(fmt.meta_slice.take());
+
+        let (key0, _, _) = device_key_for(&std::fs::metadata(&d0).unwrap()).unwrap();
+        let (key1, _, _) = device_key_for(&std::fs::metadata(&d1).unwrap()).unwrap();
+        assert_ne!(key0, key1);
+
+        // F-2: claiming or inspecting `d0` under `key1` must fail immediately.
+        let mut store = BackingStore::new();
+        assert!(
+            store
+                .open_file_dev(key1, &d0, AccessMode::ReadOnly, true)
+                .is_err(),
+            "exclusive open with mismatched DeviceKey must be rejected"
+        );
+        assert!(
+            store
+                .open_file_dev(key1, &d0, AccessMode::ReadOnly, false)
+                .is_err(),
+            "inspect open with mismatched DeviceKey must be rejected"
+        );
+
+        // Claim `d0` legitimately under `key0`.
+        store
+            .open_file_dev(key0, &d0, AccessMode::ReadOnly, true)
+            .unwrap();
+        let meta_pu = fmt.meta_part_uuid.unwrap();
+        let meta_start = fmt.meta_start.unwrap();
+        let meta_len = fmt.meta_len.unwrap();
+
+        // F-4: exact probe coordinates pass.
+        store
+            .verify_claimed_slice(
+                key0,
+                &d0,
+                fmt.part_uuid,
+                fmt.payload_start,
+                fmt.payload_len,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .verify_claimed_slice(
+                key0,
+                &d0,
+                meta_pu,
+                meta_start,
+                meta_len,
+                Some(FERRAID_META_TYPE_GUID),
+                false,
+            )
+            .unwrap();
+
+        // F-4: shifted offset, shifted length, wrong GPT type, or unknown PARTUUID all fail.
+        assert!(
+            store
+                .verify_claimed_slice(
+                    key0,
+                    &d0,
+                    fmt.part_uuid,
+                    fmt.payload_start + 4096,
+                    fmt.payload_len,
+                    None,
+                    false,
+                )
+                .is_err(),
+            "shifted payload offset must be caught"
+        );
+        assert!(
+            store
+                .verify_claimed_slice(
+                    key0,
+                    &d0,
+                    fmt.part_uuid,
+                    fmt.payload_start,
+                    fmt.payload_len - 4096,
+                    None,
+                    false,
+                )
+                .is_err(),
+            "shifted payload length must be caught"
+        );
+        assert!(
+            store
+                .verify_claimed_slice(
+                    key0,
+                    &d0,
+                    meta_pu,
+                    meta_start,
+                    meta_len,
+                    Some(FERRAID_INTENT_TYPE_GUID),
+                    false,
+                )
+                .is_err(),
+            "wrong GPT type GUID on claimed slice must be caught"
+        );
+        let bogus_pu = PartUuid::try_from(Guid([0x99; 16])).unwrap();
+        assert!(
+            store
+                .verify_claimed_slice(
+                    key0,
+                    &d0,
+                    bogus_pu,
+                    fmt.payload_start,
+                    fmt.payload_len,
+                    None,
+                    false,
+                )
+                .is_err(),
+            "missing PARTUUID on claimed GPT must be caught"
+        );
+        let _ = DEFAULT_META_PARTITION_BYTES;
     }
 }

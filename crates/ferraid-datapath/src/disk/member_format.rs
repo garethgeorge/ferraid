@@ -25,9 +25,10 @@
 //! (`BLKRRPART`) for member disks live behind the high-level operations in
 //! this module ([`plan_gpt_member`], [`commit_gpt_member`],
 //! [`probe_zero_touch_member`], [`find_member_gpt_layout`],
-//! [`prepare_spare_disk`], and [`wipe_member_disk`]) so callers outside `disk/`
+//! [`prepare_spare_disk`], and [`wipe_member_slices_locked`]) so callers outside `disk/`
 //! never import GPT internals directly.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -40,17 +41,21 @@ use ferraid_core::layout::align_down;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, PartUuid};
 
 use crate::disk::device::{
-    AccessKind, ExclusiveBacking, ReadWrite, lookup_kernel_partition_table_by_path,
-    open_exclusive_backing, open_inspect_backing,
+    AccessKind, DeviceKey, ExclusiveBacking, ReadWrite, fill_random_bytes,
+    lookup_kernel_partition_for_dev, lookup_kernel_partition_table, open_exclusive_backing,
+    open_inspect_backing, read_aligned_at, resolve_parent_dev_num,
 };
 use crate::disk::fs_atomic::{RegularFileSize, ensure_sized_regular_file, mon_group_gid};
 use crate::disk::gpt::{
-    self, DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES,
-    FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid,
-    plan_append_meta_partition, plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs,
-    write_gpt_layout,
+    self, DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES,
+    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptTable,
+    generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, reread_partition_table,
+    try_read_gpt_any_lbs, write_gpt_layout,
 };
-use crate::disk::preflight::{VerifiedTarget, has_ferraid_sealed_header};
+use crate::disk::identity_bind::guid_eq;
+use crate::disk::preflight::{
+    VerifiedTarget, check_mounts_and_holders_for_backing, probe_sealed_config_or_intent,
+};
 
 /// Tail reservation policy (`(has_config, reserve_tail_bytes)`) for a fresh
 /// disk of `role` under `placement`.
@@ -244,56 +249,52 @@ pub struct ZeroTouchMember {
 }
 
 /// Inspect `path` (held exclusively via `backing`) for zero-touch
-/// [`ZeroTouchMember`] geometry and GPT `part_uuid`.
+/// [`ZeroTouchMember`] geometry and GPT `part_uuid`, operating strictly on
+/// `backing` (zero `&Path` opens or re-stats).
 ///
 /// Raw unpartitioned disks/files and legacy MBR disks are rejected cleanly.
 pub fn probe_zero_touch_member<M: AccessKind>(
     path: &Path,
     backing: &ExclusiveBacking<M>,
 ) -> Result<ZeroTouchMember> {
-    probe_zero_touch_member_inner(
-        path,
-        backing.as_file(),
-        backing.len_bytes(),
-        u64::from(backing.logical_bs()),
-        backing.is_block(),
-        backing.is_partition(),
-    )
+    probe_zero_touch_member_with_gpt(path, backing).map(|(member, _)| member)
 }
 
-fn probe_zero_touch_member_inner(
+fn probe_zero_touch_member_with_gpt<M: AccessKind>(
     path: &Path,
-    file: &File,
-    dev_len: u64,
-    logical_bs: u64,
-    is_block: bool,
-    is_part: bool,
-) -> Result<ZeroTouchMember> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    backing: &ExclusiveBacking<M>,
+) -> Result<(ZeroTouchMember, Option<(GptTable, u64)>)> {
+    let dev_len = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs());
 
-    // 1. Kernel partition node: read and cross-check parent GPT for PARTUUID.
-    if is_part {
+    // 1. Kernel partition node: verify parent GPT strictly via `backing.dev_num()`.
+    if backing.is_partition() {
         let usable_bytes = align_down(dev_len, BLOCK_ALIGN as u64);
         ensure!(
             usable_bytes > 0,
             "partition {} ({dev_len} B) is smaller than {BLOCK_ALIGN} B",
             path.display()
         );
-        let id = lookup_kernel_partition_table_by_path(&canon).ok_or_else(|| {
+        let id = lookup_kernel_partition_for_dev(backing.dev_num()).ok_or_else(|| {
             anyhow::anyhow!(
                 "partition {} has no verified GPT parent partition entry (MBR or stale kernel partition table is unsupported)",
                 path.display()
             )
         })?;
-        return Ok(ZeroTouchMember {
-            usable_bytes,
-            payload_len: dev_len,
-            part_uuid: id.part_uuid,
-        });
+        return Ok((
+            ZeroTouchMember {
+                usable_bytes,
+                payload_len: dev_len,
+                part_uuid: id.part_uuid,
+            },
+            None,
+        ));
     }
 
     // 2. Whole disk or regular `.img` file carrying a valid GPT with a unique adoptable payload.
-    let Some(gpt) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block) else {
+    let Some(gpt) =
+        try_read_gpt_any_lbs(backing.as_file(), dev_len, logical_bs, backing.is_block())
+    else {
         bail!(
             "device {} has no valid UEFI GPT (GPT-only v2 does not support MBR or raw unpartitioned disks)",
             path.display()
@@ -323,17 +324,21 @@ fn probe_zero_touch_member_inner(
         "adopted GPT disk {} payload partition {part_uuid} ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
         path.display()
     );
-    Ok(ZeroTouchMember {
-        usable_bytes,
-        payload_len,
-        part_uuid,
-    })
+    Ok((
+        ZeroTouchMember {
+            usable_bytes,
+            payload_len,
+            part_uuid,
+        },
+        Some((gpt, payload_start)),
+    ))
 }
 
-/// Validated GPT layout plan for a member disk (`Phase A` of create/add).
+/// Validated GPT layout plan for a member disk (`Phase A` of create/add),
+/// bound to the planned backing device's [`DeviceKey`] and length.
 #[derive(Debug, Clone)]
 pub struct PlannedGptMember {
-    role: MemberRole,
+    key: DeviceKey,
     has_config: bool,
     wrote_gpt: bool,
     pub payload_part_uuid: PartUuid,
@@ -389,11 +394,10 @@ pub fn plan_gpt_member<M: AccessKind>(
     reserve_tail_bytes: u64,
     pool_name: &str,
 ) -> Result<PlannedGptMember> {
+    let key = backing.key();
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
-    let is_block = backing.is_block();
     let is_part = backing.is_partition();
-    let file = backing.as_file();
 
     if adopt {
         ensure!(
@@ -408,9 +412,17 @@ pub fn plan_gpt_member<M: AccessKind>(
                  pass the whole disk or use --config-placement parity / host",
                 path.display()
             );
-            let probed = probe_zero_touch_member(path, backing)?;
+        }
+
+        let (probed, existing_gpt) = probe_zero_touch_member_with_gpt(path, backing)?;
+        let (payload_start, tl, existing) = match existing_gpt {
+            Some((gpt, start)) => (start, gpt.logical_bs, Some(gpt)),
+            None => (0, logical_bs, None),
+        };
+
+        if !has_config {
             return Ok(PlannedGptMember {
-                role,
+                key,
                 has_config: false,
                 wrote_gpt: false,
                 payload_part_uuid: probed.part_uuid,
@@ -418,63 +430,15 @@ pub fn plan_gpt_member<M: AccessKind>(
                 disk_guid: [0u8; 16],
                 specs: Vec::new(),
                 dev_len,
-                logical_bs,
-                payload_start: 0,
+                logical_bs: tl,
+                payload_start,
                 payload_len: probed.payload_len,
                 meta_len: 0,
                 usable_bytes: probed.usable_bytes,
             });
         }
 
-        let Some(existing) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block) else {
-            bail!(
-                "data disk ({}) does not contain a valid UEFI GPT (GPT-only v2 requires GPT)",
-                path.display()
-            );
-        };
-        let tl = existing.logical_bs;
-        let payload = select_single_adoptable_payload(&existing, path)?;
-        let payload_part_uuid = payload.part_uuid_typed().ok_or_else(|| {
-            anyhow::anyhow!(
-                "data disk ({}) payload partition has all-zero PARTUUID",
-                path.display()
-            )
-        })?;
-        let payload_start = payload.start_bytes(tl);
-        let payload_len = payload.len_bytes(tl);
-        ensure!(
-            payload_start
-                .checked_add(payload_len)
-                .is_some_and(|e| e <= dev_len),
-            "data disk ({}) payload partition {payload_part_uuid} [{payload_start}..{}) exceeds device length {dev_len}",
-            path.display(),
-            payload_start.saturating_add(payload_len),
-        );
-        let usable_bytes = align_down(payload_len, BLOCK_ALIGN as u64);
-        ensure!(
-            usable_bytes > 0,
-            "data disk ({}) payload partition {payload_part_uuid} ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
-            path.display()
-        );
-
-        if !has_config {
-            return Ok(PlannedGptMember {
-                role,
-                has_config: false,
-                wrote_gpt: false,
-                payload_part_uuid,
-                meta_part_uuid: None,
-                disk_guid: existing.disk_guid,
-                specs: existing.partitions,
-                dev_len,
-                logical_bs: tl,
-                payload_start,
-                payload_len,
-                meta_len: 0,
-                usable_bytes,
-            });
-        }
-
+        let existing = existing.expect("non-partition adopt must yield parsed GPT");
         let appended = plan_append_meta_partition(&existing, pool_name).with_context(|| {
             format!(
                 "plan metadata partition append for existing disk ({})",
@@ -494,19 +458,19 @@ pub fn plan_gpt_member<M: AccessKind>(
             path.display()
         );
         return Ok(PlannedGptMember {
-            role,
+            key,
             has_config: true,
             wrote_gpt: true,
-            payload_part_uuid,
+            payload_part_uuid: probed.part_uuid,
             meta_part_uuid: Some(meta_part_uuid),
             disk_guid: existing.disk_guid,
             specs: appended.all_partitions,
             dev_len,
             logical_bs: tl,
             payload_start,
-            payload_len,
+            payload_len: probed.payload_len,
             meta_len,
-            usable_bytes,
+            usable_bytes: probed.usable_bytes,
         });
     }
 
@@ -556,7 +520,7 @@ pub fn plan_gpt_member<M: AccessKind>(
     };
 
     Ok(PlannedGptMember {
-        role,
+        key,
         has_config,
         wrote_gpt: true,
         payload_part_uuid,
@@ -582,6 +546,21 @@ pub fn commit_gpt_member(
     backing: &ExclusiveBacking<ReadWrite>,
     plan: &PlannedGptMember,
 ) -> Result<FormattedMember> {
+    ensure!(
+        backing.key() == plan.key,
+        "backing device {} ({}) does not match planned device ({})",
+        path.display(),
+        backing.key(),
+        plan.key
+    );
+    ensure!(
+        backing.len_bytes() == plan.dev_len,
+        "backing device {} length changed since planning ({} B != {} B)",
+        path.display(),
+        backing.len_bytes(),
+        plan.dev_len
+    );
+
     if !plan.wrote_gpt {
         return Ok(FormattedMember {
             part_uuid: plan.payload_part_uuid,
@@ -650,7 +629,6 @@ pub fn commit_gpt_member(
         (None, None, None, None)
     };
 
-    let _ = plan.role;
     Ok(FormattedMember {
         part_uuid: plan.payload_part_uuid,
         meta_part_uuid,
@@ -792,12 +770,59 @@ async fn zero_ab_header_pages<D: BlockDev>(
     dev.flush().await
 }
 
-/// Zero all Ferraid v2 `ConfigPage` and `IntentHeaderPage` A/B pairs on an
-/// already-locked [`ExclusiveBacking<ReadWrite>`] (supporting BOTH a direct
-/// Partition 2 / intent partition node AND a whole disk / `.img` whose GPT
-/// contains `FERRAID_META_TYPE_GUID` / `FERRAID_INTENT_TYPE_GUID` partitions).
-/// Returns `Ok(true)` if at least one metadata container was wiped.
-pub fn wipe_member_disk_locked(backing: &ExclusiveBacking<ReadWrite>) -> Result<bool> {
+fn has_nonzero_ab_header_pages(file: &File, logical_bs: u64, base: u64, len: u64) -> bool {
+    let slots = if len >= CONFIG_MIN_BYTES {
+        2u64
+    } else if len >= PAGE_SIZE as u64 {
+        1u64
+    } else {
+        0u64
+    };
+    let mut buf = AlignedBuf::new(PAGE_SIZE);
+    for slot in 0..slots {
+        let off = base + slot * PAGE_SIZE as u64;
+        if read_aligned_at(file, logical_bs, off, buf.as_mut_slice()).is_ok()
+            && buf.as_slice().iter().any(|&b| b != 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scoping rules for [`wipe_member_slices_locked`], preventing a wipe on a
+/// shared backing disk (e.g. an external intent SSD or another active member's
+/// disk) from clobbering sibling pools' or active members' metadata.
+#[derive(Debug, Clone)]
+pub struct WipeScope {
+    /// Pool GUID whose authenticated stale headers may be cleared when
+    /// `allow_unowned_pool_headers` is true.
+    pub array_guid: Guid,
+    /// Exact GPT `UniquePartitionGUID`s (`meta_part_uuid` / `intent_part_uuid`)
+    /// belonging to the target member; wiped unconditionally (even if their
+    /// header is corrupt) on any backing disk or matching partition leaf.
+    pub target_part_uuids: BTreeSet<PartUuid>,
+    /// Remaining active members' `meta_part_uuid` and `intent_part_uuid` values
+    /// that must never be wiped as unowned stale headers.
+    pub keep_part_uuids: BTreeSet<PartUuid>,
+    /// When `true` (only safe on an unshared backing not carrying any remaining
+    /// member, e.g. target's own unshared `payload_key` or a pool-owned disk in
+    /// `disk wipe`), also wipe any `FERRAID_META`/`FERRAID_INTENT` partition (or
+    /// raw container) carrying an authenticated header for `array_guid` whose
+    /// `part_uuid` is not in `keep_part_uuids`.
+    pub allow_unowned_pool_headers: bool,
+}
+
+/// Zero strictly the Ferraid v2 `ConfigPage` / `IntentHeaderPage` slices
+/// authorized by `scope` on an already-locked [`ExclusiveBacking<ReadWrite>`].
+///
+/// Never wipes sibling partitions belonging to other active members or other
+/// pools on shared disks. Returns `Ok(true)` if at least one authorized header
+/// pair was wiped.
+pub fn wipe_member_slices_locked(
+    backing: &ExclusiveBacking<ReadWrite>,
+    scope: &WipeScope,
+) -> Result<bool> {
     let file = backing.as_file();
     let len = backing.len_bytes();
     let lbs = u64::from(backing.logical_bs());
@@ -807,44 +832,77 @@ pub fn wipe_member_disk_locked(backing: &ExclusiveBacking<ReadWrite>) -> Result<
 
     let fdev = backing
         .clone_file_dev()
-        .with_context(|| format!("clone fd for wipe on {key}"))?;
+        .with_context(|| format!("clone fd for scoped wipe on {key}"))?;
     let zero_page = AlignedBuf::new(PAGE_SIZE);
 
-    // 1. Direct ConfigPage / IntentHeaderPage container on `backing`.
-    if has_ferraid_sealed_header(file, lbs, &fdev, 0, len) {
-        smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
-            .map_err(|e| anyhow::anyhow!("zero metadata on {key}: {e}"))?;
-        wiped = true;
-    }
-
-    // 2. Whole-disk GPT containing Ferraid metadata/intent partitions.
     if let Some(gpt) = try_read_gpt_any_lbs(file, len, lbs, is_block) {
         let mut target_parts = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
         target_parts.extend(gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES));
         for part in target_parts {
             let p_start = part.start_bytes(gpt.logical_bs);
             let p_len = part.len_bytes(gpt.logical_bs);
-            if p_start.saturating_add(p_len) <= len
-                && let Ok(slice) = fdev.slice(p_start, p_len)
-                && has_ferraid_sealed_header(file, lbs, &fdev, p_start, p_len)
-            {
+            if !p_start.checked_add(p_len).is_some_and(|end| end <= len) {
+                continue;
+            }
+            let part_uuid = part.part_uuid_typed();
+            let is_target = part_uuid.is_some_and(|pu| scope.target_part_uuids.contains(&pu));
+            let is_kept = part_uuid.is_some_and(|pu| scope.keep_part_uuids.contains(&pu));
+
+            let should_wipe = if is_target {
+                has_nonzero_ab_header_pages(file, lbs, p_start, p_len)
+            } else if scope.allow_unowned_pool_headers && !is_kept {
+                probe_sealed_config_or_intent(file, lbs, &fdev, p_start, p_len)
+                    .is_some_and(|(_, g)| g == Some(scope.array_guid))
+            } else {
+                false
+            };
+
+            if should_wipe && let Ok(slice) = fdev.slice(p_start, p_len) {
                 smol::block_on(zero_ab_header_pages(&slice, &zero_page)).map_err(|e| {
                     anyhow::anyhow!("zero GPT part {} metadata on {key}: {e}", part.part_num)
                 })?;
                 wiped = true;
             }
         }
+        return Ok(wiped);
+    }
+
+    // Non-GPT backing: kernel partition leaf or raw container file.
+    if backing.is_partition() {
+        let Some(id) = lookup_kernel_partition_for_dev(backing.dev_num()) else {
+            return Ok(false);
+        };
+        let is_meta_or_intent = guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
+            || guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID);
+        if !is_meta_or_intent {
+            return Ok(false);
+        }
+        let should_wipe = if scope.target_part_uuids.contains(&id.part_uuid) {
+            has_nonzero_ab_header_pages(file, lbs, 0, len)
+        } else if scope.allow_unowned_pool_headers && !scope.keep_part_uuids.contains(&id.part_uuid)
+        {
+            probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
+                .is_some_and(|(_, g)| g == Some(scope.array_guid))
+        } else {
+            false
+        };
+        if should_wipe {
+            smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
+                .map_err(|e| anyhow::anyhow!("zero partition metadata on {key}: {e}"))?;
+            wiped = true;
+        }
+        return Ok(wiped);
+    }
+
+    if probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
+        .is_some_and(|(_, g)| g == Some(scope.array_guid))
+    {
+        smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
+            .map_err(|e| anyhow::anyhow!("zero raw container metadata on {key}: {e}"))?;
+        wiped = true;
     }
 
     Ok(wiped)
-}
-
-/// Zero all Ferraid v2 `ConfigPage` and `IntentHeaderPage` A/B pairs at `path`.
-/// Acquires an exclusive read-write lock via [`open_exclusive_backing`] and
-/// delegates to [`wipe_member_disk_locked`].
-pub fn wipe_member_disk(path: &Path) -> Result<bool> {
-    let backing = open_exclusive_backing::<ReadWrite>(path)?;
-    wipe_member_disk_locked(&backing)
 }
 
 /// Specification parameters for single-pass offloaded live spare preparation
@@ -987,6 +1045,57 @@ pub fn prepare_spare_disk(
             };
             let meta_backing = open_exclusive_backing::<ReadWrite>(meta_path)
                 .map_err(|e| format!("open metadata partition {}: {e:#}", meta_path.display()))?;
+            check_mounts_and_holders_for_backing(meta_path, &meta_backing).map_err(|e| {
+                format!(
+                    "preflight metadata partition {}: {e:#}",
+                    meta_path.display()
+                )
+            })?;
+            if !meta_backing.is_partition() {
+                return Err(format!(
+                    "metadata path {} for reattach payload partition {} is not a kernel partition node",
+                    meta_path.display(),
+                    spare_path.display()
+                ));
+            }
+            let payload_parent = resolve_parent_dev_num(backing.dev_num().0, backing.dev_num().1);
+            let meta_parent =
+                resolve_parent_dev_num(meta_backing.dev_num().0, meta_backing.dev_num().1);
+            if payload_parent.is_none() || meta_parent != payload_parent {
+                return Err(format!(
+                    "metadata partition {} does not share a parent whole disk with payload partition {}",
+                    meta_path.display(),
+                    spare_path.display()
+                ));
+            }
+            let meta_parent_dev = meta_parent.expect("checked Some above");
+            let meta_id = lookup_kernel_partition_table(
+                meta_backing.dev_num().0,
+                meta_backing.dev_num().1,
+                meta_parent_dev,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "metadata partition {} has no verified parent GPT partition entry",
+                    meta_path.display()
+                )
+            })?;
+            if !guid_eq(&meta_id.gpt_type_guid, FERRAID_META_TYPE_GUID) {
+                return Err(format!(
+                    "metadata partition {} has GPT type {}, expected {FERRAID_META_TYPE_GUID}",
+                    meta_path.display(),
+                    meta_id.gpt_type_guid
+                ));
+            }
+            if let Some(expected_mu) = spec.expected_meta_uuid
+                && meta_id.part_uuid != expected_mu
+            {
+                return Err(format!(
+                    "metadata partition {} carries PARTUUID {} != expected {expected_mu}",
+                    meta_path.display(),
+                    meta_id.part_uuid
+                ));
+            }
             let meta_len = meta_backing.len_bytes();
             if meta_len < CONFIG_MIN_BYTES {
                 return Err(format!(
@@ -996,7 +1105,7 @@ pub fn prepare_spare_disk(
             }
             return Ok(PreparedSpareLayout::PartitionNode {
                 part_uuid: probed.part_uuid,
-                meta_part_uuid: spec.expected_meta_uuid,
+                meta_part_uuid: Some(meta_id.part_uuid),
                 payload_len: probed.usable_bytes,
                 separate_meta: Some((meta_path.clone(), meta_backing)),
             });
@@ -1123,22 +1232,15 @@ pub fn prepare_spare_disk(
     })
 }
 
-/// Generate a fresh RFC 4122 v4 / variant 1 128-bit [`Guid`] from `/dev/urandom`
+/// Generate a fresh RFC 4122 v4 / variant 1 128-bit [`Guid`] from `getrandom(2)`
 /// (identity generation lives in the daemon/engine only; `ferraid-core` stays
 /// sim-pure).
 pub fn generate_guid() -> Result<Guid> {
     let mut bytes = [0u8; 16];
-    read_urandom(&mut bytes)?;
+    fill_random_bytes(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     Ok(Guid(bytes))
-}
-
-fn read_urandom(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
-    f.read_exact(buf).context("read /dev/urandom")?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1296,6 +1398,7 @@ mod tests {
             ],
             lineage: Vec::new(),
         };
+        let array_guid = meta.array_guid.as_guid();
         let meta_slice = res.meta_slice.as_ref().unwrap().clone();
         smol::block_on(ConfigMirror::format(
             vec![(meta_slice, ReplicaId::Disk(meta_pu))],
@@ -1314,13 +1417,20 @@ mod tests {
         assert_eq!(layout.meta_part_uuid, Some(meta_pu));
         drop(res);
 
-        assert!(wipe_member_disk(disk.path()).unwrap());
+        let wipe_scope = WipeScope {
+            array_guid,
+            target_part_uuids: BTreeSet::from([meta_pu]),
+            keep_part_uuids: BTreeSet::new(),
+            allow_unowned_pool_headers: false,
+        };
+        let wipe_lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+        assert!(wipe_member_slices_locked(&wipe_lock, &wipe_scope).unwrap());
         let fdev = FileDev::open(disk.path(), false).unwrap();
         let slice = fdev
             .slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
             .unwrap();
         assert!(smol::block_on(read_best(&slice, None)).unwrap().is_none());
-        assert!(!wipe_member_disk(disk.path()).unwrap());
+        assert!(!wipe_member_slices_locked(&wipe_lock, &wipe_scope).unwrap());
     }
 
     #[test]
@@ -1894,6 +2004,249 @@ mod tests {
         assert!(
             decoy_gpt.is_none(),
             "prepare_spare_disk must NEVER open or write to the swapped path"
+        );
+    }
+
+    #[test]
+    fn f1_wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_pool_headers()
+    {
+        use crate::disk::gpt::{GptPartition, gpt_bytes_to_guid};
+
+        let dev_len = 16u64 << 20;
+        let lbs = 512u64;
+        let disk = temp_disk(dev_len);
+
+        let pool_a = PoolGuid::from_bytes([0xA1; 16]).unwrap();
+        let pool_b = PoolGuid::from_bytes([0xB2; 16]).unwrap();
+
+        let target_meta_raw = generate_gpt_uuid().unwrap();
+        let active_intent_raw = generate_gpt_uuid().unwrap();
+        let foreign_intent_raw = generate_gpt_uuid().unwrap();
+        let stale_unowned_raw = generate_gpt_uuid().unwrap();
+
+        let target_meta_pu = PartUuid::try_from(gpt_bytes_to_guid(&target_meta_raw)).unwrap();
+        let active_intent_pu = PartUuid::try_from(gpt_bytes_to_guid(&active_intent_raw)).unwrap();
+        let foreign_intent_pu = PartUuid::try_from(gpt_bytes_to_guid(&foreign_intent_raw)).unwrap();
+        let stale_unowned_pu = PartUuid::try_from(gpt_bytes_to_guid(&stale_unowned_raw)).unwrap();
+
+        let specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: target_meta_raw,
+                first_lba: (1 << 20) / lbs,
+                last_lba: (2 << 20) / lbs - 1,
+                attributes: 0,
+                name: "target-meta".into(),
+            },
+            GptPartition {
+                part_num: 2,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: active_intent_raw,
+                first_lba: (2 << 20) / lbs,
+                last_lba: (3 << 20) / lbs - 1,
+                attributes: 0,
+                name: "active-intent".into(),
+            },
+            GptPartition {
+                part_num: 3,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: foreign_intent_raw,
+                first_lba: (3 << 20) / lbs,
+                last_lba: (4 << 20) / lbs - 1,
+                attributes: 0,
+                name: "foreign-intent".into(),
+            },
+            GptPartition {
+                part_num: 4,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: stale_unowned_raw,
+                first_lba: (4 << 20) / lbs,
+                last_lba: (5 << 20) / lbs - 1,
+                attributes: 0,
+                name: "stale-unowned".into(),
+            },
+        ];
+        write_gpt_layout(
+            disk.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &specs,
+        )
+        .unwrap();
+
+        let sample_doc = |pool: PoolGuid, meta_pu: PartUuid| ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: pool,
+            array_name: PoolName::new("shared").unwrap(),
+            granule_size: 4096,
+            region_size: 16384,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members: vec![
+                MemberMeta::new_data(
+                    PartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    4 << 20,
+                    Some(meta_pu),
+                ),
+                MemberMeta::new_parity(
+                    PartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    4 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        let backing = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+        let fdev = backing.clone_file_dev().unwrap();
+        // Stamp all 4 partitions with real Ferraid headers.
+        smol::block_on(ConfigMirror::format(
+            vec![(
+                fdev.slice(1 << 20, 1 << 20).unwrap(),
+                ReplicaId::Disk(target_meta_pu),
+            )],
+            sample_doc(pool_a, target_meta_pu),
+        ))
+        .unwrap();
+        smol::block_on(format_parity_intent(
+            fdev.slice(2 << 20, 1 << 20).unwrap(),
+            &intent_params(
+                *pool_a.as_bytes(),
+                active_intent_pu.as_guid().0,
+                REGION,
+                64 * REGION,
+            ),
+        ))
+        .unwrap();
+        smol::block_on(format_parity_intent(
+            fdev.slice(3 << 20, 1 << 20).unwrap(),
+            &intent_params(
+                *pool_b.as_bytes(),
+                foreign_intent_pu.as_guid().0,
+                REGION,
+                64 * REGION,
+            ),
+        ))
+        .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(
+                fdev.slice(4 << 20, 1 << 20).unwrap(),
+                ReplicaId::Disk(stale_unowned_pu),
+            )],
+            sample_doc(pool_a, stale_unowned_pu),
+        ))
+        .unwrap();
+
+        // 1. Shared backing (`allow_unowned_pool_headers = false`): wipes ONLY `target_meta_pu`.
+        let shared_scope = WipeScope {
+            array_guid: pool_a.as_guid(),
+            target_part_uuids: BTreeSet::from([target_meta_pu]),
+            keep_part_uuids: BTreeSet::from([active_intent_pu]),
+            allow_unowned_pool_headers: false,
+        };
+        assert!(wipe_member_slices_locked(&backing, &shared_scope).unwrap());
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 1 << 20, 1 << 20)
+                .is_none(),
+            "target_meta_pu must be wiped"
+        );
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20)
+                .is_some(),
+            "active sibling intent on shared disk must NOT be wiped"
+        );
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20)
+                .is_some(),
+            "foreign pool intent on shared disk must NOT be wiped"
+        );
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20)
+                .is_some(),
+            "unowned header on shared disk must NOT be wiped when allow_unowned_pool_headers=false"
+        );
+
+        // 2. Unshared backing (`allow_unowned_pool_headers = true`): wipes ONLY unowned `pool_a`
+        //    header (slot 4), preserving BOTH kept `active_intent_pu` (slot 2) and foreign `pool_b` (slot 3).
+        let unshared_scope = WipeScope {
+            array_guid: pool_a.as_guid(),
+            target_part_uuids: BTreeSet::new(),
+            keep_part_uuids: BTreeSet::from([active_intent_pu]),
+            allow_unowned_pool_headers: true,
+        };
+        assert!(wipe_member_slices_locked(&backing, &unshared_scope).unwrap());
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20)
+                .is_none(),
+            "stale unowned pool_a header must be wiped when allow_unowned_pool_headers=true"
+        );
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20)
+                .is_some(),
+            "kept active_intent_pu must NEVER be wiped"
+        );
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20)
+                .is_some(),
+            "foreign pool_b header must NEVER be wiped"
+        );
+    }
+
+    #[test]
+    fn f27_commit_gpt_member_rejects_mismatched_backing_device_key_or_length() {
+        let disk_a = temp_disk(16 << 20);
+        let disk_b = temp_disk(16 << 20);
+        let lock_a = open_exclusive_backing::<ReadWrite>(disk_a.path()).unwrap();
+        let lock_b = open_exclusive_backing::<ReadWrite>(disk_b.path()).unwrap();
+
+        let plan = plan_gpt_member(
+            disk_a.path(),
+            &lock_a,
+            MemberRole::Data,
+            false,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
+            "bindpool",
+        )
+        .unwrap();
+
+        let key_err = commit_gpt_member(disk_b.path(), &lock_b, &plan)
+            .err()
+            .expect("commit with mismatched DeviceKey must fail");
+        assert!(
+            format!("{key_err:#}").contains("does not match planned device"),
+            "unexpected error: {key_err:#}"
+        );
+        drop(lock_b);
+        assert!(
+            read_member_gpt_table(disk_b.path()).unwrap().is_none(),
+            "mismatched backing disk_b must stay untouched"
+        );
+
+        // Growing disk_a after planning must also be rejected before any write.
+        lock_a.as_file().set_len(20 << 20).unwrap();
+        drop(lock_a);
+        let lock_a_grown = open_exclusive_backing::<ReadWrite>(disk_a.path()).unwrap();
+        let len_err = commit_gpt_member(disk_a.path(), &lock_a_grown, &plan)
+            .err()
+            .expect("commit with changed backing length must fail");
+        assert!(
+            format!("{len_err:#}").contains("length changed since planning"),
+            "unexpected error: {len_err:#}"
+        );
+        drop(lock_a_grown);
+        assert!(
+            read_member_gpt_table(disk_a.path()).unwrap().is_none(),
+            "resized disk_a must stay untouched"
         );
     }
 }

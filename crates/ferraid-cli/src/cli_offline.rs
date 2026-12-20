@@ -550,6 +550,16 @@ pub fn cmd_disk_remove(
     }
     let report = pool_admin::remove_disk_with_wipe(pool, &members, disk, wipe, &eff_opts)?;
     if plan_args.json {
+        let wipe_errors: Vec<serde_json::Value> = report
+            .wipe_errors
+            .iter()
+            .map(|(p, e)| {
+                serde_json::json!({
+                    "path": p.display().to_string(),
+                    "error": e,
+                })
+            })
+            .collect();
         print_json(&serde_json::json!({
             "status": "ok",
             "pool": pool,
@@ -561,6 +571,7 @@ pub fn cmd_disk_remove(
             },
             "wiped": report.wiped,
             "wiped_paths": report.wiped_paths,
+            "wipe_errors": wipe_errors,
             "parity_resync": report.parity_resync,
         }))?;
         return Ok(EXIT_OK);
@@ -577,13 +588,22 @@ pub fn cmd_disk_remove(
             "  ferraid metadata on removed member wiped ({} device(s))",
             report.wiped_paths.len()
         );
-    } else if wipe {
+    } else if wipe && report.wipe_errors.is_empty() {
         println!("  no ferraid metadata found on removed member to wipe");
-    } else if report.removed.has_config() {
+    } else if !wipe && report.removed.has_config() {
         println!(
             "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
              Run `ferraid disk wipe` before reusing it elsewhere."
         );
+    }
+    if !report.wipe_errors.is_empty() {
+        eprintln!(
+            "WARNING: member removal committed, but wiping metadata failed on {} device(s):",
+            report.wipe_errors.len()
+        );
+        for (path, err) in &report.wipe_errors {
+            eprintln!("  {}: {err}", path.display());
+        }
     }
     if report.parity_resync {
         println!(

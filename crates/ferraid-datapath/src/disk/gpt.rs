@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::AsRawFd;
 
@@ -217,11 +216,10 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Generate a fresh RFC 4122 v4 / variant 1 GUID in UEFI GPT mixed-endian byte
-/// order using `/dev/urandom`.
+/// order using `getrandom(2)`.
 pub fn generate_gpt_uuid() -> Result<[u8; 16]> {
     let mut raw = [0u8; 16];
-    let mut f = File::open("/dev/urandom").context("open /dev/urandom")?;
-    f.read_exact(&mut raw).context("read /dev/urandom")?;
+    crate::disk::device::fill_random_bytes(&mut raw)?;
     // In GPT mixed-endian layout, group 3 (bytes 6..8) is little-endian so the
     // high version byte sits at index 7; group 4 (bytes 8..10) is big-endian so
     // the variant byte sits at index 8.
@@ -1964,11 +1962,10 @@ mod tests {
             tmp
         };
 
-        // Primary entry array overlapping PMBR (0), primary header (1), usable range (3..),
-        // or backup area.
+        // Primary entry array overlapping usable range or backup area, with a
+        // 100% CRC-valid entry array placed at each bad LBA so rejection MUST
+        // come from the disjointness check (not entries CRC mismatch).
         for bad_entry_lba in [
-            0,
-            1,
             3,
             first_usable - 1,
             first_usable,
@@ -1976,26 +1973,81 @@ mod tests {
             backup_lba - array_lbas,
         ] {
             let tmp = make_valid_disk();
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, bad_entry_lba, &[]);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "primary entry_lba={bad_entry_lba} (valid CRC) must be rejected"
+            );
+        }
+
+        // Primary entry_lba < 2 with a 1-LBA CRC-valid entry array at LBA 0
+        // (does NOT overwrite primary header at LBA 1, directly exercising `entry_lba < 2`).
+        {
+            let tmp = make_valid_disk();
+            let zero_lba = vec![0u8; lbs as usize];
+            tmp.as_file().write_all_at(&zero_lba, 0).unwrap();
+            let entries_crc = crc32_ieee(&zero_lba);
             mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
-                hdr[72..80].copy_from_slice(&bad_entry_lba.to_le_bytes());
+                hdr[72..80].copy_from_slice(&0u64.to_le_bytes());
+                hdr[80..84].copy_from_slice(&4u32.to_le_bytes()); // 4 * 128 = 512 B = 1 LBA
+                hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
             });
             assert!(
                 read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
                     .unwrap()
                     .is_none(),
-                "primary entry_lba={bad_entry_lba} must be rejected"
+                "primary entry_lba=0 (1-LBA valid CRC) must be rejected"
             );
         }
 
-        // Backup entry array overlapping usable range, backup header, or primary area.
-        for bad_entry_lba in [
-            0,
-            1,
-            2,
-            last_usable,
-            backup_lba - array_lbas + 1,
-            backup_lba,
-        ] {
+        // Primary entry_lba == 1 overlaps header itself.
+        {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
+                hdr[72..80].copy_from_slice(&1u64.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "primary entry_lba=1 must be rejected"
+            );
+        }
+
+        // Backup entry array overlapping primary area or usable range, with
+        // CRC-valid entry array written at each bad LBA.
+        for bad_entry_lba in [0, 1, 2, last_usable] {
+            let tmp = make_valid_disk();
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, backup_lba, bad_entry_lba, &[]);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, backup_lba)
+                    .unwrap()
+                    .is_none(),
+                "backup entry_lba={bad_entry_lba} (valid CRC) must be rejected"
+            );
+        }
+
+        // Backup `entry_last_lba >= header_lba` with a 100% CRC-valid entry
+        // array placed strictly past `backup_lba` on a grown disk (does NOT
+        // overwrite `header_lba`, directly exercising `entry_last_lba >= header_lba`).
+        {
+            let tmp = make_valid_disk();
+            let grown_len = dev_len + (1 << 20);
+            tmp.as_file().set_len(grown_len).unwrap();
+            let bad_entry_lba = backup_lba + 1;
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, backup_lba, bad_entry_lba, &[]);
+            assert!(
+                read_gpt_at(tmp.as_file(), grown_len, lbs, backup_lba)
+                    .unwrap()
+                    .is_none(),
+                "backup entry_lba={bad_entry_lba} >= header_lba (valid CRC) must be rejected"
+            );
+        }
+
+        // Backup entry array overlapping backup header itself.
+        for bad_entry_lba in [backup_lba - array_lbas + 1, backup_lba] {
             let tmp = make_valid_disk();
             mutate_header_rechecksum(tmp.as_file(), lbs, backup_lba, |hdr| {
                 hdr[72..80].copy_from_slice(&bad_entry_lba.to_le_bytes());
@@ -2019,6 +2071,39 @@ mod tests {
             write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &[]).unwrap();
             tmp
         };
+
+        // 0. Positive control: valid disjoint partitions with unique non-zero
+        //    UUIDs written via `write_raw_entries_rechecksum` parse cleanly.
+        {
+            let tmp = make_base();
+            let parts = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 2048,
+                    last_lba: 4095,
+                    attributes: 0,
+                    name: "valid-a".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 4096,
+                    last_lba: 6143,
+                    attributes: 0,
+                    name: "valid-b".into(),
+                },
+            ];
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, 2, &parts);
+            let parsed = read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                .unwrap()
+                .expect("positive control with valid disjoint partitions must parse Some");
+            assert_eq!(parsed.partitions.len(), 2);
+            assert_eq!(parsed.partitions[0].part_uuid, parts[0].part_uuid);
+            assert_eq!(parsed.partitions[1].part_uuid, parts[1].part_uuid);
+        }
 
         // 1. Touching on inclusive boundary LBA (p1.last_lba == p2.first_lba).
         {

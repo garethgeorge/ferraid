@@ -683,11 +683,15 @@ fn run(
                     channel.eventfd_raw(),
                     &mut *doorbell_buf as *mut u64 as *mut u8,
                 ) {
+                    reactor.cancel_and_drain();
                     break Err(e);
                 }
             }
             Ok(false) => {}
-            Err(e) => break Err(e),
+            Err(e) => {
+                reactor.cancel_and_drain();
+                break Err(e);
+            }
         }
     };
 

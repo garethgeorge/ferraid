@@ -139,7 +139,7 @@ impl BackingInner {
 /// ONLY via [`open_exclusive_backing`].
 ///
 /// - `ExclusiveBacking<ReadWrite>` is required by destructive disk mutations
-///   (`commit_gpt_member`, `wipe_member_disk_locked`, `prepare_spare_disk`).
+///   (`commit_gpt_member`, `wipe_member_slices_locked`, `prepare_spare_disk`).
 /// - `ExclusiveBacking<ReadOnly>` proves an exclusive read-only lock without
 ///   write capability.
 /// - On Linux block devices: `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant
@@ -878,6 +878,37 @@ pub fn lookup_kernel_partition_table(
     lookup_kernel_partition_table_in(Path::new("/sys"), Path::new("/dev"), maj, min, parent)
 }
 
+/// Fill `buf` with cryptographic random bytes from Linux `getrandom(2)`,
+/// retrying on `EINTR` and looping on short reads (no `/dev/urandom` open).
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let rem = &mut buf[offset..];
+        // Safety: `rem.as_mut_ptr()` points to `rem.len()` valid writable bytes.
+        let rc = unsafe { libc::getrandom(rem.as_mut_ptr().cast(), rem.len(), 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("getrandom(2) failed");
+        }
+        if rc == 0 {
+            bail!("getrandom(2) returned 0 bytes");
+        }
+        offset += rc as usize;
+    }
+    Ok(())
+}
+
+/// Best-effort lookup of verified GPT identity for a Linux kernel block
+/// partition node by its already-opened `(major, minor)` device number,
+/// resolving the parent whole disk via sysfs with zero `&Path` re-stat.
+pub fn lookup_kernel_partition_for_dev(dev_num: (u32, u32)) -> Option<KernelPartitionIdentity> {
+    let parent = resolve_parent_dev_num(dev_num.0, dev_num.1)?;
+    lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
+}
+
 /// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
 /// device path.
 pub fn lookup_kernel_partition_table_by_path(path: &Path) -> Option<KernelPartitionIdentity> {
@@ -885,9 +916,7 @@ pub fn lookup_kernel_partition_table_by_path(path: &Path) -> Option<KernelPartit
     if !md.file_type().is_block_device() {
         return None;
     }
-    let (maj, min) = rdev_major_minor(md.rdev());
-    let parent = resolve_parent_dev_num(maj, min)?;
-    lookup_kernel_partition_table(maj, min, parent)
+    lookup_kernel_partition_for_dev(rdev_major_minor(md.rdev()))
 }
 
 /// Acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on an already
@@ -1059,6 +1088,231 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SkipState {
+        None,
+        /// Saw `#[cfg(test)]`, skipping stacked attrs/comments/header until
+        /// either `;` (statement item) or `{` (braced block).
+        AwaitItemBody,
+        /// Inside a `#[cfg(test)]` braced item (`depth > 0`).
+        InBraces(usize),
+    }
+
+    /// Extract non-`#[cfg(test)]` production `(1_based_lineno, line)` slices
+    /// from a Rust source file. Strips ONLY the single item or braced block
+    /// annotated by each `#[cfg(test)]` attribute (never truncating subsequent
+    /// production code in the file).
+    fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        let mut state = SkipState::None;
+        let mut in_block_comment = 0usize;
+
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if state == SkipState::None {
+                if in_block_comment == 0 && trimmed.starts_with("#[cfg(test)]") {
+                    state = SkipState::AwaitItemBody;
+                    // Handle inline single-line `#[cfg(test)] use foo;` or `#[cfg(test)] fn x() {}`.
+                    let rest = trimmed["#[cfg(test)]".len()..].trim();
+                    if !rest.is_empty() {
+                        advance_skip_state(rest, &mut state, &mut in_block_comment);
+                    }
+                    continue;
+                }
+                // Track block comments even in production code so `/* #[cfg(test)] */`
+                // cannot trigger a false skip.
+                update_block_comment_depth(line, &mut in_block_comment);
+                out.push((idx + 1, line));
+            } else {
+                advance_skip_state(line, &mut state, &mut in_block_comment);
+            }
+        }
+        out
+    }
+
+    fn update_block_comment_depth(line: &str, block_depth: &mut usize) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if *block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    in_str = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = true;
+            }
+            i += 1;
+        }
+    }
+
+    fn advance_skip_state(line: &str, state: &mut SkipState, block_depth: &mut usize) {
+        let trimmed = line.trim();
+        if *state == SkipState::AwaitItemBody
+            && *block_depth == 0
+            && (trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#["))
+        {
+            return;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        let mut in_char = false;
+        while i < bytes.len() {
+            if *block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    in_str = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_char {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    in_char = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            // Distinguish char literals (`'a'`, `'\''`) from lifetimes (`'a`, `'static`).
+            if bytes[i] == b'\'' {
+                if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                    in_char = true;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            match (*state, bytes[i]) {
+                (SkipState::AwaitItemBody, b';') => {
+                    *state = SkipState::None;
+                    return;
+                }
+                (SkipState::AwaitItemBody, b'{') => {
+                    *state = SkipState::InBraces(1);
+                }
+                (SkipState::InBraces(d), b'{') => {
+                    *state = SkipState::InBraces(d + 1);
+                }
+                (SkipState::InBraces(1), b'}') => {
+                    *state = SkipState::None;
+                    return;
+                }
+                (SkipState::InBraces(d), b'}') if d > 1 => {
+                    *state = SkipState::InBraces(d - 1);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn extract_production_lines_keeps_code_after_inline_cfg_test_items() {
+        let sample = "\
+use a::b;
+#[cfg(test)]
+use test_only::helper;
+pub fn prod_after_use() {
+    let _ = File::open(\"caught1\");
+}
+#[cfg(test)]
+fn test_helper<'a>(x: &'a str) {
+    let _ = \"{\";
+    let _ = File::open(\"ignored_helper\");
+}
+pub fn prod_after_fn() {
+    let _ = fs::write(\"caught2\", b\"x\");
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        let _ = File::open(\"ignored_mod\");
+    }
+}
+";
+        let prod = extract_production_lines(sample);
+        let text: Vec<&str> = prod.iter().map(|(_, l)| l.trim()).collect();
+        assert!(text.contains(&"let _ = File::open(\"caught1\");"));
+        assert!(text.contains(&"let _ = fs::write(\"caught2\", b\"x\");"));
+        assert!(!text.iter().any(|l| l.contains("ignored_helper")));
+        assert!(!text.iter().any(|l| l.contains("ignored_mod")));
+    }
+
+    #[test]
+    fn fill_random_bytes_returns_non_trivial_entropy() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_random_bytes(&mut a).unwrap();
+        fill_random_bytes(&mut b).unwrap();
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn no_unwrapped_file_dev_opens_in_production() {
         fn is_raw_open_allowlisted(crates_dir: &Path, path: &Path) -> bool {
@@ -1068,8 +1322,7 @@ mod tests {
             matches!(
                 rel.to_str(),
                 Some(
-                    "ferraid-datapath/src/disk/device.rs"
-                        | "ferraid-datapath/src/disk/fs_atomic.rs"
+                    "ferraid-datapath/src/disk/fs_atomic.rs"
                         | "ferraid-datapath/src/disk/pool_lock.rs"
                         | "ferraid-datapath/src/ublk/passthrough.rs"
                 )
@@ -1102,8 +1355,7 @@ mod tests {
                 let Ok(src) = fs::read_to_string(&path) else {
                     continue;
                 };
-                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
-                for (lineno, line) in prod.lines().enumerate() {
+                for (lineno, line) in extract_production_lines(&src) {
                     let trimmed = line.trim();
                     if trimmed.starts_with("//") {
                         continue;
@@ -1111,18 +1363,19 @@ mod tests {
                     if trimmed.contains("FileDev::open(")
                         || trimmed.contains("FileDev::open_locked(")
                     {
-                        hits.push(format!("{}:{}: {trimmed}", path.display(), lineno + 1));
+                        hits.push(format!("{}:{lineno}: {trimmed}", path.display()));
                     }
                     if !allow_raw_open
                         && (trimmed.contains("OpenOptions::new(")
+                            || trimmed.contains("File::open(")
                             || trimmed.contains("File::create(")
                             || trimmed.contains("File::create_new(")
-                            || trimmed.contains("File::options("))
+                            || trimmed.contains("File::options(")
+                            || trimmed.contains("fs::write("))
                     {
                         hits.push(format!(
-                            "{}:{}: disallowed raw file open: {trimmed}",
-                            path.display(),
-                            lineno + 1
+                            "{}:{lineno}: disallowed raw file open/write: {trimmed}",
+                            path.display()
                         ));
                     }
                 }
@@ -1143,7 +1396,7 @@ mod tests {
         );
         assert!(
             hits.is_empty(),
-            "found unwrapped FileDev::open / FileDev::open_locked or raw file opens in production code:\n{}",
+            "found unwrapped FileDev::open / FileDev::open_locked or raw file opens/writes in production code:\n{}",
             hits.join("\n")
         );
     }

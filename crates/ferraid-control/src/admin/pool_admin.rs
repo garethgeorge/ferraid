@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
@@ -34,27 +35,28 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT};
 
-use crate::admin::pool_create::{DataInitMode, best_effort_udevadm_settle};
-use ferraid_datapath::disk::assemble::{MirrorReplicaTag, OpenPoolOptions, open_offline_pool};
+use crate::admin::pool_create::{DataInitMode, HostFileStaging, best_effort_udevadm_settle};
+use ferraid_datapath::disk::assemble::{
+    MirrorReplicaTag, OfflineDisk, OpenPoolOptions, open_offline_pool,
+};
 use ferraid_datapath::disk::device::{
     AnyExclusiveBacking, DeviceKey, ExclusiveBacking, ReadOnly, ReadWrite, is_block_partition,
-    open_exclusive_backing,
+    lookup_kernel_partition_for_dev, open_exclusive_backing, open_inspect_backing,
 };
 use ferraid_datapath::disk::host_config::{
-    create_or_ensure_config_img, effective_intent_dir, host_config_paths_for_pool,
-    lookup_host_pool, matches_pool_selector, pool_intent_path, resolve_host_config_dirs,
-    scan_host_configs_in_dirs,
+    effective_intent_dir, host_config_paths_for_pool, matches_pool_selector, pool_intent_path,
+    resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{
-    PlannedGptMember, ZeroTouchMember, commit_gpt_member, ensure_external_intent_file,
-    format_host_intent_file, format_parity_intent, intent_params_with_epoch, placement_tail_policy,
-    plan_gpt_member, probe_zero_touch_member, wipe_member_disk, wipe_member_disk_locked,
+    PlannedGptMember, WipeScope, ZeroTouchMember, commit_gpt_member, format_host_intent_file,
+    format_parity_intent, intent_params_with_epoch, placement_tail_policy, plan_gpt_member,
+    probe_zero_touch_member, wipe_member_slices_locked,
 };
 use ferraid_datapath::disk::preflight::{
     PreflightOpts, TargetRole, VerifiedTarget, check_mounts_and_holders_for_backing,
     dedup_canonical_devices, preflight_and_lock,
 };
-use ferraid_datapath::disk::probe::{ProbeOptions, group_probed_pools, probe_disks};
+use ferraid_datapath::disk::probe::ProbeOptions;
 use ferraid_datapath::disk::rebuild_state::{
     member_matches_part_uuid, read_rebuild_state, rebuild_state_path, remove_rebuild_state,
 };
@@ -74,8 +76,8 @@ pub struct LocatedPool {
     pub mirror: ConfigMirror<FileDev>,
     /// Tags aligned 1:1 with `mirror.replicas()`.
     pub mirror_tags: Vec<MirrorReplicaTag>,
-    /// Located member disks by member GPT Partition 1 UUID (`part_uuid`).
-    pub disks: BTreeMap<Guid, LocatedDisk>,
+    /// Located member disks by member GPT payload UUID (`part_uuid`).
+    pub disks: BTreeMap<Guid, OfflineDisk>,
     /// Whether this pool has a local `config.img` in any configured host config dir.
     pub locality: PoolLocality,
     /// Equal host config directories used when opening this pool.
@@ -88,69 +90,25 @@ pub struct LocatedPool {
     _locks: BTreeMap<DeviceKey, AnyExclusiveBacking>,
 }
 
-/// One located member disk.
-pub struct LocatedDisk {
-    pub path: PathBuf,
-    /// Open payload slice (`None` when only Partition 2 is present).
-    pub dev: Option<FileDev>,
-    /// Already-sliced Partition 2 `ConfigPage` container (`Some` when present).
-    pub meta_dev: Option<FileDev>,
-    /// Already-sliced dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition.
-    pub intent_part: Option<FileDev>,
-    /// Separate Partition 2 path when distinct from `path` (kernel partition nodes).
-    pub meta_path: Option<PathBuf>,
-    /// Byte offset inside the backing device/file (`0` for kernel partitions).
-    pub payload_offset: u64,
-    /// Logical payload length in bytes.
-    pub payload_len: u64,
-    /// Backing `DeviceKey` for payload slice (indexes into `LocatedPool::_locks`).
-    payload_key: Option<DeviceKey>,
-    /// Backing `DeviceKey` for Partition 2 config slice.
-    meta_key: Option<DeviceKey>,
-    /// Backing `DeviceKey` for dedicated GPT intent partition.
-    intent_key: Option<DeviceKey>,
-    /// Backing path for dedicated GPT intent partition (may differ from `path`).
-    intent_path: Option<PathBuf>,
-}
-
-impl LocatedDisk {
-    fn dedicated_intent_dev(&self) -> Result<FileDev> {
-        self.intent_part.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "parity disk {} dedicated intent partition not found",
-                self.path.display()
-            )
-        })
+fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
+    let mut out: Vec<(DeviceKey, PathBuf)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(k) = d.payload_key
+        && seen.insert(k)
+    {
+        out.push((k, d.path.clone()));
     }
-
-    fn wipe_targets(&self) -> Vec<(DeviceKey, PathBuf)> {
-        let mut out: Vec<(DeviceKey, PathBuf)> = Vec::new();
-        let mut seen = BTreeSet::new();
-        if let Some(k) = self.payload_key
-            && seen.insert(k)
-        {
-            out.push((k, self.path.clone()));
-        }
-        if let Some(k) = self.meta_key
-            && seen.insert(k)
-        {
-            out.push((
-                k,
-                self.meta_path.clone().unwrap_or_else(|| self.path.clone()),
-            ));
-        }
-        if let Some(k) = self.intent_key
-            && seen.insert(k)
-        {
-            out.push((
-                k,
-                self.intent_path
-                    .clone()
-                    .unwrap_or_else(|| self.path.clone()),
-            ));
-        }
-        out
+    if let Some(k) = d.meta_key
+        && seen.insert(k)
+    {
+        out.push((k, d.meta_path.clone().unwrap_or_else(|| d.path.clone())));
     }
+    if let Some(k) = d.intent_key
+        && seen.insert(k)
+    {
+        out.push((k, d.intent_path.clone().unwrap_or_else(|| d.path.clone())));
+    }
+    out
 }
 
 fn open_pool_internal(
@@ -174,32 +132,13 @@ fn open_pool_internal(
     opts.rw_member_spec = rw_member_spec.map(str::to_string);
 
     let off = open_offline_pool(devices, &opts)?;
-    let mut disks: BTreeMap<Guid, LocatedDisk> = BTreeMap::new();
-    for (guid, d) in off.disks {
-        disks.insert(
-            guid,
-            LocatedDisk {
-                path: d.path,
-                dev: d.dev,
-                meta_dev: d.meta_dev,
-                intent_part: d.intent_part.map(|(dev, _loc)| dev),
-                meta_path: d.meta_path,
-                payload_offset: d.payload_offset,
-                payload_len: d.payload_len,
-                payload_key: d.payload_key,
-                meta_key: d.meta_key,
-                intent_key: d.intent_key,
-                intent_path: d.intent_path,
-            },
-        );
-    }
 
     Ok(LocatedPool {
         meta: off.meta,
         seqno: off.seqno,
         mirror: off.mirror,
         mirror_tags: off.mirror_tags,
-        disks,
+        disks: off.disks,
         locality: off.locality,
         host_config_dirs: resolve_host_config_dirs(host_config_dirs),
         intent_log_dir: off.intent_log_dir,
@@ -234,13 +173,6 @@ fn require_ok_members_present(lp: &LocatedPool, skip: Option<Guid>) -> Result<()
         }
     }
     Ok(())
-}
-
-fn resolve_local_pool_guid(pool: &str, host_config_dirs: &[PathBuf]) -> Option<Guid> {
-    lookup_host_pool(pool, host_config_dirs)
-        .ok()
-        .flatten()
-        .map(|env| env.meta.array_guid.as_guid())
 }
 
 fn acquire_pool_lock_for(
@@ -282,11 +214,23 @@ fn open_pool_locked_with_rw_spec(
     allow_bind_errors: bool,
     rw_member_spec: Option<&str>,
 ) -> Result<LockedPool> {
-    let pre_lock = if let Some(guid) = resolve_local_pool_guid(pool, host_config_dirs) {
-        Some(acquire_pool_lock_for(run_dir, guid)?)
-    } else {
-        None
-    };
+    // Global lock order: lockless select -> PoolLockGuard by GUID -> open (device flocks + 2PC).
+    let selected = select_pool(
+        pool,
+        member_devices,
+        &SelectPoolOptions {
+            host_config_dirs: resolve_host_config_dirs(host_config_dirs),
+            include_host_configs: true,
+            reject_other_disk_pools: true,
+            probe: ProbeOptions {
+                skip_unreadable: false,
+                scan_dir: None,
+                auto_scan_when_empty: false,
+            },
+        },
+    )?;
+    let expected_guid = selected.array_guid;
+    let pool_lock = acquire_pool_lock_for(run_dir, expected_guid)?;
     let lp = open_pool_internal(
         pool,
         member_devices,
@@ -294,10 +238,11 @@ fn open_pool_locked_with_rw_spec(
         allow_bind_errors,
         rw_member_spec,
     )?;
-    let pool_lock = match pre_lock {
-        Some(guard) => guard,
-        None => acquire_pool_lock_for(run_dir, lp.meta.array_guid.as_guid())?,
-    };
+    ensure!(
+        lp.meta.array_guid.as_guid() == expected_guid,
+        "pool GUID changed between select ({expected_guid}) and open ({})",
+        lp.meta.array_guid
+    );
     Ok(LockedPool {
         lp,
         _pool_lock: pool_lock,
@@ -385,7 +330,16 @@ fn mark_all_parity_dirty(
                     m.label()
                 );
             };
-            let idev = d.dedicated_intent_dev()?;
+            let idev = d
+                .intent_part
+                .as_ref()
+                .map(|(dev, _)| dev.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "parity disk {} dedicated intent partition not found",
+                        d.path.display()
+                    )
+                })?;
             smol::block_on(format_parity_intent(idev, &iparams))
                 .with_context(|| format!("recreate dedicated intent partition on {}", m.label()))?;
         } else {
@@ -764,6 +718,9 @@ pub struct RemoveReport {
     pub wiped: bool,
     /// Backing device path(s) whose ferraid metadata was erased.
     pub wiped_paths: Vec<PathBuf>,
+    /// Non-fatal post-commit metadata wipe failures (`(path, error)`).
+    /// Config removal and local state cleanup have already committed.
+    pub wipe_errors: Vec<(PathBuf, String)>,
 }
 
 /// OFFLINE `remove` with optional in-lock metadata wipe (`--wipe-metadata`).
@@ -795,6 +752,24 @@ fn remove_disk_inner(
     wipe: bool,
     opts: &RemoveOptions,
 ) -> Result<RemoveReport> {
+    remove_disk_inner_with_wiper(
+        pool,
+        member_devices,
+        spec,
+        wipe,
+        opts,
+        wipe_member_slices_locked,
+    )
+}
+
+fn remove_disk_inner_with_wiper(
+    pool: &str,
+    member_devices: &[PathBuf],
+    spec: &str,
+    wipe: bool,
+    opts: &RemoveOptions,
+    wiper: impl Fn(&ExclusiveBacking<ReadWrite>, &WipeScope) -> Result<bool>,
+) -> Result<RemoveReport> {
     let mut locked = open_pool_locked_with_rw_spec(
         pool,
         member_devices,
@@ -809,7 +784,15 @@ fn remove_disk_inner(
         .resolve_member_spec(spec)
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let wipe_targets: Vec<(DeviceKey, PathBuf)> = if wipe {
+    #[derive(Default)]
+    struct RemoveWipePlan {
+        targets: Vec<(DeviceKey, PathBuf)>,
+        target_payload_key: Option<DeviceKey>,
+        keep_part_uuids: BTreeSet<PartUuid>,
+        remaining_keys: BTreeSet<DeviceKey>,
+    }
+
+    let wipe_plan = if wipe {
         let Some(d) = lp.disks.get(&target.part_uuid.as_guid()) else {
             bail!(
                 "cannot --wipe-metadata: member {} ({}) is not attached/present",
@@ -817,7 +800,7 @@ fn remove_disk_inner(
                 target.part_uuid
             );
         };
-        let targets = d.wipe_targets();
+        let targets = disk_wipe_targets(d);
         if targets.is_empty() {
             bail!(
                 "cannot --wipe-metadata: member {} ({}) has no locked backing device",
@@ -835,9 +818,35 @@ fn remove_disk_inner(
                 path.display()
             );
         }
-        targets
+        let mut keep_part_uuids = BTreeSet::new();
+        let mut remaining_keys = BTreeSet::new();
+        for m in &lp.meta.members {
+            if m.part_uuid == target.part_uuid {
+                continue;
+            }
+            if let Some(mpu) = m.meta_part_uuid {
+                keep_part_uuids.insert(mpu);
+            }
+            if let Some(ipu) = m.intent_part_uuid() {
+                keep_part_uuids.insert(ipu);
+            }
+            if let Some(od) = lp.disks.get(&m.part_uuid.as_guid()) {
+                for k in [od.payload_key, od.meta_key, od.intent_key]
+                    .into_iter()
+                    .flatten()
+                {
+                    remaining_keys.insert(k);
+                }
+            }
+        }
+        RemoveWipePlan {
+            targets,
+            target_payload_key: d.payload_key,
+            keep_part_uuids,
+            remaining_keys,
+        }
     } else {
-        Vec::new()
+        RemoveWipePlan::default()
     };
 
     if target.role() == MemberRole::Data && target.state == MemberState::Ok {
@@ -889,6 +898,7 @@ fn remove_disk_inner(
     let parity_resync = parity_marked > 0;
 
     let target_uuid = target.part_uuid;
+    let pool_guid = lp.meta.array_guid.as_guid();
     let pool_id = lp.meta.array_guid.to_hex();
     let config_placement = lp.meta.config_placement;
     let (seqno, _) = sync_and_commit_offline_update(
@@ -901,21 +911,8 @@ fn remove_disk_inner(
         },
     )?;
 
-    // Wipe directly through the held exclusive RW fd(s) BEFORE dropping locks.
-    let mut wiped_paths: Vec<PathBuf> = Vec::new();
-    for (key, path) in wipe_targets {
-        let rw = lp
-            ._locks
-            .get(&key)
-            .and_then(AnyExclusiveBacking::as_rw)
-            .expect("pre-commit verified RW lock");
-        if wipe_member_disk_locked(rw)
-            .with_context(|| format!("wipe metadata on removed disk {}", path.display()))?
-        {
-            wiped_paths.push(path);
-        }
-    }
-
+    // Run local rebuild.state / host intent cleanup unconditionally after commit
+    // so a post-commit wipe error never skips cleanup or loses `RemoveReport`.
     let intent_dir = opts
         .intent_log_dir
         .clone()
@@ -941,6 +938,37 @@ fn remove_disk_inner(
         }
     }
 
+    // Wipe strictly the target's own slices through the held exclusive RW fd(s)
+    // BEFORE dropping `locked` (`pool.lock` + device `flock`s).
+    let mut target_part_uuids = BTreeSet::new();
+    if let Some(mpu) = target.meta_part_uuid {
+        target_part_uuids.insert(mpu);
+    }
+    if let Some(ipu) = target.intent_part_uuid() {
+        target_part_uuids.insert(ipu);
+    }
+    let mut wiped_paths: Vec<PathBuf> = Vec::new();
+    let mut wipe_errors: Vec<(PathBuf, String)> = Vec::new();
+    for (key, path) in wipe_plan.targets {
+        let rw = lp
+            ._locks
+            .get(&key)
+            .and_then(AnyExclusiveBacking::as_rw)
+            .expect("pre-commit verified RW lock");
+        let scope = WipeScope {
+            array_guid: pool_guid,
+            target_part_uuids: target_part_uuids.clone(),
+            keep_part_uuids: wipe_plan.keep_part_uuids.clone(),
+            allow_unowned_pool_headers: wipe_plan.target_payload_key == Some(key)
+                && !wipe_plan.remaining_keys.contains(&key),
+        };
+        match wiper(rw, &scope) {
+            Ok(true) => wiped_paths.push(path),
+            Ok(false) => {}
+            Err(e) => wipe_errors.push((path, format!("{e:#}"))),
+        }
+    }
+
     let wiped = !wiped_paths.is_empty();
     Ok(RemoveReport {
         removed: target,
@@ -949,6 +977,7 @@ fn remove_disk_inner(
         config_placement,
         wiped,
         wiped_paths,
+        wipe_errors,
     })
 }
 
@@ -1082,9 +1111,14 @@ pub fn import_pool(
         let fdev = if let Some(d) = locked_devs.get(&rep.key) {
             d.clone()
         } else {
-            let d = open_exclusive_backing::<ReadWrite>(&rep.path)
-                .with_context(|| format!("lock/open {}", rep.path.display()))?
-                .into_file_dev()?;
+            let backing = open_exclusive_backing::<ReadWrite>(&rep.path)
+                .with_context(|| format!("lock/open {}", rep.path.display()))?;
+            ensure!(
+                backing.key() == rep.key,
+                "device {} changed identity before lock acquisition; refusing import",
+                rep.path.display()
+            );
+            let d = backing.into_file_dev()?;
             locked_devs.insert(rep.key, d.clone());
             d
         };
@@ -1095,103 +1129,79 @@ pub fn import_pool(
         replica_meta_uuids.push(Some(meta_pu.as_guid()));
     }
 
-    let mut created_host_files: Vec<PathBuf> = Vec::new();
-    let mut created_host_dirs: Vec<PathBuf> = Vec::new();
-    let commit_res: Result<(ConfigMirror<FileDev>, u64, usize)> = (|| {
-        for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
-            let dir_existed = cfg_path.parent().is_some_and(Path::exists);
-            let file_existed = cfg_path.exists();
-            create_or_ensure_config_img(cfg_path)?;
-            if !file_existed {
-                created_host_files.push(cfg_path.clone());
-            }
-            if !dir_existed && let Some(parent) = cfg_path.parent() {
-                created_host_dirs.push(parent.to_path_buf());
-            }
-            let hdev = open_exclusive_backing::<ReadWrite>(cfg_path)
-                .with_context(|| format!("lock host config {}", cfg_path.display()))?
-                .into_file_dev()?;
-            replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
-            replica_meta_uuids.push(None);
-        }
+    // RAII staging guard declared BEFORE open fds so any error before `try_update`
+    // succeeds closes handles first and rolls back newly created host files/dirs.
+    let mut staging = HostFileStaging::new();
+    let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
 
-        let pool_guid = PoolGuid::try_from(array_guid).context("pool GUID must be non-zero")?;
-        let mut mirror = smol::block_on(ConfigMirror::read_agree(replica_inputs, Some(&pool_guid)))
-            .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
+    for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
+        let hdev = staging.stage_config_img(cfg_path)?;
+        replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
+        replica_meta_uuids.push(None);
+    }
 
-        let agreed = mirror.current();
-        let active_meta_uuids: BTreeSet<Guid> = agreed
-            .members
-            .iter()
-            .filter(|m| m.state == MemberState::Ok)
-            .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
-            .collect();
-        mirror.retain_replicas(|idx| match replica_meta_uuids.get(idx).copied().flatten() {
-            Some(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
-            None => true,
-        });
+    let pool_guid = PoolGuid::try_from(array_guid).context("pool GUID must be non-zero")?;
+    let mut mirror = smol::block_on(ConfigMirror::read_agree(replica_inputs, Some(&pool_guid)))
+        .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
 
-        let (seqno, epochs_bumped) = smol::block_on(mirror.try_update(|m| {
-            m.expected_host_replicas = expected_host_replicas;
-            if !assume_clean {
-                m.bump_all_parity_epochs()
-            } else {
-                Ok(0)
-            }
-        }))
-        .map_err(|e| anyhow::anyhow!("commit imported pool config: {e}"))?;
-        Ok((mirror, seqno, epochs_bumped))
-    })();
+    let agreed = mirror.current();
+    let active_meta_uuids: BTreeSet<Guid> = agreed
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Ok)
+        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .collect();
+    mirror.retain_replicas(|idx| match replica_meta_uuids.get(idx).copied().flatten() {
+        Some(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
+        None => true,
+    });
 
-    let (mirror, seqno, epochs_bumped) = match commit_res {
-        Ok(ok) => ok,
-        Err(e) => {
-            drop(locked_devs);
-            for f in created_host_files {
-                let _ = std::fs::remove_file(f);
-            }
-            for d in created_host_dirs {
-                let _ = std::fs::remove_dir(d);
-            }
-            return Err(e);
-        }
-    };
-
-    let final_meta = mirror.current();
-    drop(mirror);
-    drop(locked_devs);
-
+    // Pre-stage and lock `assume_clean` host intent files BEFORE `try_update` so an
+    // unwritable intent dir rolls back host `config.img` and leaves the pool `Foreign`.
     if assume_clean {
-        let layout = final_meta
+        let layout = agreed
             .to_layout()
             .map_err(|e| anyhow::anyhow!("imported layout invalid: {e}"))?;
-        let data_usables = final_meta
-            .members_of(MemberRole::Data)
-            .map(|m| m.usable_bytes);
+        let data_usables = agreed.members_of(MemberRole::Data).map(|m| m.usable_bytes);
         let parity_cover =
-            layout.required_parity_len_aligned(data_usables, u64::from(final_meta.io_align));
-        let pool_id = final_meta.array_guid.to_hex();
-        for m in final_meta.members_of(MemberRole::Parity) {
+            layout.required_parity_len_aligned(data_usables, u64::from(agreed.io_align));
+        let pool_id = agreed.array_guid.to_hex();
+        for m in agreed.members_of(MemberRole::Parity) {
             if m.state != MemberState::Ok || m.intent_part_uuid().is_some() {
                 continue;
             }
             let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
             let iparams = intent_params_with_epoch(
-                *final_meta.array_guid.as_bytes(),
+                *agreed.array_guid.as_bytes(),
                 *m.part_uuid.as_bytes(),
-                final_meta.region_size,
+                agreed.region_size,
                 parity_cover,
                 m.parity_epoch(),
             );
-            ensure_external_intent_file(&ipath, iparams.device_len_required())?;
-            let idev = open_exclusive_backing::<ReadWrite>(&ipath)
-                .with_context(|| format!("open imported intent file {}", ipath.display()))?
-                .into_file_dev()?;
-            let log = smol::block_on(IntentLog::create(idev, iparams))
-                .with_context(|| format!("init clean imported intent {}", ipath.display()))?;
-            smol::block_on(log.set_clean_shutdown())
-                .with_context(|| format!("seal clean imported intent {}", ipath.display()))?;
+            let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
+            preopened_intents.push((iparams, idev));
         }
+    }
+
+    let (seqno, epochs_bumped) = smol::block_on(mirror.try_update(|m| {
+        m.expected_host_replicas = expected_host_replicas;
+        if !assume_clean {
+            m.bump_all_parity_epochs()
+        } else {
+            Ok(0)
+        }
+    }))
+    .map_err(|e| anyhow::anyhow!("commit imported pool config: {e}"))?;
+    staging.disarm();
+
+    let final_meta = mirror.current();
+    drop(mirror);
+    drop(locked_devs);
+
+    for (iparams, idev) in preopened_intents {
+        let log = smol::block_on(IntentLog::create(idev, iparams))
+            .context("init clean imported intent")?;
+        smol::block_on(log.set_clean_shutdown()).context("seal clean imported intent")?;
     }
 
     Ok(ImportReport {
@@ -1452,15 +1462,81 @@ pub struct WipeReport {
     pub wiped_devices: Vec<PathBuf>,
 }
 
-/// Erase ferraid metadata (Partition 2 config + intent headers) on a single
-/// device `path` once the caller holds an exclusive lock and has verified ownership.
-pub fn wipe_member_metadata_at(path: &Path) -> Result<bool> {
-    wipe_member_disk(path)
+/// Inspect a single backing fd (GPT meta/intent partitions or non-GPT raw/leaf
+/// container) and return all authenticated owning pool GUIDs plus an optional
+/// pool name from any decoded `ConfigPage`.
+fn inspect_device_pool_owners(
+    file: &std::fs::File,
+    dev_len: u64,
+    lbs: u64,
+    is_block: bool,
+    is_partition: bool,
+    dev_num: (u32, u32),
+    fdev: &FileDev,
+) -> (BTreeSet<Guid>, Option<String>) {
+    let mut guids = BTreeSet::new();
+    let mut name: Option<String> = None;
+
+    let mut probe_slice = |slice: &FileDev, is_meta: bool, is_intent: bool| {
+        if is_meta
+            && slice.len_bytes() >= ferraid_core::format::config_page::CONFIG_MIN_BYTES
+            && let Ok(Some(decoded)) =
+                smol::block_on(ferraid_core::config_store::read_best(slice, None))
+        {
+            guids.insert(decoded.meta.array_guid.as_guid());
+            if name.is_none() {
+                name = Some(decoded.meta.array_name.into_string());
+            }
+        }
+        if is_intent && let Ok(intent) = smol::block_on(IntentLog::open(slice.clone())) {
+            guids.insert(Guid::from_bytes(*intent.params().array_uuid()));
+        }
+    };
+
+    if let Some(gpt) =
+        ferraid_datapath::disk::gpt::try_read_gpt_any_lbs(file, dev_len, lbs, is_block)
+    {
+        for part in gpt.find_by_type(&ferraid_datapath::disk::gpt::FERRAID_META_TYPE_GUID_BYTES) {
+            let p_start = part.start_bytes(gpt.logical_bs);
+            let p_len = part.len_bytes(gpt.logical_bs);
+            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+                && let Ok(slice) = fdev.slice(p_start, p_len)
+            {
+                probe_slice(&slice, true, false);
+            }
+        }
+        for part in gpt.find_by_type(&ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES) {
+            let p_start = part.start_bytes(gpt.logical_bs);
+            let p_len = part.len_bytes(gpt.logical_bs);
+            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+                && let Ok(slice) = fdev.slice(p_start, p_len)
+            {
+                probe_slice(&slice, false, true);
+            }
+        }
+        return (guids, name);
+    }
+
+    if is_partition {
+        if let Some(id) = lookup_kernel_partition_for_dev(dev_num) {
+            let is_meta = id
+                .gpt_type_guid
+                .eq_ignore_ascii_case(ferraid_datapath::disk::gpt::FERRAID_META_TYPE_GUID);
+            let is_intent = id
+                .gpt_type_guid
+                .eq_ignore_ascii_case(ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID);
+            probe_slice(fdev, is_meta, is_intent);
+        }
+        return (guids, name);
+    }
+
+    probe_slice(fdev, true, true);
+    (guids, name)
 }
 
 /// OFFLINE `disk wipe`: safely erase ferraid metadata from `devices` after
 /// proving exclusive `flock`, no active mounts/holders, stopped pool state, and
-/// exact ownership match against `confirm_pool`.
+/// exact per-device ownership match against `confirm_pool`.
 pub fn wipe_devices_for_pool(
     devices: &[PathBuf],
     confirm_pool: &str,
@@ -1474,33 +1550,52 @@ pub fn wipe_devices_for_pool(
     );
     dedup_canonical_devices(devices)?;
 
-    // 1. Lockless RO probe + ownership verification BEFORE taking pool.lock or RW locks.
-    let probed_disks = probe_disks(devices, &ProbeOptions::default())?;
-    let disk_pools = group_probed_pools(&probed_disks);
-    ensure!(
-        !disk_pools.is_empty(),
-        "no ferraid config replicas found on the specified devices"
-    );
-    if disk_pools.len() > 1 {
-        let mut msg = String::from("the given devices belong to different pools:");
-        for (g, pool) in &disk_pools {
-            let paths = pool
-                .member_paths
-                .iter()
-                .map(|(p, _)| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            msg.push_str(&format!("\n  pool {g} ({}): {paths}", pool.meta.array_name));
+    // 1. Lockless RO per-device ownership verification BEFORE taking pool.lock or RW locks.
+    let mut all_guids: BTreeSet<Guid> = BTreeSet::new();
+    let mut disk_name: Option<String> = None;
+    for d in devices {
+        let backing = open_inspect_backing(d)
+            .with_context(|| format!("open {} for wipe verification", d.display()))?;
+        let fdev = backing
+            .clone_file_dev()
+            .with_context(|| format!("clone inspect fd for {}", d.display()))?;
+        let (dev_guids, dev_name) = inspect_device_pool_owners(
+            backing.as_file(),
+            backing.len_bytes(),
+            u64::from(backing.logical_bs()),
+            backing.is_block(),
+            backing.is_partition(),
+            backing.dev_num(),
+            &fdev,
+        );
+        ensure!(
+            !dev_guids.is_empty(),
+            "device {} carries no authenticated ferraid config or intent header; refusing wipe",
+            d.display()
+        );
+        if disk_name.is_none() {
+            disk_name = dev_name;
         }
-        bail!("{msg}");
+        all_guids.extend(dev_guids);
     }
-    let (pool_guid, probed_pool) = disk_pools.into_iter().next().expect("checked len == 1");
+    ensure!(
+        all_guids.len() == 1,
+        "the given devices carry metadata from multiple pools ({}); refusing wipe",
+        all_guids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let pool_guid = *all_guids.iter().next().expect("checked len == 1");
     let host_dirs = resolve_host_config_dirs(host_config_dirs);
     let host_name = scan_host_configs_in_dirs(&host_dirs)
         .into_iter()
         .find(|(_, page)| page.meta.array_guid.as_guid() == pool_guid)
         .map(|(_, page)| page.meta.array_name.into_string());
-    let pool_name = host_name.unwrap_or_else(|| probed_pool.meta.array_name.into_string());
+    let pool_name = host_name
+        .or(disk_name)
+        .unwrap_or_else(|| pool_guid.to_hex());
     ensure!(
         matches_pool_selector(confirm_pool, &pool_name, &pool_guid),
         "the given devices belong to pool '{pool_name}' ({pool_guid}), not '{confirm_pool}'"
@@ -1534,48 +1629,38 @@ pub fn wipe_devices_for_pool(
         held_locks.insert(*key, backing);
     }
 
-    // 3. Re-verify on-disk pool ownership directly from the held RW fds (zero path reopens).
-    let mut reprobed_guids: BTreeSet<Guid> = BTreeSet::new();
+    // 3. Re-verify per-device pool ownership directly from held RW fds (zero path reopens).
     for (key, d) in &keyed {
         let backing = held_locks.get(key).expect("locked above");
         let fdev = backing
             .clone_file_dev()
             .with_context(|| format!("clone locked fd for re-verify on {}", d.display()))?;
-        if let Some(gpt) = ferraid_datapath::disk::gpt::try_read_gpt_any_lbs(
+        let (dev_guids, _) = inspect_device_pool_owners(
             backing.as_file(),
             backing.len_bytes(),
             u64::from(backing.logical_bs()),
             backing.is_block(),
-        ) {
-            for part in gpt.find_by_type(&ferraid_datapath::disk::gpt::FERRAID_META_TYPE_GUID_BYTES)
-            {
-                let p_start = part.start_bytes(gpt.logical_bs);
-                let p_len = part.len_bytes(gpt.logical_bs);
-                if p_len >= ferraid_core::format::config_page::CONFIG_MIN_BYTES
-                    && p_start.saturating_add(p_len) <= backing.len_bytes()
-                    && let Ok(slice) = fdev.slice(p_start, p_len)
-                    && let Ok(Some(decoded)) =
-                        smol::block_on(ferraid_core::config_store::read_best(&slice, None))
-                {
-                    reprobed_guids.insert(decoded.meta.array_guid.as_guid());
-                }
-            }
-        } else if backing.len_bytes() >= ferraid_core::format::config_page::CONFIG_MIN_BYTES
-            && let Ok(Some(decoded)) =
-                smol::block_on(ferraid_core::config_store::read_best(&fdev, None))
-        {
-            reprobed_guids.insert(decoded.meta.array_guid.as_guid());
-        }
+            backing.is_partition(),
+            backing.dev_num(),
+            &fdev,
+        );
+        ensure!(
+            dev_guids.len() == 1 && dev_guids.contains(&pool_guid),
+            "on-disk pool identity on {} changed after locking; refusing wipe",
+            d.display()
+        );
     }
-    ensure!(
-        reprobed_guids.len() == 1 && reprobed_guids.contains(&pool_guid),
-        "on-disk pool identity changed after locking devices; refusing wipe"
-    );
 
+    let scope = WipeScope {
+        array_guid: pool_guid,
+        target_part_uuids: BTreeSet::new(),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: true,
+    };
     let mut wiped_devices = Vec::new();
     for (key, d) in &keyed {
         let backing = held_locks.get(key).expect("locked above");
-        if wipe_member_disk_locked(backing)? {
+        if wipe_member_slices_locked(backing, &scope)? {
             wiped_devices.push(d.clone());
         }
     }
@@ -2579,31 +2664,45 @@ mod tests {
             seq_before
         );
 
-        // 2. Holding `pool.lock` externally blocks remove_disk_with_wipe cleanly.
-        let lock_path =
-            ferraid_datapath::disk::pool_lock::pool_lock_path(&run_dir, created.array_guid);
-        let _ext_lock =
-            ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path).unwrap();
-        assert!(
-            remove_disk_with_wipe(
-                "hostwipe",
-                &[d0.clone(), p0.clone(), p1.clone()],
-                "parity-1",
-                true,
-                &RemoveOptions {
-                    host_config_dirs: vec![pools_dir.clone()],
-                    intent_log_dir: None,
-                    run_dir: Some(run_dir.clone()),
-                },
-            )
-            .is_err()
-        );
-        drop(_ext_lock);
-
-        // 3. `!has_config` parity member with a stale sealed header at offset 0 is wiped
-        //    in-lock and reports `wiped == true` with exact `wiped_paths`.
+        // 2. In-lock wipe is enforced structurally: `remove_disk_inner` borrows
+        //    `&ExclusiveBacking<ReadWrite>` from `lp._locks` while `locked._pool_lock`
+        //    is still alive. Here we append a realistic dedicated `FERRAID_INTENT_TYPE_GUID`
+        //    partition (preserving the primary GPT!) carrying a sealed header for the pool,
+        //    remove `!has_config` parity-1 with `wipe = true`, and assert it is wiped cleanly.
+        let (intent_off, intent_len) = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p1)
+                .unwrap();
+            let tbl = ferraid_datapath::disk::gpt::read_gpt_at(&f, DISK_LEN, 512, 1)
+                .unwrap()
+                .expect("parity-1 GPT");
+            let mut parts = tbl.partitions.clone();
+            let last_end = parts.iter().map(|p| p.last_lba).max().unwrap();
+            let i_first = (last_end + 1).div_ceil(2048) * 2048;
+            let usable_last = tbl.last_usable_lba;
+            let intent_sectors = ((usable_last - i_first + 1) / 8) * 8;
+            let i_last = i_first + intent_sectors.min((1 << 20) / 512) - 1;
+            let ipu = [0x44u8; 16];
+            parts.push(ferraid_datapath::disk::gpt::GptPartition {
+                part_num: 2,
+                type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: ipu,
+                first_lba: i_first,
+                last_lba: i_last,
+                attributes: 0,
+                name: "stale-intent".into(),
+            });
+            ferraid_datapath::disk::gpt::write_gpt_layout(&f, DISK_LEN, 512, tbl.disk_guid, &parts)
+                .unwrap();
+            (i_first * 512, (i_last - i_first + 1) * 512)
+        };
         {
-            let p1_dev = FileDev::open(&p1, true).unwrap();
+            let p1_slice = FileDev::open(&p1, true)
+                .unwrap()
+                .slice(intent_off, intent_len)
+                .unwrap();
             let ip = intent_params_with_epoch(
                 *created.array_guid.as_bytes(),
                 [0x44; 16],
@@ -2611,7 +2710,7 @@ mod tests {
                 8 << 20,
                 0,
             );
-            smol::block_on(IntentLog::create(p1_dev, ip)).unwrap();
+            smol::block_on(IntentLog::create(p1_slice, ip)).unwrap();
         }
         let rep = remove_disk_with_wipe(
             "hostwipe",
@@ -2628,19 +2727,336 @@ mod tests {
         assert!(!rep.removed.has_config());
         assert!(
             rep.wiped,
-            "stale header on !has_config member must be wiped"
+            "stale intent partition on !has_config member must be wiped"
         );
+        assert!(rep.wipe_errors.is_empty(), "errors: {:?}", rep.wipe_errors);
         assert_eq!(rep.wiped_paths.len(), 1);
-        let p1_dev = FileDev::open(&p1, false).unwrap();
+        let p1_slice = FileDev::open(&p1, false)
+            .unwrap()
+            .slice(intent_off, intent_len)
+            .unwrap();
         assert!(
             smol::block_on(open_parity_intent(
-                p1_dev,
+                p1_slice,
                 *created.array_guid.as_bytes(),
                 None
             ))
             .unwrap()
             .is_none(),
-            "stale sealed header must be zeroed"
+            "stale dedicated intent header must be zeroed"
+        );
+    }
+
+    #[test]
+    fn f1_remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let run_dir = dir.path().join("run");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        let shared = dir.path().join("shared_intent.img");
+        for p in [&d0, &p0, &p1] {
+            make_disk(p, DISK_LEN);
+        }
+        make_disk(&shared, 8 << 20);
+
+        let created = format_pool_with_options(
+            "sharedwipe",
+            std::slice::from_ref(&d0),
+            &[p0.clone(), p1.clone()],
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![pools_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p0_guid = created.disks[1].guid;
+        let p1_guid = created.disks[2].guid;
+        let p0_intent_pu = PartUuid::try_from(Guid([0x51; 16])).unwrap();
+        let p1_intent_pu = PartUuid::try_from(Guid([0x52; 16])).unwrap();
+        let foreign_meta_pu = PartUuid::try_from(Guid([0x53; 16])).unwrap();
+
+        // Build a shared GPT disk carrying parity-0's intent, parity-1's intent, AND
+        // a foreign pool's P2 replica — removing parity-1 must wipe ONLY parity-1's intent.
+        let i0_off = 1u64 << 20;
+        let i1_off = 2u64 << 20;
+        let fm_off = 3u64 << 20;
+        let part_len = 1u64 << 20;
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shared)
+                .unwrap();
+            let parts = vec![
+                ferraid_datapath::disk::gpt::GptPartition {
+                    part_num: 1,
+                    type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: *p0_intent_pu.as_bytes(),
+                    first_lba: i0_off / 512,
+                    last_lba: (i0_off + part_len) / 512 - 1,
+                    attributes: 0,
+                    name: "p0-intent".into(),
+                },
+                ferraid_datapath::disk::gpt::GptPartition {
+                    part_num: 2,
+                    type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: *p1_intent_pu.as_bytes(),
+                    first_lba: i1_off / 512,
+                    last_lba: (i1_off + part_len) / 512 - 1,
+                    attributes: 0,
+                    name: "p1-intent".into(),
+                },
+                ferraid_datapath::disk::gpt::GptPartition {
+                    part_num: 3,
+                    type_guid: ferraid_datapath::disk::gpt::FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: *foreign_meta_pu.as_bytes(),
+                    first_lba: fm_off / 512,
+                    last_lba: (fm_off + part_len) / 512 - 1,
+                    attributes: 0,
+                    name: "foreign-meta".into(),
+                },
+            ];
+            let tbl =
+                ferraid_datapath::disk::gpt::write_gpt_layout(&f, 8 << 20, 512, [0x99; 16], &parts)
+                    .unwrap();
+            let fdev = FileDev::from_file(f).unwrap();
+            let p0_pu = tbl
+                .find_by_part_uuid(p0_intent_pu)
+                .unwrap()
+                .part_uuid_typed()
+                .unwrap();
+            let p1_pu = tbl
+                .find_by_part_uuid(p1_intent_pu)
+                .unwrap()
+                .part_uuid_typed()
+                .unwrap();
+            let fm_pu = tbl
+                .find_by_part_uuid(foreign_meta_pu)
+                .unwrap()
+                .part_uuid_typed()
+                .unwrap();
+            let ip0 = intent_params_with_epoch(
+                *created.array_guid.as_bytes(),
+                *p0_guid.as_bytes(),
+                REGION,
+                created.parity_cover,
+                0,
+            );
+            let ip1 = intent_params_with_epoch(
+                *created.array_guid.as_bytes(),
+                *p1_guid.as_bytes(),
+                REGION,
+                created.parity_cover,
+                0,
+            );
+            smol::block_on(IntentLog::create(
+                fdev.slice(i0_off, part_len).unwrap(),
+                ip0,
+            ))
+            .unwrap();
+            smol::block_on(IntentLog::create(
+                fdev.slice(i1_off, part_len).unwrap(),
+                ip1,
+            ))
+            .unwrap();
+
+            let mut foreign_meta = open_pool_in(
+                "sharedwipe",
+                &[d0.clone(), p0.clone(), p1.clone()],
+                std::slice::from_ref(&pools_dir),
+            )
+            .unwrap()
+            .meta;
+            foreign_meta.array_guid = PoolGuid::try_from(Guid([0xEE; 16])).unwrap();
+            foreign_meta.array_name = PoolName::new("otherpool").unwrap();
+            smol::block_on(ConfigMirror::format(
+                vec![(
+                    fdev.slice(fm_off, part_len).unwrap(),
+                    ReplicaId::Disk(fm_pu),
+                )],
+                foreign_meta,
+            ))
+            .unwrap();
+
+            // Record both dedicated intent UUIDs in the pool config.
+            let mut lp = open_pool_in(
+                "sharedwipe",
+                &[d0.clone(), p0.clone(), p1.clone()],
+                std::slice::from_ref(&pools_dir),
+            )
+            .unwrap();
+            sync_and_commit_offline_update(&mut lp, None, Vec::new(), "attach intents", |m| {
+                for mm in &mut m.members {
+                    if mm.part_uuid.as_guid() == p0_guid
+                        && let ferraid_core::meta::MemberRoleSpec::Parity {
+                            intent_part_uuid, ..
+                        } = &mut mm.role_spec
+                    {
+                        *intent_part_uuid = Some(p0_pu);
+                    } else if mm.part_uuid.as_guid() == p1_guid
+                        && let ferraid_core::meta::MemberRoleSpec::Parity {
+                            intent_part_uuid, ..
+                        } = &mut mm.role_spec
+                    {
+                        *intent_part_uuid = Some(p1_pu);
+                    }
+                }
+            })
+            .unwrap();
+        }
+
+        // First verify the low-level slice wiper isolates sibling intent AND a
+        // foreign pool's P2 on the same shared disk (open_pool_locked itself
+        // fails closed on explicit mixed-pool device lists via reject_other_disk_pools).
+        {
+            let lock = ferraid_datapath::disk::device::open_exclusive_backing::<
+                ferraid_datapath::disk::device::ReadWrite,
+            >(&shared)
+            .unwrap();
+            let p0_pu = p0_intent_pu;
+            let p1_pu = p1_intent_pu;
+            let scope = ferraid_datapath::disk::member_format::WipeScope {
+                array_guid: created.array_guid,
+                target_part_uuids: BTreeSet::from([p1_pu]),
+                keep_part_uuids: BTreeSet::from([p0_pu]),
+                allow_unowned_pool_headers: false,
+            };
+            assert!(
+                ferraid_datapath::disk::member_format::wipe_member_slices_locked(&lock, &scope)
+                    .unwrap()
+            );
+            let sf = FileDev::open(&shared, false).unwrap();
+            assert!(
+                smol::block_on(open_parity_intent(
+                    sf.slice(i1_off, part_len).unwrap(),
+                    *created.array_guid.as_bytes(),
+                    None
+                ))
+                .unwrap()
+                .is_none(),
+                "removed parity-1 intent MUST be wiped"
+            );
+            assert!(
+                smol::block_on(open_parity_intent(
+                    sf.slice(i0_off, part_len).unwrap(),
+                    *created.array_guid.as_bytes(),
+                    None
+                ))
+                .unwrap()
+                .is_some(),
+                "active sibling parity-0 intent MUST remain intact"
+            );
+            let foreign_cfg = smol::block_on(read_best(&sf.slice(fm_off, part_len).unwrap(), None))
+                .unwrap()
+                .expect("foreign P2 MUST remain intact");
+            assert_eq!(foreign_cfg.meta.array_name, "otherpool");
+        }
+
+        // Now recreate parity-1's intent without the foreign P2 (single-pool
+        // shared intent disk) and run remove_disk_with_wipe end-to-end.
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shared)
+                .unwrap();
+            let parts = vec![
+                ferraid_datapath::disk::gpt::GptPartition {
+                    part_num: 1,
+                    type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: *p0_intent_pu.as_bytes(),
+                    first_lba: i0_off / 512,
+                    last_lba: (i0_off + part_len) / 512 - 1,
+                    attributes: 0,
+                    name: "p0-intent".into(),
+                },
+                ferraid_datapath::disk::gpt::GptPartition {
+                    part_num: 2,
+                    type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: *p1_intent_pu.as_bytes(),
+                    first_lba: i1_off / 512,
+                    last_lba: (i1_off + part_len) / 512 - 1,
+                    attributes: 0,
+                    name: "p1-intent".into(),
+                },
+            ];
+            ferraid_datapath::disk::gpt::write_gpt_layout(&f, 8 << 20, 512, [0x99; 16], &parts)
+                .unwrap();
+            let fdev = FileDev::from_file(f).unwrap();
+            let ip1 = intent_params_with_epoch(
+                *created.array_guid.as_bytes(),
+                *p1_guid.as_bytes(),
+                REGION,
+                created.parity_cover,
+                0,
+            );
+            smol::block_on(IntentLog::create(
+                fdev.slice(i1_off, part_len).unwrap(),
+                ip1,
+            ))
+            .unwrap();
+            let ip0 = intent_params_with_epoch(
+                *created.array_guid.as_bytes(),
+                *p0_guid.as_bytes(),
+                REGION,
+                created.parity_cover,
+                0,
+            );
+            smol::block_on(IntentLog::create(
+                fdev.slice(i0_off, part_len).unwrap(),
+                ip0,
+            ))
+            .unwrap();
+        }
+
+        let rep = remove_disk_with_wipe(
+            "sharedwipe",
+            &[d0, p0, p1, shared.clone()],
+            "parity-1",
+            true,
+            &RemoveOptions {
+                host_config_dirs: vec![pools_dir],
+                intent_log_dir: None,
+                run_dir: Some(run_dir),
+            },
+        )
+        .unwrap();
+        assert!(rep.wiped);
+        assert!(rep.wipe_errors.is_empty(), "errors: {:?}", rep.wipe_errors);
+        assert!(
+            rep.wiped_paths
+                .iter()
+                .any(|p| p.file_name() == shared.file_name()),
+            "wiped_paths must include actual external intent device: {:?}",
+            rep.wiped_paths
+        );
+
+        let sf = FileDev::open(&shared, false).unwrap();
+        assert!(
+            smol::block_on(open_parity_intent(
+                sf.slice(i1_off, part_len).unwrap(),
+                *created.array_guid.as_bytes(),
+                None
+            ))
+            .unwrap()
+            .is_none(),
+            "removed parity-1 intent MUST be wiped"
+        );
+        assert!(
+            smol::block_on(open_parity_intent(
+                sf.slice(i0_off, part_len).unwrap(),
+                *created.array_guid.as_bytes(),
+                None
+            ))
+            .unwrap()
+            .is_some(),
+            "active sibling parity-0 intent MUST remain intact"
         );
     }
 
@@ -2692,7 +3108,8 @@ mod tests {
         // P2-D10: `import_pool(..., assume_clean = true)` overwrites stale dirty/wrong-epoch intent file.
         let p0_guid = alpha.disks[1].guid;
         let stale_ipath = pool_intent_path(&pools_b, &alpha.array_guid.to_hex(), &p0_guid.to_hex());
-        ensure_external_intent_file(&stale_ipath, 1 << 20).unwrap();
+        ferraid_datapath::disk::member_format::ensure_external_intent_file(&stale_ipath, 1 << 20)
+            .unwrap();
         {
             let stale_dev = FileDev::open(&stale_ipath, true).unwrap();
             let stale_ip = intent_params_with_epoch(
@@ -2774,8 +3191,339 @@ mod tests {
         .expect_err("duplicate target part_uuid must fail");
         assert!(
             format!("{err_dup_uuid:#}").contains("invalid pool config")
-                || format!("{err_dup_uuid:#}").contains("duplicate"),
+                && format!("{err_dup_uuid:#}").contains("duplicate"),
             "got: {err_dup_uuid:#}"
+        );
+    }
+
+    #[test]
+    fn f18_rebind_parity_role_and_import_epoch_overflow_propagate() {
+        let dir = tempdir();
+        let pools_a = dir.path().join("pools_a");
+        let pools_b = dir.path().join("pools_b");
+        let run_dir = dir.path().join("run");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p0_new = dir.path().join("p0_new.img");
+        let p0_xfs = dir.path().join("p0_xfs.img");
+        for p in [&d0, &p0, &p0_new, &p0_xfs] {
+            make_disk(p, DISK_LEN);
+        }
+        let first_lba = (1 << 20) / 512;
+        let last_lba = (19 << 20) / 512 - 1;
+        write_test_gpt_p1(&p0_new, DISK_LEN, first_lba, last_lba, 0, "p0-new");
+        write_test_gpt_p1(&p0_xfs, DISK_LEN, first_lba, last_lba, 0, "p0-xfs");
+        stamp_xfs_magic(&p0_xfs, 1 << 20, &[0x66; 16]);
+
+        // Host-placement pool: parity-0 has `has_config == false`, eligible for rebind.
+        format_pool_with_options(
+            "parrebind",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                host_config_dirs: vec![pools_a.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // P2-D12: `TargetRole::Parity` refuses unforced foreign XFS target (unlike DataAdd+adopt).
+        let err_xfs = rebind_disks_with_devices(
+            "parrebind",
+            &[d0.clone(), p0.clone()],
+            &[("parity-0".into(), p0_xfs)],
+            std::slice::from_ref(&pools_a),
+            false,
+            Some(&run_dir),
+        )
+        .expect_err("parity rebind onto foreign XFS without --force must fail");
+        assert!(
+            format!("{err_xfs:#}").contains("pre-flight check failed"),
+            "got: {err_xfs:#}"
+        );
+
+        // With `force = true`, parity rebind succeeds.
+        let rep = rebind_disks_with_devices(
+            "parrebind",
+            &[d0, p0],
+            &[("parity-0".into(), p0_new)],
+            std::slice::from_ref(&pools_a),
+            true,
+            Some(&run_dir),
+        )
+        .unwrap();
+        assert_eq!(rep.rebound[0].0, "parity-0");
+
+        // P2-D10: `import_pool` propagates `bump_all_parity_epochs` overflow (`u64::MAX`)
+        // via `try_update` and rolls back newly created host `config.img`.
+        let id0 = dir.path().join("id0.img");
+        let ip0 = dir.path().join("ip0.img");
+        make_disk(&id0, DISK_LEN);
+        make_disk(&ip0, DISK_LEN);
+        let ov = format_pool_with_options(
+            "epochmax",
+            std::slice::from_ref(&id0),
+            std::slice::from_ref(&ip0),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![pools_a.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut lp = open_pool_in(
+                "epochmax",
+                &[id0.clone(), ip0.clone()],
+                std::slice::from_ref(&pools_a),
+            )
+            .unwrap();
+            sync_and_commit_offline_update(&mut lp, None, Vec::new(), "max epoch", |m| {
+                for mm in &mut m.members {
+                    if let ferraid_core::meta::MemberRoleSpec::Parity { parity_epoch, .. } =
+                        &mut mm.role_spec
+                    {
+                        *parity_epoch = u64::MAX;
+                    }
+                }
+            })
+            .unwrap();
+        }
+        let err_ov = import_pool(
+            "epochmax",
+            &[id0, ip0],
+            None,
+            false,
+            std::slice::from_ref(&pools_b),
+            Some(&run_dir),
+        )
+        .expect_err("parity_epoch u64::MAX overflow must propagate");
+        assert!(
+            format!("{err_ov:#}").contains("parity_epoch overflow"),
+            "got: {err_ov:#}"
+        );
+        assert_eq!(
+            classify_pool_locality(ov.array_guid, &[pools_b]),
+            PoolLocality::Foreign
+        );
+    }
+
+    #[test]
+    fn f8c_remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let intent_dir = dir.path().join("intent");
+        let run_dir = dir.path().join("run");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        for p in [&d0, &p0, &p1] {
+            make_disk(p, DISK_LEN);
+        }
+
+        let created = format_pool_with_options(
+            "wiperr",
+            std::slice::from_ref(&d0),
+            &[p0.clone(), p1.clone()],
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                host_config_dirs: vec![pools_dir.clone()],
+                intent_log_dir: Some(intent_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p1_guid = created.disks[2].guid;
+        let pool_id = created.array_guid.to_hex();
+        let cfg_path = host_config_path(&pools_dir.join(&pool_id));
+        let seq_before = read_verified_config_img(&cfg_path).unwrap().seqno;
+        let ipath = pool_intent_path(&intent_dir, &pool_id, &p1_guid.to_hex());
+        assert!(ipath.exists(), "host intent file for parity-1 must exist");
+
+        let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
+        let rstate = ferraid_core::rebuild_state::RebuildState {
+            array_guid: created.array_guid,
+            member_role: MemberRole::Parity,
+            clean_pause: false,
+            old_part_uuid: p1_guid,
+            new_part_uuid: Guid([0x56; 16]),
+            new_meta_part_uuid: Guid([0x78; 16]),
+            new_intent_part_uuid: Guid([0x9a; 16]),
+            cursor_granule: 7,
+            parity_epoch: 0,
+        };
+        ferraid_datapath::disk::rebuild_state::write_rebuild_state(&rstate_path, &rstate).unwrap();
+        assert!(rstate_path.exists());
+
+        let rep = remove_disk_inner_with_wiper(
+            "wiperr",
+            &[d0, p0, p1.clone()],
+            "parity-1",
+            true,
+            &RemoveOptions {
+                host_config_dirs: vec![pools_dir],
+                intent_log_dir: Some(intent_dir),
+                run_dir: Some(run_dir),
+            },
+            |_rw, _scope| bail!("simulated wipe EIO"),
+        )
+        .expect("post-commit wipe failure must still return Ok(RemoveReport)");
+
+        assert!(!rep.wiped);
+        assert!(rep.wiped_paths.is_empty());
+        assert_eq!(rep.wipe_errors.len(), 1);
+        assert_eq!(
+            rep.wipe_errors[0].0.file_name(),
+            p1.file_name(),
+            "unexpected wipe_errors: {:?}",
+            rep.wipe_errors
+        );
+        assert!(
+            rep.wipe_errors[0].1.contains("simulated wipe EIO"),
+            "unexpected wipe_errors: {:?}",
+            rep.wipe_errors
+        );
+        assert!(rep.seqno > seq_before, "removal must have committed");
+        let after = read_verified_config_img(&cfg_path).unwrap();
+        assert_eq!(after.seqno, rep.seqno);
+        assert!(
+            after
+                .meta
+                .members
+                .iter()
+                .all(|m| m.part_uuid.as_guid() != p1_guid),
+            "removed parity-1 must be absent from committed config"
+        );
+        assert!(
+            !rstate_path.exists(),
+            "rebuild.state cleanup must run despite post-commit wipe error"
+        );
+        assert!(
+            !ipath.exists(),
+            "obsolete host intent cleanup must run despite post-commit wipe error"
+        );
+    }
+
+    #[test]
+    fn f9_wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
+        let dir = tempdir();
+        let pools_a = dir.path().join("pools_a");
+        let pools_b = dir.path().join("pools_b");
+        let run_dir = dir.path().join("run");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d1 = dir.path().join("d1.img");
+        let p1 = dir.path().join("p1.img");
+        let blank = dir.path().join("blank.img");
+        let intent_only = dir.path().join("intent_only.img");
+        for p in [&d0, &p0, &d1, &p1, &blank] {
+            make_disk(p, DISK_LEN);
+        }
+        make_disk(&intent_only, 4 << 20);
+
+        let alpha = format_pool_with_options(
+            "wipea",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![pools_a],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        format_pool_with_options(
+            "wipeb",
+            std::slice::from_ref(&d1),
+            std::slice::from_ref(&p1),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![pools_b],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Blank/unowned disk paired with pool disk MUST be refused.
+        let err_blank = wipe_devices_for_pool(&[d0.clone(), blank], "wipea", &[], Some(&run_dir))
+            .expect_err("unowned disk must be refused");
+        assert!(
+            format!("{err_blank:#}").contains("no authenticated ferraid"),
+            "got: {err_blank:#}"
+        );
+
+        // 2. Mixed pools MUST be refused.
+        let err_mix = wipe_devices_for_pool(&[d0, d1], "wipea", &[], Some(&run_dir))
+            .expect_err("mixed pool devices must be refused");
+        assert!(
+            format!("{err_mix:#}").contains("multiple pools"),
+            "got: {err_mix:#}"
+        );
+
+        // 3. Valid intent-only disk owned by `alpha` wipes cleanly when confirmed by GUID.
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&intent_only)
+                .unwrap();
+            let parts = vec![ferraid_datapath::disk::gpt::GptPartition {
+                part_num: 1,
+                type_guid: ferraid_datapath::disk::gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: [0x61; 16],
+                first_lba: (1 << 20) / 512,
+                last_lba: (2 << 20) / 512 - 1,
+                attributes: 0,
+                name: "intent-only".into(),
+            }];
+            ferraid_datapath::disk::gpt::write_gpt_layout(&f, 4 << 20, 512, [0x62; 16], &parts)
+                .unwrap();
+            let fdev = FileDev::from_file(f)
+                .unwrap()
+                .slice(1 << 20, 1 << 20)
+                .unwrap();
+            let ip = intent_params_with_epoch(
+                *alpha.array_guid.as_bytes(),
+                [0x63; 16],
+                REGION,
+                alpha.parity_cover,
+                0,
+            );
+            smol::block_on(IntentLog::create(fdev, ip)).unwrap();
+        }
+        let wrep = wipe_devices_for_pool(
+            std::slice::from_ref(&intent_only),
+            &alpha.array_guid.to_hex(),
+            &[],
+            Some(&run_dir),
+        )
+        .unwrap();
+        assert_eq!(wrep.pool_guid, alpha.array_guid);
+        assert_eq!(wrep.wiped_devices, vec![intent_only.clone()]);
+        let islice = FileDev::open(&intent_only, false)
+            .unwrap()
+            .slice(1 << 20, 1 << 20)
+            .unwrap();
+        assert!(
+            smol::block_on(open_parity_intent(
+                islice,
+                *alpha.array_guid.as_bytes(),
+                None
+            ))
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -2890,7 +3638,11 @@ mod tests {
             Some(&run_dir),
         )
         .expect_err("import with unwritable second host dir must fail");
-        let _ = err_imp;
+        assert!(
+            format!("{err_imp:#}").contains("create config.img dir")
+                || format!("{err_imp:#}").contains("Not a directory"),
+            "got: {err_imp:#}"
+        );
         let rolled_back_dir = pools_ok.join(created.array_guid.to_hex());
         assert!(
             !rolled_back_dir.join(CONFIG_IMG_FILENAME).exists(),
@@ -2899,6 +3651,31 @@ mod tests {
         assert!(
             !rolled_back_dir.exists(),
             "newly created pool dir must be rolled back on error"
+        );
+        assert_eq!(
+            classify_pool_locality(created.array_guid, std::slice::from_ref(&pools_ok)),
+            PoolLocality::Foreign
+        );
+
+        // F-8(b): `import_pool(..., assume_clean = true)` with a blocking intent path rolls
+        // back host `config.img` BEFORE committing so the pool remains `Foreign`.
+        let p0_guid = created.disks[1].guid;
+        let blocking_intent =
+            pool_intent_path(&pools_ok, &created.array_guid.to_hex(), &p0_guid.to_hex());
+        std::fs::create_dir_all(&blocking_intent).unwrap();
+        let err_clean = import_pool(
+            "lockord",
+            &[d0, p0],
+            None,
+            true,
+            std::slice::from_ref(&pools_ok),
+            Some(&run_dir),
+        )
+        .expect_err("assume_clean import with blocked intent file must fail");
+        assert!(
+            format!("{err_clean:#}").contains("external intent")
+                || format!("{err_clean:#}").contains("directory"),
+            "got: {err_clean:#}"
         );
         assert_eq!(
             classify_pool_locality(created.array_guid, &[pools_ok]),
