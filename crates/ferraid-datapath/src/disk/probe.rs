@@ -134,35 +134,20 @@ pub struct ProbedPool {
     pub member_paths: Vec<(PathBuf, Option<Guid>)>,
 }
 
-fn collect_input_paths(devices: &[PathBuf], opts: &ProbeOptions) -> Result<(Vec<PathBuf>, bool)> {
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
-    if devices.is_empty() && !auto_scanned {
-        return Ok((Vec::new(), false));
-    }
+fn read_scan_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("scan directory {}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    Ok(entries
+        .into_iter()
+        .filter(|p| !is_block_partition(p))
+        .collect())
+}
 
-    let raw_paths: Vec<PathBuf> = if !devices.is_empty() {
-        devices.to_vec()
-    } else if let Some(ref dir) = opts.scan_dir {
-        let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
-            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
-            Err(e) if opts.skip_unreadable => {
-                log::debug!(
-                    "auto-scan: skipping unreadable scan dir {}: {e}",
-                    dir.display()
-                );
-                Vec::new()
-            }
-            Err(e) => return Err(e).with_context(|| format!("scan directory {}", dir.display())),
-        };
-        entries.sort();
-        entries
-            .into_iter()
-            .filter(|p| !is_block_partition(p))
-            .collect()
-    } else {
-        scan_whole_block_devices()
-    };
-
+fn dedup_input_paths(raw_paths: Vec<PathBuf>) -> Vec<PathBuf> {
     // Deduplicate by canonical DeviceKey (or canonical path when stat fails).
     let mut seen_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -188,7 +173,31 @@ fn collect_input_paths(devices: &[PathBuf], opts: &ProbeOptions) -> Result<(Vec<
             out.push(path);
         }
     }
-    Ok((out, auto_scanned))
+    out
+}
+
+fn collect_input_paths(devices: &[PathBuf], opts: &ProbeOptions) -> Result<(Vec<PathBuf>, bool)> {
+    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
+    if devices.is_empty() && !auto_scanned {
+        return Ok((Vec::new(), false));
+    }
+
+    let raw_paths: Vec<PathBuf> = if !devices.is_empty() {
+        devices.to_vec()
+    } else if let Some(ref dir) = opts.scan_dir {
+        match read_scan_dir_entries(dir) {
+            Ok(entries) => entries,
+            Err(e) if opts.skip_unreadable => {
+                log::debug!("auto-scan: skipping unreadable scan dir: {e:#}");
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        scan_whole_block_devices()
+    };
+
+    Ok((dedup_input_paths(raw_paths), auto_scanned))
 }
 
 fn log_skip(auto_scanned: bool, msg: std::fmt::Arguments<'_>) {
@@ -485,16 +494,18 @@ pub fn probe_pools(devices: &[PathBuf], opts: &ProbeOptions) -> Result<BTreeMap<
 /// Scan `scan_dir` (or `/sys/block` when `None`) and group all discovered
 /// on-disk `ConfigPage` replicas by pool GUID in a single read-only pass.
 pub fn probe_pools_in(scan_dir: Option<&Path>) -> Result<BTreeMap<Guid, ProbedPool>> {
-    if let Some(dir) = scan_dir {
-        let _ =
-            std::fs::read_dir(dir).with_context(|| format!("scan directory {}", dir.display()))?;
-    }
-    let opts = ProbeOptions {
-        skip_unreadable: true,
-        scan_dir: scan_dir.map(Path::to_path_buf),
-        auto_scan_when_empty: true,
+    let input_paths = if let Some(dir) = scan_dir {
+        dedup_input_paths(read_scan_dir_entries(dir)?)
+    } else {
+        dedup_input_paths(scan_whole_block_devices())
     };
-    probe_pools(&[], &opts)
+    let mut disks = Vec::with_capacity(input_paths.len());
+    for path in &input_paths {
+        if let Some(disk) = probe_one_path(path, true, true)? {
+            disks.push(disk);
+        }
+    }
+    Ok(group_probed_pools(&disks))
 }
 
 /// Best-effort read-only config probe over explicit `devices`: returns the

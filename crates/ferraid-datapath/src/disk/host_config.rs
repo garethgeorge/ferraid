@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -126,19 +126,35 @@ pub fn create_or_ensure_config_img(path: &Path) -> Result<()> {
     ensure_dir_mode_with_group(parent, DIR_MODE, gid)
         .with_context(|| format!("create config.img dir {}", parent.display()))?;
 
-    let existed = path.exists();
-    let file = OpenOptions::new()
+    let (file, created) = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(FILE_MODE)
+        .create_new(true)
+        .mode(0o600)
         .custom_flags(libc::O_CLOEXEC)
         .open(path)
-        .with_context(|| format!("create/open {}", path.display()))?;
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(path)
+                .with_context(|| format!("open existing {}", path.display()))?;
+            (f, false)
+        }
+        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    };
 
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("host config path {} is not a regular file", path.display());
+    }
     if let Some(gid) = gid
-        && let Err(e) = chown(path, None, Some(gid))
+        && let Err(e) = fchown(&file, None, Some(gid))
     {
         log::debug!(
             "best-effort chgrp {} to gid {gid} failed: {e}",
@@ -148,11 +164,8 @@ pub fn create_or_ensure_config_img(path: &Path) -> Result<()> {
     file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
         .with_context(|| format!("chmod {:04o} {}", FILE_MODE, path.display()))?;
 
-    let cur_len = file
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?
-        .len();
-    if cur_len != CONFIG_IMG_BYTES || !existed {
+    let cur_len = meta.len();
+    if cur_len != CONFIG_IMG_BYTES || created {
         if cur_len != CONFIG_IMG_BYTES {
             file.set_len(CONFIG_IMG_BYTES)
                 .with_context(|| format!("set_len({CONFIG_IMG_BYTES}) on {}", path.display()))?;
@@ -242,12 +255,6 @@ pub fn scan_host_configs_in_dirs(dirs: &[PathBuf]) -> Vec<(PathBuf, DecodedConfi
     };
 
     for dir in resolve_host_config_dirs(dirs) {
-        let direct = host_config_path(&dir);
-        if direct.is_file()
-            && let Some(page) = read_verified_config_img(&direct)
-        {
-            consider(direct, page);
-        }
         for (cfg_path, page) in scan_host_configs(&dir) {
             consider(cfg_path, page);
         }
@@ -785,5 +792,21 @@ mod tests {
         std::os::unix::fs::symlink(&dir_a, &dir_link).unwrap();
         let found = find_raw_host_config_imgs(&[dir_a.clone(), dir_a, dir_link], "dead-beef");
         assert_eq!(found, vec![cfg_path]);
+    }
+
+    #[test]
+    fn scan_host_configs_in_dirs_ignores_legacy_flat_config_img() {
+        let tmp = tempdir();
+        let dir = tmp.path().join("pools");
+        let g = guid(91);
+        let flat_cfg = host_config_path(&dir);
+        create_or_ensure_config_img(&flat_cfg).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&flat_cfg, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(g, "legacy-flat", ConfigPlacement::Host),
+        ))
+        .unwrap();
+
+        assert!(scan_host_configs_in_dirs(&[dir]).is_empty());
     }
 }

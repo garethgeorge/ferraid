@@ -1,9 +1,9 @@
 //! Shared atomic POSIX file/directory helpers, JSON persistence helpers,
 //! and zero-`unsafe` `/etc/group` GID lookup.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,18 +31,24 @@ pub fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
 pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>) -> Result<()> {
     let existed = path.exists();
     fs::create_dir_all(path).with_context(|| format!("create dir {}", path.display()))?;
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("open dir {}", path.display()))?;
     if let Some(gid) = group_gid
-        && let Err(e) = chown(path, None, Some(gid))
+        && let Err(e) = fchown(&dir_file, None, Some(gid))
     {
         log::debug!(
             "best-effort chgrp {} to gid {gid} failed: {e}",
             path.display()
         );
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    dir_file
+        .set_permissions(fs::Permissions::from_mode(mode))
         .with_context(|| format!("chmod {:04o} dir {}", mode, path.display()))?;
     if !existed {
-        let _ = fsync_dir(path);
+        let _ = dir_file.sync_all();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -55,7 +61,11 @@ pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>
 /// Open directory `dir` and call `fsync(2)` (`sync_all`) on it so directory
 /// entry updates (creates, renames, unlinks) are durable.
 pub fn fsync_dir(dir: &Path) -> Result<()> {
-    let f = File::open(dir).with_context(|| format!("open dir {} for fsync", dir.display()))?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .with_context(|| format!("open dir {} for fsync", dir.display()))?;
     f.sync_all()
         .with_context(|| format!("fsync dir {}", dir.display()))
 }
@@ -89,28 +99,28 @@ pub fn atomic_write_with_group(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(&tmp_path)
+        .with_context(|| format!("open temp file {}", tmp_path.display()))?;
+
     let write_res: Result<()> = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&tmp_path)
-            .with_context(|| format!("open temp file {}", tmp_path.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("write temp file {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("fsync temp file {}", tmp_path.display()))?;
         if let Some(gid) = group_gid
-            && let Err(e) = chown(&tmp_path, None, Some(gid))
+            && let Err(e) = fchown(&file, None, Some(gid))
         {
             log::debug!(
                 "best-effort chgrp {} to gid {gid} failed: {e}",
                 tmp_path.display()
             );
         }
-        // Apply final mode on the open fd after write + chgrp (and override umask).
+        // Apply final mode on the open fd after write + fchown (and override umask).
         file.set_permissions(fs::Permissions::from_mode(mode))
             .with_context(|| format!("chmod {:04o} temp file {}", mode, tmp_path.display()))?;
         Ok(())

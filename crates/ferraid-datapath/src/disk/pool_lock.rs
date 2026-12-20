@@ -6,10 +6,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::disk::ExternalIntentErrorPolicy;
@@ -436,8 +437,10 @@ pub fn member_symlink_path(base_dir: &Path, pool_name: &str, member_name: &str) 
     Ok(base_dir.join(pool_name).join(member_name))
 }
 
+static TMP_SYMLINK_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Atomically create or replace `<base_dir>/<pool_name>/<member_name>` pointing
-/// to `target_bdev` via `symlink(.tmp.<pid>) -> rename`.
+/// to `target_bdev` via `symlink(.tmp.<pid>.<seq>) -> rename`.
 pub fn ensure_member_symlink(
     base_dir: &Path,
     pool_name: &str,
@@ -452,7 +455,8 @@ pub fn ensure_member_symlink(
         .with_context(|| format!("create symlink dir {}", pool_dir.display()))?;
 
     let final_path = pool_dir.join(member_name);
-    let tmp_path = pool_dir.join(format!(".{member_name}.tmp.{}", std::process::id()));
+    let seq = TMP_SYMLINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = pool_dir.join(format!(".{member_name}.tmp.{}.{seq}", std::process::id()));
 
     match fs::remove_file(&tmp_path) {
         Ok(()) => {}
@@ -590,14 +594,19 @@ fn ensure_runtime_parent_for_file(file_path: &Path) -> Result<()> {
     }
 }
 
+fn should_chmod_run_dir(run_dir: &Path) -> bool {
+    !run_dir.as_os_str().is_empty()
+        && run_dir != Path::new("/tmp")
+        && run_dir != Path::new("/var/tmp")
+        && run_dir != Path::new("/")
+}
+
 fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
     if let Some(pools_dir) = pool_dir.parent()
         && !pools_dir.as_os_str().is_empty()
     {
         if let Some(run_dir) = pools_dir.parent()
-            && !run_dir.as_os_str().is_empty()
-            && run_dir != Path::new("/tmp")
-            && run_dir != Path::new("/")
+            && should_chmod_run_dir(run_dir)
         {
             ensure_dir_mode(run_dir, RUN_DIR_MODE)?;
         }
@@ -606,7 +615,12 @@ fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
 
     let existed = pool_dir.exists();
     fs::create_dir_all(pool_dir).with_context(|| format!("create dir {}", pool_dir.display()))?;
-    let gid_applied = mon_group_gid().is_some_and(|gid| match chown(pool_dir, None, Some(gid)) {
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(pool_dir)
+        .with_context(|| format!("open dir {}", pool_dir.display()))?;
+    let gid_applied = mon_group_gid().is_some_and(|gid| match fchown(&dir_file, None, Some(gid)) {
         Ok(()) => true,
         Err(e) => {
             log::debug!(
@@ -621,10 +635,11 @@ fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
     } else {
         RUN_DIR_MODE
     };
-    fs::set_permissions(pool_dir, Permissions::from_mode(mode))
+    dir_file
+        .set_permissions(Permissions::from_mode(mode))
         .with_context(|| format!("chmod {:04o} dir {}", mode, pool_dir.display()))?;
     if !existed {
-        best_effort_fsync_dir(pool_dir);
+        let _ = dir_file.sync_all();
         if let Some(parent) = pool_dir.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1028,5 +1043,34 @@ mod tests {
             .filter(|n| n.contains(".tmp."))
             .collect();
         assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+    }
+
+    #[test]
+    fn should_chmod_run_dir_skips_shared_system_dirs() {
+        assert!(!should_chmod_run_dir(Path::new("")));
+        assert!(!should_chmod_run_dir(Path::new("/")));
+        assert!(!should_chmod_run_dir(Path::new("/tmp")));
+        assert!(!should_chmod_run_dir(Path::new("/var/tmp")));
+        assert!(should_chmod_run_dir(Path::new("/run/ferraid")));
+        assert!(should_chmod_run_dir(Path::new("/tmp/ferraid-run")));
+    }
+
+    #[test]
+    fn ensure_member_symlink_uses_unique_seq_and_leaves_no_temp() {
+        let tmp = tempdir();
+        let before = TMP_SYMLINK_SEQ.load(Ordering::Relaxed);
+        let p1 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb0")).unwrap();
+        let p2 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb1")).unwrap();
+        let after = TMP_SYMLINK_SEQ.load(Ordering::Relaxed);
+        assert_eq!(p1, p2);
+        assert!(after >= before + 2);
+        assert_eq!(fs::read_link(&p2).unwrap(), PathBuf::from("/dev/ublkb1"));
+        let leftover: Vec<String> = fs::read_dir(tmp.path().join("tank"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp symlinks: {leftover:?}");
     }
 }

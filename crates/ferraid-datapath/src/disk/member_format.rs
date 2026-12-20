@@ -106,30 +106,63 @@ pub async fn format_parity_intent<D: BlockDev>(
 /// at least `min_len` bytes long (without truncating an already-large-enough
 /// existing file), creating ancestor directories with mode `0750`.
 pub fn ensure_external_intent_file(path: &Path, min_len: u64) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    use std::io;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    use crate::disk::fs_atomic::fsync_dir;
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         ensure_dir_mode_with_group(parent, 0o750, mon_group_gid())
             .with_context(|| format!("create intent dir {}", parent.display()))?;
     }
-    let f = std::fs::OpenOptions::new()
+    let (f, created) = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
         .open(path)
-        .with_context(|| format!("open/create external intent file {}", path.display()))?;
-    let cur_len = f
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(path)
+                .with_context(|| {
+                    format!("open existing external intent file {}", path.display())
+                })?;
+            (f, false)
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("create external intent file {}", path.display()));
+        }
+    };
+    let meta = f
         .metadata()
-        .with_context(|| format!("stat {}", path.display()))?
-        .len();
-    if cur_len < min_len {
-        f.set_len(min_len)
-            .with_context(|| format!("size external intent file {}", path.display()))?;
-        f.sync_data()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "external intent path {} is not a regular file",
+            path.display()
+        );
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 external intent file {}", path.display()))?;
+    let cur_len = meta.len();
+    if cur_len < min_len || created {
+        if cur_len < min_len {
+            f.set_len(min_len)
+                .with_context(|| format!("size external intent file {}", path.display()))?;
+        }
+        f.sync_all()
             .with_context(|| format!("sync external intent file {}", path.display()))?;
+        if let Some(parent) = parent {
+            fsync_dir(parent)?;
+        }
     }
     Ok(())
 }

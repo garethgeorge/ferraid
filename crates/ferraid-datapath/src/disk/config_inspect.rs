@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ferraid_core::blockdev::BlockDev;
 use ferraid_core::format::config_page::{
     CONFIG_MIN_BYTES, ConfigInspectReport, inspect_config_device,
 };
@@ -14,8 +13,8 @@ use ferraid_core::meta::Guid;
 use serde::Serialize;
 
 use crate::disk::device::open_inspect_backing;
+use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, try_read_gpt_any_lbs};
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, host_config_path};
-use crate::disk::member_format::inspect_gpt_config_slices;
 use crate::disk::probe::ProbeOptions;
 use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 
@@ -62,6 +61,28 @@ impl ConfigReplicaLocation {
     }
 }
 
+fn is_path_shaped(target: &str) -> bool {
+    target.contains('/')
+        || target == "."
+        || target == ".."
+        || target.ends_with(".img")
+        || target == CONFIG_IMG_FILENAME
+}
+
+fn classify_direct_replica_kind(path: &Path, is_block: bool, len_bytes: u64) -> ConfigReplicaKind {
+    let is_cfg_img = !is_block
+        && (path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == CONFIG_IMG_FILENAME)
+            || len_bytes == CONFIG_MIN_BYTES);
+    if is_cfg_img {
+        ConfigReplicaKind::ConfigImg
+    } else {
+        ConfigReplicaKind::PartitionOrRaw
+    }
+}
+
 fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
     if path.is_dir() {
         let cfg = host_config_path(path);
@@ -75,46 +96,43 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
         return Ok(vec![ConfigReplicaLocation::config_img(cfg)]);
     }
 
-    // Check for UEFI GPT first so a whole disk/image auto-slices Partition 2.
-    if let Some(gpt_info) = inspect_gpt_config_slices(path)? {
-        let disk_guid = gpt_info.disk_guid;
-        if gpt_info.slices.is_empty() {
+    // Open once and check for UEFI GPT first so a whole disk/image auto-slices Partition 2.
+    let backing = open_inspect_backing(path).with_context(|| format!("open {}", path.display()))?;
+    if let Some(gpt) = try_read_gpt_any_lbs(
+        backing.as_file(),
+        backing.len_bytes(),
+        u64::from(backing.logical_bs()),
+        backing.is_block(),
+    ) {
+        let disk_guid = gpt.disk_guid_str();
+        let tl = gpt.logical_bs;
+        let slices: Vec<ConfigReplicaLocation> = gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .into_iter()
+            .map(|s| ConfigReplicaLocation {
+                path: path.to_path_buf(),
+                kind: ConfigReplicaKind::GptPartition2,
+                disk_guid: Some(disk_guid.clone()),
+                part_uuid: Some(s.part_uuid_guid()),
+                slice_offset: Some(s.start_bytes(tl)),
+                slice_len: Some(s.len_bytes(tl)),
+            })
+            .collect();
+        if slices.is_empty() {
             bail!(
                 "disk '{}' has a UEFI GPT partition table (disk GUID {disk_guid}) \
                  but no ferraid config partition (FERRAID_META_TYPE_GUID)",
                 path.display()
             );
         }
-        return Ok(gpt_info
-            .slices
-            .into_iter()
-            .map(|s| ConfigReplicaLocation {
-                path: path.to_path_buf(),
-                kind: ConfigReplicaKind::GptPartition2,
-                disk_guid: Some(disk_guid.clone()),
-                part_uuid: Some(s.part_uuid),
-                slice_offset: Some(s.start_bytes),
-                slice_len: Some(s.len_bytes),
-            })
-            .collect());
+        return Ok(slices);
     }
 
     // Otherwise treat directly as raw `config.img` or a kernel Partition 2 block node.
-    let fdev = open_inspect_backing(path)
-        .with_context(|| format!("open {}", path.display()))?
-        .into_file_dev()?;
-    let is_cfg_img = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == CONFIG_IMG_FILENAME)
-        || fdev.len_bytes() == CONFIG_MIN_BYTES;
+    let kind = classify_direct_replica_kind(path, backing.is_block(), backing.len_bytes());
     Ok(vec![ConfigReplicaLocation {
         path: path.to_path_buf(),
-        kind: if is_cfg_img {
-            ConfigReplicaKind::ConfigImg
-        } else {
-            ConfigReplicaKind::PartitionOrRaw
-        },
+        kind,
         disk_guid: None,
         part_uuid: None,
         slice_offset: None,
@@ -139,7 +157,7 @@ pub fn resolve_config_replica_locations(
     }
 
     let direct = Path::new(trimmed);
-    if direct.exists() {
+    if is_path_shaped(trimmed) && direct.exists() {
         return resolve_direct_path(direct);
     }
 
@@ -378,5 +396,60 @@ mod tests {
             SlotInspectStatus::Valid(ref d) if d.meta.array_name == "locked-pool"
         ));
         drop(locked);
+    }
+
+    #[test]
+    fn bare_local_directory_does_not_hijack_pool_name_and_block_not_config_img() {
+        assert!(!is_path_shaped("tank"));
+        assert!(is_path_shaped("./tank"));
+        assert!(is_path_shaped("../tank"));
+        assert!(is_path_shaped("/dev/sda"));
+        assert!(is_path_shaped("dir/file"));
+        assert!(is_path_shaped("."));
+        assert!(is_path_shaped(".."));
+        assert!(is_path_shaped("disk.img"));
+        assert!(is_path_shaped("config.img"));
+
+        assert_eq!(
+            classify_direct_replica_kind(Path::new("/dev/sdb2"), true, CONFIG_MIN_BYTES),
+            ConfigReplicaKind::PartitionOrRaw
+        );
+        assert_eq!(
+            classify_direct_replica_kind(Path::new("/dev/config.img"), true, CONFIG_MIN_BYTES),
+            ConfigReplicaKind::PartitionOrRaw
+        );
+        assert_eq!(
+            classify_direct_replica_kind(Path::new("/tmp/config.img"), false, 65536),
+            ConfigReplicaKind::ConfigImg
+        );
+        assert_eq!(
+            classify_direct_replica_kind(Path::new("/tmp/raw.bin"), false, CONFIG_MIN_BYTES),
+            ConfigReplicaKind::ConfigImg
+        );
+        assert_eq!(
+            classify_direct_replica_kind(Path::new("/tmp/raw.bin"), false, 65536),
+            ConfigReplicaKind::PartitionOrRaw
+        );
+
+        let local_dir_name = ["src", "crates"]
+            .into_iter()
+            .find(|name| Path::new(name).is_dir())
+            .expect("expected existing bare directory in cwd");
+        let tmp = tempdir();
+        let pools_base = tmp.path().join("pools");
+        let pool_guid = guid(77);
+        let cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
+        create_or_ensure_config_img(&cfg).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(pool_guid, local_dir_name),
+        ))
+        .unwrap();
+
+        let locs =
+            resolve_config_replica_locations(local_dir_name, &[], None, &[pools_base]).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, cfg);
+        assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
     }
 }

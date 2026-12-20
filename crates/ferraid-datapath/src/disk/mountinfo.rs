@@ -6,9 +6,6 @@
 //! against `/proc/self/mountinfo`.
 
 use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -178,25 +175,17 @@ pub fn find_mounts_for_devs(
 /// Fails with a descriptive error if `stat(2)` fails or if `path` does not refer
 /// to a block or character device node.
 pub fn stat_rdev(path: &Path) -> Result<(u32, u32)> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("device path contains interior NUL: {}", path.display()))?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // Safety: `c_path` is a valid NUL-terminated string and `st` is valid for writes.
-    let rc = unsafe { libc::stat(c_path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("stat {}", path.display()));
-    }
-
-    let ftype = st.st_mode & libc::S_IFMT;
-    if ftype != libc::S_IFBLK && ftype != libc::S_IFCHR {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let ft = meta.file_type();
+    if !ft.is_block_device() && !ft.is_char_device() {
         bail!(
             "{} is not a block or character device (st_mode={:#o})",
             path.display(),
-            st.st_mode
+            meta.mode()
         );
     }
 
-    Ok((libc::major(st.st_rdev), libc::minor(st.st_rdev)))
+    Ok(rdev_major_minor(meta.rdev()))
 }
 
 /// Inspect `/proc/self/mountinfo` and return every active mount whose kernel
