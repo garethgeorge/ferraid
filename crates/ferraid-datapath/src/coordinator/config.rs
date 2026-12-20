@@ -1,15 +1,20 @@
-//! Pure config-mirror persistence owned by the coordinator: [`ConfigManager`].
+//! Pure config-mirror persistence owned by the coordinator: [`ConfigManager`]
+//! and [`ConfigCommitGuard`].
 //!
 //! Isolates:
-//! - the serialized `AsyncMutex` + `ConfigMirror<UringDev>` (taken out of its
-//!   `RefCell` only across an `.await` and always restored),
+//! - the private `AsyncMutex` coupling `ConfigMirror<D>` and its
+//!   `BTreeMap<ReplicaId, MirrorReplicaTag>` behind [`ConfigCommitGuard`]
+//!   (RAII `Drop` unconditionally restores state even on cancellation/unwind,
+//!   preventing replica add/remove mutations from ever racing with an in-flight
+//!   2PC commit),
 //! - lock-free snapshots of replica counts, host `config.img` paths, degraded
 //!   host replicas, and the last committed `(ArrayMeta, seqno)` for `PeekHandle`,
-//! - the retry/eject loop that drops fatally broken disk or host replicas
-//!   mid-commit while at least one config replica survives.
+//! - the retry/eject loop driven through [`CommitHooks`] that drops fatally
+//!   broken disk or host replicas mid-commit while at least one config replica
+//!   survives.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,30 +22,59 @@ use std::time::Instant;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, PartUuid};
-use ferraid_core::sync::AsyncMutex;
+use ferraid_core::sync::{AsyncMutex, AsyncMutexGuard};
 use ferraid_proto::status::MetadataStatus;
 
 use super::mailbox::{EventfdDoorbell, wake_doorbell};
 use crate::disk::assemble::MirrorReplicaTag;
 use crate::io::uring_dev::UringDev;
 
-pub(super) type Mirror = ConfigMirror<UringDev>;
+/// Coordinator-supplied side-effect hooks for [`ConfigCommitGuard::commit`].
+pub(super) trait CommitHooks {
+    fn doorbell(&self) -> Option<&Arc<EventfdDoorbell>> {
+        None
+    }
 
-pub(crate) struct ConfigManager {
-    pub(super) commit_lock: AsyncMutex,
-    mirror: RefCell<Option<Mirror>>,
-    /// Tags aligned 1:1 with `mirror.replicas()`, maintained alongside `mirror`
-    /// so lock-free status/telemetry snapshots remain available even while
-    /// `mirror` is taken across a `commit_lock`-serialized `.await`.
-    mirror_tags: RefCell<Vec<MirrorReplicaTag>>,
+    fn unhealthy_disk_guids(&mut self, _doc: &ArrayMeta) -> BTreeSet<Guid> {
+        BTreeSet::new()
+    }
+
+    fn on_timing(
+        &mut self,
+        _doc: &ArrayMeta,
+        _active_guids: &[Guid],
+        _elapsed_us: u64,
+        _failed_guid: Option<Guid>,
+    ) {
+    }
+
+    fn on_disk_fatal(&mut self, _doc: &ArrayMeta, _dead_guid: Guid) {}
+
+    fn on_host_degraded(&mut self, _path: &Path, _detail: &str) {}
+
+    fn on_committed(&mut self, _doc: &ArrayMeta, _seqno: u64) {}
+}
+
+struct MirrorState<D: BlockDev> {
+    mirror: ConfigMirror<D>,
+    tags: BTreeMap<ReplicaId, MirrorReplicaTag>,
+}
+
+pub(crate) struct ConfigManager<D: BlockDev = UringDev> {
+    commit_lock: AsyncMutex,
+    state: RefCell<Option<MirrorState<D>>>,
+    /// Lock-free read snapshot of active replica tags, synchronized strictly
+    /// under [`ConfigCommitGuard`] so status/telemetry snapshots stay accurate
+    /// while `state` is checked out across a serialized `.await`.
+    snapshot_tags: RefCell<Vec<MirrorReplicaTag>>,
     degraded_hosts: RefCell<Vec<(PathBuf, String)>>,
     doc: RefCell<ArrayMeta>,
     seqno: Cell<u64>,
 }
 
-impl ConfigManager {
+impl<D: BlockDev> ConfigManager<D> {
     pub(crate) fn new(
-        mirror: Mirror,
+        mirror: ConfigMirror<D>,
         mirror_tags: Vec<MirrorReplicaTag>,
         degraded_hosts: Vec<(PathBuf, String)>,
         doc: ArrayMeta,
@@ -51,17 +85,23 @@ impl ConfigManager {
             mirror_tags.len(),
             "ConfigManager::new requires 1:1 mirror replicas and tags"
         );
+        let mut tags = BTreeMap::new();
         for ((_, id), tag) in mirror.replicas().zip(mirror_tags.iter()) {
             match (id, tag) {
                 (ReplicaId::Disk(_), MirrorReplicaTag::Disk(_))
                 | (ReplicaId::Host(_), MirrorReplicaTag::Host(_)) => {}
                 _ => panic!("ConfigManager::new tag origin mismatch with mirror"),
             }
+            let prev = tags.insert(id, tag.clone());
+            assert!(
+                prev.is_none(),
+                "ConfigManager::new duplicate ReplicaId {id:?} in mirror"
+            );
         }
         Self {
             commit_lock: AsyncMutex::new(),
-            mirror: RefCell::new(Some(mirror)),
-            mirror_tags: RefCell::new(mirror_tags),
+            state: RefCell::new(Some(MirrorState { mirror, tags })),
+            snapshot_tags: RefCell::new(mirror_tags),
             degraded_hosts: RefCell::new(degraded_hosts),
             doc: RefCell::new(doc),
             seqno: Cell::new(seqno),
@@ -73,14 +113,14 @@ impl ConfigManager {
         (self.doc.borrow().clone(), self.seqno.get())
     }
 
-    /// Whether a config commit currently holds the mirror across an `.await`.
+    /// Whether a [`ConfigCommitGuard`] currently owns the mirror across an `.await`.
     pub(crate) fn commit_in_flight(&self) -> bool {
-        self.mirror.borrow().is_none()
+        self.state.borrow().is_none()
     }
 
-    /// Number of active on-disk GPT Partition 2 config replicas (lock-free).
+    /// Number of active on-disk GPT metadata partition config replicas (lock-free).
     pub(crate) fn disk_replica_count(&self) -> usize {
-        self.mirror_tags
+        self.snapshot_tags
             .borrow()
             .iter()
             .filter(|t| matches!(t, MirrorReplicaTag::Disk(_)))
@@ -90,7 +130,7 @@ impl ConfigManager {
     /// Number of active host `config.img` replicas (lock-free).
     #[cfg(test)]
     pub(crate) fn host_replica_count(&self) -> usize {
-        self.mirror_tags
+        self.snapshot_tags
             .borrow()
             .iter()
             .filter(|t| matches!(t, MirrorReplicaTag::Host(_)))
@@ -99,12 +139,12 @@ impl ConfigManager {
 
     /// Total active config replicas across disk partitions and host files (lock-free).
     pub(crate) fn total_replica_count(&self) -> usize {
-        self.mirror_tags.borrow().len()
+        self.snapshot_tags.borrow().len()
     }
 
     /// Active host `config.img` paths aligned with `ReplicaId::Host` replicas.
     pub(crate) fn host_paths(&self) -> Vec<PathBuf> {
-        self.mirror_tags
+        self.snapshot_tags
             .borrow()
             .iter()
             .filter_map(|t| match t {
@@ -119,130 +159,304 @@ impl ConfigManager {
         self.degraded_hosts.borrow().clone()
     }
 
+    /// True when at most one active config replica remains (`<= 1`).
+    pub(crate) fn is_single_config_copy(&self) -> bool {
+        self.total_replica_count() <= 1
+    }
+
+    /// Acquire exclusive serialized access to the mirror and its replica tags.
+    pub(crate) async fn lock(&self) -> ConfigCommitGuard<'_, D> {
+        let lock_guard = self.commit_lock.lock().await;
+        let state = self
+            .state
+            .borrow_mut()
+            .take()
+            .expect("ConfigManager mirror state must be present when commit_lock is acquired");
+        ConfigCommitGuard {
+            _lock: lock_guard,
+            mgr: self,
+            state: Some(state),
+        }
+    }
+
     /// Record a failed host replica once (deduplicated by `config.img` path).
-    pub(crate) fn record_degraded_host(&self, path: PathBuf, detail: String) {
+    fn record_degraded_host(&self, path: PathBuf, detail: String) {
         let mut degraded = self.degraded_hosts.borrow_mut();
         if !degraded.iter().any(|(p, _)| p == &path) {
             degraded.push((path, detail));
         }
     }
 
-    /// True when at most one active config replica remains (`<= 1`).
-    pub(crate) fn is_single_config_copy(&self) -> bool {
-        self.total_replica_count() <= 1
+    fn refresh_doc_seqno(&self, doc: ArrayMeta, seqno: u64) {
+        *self.doc.borrow_mut() = doc;
+        self.seqno.set(seqno);
     }
 
-    /// Append a disk Partition 2 replica to `mirror` + `mirror_tags` while
-    /// preserving every surviving replica's cached `ab` slot state. If
-    /// `part_uuid` is already present, replaces it without disturbing siblings.
-    pub(crate) fn add_replica(
-        &self,
-        part_uuid: Guid,
-        meta_part_uuid: PartUuid,
-        p2_dev: UringDev,
-    ) -> Result<(), String> {
-        let mut mirror_slot = self.mirror.borrow_mut();
-        let Some(ref mut mirror) = *mirror_slot else {
-            return Err("config mirror unavailable (commit in flight)".into());
-        };
-        let mut tags = self.mirror_tags.borrow_mut();
-        if tags
+    fn sync_snapshot(&self, state: &MirrorState<D>) {
+        let tags: Vec<MirrorReplicaTag> = state
+            .mirror
+            .replicas()
+            .filter_map(|(_, id)| state.tags.get(&id).cloned())
+            .collect();
+        debug_assert_eq!(tags.len(), state.mirror.total_replicas());
+        *self.snapshot_tags.borrow_mut() = tags;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_disk_replica(&self, part_uuid: Guid) -> bool {
+        self.snapshot_tags
+            .borrow()
             .iter()
             .any(|t| matches!(t, MirrorReplicaTag::Disk(g) if *g == part_uuid))
-        {
-            retain_mirror_with_tags(
-                mirror,
-                &mut tags,
-                |t| !matches!(t, MirrorReplicaTag::Disk(g) if *g == part_uuid),
-            );
+    }
+}
+
+/// Exclusive serialized guard over [`ConfigManager`]'s `(ConfigMirror, tags)`
+/// state.
+///
+/// Every replica addition/removal and 2PC commit executes under this guard so
+/// replica mutations can never interleave with an in-flight commit. `Drop`
+/// unconditionally restores the mirror state and refreshes `snapshot_tags`
+/// before releasing the underlying `AsyncMutexGuard`.
+pub(crate) struct ConfigCommitGuard<'a, D: BlockDev> {
+    _lock: AsyncMutexGuard<'a>,
+    mgr: &'a ConfigManager<D>,
+    state: Option<MirrorState<D>>,
+}
+
+impl<D: BlockDev> Drop for ConfigCommitGuard<'_, D> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.mgr.sync_snapshot(&state);
+            *self.mgr.state.borrow_mut() = Some(state);
         }
-        mirror.push_replica(p2_dev, ReplicaId::Disk(meta_part_uuid));
-        tags.push(MirrorReplicaTag::Disk(part_uuid));
-        Ok(())
+    }
+}
+
+impl<D: BlockDev> ConfigCommitGuard<'_, D> {
+    fn state_mut(&mut self) -> &mut MirrorState<D> {
+        self.state
+            .as_mut()
+            .expect("ConfigCommitGuard state live until drop")
     }
 
-    /// Remove any disk replica belonging to `part_uuid` from `mirror` + `mirror_tags`.
-    pub(crate) fn remove_replica(&self, part_uuid: Guid) {
-        self.retain_replicas(|g| *g != part_uuid);
+    fn sync_snapshot(&self) {
+        if let Some(ref state) = self.state {
+            self.mgr.sync_snapshot(state);
+        }
+    }
+
+    fn retain_state(&mut self, mut keep: impl FnMut(ReplicaId, &MirrorReplicaTag) -> bool) {
+        {
+            let state = self.state_mut();
+            let tags = &mut state.tags;
+            state.mirror.retain_replicas_by_id(|id| {
+                let keep_it = tags.get(&id).is_some_and(|tag| keep(id, tag));
+                if !keep_it {
+                    tags.remove(&id);
+                }
+                keep_it
+            });
+        }
+        self.sync_snapshot();
+    }
+
+    fn drop_replica(&mut self, drop_id: ReplicaId) {
+        {
+            let state = self.state_mut();
+            state.mirror.retain_replicas_by_id(|id| id != drop_id);
+            state.tags.remove(&drop_id);
+        }
+        self.sync_snapshot();
+    }
+
+    /// Append a disk metadata partition replica while preserving every
+    /// surviving replica's cached A/B slot state. Any existing replica matching
+    /// `part_uuid` or `meta_part_uuid` is replaced in place.
+    pub(crate) fn add_replica(&mut self, part_uuid: Guid, meta_part_uuid: PartUuid, p2_dev: D) {
+        let new_id = ReplicaId::Disk(meta_part_uuid);
+        self.retain_state(|id, tag| {
+            id != new_id && !matches!(tag, MirrorReplicaTag::Disk(g) if *g == part_uuid)
+        });
+        {
+            let state = self.state_mut();
+            state.mirror.push_replica(p2_dev, new_id);
+            state.tags.insert(new_id, MirrorReplicaTag::Disk(part_uuid));
+        }
+        self.sync_snapshot();
+    }
+
+    /// Remove any disk replica belonging to `part_uuid`.
+    pub(crate) fn remove_replica(&mut self, part_uuid: Guid) {
+        self.retain_disk_replicas(|g| *g != part_uuid);
     }
 
     /// Retain every host replica and every disk replica whose `part_uuid`
     /// satisfies `keep`.
-    pub(crate) fn retain_replicas(&self, mut keep: impl FnMut(&Guid) -> bool) {
-        let mut mirror_slot = self.mirror.borrow_mut();
-        let mut tags = self.mirror_tags.borrow_mut();
-        let keep_mask: Vec<bool> = tags
-            .iter()
-            .map(|t| match t {
-                MirrorReplicaTag::Disk(g) => keep(g),
-                MirrorReplicaTag::Host(_) => true,
-            })
-            .collect();
-        if let Some(ref mut mirror) = *mirror_slot {
-            mirror.retain_replicas(|idx| keep_mask.get(idx).copied().unwrap_or(false));
-        }
-        let mut k = 0usize;
-        tags.retain(|_| {
-            let keep_item = keep_mask.get(k).copied().unwrap_or(false);
-            k += 1;
-            keep_item
+    pub(crate) fn retain_disk_replicas(&mut self, mut keep: impl FnMut(&Guid) -> bool) {
+        self.retain_state(|_, tag| match tag {
+            MirrorReplicaTag::Disk(g) => keep(g),
+            MirrorReplicaTag::Host(_) => true,
         });
     }
 
-    pub(super) fn take_mirror(&self) -> Option<Mirror> {
-        self.mirror.borrow_mut().take()
+    /// Execute `edit` against the locked [`ConfigMirror`], pruning unhealthy
+    /// disk replicas before Phase 1 and ejecting any replica whose fatal I/O
+    /// failure aborts Phase 1 while at least one config replica survives.
+    pub(super) async fn commit(
+        &mut self,
+        hooks: &mut impl CommitHooks,
+        mut edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let unhealthy = hooks.unhealthy_disk_guids(&self.state_mut().mirror.current());
+        if !unhealthy.is_empty() {
+            self.retain_disk_replicas(|g| !unhealthy.contains(g));
+        }
+
+        let doorbell = hooks.doorbell().cloned();
+
+        loop {
+            let (doc_before, prev_seqno, active_guids) = {
+                let state = self.state_mut();
+                let active_guids: Vec<Guid> = state
+                    .mirror
+                    .replicas()
+                    .filter_map(|(_, id)| match state.tags.get(&id) {
+                        Some(MirrorReplicaTag::Disk(g)) => Some(*g),
+                        _ => None,
+                    })
+                    .collect();
+                (state.mirror.current(), state.mirror.seqno(), active_guids)
+            };
+
+            let t0 = Instant::now();
+            let res =
+                commit_mirror_doc(&mut self.state_mut().mirror, doorbell.as_ref(), |m| edit(m))
+                    .await;
+            let us = t0.elapsed().as_micros() as u64;
+
+            let failed_guid = match &res {
+                Err((
+                    Some(FailedReplica {
+                        id: id @ ReplicaId::Disk(_),
+                        ..
+                    }),
+                    _,
+                )) => match self.state_mut().tags.get(id) {
+                    Some(MirrorReplicaTag::Disk(g)) => Some(*g),
+                    _ => None,
+                },
+                _ => None,
+            };
+            hooks.on_timing(&doc_before, &active_guids, us, failed_guid);
+
+            match res {
+                Ok(seqno) => {
+                    let committed = self.state_mut().mirror.current();
+                    self.mgr.refresh_doc_seqno(committed.clone(), seqno);
+                    hooks.on_committed(&committed, seqno);
+                    return Ok(seqno);
+                }
+                Err((failed, err)) if self.state_mut().mirror.seqno() > prev_seqno => {
+                    // Phase 1 succeeded everywhere and RAM already committed
+                    // `mirror.seqno()`. Do NOT re-run `edit` or fail the commit.
+                    if let Some(FailedReplica {
+                        id: id @ ReplicaId::Host(_),
+                        ..
+                    }) = failed
+                        && self.state_mut().mirror.total_replicas() > 1
+                    {
+                        let failed_path = match self.state_mut().tags.get(&id) {
+                            Some(MirrorReplicaTag::Host(p)) => p.clone(),
+                            _ => PathBuf::from("<unknown-host-config>"),
+                        };
+                        self.drop_replica(id);
+                        let detail = err.to_string();
+                        self.mgr
+                            .record_degraded_host(failed_path.clone(), detail.clone());
+                        hooks.on_host_degraded(&failed_path, &detail);
+                    }
+                    let (committed, committed_seqno) = {
+                        let m = &self.state_mut().mirror;
+                        (m.current(), m.seqno())
+                    };
+                    self.mgr
+                        .refresh_doc_seqno(committed.clone(), committed_seqno);
+                    hooks.on_committed(&committed, committed_seqno);
+                    return Ok(committed_seqno);
+                }
+                Err((
+                    Some(FailedReplica {
+                        id: id @ ReplicaId::Disk(_),
+                        ..
+                    }),
+                    ConfigStoreError::Dev(e),
+                )) if e.is_fatal() => {
+                    if self.state_mut().mirror.total_replicas() > 1
+                        && let Some(dead_guid) = failed_guid
+                    {
+                        hooks.on_disk_fatal(&doc_before, dead_guid);
+                        self.drop_replica(id);
+                        continue;
+                    }
+                    return Err(format!("config commit failed on last replica: {e}"));
+                }
+                Err((
+                    Some(FailedReplica {
+                        id: id @ ReplicaId::Host(_),
+                        ..
+                    }),
+                    err,
+                )) => {
+                    if self.state_mut().mirror.total_replicas() > 1 {
+                        let failed_path = match self.state_mut().tags.get(&id) {
+                            Some(MirrorReplicaTag::Host(p)) => p.clone(),
+                            _ => PathBuf::from("<unknown-host-config>"),
+                        };
+                        self.drop_replica(id);
+                        let detail = err.to_string();
+                        self.mgr
+                            .record_degraded_host(failed_path.clone(), detail.clone());
+                        hooks.on_host_degraded(&failed_path, &detail);
+                        continue;
+                    }
+                    return Err(format!("config commit failed on last host replica: {err}"));
+                }
+                Err((_, err)) => {
+                    return Err(format!("config commit failed: {err}"));
+                }
+            }
+        }
     }
 
-    pub(super) fn restore_mirror_with_state(&self, mirror: Mirror, tags: Vec<MirrorReplicaTag>) {
-        *self.mirror_tags.borrow_mut() = tags;
-        *self.mirror.borrow_mut() = Some(mirror);
-    }
-
-    pub(super) fn set_mirror_tags(&self, tags: Vec<MirrorReplicaTag>) {
-        *self.mirror_tags.borrow_mut() = tags;
-    }
-
-    pub(super) fn mirror_tags_snapshot(&self) -> Vec<MirrorReplicaTag> {
-        self.mirror_tags.borrow().clone()
-    }
-
-    pub(super) fn refresh_doc_seqno(&self, doc: ArrayMeta, seqno: u64) {
-        *self.doc.borrow_mut() = doc;
-        self.seqno.set(seqno);
-    }
-}
-
-/// Filter `mirror` and `tags` in lockstep, preserving every kept replica's
-/// cached A/B slot state.
-pub(super) fn retain_mirror_with_tags<D: BlockDev>(
-    mirror: &mut ConfigMirror<D>,
-    tags: &mut Vec<MirrorReplicaTag>,
-    mut keep: impl FnMut(&MirrorReplicaTag) -> bool,
-) {
-    let flags: Vec<bool> = tags.iter().map(&mut keep).collect();
-    mirror.retain_replicas(|idx| flags.get(idx).copied().unwrap_or(false));
-    let mut i = 0usize;
-    tags.retain(|_| {
-        let keep_item = flags.get(i).copied().unwrap_or(false);
-        i += 1;
-        keep_item
-    });
-}
-
-fn drop_replica_at<D: BlockDev>(
-    mirror: &mut ConfigMirror<D>,
-    tags: &mut Vec<MirrorReplicaTag>,
-    drop_idx: usize,
-) {
-    mirror.retain_replicas(|idx| idx != drop_idx);
-    if drop_idx < tags.len() {
-        tags.remove(drop_idx);
+    /// Atomically add an optional disk metadata replica, execute [`Self::commit`],
+    /// and roll back the added replica if the commit fails without landing
+    /// `part_uuid` in the committed document — all under one guard.
+    pub(super) async fn commit_adding_replica(
+        &mut self,
+        extra: Option<(Guid, PartUuid, D)>,
+        hooks: &mut impl CommitHooks,
+        edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let added_guid = extra.as_ref().map(|(g, _, _)| *g);
+        if let Some((part_uuid, meta_part_uuid, p2_dev)) = extra {
+            self.add_replica(part_uuid, meta_part_uuid, p2_dev);
+        }
+        let res = self.commit(hooks, edit).await;
+        if res.is_err()
+            && let Some(new_guid) = added_guid
+            && !PartUuid::try_new(new_guid)
+                .is_some_and(|p| self.mgr.current().0.member(p).is_some())
+        {
+            self.remove_replica(new_guid);
+        }
+        res
     }
 }
 
 /// Run a single two-phase config commit against `mirror`, waking `doorbell` on
 /// completion if provided.
-pub(super) async fn commit_mirror_doc<D: BlockDev>(
+async fn commit_mirror_doc<D: BlockDev>(
     mirror: &mut ConfigMirror<D>,
     doorbell: Option<&Arc<EventfdDoorbell>>,
     edit: impl FnOnce(&mut ArrayMeta),
@@ -250,138 +464,6 @@ pub(super) async fn commit_mirror_doc<D: BlockDev>(
     match doorbell {
         Some(db) => wake_doorbell(Arc::clone(db), mirror.update_reporting_failed(edit)).await,
         None => mirror.update_reporting_failed(edit).await,
-    }
-}
-
-/// Execute `edit` against the coordinator's [`ConfigMirror`], dropping unhealthy
-/// disk replicas before Phase 1 and ejecting any replica whose fatal I/O failure
-/// aborts Phase 1 (so long as at least one config replica survives).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn drive_commit_retry_loop<D: BlockDev>(
-    mut get_unhealthy: impl FnMut(&ArrayMeta) -> BTreeSet<Guid>,
-    mut take_mirror: impl FnMut() -> Option<(ConfigMirror<D>, Vec<MirrorReplicaTag>)>,
-    mut retain_active: impl FnMut(&mut ConfigMirror<D>, &mut Vec<MirrorReplicaTag>, &BTreeSet<Guid>),
-    mut restore_mirror: impl FnMut(ConfigMirror<D>, Vec<MirrorReplicaTag>),
-    doorbell: Option<&Arc<EventfdDoorbell>>,
-    mut on_timing: impl FnMut(&ArrayMeta, &[Guid], u64, Option<Guid>),
-    mut on_disk_fatal: impl FnMut(&ArrayMeta, Guid),
-    mut on_host_degraded: impl FnMut(PathBuf, String),
-    mut on_committed: impl FnMut(&ArrayMeta, u64),
-    mut sync_tags: impl FnMut(&[MirrorReplicaTag]),
-    mut edit: impl FnMut(&mut ArrayMeta),
-) -> Result<u64, String> {
-    let Some((mut mirror, mut tags)) = take_mirror() else {
-        return Err("commit aborted: config mirror missing".into());
-    };
-
-    let unhealthy = get_unhealthy(&mirror.current());
-    if !unhealthy.is_empty() {
-        retain_active(&mut mirror, &mut tags, &unhealthy);
-    }
-
-    loop {
-        let doc_before = mirror.current();
-        let prev_seqno = mirror.seqno();
-        let active_guids: Vec<Guid> = tags
-            .iter()
-            .filter_map(|t| match t {
-                MirrorReplicaTag::Disk(g) => Some(*g),
-                MirrorReplicaTag::Host(_) => None,
-            })
-            .collect();
-
-        let t0 = Instant::now();
-        let res = commit_mirror_doc(&mut mirror, doorbell, |m| edit(m)).await;
-        let us = t0.elapsed().as_micros() as u64;
-
-        let failed_guid = match &res {
-            Err((
-                Some(FailedReplica {
-                    index,
-                    id: ReplicaId::Disk(_),
-                }),
-                _,
-            )) => match tags.get(*index) {
-                Some(MirrorReplicaTag::Disk(g)) => Some(*g),
-                _ => None,
-            },
-            _ => None,
-        };
-        on_timing(&doc_before, &active_guids, us, failed_guid);
-
-        match res {
-            Ok(seqno) => {
-                let committed = mirror.current();
-                on_committed(&committed, seqno);
-                restore_mirror(mirror, tags);
-                return Ok(seqno);
-            }
-            Err((failed, err)) if mirror.seqno() > prev_seqno => {
-                // Phase 1 succeeded everywhere and RAM already committed
-                // `mirror.seqno()`. Do NOT re-run `edit` or fail the commit.
-                if let Some(FailedReplica {
-                    index,
-                    id: ReplicaId::Host(_),
-                }) = failed
-                    && mirror.total_replicas() > 1
-                {
-                    let failed_path = match tags.get(index) {
-                        Some(MirrorReplicaTag::Host(p)) => p.clone(),
-                        _ => PathBuf::from("<unknown-host-config>"),
-                    };
-                    drop_replica_at(&mut mirror, &mut tags, index);
-                    sync_tags(&tags);
-                    on_host_degraded(failed_path, err.to_string());
-                }
-                let committed = mirror.current();
-                let committed_seqno = mirror.seqno();
-                on_committed(&committed, committed_seqno);
-                restore_mirror(mirror, tags);
-                return Ok(committed_seqno);
-            }
-            Err((
-                Some(FailedReplica {
-                    index,
-                    id: ReplicaId::Disk(_),
-                }),
-                ConfigStoreError::Dev(e),
-            )) if e.is_fatal() => {
-                if mirror.total_replicas() > 1
-                    && let Some(dead_guid) = failed_guid
-                {
-                    on_disk_fatal(&doc_before, dead_guid);
-                    drop_replica_at(&mut mirror, &mut tags, index);
-                    sync_tags(&tags);
-                    continue;
-                }
-                restore_mirror(mirror, tags);
-                return Err(format!("config commit failed on last replica: {e}"));
-            }
-            Err((
-                Some(FailedReplica {
-                    index,
-                    id: ReplicaId::Host(_),
-                }),
-                err,
-            )) => {
-                if mirror.total_replicas() > 1 {
-                    let failed_path = match tags.get(index) {
-                        Some(MirrorReplicaTag::Host(p)) => p.clone(),
-                        _ => PathBuf::from("<unknown-host-config>"),
-                    };
-                    drop_replica_at(&mut mirror, &mut tags, index);
-                    sync_tags(&tags);
-                    on_host_degraded(failed_path, err.to_string());
-                    continue;
-                }
-                restore_mirror(mirror, tags);
-                return Err(format!("config commit failed on last host replica: {err}"));
-            }
-            Err((_, err)) => {
-                restore_mirror(mirror, tags);
-                return Err(format!("config commit failed: {err}"));
-            }
-        }
     }
 }
 
@@ -424,6 +506,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct NoopCommitHooks;
+
+    impl CommitHooks for NoopCommitHooks {}
 
     fn format_gpt_fixture(
         pool_name: &str,
@@ -518,31 +605,13 @@ mod tests {
             .unwrap()
     }
 
-    async fn test_mgr_commit(
-        mgr: &ConfigManager,
-        mut edit: impl FnMut(&mut ArrayMeta),
+    async fn test_mgr_commit<D: BlockDev>(
+        mgr: &ConfigManager<D>,
+        edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
-        let _guard = mgr.commit_lock.lock().await;
-        drive_commit_retry_loop(
-            |_| BTreeSet::new(),
-            || Some((mgr.take_mirror()?, mgr.mirror_tags_snapshot())),
-            |m, tags, unhealthy| {
-                retain_mirror_with_tags(m, tags, |tag| match tag {
-                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
-                    MirrorReplicaTag::Host(_) => true,
-                });
-                mgr.set_mirror_tags(tags.clone());
-            },
-            |m, tags| mgr.restore_mirror_with_state(m, tags),
-            None,
-            |_, _, _, _| {},
-            |_, _| {},
-            |path, detail| mgr.record_degraded_host(path, detail),
-            |doc, seqno| mgr.refresh_doc_seqno(doc.clone(), seqno),
-            |tags| mgr.set_mirror_tags(tags.to_vec()),
-            |m| edit(m),
-        )
-        .await
+        let mut guard = mgr.lock().await;
+        let mut hooks = NoopCommitHooks;
+        guard.commit(&mut hooks, edit).await
     }
 
     #[test]
@@ -796,63 +865,32 @@ mod tests {
         ))
         .unwrap();
 
-        let initial_tags = vec![
-            MirrorReplicaTag::Disk(g0),
-            MirrorReplicaTag::Disk(g1),
-            MirrorReplicaTag::Host(cfg_img.clone()),
-        ];
-        let slot_mirror = RefCell::new(Some(mirror));
-        let slot_tags = RefCell::new(initial_tags);
-        let degraded: RefCell<Vec<(PathBuf, String)>> = RefCell::new(Vec::new());
-        let committed_doc = RefCell::new(doc0);
-        let committed_seq = Cell::new(1u64);
+        let mgr = ConfigManager::new(
+            mirror,
+            vec![
+                MirrorReplicaTag::Disk(g0),
+                MirrorReplicaTag::Disk(g1),
+                MirrorReplicaTag::Host(cfg_img.clone()),
+            ],
+            Vec::new(),
+            doc0,
+            1,
+        );
 
-        let res = smol::block_on(drive_commit_retry_loop(
-            |_| BTreeSet::new(),
-            || Some((slot_mirror.borrow_mut().take()?, slot_tags.borrow().clone())),
-            |m, tags, unhealthy| {
-                retain_mirror_with_tags(m, tags, |t| match t {
-                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
-                    MirrorReplicaTag::Host(_) => true,
-                });
-                *slot_tags.borrow_mut() = tags.clone();
-            },
-            |m, tags| {
-                *slot_tags.borrow_mut() = tags;
-                *slot_mirror.borrow_mut() = Some(m);
-            },
-            None,
-            |_, _, _, _| {},
-            |_, _| {},
-            |p, detail| degraded.borrow_mut().push((p, detail)),
-            |doc, seqno| {
-                *committed_doc.borrow_mut() = doc.clone();
-                committed_seq.set(seqno);
-            },
-            |tags| *slot_tags.borrow_mut() = tags.to_vec(),
-            |m| {
-                m.array_name = PoolName::new("tank-phase2").unwrap();
-            },
-        ));
+        let res = smol::block_on(test_mgr_commit(&mgr, |m| {
+            m.array_name = PoolName::new("tank-phase2").unwrap();
+        }));
 
         // Attempted seqno 2 aborted in Phase 1 on host -> retry committed seqno 3.
         assert_eq!(res, Ok(3));
-        let remaining = slot_tags.borrow();
-        let disk_cnt = remaining
-            .iter()
-            .filter(|t| matches!(t, MirrorReplicaTag::Disk(_)))
-            .count();
-        let host_cnt = remaining
-            .iter()
-            .filter(|t| matches!(t, MirrorReplicaTag::Host(_)))
-            .count();
-        assert_eq!(disk_cnt, 2);
-        assert_eq!(host_cnt, 0);
-        let deg = degraded.borrow();
+        assert_eq!(mgr.disk_replica_count(), 2);
+        assert_eq!(mgr.host_replica_count(), 0);
+        let deg = mgr.degraded_hosts();
         assert_eq!(deg.len(), 1);
         assert_eq!(deg[0].0, cfg_img);
-        assert_eq!(committed_seq.get(), 3);
-        assert_eq!(committed_doc.borrow().array_name, "tank-phase2");
+        let (committed_doc, committed_seq) = mgr.current();
+        assert_eq!(committed_seq, 3);
+        assert_eq!(committed_doc.array_name, "tank-phase2");
     }
 
     #[test]
@@ -928,27 +966,18 @@ mod tests {
         ))
         .unwrap();
 
-        let tags_ref = RefCell::new(vec![
-            MirrorReplicaTag::Host(cfg0.clone()),
-            MirrorReplicaTag::Host(cfg1.clone()),
-        ]);
-        let mirror_ref = RefCell::new(Some(mirror));
-        let degraded: RefCell<Vec<(PathBuf, String)>> = RefCell::new(Vec::new());
-        let doc_ref = RefCell::new(doc.clone());
-        let seq_ref = Cell::new(1u64);
+        let mgr = ConfigManager::new(
+            mirror,
+            vec![
+                MirrorReplicaTag::Host(cfg0.clone()),
+                MirrorReplicaTag::Host(cfg1.clone()),
+            ],
+            Vec::new(),
+            doc.clone(),
+            1,
+        );
 
-        let host_paths_snapshot = || -> Vec<PathBuf> {
-            tags_ref
-                .borrow()
-                .iter()
-                .filter_map(|t| match t {
-                    MirrorReplicaTag::Host(p) => Some(p.clone()),
-                    MirrorReplicaTag::Disk(_) => None,
-                })
-                .collect()
-        };
-
-        let initial_hosts = host_paths_snapshot();
+        let initial_hosts = mgr.host_paths();
         assert_eq!(initial_hosts.len(), 2);
 
         let initial_snap = CoreSnapshot::placeholder(
@@ -967,46 +996,23 @@ mod tests {
         let tracker = TransitionTracker::new(ArrayState::Healthy, 0, 0, 0);
         assert!(peek.snapshot().status.warnings.is_empty());
 
-        let res = smol::block_on(drive_commit_retry_loop(
-            |_| BTreeSet::new(),
-            || Some((mirror_ref.borrow_mut().take()?, tags_ref.borrow().clone())),
-            |m, tags, unhealthy| {
-                retain_mirror_with_tags(m, tags, |t| match t {
-                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
-                    MirrorReplicaTag::Host(_) => true,
-                });
-                *tags_ref.borrow_mut() = tags.clone();
-            },
-            |m, tags| {
-                *tags_ref.borrow_mut() = tags;
-                *mirror_ref.borrow_mut() = Some(m);
-            },
-            None,
-            |_, _, _, _| {},
-            |_, _| {},
-            |p, detail| degraded.borrow_mut().push((p, detail)),
-            |d, seq| {
-                *doc_ref.borrow_mut() = d.clone();
-                seq_ref.set(seq);
-            },
-            |tags| *tags_ref.borrow_mut() = tags.to_vec(),
-            |m| {
-                m.array_name = PoolName::new("ext-peer-surviving").unwrap();
-            },
-        ));
+        let res = smol::block_on(test_mgr_commit(&mgr, |m| {
+            m.array_name = PoolName::new("ext-peer-surviving").unwrap();
+        }));
         assert_eq!(res, Ok(3));
 
-        let deg = degraded.borrow().clone();
+        let deg = mgr.degraded_hosts();
         assert_eq!(deg.len(), 1);
         assert_eq!(deg[0].0, cfg1);
 
-        let remaining_hosts = host_paths_snapshot();
+        let remaining_hosts = mgr.host_paths();
         assert_eq!(remaining_hosts.len(), 1);
         assert_eq!(remaining_hosts[0], cfg0);
-        tracker.sync_mirror_degraded(deg.clone(), &peek);
+        assert!(mgr.is_single_config_copy());
+        tracker.sync_mirror_degraded(deg, &peek);
 
         let mut next_snap = (*peek.snapshot()).clone();
-        next_snap.status.config_seqno = seq_ref.get();
+        next_snap.status.config_seqno = mgr.current().1;
         next_snap.status.metadata =
             compute_metadata_status(ConfigPlacement::Host, 0, &remaining_hosts, &base0);
         assert_eq!(next_snap.status.metadata.disk_copies, 0);
@@ -1024,12 +1030,23 @@ mod tests {
 
     #[test]
     fn phase2_mid_commit_fatal_disk_error_returns_ok_without_double_applying_edit() {
+        struct StrictPhase2Hooks;
+
+        impl CommitHooks for StrictPhase2Hooks {
+            fn on_disk_fatal(&mut self, _doc: &ArrayMeta, _dead_guid: Guid) {
+                panic!("phase-2 disk error must not falsely mark disk dead");
+            }
+            fn on_host_degraded(&mut self, _path: &Path, _detail: &str) {
+                panic!("no host mirror should fail");
+            }
+        }
+
         let dir = tempdir();
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         let host_dir = dir.path().join("host_pool");
         std::fs::create_dir_all(&host_dir).unwrap();
-        let (doc0, cfg_img, (g0, g1)) = format_gpt_fixture("tank", &d0, &p0, &host_dir);
+        let (doc0, _cfg_img, (g0, g1)) = format_gpt_fixture("tank", &d0, &p0, &host_dir);
         let array_guid = doc0.array_guid;
 
         let l0 = find_member_gpt_layout(&d0).unwrap().unwrap();
@@ -1047,8 +1064,8 @@ mod tests {
         let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (mirror, _) = smol::block_on(ConfigMirror::assemble(
             vec![
-                // Track 3A A/B ConfigPage writes 1 page in Phase 1 (Tentative)
-                // and 1 page in Phase 2 (Committed): write #2 hits Phase 2!
+                // A/B ConfigPage writes 1 page in Phase 1 (Tentative) and 1
+                // page in Phase 2 (Committed): write #2 hits Phase 2!
                 (
                     FaultOnWriteDev::new(s0, Some(2), libc::EIO),
                     ReplicaId::Disk(m0),
@@ -1059,36 +1076,25 @@ mod tests {
         ))
         .unwrap();
 
-        let slot_mirror = RefCell::new(Some(mirror));
-        let slot_tags = RefCell::new(vec![MirrorReplicaTag::Disk(g0), MirrorReplicaTag::Disk(g1)]);
+        let mgr = ConfigManager::new(
+            mirror,
+            vec![MirrorReplicaTag::Disk(g0), MirrorReplicaTag::Disk(g1)],
+            Vec::new(),
+            doc0,
+            1,
+        );
         let apply_count = AtomicUsize::new(0);
-        let _ = cfg_img;
 
-        let res = smol::block_on(drive_commit_retry_loop(
-            |_| BTreeSet::new(),
-            || Some((slot_mirror.borrow_mut().take()?, slot_tags.borrow().clone())),
-            |m, tags, unhealthy| {
-                retain_mirror_with_tags(m, tags, |t| match t {
-                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
-                    MirrorReplicaTag::Host(_) => true,
-                });
-                *slot_tags.borrow_mut() = tags.clone();
-            },
-            |m, tags| {
-                *slot_tags.borrow_mut() = tags;
-                *slot_mirror.borrow_mut() = Some(m);
-            },
-            None,
-            |_, _, _, _| {},
-            |_, _| panic!("phase-2 disk error must not falsely mark disk dead"),
-            |_, _| panic!("no host mirror should fail"),
-            |_, _| {},
-            |tags| *slot_tags.borrow_mut() = tags.to_vec(),
-            |m| {
-                apply_count.fetch_add(1, Ordering::Relaxed);
-                m.array_name = PoolName::new("tank-phase2").unwrap();
-            },
-        ));
+        let res = smol::block_on(async {
+            let mut guard = mgr.lock().await;
+            let mut hooks = StrictPhase2Hooks;
+            guard
+                .commit(&mut hooks, |m| {
+                    apply_count.fetch_add(1, Ordering::Relaxed);
+                    m.array_name = PoolName::new("tank-phase2").unwrap();
+                })
+                .await
+        });
 
         assert_eq!(
             res,
@@ -1100,9 +1106,172 @@ mod tests {
             1,
             "edit closure must run only once when phase 2 fails"
         );
-        assert_eq!(slot_tags.borrow().len(), 2);
-        let surviving_mirror = slot_mirror.borrow_mut().take().unwrap();
-        assert_eq!(surviving_mirror.seqno(), 2);
-        assert_eq!(surviving_mirror.current().array_name, "tank-phase2");
+        assert_eq!(mgr.disk_replica_count(), 2);
+        let (doc, seqno) = mgr.current();
+        assert_eq!(seqno, 2);
+        assert_eq!(doc.array_name, "tank-phase2");
+    }
+
+    #[test]
+    fn p1_4_concurrent_replica_update_vs_in_flight_commit_has_zero_desync() {
+        // Gate the first write of replica 0 so a second task racing to remove
+        // `g0` must park on `ConfigManager::lock()` until the in-flight commit
+        // finishes, keeping `mirror` and `tags` strictly 1:1 with zero desync.
+        struct GatedDev {
+            inner: FileDev,
+            gate_rx: RefCell<Option<smol::channel::Receiver<()>>>,
+            started_tx: RefCell<Option<smol::channel::Sender<()>>>,
+        }
+
+        impl BlockDev for GatedDev {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+            fn io_align(&self) -> u32 {
+                self.inner.io_align()
+            }
+            async fn read_at(&self, offset: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+                self.inner.read_at(offset, buf).await
+            }
+            async fn write_at(&self, offset: u64, buf: &AlignedBuf) -> Result<(), DevError> {
+                let started_tx = self.started_tx.borrow_mut().take();
+                if let Some(tx) = started_tx {
+                    let _ = tx.send(()).await;
+                }
+                let gate_rx = self.gate_rx.borrow_mut().take();
+                if let Some(rx) = gate_rx {
+                    let _ = rx.recv().await;
+                }
+                self.inner.write_at(offset, buf).await
+            }
+            async fn flush(&self) -> Result<(), DevError> {
+                self.inner.flush().await
+            }
+        }
+
+        let dir = tempdir();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let host_dir = dir.path().join("host_pool");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let (doc0, cfg_img, (g0, g1)) = format_gpt_fixture("race", &d0, &p0, &host_dir);
+        let array_guid = doc0.array_guid;
+
+        let l0 = find_member_gpt_layout(&d0).unwrap().unwrap();
+        let l1 = find_member_gpt_layout(&p0).unwrap().unwrap();
+        let s0 = FileDev::open(&d0, true)
+            .unwrap()
+            .slice(l0.meta_start.unwrap(), l0.meta_len.unwrap())
+            .unwrap();
+        let s1 = FileDev::open(&p0, true)
+            .unwrap()
+            .slice(l1.meta_start.unwrap(), l1.meta_len.unwrap())
+            .unwrap();
+        let host_f = FileDev::open(&cfg_img, true).unwrap();
+
+        let (started_tx, started_rx) = smol::channel::bounded(1);
+        let (gate_tx, gate_rx) = smol::channel::bounded(1);
+
+        let m0 = doc0.members[0].meta_part_uuid.unwrap();
+        let m1 = doc0.members[1].meta_part_uuid.unwrap();
+        let (mirror, _) = smol::block_on(ConfigMirror::assemble(
+            vec![
+                (
+                    GatedDev {
+                        inner: s0,
+                        gate_rx: RefCell::new(Some(gate_rx)),
+                        started_tx: RefCell::new(Some(started_tx)),
+                    },
+                    ReplicaId::Disk(m0),
+                ),
+                (
+                    GatedDev {
+                        inner: s1,
+                        gate_rx: RefCell::new(None),
+                        started_tx: RefCell::new(None),
+                    },
+                    ReplicaId::Disk(m1),
+                ),
+                (
+                    GatedDev {
+                        inner: host_f,
+                        gate_rx: RefCell::new(None),
+                        started_tx: RefCell::new(None),
+                    },
+                    ReplicaId::Host(0),
+                ),
+            ],
+            Some(&array_guid),
+        ))
+        .unwrap();
+
+        let mgr = Rc::new(ConfigManager::new(
+            mirror,
+            vec![
+                MirrorReplicaTag::Disk(g0),
+                MirrorReplicaTag::Disk(g1),
+                MirrorReplicaTag::Host(cfg_img),
+            ],
+            Vec::new(),
+            doc0,
+            1,
+        ));
+
+        let exe = Rc::new(smol::LocalExecutor::new());
+        smol::block_on(exe.run(async {
+            let mgr_commit = Rc::clone(&mgr);
+            let commit_task = exe.spawn(async move {
+                test_mgr_commit(&mgr_commit, |m| {
+                    m.array_name = PoolName::new("race-2").unwrap();
+                })
+                .await
+            });
+
+            // Wait until the commit holds `ConfigCommitGuard` mid-write.
+            started_rx.recv().await.unwrap();
+            assert!(mgr.commit_in_flight());
+
+            // Spawn a concurrent replica removal while the commit is paused mid-flight.
+            let mgr_rm = Rc::clone(&mgr);
+            let rm_task = exe.spawn(async move {
+                let mut guard = mgr_rm.lock().await;
+                guard.remove_replica(g0);
+            });
+
+            // Drive pending ticks: `rm_task` must park behind `commit_lock`, so
+            // `disk_replica_count()` stays 2 while the commit is in flight.
+            while exe.try_tick() {}
+            assert_eq!(mgr.disk_replica_count(), 2);
+
+            // Release the commit; both tasks complete in strict serial order.
+            gate_tx.send(()).await.unwrap();
+            assert_eq!(commit_task.await, Ok(2));
+            rm_task.await;
+
+            assert!(!mgr.commit_in_flight());
+            assert_eq!(mgr.disk_replica_count(), 1);
+            assert!(!mgr.contains_disk_replica(g0));
+            assert!(mgr.contains_disk_replica(g1));
+
+            // Subsequent commit succeeds cleanly across the remaining `[g1, host]`
+            // replicas and keeps `mirror.replicas()` and `tags` 1:1.
+            assert_eq!(
+                test_mgr_commit(&mgr, |m| {
+                    m.array_name = PoolName::new("race-3").unwrap();
+                })
+                .await,
+                Ok(3)
+            );
+            let mut guard = mgr.lock().await;
+            let st = guard.state_mut();
+            assert_eq!(st.mirror.total_replicas(), 2);
+            assert_eq!(st.tags.len(), 2);
+            for (_, id) in st.mirror.replicas() {
+                assert!(
+                    st.tags.contains_key(&id),
+                    "missing tag for active ReplicaId {id:?}"
+                );
+            }
+        }));
     }
 }

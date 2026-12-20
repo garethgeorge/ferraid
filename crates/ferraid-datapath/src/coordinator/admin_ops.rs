@@ -22,7 +22,7 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, MemberStatus, Severity,
+    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, Severity,
 };
 
 use super::CoordState;
@@ -30,7 +30,7 @@ use super::boot::MatchedResumeSpare;
 use super::jobs::{
     BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
 };
-use super::mailbox::{CoordRpcError, ExecuteOutcome};
+use super::mailbox::{AuthorizedAction, CoordRpcError, ExecuteOutcome};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
@@ -154,7 +154,47 @@ fn resolve_sweep_outcome<R: std::fmt::Debug>(
 }
 
 impl CoordState {
-    pub(super) fn on_disk_fail(
+    /// Single unified entry point for authorized online disk mutations
+    /// (`DiskFail`, `DiskReplace`, `DiskReattach`), reached both from stateless
+    /// `Execute` verification and from direct internal `CoordHandle` wrappers.
+    pub(super) fn dispatch_authorized_action(
+        self: &Rc<Self>,
+        action: AuthorizedAction,
+        done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
+    ) {
+        match action {
+            AuthorizedAction::DiskFail { disk } => {
+                self.on_disk_fail(disk, move |res| {
+                    let _ = done.send(
+                        res.map(|()| ExecuteOutcome::Ok)
+                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                    );
+                });
+            }
+            AuthorizedAction::DiskReplace { disk, path, force } => {
+                self.on_replace(disk, path, force, move |res| {
+                    let _ = done.send(
+                        res.map(|()| ExecuteOutcome::Accepted {
+                            job: Some(OpKind::Rebuild),
+                        })
+                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                    );
+                });
+            }
+            AuthorizedAction::DiskReattach { disk } => {
+                self.on_disk_reattach(disk, move |res| {
+                    let _ = done.send(
+                        res.map(|()| ExecuteOutcome::Accepted {
+                            job: Some(OpKind::Rebuild),
+                        })
+                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                    );
+                });
+            }
+        }
+    }
+
+    fn on_disk_fail(
         self: &Rc<Self>,
         disk: String,
         reply: impl FnOnce(Result<(), String>) + 'static,
@@ -206,10 +246,11 @@ impl CoordState {
         });
     }
 
-    pub(super) fn on_replace(
+    fn on_replace(
         self: &Rc<Self>,
         disk: String,
         path: PathBuf,
+        force: bool,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
         if self.boot.read_only {
@@ -234,10 +275,10 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, reply);
+        self.spawn_replace_with_offloaded_prep(disk, resolved, path, force, reply);
     }
 
-    pub(super) fn on_disk_reattach(
+    fn on_disk_reattach(
         self: &Rc<Self>,
         disk: String,
         reply: impl FnOnce(Result<(), String>) + 'static,
@@ -272,7 +313,7 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, reply);
+        self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, reply);
     }
 
     /// Offload blocking spare preflight, `stat`, and backing-device open +
@@ -283,6 +324,7 @@ impl CoordState {
         disk: String,
         resolved: (DiskRef, Guid, MemberRole),
         path: PathBuf,
+        force: bool,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
         let state = Rc::clone(self);
@@ -300,10 +342,6 @@ impl CoordState {
                     "replace target '{disk}' is not failed (health: {health:?})"
                 )));
                 return;
-            }
-            {
-                let _guard = state.config.commit_lock.lock().await;
-                state.config.remove_replica(old_guid);
             }
             let old_inode = state.dev_inode(old_guid);
             let path_bg = path.clone();
@@ -330,7 +368,10 @@ impl CoordState {
                             &path_bg,
                             backing,
                             target_role,
-                            PreflightOpts::default(),
+                            PreflightOpts {
+                                adopt: false,
+                                force,
+                            },
                         )
                     }
                     .map_err(|e| format!("{e:#}"))?;
@@ -453,8 +494,8 @@ impl CoordState {
         let (_dref, guid, _role) = self.resolve(disk)?;
         self.dev_path(guid).map(PathBuf::from).ok_or_else(|| {
             format!(
-                "member '{disk}' has no recorded device path (it was assembled with a \
-                     stand-in for the missing disk); use `replace` with an explicit device"
+                "member '{disk}' has no recorded device path (it was assembled absent); \
+                 use `replace` with an explicit device"
             )
         })
     }
@@ -691,6 +732,7 @@ impl CoordState {
         self.spawn(async move {
             let action_bg = action.clone();
             let expected_fp_bg = expected_fingerprint.clone();
+            let force = confirm.force;
             let verify_res = state
                 .run_offload(move || {
                     let ctx = OnlinePoolContext {
@@ -740,42 +782,23 @@ impl CoordState {
                 return;
             }
 
-            match action {
-                PlanAction::DiskFail { disk } => {
-                    state.on_disk_fail(disk, move |res| {
-                        let _ = done.send(
-                            res.map(|()| ExecuteOutcome::Ok)
-                                .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                        );
-                    });
-                }
-                PlanAction::DiskReplace { disk, new_dev } => {
-                    state.on_replace(disk, PathBuf::from(new_dev), move |res| {
-                        let _ = done.send(
-                            res.map(|()| ExecuteOutcome::Accepted {
-                                job: Some(OpKind::Rebuild),
-                            })
-                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                        );
-                    });
-                }
-                PlanAction::DiskReattach { disk } => {
-                    state.on_disk_reattach(disk, move |res| {
-                        let _ = done.send(
-                            res.map(|()| ExecuteOutcome::Accepted {
-                                job: Some(OpKind::Rebuild),
-                            })
-                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
-                        );
-                    });
-                }
+            let authorized = match action {
+                PlanAction::DiskFail { disk } => AuthorizedAction::DiskFail { disk },
+                PlanAction::DiskReplace { disk, new_dev } => AuthorizedAction::DiskReplace {
+                    disk,
+                    path: PathBuf::from(new_dev),
+                    force,
+                },
+                PlanAction::DiskReattach { disk } => AuthorizedAction::DiskReattach { disk },
                 _ => {
                     let _ = done.send(Err(CoordRpcError::err(
                         RpcErrorCode::InvalidRequest,
                         "offline actions cannot be planned or executed on admin.sock",
                     )));
+                    return;
                 }
-            }
+            };
+            state.dispatch_authorized_action(authorized, done);
         });
     }
 
@@ -866,10 +889,7 @@ impl CoordState {
                     .find(|&&(d, _)| d == m.dref)
                     .and_then(|&(_, mm)| mm.last_error)
                     .map(|ce| format!("{ce:?}"));
-                let label = match m.role {
-                    MemberRole::Data => format!("data-{}", m.slot),
-                    MemberRole::Parity => format!("parity-{}", m.slot),
-                };
+                let label = m.label();
                 (m.guid, label, err_str)
             })
             .collect();
@@ -978,51 +998,6 @@ fn count_health_summary(iter: impl IntoIterator<Item = (MemberRole, DiskHealth)>
     (healthy_parity, degraded)
 }
 
-fn resolve_snapshot_member<'a>(
-    members: &'a [MemberStatus],
-    spec: &str,
-) -> Result<&'a MemberStatus, String> {
-    if let Some(m) = members.iter().find(|m| m.label() == spec) {
-        return Ok(m);
-    }
-    let hex: String = spec
-        .bytes()
-        .filter(|&b| b != b'-')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    if hex.len() >= 8 && hex.len() <= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let hits: Vec<&MemberStatus> = members
-            .iter()
-            .filter(|m| m.guid.to_hex().starts_with(&hex))
-            .collect();
-        return match hits.len() {
-            1 => Ok(hits[0]),
-            0 => Err(format!("no member with label or guid prefix '{spec}'")),
-            n => Err(format!(
-                "guid prefix '{spec}' is ambiguous ({n} members match); give more characters"
-            )),
-        };
-    }
-    if !spec.is_empty() {
-        let path_hits: Vec<&MemberStatus> = members
-            .iter()
-            .filter(|m| !m.dev_path.is_empty() && m.dev_path == spec)
-            .collect();
-        match path_hits.len() {
-            1 => return Ok(path_hits[0]),
-            n if n > 1 => {
-                return Err(format!(
-                    "device path '{spec}' matches {n} members; address by name or GUID"
-                ));
-            }
-            _ => {}
-        }
-    }
-    Err(format!(
-        "no member named '{spec}' (to address by GUID, give at least 8 hex characters of its prefix)"
-    ))
-}
-
 /// Derive a stateless [`ActionPlan`] for an online mutation strictly from the
 /// latest published [`CoreSnapshot`] without touching `ferraid-coord`'s mailbox.
 pub(crate) fn preview_online_plan(
@@ -1033,8 +1008,14 @@ pub(crate) fn preview_online_plan(
     check_online_preconditions(snap.status.read_only, recovering, action)?;
 
     let target_member = if let Some(spec) = online_action_target_disk(action) {
-        let m = resolve_snapshot_member(&snap.status.members, spec)
-            .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
+        let m = super::resolve_member_by_spec(
+            &snap.status.members,
+            spec,
+            |m| m.label(),
+            |m| m.guid,
+            |m| m.dev_path.as_str(),
+        )
+        .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
         let rec_path = (!m.dev_path.is_empty()).then(|| PathBuf::from(&m.dev_path));
         Some((m.label(), m.role, rec_path))
     } else {
@@ -1066,7 +1047,7 @@ mod tests {
     use ferraid_core::disk::DiskMetrics;
     use ferraid_core::meta::ConfigPlacement;
     use ferraid_proto::status::{
-        ArrayState, ArrayStatus, MetadataStatus, OpProgress, WindowedRate,
+        ArrayState, ArrayStatus, MemberStatus, MetadataStatus, OpProgress, WindowedRate,
     };
     use std::time::Instant;
 

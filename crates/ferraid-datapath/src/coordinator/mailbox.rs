@@ -305,11 +305,29 @@ impl std::fmt::Display for CoordRpcError {
 
 impl std::error::Error for CoordRpcError {}
 
-/// Successful result of `CoordMsg::Execute`.
+/// Successful result of `CoordMsg::Execute` or `CoordMsg::Action`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecuteOutcome {
     Ok,
     Accepted { job: Option<OpKind> },
+}
+
+/// Unified online disk mutation dispatched through `ferraid-coord` after
+/// authorization (either via stateless `Execute` plan verification or direct
+/// internal handle call).
+#[derive(Debug, Clone)]
+pub enum AuthorizedAction {
+    /// Administratively fail a member disk.
+    DiskFail { disk: String },
+    /// Replace a failed member disk with `path` and start a checkpointed
+    /// background rebuild (`force` permits overwriting foreign signatures).
+    DiskReplace {
+        disk: String,
+        path: PathBuf,
+        force: bool,
+    },
+    /// Rebuild a failed member disk onto its own recorded device.
+    DiskReattach { disk: String },
 }
 
 /// Storage, liveness, and mutation messages accepted by `ferraid-coord`.
@@ -337,21 +355,11 @@ pub enum CoordMsg {
         user_recovery_unavailable: bool,
         reattached_count: usize,
     },
-    /// Administratively fail a member disk.
-    Fail {
-        disk: String,
-        done: mpsc::Sender<Result<(), String>>,
-    },
-    /// Replace a failed member disk and start checkpointed background rebuild.
-    Replace {
-        disk: String,
-        path: PathBuf,
-        done: mpsc::Sender<Result<(), String>>,
-    },
-    /// Rebuild a failed member onto its own recorded device.
-    Reattach {
-        disk: String,
-        done: mpsc::Sender<Result<(), String>>,
+    /// Execute an authorized online disk mutation (`DiskFail`, `DiskReplace`,
+    /// or `DiskReattach`).
+    Action {
+        action: AuthorizedAction,
+        done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     },
     /// Start a background scrub (`verify_only = false`) or read-only parity
     /// verification (`verify_only = true`).
@@ -467,27 +475,38 @@ impl CoordHandle {
         self.peek.emit_event(severity, kind);
     }
 
+    fn run_action(&self, verb: &str, action: AuthorizedAction) -> Result<ExecuteOutcome> {
+        self.call_rpc(ADMIN_TIMEOUT, verb, |done| CoordMsg::Action {
+            action,
+            done,
+        })?
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Administratively fail the member named `disk`.
     pub fn fail(&self, disk: String) -> Result<()> {
-        self.call(ADMIN_TIMEOUT, "fail", |done| CoordMsg::Fail { disk, done })
+        self.run_action("fail", AuthorizedAction::DiskFail { disk })
+            .map(|_| ())
     }
 
     /// Replace the failed member named `disk` with a fresh backing device at
     /// `path` and start a background rebuild.
     pub fn replace(&self, disk: String, path: PathBuf) -> Result<()> {
-        self.call(ADMIN_TIMEOUT, "replace", |done| CoordMsg::Replace {
-            disk,
-            path,
-            done,
-        })
+        self.run_action(
+            "replace",
+            AuthorizedAction::DiskReplace {
+                disk,
+                path,
+                force: false,
+            },
+        )
+        .map(|_| ())
     }
 
     /// Rebuild the failed member named `disk` onto its own recorded device.
     pub fn reattach(&self, disk: String) -> Result<()> {
-        self.call(ADMIN_TIMEOUT, "reattach", |done| CoordMsg::Reattach {
-            disk,
-            done,
-        })
+        self.run_action("reattach", AuthorizedAction::DiskReattach { disk })
+            .map(|_| ())
     }
 
     /// Start a background scrub (`verify_only = false`).

@@ -17,15 +17,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
 use ferraid_proto::status::{
     ArrayState, EventKind, FailureReason, JobOutcome, MetadataStatus, Severity,
 };
 use ferraid_proto::telemetry::IoClass;
 
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
-use crate::io::uring_dev::UringReactor;
-use crate::offload::OffloadError;
+use crate::io::uring_dev::{UringDev, UringReactor};
 
 mod admin_ops;
 mod boot;
@@ -38,7 +37,6 @@ mod replace;
 #[cfg(test)]
 mod tests;
 
-use crate::disk::assemble::MirrorReplicaTag;
 #[cfg(test)]
 pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
@@ -46,8 +44,8 @@ pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevS
 use config::ConfigManager;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
-    AttachedVdevBinding, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome, IoReply,
-    QueueBridge, VdevOp,
+    AttachedVdevBinding, AuthorizedAction, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome,
+    IoReply, QueueBridge, VdevOp,
 };
 use mailbox::{DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
@@ -130,6 +128,82 @@ pub(crate) struct BootContext {
     pub(crate) rebuild_checkpoint_interval: Duration,
 }
 
+/// Error returned by [`CoordState::run_offload`] when the offloaded blocking
+/// closure panics on the `smol::unblock` worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OffloadPanicked;
+
+impl std::fmt::Display for OffloadPanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("offloaded blocking task panicked")
+    }
+}
+
+/// Resolve a member selector (`data-0` / `parity-0`, 8..=32-hex GUID prefix
+/// with optional hyphens, or exact recorded device path) against a slice of
+/// member records.
+pub(super) fn resolve_member_by_spec<'a, T>(
+    items: &'a [T],
+    spec: &str,
+    label: impl Fn(&T) -> String,
+    guid: impl Fn(&T) -> Guid,
+    dev_path: impl Fn(&T) -> &str,
+) -> Result<&'a T, String> {
+    if let Some(m) = items.iter().find(|m| label(m) == spec) {
+        return Ok(m);
+    }
+    let hex_err = if spec.is_ascii() {
+        let hex: String = spec
+            .bytes()
+            .filter(|&b| b != b'-')
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        if hex.len() >= 8 && hex.len() <= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let hits: Vec<&T> = items
+                .iter()
+                .filter(|m| guid(m).to_hex().starts_with(&hex))
+                .collect();
+            match hits.len() {
+                1 => return Ok(hits[0]),
+                0 => Some(format!("no member with label or part_uuid prefix '{spec}'")),
+                n => {
+                    return Err(format!(
+                        "part_uuid prefix '{spec}' is ambiguous ({n} members match); give more characters"
+                    ));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if !spec.is_empty() {
+        let path_hits: Vec<&T> = items
+            .iter()
+            .filter(|m| {
+                let p = dev_path(m);
+                !p.is_empty() && p == spec
+            })
+            .collect();
+        match path_hits.len() {
+            1 => return Ok(path_hits[0]),
+            n if n > 1 => {
+                return Err(format!(
+                    "device path '{spec}' matches {n} members; address by name or GUID"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(hex_err.unwrap_or_else(|| {
+        format!(
+            "no member labelled '{spec}' (to address by PARTUUID, give at least 8 hex \
+             characters of its prefix)"
+        )
+    }))
+}
+
 /// One config member as the committed document records it (identity + layout +
 /// runtime dev path / failure reason — live health and per-disk metrics are
 /// joined in by [`CoordState::build_snapshot`]).
@@ -141,6 +215,15 @@ pub(super) struct ConfigMember {
     pub(super) dev_path: String,
     pub(super) slot: u8,
     pub(super) failure_reason: Option<FailureReason>,
+}
+
+impl ConfigMember {
+    pub(super) fn label(&self) -> String {
+        match self.role {
+            MemberRole::Data => format!("data-{}", self.slot),
+            MemberRole::Parity => format!("parity-{}", self.slot),
+        }
+    }
 }
 
 /// Per-member runtime tracking owned by [`CoordState`].
@@ -170,68 +253,73 @@ pub(crate) struct CoordState {
     pub(crate) user_recovery_unavailable: Cell<bool>,
 }
 
+struct CoordCommitHooks<'a>(&'a CoordState);
+
+impl config::CommitHooks for CoordCommitHooks<'_> {
+    fn doorbell(&self) -> Option<&Arc<EventfdDoorbell>> {
+        Some(&self.0.doorbell)
+    }
+
+    fn unhealthy_disk_guids(&mut self, doc: &ArrayMeta) -> BTreeSet<Guid> {
+        let health = self.0.core.health();
+        doc.members_with_refs()
+            .filter(|(_, dref)| {
+                health
+                    .iter()
+                    .find(|&&(d, _)| d == *dref)
+                    .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
+            })
+            .map(|(m, _)| m.part_uuid.as_guid())
+            .collect()
+    }
+
+    fn on_timing(
+        &mut self,
+        doc: &ArrayMeta,
+        active_guids: &[Guid],
+        elapsed_us: u64,
+        failed_guid: Option<Guid>,
+    ) {
+        self.0
+            .record_config_io_timing(doc, active_guids, elapsed_us, failed_guid);
+    }
+
+    fn on_disk_fatal(&mut self, doc: &ArrayMeta, dead_guid: Guid) {
+        if let Some((_, dref)) = doc
+            .members_with_refs()
+            .find(|(m, _)| m.part_uuid.as_guid() == dead_guid)
+        {
+            self.0.core.fail_disk(dref);
+        }
+    }
+
+    fn on_host_degraded(&mut self, _path: &std::path::Path, _detail: &str) {
+        self.0.sync_mirror_degraded();
+    }
+
+    fn on_committed(&mut self, doc: &ArrayMeta, _seqno: u64) {
+        self.0.prune_members(doc);
+    }
+}
+
 impl CoordState {
     pub(super) async fn commit_config(
         &self,
-        mut edit: impl FnMut(&mut ArrayMeta),
+        edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
-        let _guard = self.config.commit_lock.lock().await;
-        config::drive_commit_retry_loop(
-            |doc| {
-                let health = self.core.health();
-                doc.members_with_refs()
-                    .filter(|(_, dref)| {
-                        health
-                            .iter()
-                            .find(|&&(d, _)| d == *dref)
-                            .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
-                    })
-                    .map(|(m, _)| m.part_uuid.as_guid())
-                    .collect::<BTreeSet<Guid>>()
-            },
-            || {
-                let m = self.config.take_mirror()?;
-                let tags = self.config.mirror_tags_snapshot();
-                Some((m, tags))
-            },
-            |m, tags, unhealthy| {
-                config::retain_mirror_with_tags(m, tags, |tag| match tag {
-                    MirrorReplicaTag::Disk(g) => !unhealthy.contains(g),
-                    MirrorReplicaTag::Host(_) => true,
-                });
-                // Keep `self.config.mirror_tags` synced immediately so
-                // `disk_replica_count()` stays accurate during the `.await`.
-                self.config.set_mirror_tags(tags.clone());
-            },
-            |m, tags| {
-                self.config.restore_mirror_with_state(m, tags);
-            },
-            Some(&self.doorbell),
-            |doc, guids, us, failed_guid| {
-                self.record_config_io_timing(doc, guids, us, failed_guid);
-            },
-            |doc, dead_guid| {
-                if let Some((_, dref)) = doc
-                    .members_with_refs()
-                    .find(|(m, _)| m.part_uuid.as_guid() == dead_guid)
-                {
-                    self.core.fail_disk(dref);
-                }
-            },
-            |path, detail| {
-                self.config.record_degraded_host(path, detail);
-                self.sync_mirror_degraded();
-            },
-            |doc, seqno| {
-                self.config.refresh_doc_seqno(doc.clone(), seqno);
-                self.prune_members(doc);
-            },
-            |tags| {
-                self.config.set_mirror_tags(tags.to_vec());
-            },
-            |m| edit(m),
-        )
-        .await
+        let mut guard = self.config.lock().await;
+        let mut hooks = CoordCommitHooks(self);
+        guard.commit(&mut hooks, edit).await
+    }
+
+    pub(super) async fn commit_config_adding_replica(
+        &self,
+        extra: Option<(Guid, PartUuid, UringDev)>,
+        edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let mut guard = self.config.lock().await;
+        let mut hooks = CoordCommitHooks(self);
+        guard.commit_adding_replica(extra, &mut hooks, edit).await
     }
 
     fn record_config_io_timing(
@@ -325,39 +413,15 @@ impl CoordState {
     }
 
     pub(super) fn resolve(&self, spec: &str) -> Result<(DiskRef, Guid, MemberRole), String> {
-        let (doc, _) = self.config.current();
-        let err = match doc.resolve_member_spec(spec) {
-            Ok(target) => {
-                return doc
-                    .members_with_refs()
-                    .find(|(m, _)| m.part_uuid == target.part_uuid)
-                    .map(|(m, dref)| (dref, m.part_uuid.as_guid(), m.role()))
-                    .ok_or_else(|| format!("no such member: {spec}"));
-            }
-            Err(e) => e,
-        };
-        if !spec.is_empty() {
-            let members = self.members.borrow();
-            let path_hits: Vec<_> = doc
-                .members_with_refs()
-                .filter(|(m, _)| {
-                    members
-                        .get(&m.part_uuid.as_guid())
-                        .is_some_and(|rt| rt.dev_path == spec)
-                })
-                .collect();
-            if path_hits.len() == 1 {
-                let (m, dref) = path_hits[0];
-                return Ok((dref, m.part_uuid.as_guid(), m.role()));
-            }
-            if path_hits.len() > 1 {
-                return Err(format!(
-                    "device path '{spec}' matches {} members; address by name or GUID",
-                    path_hits.len()
-                ));
-            }
-        }
-        Err(err)
+        let statuses = self.member_statuses();
+        let m = resolve_member_by_spec(
+            &statuses,
+            spec,
+            ConfigMember::label,
+            |m| m.guid,
+            |m| m.dev_path.as_str(),
+        )?;
+        Ok((m.dref, m.guid, m.role))
     }
 
     pub(super) fn member_statuses(&self) -> Vec<ConfigMember> {
@@ -393,7 +457,7 @@ impl CoordState {
     /// Run a blocking closure via `smol::unblock` with panic containment while
     /// automatically waking the coordinator's `io_uring` doorbell upon
     /// completion.
-    pub(super) async fn run_offload<F, R>(&self, f: F) -> Result<R, OffloadError>
+    pub(super) async fn run_offload<F, R>(&self, f: F) -> Result<R, OffloadPanicked>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
@@ -402,7 +466,7 @@ impl CoordState {
             Arc::clone(&self.doorbell),
             smol::unblock(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-                    .map_err(|_| OffloadError::Panicked)
+                    .map_err(|_| OffloadPanicked)
             }),
         )
         .await
@@ -425,21 +489,7 @@ impl CoordState {
                 user_recovery_unavailable,
                 reattached_count,
             } => self.on_set_vdevs(vdevs, user_recovery_unavailable, reattached_count),
-            CoordMsg::Fail { disk, done } => {
-                self.on_disk_fail(disk, move |res| {
-                    let _ = done.send(res);
-                });
-            }
-            CoordMsg::Replace { disk, path, done } => {
-                self.on_replace(disk, path, move |res| {
-                    let _ = done.send(res);
-                });
-            }
-            CoordMsg::Reattach { disk, done } => {
-                self.on_disk_reattach(disk, move |res| {
-                    let _ = done.send(res);
-                });
-            }
+            CoordMsg::Action { action, done } => self.dispatch_authorized_action(action, done),
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
             CoordMsg::Execute {

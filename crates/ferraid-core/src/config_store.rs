@@ -895,6 +895,12 @@ impl<D: BlockDev> ConfigMirror<D> {
         });
     }
 
+    /// Filter the mirror's replica list in place by [`ReplicaId`], preserving
+    /// each retained replica's cached `AbPair` and roll-forward flags.
+    pub fn retain_replicas_by_id(&mut self, mut keep: impl FnMut(ReplicaId) -> bool) {
+        self.replicas.retain(|r| keep(r.id));
+    }
+
     /// Append a replica to the mirror set without disturbing existing replicas'
     /// cached `AbPair` states. Its live slot is probed lazily on the next write.
     pub fn push_replica(&mut self, dev: D, id: ReplicaId) {

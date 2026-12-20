@@ -2025,3 +2025,299 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
 
     stop_clean(boot);
 }
+
+#[test]
+fn p1_3_online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails() {
+    let fx = create_gpt_fixture("p1_3_force", "forcepool");
+    let file_len = fs::metadata(&fx.d0).unwrap().len();
+    let mut opts = StartOptions::for_pool("forcepool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    boot.waiter.wait().unwrap();
+
+    assert_eq!(write_vdev(&boot.handle, 0, 0, 0xC3, 8192), 8192);
+    assert_eq!(write_vdev(&boot.handle, 1, 0, 0x3C, 8192), 8192);
+    assert_eq!(flush_vdev(&boot.handle, 0), 0);
+    assert_eq!(flush_vdev(&boot.handle, 1), 0);
+
+    // 1. Replace failed data-0 onto a spare carrying a foreign XFS superblock.
+    boot.handle.fail("data-0".into()).unwrap();
+    let xfs_spare = fx._dir.path().join("xfs_foreign_spare.img");
+    make_sparse(&xfs_spare, file_len);
+    {
+        let f = OpenOptions::new().write(true).open(&xfs_spare).unwrap();
+        f.write_all_at(b"XFSB", 0).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let action_xfs = PlanAction::DiskReplace {
+        disk: "data-0".into(),
+        new_dev: xfs_spare.display().to_string(),
+    };
+    let plan_xfs = boot
+        .handle
+        .preview_plan_rpc(action_xfs.clone())
+        .unwrap()
+        .expect("preview for foreign XFS spare must succeed");
+    assert!(
+        plan_xfs.required_confirmations.force,
+        "foreign XFS spare must require --force confirmation"
+    );
+
+    // Unforced Execute fails plan confirmation; direct replace (force=false)
+    // fails preflight.
+    assert!(
+        boot.handle
+            .execute_rpc(
+                action_xfs.clone(),
+                plan_xfs.target_fingerprint.clone(),
+                plan_xfs.config_seqno,
+                ConfirmFlags {
+                    force: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .is_err(),
+        "Execute without force must reject foreign XFS spare"
+    );
+    assert!(
+        boot.handle
+            .replace("data-0".into(), xfs_spare.clone())
+            .is_err(),
+        "direct replace (force=false) must reject foreign XFS spare"
+    );
+
+    // Forced Execute threads `confirm.force = true` all the way into preflight
+    // and starts the rebuild.
+    let exec_xfs = boot
+        .handle
+        .execute_rpc(
+            action_xfs,
+            plan_xfs.target_fingerprint,
+            plan_xfs.config_seqno,
+            ConfirmFlags {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("Execute with force=true must accept foreign XFS spare");
+    assert_eq!(
+        exec_xfs,
+        ExecuteOutcome::Accepted {
+            job: Some(OpKind::Rebuild)
+        }
+    );
+    let rep_xfs = wait_rebuild_done(&boot.handle);
+    assert_eq!(
+        rep_xfs.error, None,
+        "forced XFS spare rebuild failed: {rep_xfs:?}"
+    );
+    assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
+    let (rc, got) = read_vdev(&boot.handle, 0, 0, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(got.as_deref(), Some(&[0xC3; 8192][..]));
+
+    // 2. Replace failed parity-0 onto a spare carrying a foreign GPT partition table.
+    boot.handle.fail("parity-0".into()).unwrap();
+    let gpt_spare = fx._dir.path().join("gpt_foreign_spare.img");
+    make_sparse(&gpt_spare, file_len);
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gpt_spare)
+            .unwrap();
+        let part = GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid().unwrap(),
+            first_lba: 2048,
+            last_lba: 4095,
+            attributes: 0,
+            name: "foreign-linux".into(),
+        };
+        write_gpt_layout(&f, file_len, 512, generate_gpt_uuid().unwrap(), &[part]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let action_gpt = PlanAction::DiskReplace {
+        disk: "parity-0".into(),
+        new_dev: gpt_spare.display().to_string(),
+    };
+    let plan_gpt = boot
+        .handle
+        .preview_plan_rpc(action_gpt.clone())
+        .unwrap()
+        .expect("preview for foreign GPT spare must succeed");
+    assert!(
+        plan_gpt.required_confirmations.force,
+        "foreign GPT spare must require --force confirmation"
+    );
+    assert!(
+        boot.handle
+            .replace("parity-0".into(), gpt_spare.clone())
+            .is_err(),
+        "unforced replace must reject foreign GPT spare"
+    );
+
+    let exec_gpt = boot
+        .handle
+        .execute_rpc(
+            action_gpt,
+            plan_gpt.target_fingerprint,
+            plan_gpt.config_seqno,
+            ConfirmFlags {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("Execute with force=true must accept foreign GPT spare");
+    assert_eq!(
+        exec_gpt,
+        ExecuteOutcome::Accepted {
+            job: Some(OpKind::Rebuild)
+        }
+    );
+    let rep_gpt = wait_rebuild_done(&boot.handle);
+    assert_eq!(
+        rep_gpt.error, None,
+        "forced GPT spare rebuild failed: {rep_gpt:?}"
+    );
+    assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
+
+    stop_clean(boot);
+}
+
+#[test]
+fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
+    let fx = create_gpt_fixture("p1_4_preflight", "prefpool");
+    let file_len = fs::metadata(&fx.d0).unwrap().len();
+    let mut opts = StartOptions::for_pool("prefpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    let mut doorbell_buf = Box::new(0u64);
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+
+    let boot = assemble_core(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    )
+    .unwrap();
+
+    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+    let granule_size = boot.core.layout().granule_size();
+    let region_size = boot.core.layout().region_size();
+    let boot_host_paths = boot.config.host_paths();
+    let placeholder_metadata = config::compute_metadata_status(
+        boot.info.meta.config_placement,
+        boot.config.disk_replica_count(),
+        &boot_host_paths,
+        &boot.boot_ctx.intent_log_dir,
+    );
+    let peek = PeekHandle::new(CoreSnapshot::placeholder(
+        boot.boot_ctx.boot_id,
+        boot.boot_ctx.started_at,
+        &boot.info.meta,
+        boot.info.seqno,
+        boot.core.stats(),
+        granule_size,
+        region_size,
+        boot.boot_ctx.parity_cover,
+        placeholder_metadata,
+        boot.boot_ctx.read_only,
+    ));
+    let transitions = TransitionTracker::new(
+        ArrayState::Healthy,
+        boot.core.failed_disk_count(),
+        n_parity,
+        boot.core.intent_degraded_count(),
+    );
+    let state = Rc::new(CoordState {
+        core: boot.core,
+        exe: Rc::clone(&exe),
+        reactor: reactor.clone(),
+        doorbell: channel.doorbell(),
+        inflight: Rc::new(Cell::new(0usize)),
+        config: boot.config,
+        members: RefCell::new(boot.members),
+        jobs: JobRegistry::new(granule_size, region_size),
+        transitions,
+        boot: boot.boot_ctx,
+        peek,
+        dev_telemetry: boot.dev_telemetry,
+        shutdown_flag: Rc::new(Cell::new(false)),
+        attached_vdevs: RefCell::new(Vec::new()),
+        user_recovery_unavailable: Cell::new(false),
+    });
+
+    let (_, d0_guid, _) = state.resolve("data-0").unwrap();
+    assert_eq!(state.config.disk_replica_count(), 3);
+    assert!(state.config.contains_disk_replica(d0_guid));
+
+    // Simulate runtime failure before config reconciliation commits: `data-0`
+    // is Failed in ArrayCore, while its GPT metadata replica is still tracked
+    // in `ConfigManager`.
+    state.core.fail_disk(DiskRef::Data(0));
+
+    // Spare carrying a foreign XFS superblock fails preflight with `force = false`.
+    let foreign_spare = fx._dir.path().join("p1_4_foreign_spare.img");
+    make_sparse(&foreign_spare, file_len);
+    {
+        let f = OpenOptions::new().write(true).open(&foreign_spare).unwrap();
+        f.write_all_at(b"XFSB", 0).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    state.dispatch_authorized_action(
+        AuthorizedAction::DiskReplace {
+            disk: "data-0".into(),
+            path: foreign_spare,
+            force: false,
+        },
+        done_tx,
+    );
+
+    // Pump local executor + reactor until the offloaded preflight task replies.
+    let res = loop {
+        while exe.try_tick() {}
+        if let Ok(r) = done_rx.try_recv() {
+            break r;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut *doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    };
+    while exe.try_tick() {}
+
+    assert!(
+        res.is_err(),
+        "unforced replace onto foreign XFS spare must fail preflight"
+    );
+    assert!(
+        state.config.contains_disk_replica(d0_guid),
+        "failed preflight must NOT prematurely remove old_guid's replica from ConfigManager"
+    );
+    assert_eq!(
+        state.config.disk_replica_count(),
+        3,
+        "all 3 disk config replicas must remain intact after preflight failure"
+    );
+
+    // Drain any armed doorbell before dropping `doorbell_buf` / `reactor`.
+    reactor.cancel_and_drain();
+}

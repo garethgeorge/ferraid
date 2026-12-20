@@ -13,7 +13,8 @@
 //! - Zero intermediate 2PC config commits occur during start, checkpointing,
 //!   pause, resume, shutdown, or cancel. Checkpoints write `<intent_dir>/<pool_id>/rebuild.state`
 //!   after flushing the spare; only completion commits the single 2PC config update
-//!   swapping `spare_guid` / identity into `ArrayMeta`, followed by unlinking `rebuild.state`.
+//!   swapping the replacement `part_uuid` / identity into `ArrayMeta`, followed by
+//!   unlinking `rebuild.state`.
 //! - Clean pause / clean shutdown flush all data + parity + spare and set `clean_pause = true`
 //!   so restarted parity rebuilds resume cleanly without recomputation, while crashed parity
 //!   rebuilds (`clean_pause == false`) fence against `(parity_epoch, boot_dirty_regions)` and
@@ -550,7 +551,7 @@ impl ReplaceJob {
             }
         };
 
-        self.state.config.remove_replica(self.old_guid);
+        self.state.config.lock().await.remove_replica(self.old_guid);
         if !self.resuming {
             let init_state = self.build_rebuild_state(
                 prepared.new_part_uuid,
@@ -791,95 +792,56 @@ impl ReplaceJob {
                 let has_config = prepared.has_config;
                 let new_meta_part_uuid = prepared.new_meta_part_uuid;
                 let new_intent_part_uuid = prepared.new_intent_part_uuid;
-                let add_res = if let Some(ref meta_dev) = prepared.fanout_meta {
-                    match new_meta_part_uuid {
-                        Some(meta_pu) => {
-                            state
-                                .config
-                                .add_replica(new_part_uuid, meta_pu, meta_dev.clone())
-                        }
-                        None => Err("missing replacement meta_part_uuid for config replica".into()),
+                let prep_meta: Result<_, String> = match (
+                    prepared.fanout_meta.as_ref(),
+                    has_config,
+                    new_meta_part_uuid,
+                ) {
+                    (Some(meta_dev), _, Some(meta_pu)) => Ok((
+                        Some((new_part_uuid, meta_pu, meta_dev.clone())),
+                        has_config.then_some(meta_pu),
+                    )),
+                    (Some(_), _, None) => {
+                        Err("missing replacement meta_part_uuid for config replica".into())
                     }
-                } else {
-                    Ok(())
+                    (None, true, None) => Err("missing replacement meta_part_uuid".into()),
+                    (None, true, Some(meta_pu)) => Ok((None, Some(meta_pu))),
+                    (None, false, _) => Ok((None, None)),
                 };
-                let err = if let Err(e) = add_res {
-                    log::error!(
-                        "rebuild of {disk} complete but adding spare config replica failed: {e}"
-                    );
-                    Some(format!(
-                        "rebuild completed but adding spare config replica failed: {e}"
-                    ))
-                } else {
-                    let new_meta_res = if has_config {
-                        new_meta_part_uuid
-                            .map(Some)
-                            .ok_or_else(|| "missing replacement meta_part_uuid".to_string())
-                    } else {
-                        Ok(None)
-                    };
-                    let new_intent_part = PartUuid::try_new(new_intent_part_uuid);
-                    let commit = match new_meta_res {
-                        Ok(new_meta_typed) => {
-                            state
-                                .commit_config(|m| {
-                                    if let Some(mm) = m
-                                        .members
-                                        .iter_mut()
-                                        .find(|mm| mm.part_uuid.as_guid() == old_guid)
+                let err = match prep_meta {
+                    Err(e) => {
+                        log::error!(
+                            "rebuild of {disk} complete but adding spare config replica failed: {e}"
+                        );
+                        Some(format!(
+                            "rebuild completed but adding spare config replica failed: {e}"
+                        ))
+                    }
+                    Ok((extra_replica, new_meta_typed)) => {
+                        let new_intent_part = PartUuid::try_new(new_intent_part_uuid);
+                        let commit = state
+                            .commit_config_adding_replica(extra_replica, |m| {
+                                if let Some(mm) = m
+                                    .members
+                                    .iter_mut()
+                                    .find(|mm| mm.part_uuid.as_guid() == old_guid)
+                                {
+                                    mm.part_uuid = new_part_typed;
+                                    mm.state = MemberState::Ok;
+                                    mm.usable_bytes = required_len;
+                                    mm.meta_part_uuid = new_meta_typed;
+                                    if let MemberRoleSpec::Parity {
+                                        ref mut intent_part_uuid,
+                                        ..
+                                    } = mm.role_spec
                                     {
-                                        mm.part_uuid = new_part_typed;
-                                        mm.state = MemberState::Ok;
-                                        mm.usable_bytes = required_len;
-                                        mm.meta_part_uuid = new_meta_typed;
-                                        if let MemberRoleSpec::Parity {
-                                            ref mut intent_part_uuid,
-                                            ..
-                                        } = mm.role_spec
-                                        {
-                                            *intent_part_uuid = new_intent_part;
-                                        }
+                                        *intent_part_uuid = new_intent_part;
                                     }
-                                })
-                                .await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    match commit {
-                        Ok(seqno) => {
-                            state.replace_member_runtime(
-                                old_guid,
-                                new_part_uuid,
-                                spare_path,
-                                prepared.meta_path,
-                                spare_inode,
-                            );
-                            let old_intent_file = (role == MemberRole::Parity).then(|| {
-                                pool_intent_path(
-                                    &state.boot.intent_log_dir,
-                                    &state.boot.array_guid.to_hex(),
-                                    &old_guid.to_hex(),
-                                )
-                            });
-                            let new_intent_file = prepared.new_intent_path;
-                            let rstate_rm = rebuild_state_file.clone();
-                            let _ = state
-                                .run_offload(move || {
-                                    let _ = remove_rebuild_state(&rstate_rm);
-                                    if let Some(old_ip) = old_intent_file
-                                        && new_intent_file.as_ref() != Some(&old_ip)
-                                    {
-                                        let _ = remove_file_synced(&old_ip);
-                                    }
-                                })
-                                .await;
-                            log::info!("rebuild of {disk} complete (config seqno {seqno})");
-                            None
-                        }
-                        Err(e) => {
-                            if PartUuid::try_new(new_part_uuid)
-                                .is_some_and(|p| state.config.current().0.member(p).is_some())
-                            {
+                                }
+                            })
+                            .await;
+                        match commit {
+                            Ok(seqno) => {
                                 state.replace_member_runtime(
                                     old_guid,
                                     new_part_uuid,
@@ -887,21 +849,53 @@ impl ReplaceJob {
                                     prepared.meta_path,
                                     spare_inode,
                                 );
+                                let old_intent_file = (role == MemberRole::Parity).then(|| {
+                                    pool_intent_path(
+                                        &state.boot.intent_log_dir,
+                                        &state.boot.array_guid.to_hex(),
+                                        &old_guid.to_hex(),
+                                    )
+                                });
+                                let new_intent_file = prepared.new_intent_path;
                                 let rstate_rm = rebuild_state_file.clone();
                                 let _ = state
                                     .run_offload(move || {
                                         let _ = remove_rebuild_state(&rstate_rm);
+                                        if let Some(old_ip) = old_intent_file
+                                            && new_intent_file.as_ref() != Some(&old_ip)
+                                        {
+                                            let _ = remove_file_synced(&old_ip);
+                                        }
                                     })
                                     .await;
-                            } else {
-                                state.config.remove_replica(new_part_uuid);
+                                log::info!("rebuild of {disk} complete (config seqno {seqno})");
+                                None
                             }
-                            log::error!(
-                                "rebuild of {disk} complete but the config commit failed: {e}"
-                            );
-                            Some(format!(
-                                "rebuild completed but the config commit failed: {e}"
-                            ))
+                            Err(e) => {
+                                if PartUuid::try_new(new_part_uuid)
+                                    .is_some_and(|p| state.config.current().0.member(p).is_some())
+                                {
+                                    state.replace_member_runtime(
+                                        old_guid,
+                                        new_part_uuid,
+                                        spare_path,
+                                        prepared.meta_path,
+                                        spare_inode,
+                                    );
+                                    let rstate_rm = rebuild_state_file.clone();
+                                    let _ = state
+                                        .run_offload(move || {
+                                            let _ = remove_rebuild_state(&rstate_rm);
+                                        })
+                                        .await;
+                                }
+                                log::error!(
+                                    "rebuild of {disk} complete but the config commit failed: {e}"
+                                );
+                                Some(format!(
+                                    "rebuild completed but the config commit failed: {e}"
+                                ))
+                            }
                         }
                     }
                 };

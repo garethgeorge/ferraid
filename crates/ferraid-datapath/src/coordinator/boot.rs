@@ -5,18 +5,18 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{
     ArrayCore, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     ParityMemberInit,
 };
-use ferraid_core::config_store::{ConfigStoreError, FailedReplica, ReplicaId};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
@@ -28,9 +28,7 @@ use ferraid_proto::telemetry::IoClass;
 use super::BootContext;
 use super::MemberRuntime;
 use super::config::ConfigManager;
-#[cfg(test)]
-use super::mailbox::EventfdDoorbell;
-use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, wake_doorbell};
+use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
 use crate::disk::assemble::{
@@ -206,16 +204,79 @@ pub(super) struct BootAssembly {
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
 }
 
-/// Generate a unique monotonic per-boot identifier (epoch millis mixed with a
-/// process-local counter so rapid test boots never collide).
-pub(super) fn generate_boot_id() -> u64 {
-    static BOOT_SEQ: AtomicU64 = AtomicU64::new(0);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let seq = BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    now_ms.wrapping_add(seq)
+/// Generate a random non-zero per-boot identifier from `/dev/urandom` so
+/// rapid restarts or backward wall-clock jumps never collide.
+pub(super) fn generate_boot_id() -> Result<u64> {
+    let mut buf = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .context("open /dev/urandom for boot_id")?
+        .read_exact(&mut buf)
+        .context("read /dev/urandom for boot_id")?;
+    let id = u64::from_ne_bytes(buf);
+    Ok(if id == 0 { 1 } else { id })
+}
+
+/// Drive a boot-time [`ConfigMirror`] write operation on `exe` + `reactor`,
+/// dropping unreachable/failed host replicas while at least one config replica
+/// survives. When `break_on_seqno_advance` is true and a host failure occurs
+/// after `mirror.seqno()` has already advanced (Phase 2), finishes with `None`
+/// so the caller adopts `mirror.seqno()` without re-running the edit.
+#[allow(clippy::too_many_arguments)]
+fn drive_boot_mirror_op<T, F, Fut>(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    mut mirror: ConfigMirror<UringDev>,
+    mirror_tags: &mut Vec<MirrorReplicaTag>,
+    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    op_label: &str,
+    break_on_seqno_advance: bool,
+    mut run_op: F,
+) -> Result<(ConfigMirror<UringDev>, Option<T>)>
+where
+    T: 'static,
+    F: FnMut(ConfigMirror<UringDev>) -> Fut,
+    Fut: std::future::Future<
+            Output = (
+                ConfigMirror<UringDev>,
+                Result<T, (Option<FailedReplica>, ConfigStoreError)>,
+            ),
+        > + 'static,
+{
+    loop {
+        let prev_seqno = mirror.seqno();
+        let (m, res) =
+            drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, run_op(mirror))?;
+        mirror = m;
+        match res {
+            Ok(val) => return Ok((mirror, Some(val))),
+            Err((
+                Some(FailedReplica {
+                    index,
+                    id: ReplicaId::Host(_),
+                }),
+                ConfigStoreError::Dev(e),
+            )) if mirror.total_replicas() > 1 => {
+                mirror.retain_replicas(|idx| idx != index);
+                let path = match mirror_tags.remove(index) {
+                    MirrorReplicaTag::Host(p) => p,
+                    MirrorReplicaTag::Disk(_) => PathBuf::from("<unknown-host-config>"),
+                };
+                log::warn!(
+                    "dropping unreachable/failed config host replica {} during {op_label} ({e}); \
+                     continuing with {} active replica(s)",
+                    path.display(),
+                    mirror.total_replicas()
+                );
+                boot_degraded_hosts.push((path, format!("{e}")));
+                if break_on_seqno_advance && mirror.seqno() > prev_seqno {
+                    return Ok((mirror, None));
+                }
+            }
+            Err((_, e)) => anyhow::bail!("{op_label}: {e}"),
+        }
+    }
 }
 
 /// Assemble the pool across GPT Partition 2 and host `config.img` replicas,
@@ -234,7 +295,7 @@ pub(super) fn assemble_core(
     doorbell_buf: &mut Box<u64>,
 ) -> Result<BootAssembly> {
     let started_at = Instant::now();
-    let boot_id = generate_boot_id();
+    let boot_id = generate_boot_id()?;
     let reactor_rc = Rc::new(reactor.clone());
     let mut assembly = assemble_for_daemon(devices, &opts.to_open_pool_options(), &reactor_rc)?;
 
@@ -252,43 +313,22 @@ pub(super) fn assemble_core(
     let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
 
     if !opts.read_only {
-        loop {
-            let (m, res) = drive_to_completion_with_doorbell(
-                exe,
-                reactor,
-                channel,
-                doorbell_buf,
-                async move {
-                    let res = mirror.roll_forward_reporting_failed().await;
-                    (mirror, res)
-                },
-            )?;
-            mirror = m;
-            match res {
-                Ok(_report) => break,
-                Err((
-                    Some(FailedReplica {
-                        index,
-                        id: ReplicaId::Host(_),
-                    }),
-                    ConfigStoreError::Dev(e),
-                )) if mirror.total_replicas() > 1 => {
-                    mirror.retain_replicas(|idx| idx != index);
-                    let path = match mirror_tags.remove(index) {
-                        MirrorReplicaTag::Host(p) => p,
-                        MirrorReplicaTag::Disk(_) => PathBuf::from("<unknown-host-config>"),
-                    };
-                    log::warn!(
-                        "dropping unreachable/failed config host replica {} during boot ({e}); \
-                         continuing with {} active replica(s)",
-                        path.display(),
-                        mirror.total_replicas()
-                    );
-                    boot_degraded_hosts.push((path, format!("{e}")));
-                }
-                Err((_, e)) => anyhow::bail!("roll forward config: {e}"),
-            }
-        }
+        let (m, _) = drive_boot_mirror_op(
+            exe,
+            reactor,
+            channel,
+            doorbell_buf,
+            mirror,
+            &mut mirror_tags,
+            &mut boot_degraded_hosts,
+            "roll forward config",
+            false,
+            |mut mirror| async move {
+                let res = mirror.roll_forward_reporting_failed().await;
+                (mirror, res)
+            },
+        )?;
+        mirror = m;
     }
 
     // ---- Pre-write degraded parity fencing ----
@@ -312,15 +352,18 @@ pub(super) fn assemble_core(
         preview
             .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
             .map_err(|e| anyhow::anyhow!("fence absent parity members: {e}"))?;
-        let mut mirror = mirror;
-        loop {
-            let prev_seqno = mirror.seqno();
-            let fence_guids = absent_ok_parity.clone();
-            let (m, res) = drive_to_completion_with_doorbell(
-                exe,
-                reactor,
-                channel,
-                doorbell_buf,
+        let (mirror, _) = drive_boot_mirror_op(
+            exe,
+            reactor,
+            channel,
+            doorbell_buf,
+            mirror,
+            &mut mirror_tags,
+            &mut boot_degraded_hosts,
+            "pre-write boot config commit failed",
+            true,
+            |mut mirror| {
+                let fence_guids = absent_ok_parity.clone();
                 async move {
                     let res = mirror
                         .update_reporting_failed(|m| {
@@ -328,41 +371,11 @@ pub(super) fn assemble_core(
                         })
                         .await;
                     (mirror, res)
-                },
-            )?;
-            mirror = m;
-            match res {
-                Ok(new_seqno) => {
-                    meta = mirror.current();
-                    seqno = new_seqno;
-                    break;
                 }
-                Err((
-                    Some(FailedReplica {
-                        index,
-                        id: ReplicaId::Host(_),
-                    }),
-                    ConfigStoreError::Dev(e),
-                )) if mirror.total_replicas() > 1 => {
-                    mirror.retain_replicas(|idx| idx != index);
-                    let path = match mirror_tags.remove(index) {
-                        MirrorReplicaTag::Host(p) => p,
-                        MirrorReplicaTag::Disk(_) => PathBuf::from("<unknown-host-config>"),
-                    };
-                    log::warn!(
-                        "dropping failed config host replica {} during boot parity fence ({e})",
-                        path.display()
-                    );
-                    boot_degraded_hosts.push((path, format!("{e}")));
-                    if mirror.seqno() > prev_seqno {
-                        meta = mirror.current();
-                        seqno = mirror.seqno();
-                        break;
-                    }
-                }
-                Err((_, e)) => anyhow::bail!("pre-write boot config commit failed: {e}"),
-            }
-        }
+            },
+        )?;
+        meta = mirror.current();
+        seqno = mirror.seqno();
         log::warn!(
             "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
             absent_ok_parity.len()
@@ -985,23 +998,27 @@ fn resolve_resume_plan(
     Ok(None)
 }
 
-/// Drive one pure-io_uring future to completion on the (otherwise idle)
-/// executor+reactor.
 /// Drive one future (mixing io_uring IO and offloaded `smol::unblock` tasks)
-/// to completion on an otherwise-idle executor+reactor.
-#[cfg(test)]
-pub(crate) fn drive_to_completion<T: 'static>(
+/// to completion on `exe` + `reactor`, using `doorbell` to wake the ring from
+/// worker threads.
+///
+/// When `disarm_on_return` is true, any armed doorbell SQE is rung and drained
+/// before returning so a locally owned `doorbell_buf` can safely drop. When
+/// false, the doorbell is guaranteed to be armed on return for subsequent loop
+/// iterations.
+fn drive_with_doorbell_loop<T: 'static>(
     exe: &Rc<smol::LocalExecutor<'static>>,
     reactor: &UringReactor,
+    doorbell: Arc<EventfdDoorbell>,
+    doorbell_buf: &mut Box<u64>,
+    mut armed: bool,
+    disarm_on_return: bool,
     fut: impl std::future::Future<Output = T> + 'static,
 ) -> Result<T> {
-    let local_db = Arc::new(EventfdDoorbell::new()?);
-    let mut local_buf = Box::new(0u64);
-    let mut armed = false;
-    let slot: Rc<std::cell::RefCell<Option<T>>> = Rc::new(std::cell::RefCell::new(None));
+    let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
     {
         let slot = slot.clone();
-        let db = Arc::clone(&local_db);
+        let db = Arc::clone(&doorbell);
         exe.spawn(async move {
             let val = wake_doorbell(db, fut).await;
             *slot.borrow_mut() = Some(val);
@@ -1011,24 +1028,30 @@ pub(crate) fn drive_to_completion<T: 'static>(
     loop {
         while exe.try_tick() {}
         if let Some(v) = slot.borrow_mut().take() {
-            while armed {
-                local_db.ring();
-                match reactor.submit_and_drain() {
-                    Ok(true) => armed = false,
-                    Ok(false) => {}
-                    Err(e) => {
-                        std::mem::forget(local_buf);
-                        reactor.cancel_and_drain();
-                        return Err(e);
+            if disarm_on_return {
+                while armed {
+                    doorbell.ring();
+                    match reactor.submit_and_drain() {
+                        Ok(true) => armed = false,
+                        Ok(false) => {}
+                        Err(e) => {
+                            reactor.cancel_and_drain();
+                            return Err(e);
+                        }
                     }
                 }
+            } else if !armed {
+                reactor.arm_doorbell(
+                    doorbell.as_raw_fd(),
+                    doorbell_buf.as_mut() as *mut u64 as *mut u8,
+                )?;
             }
             return Ok(v);
         }
         if !armed {
             reactor.arm_doorbell(
-                local_db.as_raw_fd(),
-                local_buf.as_mut() as *mut u64 as *mut u8,
+                doorbell.as_raw_fd(),
+                doorbell_buf.as_mut() as *mut u64 as *mut u8,
             )?;
             armed = true;
         }
@@ -1039,14 +1062,28 @@ pub(crate) fn drive_to_completion<T: 'static>(
                 }
             }
             Err(e) => {
-                if armed {
-                    std::mem::forget(local_buf);
-                }
                 reactor.cancel_and_drain();
                 return Err(e);
             }
         }
     }
+}
+
+/// Drive one future (mixing io_uring IO and offloaded `smol::unblock` tasks)
+/// to completion on an otherwise-idle executor+reactor.
+#[cfg(test)]
+pub(crate) fn drive_to_completion<T: 'static>(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    fut: impl std::future::Future<Output = T> + 'static,
+) -> Result<T> {
+    let local_db = Arc::new(EventfdDoorbell::new()?);
+    let mut local_buf = Box::new(0u64);
+    let res = drive_with_doorbell_loop(exe, reactor, local_db, &mut local_buf, false, true, fut);
+    if res.is_err() {
+        std::mem::forget(local_buf);
+    }
+    res
 }
 
 /// Drive one future to completion on `exe` + `reactor`, waking and re-arming the
@@ -1058,34 +1095,28 @@ fn drive_to_completion_with_doorbell<T: 'static>(
     doorbell_buf: &mut Box<u64>,
     fut: impl std::future::Future<Output = T> + 'static,
 ) -> Result<T> {
-    let slot: Rc<std::cell::RefCell<Option<T>>> = Rc::new(std::cell::RefCell::new(None));
-    {
-        let slot = slot.clone();
-        let db = channel.doorbell();
-        exe.spawn(async move {
-            let val = wake_doorbell(db, fut).await;
-            *slot.borrow_mut() = Some(val);
-        })
-        .detach();
-    }
-    loop {
-        while exe.try_tick() {}
-        if let Some(v) = slot.borrow_mut().take() {
-            return Ok(v);
-        }
-        match reactor.submit_and_drain() {
-            Ok(doorbell_fired) => {
-                if doorbell_fired {
-                    reactor.arm_doorbell(
-                        channel.eventfd_raw(),
-                        doorbell_buf.as_mut() as *mut u64 as *mut u8,
-                    )?;
-                }
-            }
-            Err(e) => {
-                reactor.cancel_and_drain();
-                return Err(e);
-            }
+    drive_with_doorbell_loop(
+        exe,
+        reactor,
+        channel.doorbell(),
+        doorbell_buf,
+        true,
+        false,
+        fut,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_boot_id_returns_distinct_nonzero_random_values() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let id = generate_boot_id().expect("read /dev/urandom for boot_id");
+            assert_ne!(id, 0, "boot_id must never be zero");
+            assert!(seen.insert(id), "random 64-bit boot_ids must not collide");
         }
     }
 }
