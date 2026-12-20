@@ -9,7 +9,7 @@
 //! unify them.
 //!
 //! The intent-log operations are exposed as a thin façade over the embedded
-//! `RefCell<Option<Rc<IntentLog<IntentMeteredDev<M>>>>>`; shared
+//! `RefCell<Option<Rc<IntentLog<IntentMeteredDev<D>>>>>`; shared
 //! device/health/metric/IO methods are reached through `Deref` to the embedded
 //! [`ManagedDisk`]. Every intent-log IO flows through [`IntentMeteredDev`],
 //! sharing `Rc<Cell<DiskMetrics>>` with `disk` so `intent_*` counters,
@@ -28,24 +28,21 @@ use crate::disk::managed::InflightGuard;
 use crate::disk::metrics::{CoreDiskError, DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
+use crate::parity::ParityKind;
 
 /// Zero-cost monomorphized [`BlockDev`] adapter wrapping a parity member's
-/// intent-log device `M` and sharing `Rc<Cell<DiskMetrics>>` with its
+/// intent-log device `D` and sharing `Rc<Cell<DiskMetrics>>` with its
 /// [`ManagedDisk`]. Every `read_at`/`write_at`/`flush` updates `intent_*`
 /// counters, RAII-guarded `inflight`, `intent_errors`, `transient_errors`,
 /// and `last_error` (`IoOpKind::Intent*`).
-pub struct IntentMeteredDev<M: BlockDev> {
-    inner: M,
+pub struct IntentMeteredDev<D: BlockDev> {
+    inner: D,
     metrics: Rc<Cell<DiskMetrics>>,
 }
 
-impl<M: BlockDev> IntentMeteredDev<M> {
-    pub fn new(inner: M, metrics: Rc<Cell<DiskMetrics>>) -> Self {
+impl<D: BlockDev> IntentMeteredDev<D> {
+    pub fn new(inner: D, metrics: Rc<Cell<DiskMetrics>>) -> Self {
         Self { inner, metrics }
-    }
-
-    pub fn inner(&self) -> &M {
-        &self.inner
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
@@ -66,7 +63,7 @@ impl<M: BlockDev> IntentMeteredDev<M> {
     }
 }
 
-impl<M: BlockDev> BlockDev for IntentMeteredDev<M> {
+impl<D: BlockDev> BlockDev for IntentMeteredDev<D> {
     fn len_bytes(&self) -> u64 {
         self.inner.len_bytes()
     }
@@ -117,13 +114,12 @@ impl<M: BlockDev> BlockDev for IntentMeteredDev<M> {
 /// Where this parity disk's write-intent log physically resides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IntentLocation {
-    /// Intent log lives on the parity disk itself (Partition 2 in
-    /// [`crate::meta::MetadataMode::Gpt`]). Fatal intent IO errors record a
-    /// disk IO error and fail the parity disk.
+    /// Intent log lives in a dedicated GPT Partition 2 (`intent_part_uuid != 0`)
+    /// on the parity disk itself. Fatal intent IO errors record a disk IO error
+    /// and fail the parity disk.
     #[default]
     OnDisk,
-    /// Intent log lives externally on host storage ([`crate::meta::MetadataMode::External`]
-    /// or [`crate::meta::MetadataMode::Gpt`] with `--intent-log-dir`).
+    /// Intent log lives externally in a host file (`intent_part_uuid == 0`).
     /// Intent IO errors never fail the healthy parity disk; they latch
     /// `intent_degraded` instead.
     External,
@@ -146,26 +142,29 @@ pub enum ExternalIntentErrorPolicy {
     FailClosed,
 }
 
-pub struct ParityDiskManager<D: BlockDev, M: BlockDev = D> {
+pub struct ParityDiskManager<D: BlockDev> {
     disk: ManagedDisk<D>,
+    kind: ParityKind,
     /// This disk's own write-intent log, `Rc`-wrapped inside a `RefCell` so
     /// every async intent method clones the `Rc` and drops the `RefCell`
     /// borrow BEFORE `.await` — `replace_log` is therefore infallible and no
     /// borrow ever crosses a suspension point. `None` is only used for parity
-    /// slots booted already `Failed` (avoiding IO to dead disks or stand-ins).
-    intent: RefCell<Option<Rc<IntentLog<IntentMeteredDev<M>>>>>,
+    /// slots booted already `Failed` or `Absent` (avoiding IO to dead disks or
+    /// stand-ins).
+    intent: RefCell<Option<Rc<IntentLog<IntentMeteredDev<D>>>>>,
     intent_location: Cell<IntentLocation>,
     external_policy: Cell<ExternalIntentErrorPolicy>,
     intent_degraded: Cell<bool>,
 }
 
-impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
-    pub fn new(id: DiskRef, dev: D, intent: IntentLog<M>) -> Self {
+impl<D: BlockDev> ParityDiskManager<D> {
+    pub fn with_kind(id: DiskRef, kind: ParityKind, dev: D, intent: IntentLog<D>) -> Self {
         let disk = ManagedDisk::new(id, dev);
         let metrics = disk.shared_metrics();
         let metered = intent.map_dev(|m| IntentMeteredDev::new(m, metrics));
         Self {
             disk,
+            kind,
             intent: RefCell::new(Some(Rc::new(metered))),
             intent_location: Cell::new(IntentLocation::OnDisk),
             external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
@@ -173,15 +172,17 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         }
     }
 
-    /// Construct a parity slot with NO opened intent log (used for parity
-    /// members that are already `Failed` at boot — including dead drives and
-    /// inert stand-ins — so boot issues zero IO to them). Starts `Failed`
-    /// immediately so no IO path can touch it until replaced.
-    pub fn new_failed_without_intent(id: DiskRef, dev: D) -> Self {
+    /// Construct a failed parity slot with an explicit [`ParityKind`] and NO
+    /// opened intent log (used for parity members that are already `Failed` at
+    /// boot — including dead drives and inert stand-ins — so boot issues zero
+    /// IO to them). Starts `Failed` immediately so no IO path can touch it
+    /// until replaced.
+    pub fn new_failed_without_intent_with_kind(id: DiskRef, kind: ParityKind, dev: D) -> Self {
         let disk = ManagedDisk::new(id, dev);
         disk.fail();
         Self {
             disk,
+            kind,
             intent: RefCell::new(None),
             intent_location: Cell::new(IntentLocation::OnDisk),
             external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
@@ -189,8 +190,27 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         }
     }
 
-    pub fn disk(&self) -> &ManagedDisk<D> {
-        &self.disk
+    /// Construct an absent parity slot with an explicit [`ParityKind`] and NO
+    /// backing device or intent log handle. Starts in [`DiskHealth::Absent`]
+    /// with `failed == 1` so zero IO touches it until replaced or reattached.
+    pub fn new_absent_without_intent_with_kind(
+        id: DiskRef,
+        kind: ParityKind,
+        len: u64,
+        io_align: u32,
+    ) -> Self {
+        Self {
+            disk: ManagedDisk::new_absent(id, len, io_align),
+            kind,
+            intent: RefCell::new(None),
+            intent_location: Cell::new(IntentLocation::OnDisk),
+            external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
+            intent_degraded: Cell::new(false),
+        }
+    }
+
+    pub fn kind(&self) -> ParityKind {
+        self.kind
     }
 
     /// Administratively fail this parity disk and release its intent log handle.
@@ -215,16 +235,6 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     pub fn set_intent_location(&self, loc: IntentLocation, policy: ExternalIntentErrorPolicy) {
         self.intent_location.set(loc);
         self.external_policy.set(policy);
-    }
-
-    /// Configured physical location of this parity disk's intent log.
-    pub fn intent_location(&self) -> IntentLocation {
-        self.intent_location.get()
-    }
-
-    /// Configured external intent error policy.
-    pub fn external_policy(&self) -> ExternalIntentErrorPolicy {
-        self.external_policy.get()
     }
 
     /// True if an [`IntentLocation::External`] intent log experienced a device
@@ -295,8 +305,10 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     /// `transient_errors` (if transient), and `last_error` (`IoOpKind::Intent*`
     /// with the exact byte offset) on the shared `DiskMetrics`.
     /// - `OnDisk`: a fatal device error marks this parity disk `Failed`.
-    /// - `External`: latches `intent_degraded = true` WITHOUT failing the
-    ///   healthy parity disk (leaving `write_errors == 0` and `failed == 0`).
+    /// - `External`: a fatal device error latches `intent_degraded = true`
+    ///   WITHOUT failing the healthy parity disk (leaving `write_errors == 0`
+    ///   and `failed == 0`); transient errors leave `intent_degraded`
+    ///   unchanged and propagate so callers can retry.
     fn classify_intent_result(
         &self,
         res: Result<(), IntentError>,
@@ -318,6 +330,17 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
                     if e.is_fatal() {
                         self.disk.mark_failed(e);
                         self.drop_intent();
+                    }
+
+                    if !e.is_fatal() {
+                        log::warn!(
+                            "parity disk {:?} transient external intent log IO error ({e}); \
+                             leaving intent_degraded={} (parity disk stays {:?})",
+                            self.disk.id(),
+                            self.intent_degraded.get(),
+                            self.disk.health(),
+                        );
+                        return res;
                     }
 
                     if !self.intent_degraded.replace(true) {
@@ -385,13 +408,11 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
     /// [`IntentMeteredDev`] bound to this disk's shared metrics cell. Always
     /// succeeds because no async intent method holds a `RefCell` borrow across
     /// `.await`. Clears any latched `intent_degraded` flag.
-    #[must_use]
-    pub fn replace_log(&self, new: IntentLog<M>) -> bool {
+    pub fn replace_log(&self, new: IntentLog<D>) {
         let metrics = self.disk.shared_metrics();
         let metered = new.map_dev(|m| IntentMeteredDev::new(m, metrics));
         *self.intent.borrow_mut() = Some(Rc::new(metered));
         self.intent_degraded.set(false);
-        true
     }
 
     /// Release any opened intent log handle so its underlying device (and OS
@@ -423,19 +444,88 @@ impl<D: BlockDev, M: BlockDev> ParityDiskManager<D, M> {
         }
         res
     }
-
-    pub async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let res = self.disk.read_zero_extended(off, buf).await;
-        if res.is_err() && self.disk.health() == DiskHealth::Failed {
-            self.drop_intent();
-        }
-        res
-    }
 }
 
-impl<D: BlockDev, M: BlockDev> Deref for ParityDiskManager<D, M> {
+impl<D: BlockDev> Deref for ParityDiskManager<D> {
     type Target = ManagedDisk<D>;
     fn deref(&self) -> &ManagedDisk<D> {
         &self.disk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intent::IntentParams;
+    use crate::test_support::{MemDev, block_on};
+
+    fn make_external_parity(
+        policy: ExternalIntentErrorPolicy,
+    ) -> (ParityDiskManager<MemDev>, MemDev) {
+        let params = IntentParams::new([0x42; 16], 16 * 1024, 64);
+        let intent_dev = MemDev::new(params.device_len_required() as usize);
+        let log = block_on(IntentLog::create(intent_dev.clone(), params)).unwrap();
+        let parity_dev = MemDev::new(64 * 1024);
+        let mgr = ParityDiskManager::with_kind(DiskRef::Parity(0), ParityKind::P, parity_dev, log);
+        mgr.set_intent_location(IntentLocation::External, policy);
+        (mgr, intent_dev)
+    }
+
+    #[test]
+    fn external_intent_transient_eagain_does_not_degrade() {
+        for policy in [
+            ExternalIntentErrorPolicy::DegradeIntent,
+            ExternalIntentErrorPolicy::FailClosed,
+        ] {
+            let (mgr, intent_dev) = make_external_parity(policy);
+            let eagain = DevError::Io {
+                errno: 11,
+                transient: true,
+            };
+
+            intent_dev.set_fail_write(Some(eagain));
+            let err = block_on(mgr.mark_dirty(0..1)).unwrap_err();
+            assert_eq!(err, IntentError::Dev(eagain));
+            assert!(
+                !mgr.intent_degraded(),
+                "transient EAGAIN must not latch intent_degraded (policy={policy:?})"
+            );
+            assert_eq!(mgr.health(), DiskHealth::Healthy);
+
+            // Clearing the transient error allows normal intent operations to succeed.
+            intent_dev.set_fail_write(None);
+            block_on(mgr.mark_dirty(0..1)).unwrap();
+            assert!(!mgr.intent_degraded());
+            assert!(mgr.is_dirty(0));
+
+            intent_dev.set_fail_write(Some(eagain));
+            let err = block_on(mgr.clear_dirty(&[0])).unwrap_err();
+            assert_eq!(err, IntentError::Dev(eagain));
+            assert!(!mgr.intent_degraded());
+            assert_eq!(mgr.health(), DiskHealth::Healthy);
+        }
+    }
+
+    #[test]
+    fn external_intent_fatal_eio_latches_degraded() {
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // DegradeIntent: latches intent_degraded and returns Ok(()) on mark_dirty.
+        let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::DegradeIntent);
+        intent_dev.set_fail_write(Some(eio));
+        block_on(mgr.mark_dirty(0..1)).unwrap();
+        assert!(mgr.intent_degraded());
+        assert_eq!(mgr.health(), DiskHealth::Healthy);
+
+        // FailClosed: latches intent_degraded and propagates the error on mark_dirty.
+        let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::FailClosed);
+        intent_dev.set_fail_write(Some(eio));
+        let err = block_on(mgr.mark_dirty(0..1)).unwrap_err();
+        assert_eq!(err, IntentError::Dev(eio));
+        assert!(mgr.intent_degraded());
+        assert_eq!(mgr.health(), DiskHealth::Healthy);
     }
 }

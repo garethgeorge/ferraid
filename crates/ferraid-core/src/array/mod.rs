@@ -46,7 +46,6 @@
 //! degraded read of never-written space would "reconstruct" garbage.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -55,7 +54,10 @@ use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::layout::ArrayLayout;
-use crate::parity::{ParityCode, ParityError};
+use crate::parity::{
+    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind,
+    ParityShardMut, Shard, ShardId, ShardMut,
+};
 use crate::range_lock::RangeLockTable;
 
 #[derive(Debug)]
@@ -192,6 +194,7 @@ use std::cell::Cell;
 // The background sweeps live in their own submodules; each owns its state +
 // progress/report types and its `impl ArrayCore` step method (child modules
 // can reach ArrayCore's private fields/methods, so no accessors).
+mod dirty_tracker;
 mod rebuild;
 mod recover;
 mod scrub;
@@ -201,19 +204,113 @@ mod verify;
 pub use rebuild::RebuildReport;
 pub use recover::RecoveryReport;
 pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
-pub use status::{BoundedSample, OpKind, OpReport, OpUnit, Progress};
+pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
+use dirty_tracker::RegionDirtyTracker;
 use rebuild::RebuildState;
 use recover::RecoverState;
 use scrub::ScrubState;
 use verify::VerifyState;
 
-pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
+/// Unforgeable zero-sized flush proof tokens.
+///
+/// Keeping the token types and the ONLY methods that mint them inside a private
+/// submodule ensures neither sibling submodules (`recover`, `rebuild`, `scrub`,
+/// `verify`) nor other methods in `array/mod.rs` can forge a proof without
+/// actually awaiting the covering device flushes.
+mod flush_proof {
+    use super::{ArrayCore, ArrayError};
+    use crate::blockdev::BlockDev;
+
+    /// Zero-sized proof that every writable parity disk has completed `flush()`
+    /// (with the degrade-and-continue parity error policy).
+    #[must_use]
+    pub(super) struct ParityFlushedProof(());
+
+    /// Zero-sized proof that every writable data disk and every writable parity
+    /// disk has completed `flush()`.
+    #[must_use]
+    pub(super) struct AllWritableFlushedProof(());
+
+    impl<D: BlockDev> ArrayCore<D> {
+        /// Flush every writable parity disk (degrade-and-continue on fatal
+        /// parity errors) and mint a [`ParityFlushedProof`].
+        ///
+        /// Used by crash recovery, which never writes data disks (data disks'
+        /// durable bytes are ground truth).
+        pub(super) async fn flush_writable_parity(&self) -> Result<ParityFlushedProof, ArrayError> {
+            self.for_each_writable_parity(async |_, p| p.flush().await)
+                .await?;
+            Ok(ParityFlushedProof(()))
+        }
+
+        /// Flush every writable data disk, then every writable parity disk
+        /// (whole devices — no ranged barrier exists) and mint an
+        /// [`AllWritableFlushedProof`]. This is the FIRST half of the
+        /// settlement ordering invariant: dirty intent bits may only be cleared
+        /// once the data and parity they cover are durable, so a torn clear can
+        /// only ever re-run recovery (the safe direction). Parity flush uses
+        /// the degrade-and-continue policy so one dying parity disk on `P>=2`
+        /// never blocks settling survivors.
+        pub(super) async fn flush_all_writable(
+            &self,
+        ) -> Result<AllWritableFlushedProof, ArrayError> {
+            for d in self.writable_data() {
+                d.flush().await?;
+            }
+            let _parity = self.flush_writable_parity().await?;
+            Ok(AllWritableFlushedProof(()))
+        }
+
+        /// CANARY ONLY: skips the pre-clear whole-device flush in `clear_idle`
+        /// so the fuzz harness proves it catches a `clear_idle` write hole.
+        /// Never ships enabled.
+        #[cfg(feature = "canary-clear-idle-no-flush")]
+        pub(super) fn canary_skip_all_writable_flush(&self) -> AllWritableFlushedProof {
+            AllWritableFlushedProof(())
+        }
+    }
+}
+
+use flush_proof::{AllWritableFlushedProof, ParityFlushedProof};
+
+/// Initial backing handle for one member slot passed to
+/// [`ArrayCore::new_with_member_slots`].
+///
+/// Absent members carry only their logical `len_bytes` (from array metadata)
+/// and hold no backing device handle (`ManagedDisk::new_absent`). Their
+/// `io_align` inherits the array's derived alignment (the maximum across
+/// present members, falling back to [`crate::blockdev::BLOCK_ALIGN`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskSlot<D> {
+    Present(D),
+    Absent { len_bytes: u64 },
+}
+
+impl<D: BlockDev> DiskSlot<D> {
+    /// Logical byte length of this member slot.
+    pub fn len_bytes(&self) -> u64 {
+        match self {
+            DiskSlot::Present(d) => d.len_bytes(),
+            DiskSlot::Absent { len_bytes } => *len_bytes,
+        }
+    }
+
+    /// Physical `io_align` if this slot holds a present device.
+    fn present_io_align(&self) -> Option<u32> {
+        match self {
+            DiskSlot::Present(d) => Some(d.io_align()),
+            DiskSlot::Absent { .. } => None,
+        }
+    }
+}
+
+pub struct ArrayCore<D: BlockDev> {
     layout: ArrayLayout,
     data: Vec<DataDiskManager<D>>,
     /// Each parity disk owns its own write-intent log (see `ParityDiskManager`).
-    parity: Vec<ParityDiskManager<D, M>>,
+    parity: Vec<ParityDiskManager<D>>,
     /// IO-aligned parity coverage: `align_up(max data len, io_align)`.
     parity_cover: u64,
     code: RefCell<ParityCode>,
@@ -227,30 +324,10 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
     now_ticks: Cell<u64>,
-    /// Monotonic write generation counter. Bumped under the stripe lock BEFORE
-    /// `disk.write_at` and again on write exit so `clear_idle` can detect any
-    /// write that overlapped or followed `flush_all_writable()` — even when
-    /// `dwell_ticks == 0` or a parity write failed transiently.
-    write_gen: Cell<u64>,
-    /// Per-region latest `write_gen` observed under the stripe lock.
-    region_write_gen: RefCell<BTreeMap<u64, u64>>,
-    /// Regions where `disk.write_at` succeeded but a writable parity write
-    /// failed transiently (leaving `data != parity` in that region). Pinned
-    /// here so `clear_idle` and `settle_parity_logs` NEVER clear their dirty
-    /// bits until `recover()` recomputes parity from data.
-    parity_unsettled: RefCell<BTreeSet<u64>>,
-    /// Per-region tick of the most recent write, for dwell-based clearing.
-    /// Absent entry == "not written since open" (idle).
-    ///
-    /// Mostly informational: this map only *schedules* clearing (which
-    /// regions `clear_idle` considers, and the conservative skip of regions
-    /// re-stamped after its flush — sound because writes stamp under their
-    /// stripe lock before acking). Crash safety never rests on it — the
-    /// durable intent bitset is the source of truth: recovery recomputes
-    /// every region whose bit is set, and bits are only cleared after the
-    /// covering flush. Losing or over-stamping this map can only delay
-    /// clearing or cause extra recovery work, never a write hole.
-    last_write: RefCell<BTreeMap<u64, u64>>,
+    /// Per-region write-generation, dwell-timestamp, and unsettled-parity
+    /// tracker (see [`RegionDirtyTracker`]). Evicts per-region map entries on
+    /// clear/settle while preserving unsettled pins until recovery clears them.
+    dirty: RefCell<RegionDirtyTracker>,
     /// Per-op scratch buffers (RMW old data/parity/deltas, reconstruction
     /// shards), recycled instead of freshly allocated on every request. The
     /// whole core is single-threaded cooperative async, so a plain RefCell
@@ -262,12 +339,12 @@ pub struct ArrayCore<D: BlockDev, M: BlockDev = D> {
     scratch: RefCell<ScratchPool>,
 }
 
-impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
+impl<D: BlockDev> ArrayCore<D> {
     pub fn new(
         layout: ArrayLayout,
         data_devs: Vec<D>,
         parity_devs: Vec<D>,
-        intents: Vec<IntentLog<M>>,
+        intents: Vec<IntentLog<D>>,
     ) -> Result<Rc<Self>, ArrayError> {
         Self::new_with_optional_intents(
             layout,
@@ -282,11 +359,82 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// opening/formatting an intent log. Any `None` parity slot starts
     /// `DiskHealth::Failed` immediately so zero IO ever reaches it until
     /// `replace_disk` installs a fresh device and intent log.
+    ///
+    /// Assigns dense 0-based `GF(2^8)` slots `0..N` for data and `0..P` for
+    /// parity (`P/Q/R`).
     pub fn new_with_optional_intents(
         layout: ArrayLayout,
         data_devs: Vec<D>,
         parity_devs: Vec<D>,
-        intents: Vec<Option<IntentLog<M>>>,
+        intents: Vec<Option<IntentLog<D>>>,
+    ) -> Result<Rc<Self>, ArrayError> {
+        if data_devs.len() != layout.num_data() as usize {
+            return Err(ArrayError::Geometry("data device count != layout"));
+        }
+        if parity_devs.len() != layout.num_parity() as usize {
+            return Err(ArrayError::Geometry("parity device count != layout"));
+        }
+        if data_devs.len() > MAX_DATA_DISKS || parity_devs.len() > MAX_PARITY {
+            return Err(ArrayError::Parity(ParityError::UnsupportedShardCount {
+                num_data: data_devs.len(),
+                num_parity: parity_devs.len(),
+            }));
+        }
+        let data_slots: Vec<DataSlot> = (0..data_devs.len())
+            .map(|i| DataSlot::new(i as u8))
+            .collect::<Result<Vec<_>, _>>()?;
+        let parity_kinds: Vec<ParityKind> = (0..parity_devs.len())
+            .map(|j| ParityKind::try_from(j as u8))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new_with_slots(
+            layout,
+            data_devs,
+            parity_devs,
+            intents,
+            &data_slots,
+            &parity_kinds,
+        )
+    }
+
+    /// Construct an `ArrayCore` with explicit 0-based `GF(2^8)` [`DataSlot`]s
+    /// (`0..=254`, e.g. sparse Unraid `disk1 = 0, disk3 = 2`) and [`ParityKind`]s
+    /// (`P`, `Q`, `R`, including `Q`-only or `P+R` subsets), plus optional
+    /// per-parity intent logs (`None` for already-`Failed` parity slots at boot).
+    pub fn new_with_slots(
+        layout: ArrayLayout,
+        data_devs: Vec<D>,
+        parity_devs: Vec<D>,
+        intents: Vec<Option<IntentLog<D>>>,
+        data_slots: &[DataSlot],
+        parity_kinds: &[ParityKind],
+    ) -> Result<Rc<Self>, ArrayError> {
+        Self::new_with_member_slots(
+            layout,
+            data_devs.into_iter().map(DiskSlot::Present).collect(),
+            parity_devs.into_iter().map(DiskSlot::Present).collect(),
+            intents,
+            data_slots,
+            parity_kinds,
+        )
+    }
+
+    /// Construct an `ArrayCore` with explicit [`DiskSlot`]s (allowing absent
+    /// data and parity members without placeholder devices), 0-based `GF(2^8)`
+    /// [`DataSlot`]s, [`ParityKind`]s, and optional per-parity intent logs.
+    ///
+    /// - A [`DiskSlot::Absent`] data or parity member starts in
+    ///   [`DiskHealth::Absent`] with `metrics.failed == 1` and no backing
+    ///   device handle.
+    /// - A [`DiskSlot::Absent`] parity member must supply `None` in `intents`.
+    /// - A [`DiskSlot::Present`] parity member with `None` in `intents` starts
+    ///   [`DiskHealth::Failed`] with zero IO issued to it until replaced.
+    pub fn new_with_member_slots(
+        layout: ArrayLayout,
+        data_devs: Vec<DiskSlot<D>>,
+        parity_devs: Vec<DiskSlot<D>>,
+        intents: Vec<Option<IntentLog<D>>>,
+        data_slots: &[DataSlot],
+        parity_kinds: &[ParityKind],
     ) -> Result<Rc<Self>, ArrayError> {
         if data_devs.len() != layout.num_data() as usize {
             return Err(ArrayError::Geometry("data device count != layout"));
@@ -297,12 +445,27 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         if intents.len() != parity_devs.len() {
             return Err(ArrayError::Geometry("intent log count != parity count"));
         }
+        if data_slots.len() != data_devs.len() {
+            return Err(ArrayError::Geometry("data slot count != data device count"));
+        }
+        if parity_kinds.len() != parity_devs.len() {
+            return Err(ArrayError::Geometry(
+                "parity kind count != parity device count",
+            ));
+        }
+        for (p, intent) in parity_devs.iter().zip(intents.iter()) {
+            if matches!(p, DiskSlot::Absent { .. }) && intent.is_some() {
+                return Err(ArrayError::Geometry(
+                    "absent parity slot must not supply an intent log",
+                ));
+            }
+        }
         let g = layout.granule_size();
         let max_data_len = data_devs.iter().map(|d| d.len_bytes()).max().unwrap_or(0);
         let io_align = data_devs
             .iter()
             .chain(parity_devs.iter())
-            .map(|d| d.io_align() as u64)
+            .filter_map(|d| d.present_io_align().map(|a| a as u64))
             .max()
             .unwrap_or(crate::blockdev::BLOCK_ALIGN as u64)
             .max(2);
@@ -315,8 +478,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 "parity device smaller than aligned max data length",
             ));
         }
-        let code =
-            ParityCode::new(data_devs.len(), parity_devs.len()).map_err(ArrayError::Parity)?;
+        let code = ParityCode::with_slots(data_slots, parity_kinds).map_err(ArrayError::Parity)?;
         for intent in intents.iter().flatten() {
             if intent.params().region_size() != layout.region_size() {
                 return Err(ArrayError::Geometry("intent log region size != layout"));
@@ -326,20 +488,58 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             }
         }
 
+        let absent_align = io_align as u32;
         let data = data_devs
             .into_iter()
+            .zip(data_slots.iter().copied())
             .enumerate()
-            .map(|(i, d)| DataDiskManager::new(DiskRef::Data(i as u32), d))
-            .collect();
-        let parity = parity_devs
-            .into_iter()
-            .zip(intents)
-            .enumerate()
-            .map(|(j, (d, intent))| match intent {
-                Some(log) => ParityDiskManager::new(DiskRef::Parity(j as u32), d, log),
-                None => ParityDiskManager::new_failed_without_intent(DiskRef::Parity(j as u32), d),
+            .map(|(i, (d, slot))| match d {
+                DiskSlot::Present(dev) => {
+                    DataDiskManager::with_slot(DiskRef::Data(i as u32), slot, dev)
+                }
+                DiskSlot::Absent { len_bytes } => DataDiskManager::new_absent(
+                    DiskRef::Data(i as u32),
+                    slot,
+                    len_bytes,
+                    absent_align,
+                ),
             })
             .collect();
+        let parity: Vec<ParityDiskManager<D>> = parity_devs
+            .into_iter()
+            .zip(intents)
+            .zip(parity_kinds.iter().copied())
+            .enumerate()
+            .map(|(j, ((d, intent), kind))| match (d, intent) {
+                (DiskSlot::Present(dev), Some(log)) => {
+                    ParityDiskManager::with_kind(DiskRef::Parity(j as u32), kind, dev, log)
+                }
+                (DiskSlot::Present(dev), None) => {
+                    ParityDiskManager::new_failed_without_intent_with_kind(
+                        DiskRef::Parity(j as u32),
+                        kind,
+                        dev,
+                    )
+                }
+                (DiskSlot::Absent { len_bytes }, None) => {
+                    ParityDiskManager::new_absent_without_intent_with_kind(
+                        DiskRef::Parity(j as u32),
+                        kind,
+                        len_bytes,
+                        absent_align,
+                    )
+                }
+                (DiskSlot::Absent { .. }, Some(_)) => {
+                    unreachable!("validated above")
+                }
+            })
+            .collect();
+        let region_count = parity
+            .iter()
+            .map(|p| p.region_count())
+            .max()
+            .unwrap_or(0)
+            .max(parity_cover.div_ceil(layout.region_size()));
 
         Ok(Rc::new(Self {
             layout,
@@ -353,10 +553,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             verify: RefCell::new(None),
             recover_state: RefCell::new(None),
             now_ticks: Cell::new(0),
-            write_gen: Cell::new(0),
-            region_write_gen: RefCell::new(BTreeMap::new()),
-            parity_unsettled: RefCell::new(BTreeSet::new()),
-            last_write: RefCell::new(BTreeMap::new()),
+            dirty: RefCell::new(RegionDirtyTracker::new(region_count)),
             // 32 buffers comfortably covers the deepest realistic op overlap
             // (queue-depth writes at 3-ish buffers each is bounded by the
             // ublk queue depth upstream); beyond that, get() falls back to
@@ -398,10 +595,6 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// external intent log IO error.
     pub fn parity_intent_degraded(&self, idx: usize) -> bool {
         self.parity.get(idx).is_some_and(|p| p.intent_degraded())
-    }
-
-    pub fn vdev_len(&self, vdev: usize) -> Option<u64> {
-        self.data.get(vdev).map(|d| d.len())
     }
 
     /// Effective logical IO alignment for `vdev`: the maximum of `vdev`'s own
@@ -462,14 +655,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     fn all_disks(&self) -> impl Iterator<Item = &ManagedDisk<D>> {
         self.data
             .iter()
-            .map(|d| d.disk())
-            .chain(self.parity.iter().map(|p| p.disk()))
+            .map(|d| &**d)
+            .chain(self.parity.iter().map(|p| &**p))
     }
 
     /// Live (non-Failed) parity disks — those that take writes, intent marks,
     /// and flushes. For a parity disk "not Failed" and "accepts writes"
     /// coincide (a Rebuilding parity disk keeps receiving delta writes).
-    fn writable_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
+    fn writable_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D>> {
         self.parity.iter().filter(|p| p.accepts_writes())
     }
 
@@ -479,7 +672,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// keep its all-dirty log intact until rebuild finishes and promotes it to
     /// `Healthy`; an external-intent parity disk with `intent_degraded == true` must
     /// never clear dirty bits or claim `clean_shutdown = true`.
-    fn healthy_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D, M>> {
+    fn healthy_parity(&self) -> impl Iterator<Item = &ParityDiskManager<D>> {
         self.parity
             .iter()
             .filter(|p| p.healthy() && !p.intent_degraded())
@@ -505,15 +698,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// Stamp `write_gen`, `region_write_gen`, and `last_write` for `regions`
     /// (caller holds the stripe lock).
     fn stamp_regions(&self, regions: Range<u64>) {
-        let wgen = self.write_gen.get().wrapping_add(1);
-        self.write_gen.set(wgen);
-        let now = self.now_ticks.get();
-        let mut rgen = self.region_write_gen.borrow_mut();
-        let mut lw = self.last_write.borrow_mut();
-        for r in regions {
-            rgen.insert(r, wgen);
-            lw.insert(r, now);
-        }
+        self.dirty
+            .borrow_mut()
+            .stamp_regions(regions, self.now_ticks.get());
     }
 
     /// Live (non-Failed) data disks — those that receive flushes. A Rebuilding
@@ -564,8 +751,8 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     fn member(&self, disk: DiskRef) -> &ManagedDisk<D> {
         match disk {
-            DiskRef::Data(i) => self.data[i as usize].disk(),
-            DiskRef::Parity(j) => self.parity[j as usize].disk(),
+            DiskRef::Data(i) => &self.data[i as usize],
+            DiskRef::Parity(j) => &self.parity[j as usize],
         }
     }
 
@@ -579,7 +766,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     /// instead of re-deriving it at every parity-touching site.
     async fn for_each_writable_parity<F>(&self, mut op: F) -> Result<(), ArrayError>
     where
-        F: AsyncFnMut(usize, &ParityDiskManager<D, M>) -> DevResult<()>,
+        F: AsyncFnMut(usize, &ParityDiskManager<D>) -> DevResult<()>,
     {
         for (j, p) in self.parity.iter().enumerate() {
             if !p.accepts_writes() {
@@ -763,46 +950,35 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         crate::parity::xor_into(old_data.as_mut_slice(), data.as_slice());
         let delta = old_data;
 
-        // Patch the per-parity deltas onto the old parity in place:
-        // old_parity[j] becomes the new parity.
-        if self.code.borrow().is_xor() {
-            // XOR (P = 1) fast path: the single parity's delta IS the data
-            // delta — the generic path below would memcpy it into a scratch
-            // buffer only to xor that scratch in. Fold it straight in. A
-            // Failed parity member keeps its zeroed placeholder and is
-            // skipped by the write fan-out below, exactly as the generic
-            // path leaves it.
-            crate::parity::xor_into(old_parity[0].as_mut_slice(), delta.as_slice());
-        } else {
-            // RS: per-parity deltas (linear RS on the sparse delta). Pool
-            // scratch is safe: encode_delta overwrites every output shard.
-            let mut pdeltas: Vec<PooledBuf<'_>> = (0..self.parity.len())
-                .map(|_| ScratchPool::take_pooled(&self.scratch, len))
-                .collect();
-            {
-                let mut code = self.code.borrow_mut();
-                let mut outs: Vec<&mut [u8]> =
-                    pdeltas.iter_mut().map(|b| b.as_mut_slice()).collect();
-                code.encode_delta(vdev, delta.as_slice(), &mut outs)?;
+        // Fold the per-parity deltas directly into each writable parity's old
+        // parity buffer in place (`old_parity[j]` becomes the new parity).
+        // Failed parity slots were never read (`accepts_writes() == false`) and
+        // stay zeroed; `apply_delta` uses no scratch buffers and takes the SIMD
+        // XOR fast path automatically when `coeff == 1`.
+        {
+            let code = self.code.borrow();
+            let d_slot = disk.slot();
+            for (j, p) in self.parity.iter().enumerate() {
+                if p.accepts_writes() {
+                    code.apply_delta(
+                        d_slot,
+                        p.kind(),
+                        delta.as_slice(),
+                        old_parity[j].as_mut_slice(),
+                    )?;
+                }
             }
-            for (j, pd) in pdeltas.iter().enumerate() {
-                crate::parity::xor_into(old_parity[j].as_mut_slice(), pd.as_slice());
-            }
-            // `pdeltas` return to `self.scratch` automatically on scope exit.
         }
-        // The delta's last read was the parity patch above; return it early.
-        drop(delta);
-
         // Stamp regions BEFORE issuing `disk.write_at` and again on every exit
         // path (via `_stamp_guard`, which drops BEFORE `_guard` releases the
         // stripe lock): guarantees `clear_idle` never clears a region whose
         // write overlapped or followed its flush, even on transient errors or
         // when `dwell_ticks == 0`.
-        struct WriteStampGuard<'a, D: BlockDev, M: BlockDev> {
-            core: &'a ArrayCore<D, M>,
+        struct WriteStampGuard<'a, D: BlockDev> {
+            core: &'a ArrayCore<D>,
             regions: Range<u64>,
         }
-        impl<D: BlockDev, M: BlockDev> Drop for WriteStampGuard<'_, D, M> {
+        impl<D: BlockDev> Drop for WriteStampGuard<'_, D> {
             fn drop(&mut self) {
                 self.core.stamp_regions(self.regions.clone());
             }
@@ -829,18 +1005,53 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         disk.write_at(off, data).await?;
         #[cfg(feature = "canary-ignore-write-error")]
         let _ = disk.write_at(off, data).await;
-        if let Err(e) = self
-            .for_each_writable_parity(async |j, p| p.write_at(off, &old_parity[j]).await)
-            .await
-        {
-            // Data write landed (at least in volatile cache), but a parity
-            // write failed transiently (`data != parity` in these regions).
-            // Pin them unsettled so `clear_idle` and `settle_parity_logs`
-            // never clear their dirty bits — recovery must recompute parity.
-            self.parity_unsettled.borrow_mut().extend(regions);
+        let mut parity_err: Option<(usize, ArrayError)> = None;
+        for (j, p) in self.parity.iter().enumerate() {
+            if !p.accepts_writes() {
+                continue;
+            }
+            match p.write_at(off, &old_parity[j]).await {
+                Ok(()) => {}
+                Err(e) if e.is_fatal() => {}
+                Err(e) => {
+                    parity_err = Some((j, e.into()));
+                    break;
+                }
+            }
+        }
+        if let Some((failed_j, e)) = parity_err {
+            // Data write (and parity[0..failed_j]) landed, but parity[failed_j]
+            // failed transiently. Roll back the data shard and prior written
+            // parity shards under the held stripe lock so live parity remains
+            // consistent for degraded reads and retried writes, while still
+            // pinning `regions` in `parity_unsettled` so `clear_idle` preserves
+            // the dirty bits across crashes if rollback itself hits a fault.
+            {
+                let code = self.code.borrow();
+                let d_slot = disk.slot();
+                for (k, p) in self.parity[..failed_j].iter().enumerate() {
+                    if p.accepts_writes() {
+                        let _ = code.apply_delta(
+                            d_slot,
+                            p.kind(),
+                            delta.as_slice(),
+                            old_parity[k].as_mut_slice(),
+                        );
+                    }
+                }
+            }
+            let mut orig_data = delta;
+            crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
+            let _ = disk.write_at(off, &orig_data).await;
+            for (k, p) in self.parity[..failed_j].iter().enumerate() {
+                if p.accepts_writes() {
+                    let _ = p.write_at(off, &old_parity[k]).await;
+                }
+            }
+            self.dirty.borrow_mut().pin_unsettled_range(regions);
             return Err(e);
         }
-        // `old_parity` returns to `self.scratch` automatically via `PooledBuf::drop`.
+        // `delta` and `old_parity` return to `self.scratch` automatically via `PooledBuf::drop`.
 
         Ok(())
     }
@@ -863,46 +1074,40 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         Ok(())
     }
 
-    /// Flush every writable data disk, then every writable parity disk
-    /// (whole devices — no ranged barrier exists). This is the FIRST half of
-    /// the settlement ordering invariant: dirty intent bits may only be
-    /// cleared once the data and parity they cover are durable, so a torn
-    /// clear can only ever re-run recovery (the safe direction). Parity flush
-    /// uses the degrade-and-continue policy so one dying parity disk on `P>=2`
-    /// never blocks settling survivors.
-    async fn flush_all_writable(&self) -> Result<(), ArrayError> {
-        for d in self.writable_data() {
-            d.flush().await?;
-        }
-        self.for_each_writable_parity(async |_, p| p.flush().await)
-            .await?;
+    /// Flush every writable data disk and every writable parity disk
+    /// (including active rebuilding members).
+    pub async fn flush_all(&self) -> Result<(), ArrayError> {
+        let _ = self.flush_all_writable().await?;
         Ok(())
     }
 
-    /// The SECOND half of the settlement invariant: each strictly-HEALTHY
-    /// parity member's log clears its own settled dirty bits and records its
-    /// own clean shutdown — LAST, strictly after the covering flushes.
+    /// The SECOND half of the settlement invariant (clean-shutdown path): each
+    /// strictly-HEALTHY parity member's log clears its own settled dirty bits
+    /// and records its own clean shutdown — LAST, strictly after
+    /// [`Self::flush_all_writable`] mints [`AllWritableFlushedProof`].
     ///
     /// - `Rebuilding` parity members are skipped: their all-dirty intent log
     ///   must remain intact until rebuild finishes and promotes them `Healthy`.
-    /// - Regions pinned in `parity_unsettled` (from a transient parity write
-    ///   error) stay dirty, and `set_clean_shutdown` is skipped for any parity
-    ///   disk that still carries dirty bits so the next boot's `recover()`
-    ///   recomputes them from data.
+    /// - Regions pinned unsettled in [`RegionDirtyTracker`] (from a transient
+    ///   parity write error or an unrecoverable recovery region) stay dirty,
+    ///   and `set_clean_shutdown` is skipped whenever any unsettled region
+    ///   exists or the parity disk still carries dirty bits so the next boot's
+    ///   `recover()` recomputes them from data.
     /// - A fatal intent-log IO error marks that parity disk `Failed` (via
     ///   `ParityDiskManager`) and continues to the surviving parity disks so
-    ///   one flaky parity disk never wedges recovery or clean stop on `P>=2`.
-    async fn settle_parity_logs(&self) -> Result<(), ArrayError> {
-        let unsettled = self.parity_unsettled.borrow().clone();
+    ///   one flaky parity disk never wedges clean stop on `P>=2`.
+    async fn settle_parity_logs(&self, _proof: AllWritableFlushedProof) -> Result<(), ArrayError> {
         for p in self.healthy_parity() {
             if p.intent_degraded() {
                 continue;
             }
-            let dirty: Vec<u64> = p
-                .dirty_regions()
-                .into_iter()
-                .filter(|r| !unsettled.contains(r))
-                .collect();
+            let dirty: Vec<u64> = {
+                let tracker = self.dirty.borrow();
+                p.dirty_regions()
+                    .into_iter()
+                    .filter(|&r| !tracker.is_unsettled(r))
+                    .collect()
+            };
             if !dirty.is_empty() {
                 match p.clear_dirty(&dirty).await {
                     Ok(()) => {}
@@ -910,7 +1115,10 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            if !p.intent_degraded() && p.dirty_regions().is_empty() {
+            if !p.intent_degraded()
+                && !self.dirty.borrow().has_any_unsettled()
+                && p.dirty_regions().is_empty()
+            {
                 match p.set_clean_shutdown().await {
                     Ok(()) => {}
                     Err(IntentError::Dev(e)) if e.is_fatal() => continue,
@@ -921,15 +1129,102 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         Ok(())
     }
 
+    /// Recovery settlement: strictly after [`Self::flush_writable_parity`]
+    /// mints [`ParityFlushedProof`], clear ONLY dirty regions present in the
+    /// positive `recovered_clean` allowlist (and not pinned unsettled in
+    /// [`RegionDirtyTracker`]). Record `clean_shutdown = 1` on a healthy parity
+    /// log ONLY when it is not degraded, the tracker has zero unsettled
+    /// regions, AND its own dirty bitmap is now completely empty.
+    ///
+    /// Unrecoverable regions (omitted from `recovered_clean` and pinned
+    /// unsettled) therefore stay dirty on disk with `!was_clean_shutdown()`, so
+    /// a subsequent boot after the missing disk(s) return recomputes them.
+    async fn settle_recovered_parity_logs(
+        &self,
+        _proof: ParityFlushedProof,
+        recovered_clean: &Bitset,
+    ) -> Result<(), ArrayError> {
+        for p in self.healthy_parity() {
+            if p.intent_degraded() {
+                continue;
+            }
+            let to_clear: Vec<u64> = {
+                let tracker = self.dirty.borrow();
+                p.dirty_regions()
+                    .into_iter()
+                    .filter(|&r| recovered_clean.get(r) && !tracker.is_unsettled(r))
+                    .collect()
+            };
+            if !to_clear.is_empty() {
+                match p.clear_dirty(&to_clear).await {
+                    Ok(()) => {}
+                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !p.intent_degraded()
+                && !self.dirty.borrow().has_any_unsettled()
+                && p.dirty_regions().is_empty()
+            {
+                match p.set_clean_shutdown().await {
+                    Ok(()) => {}
+                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let mut tracker = self.dirty.borrow_mut();
+        for r in recovered_clean.ones() {
+            if !tracker.is_unsettled(r) {
+                tracker.on_region_cleared(r);
+            }
+        }
+        Ok(())
+    }
+
     /// Full settle for clean shutdown: flush every device, then clear every
     /// strictly-healthy parity member's log and record its clean shutdown (the
     /// flush-first/clear-last invariant — see [`Self::flush_all_writable`]).
     /// The caller guarantees quiescence (no in-flight writes).
     pub async fn settle(&self) -> Result<(), ArrayError> {
-        self.flush_all_writable().await?;
-        self.settle_parity_logs().await?;
-        self.last_write.borrow_mut().clear();
+        let proof = self.flush_all_writable().await?;
+        self.settle_parity_logs(proof).await?;
+        self.dirty.borrow_mut().on_settled();
         Ok(())
+    }
+
+    /// Clear region `r` across eligible parity intent logs strictly after
+    /// [`Self::flush_all_writable`] minted `_proof`.
+    async fn clear_idle_region_on_parity(
+        &self,
+        _proof: &AllWritableFlushedProof,
+        r: u64,
+    ) -> Result<bool, ArrayError> {
+        let mut cleared_any = false;
+        #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
+        let parity_iter = self.healthy_parity();
+        // CANARY: clears dirty bits on Rebuilding parity disks as well as
+        // strictly healthy ones. Never ships enabled.
+        #[cfg(feature = "canary-rebuilding-parity-clear")]
+        let parity_iter = self.writable_parity();
+        for p in parity_iter {
+            if p.intent_degraded() {
+                continue;
+            }
+            if p.is_dirty(r) {
+                match p.clear_dirty(&[r]).await {
+                    Ok(()) => {
+                        if !p.intent_degraded() {
+                            cleared_any = true;
+                        }
+                    }
+                    // Already recorded error + marked Failed by ParityDiskManager.
+                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(cleared_any)
     }
 
     /// Dwell-based lazy clearing: durably clear regions that have been
@@ -951,22 +1246,17 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
         self.now_ticks.set(now_ticks);
         let now = now_ticks;
-        let is_idle = |lw: &BTreeMap<u64, u64>, r: u64| {
-            lw.get(&r)
-                .is_none_or(|&t| now.saturating_sub(t) >= dwell_ticks)
-        };
 
         // Snapshot write generation BEFORE flushing so any write whose data
         // could land during/after `flush_all_writable` is unconditionally
         // detected under the per-region stripe lock below (even if
         // `dwell_ticks == 0`).
-        let gen_before = self.write_gen.get();
+        let gen_before = self.dirty.borrow().current_write_gen();
 
         // Candidate pass (no locks): dirty on any strictly-HEALTHY parity log,
         // not pinned unsettled, and idle past the dwell.
         let candidates: Vec<u64> = {
-            let lw = self.last_write.borrow();
-            let unsettled = self.parity_unsettled.borrow();
+            let tracker = self.dirty.borrow();
             #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
             let dirty = self.healthy_dirty_region_union();
             // CANARY: includes Rebuilding parity disks in the candidate pass so
@@ -976,7 +1266,7 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             let dirty = self.dirty_region_union();
             dirty
                 .ones()
-                .filter(|&r| !unsettled.contains(&r) && is_idle(&lw, r))
+                .filter(|&r| tracker.is_candidate_for_clear(r, now, dwell_ticks))
                 .collect()
         };
         if candidates.is_empty() {
@@ -988,7 +1278,9 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         // CANARY: skips the flush so the fuzz harness proves it catches a
         // `clear_idle` write hole. Never ships enabled.
         #[cfg(not(feature = "canary-clear-idle-no-flush"))]
-        self.flush_all_writable().await?;
+        let proof = self.flush_all_writable().await?;
+        #[cfg(feature = "canary-clear-idle-no-flush")]
+        let proof = self.canary_skip_all_writable_flush();
 
         let gpr = self.layout.granules_per_region();
         let mut cleared = 0u64;
@@ -999,42 +1291,15 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             // Re-check under the lock: skip if pinned unsettled, if any write
             // touched this region since before our flush (handles `dwell == 0`
             // and transient errors), or if re-stamped within the dwell.
-            if self.parity_unsettled.borrow().contains(&r)
-                || self
-                    .region_write_gen
-                    .borrow()
-                    .get(&r)
-                    .is_some_and(|&g| g > gen_before)
-                || !is_idle(&self.last_write.borrow(), r)
+            if !self
+                .dirty
+                .borrow()
+                .can_clear_after_flush(r, gen_before, now, dwell_ticks)
             {
                 continue;
             }
-            let mut cleared_any = false;
-            #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
-            let parity_iter = self.healthy_parity();
-            // CANARY: clears dirty bits on Rebuilding parity disks as well as
-            // strictly healthy ones. Never ships enabled.
-            #[cfg(feature = "canary-rebuilding-parity-clear")]
-            let parity_iter = self.writable_parity();
-            for p in parity_iter {
-                if p.intent_degraded() {
-                    continue;
-                }
-                if p.is_dirty(r) {
-                    match p.clear_dirty(&[r]).await {
-                        Ok(()) => {
-                            if !p.intent_degraded() {
-                                cleared_any = true;
-                            }
-                        }
-                        // Already recorded error + marked Failed by ParityDiskManager.
-                        Err(IntentError::Dev(e)) if e.is_fatal() => continue,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-            }
-            if cleared_any {
-                self.last_write.borrow_mut().remove(&r);
+            if self.clear_idle_region_on_parity(&proof, r).await? {
+                self.dirty.borrow_mut().on_region_cleared(r);
                 cleared += 1;
             }
         }
@@ -1074,9 +1339,19 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         shards: &[AlignedBuf],
         parity_out: &mut [AlignedBuf],
     ) -> Result<(), ArrayError> {
-        let refs: Vec<&[u8]> = shards.iter().map(|b| b.as_slice()).collect();
-        let mut outs: Vec<&mut [u8]> = parity_out.iter_mut().map(|b| b.as_mut_slice()).collect();
-        self.code.borrow_mut().encode(&refs, &mut outs)?;
+        let data_shards: Vec<DataShard<'_>> = self
+            .data
+            .iter()
+            .zip(shards.iter())
+            .map(|(d, b)| DataShard::new(d.slot(), b.as_slice()))
+            .collect();
+        let mut par_shards: Vec<ParityShardMut<'_>> = self
+            .parity
+            .iter()
+            .zip(parity_out.iter_mut())
+            .map(|(p, b)| ParityShardMut::new(p.kind(), b.as_mut_slice()))
+            .collect();
+        self.code.borrow().encode(&data_shards, &mut par_shards)?;
         Ok(())
     }
 
@@ -1161,24 +1436,22 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             }
         }
         {
-            let mut present: Vec<(crate::parity::ShardId, &[u8])> =
-                Vec::with_capacity(present_count);
-            let mut missing: Vec<(crate::parity::ShardId, &mut [u8])> =
-                Vec::with_capacity(missing_count);
+            let mut present: Vec<Shard<'_>> = Vec::with_capacity(present_count);
+            let mut missing: Vec<ShardMut<'_>> = Vec::with_capacity(missing_count);
             for (idx, buf) in member_bufs.iter_mut().enumerate() {
                 let sid = if idx < n {
-                    crate::parity::ShardId::Data(idx)
+                    ShardId::Data(self.data[idx].slot())
                 } else {
-                    crate::parity::ShardId::Parity(idx - n)
+                    ShardId::Parity(self.parity[idx - n].kind())
                 };
                 if is_present[idx] {
-                    present.push((sid, buf.as_slice()));
+                    present.push(Shard::new(sid, buf.as_slice()));
                 } else {
-                    missing.push((sid, buf.as_mut_slice()));
+                    missing.push(ShardMut::new(sid, buf.as_mut_slice()));
                 }
             }
             let mut code = self.code.borrow_mut();
-            code.reconstruct(span, &present, &mut missing)?;
+            code.reconstruct(&present, &mut missing)?;
         }
 
         for (idx, &present) in is_present.iter().enumerate() {
@@ -1278,26 +1551,27 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
         }
 
         // Pool scratch is safe: both codec paths overwrite every missing
-        // shard in full (XOR copies-then-xors; RS decode copy_from_slices).
+        // shard in full (XOR and GF(2^8) reconstruct both write directly into
+        // `ShardMut::bytes`).
         let mut missing_bufs: Vec<PooledBuf<'_>> = (0..missing_ids.len())
             .map(|_| ScratchPool::take_pooled(&self.scratch, span))
             .collect();
         {
             let to_shard = |d: DiskRef| match d {
-                DiskRef::Data(i) => crate::parity::ShardId::Data(i as usize),
-                DiskRef::Parity(j) => crate::parity::ShardId::Parity(j as usize),
+                DiskRef::Data(i) => ShardId::Data(self.data[i as usize].slot()),
+                DiskRef::Parity(j) => ShardId::Parity(self.parity[j as usize].kind()),
             };
-            let present: Vec<(crate::parity::ShardId, &[u8])> = present_bufs
+            let present: Vec<Shard<'_>> = present_bufs
                 .iter()
-                .map(|(d, b)| (to_shard(*d), b.as_slice()))
+                .map(|(d, b)| Shard::new(to_shard(*d), b.as_slice()))
                 .collect();
-            let mut missing: Vec<(crate::parity::ShardId, &mut [u8])> = missing_ids
+            let mut missing: Vec<ShardMut<'_>> = missing_ids
                 .iter()
                 .zip(missing_bufs.iter_mut())
-                .map(|(d, b)| (to_shard(*d), b.as_mut_slice()))
+                .map(|(d, b)| ShardMut::new(to_shard(*d), b.as_mut_slice()))
                 .collect();
             let mut code = self.code.borrow_mut();
-            code.reconstruct(span, &present, &mut missing)?;
+            code.reconstruct(&present, &mut missing)?;
         }
 
         // Survivor shards are done; recycle them immediately via RAII drop.
@@ -1358,80 +1632,27 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 mod tests {
     use super::*;
     use crate::intent::IntentParams;
+    use crate::test_support::MemDev;
 
-    struct MemDev {
-        data: RefCell<Vec<u8>>,
-        fail_writes: Rc<Cell<bool>>,
-    }
-
-    impl MemDev {
-        fn new(len: usize) -> Self {
-            Self {
-                data: RefCell::new(vec![0u8; len]),
-                fail_writes: Rc::new(Cell::new(false)),
-            }
-        }
-
-        fn with_fail_flag(len: usize, fail_writes: Rc<Cell<bool>>) -> Self {
-            Self {
-                data: RefCell::new(vec![0u8; len]),
-                fail_writes,
-            }
-        }
-    }
-
-    impl BlockDev for MemDev {
-        fn len_bytes(&self) -> u64 {
-            self.data.borrow().len() as u64
-        }
-        fn io_align(&self) -> u32 {
-            4096
-        }
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-            let d = self.data.borrow();
-            let off = off as usize;
-            let len = buf.len();
-            buf.as_mut_slice().copy_from_slice(&d[off..off + len]);
-            Ok(())
-        }
-        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-            if self.fail_writes.get() {
-                return Err(DevError::Io {
-                    errno: 11,
-                    transient: true,
-                });
-            }
-            let mut d = self.data.borrow_mut();
-            let off = off as usize;
-            d[off..off + buf.len()].copy_from_slice(buf.as_slice());
-            Ok(())
-        }
-        async fn flush(&self) -> DevResult<()> {
-            Ok(())
-        }
-    }
-
-    fn make_array(
-        n_data: usize,
-        n_parity: usize,
-    ) -> (Rc<ArrayCore<MemDev, MemDev>>, Rc<Cell<bool>>) {
+    fn make_array(n_data: usize, n_parity: usize) -> (Rc<ArrayCore<MemDev>>, MemDev) {
         let granule = 4096u64;
         let region = 8192u64;
         let disk_len = 32 * 1024u64; // 8 granules, 4 regions
         let region_count = disk_len / region;
         let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
-        let d0_fail = Rc::new(Cell::new(false));
+        let d0 = MemDev::with_align(disk_len as usize, 4096);
+        let d0_handle = d0.clone();
         let data_devs: Vec<MemDev> = (0..n_data)
             .map(|i| {
                 if i == 0 {
-                    MemDev::with_fail_flag(disk_len as usize, Rc::clone(&d0_fail))
+                    d0.clone()
                 } else {
-                    MemDev::new(disk_len as usize)
+                    MemDev::with_align(disk_len as usize, 4096)
                 }
             })
             .collect();
         let parity_devs: Vec<MemDev> = (0..n_parity)
-            .map(|_| MemDev::new(disk_len as usize))
+            .map(|_| MemDev::with_align(disk_len as usize, 4096))
             .collect();
         let params = IntentParams::new([0x42; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
@@ -1440,13 +1661,13 @@ mod tests {
             .collect();
         (
             ArrayCore::new(layout, data_devs, parity_devs, intents).unwrap(),
-            d0_fail,
+            d0_handle,
         )
     }
 
     #[test]
     fn sweep_states_retain_and_release_buffers_across_steps() {
-        let (core, d0_fail) = make_array(3, 2); // N=3, P=2 => N+2P=7, N+P=5
+        let (core, d0) = make_array(3, 2); // N=3, P=2 => N+2P=7, N+P=5
 
         // 1. Scrub retains N+2P buffers across steps, releases on cancel & completion.
         smol::block_on(core.scrub_step(1)).unwrap();
@@ -1494,7 +1715,7 @@ mod tests {
 
         // 4. Rebuild retains N+P buffers across steps, releases on cancel & completion.
         core.fail_disk(DiskRef::Data(1));
-        core.replace_disk(DiskRef::Data(1), MemDev::new(32 * 1024), None)
+        core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
         let rb_ptrs0 = core.rebuild.borrow().as_ref().unwrap().buf_ptrs();
         assert_eq!(rb_ptrs0.len(), 5);
@@ -1504,7 +1725,7 @@ mod tests {
         assert!(core.cancel_rebuild().is_some());
         assert!(core.rebuild.borrow().is_none());
 
-        core.replace_disk(DiskRef::Data(1), MemDev::new(32 * 1024), None)
+        core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
         let rb_done = smol::block_on(core.rebuild_step(100)).unwrap();
         assert!(rb_done.progress.done);
@@ -1512,9 +1733,12 @@ mod tests {
 
         // 5. Write error path still returns RAII PooledBufs to ScratchPool.
         let free_before = core.scratch.borrow().free_len();
-        d0_fail.set(true);
+        d0.set_fail_write(Some(DevError::Io {
+            errno: 11,
+            transient: true,
+        }));
         assert!(smol::block_on(core.write(0, 0, &wbuf)).is_err());
-        d0_fail.set(false);
+        d0.set_fail_write(None);
         assert!(
             core.scratch.borrow().free_len() >= free_before.max(3),
             "RAII PooledBufs must return to scratch pool on write error"
@@ -1598,7 +1822,7 @@ mod tests {
     }
 
     struct TrackedArray {
-        core: Rc<ArrayCore<DropCountingDev, DropCountingDev>>,
+        core: Rc<ArrayCore<DropCountingDev>>,
         data_probes: Vec<TrackedDevProbe>,
         parity_probes: Vec<TrackedDevProbe>,
         intent_probes: Vec<TrackedDevProbe>,
@@ -1848,5 +2072,375 @@ mod tests {
         assert_eq!(d_probe.live.get(), 0);
         assert!(!arr4.core.data[0].has_dev());
         assert_eq!(arr4.core.data[0].health(), DiskHealth::Failed);
+    }
+
+    #[test]
+    fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
+        let disk_len = 8 * 4096usize;
+        let layout = ArrayLayout::new(4096, 16384, 3, 2).unwrap();
+        let params = IntentParams::new([0x77; 16], 16384, 2);
+        let d_slots = [
+            DataSlot::new(1).unwrap(),
+            DataSlot::new(4).unwrap(),
+            DataSlot::new(9).unwrap(),
+        ];
+        // Non-P parity subset: Q + R.
+        let p_kinds = [ParityKind::Q, ParityKind::R];
+
+        let (data_devs, _dp): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| DropCountingDev::new(disk_len)).unzip();
+        let (parity_devs, _pp): (Vec<_>, Vec<_>) =
+            (0..2).map(|_| DropCountingDev::new(disk_len)).unzip();
+        let intents: Vec<_> = (0..2)
+            .map(|_| {
+                let (m, _) = DropCountingDev::new(params.device_len_required() as usize);
+                Some(smol::block_on(IntentLog::create(m, params.clone())).unwrap())
+            })
+            .collect();
+
+        let core =
+            ArrayCore::new_with_slots(layout, data_devs, parity_devs, intents, &d_slots, &p_kinds)
+                .unwrap();
+
+        // Write across all 3 data disks using in-place `apply_delta`.
+        for v in 0..3 {
+            let mut w = AlignedBuf::new(4096);
+            w.as_mut_slice().fill((v as u8 + 1) * 0x11);
+            smol::block_on(core.write(v, 0, &w)).unwrap();
+        }
+        smol::block_on(core.settle()).unwrap();
+
+        let ver = smol::block_on(core.verify_step(8)).unwrap();
+        assert!(ver.progress.done);
+        assert_eq!(ver.mismatched_granules, 0);
+
+        // Fail 2 data disks and verify Q+R reconstructs both accurately.
+        core.fail_disk(DiskRef::Data(0));
+        core.fail_disk(DiskRef::Data(2));
+        let mut r0 = AlignedBuf::new(4096);
+        let mut r2 = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap();
+        smol::block_on(core.read(2, 0, &mut r2)).unwrap();
+        assert_eq!(r0.as_slice(), &[0x11; 4096]);
+        assert_eq!(r2.as_slice(), &[0x33; 4096]);
+
+        // Also verify Q-only single-parity does NOT take an XOR shortcut.
+        let layout1 = ArrayLayout::new(4096, 16384, 1, 1).unwrap();
+        let (d1, _) = DropCountingDev::new(disk_len);
+        let (p1, _) = DropCountingDev::new(disk_len);
+        let (m1, _) = DropCountingDev::new(params.device_len_required() as usize);
+        let log1 = smol::block_on(IntentLog::create(m1, params)).unwrap();
+        let q_only = ArrayCore::new_with_slots(
+            layout1,
+            vec![d1],
+            vec![p1],
+            vec![Some(log1)],
+            &[DataSlot::new(2).unwrap()],
+            &[ParityKind::Q],
+        )
+        .unwrap();
+        let mut wq = AlignedBuf::new(4096);
+        wq.as_mut_slice().fill(0x55);
+        smol::block_on(q_only.write(0, 0, &wq)).unwrap();
+        smol::block_on(q_only.settle()).unwrap();
+        let ver_q = smol::block_on(q_only.verify_step(8)).unwrap();
+        assert!(ver_q.progress.done);
+        assert_eq!(ver_q.mismatched_granules, 0);
+        q_only.fail_disk(DiskRef::Data(0));
+        let mut rq = AlignedBuf::new(4096);
+        smol::block_on(q_only.read(0, 0, &mut rq)).unwrap();
+        assert_eq!(rq.as_slice(), &[0x55; 4096]);
+    }
+
+    #[test]
+    fn managed_disk_new_absent_and_absent_to_failed_no_double_count() {
+        let d = ManagedDisk::<DropCountingDev>::new_absent(DiskRef::Data(0), 65536, 4096);
+        assert_eq!(d.health(), DiskHealth::Absent);
+        assert!(!d.has_dev());
+        assert_eq!(d.len(), 65536);
+        assert_eq!(d.io_align(), 4096);
+        assert_eq!(d.metrics().failed, 1);
+
+        // Absent -> Failed must NOT increment metrics.failed to 2.
+        d.mark_failed(&DevError::Dead);
+        assert_eq!(d.health(), DiskHealth::Failed);
+        assert_eq!(d.metrics().failed, 1);
+
+        // Failed -> Absent must NOT increment metrics.failed either.
+        d.mark_absent();
+        assert_eq!(d.health(), DiskHealth::Absent);
+        assert_eq!(d.metrics().failed, 1);
+
+        // Absent -> Failed via mark_failed_for_recovery must NOT double-count either.
+        d.mark_failed_for_recovery();
+        assert_eq!(d.health(), DiskHealth::Failed);
+        assert_eq!(d.metrics().failed, 1);
+    }
+
+    #[test]
+    fn new_with_member_slots_reconstructs_absent_data_disk() {
+        let disk_len = 8 * 4096usize;
+        let layout = ArrayLayout::new(4096, 16384, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], 16384, 2);
+
+        // First populate a healthy 2+1 array so parity matches known data.
+        let d0 = MemDev::with_align(disk_len, 4096);
+        let d1 = MemDev::with_align(disk_len, 4096);
+        let p0 = MemDev::with_align(disk_len, 4096);
+        let m0 = MemDev::with_align(params.device_len_required() as usize, 4096);
+        let log0 = smol::block_on(IntentLog::create(m0.clone(), params.clone())).unwrap();
+        let core =
+            ArrayCore::new(layout, vec![d0.clone(), d1], vec![p0.clone()], vec![log0]).unwrap();
+
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0xAA);
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0x5A);
+        smol::block_on(core.write(0, 0, &w0)).unwrap();
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Reopen with data-1 completely absent via DiskSlot::Absent.
+        let reopened_log = smol::block_on(IntentLog::open(m0)).unwrap();
+        let reopened = ArrayCore::new_with_member_slots(
+            layout,
+            vec![
+                DiskSlot::Present(d0.clone()),
+                DiskSlot::Absent {
+                    len_bytes: disk_len as u64,
+                },
+            ],
+            vec![DiskSlot::Present(p0.clone())],
+            vec![Some(reopened_log)],
+            &[DataSlot::new(0).unwrap(), DataSlot::new(1).unwrap()],
+            &[ParityKind::P],
+        )
+        .unwrap();
+
+        assert_eq!(reopened.data[0].health(), DiskHealth::Healthy);
+        assert_eq!(reopened.data[1].health(), DiskHealth::Absent);
+        assert!(!reopened.data[1].has_dev());
+        assert_eq!(reopened.data[1].metrics().failed, 1);
+        assert_eq!(reopened.stats().disks_failed, 1);
+        assert_eq!(reopened.vdev_io_align(1), Some(4096));
+
+        // Reading the absent data disk reconstructs 0x5A from d0 + p0.
+        let mut r1 = AlignedBuf::new(4096);
+        smol::block_on(reopened.read(1, 0, &mut r1)).unwrap();
+        assert_eq!(r1.as_slice(), &[0x5A; 4096]);
+
+        // Absent parity slot with Some(intent) is rejected.
+        let m_bad = MemDev::with_align(params.device_len_required() as usize, 4096);
+        let log_bad = smol::block_on(IntentLog::create(m_bad, params)).unwrap();
+        let err = ArrayCore::new_with_member_slots(
+            layout,
+            vec![
+                DiskSlot::Present(d0),
+                DiskSlot::Absent {
+                    len_bytes: disk_len as u64,
+                },
+            ],
+            vec![DiskSlot::Absent {
+                len_bytes: disk_len as u64,
+            }],
+            vec![Some(log_bad)],
+            &[DataSlot::new(0).unwrap(), DataSlot::new(1).unwrap()],
+            &[ParityKind::P],
+        );
+        assert!(matches!(err, Err(ArrayError::Geometry(_))));
+    }
+
+    #[test]
+    fn clear_idle_and_settle_evict_dirty_tracker_maps() {
+        let (core, _d0) = make_array(2, 1);
+        smol::block_on(core.settle()).unwrap();
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x42);
+        for r in 0..4u64 {
+            smol::block_on(core.write(0, r * 8192, &w)).unwrap();
+        }
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 4);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 4);
+
+        // Clearing idle regions must evict BOTH `region_write_gen` and `last_write`.
+        let cleared = smol::block_on(core.clear_idle(100, 10)).unwrap();
+        assert_eq!(cleared, 4);
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+
+        // `settle()` must likewise evict both maps.
+        for r in 0..4u64 {
+            smol::block_on(core.write(1, r * 8192, &w)).unwrap();
+        }
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 4);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 4);
+        smol::block_on(core.settle()).unwrap();
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+    }
+
+    #[test]
+    fn beyond_tolerance_recovery_pins_unrecoverable_regions_dirty_and_unclean() {
+        let (core, _d0) = make_array(3, 1);
+        smol::block_on(core.settle()).unwrap();
+
+        // Dirty regions 0 and 1 (without settling).
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x55);
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+        smol::block_on(core.write(2, 8192, &w)).unwrap();
+        assert!(core.dirty_region_union().get(0));
+        assert!(core.dirty_region_union().get(1));
+        assert!(!core.parity[0].was_clean_shutdown());
+
+        // Mark two data disks absent (exceeds P=1).
+        core.mark_absent(DiskRef::Data(0));
+        core.mark_absent(DiskRef::Data(1));
+
+        let rep = smol::block_on(core.recover()).unwrap();
+        assert!(rep.progress.done);
+        assert!(!rep.was_clean);
+        assert!(rep.unrecoverable_granules > 0);
+
+        // Unrecoverable regions MUST remain dirty, pinned unsettled, and
+        // clean_shutdown MUST stay false.
+        assert!(core.dirty_region_union().get(0));
+        assert!(core.dirty_region_union().get(1));
+        assert!(!core.parity[0].was_clean_shutdown());
+        assert!(core.dirty.borrow().is_unsettled(0));
+        assert!(core.dirty.borrow().is_unsettled(1));
+        assert_eq!(core.dirty.borrow().unsettled_count(), 2);
+
+        // Neither `clear_idle` nor `settle` may clear pinned unrecoverable
+        // regions or claim clean shutdown; `settle` still evicts scheduling maps.
+        assert_eq!(smol::block_on(core.clear_idle(10_000, 0)).unwrap(), 0);
+        smol::block_on(core.settle()).unwrap();
+        assert!(core.dirty_region_union().get(0));
+        assert!(core.dirty_region_union().get(1));
+        assert!(!core.parity[0].was_clean_shutdown());
+        assert!(core.dirty.borrow().is_unsettled(0));
+        assert!(core.dirty.borrow().is_unsettled(1));
+        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+    }
+
+    #[test]
+    fn replace_disk_discards_stale_rebuild_when_target_went_absent() {
+        let (core, _d0) = make_array(2, 1);
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0xA5);
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0x5A);
+        smol::block_on(core.write(0, 0, &w0)).unwrap();
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Start rebuilding Data(0) and advance 1 granule.
+        core.fail_disk(DiskRef::Data(0));
+        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+            .unwrap();
+        let partial = smol::block_on(core.rebuild_step(1)).unwrap();
+        assert!(!partial.progress.done);
+        assert!(core.rebuild_report().is_some());
+
+        // Target vanishes mid-rebuild -> Absent.
+        core.mark_absent(DiskRef::Data(0));
+        assert_eq!(core.data[0].health(), DiskHealth::Absent);
+
+        // Replacing the now-Absent target must discard the stale rebuild state
+        // and succeed instead of failing with "another rebuild is in progress".
+        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+            .unwrap();
+        let done = smol::block_on(core.rebuild_step(100)).unwrap();
+        assert!(done.progress.done);
+        assert_eq!(core.data[0].health(), DiskHealth::Healthy);
+
+        let mut r0 = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap();
+        assert_eq!(r0.as_slice(), &[0xA5; 4096]);
+
+        // Same check for a parity target that goes Absent mid-rebuild.
+        let params = IntentParams::new([0x42; 16], 8192, 4);
+        let ilen = params.device_len_required() as usize;
+        core.fail_disk(DiskRef::Parity(0));
+        let log1 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+        core.replace_disk(
+            DiskRef::Parity(0),
+            MemDev::with_align(32 * 1024, 4096),
+            Some(log1),
+        )
+        .unwrap();
+        let p_partial = smol::block_on(core.rebuild_step(1)).unwrap();
+        assert!(!p_partial.progress.done);
+
+        core.mark_absent(DiskRef::Parity(0));
+        assert_eq!(core.parity[0].health(), DiskHealth::Absent);
+
+        let log2 = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
+        core.replace_disk(
+            DiskRef::Parity(0),
+            MemDev::with_align(32 * 1024, 4096),
+            Some(log2),
+        )
+        .unwrap();
+        let p_done = smol::block_on(core.rebuild_step(100)).unwrap();
+        assert!(p_done.progress.done);
+        assert_eq!(core.parity[0].health(), DiskHealth::Healthy);
+    }
+
+    #[test]
+    fn recover_gather_codeword_reconstructs_rebuilding_disk_instead_of_reading_spare() {
+        let (core, _d0) = make_array(2, 1);
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0x5A);
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0xA5);
+        smol::block_on(core.write(0, 0, &w0)).unwrap();
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Dirty region 0 with a consistent write to Data(1) (no settle).
+        let mut w1_new = AlignedBuf::new(4096);
+        w1_new.as_mut_slice().fill(0x3C);
+        smol::block_on(core.write(1, 0, &w1_new)).unwrap();
+        assert!(core.dirty_region_union().get(0));
+
+        // Fail Data(0) and install an UNFILLED spare containing 0xEE garbage.
+        core.fail_disk(DiskRef::Data(0));
+        let poisoned_spare = MemDev::with_align(32 * 1024, 4096);
+        let mut garbage = AlignedBuf::new(32 * 1024);
+        garbage.as_mut_slice().fill(0xEE);
+        smol::block_on(poisoned_spare.write_at(0, &garbage)).unwrap();
+        core.replace_disk(DiskRef::Data(0), poisoned_spare, None)
+            .unwrap();
+        assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+
+        let reads_before = core.data[0].metrics().dev_reads;
+        let rep = smol::block_on(core.recover()).unwrap();
+        assert!(rep.progress.done);
+        assert_eq!(rep.unrecoverable_granules, 0);
+        assert!(rep.granules_rewritten > 0);
+
+        // Recovery must NEVER have read the unfilled Rebuilding spare as ground truth.
+        assert_eq!(
+            core.data[0].metrics().dev_reads,
+            reads_before,
+            "recover must reconstruct Rebuilding data disk rather than reading unfilled spare"
+        );
+
+        // Degraded read of Data(0) must still yield original 0x5A bytes (NOT 0xEE).
+        let mut r0 = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap();
+        assert_eq!(r0.as_slice(), &[0x5A; 4096]);
+
+        // Completing rebuild restores Data(0) cleanly and verify reports 0 mismatches.
+        let rb = smol::block_on(core.rebuild_step(100)).unwrap();
+        assert!(rb.progress.done);
+        let ver = smol::block_on(core.verify_step(100)).unwrap();
+        assert!(ver.progress.done);
+        assert_eq!(ver.mismatched_granules, 0);
     }
 }

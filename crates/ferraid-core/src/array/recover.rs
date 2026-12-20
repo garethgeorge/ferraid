@@ -9,8 +9,8 @@ use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError};
 use crate::disk_ref::DiskRef;
 
-use super::status::{OpKind, OpReport, OpUnit, Progress};
-use super::{ArrayCore, ArrayError};
+use super::status::{OpKind, OpUnit, Progress};
+use super::{ArrayCore, ArrayError, DiskHealth};
 
 /// Reusable `N + P` granule buffers retained inside [`RecoverState`] across
 /// `recover_step` calls and released once recovery finishes.
@@ -37,6 +37,10 @@ pub(super) struct RecoverState {
     /// 8 bytes per region as a list). Each step re-scans `.ones()` from
     /// `next_region`; the scan is a linear pass over a few KiB of bytes.
     work: Bitset,
+    /// Positive allowlist of regions whose parity was genuinely recomputed
+    /// cleanly during this recovery run. Only regions in this set (and not
+    /// pinned unsettled) may have their dirty bits cleared at settlement.
+    recovered_clean: Bitset,
     /// The next region index to process (scan cursor into `work` — a region
     /// INDEX, unlike the report's cursor which counts regions done).
     next_region: u64,
@@ -80,12 +84,6 @@ pub struct RecoveryReport {
     pub was_clean: bool,
 }
 
-impl OpReport for RecoveryReport {
-    fn progress(&self) -> Progress {
-        self.progress
-    }
-}
-
 fn recovery_progress(cursor: u64, total: u64, done: bool) -> Progress {
     Progress {
         kind: OpKind::Recovery,
@@ -96,7 +94,7 @@ fn recovery_progress(cursor: u64, total: u64, done: bool) -> Progress {
     }
 }
 
-impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
+impl<D: BlockDev> ArrayCore<D> {
     /// Crash recovery, run once after assembly and before serving IO —
     /// convenience wrapper that drives [`Self::recover_step`] to completion.
     pub async fn recover(&self) -> Result<RecoveryReport, ArrayError> {
@@ -151,9 +149,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     was_clean: true,
                 });
             }
+            let region_cap = dirty.len();
             let regions_total = dirty.count_ones();
             *self.recover_state.borrow_mut() = Some(RecoverState {
                 work: dirty,
+                recovered_clean: Bitset::new(region_cap),
                 next_region: 0,
                 report: RecoveryReport {
                     progress: recovery_progress(0, regions_total, false),
@@ -188,11 +188,11 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             (batch, st.report, bufs)
         };
 
-        struct RestoreRecoverBufs<'a, D: BlockDev, M: BlockDev> {
-            core: &'a ArrayCore<D, M>,
+        struct RestoreRecoverBufs<'a, D: BlockDev> {
+            core: &'a ArrayCore<D>,
             bufs: Option<RecoverBufs>,
         }
-        impl<D: BlockDev, M: BlockDev> Drop for RestoreRecoverBufs<'_, D, M> {
+        impl<D: BlockDev> Drop for RestoreRecoverBufs<'_, D> {
             fn drop(&mut self) {
                 if let Some(bufs) = self.bufs.take()
                     && let Ok(mut slot) = self.core.recover_state.try_borrow_mut()
@@ -252,13 +252,21 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                     }
                     gstart += span as u64;
                 }
-                if !region_unrecoverable {
-                    self.parity_unsettled.borrow_mut().remove(&region);
+                if region_unrecoverable {
+                    // Pin unrecoverable region as unsettled so neither recovery
+                    // settlement, clear_idle, nor a subsequent settle() clears
+                    // its dirty bit or records clean_shutdown = 1.
+                    self.dirty.borrow_mut().pin_unsettled(region);
+                } else {
+                    self.dirty.borrow_mut().clear_unsettled(region);
                 }
                 report.progress.cursor += 1;
                 // Persist progress after every region so an error retry (or a
                 // status snapshot) sees the true cursor.
                 if let Some(st) = self.recover_state.borrow_mut().as_mut() {
+                    if !region_unrecoverable {
+                        st.recovered_clean.set(region);
+                    }
                     st.next_region = region + 1;
                     st.report = report;
                 }
@@ -269,15 +277,21 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
             return Ok(report);
         }
 
-        // Every region recomputed. Settlement ordering: flush parity FIRST,
-        // then each surviving log clears its own bits (`settle_parity_logs`).
-        // Data disks are deliberately NOT flushed here: recovery never
-        // writes them and their durable contents are the ground truth it
-        // just read. The parity flush uses the degrade-and-continue policy
-        // (a fatal flush fails that member; its log is then skipped).
-        self.for_each_writable_parity(async |_, p| p.flush().await)
+        // Every region processed. Settlement ordering: flush parity FIRST to
+        // mint a `ParityFlushedProof`, then clear ONLY regions in the positive
+        // `recovered_clean` allowlist (`settle_recovered_parity_logs`). Data
+        // disks are deliberately NOT flushed here: recovery never writes them
+        // and their durable contents are the ground truth it just read.
+        let proof = self.flush_writable_parity().await?;
+        let recovered_clean = {
+            let slot = self.recover_state.borrow();
+            slot.as_ref()
+                .expect("recover state present until settled")
+                .recovered_clean
+                .clone()
+        };
+        self.settle_recovered_parity_logs(proof, &recovered_clean)
             .await?;
-        self.settle_parity_logs().await?;
         *self.recover_state.borrow_mut() = None;
         self.release_failed_devices();
 
@@ -294,13 +308,14 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
 
     /// Fill `shards` with the data codeword at granule `granule` (byte start
     /// `gstart`) for recovery. The healthy path reads every data disk directly;
-    /// when a data member is `Absent` (or is `Failed` and returns a fatal read
-    /// error) its shard is reconstructed from the surviving members + parity,
-    /// so parity can still be recomputed without it. Present-but-`Failed` disks
-    /// whose bytes ARE still readable are read directly first so torn-region
-    /// truth is preserved. Returns `Ok(false)` when more members are missing
-    /// than parity can absorb — the codeword is unrecoverable and the caller
-    /// leaves that granule's parity untouched.
+    /// when a data member is `Absent`, `Rebuilding` (unfilled spare — never
+    /// ground truth), or `Failed` and returns a fatal read error, its shard is
+    /// reconstructed from the surviving members + parity, so parity can still
+    /// be recomputed without it. Present-but-`Failed` disks whose bytes ARE
+    /// still readable are read directly first so torn-region truth is
+    /// preserved. Returns `Ok(false)` when more members are missing than parity
+    /// can absorb — the codeword is unrecoverable and the caller leaves that
+    /// granule's parity untouched and pins the region unsettled.
     async fn recover_gather_codeword(
         &self,
         granule: u64,
@@ -322,24 +337,33 @@ impl<D: BlockDev, M: BlockDev> ArrayCore<D, M> {
                 shards[i].zero();
                 continue;
             }
-            if d.is_absent() {
-                need_reconstruct[i] = true;
-                any_reconstruct = true;
-            } else if !d.healthy() {
-                // Present but Failed (e.g. degraded start with a flaky drive):
-                // read its frozen bytes when readable, fall back to
-                // reconstruction on a fatal read error instead of wedging boot.
-                match d.read_zero_extended(gstart, &mut shards[i]).await {
-                    Ok(()) => {}
-                    Err(e) if e.is_fatal() => {
-                        need_reconstruct[i] = true;
-                        any_reconstruct = true;
-                    }
-                    Err(e) => return Err(e.into()),
+            match d.health() {
+                DiskHealth::Absent | DiskHealth::Rebuilding => {
+                    // Absent disks have no device; Rebuilding data disks hold
+                    // an unfilled (or partially filled) spare that must NEVER
+                    // be read as ground truth. Reconstruct from healthy
+                    // survivors + parity.
+                    need_reconstruct[i] = true;
+                    any_reconstruct = true;
                 }
-            } else {
-                // Unexpected fatal read error on a Healthy disk still aborts.
-                d.read_zero_extended(gstart, &mut shards[i]).await?;
+                DiskHealth::Failed => {
+                    // Present but Failed (e.g. degraded start with a flaky
+                    // drive): read its frozen bytes when readable, fall back to
+                    // reconstruction on a fatal read error instead of wedging
+                    // boot.
+                    match d.read_zero_extended(gstart, &mut shards[i]).await {
+                        Ok(()) => {}
+                        Err(e) if e.is_fatal() => {
+                            need_reconstruct[i] = true;
+                            any_reconstruct = true;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                DiskHealth::Healthy => {
+                    // Unexpected fatal read error on a Healthy disk still aborts.
+                    d.read_zero_extended(gstart, &mut shards[i]).await?;
+                }
             }
         }
 

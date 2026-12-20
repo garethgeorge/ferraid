@@ -12,26 +12,24 @@
 //! waiters, which re-race for their ranges (acceptable herd at array
 //! concurrency levels; FIFO fairness can come later if starvation shows up).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::waiters::WaiterSet;
+use crate::waiters::WaitCell;
 
 pub struct RangeLockTable {
-    inner: RefCell<Inner>,
+    inner: WaitCell<LockedRanges>,
 }
 
-struct Inner {
+struct LockedRanges {
     /// Locked ranges keyed by start; invariant: non-overlapping.
     locked: BTreeMap<u64, u64>, // start -> end (exclusive)
-    waiters: WaiterSet,
 }
 
-impl Inner {
+impl LockedRanges {
     /// Whether `range` overlaps any locked range. Because locked ranges are
     /// non-overlapping, only the one with the greatest start below
     /// `range.end` can overlap.
@@ -46,9 +44,8 @@ impl Inner {
 impl RangeLockTable {
     pub fn new() -> Self {
         Self {
-            inner: RefCell::new(Inner {
+            inner: WaitCell::new(LockedRanges {
                 locked: BTreeMap::new(),
-                waiters: WaiterSet::new(),
             }),
         }
     }
@@ -67,8 +64,9 @@ impl RangeLockTable {
     }
 
     /// Number of currently locked ranges (test/introspection).
+    #[cfg(test)]
     pub fn locked_ranges(&self) -> usize {
-        self.inner.borrow().locked.len()
+        self.inner.with_state(|s| s.locked.len())
     }
 }
 
@@ -89,30 +87,26 @@ impl<'a> Future for LockFuture<'a> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        let mut inner = this.table.inner.borrow_mut();
-
-        if inner.is_free(&this.range) {
-            inner.waiters.unpark(&mut this.waiter_id);
-            inner.locked.insert(this.range.start, this.range.end);
-            Poll::Ready(RangeGuard {
-                table: this.table,
-                range: this.range.clone(),
+        this.table
+            .inner
+            .poll_acquire(&mut this.waiter_id, cx, |state| {
+                if state.is_free(&this.range) {
+                    state.locked.insert(this.range.start, this.range.end);
+                    Some(RangeGuard {
+                        table: this.table,
+                        range: this.range.clone(),
+                    })
+                } else {
+                    None
+                }
             })
-        } else {
-            inner.waiters.park(&mut this.waiter_id, cx.waker());
-            Poll::Pending
-        }
     }
 }
 
 impl Drop for LockFuture<'_> {
     fn drop(&mut self) {
         // Cancel-safety: deregister if we parked but never acquired.
-        self.table
-            .inner
-            .borrow_mut()
-            .waiters
-            .unpark(&mut self.waiter_id);
+        self.table.inner.unpark(&mut self.waiter_id);
     }
 }
 
@@ -123,36 +117,26 @@ pub struct RangeGuard<'a> {
     range: Range<u64>,
 }
 
-impl RangeGuard<'_> {
-    pub fn range(&self) -> &Range<u64> {
-        &self.range
-    }
-}
-
 impl Drop for RangeGuard<'_> {
     fn drop(&mut self) {
-        let mut inner = self.table.inner.borrow_mut();
-        let removed = inner.locked.remove(&self.range.start);
-        debug_assert_eq!(removed, Some(self.range.end));
-        inner.waiters.wake_all();
+        let range = &self.range;
+        self.table.inner.mutate_and_wake_all(|state| {
+            let removed = state.locked.remove(&range.start);
+            debug_assert_eq!(removed, Some(range.end));
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::{RawWaker, RawWakerVTable, Waker};
-
-    fn noop_waker() -> Waker {
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(|_| RAW, |_| {}, |_| {}, |_| {});
-        const RAW: RawWaker = RawWaker::new(std::ptr::null(), &VTABLE);
-        // Safety: all vtable fns are no-ops on a null pointer.
-        unsafe { Waker::from_raw(RAW) }
-    }
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
 
     fn poll_once<'a>(fut: &mut Pin<Box<LockFuture<'a>>>) -> Poll<RangeGuard<'a>> {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
         fut.as_mut().poll(&mut cx)
     }
 
@@ -223,9 +207,9 @@ mod tests {
 
         let mut b = Box::pin(table.lock(0..4));
         assert!(poll_once(&mut b).is_pending());
-        assert_eq!(table.inner.borrow().waiters.len(), 1);
+        assert_eq!(table.inner.waiter_count(), 1);
         drop(b);
-        assert_eq!(table.inner.borrow().waiters.len(), 0);
+        assert_eq!(table.inner.waiter_count(), 0);
 
         drop(ga);
         assert_eq!(table.locked_ranges(), 0);
@@ -237,5 +221,92 @@ mod tests {
         let table = RangeLockTable::new();
         // `lock` panics on the empty range before any future exists.
         drop(table.lock(3..3));
+    }
+
+    #[test]
+    fn reentrant_waker_polls_and_drops_without_refcell_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlotWaker(usize);
+        impl Wake for SlotWaker {
+            fn wake(self: Arc<Self>) {
+                CALLBACKS.with(|cbs| {
+                    let cb = cbs.borrow_mut()[self.0].take();
+                    if let Some(f) = cb {
+                        f();
+                    }
+                });
+            }
+        }
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        type WakeCb = Box<dyn FnOnce()>;
+        thread_local! {
+            static CALLBACKS: RefCell<Vec<Option<WakeCb>>> = const { RefCell::new(Vec::new()) };
+            static HELD_D: RefCell<Option<RangeGuard<'static>>> = const { RefCell::new(None) };
+        }
+
+        let table: &'static RangeLockTable = Box::leak(Box::new(RangeLockTable::new()));
+        let mut a = Box::pin(table.lock(0..4));
+        let ga = match poll_once(&mut a) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("initial lock must acquire"),
+        };
+
+        let mut b = Box::pin(table.lock(0..4));
+        let mut c = Box::pin(table.lock(0..4));
+        let mut d = Box::pin(table.lock(0..4));
+
+        let wb = Waker::from(Arc::new(SlotWaker(0)));
+        let wc = Waker::from(Arc::new(SlotWaker(1)));
+        let wd = Waker::from(Arc::new(SlotWaker(2)));
+        assert!(b.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
+        assert!(c.as_mut().poll(&mut Context::from_waker(&wc)).is_pending());
+        assert!(d.as_mut().poll(&mut Context::from_waker(&wd)).is_pending());
+        assert_eq!(table.inner.waiter_count(), 3);
+
+        let nested_wakes = Arc::new(AtomicUsize::new(0));
+        let nested_wakes_cb = Arc::clone(&nested_wakes);
+        let cb_b: Box<dyn FnOnce()> = Box::new(move || {
+            let gb = match b.as_mut().poll(&mut Context::from_waker(&wb)) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("b must acquire inside inline wake"),
+            };
+            // Park waiter e while gb is held, then drop gb to trigger a nested wake.
+            let mut e = Box::pin(table.lock(0..4));
+            let we = Waker::from(Arc::new(CountingWaker(Arc::clone(&nested_wakes_cb))));
+            assert!(e.as_mut().poll(&mut Context::from_waker(&we)).is_pending());
+            drop(gb);
+            assert_eq!(nested_wakes_cb.load(Ordering::SeqCst), 1);
+        });
+        let cb_c: Box<dyn FnOnce()> = Box::new(move || {
+            // Re-entrant unpark/cancel of parked future inside wake().
+            drop(c);
+        });
+        let cb_d: Box<dyn FnOnce()> = Box::new(move || {
+            let gd = match d.as_mut().poll(&mut Context::from_waker(&wd)) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("d must acquire inside inline wake"),
+            };
+            HELD_D.with(|slot| *slot.borrow_mut() = Some(gd));
+        });
+
+        CALLBACKS.with(|cbs| {
+            *cbs.borrow_mut() = vec![Some(cb_b), Some(cb_c), Some(cb_d)];
+        });
+
+        drop(ga);
+        assert_eq!(nested_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(table.locked_ranges(), 1);
+        assert_eq!(table.inner.waiter_count(), 0);
+
+        HELD_D.with(|slot| drop(slot.borrow_mut().take()));
+        assert_eq!(table.locked_ranges(), 0);
+        assert_eq!(table.inner.waiter_count(), 0);
     }
 }

@@ -76,7 +76,7 @@ impl Progress {
         if self.total == 0 {
             return 100;
         }
-        ((self.cursor * 100) / self.total).min(100) as u8
+        (((self.cursor as u128) * 100) / (self.total as u128)).min(100) as u8
     }
 }
 
@@ -107,11 +107,6 @@ impl<T> BoundedSample<T> {
     }
 }
 
-/// Common projection every per-op report supports: its typed [`Progress`].
-pub trait OpReport {
-    fn progress(&self) -> Progress;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +124,21 @@ mod tests {
         assert_eq!(p(0, 3).pct(), 0);
         assert_eq!(p(1, 3).pct(), 33);
         assert_eq!(p(3, 3).pct(), 100);
+    }
+
+    #[test]
+    fn pct_handles_large_u64_without_overflow() {
+        let p = |cursor, total| Progress {
+            kind: OpKind::Rebuild,
+            unit: OpUnit::Granules,
+            cursor,
+            total,
+            done: false,
+        };
+        assert_eq!(p(u64::MAX / 2, u64::MAX).pct(), 49);
+        assert_eq!(p((u64::MAX / 2) + 1, u64::MAX).pct(), 50);
+        assert_eq!(p(u64::MAX, u64::MAX).pct(), 100);
+        assert_eq!(p(u64::MAX, 1).pct(), 100);
     }
 
     #[test]

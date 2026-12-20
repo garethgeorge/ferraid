@@ -28,30 +28,21 @@
 //! borrow held across a suspension point. Release wakes all waiters, which
 //! re-race for the permit.
 
-use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::waiters::WaiterSet;
+use crate::waiters::WaitCell;
 
 pub struct AsyncMutex {
-    inner: RefCell<Inner>,
-}
-
-struct Inner {
     /// True while the mutex is locked.
-    held: bool,
-    waiters: WaiterSet,
+    inner: WaitCell<bool>,
 }
 
 impl AsyncMutex {
     pub fn new() -> Self {
         Self {
-            inner: RefCell::new(Inner {
-                held: false,
-                waiters: WaiterSet::new(),
-            }),
+            inner: WaitCell::new(false),
         }
     }
 
@@ -67,9 +58,10 @@ impl AsyncMutex {
     /// Release the mutex and wake every waiter (they re-race). Called only by
     /// [`AsyncMutexGuard::drop`].
     fn unlock(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.held = false;
-        inner.waiters.wake_all();
+        self.inner.mutate_and_wake_all(|held| {
+            debug_assert!(*held);
+            *held = false;
+        });
     }
 }
 
@@ -104,48 +96,38 @@ impl<'a> Future for Lock<'a> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<AsyncMutexGuard<'a>> {
         let this = &mut *self;
-        let mut inner = this.mutex.inner.borrow_mut();
-        if !inner.held {
-            inner.held = true;
-            inner.waiters.unpark(&mut this.waiter_id);
-            Poll::Ready(AsyncMutexGuard { mutex: this.mutex })
-        } else {
-            inner.waiters.park(&mut this.waiter_id, cx.waker());
-            Poll::Pending
-        }
+        this.mutex
+            .inner
+            .poll_acquire(&mut this.waiter_id, cx, |held| {
+                if !*held {
+                    *held = true;
+                    Some(AsyncMutexGuard { mutex: this.mutex })
+                } else {
+                    None
+                }
+            })
     }
 }
 
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
-        self.mutex
-            .inner
-            .borrow_mut()
-            .waiters
-            .unpark(&mut self.waiter_id);
+        self.mutex.inner.unpark(&mut self.waiter_id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::rc::Rc;
-    use std::task::{RawWaker, RawWakerVTable, Waker};
-
-    fn noop_waker() -> Waker {
-        fn no_op(_: *const ()) {}
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-    }
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
         let m = AsyncMutex::new();
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
 
         // First lock resolves immediately.
         let mut a = Box::pin(m.lock());
@@ -166,8 +148,8 @@ mod tests {
     #[test]
     fn cancelled_waiter_deregisters_and_leaves_mutex_free() {
         let m = Rc::new(AsyncMutex::new());
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
 
         let mut a = Box::pin(m.lock());
         let guard = match a.as_mut().poll(&mut cx) {
@@ -178,13 +160,98 @@ mod tests {
         // Park a waiter, then cancel it by dropping the future.
         let mut b = Box::pin(m.lock());
         assert!(matches!(b.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(m.inner.borrow().waiters.len(), 1);
+        assert_eq!(m.inner.waiter_count(), 1);
         drop(b);
-        assert_eq!(m.inner.borrow().waiters.len(), 0);
+        assert_eq!(m.inner.waiter_count(), 0);
 
         // The mutex was never leaked to the cancelled waiter.
         drop(guard);
         let mut c = Box::pin(m.lock());
         assert!(matches!(c.as_mut().poll(&mut cx), Poll::Ready(_)));
+    }
+
+    #[test]
+    fn reentrant_waker_polls_and_drops_without_refcell_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlotWaker(usize);
+        impl Wake for SlotWaker {
+            fn wake(self: Arc<Self>) {
+                CALLBACKS.with(|cbs| {
+                    let cb = cbs.borrow_mut()[self.0].take();
+                    if let Some(f) = cb {
+                        f();
+                    }
+                });
+            }
+        }
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        type WakeCb = Box<dyn FnOnce()>;
+        thread_local! {
+            static CALLBACKS: RefCell<Vec<Option<WakeCb>>> = const { RefCell::new(Vec::new()) };
+            static HELD_D: RefCell<Option<AsyncMutexGuard<'static>>> = const { RefCell::new(None) };
+        }
+
+        let m: &'static AsyncMutex = Box::leak(Box::new(AsyncMutex::new()));
+        let mut a = Box::pin(m.lock());
+        let ga = match a.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("initial lock must acquire"),
+        };
+
+        let mut b = Box::pin(m.lock());
+        let mut c = Box::pin(m.lock());
+        let mut d = Box::pin(m.lock());
+
+        let wb = Waker::from(Arc::new(SlotWaker(0)));
+        let wc = Waker::from(Arc::new(SlotWaker(1)));
+        let wd = Waker::from(Arc::new(SlotWaker(2)));
+        assert!(b.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
+        assert!(c.as_mut().poll(&mut Context::from_waker(&wc)).is_pending());
+        assert!(d.as_mut().poll(&mut Context::from_waker(&wd)).is_pending());
+        assert_eq!(m.inner.waiter_count(), 3);
+
+        let nested_wakes = Arc::new(AtomicUsize::new(0));
+        let nested_wakes_cb = Arc::clone(&nested_wakes);
+        let cb_b: Box<dyn FnOnce()> = Box::new(move || {
+            let gb = match b.as_mut().poll(&mut Context::from_waker(&wb)) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("b must acquire inside inline wake"),
+            };
+            let mut e = Box::pin(m.lock());
+            let we = Waker::from(Arc::new(CountingWaker(Arc::clone(&nested_wakes_cb))));
+            assert!(e.as_mut().poll(&mut Context::from_waker(&we)).is_pending());
+            drop(gb);
+            assert_eq!(nested_wakes_cb.load(Ordering::SeqCst), 1);
+        });
+        let cb_c: Box<dyn FnOnce()> = Box::new(move || {
+            drop(c);
+        });
+        let cb_d: Box<dyn FnOnce()> = Box::new(move || {
+            let gd = match d.as_mut().poll(&mut Context::from_waker(&wd)) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("d must acquire inside inline wake"),
+            };
+            HELD_D.with(|slot| *slot.borrow_mut() = Some(gd));
+        });
+
+        CALLBACKS.with(|cbs| {
+            *cbs.borrow_mut() = vec![Some(cb_b), Some(cb_c), Some(cb_d)];
+        });
+
+        drop(ga);
+        assert_eq!(nested_wakes.load(Ordering::SeqCst), 1);
+        assert!(m.inner.with_state(|held| *held));
+        assert_eq!(m.inner.waiter_count(), 0);
+
+        HELD_D.with(|slot| drop(slot.borrow_mut().take()));
+        assert!(!m.inner.with_state(|held| *held));
+        assert_eq!(m.inner.waiter_count(), 0);
     }
 }

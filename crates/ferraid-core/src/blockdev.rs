@@ -1,8 +1,8 @@
 //! The core block-device abstraction all ferraid logic is written against.
 //!
-//! Implementations: io_uring-backed real devices in `ferraidd` (Linux) and
-//! deterministic in-memory `SimDev` in `ferraid-sim` (any host). Core code is
-//! generic over `BlockDev` — no trait objects.
+//! Implementations: io_uring-backed real devices in `ferraid-datapath` (Linux)
+//! and deterministic in-memory `SimDev` in `ferraid-sim` (any host). Core code
+//! is generic over `BlockDev` — no trait objects.
 
 use std::alloc::{self, Layout};
 use std::cell::RefCell;
@@ -183,20 +183,33 @@ impl fmt::Debug for AlignedBuf {
 
 /// Free-list of uniform-capacity [`AlignedBuf`]s for a single thread's IO
 /// path. Not thread-safe by design — each IO thread owns its own pool.
-pub struct BufPool {
+/// Excess buffers returned during a burst beyond `max_held` are dropped so
+/// retained memory stays bounded.
+pub(crate) struct BufPool {
     buf_size: usize,
+    max_held: usize,
     free: Vec<AlignedBuf>,
 }
 
 impl BufPool {
-    pub fn new(buf_size: usize, prealloc: usize) -> Self {
+    const DEFAULT_MAX_HELD: usize = 64;
+
+    pub(crate) fn new(buf_size: usize, prealloc: usize) -> Self {
+        Self::with_max_held(buf_size, prealloc, prealloc.max(Self::DEFAULT_MAX_HELD))
+    }
+
+    pub(crate) fn with_max_held(buf_size: usize, prealloc: usize, max_held: usize) -> Self {
         let free = (0..prealloc).map(|_| AlignedBuf::new(buf_size)).collect();
-        Self { buf_size, free }
+        Self {
+            buf_size,
+            max_held,
+            free,
+        }
     }
 
     /// Take a buffer (len reset to the pool's buffer size, contents undefined
     /// but initialized).
-    pub fn get(&mut self) -> AlignedBuf {
+    pub(crate) fn get(&mut self) -> AlignedBuf {
         match self.free.pop() {
             Some(mut buf) => {
                 buf.set_len(self.buf_size);
@@ -206,19 +219,22 @@ impl BufPool {
         }
     }
 
-    pub fn put(&mut self, buf: AlignedBuf) {
+    pub(crate) fn put(&mut self, buf: AlignedBuf) {
         debug_assert_eq!(buf.capacity() % self.buf_size.max(1), 0);
-        self.free.push(buf);
+        if self.free.len() < self.max_held {
+            self.free.push(buf);
+        }
     }
 }
 
 /// Free-list of VARIABLE-length [`AlignedBuf`]s for a single thread's IO
 /// path (the coordinator in production, the SimExecutor in tests). Unlike
 /// [`BufPool`] (uniform pages), scratch requests vary with guest IO size:
-/// `get(len)` reuses any pooled buffer whose capacity fits (its visible
-/// length reset to `len`), else allocates fresh. `put` returns a buffer,
+/// internal `get(len)` reuses any pooled buffer whose capacity fits (its visible
+/// length reset to `len`), else allocates fresh, and `put` returns a buffer,
 /// dropping it when the pool is full so worst-case held memory stays
-/// bounded at `max_held` buffers of the largest sizes seen.
+/// bounded at `max_held` buffers of the largest sizes seen. All callers check
+/// out buffers via [`ScratchPool::take_pooled`].
 ///
 /// Contents of a reused buffer are UNDEFINED (not re-zeroed): every consumer
 /// must fully overwrite it — a full `read_at`, `read_zero_extended` (which
@@ -241,7 +257,7 @@ impl ScratchPool {
     /// Take a buffer with `len() == len` (contents undefined). Reuses the
     /// first pooled buffer whose capacity fits; the pool stays small
     /// (`max_held`), so the linear scan is cheap.
-    pub fn get(&mut self, len: usize) -> AlignedBuf {
+    fn get(&mut self, len: usize) -> AlignedBuf {
         if let Some(pos) = self.free.iter().position(|b| b.capacity() >= len) {
             let mut buf = self.free.swap_remove(pos);
             buf.set_len(len);
@@ -251,7 +267,7 @@ impl ScratchPool {
     }
 
     /// Return a buffer to the pool (dropped if the pool is full).
-    pub fn put(&mut self, buf: AlignedBuf) {
+    fn put(&mut self, buf: AlignedBuf) {
         if self.free.len() < self.max_held {
             self.free.push(buf);
         }
@@ -377,6 +393,25 @@ mod tests {
         pool.put(b);
         pool.put(c);
         assert_eq!(pool.get().len(), 4096);
+    }
+
+    #[test]
+    fn buf_pool_put_respects_max_held_cap() {
+        let mut pool = BufPool::with_max_held(4096, 0, 3);
+        let burst: Vec<_> = (0..10).map(|_| pool.get()).collect();
+        for buf in burst {
+            pool.put(buf);
+        }
+        assert_eq!(pool.free.len(), 3);
+
+        let mut default_pool = BufPool::new(4096, 0);
+        let default_burst: Vec<_> = (0..BufPool::DEFAULT_MAX_HELD + 16)
+            .map(|_| default_pool.get())
+            .collect();
+        for buf in default_burst {
+            default_pool.put(buf);
+        }
+        assert_eq!(default_pool.free.len(), BufPool::DEFAULT_MAX_HELD);
     }
 
     #[test]
