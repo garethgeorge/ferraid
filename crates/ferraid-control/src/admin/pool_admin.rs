@@ -2829,4 +2829,80 @@ mod tests {
             "new disk must remain byte-for-byte untouched"
         );
     }
+
+    #[test]
+    fn p2_d9_wipe_verifies_confirm_before_locking_and_p2_d10_import_rolls_back_on_error() {
+        let dir = tempdir();
+        let pools_src = dir.path().join("pools_src");
+        let pools_ok = dir.path().join("pools_ok");
+        let pools_bad = dir.path().join("pools_bad");
+        let run_dir = dir.path().join("run");
+        std::fs::write(&pools_bad, b"not-a-dir").unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
+        let created = format_pool_with_options(
+            "lockord",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![pools_src.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // P2-D9: with BOTH device flock and pool.lock held, wrong `confirm_pool` must still
+        // fail on the ownership mismatch (lockless probe + confirm runs before any lock!).
+        let _dev_lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
+        let lock_path =
+            ferraid_datapath::disk::pool_lock::pool_lock_path(&run_dir, created.array_guid);
+        let _pool_lock =
+            ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path).unwrap();
+        let err_wrong = wipe_devices_for_pool(
+            std::slice::from_ref(&d0),
+            "wrongpool",
+            std::slice::from_ref(&pools_src),
+            Some(&run_dir),
+        )
+        .expect_err("wrong confirm_pool must fail before locking");
+        assert!(
+            format!("{err_wrong:#}").contains("not 'wrongpool'"),
+            "got: {err_wrong:#}"
+        );
+        drop(_pool_lock);
+        drop(_dev_lock);
+
+        // P2-D10: if creating the second host `config.img` fails during `import_pool`, the
+        // first newly created `config.img` and its pool subdir are rolled back so the pool
+        // does not appear `Local` on retry.
+        let err_imp = import_pool(
+            "lockord",
+            &[d0.clone(), p0.clone()],
+            None,
+            false,
+            &[pools_ok.clone(), pools_bad],
+            Some(&run_dir),
+        )
+        .expect_err("import with unwritable second host dir must fail");
+        let _ = err_imp;
+        let rolled_back_dir = pools_ok.join(created.array_guid.to_hex());
+        assert!(
+            !rolled_back_dir.join(CONFIG_IMG_FILENAME).exists(),
+            "newly created config.img must be rolled back on error"
+        );
+        assert!(
+            !rolled_back_dir.exists(),
+            "newly created pool dir must be rolled back on error"
+        );
+        assert_eq!(
+            classify_pool_locality(created.array_guid, &[pools_ok]),
+            PoolLocality::Foreign
+        );
+    }
 }
