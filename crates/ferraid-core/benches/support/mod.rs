@@ -148,12 +148,13 @@ pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<Arra
     let parity_devs: Vec<MemDev> = parity.into_iter().map(MemDev::from_vec).collect();
 
     let region_count = cover / REGION;
-    let params = IntentParams::new([0u8; 16], REGION, region_count);
+    let params = IntentParams::new([0xA1; 16], [0xB1; 16], REGION, region_count);
     let intent_len = params.device_len_required();
     let intents: Vec<IntentLog<MemDev>> = (0..num_parity)
-        .map(|_| {
+        .map(|j| {
+            let p = IntentParams::new([0xA1; 16], [0xB1 + j as u8; 16], REGION, region_count);
             let dev = MemDev::new(intent_len as usize);
-            block_on(IntentLog::create(dev, params.clone())).unwrap()
+            block_on(IntentLog::create(dev, p)).unwrap()
         })
         .collect();
 
@@ -166,7 +167,7 @@ pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<Arra
 pub fn fresh_intent(disk_len: u64) -> IntentLog<MemDev> {
     let cover = align_up(disk_len, GRANULE);
     let region_count = cover / REGION;
-    let params = IntentParams::new([0u8; 16], REGION, region_count);
+    let params = IntentParams::new([0xA1; 16], [0xC1; 16], REGION, region_count);
     let dev = MemDev::new(params.device_len_required() as usize);
     let log = block_on(IntentLog::create(dev, params)).unwrap();
     // Mark every region dirty (a replaced parity disk is recovery-suspect

@@ -546,7 +546,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
         let log = {
             let id = intent_dev.clone();
             drive(&mut ex, async move {
-                IntentLog::create(id, IntentParams::new(UUID, REGION, rc)).await
+                IntentLog::create(id, IntentParams::new(UUID, [0xB0; 16], REGION, rc)).await
             })
             .unwrap()
         };
@@ -591,7 +591,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
     let log = {
         let id = intent_dev.clone();
         drive(&mut ex, async move {
-            IntentLog::create(id, IntentParams::new(UUID, REGION, rc)).await
+            IntentLog::create(id, IntentParams::new(UUID, [0xB0; 16], REGION, rc)).await
         })
         .unwrap()
     };
@@ -642,7 +642,8 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
                     substream(seed, &format!("vp-i{j}")),
                 );
                 drive(&mut ex, async move {
-                    IntentLog::create(id, IntentParams::new(UUID, R64, rc)).await
+                    IntentLog::create(id, IntentParams::new(UUID, [0xB0 + j as u8; 16], R64, rc))
+                        .await
                 })
                 .unwrap()
             })

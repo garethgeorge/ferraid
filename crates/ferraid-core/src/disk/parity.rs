@@ -462,7 +462,7 @@ mod tests {
     fn make_external_parity(
         policy: ExternalIntentErrorPolicy,
     ) -> (ParityDiskManager<MemDev>, MemDev) {
-        let params = IntentParams::new([0x42; 16], 16 * 1024, 64);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 16 * 1024, 64);
         let intent_dev = MemDev::new(params.device_len_required() as usize);
         let log = block_on(IntentLog::create(intent_dev.clone(), params)).unwrap();
         let parity_dev = MemDev::new(64 * 1024);

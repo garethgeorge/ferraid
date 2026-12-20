@@ -299,7 +299,13 @@ fn mark_all_parity_dirty(
         if m.state != MemberState::Ok || Some(m.part_uuid) == exclude {
             continue;
         }
-        let iparams = intent_params_with_epoch(uuid, region_size, parity_cover, m.parity_epoch);
+        let iparams = intent_params_with_epoch(
+            uuid,
+            m.part_uuid.0,
+            region_size,
+            parity_cover,
+            m.parity_epoch,
+        );
         if !m.intent_part_uuid.is_zero() {
             let Some(d) = lp.disks.get(&m.part_uuid) else {
                 bail!(
@@ -940,6 +946,7 @@ pub fn import_pool(
             if !ipath.exists() {
                 let iparams = intent_params_with_epoch(
                     *final_meta.array_guid.as_bytes(),
+                    m.part_uuid.0,
                     final_meta.region_size,
                     parity_cover,
                     m.parity_epoch,

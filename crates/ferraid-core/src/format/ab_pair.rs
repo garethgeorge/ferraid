@@ -3,9 +3,11 @@
 //! Used by both write-intent logs (header pair + bitmap pairs) and config
 //! mirrors so every persistent A/B slot pair shares one read/pick/flip/commit
 //! state machine:
-//! - On open, both slots are read and verified via [`SealedPage::open`] and a
-//!   caller-supplied validation predicate returning the slot's epoch; the higher
-//!   epoch wins (ties break to slot 0).
+//! - On open, [`AbPair::open_parsed`] reads both slots, verifies each slot's
+//!   checksum AND runs [`EpochSealedRecord::parse_wire`] BEFORE comparing
+//!   epochs; the higher valid epoch wins (ties break to slot 0). A validly
+//!   sealed higher-epoch slot with invalid payload/geometry/reserved bytes
+//!   fails `parse_wire` and falls back to the intact older slot.
 //! - On mutation, [`AbPair::next_write_slot`] selects the *inactive* slot
 //!   (`1 - live_slot`) and `epoch + 1` **without** mutating `self`.
 //! - [`AbPair::commit_flip`] updates `live_slot` and `epoch` **only after**
@@ -15,7 +17,7 @@
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::format::sealed::{PAGE_SIZE, SealedPage};
+use crate::format::sealed::{EpochSealedRecord, PAGE_SIZE, SealedPage};
 
 /// Tracks an A/B pair of 4 KiB pages on a [`BlockDev`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,33 +82,59 @@ impl AbPair {
         Ok([slot_a, slot_b])
     }
 
-    /// Read both slots, apply `validate_and_epoch`, and return the winning
-    /// `(AbPair, T)` with the highest valid epoch (ties resolve to slot 0), or
-    /// `Ok(None)` if neither slot validates.
-    pub async fn open<
-        T: FromBytes + Immutable + KnownLayout + Copy,
-        D: BlockDev,
-        F: Fn(&T) -> Option<u64>,
-    >(
+    /// Read both slots (`page_a` and `page_b`), verify each slot's XXH3-128
+    /// trailer and parse it strictly via [`EpochSealedRecord::parse_wire`]
+    /// under `ctx` BEFORE comparing epochs, and return the highest-epoch valid
+    /// `(AbPair, R)` (ties resolve to slot 0), or `Ok(None)` if neither slot
+    /// validates.
+    ///
+    /// Never returns raw unvalidated wire bytes: a validly-sealed higher-epoch
+    /// slot with malformed payload, non-zero reserved bytes, or out-of-bounds
+    /// geometry is rejected during `parse_wire`, falling back to the intact
+    /// lower-epoch slot.
+    pub async fn open_parsed<R, D>(
         dev: &D,
         page_a: u64,
         page_b: u64,
-        validate_and_epoch: F,
-    ) -> DevResult<Option<(Self, T)>> {
-        let [slot_a, slot_b] = Self::read_slots::<T, D>(dev, page_a, page_b).await?;
-        let ea = slot_a.as_ref().and_then(&validate_and_epoch);
-        let eb = slot_b.as_ref().and_then(&validate_and_epoch);
+        ctx: R::Context<'_>,
+    ) -> DevResult<Option<(Self, R)>>
+    where
+        R: EpochSealedRecord,
+        for<'a> R::Context<'a>: Copy,
+        D: BlockDev,
+    {
+        let mut buf = AlignedBuf::new(PAGE_SIZE);
 
-        let winner = match (ea, eb) {
+        let off_a = page_a
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(DevError::InvalidRange)?;
+        dev.read_at(off_a, &mut buf).await?;
+        let parsed_a = R::decode_page(buf.as_slice(), ctx).filter(|r| r.epoch() > 0);
+
+        let off_b = page_b
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(DevError::InvalidRange)?;
+        dev.read_at(off_b, &mut buf).await?;
+        let parsed_b = R::decode_page(buf.as_slice(), ctx).filter(|r| r.epoch() > 0);
+
+        let winner = match (parsed_a, parsed_b) {
             (Some(a), Some(b)) => {
-                if b > a {
-                    Some((1u8, b, slot_b.unwrap()))
+                let ea = a.epoch();
+                let eb = b.epoch();
+                if eb > ea {
+                    Some((1u8, eb, b))
                 } else {
-                    Some((0u8, a, slot_a.unwrap()))
+                    Some((0u8, ea, a))
                 }
             }
-            (Some(a), None) => Some((0u8, a, slot_a.unwrap())),
-            (None, Some(b)) => Some((1u8, b, slot_b.unwrap())),
+            (Some(a), None) => {
+                let ea = a.epoch();
+                Some((0u8, ea, a))
+            }
+            (None, Some(b)) => {
+                let eb = b.epoch();
+                Some((1u8, eb, b))
+            }
             (None, None) => None,
         };
 
@@ -177,7 +205,10 @@ mod tests {
     use zerocopy::little_endian::{U32, U64};
 
     use super::*;
-    use crate::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PageRole, SEALED_BODY_LEN};
+    use crate::format::sealed::{
+        FORMAT_MAGIC, FORMAT_VERSION, PageRole, SEALED_BODY_LEN, SealedRecord, check_common_header,
+        is_all_zero,
+    };
     use crate::test_support::{MemDev, block_on};
 
     #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +225,39 @@ mod tests {
 
     const _: () = assert!(size_of::<TestPage>() == SEALED_BODY_LEN);
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ParsedTestPage {
+        epoch: u64,
+        value: u64,
+    }
+
+    impl SealedRecord for ParsedTestPage {
+        type Wire = TestPage;
+        type Context<'a> = u64; // max allowed value
+        const ROLE: PageRole = PageRole::Config;
+
+        fn parse_wire(p: &TestPage, max_value: u64) -> Option<Self> {
+            let epoch = u64::from(p.epoch);
+            let value = u64::from(p.value);
+            if check_common_header(p.magic, u32::from(p.version), p.role, Self::ROLE)
+                && is_all_zero(&p.pad)
+                && is_all_zero(&p.tail)
+                && epoch > 0
+                && value <= max_value
+            {
+                Some(Self { epoch, value })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl EpochSealedRecord for ParsedTestPage {
+        fn epoch(&self) -> u64 {
+            self.epoch
+        }
+    }
+
     fn make_test_page(epoch: u64, value: u64) -> TestPage {
         TestPage {
             magic: FORMAT_MAGIC,
@@ -203,19 +267,6 @@ mod tests {
             epoch: U64::new(epoch),
             value: U64::new(value),
             tail: [0u8; SEALED_BODY_LEN - 32],
-        }
-    }
-
-    fn validate_test_page(p: &TestPage) -> Option<u64> {
-        let ep = u64::from(p.epoch);
-        if p.magic == FORMAT_MAGIC
-            && u32::from(p.version) == FORMAT_VERSION
-            && p.role == PageRole::Config as u8
-            && ep > 0
-        {
-            Some(ep)
-        } else {
-            None
         }
     }
 
@@ -242,12 +293,17 @@ mod tests {
         assert_eq!(pair.page_no(0), 2);
         assert_eq!(pair.page_no(1), 3);
 
-        let (opened_pair, page) = block_on(AbPair::open(&dev, 2, 3, validate_test_page))
-            .unwrap()
-            .expect("valid A/B pair");
+        let (opened_pair, page) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(
+            &dev,
+            2,
+            3,
+            u64::MAX,
+        ))
+        .unwrap()
+        .expect("valid A/B pair");
         assert_eq!(opened_pair, pair);
-        assert_eq!(u64::from(page.epoch), 2);
-        assert_eq!(u64::from(page.value), 20);
+        assert_eq!(page.epoch, 2);
+        assert_eq!(page.value, 20);
     }
 
     #[test]
@@ -278,11 +334,16 @@ mod tests {
         assert_eq!(pair.epoch(), 3);
         assert_eq!(pair.next_write_slot(), Some((1, 1, 4)));
 
-        let (opened_pair, opened_page) = block_on(AbPair::open(&dev, 0, 1, validate_test_page))
-            .unwrap()
-            .unwrap();
+        let (opened_pair, opened_page) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(
+            &dev,
+            0,
+            1,
+            u64::MAX,
+        ))
+        .unwrap()
+        .unwrap();
         assert_eq!(opened_pair, pair);
-        assert_eq!(u64::from(opened_page.value), 333);
+        assert_eq!(opened_page.value, 333);
 
         // Overflow at u64::MAX returns None without mutating.
         let max_pair = AbPair::new(0, 1, 0, u64::MAX);
@@ -290,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn one_slot_corruption_and_predicate_rejection_fall_back() {
+    fn one_slot_corruption_and_parse_wire_rejection_fall_back() {
         let dev = MemDev::with_pages(2);
         let mut pair = block_on(AbPair::init_both(&dev, 0, 1, |ep| {
             make_test_page(ep, ep * 100)
@@ -307,34 +368,50 @@ mod tests {
 
         // Flip a bit in slot 0 (page 0).
         dev.data.borrow_mut()[42] ^= 0x01;
-        let (opened, val) = block_on(AbPair::open(&dev, 0, 1, validate_test_page))
+        let (opened, val) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(&dev, 0, 1, 1000))
             .unwrap()
             .expect("falls back to slot 1");
         assert_eq!(opened.live_slot(), 1);
         assert_eq!(opened.epoch(), 2);
-        assert_eq!(u64::from(val.value), 200);
+        assert_eq!(val.value, 200);
 
-        // Write a valid-checksum page with wrong role into slot 1 -> must fail predicate and fall
-        // back to nothing (since slot 0 is corrupt and slot 1 fails predicate).
+        // Write a valid-checksum page with wrong role into slot 1 -> must fail parse_wire and fall
+        // back to nothing (since slot 0 is corrupt and slot 1 fails parse_wire).
         let mut bad_role = make_test_page(99, 999);
         bad_role.role = PageRole::IntentBitmap as u8;
         SealedPage::seal_into(&bad_role, &mut buf);
         block_on(dev.write_at(PAGE_SIZE as u64, &buf)).unwrap();
         assert!(
-            block_on(AbPair::open(&dev, 0, 1, validate_test_page))
+            block_on(AbPair::open_parsed::<ParsedTestPage, _>(&dev, 0, 1, 1000))
                 .unwrap()
                 .is_none()
         );
 
-        // Restore slot 0 with valid epoch 5, while slot 1 still has wrong role -> picks slot 0.
+        // Restore slot 0 with valid epoch 5, while slot 1 has higher epoch 99
+        // with non-zero reserved pad or out-of-bounds value -> MUST fall back to slot 0!
         SealedPage::seal_into(&make_test_page(5, 500), &mut buf);
         block_on(dev.write_at(0, &buf)).unwrap();
-        let (opened2, val2) = block_on(AbPair::open(&dev, 0, 1, validate_test_page))
+
+        let mut bad_pad = make_test_page(99, 500);
+        bad_pad.pad[2] = 0xAA;
+        SealedPage::seal_into(&bad_pad, &mut buf);
+        block_on(dev.write_at(PAGE_SIZE as u64, &buf)).unwrap();
+        let (opened2, val2) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(&dev, 0, 1, 1000))
             .unwrap()
-            .expect("picks valid slot 0");
+            .expect("picks intact slot 0 over higher-epoch non-zero-reserved slot 1");
         assert_eq!(opened2.live_slot(), 0);
         assert_eq!(opened2.epoch(), 5);
-        assert_eq!(u64::from(val2.value), 500);
+        assert_eq!(val2.value, 500);
+
+        // Higher-epoch slot 1 exceeding context bound (value > max_value) -> falls back to slot 0.
+        SealedPage::seal_into(&make_test_page(100, 1001), &mut buf);
+        block_on(dev.write_at(PAGE_SIZE as u64, &buf)).unwrap();
+        let (opened3, val3) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(&dev, 0, 1, 1000))
+            .unwrap()
+            .expect("picks intact slot 0 over higher-epoch out-of-bounds slot 1");
+        assert_eq!(opened3.live_slot(), 0);
+        assert_eq!(opened3.epoch(), 5);
+        assert_eq!(val3.value, 500);
     }
 
     #[test]
@@ -342,9 +419,14 @@ mod tests {
         let dev = MemDev::with_pages(2);
         // Blank device -> None.
         assert!(
-            block_on(AbPair::open(&dev, 0, 1, validate_test_page))
-                .unwrap()
-                .is_none()
+            block_on(AbPair::open_parsed::<ParsedTestPage, _>(
+                &dev,
+                0,
+                1,
+                u64::MAX
+            ))
+            .unwrap()
+            .is_none()
         );
 
         // Write equal epoch 7 into both slots with distinct values.
@@ -354,11 +436,16 @@ mod tests {
         SealedPage::seal_into(&make_test_page(7, 222), &mut buf);
         block_on(dev.write_at(PAGE_SIZE as u64, &buf)).unwrap();
 
-        let (opened, val) = block_on(AbPair::open(&dev, 0, 1, validate_test_page))
-            .unwrap()
-            .unwrap();
+        let (opened, val) = block_on(AbPair::open_parsed::<ParsedTestPage, _>(
+            &dev,
+            0,
+            1,
+            u64::MAX,
+        ))
+        .unwrap()
+        .unwrap();
         assert_eq!(opened.live_slot(), 0);
         assert_eq!(opened.epoch(), 7);
-        assert_eq!(u64::from(val.value), 111);
+        assert_eq!(val.value, 111);
     }
 }

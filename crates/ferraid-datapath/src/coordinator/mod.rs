@@ -120,7 +120,7 @@ pub(crate) struct BootContext {
     pub(crate) boot_id: u64,
     pub(crate) started_at: Instant,
     pub(crate) vdevs: Vec<VdevSpec>,
-    pub(crate) iparams: ferraid_core::intent::IntentParams,
+    pub(crate) region_size: u64,
     pub(crate) parity_cover: u64,
     pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,

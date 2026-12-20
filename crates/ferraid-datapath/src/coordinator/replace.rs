@@ -101,7 +101,6 @@ pub(crate) struct ReplaceJob {
     config_placement: ConfigPlacement,
     array_name: String,
     granule_size: u64,
-    region_size: u64,
     required_len: u64,
     total_granules: u64,
     rebuild_state_file: PathBuf,
@@ -119,7 +118,6 @@ impl ReplaceJob {
             )
         })?;
         let granule_size = state.core.layout().granule_size();
-        let region_size = state.core.layout().region_size();
         let (required_len, total_granules) = match dref {
             DiskRef::Data(i) => {
                 let len = state.boot.vdevs[i as usize].size_bytes;
@@ -153,17 +151,17 @@ impl ReplaceJob {
             config_placement: doc.config_placement,
             array_name: doc.array_name,
             granule_size,
-            region_size,
             required_len,
             total_granules,
             rebuild_state_file,
         })
     }
 
-    fn member_iparams(&self) -> IntentParams {
+    fn member_iparams(&self, parity_part_uuid: Guid) -> IntentParams {
         intent_params_with_epoch(
-            *self.state.boot.iparams.array_uuid(),
-            self.region_size,
+            self.state.boot.array_guid.0,
+            parity_part_uuid.0,
+            self.state.boot.region_size,
             self.state.boot.parity_cover,
             self.old_member.parity_epoch,
         )
@@ -531,7 +529,7 @@ impl ReplaceJob {
         let intent = match self.dref {
             DiskRef::Data(_) => None,
             DiskRef::Parity(_) => {
-                let member_iparams = self.member_iparams();
+                let member_iparams = self.member_iparams(prepared.new_part_uuid);
                 let (log, intent_uuid, intent_loc, intent_path) = self
                     .prepare_parity_intent(&member_iparams, prepared.new_part_uuid)
                     .await?;

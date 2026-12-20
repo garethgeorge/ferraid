@@ -58,6 +58,63 @@ impl PageRole {
     }
 }
 
+/// Returns `true` iff every byte in `bytes` is `0`.
+#[inline]
+pub fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+/// Validate the common `[magic, format_version, role]` prefix shared by every
+/// v2 [`SealedPage`] record.
+#[inline]
+pub fn check_common_header(
+    magic: [u8; 8],
+    format_version: u32,
+    role: u8,
+    expected_role: PageRole,
+) -> bool {
+    magic == FORMAT_MAGIC && format_version == FORMAT_VERSION && role == expected_role as u8
+}
+
+/// Unified decode contract for every typed 4080-byte [`SealedPage`] record.
+///
+/// Every structural invariant (magic, format version, [`PageRole`], zeroed
+/// reserved bytes, non-zero GUIDs, geometry, and backing `dev_len`) MUST be
+/// enforced inside [`Self::parse_wire`] so callers never inspect raw
+/// unvalidated wire bytes — especially before A/B slot epoch selection in
+/// `AbPair::open_parsed`.
+pub trait SealedRecord: Sized {
+    /// Exact 4080-byte `zerocopy` wire representation.
+    type Wire: FromBytes + IntoBytes + Immutable + KnownLayout + Copy;
+    /// Caller-supplied validation context (e.g. `dev_len: u64`, expected
+    /// `array_guid: &[u8; 16]`, or `()`).
+    type Context<'a>;
+
+    /// Expected [`PageRole`] discriminant for this record type.
+    const ROLE: PageRole;
+
+    /// Strictly validate `wire` under `ctx` and construct the parsed domain
+    /// record, returning `None` on any malformed or out-of-bounds field.
+    fn parse_wire(wire: &Self::Wire, ctx: Self::Context<'_>) -> Option<Self>;
+
+    /// Verify the 16-byte XXH3-128 trailer of a 4096-byte page and parse it
+    /// strictly via [`Self::parse_wire`].
+    fn decode_page(buf: &[u8], ctx: Self::Context<'_>) -> Option<Self> {
+        const { assert!(size_of::<Self::Wire>() == SEALED_BODY_LEN) };
+        let wire = SealedPage::open::<Self::Wire>(buf)?;
+        Self::parse_wire(wire, ctx)
+    }
+}
+
+/// Extension of [`SealedRecord`] for records stored in an A/B slot pair
+/// (`AbPair`) that carry a strictly positive monotonic `epoch` (`>= 1`) used to
+/// select the newest valid slot.
+pub trait EpochSealedRecord: SealedRecord {
+    /// Strictly positive monotonic A/B slot epoch (`>= 1`) of this already
+    /// validated record.
+    fn epoch(&self) -> u64;
+}
+
 /// Zero-unsafe codec for 4 KiB `[T (4080 B) | XXH3-128 (16 B)]` pages.
 pub struct SealedPage;
 
@@ -211,5 +268,67 @@ mod tests {
         assert_eq!(PageRole::from_u8(0), None);
         assert_eq!(PageRole::from_u8(5), None);
         assert_eq!(PageRole::from_u8(255), None);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ParsedTestBody {
+        epoch: u64,
+    }
+
+    impl SealedRecord for ParsedTestBody {
+        type Wire = TestBody;
+        type Context<'a> = ();
+        const ROLE: PageRole = PageRole::IntentHeader;
+
+        fn parse_wire(wire: &TestBody, _ctx: ()) -> Option<Self> {
+            if !check_common_header(wire.magic, wire.version.get(), wire.role, Self::ROLE)
+                || !is_all_zero(&wire.pad)
+            {
+                return None;
+            }
+            let epoch = wire.epoch.get();
+            (epoch > 0).then_some(Self { epoch })
+        }
+    }
+
+    impl EpochSealedRecord for ParsedTestBody {
+        fn epoch(&self) -> u64 {
+            self.epoch
+        }
+    }
+
+    #[test]
+    fn is_all_zero_and_sealed_record_reject_malformed_fields() {
+        assert!(is_all_zero(&[]));
+        assert!(is_all_zero(&[0u8; 32]));
+        assert!(!is_all_zero(&[0, 0, 1, 0]));
+
+        let body = sample_body();
+        let sealed = SealedPage::seal_to_bytes(&body);
+        let parsed = ParsedTestBody::decode_page(&sealed, ()).expect("valid record");
+        assert_eq!(parsed.epoch(), 42);
+
+        // Validly-sealed page with non-zero reserved pad must fail parse_wire.
+        let mut bad_pad = body;
+        bad_pad.pad[1] = 1;
+        let bad_sealed = SealedPage::seal_to_bytes(&bad_pad);
+        assert!(SealedPage::open::<TestBody>(&bad_sealed).is_some());
+        assert_eq!(ParsedTestBody::decode_page(&bad_sealed, ()), None);
+
+        // Wrong role must fail parse_wire.
+        let mut bad_role = body;
+        bad_role.role = PageRole::Config as u8;
+        assert_eq!(
+            ParsedTestBody::decode_page(&SealedPage::seal_to_bytes(&bad_role), ()),
+            None
+        );
+
+        // Zero epoch must fail parse_wire.
+        let mut zero_ep = body;
+        zero_ep.epoch = U64::new(0);
+        assert_eq!(
+            ParsedTestBody::decode_page(&SealedPage::seal_to_bytes(&zero_ep), ()),
+            None
+        );
     }
 }

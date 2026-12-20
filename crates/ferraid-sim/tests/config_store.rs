@@ -505,7 +505,11 @@ fn inspect_config_device_roundtrip_and_rejections() {
     let imposter = SimDev::new(DEV_LEN, substream(master, "inspect-imposter"));
     {
         let w = imposter.clone();
-        let hdr = IntentHeaderPage::new(&IntentParams::new(guid(0xAA).0, 16384, 8), 1, true);
+        let hdr = IntentHeaderPage::new(
+            &IntentParams::new(guid(0xAA).0, guid(0xAB).0, 16384, 8),
+            1,
+            true,
+        );
         let bytes = SealedPage::seal_to_bytes(&hdr);
         run_to(&mut ex, async move {
             let mut buf = AlignedBuf::new(PAGE_SIZE);

@@ -969,7 +969,7 @@ mod tests {
             let tmp = temp_disk(len);
             let dev = FileDev::open(tmp.path(), true).unwrap();
             let ag = Guid([0x33; 16]);
-            let params = IntentParams::new(*ag.as_bytes(), 64, 65536);
+            let params = IntentParams::new(*ag.as_bytes(), [0x44; 16], 64, 65536);
             smol::block_on(IntentLog::create(dev, params)).unwrap();
 
             let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();

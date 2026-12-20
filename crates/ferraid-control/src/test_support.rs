@@ -18,7 +18,7 @@ pub(crate) fn tempdir() -> TempDir {
     tempfile::tempdir().unwrap()
 }
 
-/// Short directory under `/tmp` so `<run_dir>/pools/<64-hex-guid>/admin.sock`
+/// Short directory under `/tmp` so `<run_dir>/pools/<32-hex-guid>/admin.sock`
 /// stays strictly under Linux's 108-byte `SUN_LEN` limit.
 pub(crate) fn short_tempdir() -> TempDir {
     tempfile::Builder::new()

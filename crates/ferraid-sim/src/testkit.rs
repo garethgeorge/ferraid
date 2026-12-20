@@ -87,9 +87,17 @@ pub async fn create_intent(
     all_dirty: bool,
 ) -> Result<IntentLog<SimDev>, String> {
     let rc = pcover.div_ceil(region).max(1);
-    let log = IntentLog::create(dev.clone(), IntentParams::new(uuid, region, rc))
-        .await
-        .map_err(|e| format!("intent create: {e}"))?;
+    let mut parity_uuid = uuid;
+    parity_uuid[15] ^= 0x5A;
+    if parity_uuid == [0u8; 16] {
+        parity_uuid[0] = 1;
+    }
+    let log = IntentLog::create(
+        dev.clone(),
+        IntentParams::new(uuid, parity_uuid, region, rc),
+    )
+    .await
+    .map_err(|e| format!("intent create: {e}"))?;
     if all_dirty {
         log.mark_dirty(0..rc)
             .await

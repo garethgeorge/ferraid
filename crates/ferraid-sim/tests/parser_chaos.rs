@@ -218,7 +218,7 @@ fn fuzz_sealed_page_parser() {
         ConfigPage::try_from_meta(&meta, 7, 11, CommitPhase::Committed, Hash128::ZERO).unwrap();
     let valid_cfg_bytes = SealedPage::seal_to_bytes(&cfg_page);
 
-    let hdr_page = IntentHeaderPage::new(&IntentParams::new(guid.0, 4096, 64), 5, true);
+    let hdr_page = IntentHeaderPage::new(&IntentParams::new(guid.0, [0x77; 16], 4096, 64), 5, true);
     let valid_hdr_bytes = SealedPage::seal_to_bytes(&hdr_page);
 
     let bm_page = IntentBitmapPage::new(guid.0, 5, &[0x5A; 16]);
@@ -323,7 +323,7 @@ fn fuzz_sealed_page_parser() {
         if valid_magic {
             page[0..8].copy_from_slice(&FORMAT_MAGIC);
         } else {
-            let mut bad = *b"FERSVP01";
+            let mut bad = *b"BADMAGIC";
             if i % 2 == 0 {
                 rng.fill(&mut bad);
                 if bad == FORMAT_MAGIC {
@@ -561,7 +561,8 @@ fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
             region_count: rc.into(),
             region_size: rs.into(),
             parity_epoch: 0u64.into(),
-            reserved_tail: [0u8; 4016],
+            parity_part_uuid: [0x77; 16],
+            reserved_tail: [0u8; 4000],
         }
     };
 
@@ -607,53 +608,43 @@ fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
             IntentLog::open(d).await
         });
         match res {
-            Err(IntentError::CorruptHeader | IntentError::DeviceTooSmall) => {}
+            Err(IntentError::NoValidHeader) => {}
             Ok(_) => panic!("hostile intent header ({rc}, {rs}) MUST fail open"),
             Err(other) => panic!("hostile intent header ({rc}, {rs}): unexpected err {other:?}"),
         }
     }
 
     // Part B: Valid-checksum malformed header payloads (bad magic, bad version,
-    // wrong role, invalid clean_shutdown, zero epoch, and stamped legacy v1 magic).
+    // wrong role, invalid clean_shutdown, zero epoch).
     for i in 0..240usize {
-        let page = if i % 6 == 5 {
-            let mut p = [0u8; PAGE_SIZE];
-            p[0..8].copy_from_slice(b"FERSVP01");
-            p[8..10].copy_from_slice(&1u16.to_le_bytes());
-            p[12..28].copy_from_slice(&uuid);
-            p[28..36].copy_from_slice(&(100 + i as u64).to_le_bytes());
-            stamp_sealed_trailer(&mut p);
-            p
-        } else {
-            let mut hdr = make_hdr(&uuid, 100 + i as u64, 64, 4096, 1);
-            match i % 6 {
-                0 => {
-                    hdr.magic = *b"FERSVP01";
-                }
-                1 => {
-                    hdr.format_version = match i % 3 {
-                        0 => 0u32.into(),
-                        1 => 1u32.into(),
-                        _ => (FORMAT_VERSION + 1).into(),
-                    };
-                }
-                2 => {
-                    hdr.role = match i % 4 {
-                        0 => PageRole::IntentBitmap as u8,
-                        1 => PageRole::Config as u8,
-                        2 => 0,
-                        _ => 255,
-                    };
-                }
-                3 => {
-                    hdr.clean_shutdown = rng.random_range(2..=255u8);
-                }
-                _ => {
-                    hdr.epoch = 0u64.into();
-                }
+        let mut hdr = make_hdr(&uuid, 100 + i as u64, 64, 4096, 1);
+        match i % 5 {
+            0 => {
+                hdr.magic = *b"BADMAGIC";
             }
-            SealedPage::seal_to_bytes(&hdr)
-        };
+            1 => {
+                hdr.format_version = match i % 3 {
+                    0 => 0u32.into(),
+                    1 => 1u32.into(),
+                    _ => (FORMAT_VERSION + 1).into(),
+                };
+            }
+            2 => {
+                hdr.role = match i % 4 {
+                    0 => PageRole::IntentBitmap as u8,
+                    1 => PageRole::Config as u8,
+                    2 => 0,
+                    _ => 255,
+                };
+            }
+            3 => {
+                hdr.clean_shutdown = rng.random_range(2..=255u8);
+            }
+            _ => {
+                hdr.epoch = 0u64.into();
+            }
+        }
+        let page = SealedPage::seal_to_bytes(&hdr);
         let blank = [0u8; PAGE_SIZE];
         let d = dev.clone();
         let res = drive(&mut ex, async move {
@@ -674,7 +665,7 @@ fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
         let rc: u64 = rng.random_range(1..=2 * REGIONS_PER_PAGE);
         let rs: u64 = 4096;
         let d = dev.clone();
-        let params = IntentParams::new(uuid, rs, rc);
+        let params = IntentParams::new(uuid, [0x77; 16], rs, rc);
         let log = drive(&mut ex, async move { IntentLog::create(d, params).await }).unwrap();
         drop(log);
 

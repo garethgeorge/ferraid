@@ -316,6 +316,8 @@ pub fn fuzz_intent_log_bytes(data: &[u8]) {
     if data.len() >= 16 {
         guid.copy_from_slice(&data[0..16]);
     }
+    let mut parity_uuid = guid;
+    parity_uuid[15] ^= 0x5A;
     let hdr = IntentHeaderPage {
         magic: FORMAT_MAGIC,
         format_version: FORMAT_VERSION.into(),
@@ -327,7 +329,8 @@ pub fn fuzz_intent_log_bytes(data: &[u8]) {
         region_count: le_u64_padded(data, 25, 64).into(),
         region_size: le_u64_padded(data, 33, 4096).into(),
         parity_epoch: le_u64_padded(data, 41, 0).into(),
-        reserved_tail: [0u8; 4016],
+        parity_part_uuid: parity_uuid,
+        reserved_tail: [0u8; 4000],
     };
     let p0 = SealedPage::seal_to_bytes(&hdr);
 
@@ -681,7 +684,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
     .to_vec();
     let rpc_samples = sample_rpc_payloads();
 
-    let valid_intent_params = IntentParams::new(DEFAULT_UUID, 4096, 64);
+    let valid_intent_params = IntentParams::new(DEFAULT_UUID, [0x77; 16], 4096, 64);
     let valid_intent_hdr = IntentHeaderPage::new(&valid_intent_params, 2, true);
     let valid_intent_page = SealedPage::seal_to_bytes(&valid_intent_hdr).to_vec();
 

@@ -159,7 +159,6 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     }
 
     let parity_cover = members[0].usable_bytes;
-    let iparams = intent_params_with_epoch(*array_guid.as_bytes(), region, parity_cover, 0);
     let p_lock = open_exclusive_backing(&p0, AccessMode::ReadWrite).unwrap();
     let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let p_plan = plan_gpt_member(
@@ -174,6 +173,8 @@ fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) 
     .unwrap();
     let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
     let p0_guid = p_fmt.part_uuid;
+    let iparams =
+        intent_params_with_epoch(*array_guid.as_bytes(), p0_guid.0, region, parity_cover, 0);
     format_host_intent_file(
         &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p0_guid.to_hex()),
         &iparams,
@@ -601,8 +602,13 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
         let intent_file =
             pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex());
         let p0_intent_fdev = FileDev::open(&intent_file, false).unwrap();
-        let exp1 =
-            intent_params_with_epoch(*fx.array_guid.as_bytes(), fx.region_size, fx.p1_len, 1);
+        let exp1 = intent_params_with_epoch(
+            *fx.array_guid.as_bytes(),
+            fx.p0_guid.0,
+            fx.region_size,
+            fx.p1_len,
+            1,
+        );
         let opened = smol::block_on(open_parity_intent(
             p0_intent_fdev,
             *fx.array_guid.as_bytes(),
@@ -1256,7 +1262,6 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     // Part B: deterministic cursor resume AND parity_epoch fencing validation.
     let resume_spare = fx._dir.path().join("p0_resume_spare.img");
     make_sparse(&resume_spare, file_len);
-    let iparams = intent_params_with_epoch(*fx.array_guid.as_bytes(), fx.region_size, fx.p1_len, 0);
     let lock = open_exclusive_backing(&resume_spare, AccessMode::ReadWrite).unwrap();
     let (has_c, res_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let plan = plan_gpt_member(
@@ -1273,6 +1278,13 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let sp1_start = fmt.p1_start;
     let new_part_uuid = fmt.part_uuid;
     let new_meta_part_uuid = fmt.meta_part_uuid;
+    let iparams = intent_params_with_epoch(
+        *fx.array_guid.as_bytes(),
+        new_part_uuid.0,
+        fx.region_size,
+        fx.p1_len,
+        0,
+    );
     drop(fmt);
     drop(lock);
     format_host_intent_file(
@@ -1365,12 +1377,6 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     let ep_spare = fx_ep._dir.path().join("p0_epoch_spare.img");
     make_sparse(&ep_spare, fs::metadata(&fx_ep.p0).unwrap().len());
-    let ep_iparams = intent_params_with_epoch(
-        *fx_ep.array_guid.as_bytes(),
-        fx_ep.region_size,
-        fx_ep.p1_len,
-        0,
-    );
     let lock = open_exclusive_backing(&ep_spare, AccessMode::ReadWrite).unwrap();
     let (has_ep_c, res_ep_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let ep_plan = plan_gpt_member(
@@ -1387,6 +1393,13 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let ep_p1_start = ep_fmt.p1_start;
     let ep_part_uuid = ep_fmt.part_uuid;
     let ep_meta_part_uuid = ep_fmt.meta_part_uuid;
+    let ep_iparams = intent_params_with_epoch(
+        *fx_ep.array_guid.as_bytes(),
+        ep_part_uuid.0,
+        fx_ep.region_size,
+        fx_ep.p1_len,
+        0,
+    );
     drop(ep_fmt);
     drop(lock);
     format_host_intent_file(
@@ -1500,7 +1513,6 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         });
     }
     let usable = members[0].usable_bytes;
-    let iparams = intent_params_with_epoch(*array_guid.as_bytes(), region, usable, 0);
 
     // Format p0 with 3 partitions: P1 parity, P2 meta, P3 FERRAID_INTENT_TYPE_GUID (OnDisk).
     let p0_intent_uuid_raw = generate_gpt_uuid().unwrap();
@@ -1552,9 +1564,16 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let p0_p3_slice = p0_fdev
         .slice(p0_p3.start_bytes(lbs), p0_p3.len_bytes(lbs))
         .unwrap();
+    let p0_iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        p0_p1.part_uuid_guid().0,
+        region,
+        usable,
+        0,
+    );
     smol::block_on(crate::disk::member_format::format_parity_intent(
         p0_p3_slice,
-        &iparams,
+        &p0_iparams,
     ))
     .unwrap();
     mirror_replicas.push((p0_p2_slice, ReplicaOrigin::Disk));
@@ -1612,8 +1631,16 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let nvme_slice = nvme_fdev
         .slice(nvme_p1.start_bytes(lbs), nvme_p1.len_bytes(lbs))
         .unwrap();
+    let q0_iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        q0_fmt.part_uuid.0,
+        region,
+        usable,
+        0,
+    );
     smol::block_on(crate::disk::member_format::format_parity_intent(
-        nvme_slice, &iparams,
+        nvme_slice,
+        &q0_iparams,
     ))
     .unwrap();
     mirror_replicas.push((q0_fmt.p2_slice.unwrap(), ReplicaOrigin::Disk));
@@ -1683,9 +1710,11 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
     drop(sp_fmt);
     drop(sp_lock);
+    let sp_iparams =
+        intent_params_with_epoch(*array_guid.as_bytes(), sp_part_uuid.0, region, usable, 0);
     format_host_intent_file(
         &pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_part_uuid.to_hex()),
-        &iparams,
+        &sp_iparams,
     )
     .unwrap();
     let cfg = read_verified_config_img(&cfg_img).unwrap();

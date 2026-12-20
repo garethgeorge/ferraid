@@ -12,7 +12,8 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::format::sealed::{
-    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
+    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage, SealedRecord,
+    check_common_header, is_all_zero,
 };
 use crate::meta::{Guid, MemberRole};
 
@@ -81,11 +82,20 @@ impl RebuildState {
         }
     }
 
-    /// Decode and validate a wire page body.
+    /// Decode and validate a wire page body (checking magic, version, role,
+    /// zeroed reserved fields, valid discriminants, and non-zero
+    /// `array_guid`/`old_part_uuid`/`new_part_uuid`).
     pub fn try_from_wire(wire: &RebuildStatePage) -> Option<Self> {
-        if wire.magic != FORMAT_MAGIC
-            || wire.format_version.get() != FORMAT_VERSION
-            || wire.role != PageRole::RebuildState as u8
+        if !check_common_header(
+            wire.magic,
+            wire.format_version.get(),
+            wire.role,
+            PageRole::RebuildState,
+        ) || wire.reserved0 != 0
+            || !is_all_zero(&wire.reserved_tail)
+            || is_all_zero(&wire.array_guid)
+            || is_all_zero(&wire.old_part_uuid)
+            || is_all_zero(&wire.new_part_uuid)
         {
             return None;
         }
@@ -117,13 +127,20 @@ impl RebuildState {
         SealedPage::seal_to_bytes(&self.to_wire())
     }
 
-    /// Verify checksum/magic/version/fields and decode a 4096-byte sealed page.
+    /// Verify checksum/magic/version/reserved/GUID/fields and decode a
+    /// 4096-byte sealed page.
     pub fn decode_page(buf: &[u8]) -> Option<Self> {
-        if buf.len() != PAGE_SIZE {
-            return None;
-        }
-        let body = SealedPage::open::<RebuildStatePage>(buf)?;
-        Self::try_from_wire(body)
+        <Self as SealedRecord>::decode_page(buf, ())
+    }
+}
+
+impl SealedRecord for RebuildState {
+    type Wire = RebuildStatePage;
+    type Context<'a> = ();
+    const ROLE: PageRole = PageRole::RebuildState;
+
+    fn parse_wire(wire: &RebuildStatePage, _ctx: ()) -> Option<Self> {
+        Self::try_from_wire(wire)
     }
 }
 
@@ -251,6 +268,44 @@ mod tests {
         let mut bad_clean_pause = base;
         bad_clean_pause.clean_pause = 2;
         assert!(RebuildState::try_from_wire(&bad_clean_pause).is_none());
+
+        // Non-zero reserved0 or any non-zero byte in reserved_tail must be rejected
+        // even when validly sealed with XXH3-128.
+        let mut bad_res0 = base;
+        bad_res0.reserved0 = 1;
+        assert!(RebuildState::decode_page(&SealedPage::seal_to_bytes(&bad_res0)).is_none());
+
+        for idx in [0usize, 1024, base.reserved_tail.len() - 1] {
+            let mut bad_tail = base;
+            bad_tail.reserved_tail[idx] = 0x01;
+            assert!(
+                RebuildState::decode_page(&SealedPage::seal_to_bytes(&bad_tail)).is_none(),
+                "non-zero reserved_tail[{idx}] must be rejected"
+            );
+        }
+
+        // Zero array_guid, old_part_uuid, or new_part_uuid must be rejected.
+        let mut zero_array = base;
+        zero_array.array_guid = [0u8; 16];
+        assert!(RebuildState::decode_page(&SealedPage::seal_to_bytes(&zero_array)).is_none());
+
+        let mut zero_old = base;
+        zero_old.old_part_uuid = [0u8; 16];
+        assert!(RebuildState::decode_page(&SealedPage::seal_to_bytes(&zero_old)).is_none());
+
+        let mut zero_new = base;
+        zero_new.new_part_uuid = [0u8; 16];
+        assert!(RebuildState::decode_page(&SealedPage::seal_to_bytes(&zero_new)).is_none());
+
+        // Optional meta/intent UUIDs MAY be zero (host-only / external intent).
+        let mut opt_zero = base;
+        opt_zero.new_meta_part_uuid = [0u8; 16];
+        opt_zero.new_intent_part_uuid = [0u8; 16];
+        let dec = RebuildState::decode_page(&SealedPage::seal_to_bytes(&opt_zero))
+            .expect("zero optional meta/intent UUIDs remain valid");
+        assert_eq!(dec.new_meta_part_uuid, Guid::ZERO);
+        assert_eq!(dec.new_intent_part_uuid, Guid::ZERO);
+        assert_eq!(size_of::<RebuildStatePage>(), SEALED_BODY_LEN);
     }
 
     #[test]

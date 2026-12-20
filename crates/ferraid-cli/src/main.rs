@@ -5,7 +5,7 @@
 //! - `1`: Error / Usage / PermissionDenied / NotFound / Missing confirmation
 //! - `2`: Needs Attention (`status`: degraded, rebuilding, warnings, errors)
 //! - `3`: Busy / Conflict (mounted vdevs, flock held, stale/expired plan,
-//!   unimported foreign pool, unverified nonraid R/W)
+//!   unimported foreign pool)
 
 use std::process::ExitCode;
 

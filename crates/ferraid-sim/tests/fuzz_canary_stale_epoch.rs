@@ -159,7 +159,8 @@ impl CanaryRig {
         };
         meta.validate().unwrap();
 
-        let expected0 = IntentParams::new(array_guid.0, REGION, region_count).with_epoch(0);
+        let expected0 =
+            IntentParams::new(array_guid.0, p0_guid.0, REGION, region_count).with_epoch(0);
         {
             let pi = p0_intent.clone();
             drive(ex, async move {
@@ -302,8 +303,8 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         .member(rig.p0_guid)
         .unwrap()
         .parity_epoch;
-    let expected =
-        IntentParams::new(rig.array_guid.0, REGION, rig.region_count).with_epoch(cfg_epoch);
+    let expected = IntentParams::new(rig.array_guid.0, rig.p0_guid.0, REGION, rig.region_count)
+        .with_epoch(cfg_epoch);
 
     let pi = rig.p0_intent.clone();
     let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
@@ -399,8 +400,8 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
     assert_eq!(cfg_epoch, 1, "bump_all_parity_epochs incremented to 1");
     drop(m_rc);
 
-    let expected =
-        IntentParams::new(rig.array_guid.0, REGION, rig.region_count).with_epoch(cfg_epoch);
+    let expected = IntentParams::new(rig.array_guid.0, rig.p0_guid.0, REGION, rig.region_count)
+        .with_epoch(cfg_epoch);
     let pi = rig.p0_intent.clone();
     let stale_log = drive(&mut ex, async move { IntentLog::open(pi).await }).unwrap();
     assert_eq!(stale_log.params().parity_epoch(), 0);

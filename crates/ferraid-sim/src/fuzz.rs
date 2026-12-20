@@ -86,7 +86,7 @@ pub struct FuzzConfig {
     /// shapes, and increases `clear_idle` / multi-victim sampling frequency.
     pub chaos: bool,
     /// Extreme array shapes (`N=1`, wide `N=10..=12` with multi-page intent
-    /// bitmaps, `P=4`, extreme ragged skew `>=8..16x`, sub-region tiny disks),
+    /// bitmaps, `P=3`, extreme ragged skew `>=8..16x`, sub-region tiny disks),
     /// mixed `atomic_unit ∈ {512, 4096}`, and offline `topology_phase`.
     pub shapes: bool,
 }
@@ -380,9 +380,14 @@ impl Geometry {
         all_dirty: bool,
     ) -> Result<IntentLog<SimDev>, String> {
         let rc = self.intent_region_count(pcover);
-        let log = IntentLog::create(dev.clone(), IntentParams::new(FUZZ_UUID, self.region, rc))
-            .await
-            .map_err(|e| format!("intent create: {e}"))?;
+        let mut parity_uuid = FUZZ_UUID;
+        parity_uuid[15] ^= 0x5A;
+        let log = IntentLog::create(
+            dev.clone(),
+            IntentParams::new(FUZZ_UUID, parity_uuid, self.region, rc),
+        )
+        .await
+        .map_err(|e| format!("intent create: {e}"))?;
         if all_dirty {
             log.mark_dirty(0..rc)
                 .await

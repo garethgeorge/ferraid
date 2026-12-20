@@ -1658,7 +1658,7 @@ mod tests {
         let parity_devs: Vec<MemDev> = (0..n_parity)
             .map(|_| MemDev::with_align(disk_len as usize, 4096))
             .collect();
-        let params = IntentParams::new([0x42; 16], region, region_count);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
         let intents: Vec<IntentLog<MemDev>> = (0..n_parity)
             .map(|_| smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap())
@@ -1840,7 +1840,7 @@ mod tests {
         let disk_len = 32 * 1024usize;
         let region_count = disk_len as u64 / region;
         let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
-        let params = IntentParams::new([0x77; 16], region, region_count);
+        let params = IntentParams::new([0x77; 16], [0x81; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
 
         let mut data_devs = Vec::with_capacity(n_data);
@@ -2082,7 +2082,7 @@ mod tests {
     fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
         let disk_len = 8 * 4096usize;
         let layout = ArrayLayout::new(4096, 16384, 3, 2).unwrap();
-        let params = IntentParams::new([0x77; 16], 16384, 2);
+        let params = IntentParams::new([0x77; 16], [0x81; 16], 16384, 2);
         let d_slots = [
             DataSlot::new(1).unwrap(),
             DataSlot::new(4).unwrap(),
@@ -2185,7 +2185,7 @@ mod tests {
     fn new_with_member_slots_reconstructs_absent_data_disk() {
         let disk_len = 8 * 4096usize;
         let layout = ArrayLayout::new(4096, 16384, 2, 1).unwrap();
-        let params = IntentParams::new([0x42; 16], 16384, 2);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 16384, 2);
 
         // First populate a healthy 2+1 array so parity matches known data.
         let d0 = MemDev::with_align(disk_len, 4096);
@@ -2367,7 +2367,7 @@ mod tests {
         assert_eq!(r0.as_slice(), &[0xA5; 4096]);
 
         // Same check for a parity target that goes Absent mid-rebuild.
-        let params = IntentParams::new([0x42; 16], 8192, 4);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let ilen = params.device_len_required() as usize;
         core.fail_disk(DiskRef::Parity(0));
         let log1 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
@@ -2507,7 +2507,7 @@ mod tests {
         let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
         let data_devs: Vec<GatedDev> = (0..n_data).map(|_| GatedDev::new(disk_len)).collect();
         let parity_devs: Vec<GatedDev> = (0..n_parity).map(|_| GatedDev::new(disk_len)).collect();
-        let params = IntentParams::new([0x42; 16], region, region_count);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
         let intents: Vec<IntentLog<GatedDev>> = (0..n_parity)
             .map(|_| {

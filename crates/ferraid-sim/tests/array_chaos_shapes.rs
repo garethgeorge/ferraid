@@ -358,7 +358,11 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             let idev_cl = idev.clone();
             let log = if fresh {
                 drive(ex, async move {
-                    IntentLog::create(idev_cl, IntentParams::new(UUID, REGION, REGION_COUNT)).await
+                    IntentLog::create(
+                        idev_cl,
+                        IntentParams::new(UUID, [0xB0; 16], REGION, REGION_COUNT),
+                    )
+                    .await
                 })
                 .expect("create multi-page intent")
             } else {
@@ -368,7 +372,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
                         Err(IntentError::NoValidHeader) => {
                             let l = IntentLog::create(
                                 idev_cl,
-                                IntentParams::new(UUID, REGION, REGION_COUNT),
+                                IntentParams::new(UUID, [0xB0; 16], REGION, REGION_COUNT),
                             )
                             .await?;
                             l.mark_dirty(0..REGION_COUNT).await?;
@@ -1152,7 +1156,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             let rc = pc.div_ceil(REGION);
             let idev_c = idev.clone();
             let log = drive(&mut ex, async move {
-                IntentLog::create(idev_c, IntentParams::new(uuid, REGION, rc)).await
+                IntentLog::create(idev_c, IntentParams::new(uuid, [0xB0; 16], REGION, rc)).await
             })
             .expect("coord intent create");
             intents.push(log);
@@ -1356,10 +1360,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Parity(j) => {
                         let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare1-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog =
-                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
-                                .await
-                                .unwrap();
+                        let ilog = IntentLog::create(
+                            sp_int.clone(),
+                            IntentParams::new(uuid, [0xB1; 16], REGION, rc),
+                        )
+                        .await
+                        .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare1.slice(0, spare1_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
@@ -1423,10 +1429,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Parity(j) => {
                         let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare2-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog =
-                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
-                                .await
-                                .unwrap();
+                        let ilog = IntentLog::create(
+                            sp_int.clone(),
+                            IntentParams::new(uuid, [0xB1; 16], REGION, rc),
+                        )
+                        .await
+                        .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare2.slice(0, spare2_usable).unwrap();
                         c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
@@ -1481,10 +1489,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Parity(j) => {
                         let sp_int = SimDev::new(intent_len, substream(seed, "coord-spare3-int"));
                         let rc = pc.div_ceil(REGION);
-                        let ilog =
-                            IntentLog::create(sp_int.clone(), IntentParams::new(uuid, REGION, rc))
-                                .await
-                                .unwrap();
+                        let ilog = IntentLog::create(
+                            sp_int.clone(),
+                            IntentParams::new(uuid, [0xB1; 16], REGION, rc),
+                        )
+                        .await
+                        .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare3.slice(0, spare3_usable).unwrap();
                         c.replace_disk(second_target, pwin, Some(ilog)).unwrap();
@@ -1614,8 +1624,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     match IntentLog::open(idev_cl.clone()).await {
                         Ok(l) => Ok(l),
                         Err(IntentError::NoValidHeader) => {
-                            let l = IntentLog::create(idev_cl, IntentParams::new(uuid, REGION, rc))
-                                .await?;
+                            let l = IntentLog::create(
+                                idev_cl,
+                                IntentParams::new(uuid, [0xB0; 16], REGION, rc),
+                            )
+                            .await?;
                             l.mark_dirty(0..rc).await?;
                             Ok(l)
                         }
@@ -1751,9 +1764,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         match IntentLog::open(idev_cl.clone()).await {
                             Ok(l) => Ok(l),
                             Err(IntentError::NoValidHeader) => {
-                                let l =
-                                    IntentLog::create(idev_cl, IntentParams::new(uuid, REGION, rc))
-                                        .await?;
+                                let l = IntentLog::create(
+                                    idev_cl,
+                                    IntentParams::new(uuid, [0xB0; 16], REGION, rc),
+                                )
+                                .await?;
                                 l.mark_dirty(0..rc).await?;
                                 Ok(l)
                             }
@@ -1809,9 +1824,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         let sp_cl = sp_int.clone();
                         let rc = pc.div_ceil(REGION);
                         let ilog = drive(&mut ex, async move {
-                            let l = IntentLog::create(sp_cl, IntentParams::new(uuid, REGION, rc))
-                                .await
-                                .unwrap();
+                            let l = IntentLog::create(
+                                sp_cl,
+                                IntentParams::new(uuid, [0xB2; 16], REGION, rc),
+                            )
+                            .await
+                            .unwrap();
                             l.mark_dirty(0..rc).await.unwrap();
                             l
                         });

@@ -34,7 +34,7 @@ fn run_seed(seed: u64, policy: ExternalIntentErrorPolicy) -> Result<(), String> 
     let log = {
         let d = intent_dev.clone();
         drive(&mut ex, async move {
-            IntentLog::create(d, IntentParams::new(UUID, REGION, rc)).await
+            IntentLog::create(d, IntentParams::new(UUID, [0x51; 16], REGION, rc)).await
         })
         .unwrap()
     };

@@ -63,21 +63,32 @@ pub fn placement_tail_policy(placement: ConfigPlacement, role: MemberRole) -> (b
     }
 }
 
-/// The array-wide intent geometry: one dirty-region bit per region of parity
-/// coverage.
-pub fn intent_params(uuid: [u8; 16], region_size: u64, parity_cover: u64) -> IntentParams {
-    IntentParams::new(uuid, region_size, parity_cover.div_ceil(region_size).max(1))
+/// The array-wide intent geometry bound to a specific parity member's GPT
+/// `part_uuid`: one dirty-region bit per region of parity coverage.
+pub fn intent_params(
+    uuid: [u8; 16],
+    parity_part_uuid: [u8; 16],
+    region_size: u64,
+    parity_cover: u64,
+) -> IntentParams {
+    IntentParams::new(
+        uuid,
+        parity_part_uuid,
+        region_size,
+        parity_cover.div_ceil(region_size).max(1),
+    )
 }
 
 /// Like [`intent_params`], additionally binding `parity_epoch` into the intent
 /// header (`MemberMeta.parity_epoch`) for stale-parity fencing.
 pub fn intent_params_with_epoch(
     uuid: [u8; 16],
+    parity_part_uuid: [u8; 16],
     region_size: u64,
     parity_cover: u64,
     parity_epoch: u64,
 ) -> IntentParams {
-    intent_params(uuid, region_size, parity_cover).with_epoch(parity_epoch)
+    intent_params(uuid, parity_part_uuid, region_size, parity_cover).with_epoch(parity_epoch)
 }
 
 /// Create a fresh intent log in `window` and durably mark EVERY region dirty.
@@ -155,6 +166,14 @@ pub async fn open_parity_intent<D: BlockDev>(
             }
             if let Some(exp) = expected {
                 let p = intent.params();
+                if p.parity_part_uuid() != exp.parity_part_uuid() {
+                    log::warn!(
+                        "intent log parity_part_uuid ({}) disagrees with expected ({}); \
+                         treating it as no valid log",
+                        Guid::from_bytes(*p.parity_part_uuid()),
+                        Guid::from_bytes(*exp.parity_part_uuid())
+                    );
+                }
                 if p.parity_epoch() != exp.parity_epoch() {
                     log::warn!(
                         "intent log parity_epoch ({}) disagrees with config parity_epoch ({}); \
@@ -1060,7 +1079,8 @@ mod tests {
     #[test]
     fn format_marks_all_dirty_and_reopens() {
         let uuid = [7u8; 16];
-        let iparams = intent_params(uuid, REGION, 64 * REGION);
+        let p_uuid = [0xA1u8; 16];
+        let iparams = intent_params(uuid, p_uuid, REGION, 64 * REGION);
         let disk = temp_disk(iparams.device_len_required());
         let dev = FileDev::open(disk.path(), true).unwrap();
 
@@ -1077,14 +1097,33 @@ mod tests {
     #[test]
     fn stale_geometry_reads_as_no_valid_log() {
         let uuid = [7u8; 16];
-        let iparams = intent_params(uuid, REGION, 64 * REGION);
+        let p_uuid = [0xA2u8; 16];
+        let iparams = intent_params(uuid, p_uuid, REGION, 64 * REGION);
         let disk = temp_disk(iparams.device_len_required());
         let dev = FileDev::open(disk.path(), true).unwrap();
         smol::block_on(format_parity_intent(dev.clone(), &iparams)).unwrap();
 
-        let expected = intent_params(uuid, REGION / 2, 64 * REGION);
+        let expected = intent_params(uuid, p_uuid, REGION / 2, 64 * REGION);
         let got = smol::block_on(open_parity_intent(dev, uuid, Some(&expected))).unwrap();
         assert!(got.is_none(), "stale geometry must filter to None");
+    }
+
+    #[test]
+    fn mismatched_parity_part_uuid_reads_as_no_valid_log() {
+        let uuid = [7u8; 16];
+        let p_uuid = [0xA3u8; 16];
+        let other_p_uuid = [0xB4u8; 16];
+        let iparams = intent_params(uuid, p_uuid, REGION, 64 * REGION);
+        let disk = temp_disk(iparams.device_len_required());
+        let dev = FileDev::open(disk.path(), true).unwrap();
+        smol::block_on(format_parity_intent(dev.clone(), &iparams)).unwrap();
+
+        let expected = intent_params(uuid, other_p_uuid, REGION, 64 * REGION);
+        let got = smol::block_on(open_parity_intent(dev, uuid, Some(&expected))).unwrap();
+        assert!(
+            got.is_none(),
+            "mismatched parity_part_uuid must filter to None"
+        );
     }
 
     #[test]
@@ -1098,7 +1137,8 @@ mod tests {
     #[test]
     fn stale_parity_epoch_reads_as_no_valid_log() {
         let uuid = [9u8; 16];
-        let epoch0 = intent_params_with_epoch(uuid, REGION, 64 * REGION, 0);
+        let p_uuid = [0xA4u8; 16];
+        let epoch0 = intent_params_with_epoch(uuid, p_uuid, REGION, 64 * REGION, 0);
         let disk = temp_disk(epoch0.device_len_required());
         let dev = FileDev::open(disk.path(), true).unwrap();
 
@@ -1116,7 +1156,7 @@ mod tests {
         assert_eq!(reopened.dirty_regions().len(), 0);
         drop(reopened);
 
-        let epoch1 = intent_params_with_epoch(uuid, REGION, 64 * REGION, 1);
+        let epoch1 = intent_params_with_epoch(uuid, p_uuid, REGION, 64 * REGION, 1);
         let fenced = smol::block_on(open_parity_intent(dev, uuid, Some(&epoch1))).unwrap();
         assert!(
             fenced.is_none(),

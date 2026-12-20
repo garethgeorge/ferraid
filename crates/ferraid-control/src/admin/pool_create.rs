@@ -303,8 +303,7 @@ pub fn format_pool_with_options(
 
     // ---- 3. Commit member GPT layouts & collect replica handles ----
     let array_guid = generate_guid()?;
-    let iparams = intent_params_with_epoch(*array_guid.as_bytes(), region_size, parity_cover, 0);
-    let region_count = iparams.region_count();
+    let region_count = parity_cover.div_ceil(region_size).max(1);
 
     let mut members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(planned.len());
@@ -399,6 +398,13 @@ pub fn format_pool_with_options(
 
     let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
     for m in meta.members_of(MemberRole::Parity) {
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            m.part_uuid.0,
+            region_size,
+            parity_cover,
+            0,
+        );
         let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
         format_host_intent_file(&ipath, &iparams)?;
     }

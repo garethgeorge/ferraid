@@ -467,7 +467,8 @@ fn format_gpt_on_p2(
     for (j, p) in parity_specs.iter().enumerate() {
         let p2_fdev = FileDev::open(&p.p2_dev_path, true)
             .with_context(|| format!("open parity P2 {}", p.p2_dev_path.display()))?;
-        let iparams = intent_params_with_epoch(array_guid.0, region_size, parity_cover, 0);
+        let iparams =
+            intent_params_with_epoch(array_guid.0, p.part_uuid.0, region_size, parity_cover, 0);
         let ipath = pool_intent_path(intent_dir, &array_guid.to_hex(), &p.part_uuid.to_hex());
         format_host_intent_file(&ipath, &iparams)
             .with_context(|| format!("format host intent file {}", ipath.display()))?;
@@ -1670,7 +1671,7 @@ fn doc1_foreign_import_roundtrip() {
     {
         let ipath = pool_intent_path(&intent_dir, &array_guid.to_hex(), &p_guids[0].to_hex());
         let idev = FileDev::open(&ipath, false).unwrap();
-        let exp1 = intent_params_with_epoch(array_guid.0, RIG_REGION_SIZE, p1_len, 1);
+        let exp1 = intent_params_with_epoch(array_guid.0, p_guids[0].0, RIG_REGION_SIZE, p1_len, 1);
         assert!(
             block_on(open_parity_intent(idev, array_guid.0, Some(&exp1)))
                 .unwrap()
@@ -1960,7 +1961,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
     {
         let ipath = pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_guids[0].to_hex());
         let idev = FileDev::open(&ipath, false).unwrap();
-        let exp1 = intent_params_with_epoch(array_guid.0, RIG_REGION_SIZE, p1_len, 1);
+        let exp1 = intent_params_with_epoch(array_guid.0, p_guids[0].0, RIG_REGION_SIZE, p1_len, 1);
         assert!(
             block_on(open_parity_intent(idev, array_guid.0, Some(&exp1)))
                 .unwrap()

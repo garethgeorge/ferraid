@@ -278,10 +278,11 @@ impl GptRig {
             .expect("valid ConfigPlacement::All ArrayMeta");
 
         // Stamp epoch-0 IntentLogs on each parity member's intent store.
-        for pint in parity_intents.iter().take(n_parity) {
+        for (j, pint) in parity_intents.iter().take(n_parity).enumerate() {
             let pintent = pint.clone();
             let expected0 =
-                IntentParams::new(array_guid.0, region_size, region_count).with_epoch(0);
+                IntentParams::new(array_guid.0, parity_guids[j].0, region_size, region_count)
+                    .with_epoch(0);
             drive(ex, async move {
                 IntentLog::create(pintent, expected0).await.unwrap();
             });
@@ -337,7 +338,17 @@ impl GptRig {
     }
 
     fn expected_intent(&self, epoch: u64) -> IntentParams {
-        IntentParams::new(self.array_guid.0, self.region_size, self.region_count).with_epoch(epoch)
+        self.expected_intent_for(0, epoch)
+    }
+
+    fn expected_intent_for(&self, p_idx: usize, epoch: u64) -> IntentParams {
+        IntentParams::new(
+            self.array_guid.0,
+            self.parity_guids[p_idx].0,
+            self.region_size,
+            self.region_count,
+        )
+        .with_epoch(epoch)
     }
 
     fn meta_replicas(
@@ -371,7 +382,7 @@ impl GptRig {
         epoch: u64,
     ) -> IntentLog<SimDev> {
         let dev = self.parity_intents[p_idx].clone();
-        let params = self.expected_intent(epoch);
+        let params = self.expected_intent_for(p_idx, epoch);
         let rc = self.region_count;
         drive(ex, async move {
             let log = IntentLog::create(dev, params).await.unwrap();
@@ -932,9 +943,9 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
 
         // Every parity disk's prior clean epoch-0 IntentLog MUST fail matches_expected(epoch=1),
         // triggering all-dirty recreation at epoch 1 and full recovery!
-        let expected_epoch_1 = rig.expected_intent(1);
         let mut recreated_logs = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
+            let expected_epoch_1 = rig.expected_intent_for(j, 1);
             let stale_log = rig.open_intent(&mut ex, j);
             assert!(stale_log.was_clean_shutdown());
             assert!(stale_log.dirty_regions().is_empty());
@@ -978,16 +989,22 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
             assert!(log1.was_clean_shutdown());
             assert!(log1.dirty_regions().is_empty());
             assert_eq!(log1.params().parity_epoch(), 1);
-            assert!(log1.params().matches_expected(&expected_epoch_1));
+            assert!(
+                log1.params()
+                    .matches_expected(&rig.expected_intent_for(j, 1))
+            );
         }
 
         // A second bump (1 -> 2) invalidates epoch-1 logs cleanly as well.
         let mut meta2 = m_rc.current();
         assert_eq!(meta2.bump_all_parity_epochs().unwrap(), n_parity);
-        let expected_epoch_2 = rig.expected_intent(2);
         for j in 0..n_parity {
             let log1 = rig.open_intent(&mut ex, j);
-            assert!(!log1.params().matches_expected(&expected_epoch_2));
+            assert!(
+                !log1
+                    .params()
+                    .matches_expected(&rig.expected_intent_for(j, 2))
+            );
         }
         drop(m_rc);
 
@@ -1185,7 +1202,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let stale_log = rig.open_intent(&mut ex, j);
         assert!(stale_log.was_clean_shutdown());
         assert!(stale_log.dirty_regions().is_empty());
-        assert!(!stale_log.params().matches_expected(&rig.expected_intent(1)));
+        assert!(
+            !stale_log
+                .params()
+                .matches_expected(&rig.expected_intent_for(j, 1))
+        );
     }
     for &j in &surviving_indices {
         let pm = replug_meta.member(rig.parity_guids[j]).unwrap();
@@ -1193,7 +1214,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         assert_eq!(pm.parity_epoch, 0);
         let ok_log = rig.open_intent(&mut ex, j);
         assert!(ok_log.was_clean_shutdown());
-        assert!(ok_log.params().matches_expected(&rig.expected_intent(0)));
+        assert!(
+            ok_log
+                .params()
+                .matches_expected(&rig.expected_intent_for(j, 0))
+        );
     }
 
     // Phase 6: Rebuild every fenced parity member at parity_epoch == 1 and verify oracle + degraded read.

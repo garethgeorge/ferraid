@@ -18,12 +18,12 @@ const REGION_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Single-pair geometry (4096 regions -> one bitmap pair).
 fn params_1pair() -> IntentParams {
-    IntentParams::new([0xA5; 16], REGION_SIZE, 4096)
+    IntentParams::new([0xA5; 16], [0x5A; 16], REGION_SIZE, 4096)
 }
 
 /// Two-pair geometry (40000 regions -> pair 0 full, pair 1 partial).
 fn params_2pair() -> IntentParams {
-    IntentParams::new([0xA5; 16], REGION_SIZE, 40000)
+    IntentParams::new([0xA5; 16], [0x5A; 16], REGION_SIZE, 40000)
 }
 
 fn make_dev(master: u64, params: &IntentParams) -> SimDev {
@@ -331,7 +331,7 @@ fn windowed_tail_log_survives_underlying_power_cut() {
     let master = 0x0071_7A11;
     const REGION: u64 = 64 * 1024;
 
-    let params = IntentParams::new([0xA5; 16], REGION, 8);
+    let params = IntentParams::new([0xA5; 16], [0x5A; 16], REGION, 8);
     let intent_len = params.device_len_required();
     let dev = SimDev::new(1 << 20, substream(master, "parity-disk"));
     let usable_u64 = dev.len_bytes() - intent_len;

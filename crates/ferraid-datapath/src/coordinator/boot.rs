@@ -39,8 +39,8 @@ use crate::disk::assemble::{
 use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::member_format::{
-    ensure_external_intent_file, format_parity_intent, generate_guid, intent_params,
-    intent_params_with_epoch, open_parity_intent,
+    ensure_external_intent_file, format_parity_intent, generate_guid, intent_params_with_epoch,
+    open_parity_intent,
 };
 use crate::disk::rebuild_state::{
     member_matches_part_uuid, read_rebuild_state, rebuild_state_path, remove_rebuild_state,
@@ -482,6 +482,7 @@ pub(super) fn assemble_core(
         let label = md.member.label();
         let expected = intent_params_with_epoch(
             uuid,
+            md.member.part_uuid.0,
             layout.region_size(),
             parity_cover,
             md.member.parity_epoch,
@@ -774,7 +775,7 @@ pub(super) fn assemble_core(
     let parity_cover = core.parity_cover();
     let granule_size = core.layout().granule_size();
     let scrub_total_granules = parity_cover.div_ceil(granule_size);
-    let iparams = intent_params(uuid, layout.region_size(), parity_cover);
+    let region_size = layout.region_size();
 
     let vdevs: Vec<VdevSpec> = assembly
         .data
@@ -811,7 +812,7 @@ pub(super) fn assemble_core(
         boot_id,
         started_at,
         vdevs: vdevs.clone(),
-        iparams,
+        region_size,
         parity_cover,
         scrub_total_granules,
         read_only: opts.read_only,
