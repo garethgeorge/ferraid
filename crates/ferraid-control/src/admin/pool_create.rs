@@ -19,7 +19,7 @@
 //! signature probing) BEFORE opening any target read-write, and holds exclusive
 //! `flock` locks for the full formatting duration.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
@@ -38,12 +38,14 @@ use ferraid_datapath::disk::device::{
 };
 use ferraid_datapath::disk::host_config::{
     create_or_ensure_config_img, effective_intent_dir, host_config_paths_for_pool,
-    pool_intent_path, resolve_host_config_dirs,
+    pool_intent_path, resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{
-    PlannedGptMember, ZeroTouchMember, commit_gpt_member, format_host_intent_file, generate_guid,
-    intent_params_with_epoch, placement_tail_policy, plan_gpt_member, probe_zero_touch_member,
+    PlannedGptMember, ZeroTouchMember, commit_gpt_member, ensure_external_intent_file,
+    format_parity_intent, generate_guid, intent_params_with_epoch, placement_tail_policy,
+    plan_gpt_member, probe_zero_touch_member,
 };
+use ferraid_datapath::disk::pool_lock::validate_safe_name;
 use ferraid_datapath::disk::preflight::{
     PreflightOpts, TargetRole, VerifiedTarget, dedup_canonical_devices, preflight_and_lock,
 };
@@ -178,6 +180,18 @@ pub fn format_pool_with_options(
         !(opts.data_init == DataInitMode::Adopt && opts.force),
         "--keep-existing-data and --force are mutually exclusive"
     );
+    validate_safe_name(name).context("invalid pool name")?;
+    let pool_name = PoolName::new(name).context("invalid pool name")?;
+    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
+    if let Some((_, existing)) = scan_host_configs_in_dirs(&host_dirs)
+        .into_iter()
+        .find(|(_, page)| page.meta.array_name == pool_name)
+    {
+        bail!(
+            "a local pool named '{name}' already exists (guid {})",
+            existing.meta.array_guid
+        );
+    }
 
     let layout = ArrayLayout::new(
         granule_size,
@@ -362,13 +376,128 @@ pub fn format_pool_with_options(
         }
     }
 
-    // ---- 3. Commit member GPT layouts & collect replica handles ----
+    // ---- 3. Stage metadata + pre-create/lock host config & intent files BEFORE any GPT write ----
     let array_guid = generate_guid()?;
     let pool_guid =
         PoolGuid::try_from(array_guid).context("generated pool GUID must be non-zero")?;
-    let pool_name = PoolName::new(name).context("invalid pool name")?;
     let region_count = parity_cover.div_ceil(region_size).max(1);
+    let pool_id = array_guid.to_hex();
+    let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
+    let expected_host_replicas =
+        u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
 
+    let mut staged_members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
+    for (role, idx, _path, pm) in &planned {
+        let (part_uuid, meta_part_uuid, usable_bytes) = match pm {
+            PlannedMember::GptFormat { plan, .. } => (
+                plan.payload_part_uuid,
+                plan.meta_part_uuid,
+                plan.usable_bytes,
+            ),
+            PlannedMember::ZeroTouch { probed, .. } => {
+                (probed.part_uuid, None, probed.usable_bytes)
+            }
+        };
+        staged_members.push(match role {
+            MemberRole::Data => MemberMeta::new_data(
+                part_uuid,
+                DataSlot::new(*idx as u8)
+                    .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
+                MemberState::Ok,
+                usable_bytes,
+                meta_part_uuid,
+            ),
+            MemberRole::Parity => MemberMeta::new_parity(
+                part_uuid,
+                ParityKind::try_from(*idx as u8)
+                    .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
+                MemberState::Ok,
+                usable_bytes,
+                0,
+                meta_part_uuid,
+                None,
+            ),
+        });
+    }
+    let staged_meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: opts.config_placement,
+        array_guid: pool_guid,
+        array_name: pool_name.clone(),
+        granule_size,
+        region_size,
+        io_align: effective_io_align,
+        expected_host_replicas,
+        members: staged_members,
+        lineage: Vec::new(),
+    };
+    staged_meta
+        .validate()
+        .map_err(|e| anyhow::anyhow!("generated config invalid: {e}"))?;
+
+    // Track newly created host files so a failure before committing cleans them up
+    // while leaving every member disk byte-for-byte untouched.
+    let mut created_host_files: Vec<PathBuf> = Vec::new();
+    let mut created_host_dirs: Vec<PathBuf> = Vec::new();
+    let mut preopened_hosts: Vec<(usize, FileDev)> = Vec::with_capacity(cfg_paths.len());
+    let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
+
+    let stage_res: Result<()> = (|| {
+        for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
+            let dir_existed = cfg_path.parent().is_some_and(Path::exists);
+            let file_existed = cfg_path.exists();
+            create_or_ensure_config_img(cfg_path)?;
+            if !file_existed {
+                created_host_files.push(cfg_path.clone());
+            }
+            if !dir_existed && let Some(parent) = cfg_path.parent() {
+                created_host_dirs.push(parent.to_path_buf());
+            }
+            let host_dev = open_exclusive_backing::<ReadWrite>(cfg_path)
+                .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
+                .into_file_dev()?;
+            preopened_hosts.push((host_idx, host_dev));
+        }
+
+        let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
+        for m in staged_meta.members_of(MemberRole::Parity) {
+            let iparams = intent_params_with_epoch(
+                *array_guid.as_bytes(),
+                *m.part_uuid.as_bytes(),
+                region_size,
+                parity_cover,
+                0,
+            );
+            let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
+            let dir_existed = ipath.parent().is_some_and(Path::exists);
+            let file_existed = ipath.exists();
+            ensure_external_intent_file(&ipath, iparams.device_len_required())?;
+            if !file_existed {
+                created_host_files.push(ipath.clone());
+            }
+            if !dir_existed && let Some(parent) = ipath.parent() {
+                created_host_dirs.push(parent.to_path_buf());
+            }
+            let idev = open_exclusive_backing::<ReadWrite>(&ipath)
+                .with_context(|| format!("lock host intent file {}", ipath.display()))?
+                .into_file_dev()?;
+            preopened_intents.push((iparams, idev));
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        drop(preopened_intents);
+        drop(preopened_hosts);
+        for f in created_host_files {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in created_host_dirs {
+            let _ = std::fs::remove_dir(d);
+        }
+        return Err(e);
+    }
+
+    // ---- 4. Commit member GPT layouts & collect replica handles ----
     let mut members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
     let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(planned.len());
     let mut mirror_replicas: Vec<(FileDev, ReplicaId)> = Vec::new();
@@ -458,12 +587,6 @@ pub fn format_pool_with_options(
         }
     }
 
-    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
-    let pool_id = array_guid.to_hex();
-    let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
-    let expected_host_replicas =
-        u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
-
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: opts.config_placement,
@@ -479,26 +602,12 @@ pub fn format_pool_with_options(
     meta.validate()
         .map_err(|e| anyhow::anyhow!("generated config invalid (bug): {e}"))?;
 
-    // ---- 4. Format equal host `config.img` replicas and intent logs ----
-    for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
-        create_or_ensure_config_img(cfg_path)?;
-        let host_dev = open_exclusive_backing::<ReadWrite>(cfg_path)
-            .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
-            .into_file_dev()?;
+    // ---- 5. Format pre-opened equal host `config.img` replicas and intent logs ----
+    for (host_idx, host_dev) in preopened_hosts {
         mirror_replicas.push((host_dev, ReplicaId::Host(host_idx)));
     }
-
-    let intent_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
-    for m in meta.members_of(MemberRole::Parity) {
-        let iparams = intent_params_with_epoch(
-            *array_guid.as_bytes(),
-            *m.part_uuid.as_bytes(),
-            region_size,
-            parity_cover,
-            0,
-        );
-        let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-        format_host_intent_file(&ipath, &iparams)?;
+    for (iparams, idev) in preopened_intents {
+        smol::block_on(format_parity_intent(idev, &iparams)).context("format host intent file")?;
     }
 
     let mirror = smol::block_on(ConfigMirror::format(mirror_replicas, meta))
@@ -508,7 +617,8 @@ pub fn format_pool_with_options(
 
     let config_redundancy_warning = if total_copies <= 1 {
         Some(format!(
-            "SingleConfigCopy: host-only config placement with P={} parity has only 1 config.img copy (pass repeatable --host-config-dir <DIR>)",
+            "SingleConfigCopy: config placement '{}' with P={} parity has only {total_copies} config.img copy (pass repeatable --host-config-dir <DIR>)",
+            opts.config_placement,
             parity.len()
         ))
     } else {
@@ -1184,5 +1294,68 @@ mod tests {
         .unwrap();
         assert_eq!(adopt_cfg.meta.expected_host_replicas, 1);
         assert_eq!(adopt_cfg.meta.io_align, 512);
+    }
+
+    #[test]
+    fn p1_10_unwritable_host_or_intent_dir_leaves_disks_untouched_and_rejects_dup_name() {
+        let dir = tempdir();
+        let (data, parity, mut opts) = setup(&dir);
+        let before: Vec<Vec<u8>> = data
+            .iter()
+            .chain(parity.iter())
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+
+        // 1. Blocking regular file as `host_config_dir` fails before any GPT write (works even as root).
+        let blocked_host = dir.path().join("blocked_host");
+        std::fs::write(&blocked_host, b"not-a-dir").unwrap();
+        opts.host_config_dirs = vec![blocked_host];
+        assert!(
+            format_pool_with_options("unwritable-host", &data, &parity, GRANULE, REGION, &opts)
+                .is_err()
+        );
+        for (p, orig) in data.iter().chain(parity.iter()).zip(before.iter()) {
+            assert_eq!(
+                &std::fs::read(p).unwrap(),
+                orig,
+                "disk {} must remain untouched",
+                p.display()
+            );
+        }
+
+        // 2. Blocking regular file as `intent_log_dir` fails before any GPT write.
+        let blocked_intent = dir.path().join("blocked_intent");
+        std::fs::write(&blocked_intent, b"not-a-dir").unwrap();
+        let good_host = dir.path().join("good_host");
+        opts.host_config_dirs = vec![good_host.clone()];
+        opts.intent_log_dir = Some(blocked_intent);
+        assert!(
+            format_pool_with_options("unwritable-intent", &data, &parity, GRANULE, REGION, &opts)
+                .is_err()
+        );
+        for (p, orig) in data.iter().chain(parity.iter()).zip(before.iter()) {
+            assert_eq!(
+                &std::fs::read(p).unwrap(),
+                orig,
+                "disk {} must remain untouched",
+                p.display()
+            );
+        }
+
+        // 3. Invalid pool name and duplicate local pool name rejected before writes.
+        opts.intent_log_dir = None;
+        assert!(
+            format_pool_with_options("../bad", &data, &parity, GRANULE, REGION, &opts).is_err()
+        );
+        format_pool_with_options("dupname", &data, &parity, GRANULE, REGION, &opts).unwrap();
+
+        let (data2, parity2, mut opts2) = setup(&dir);
+        opts2.host_config_dirs = vec![good_host];
+        let err = format_pool_with_options("dupname", &data2, &parity2, GRANULE, REGION, &opts2)
+            .expect_err("duplicate local pool name must fail");
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "got: {err:#}"
+        );
     }
 }

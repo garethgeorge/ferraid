@@ -366,10 +366,11 @@ pub(super) fn assemble_core(
                 let fence_guids = absent_ok_parity.clone();
                 async move {
                     let res = mirror
-                        .update_reporting_failed(|m| {
-                            let _ = m.fence_absent_parity_for_rw_degraded(&fence_guids);
+                        .try_update_reporting_failed(|m| {
+                            m.fence_absent_parity_for_rw_degraded(&fence_guids)
                         })
-                        .await;
+                        .await
+                        .map(|(s, _)| s);
                     (mirror, res)
                 }
             },

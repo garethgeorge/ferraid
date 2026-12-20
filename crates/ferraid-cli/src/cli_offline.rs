@@ -559,7 +559,8 @@ pub fn cmd_disk_remove(
                 "guid": report.removed.part_uuid.to_hex(),
                 "role": role_str(report.removed.role()),
             },
-            "wiped": wipe,
+            "wiped": report.wiped,
+            "wiped_paths": report.wiped_paths,
             "parity_resync": report.parity_resync,
         }))?;
         return Ok(EXIT_OK);
@@ -571,8 +572,13 @@ pub fn cmd_disk_remove(
         guid_short(&report.removed.part_uuid.to_hex()),
         report.seqno
     );
-    if wipe {
-        println!("  ferraid metadata on removed member wiped");
+    if report.wiped {
+        println!(
+            "  ferraid metadata on removed member wiped ({} device(s))",
+            report.wiped_paths.len()
+        );
+    } else if wipe {
+        println!("  no ferraid metadata found on removed member to wipe");
     } else if report.removed.has_config() {
         println!(
             "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \

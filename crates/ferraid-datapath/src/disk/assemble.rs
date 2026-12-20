@@ -107,6 +107,9 @@ pub struct OpenPoolOptions {
     pub allow_missing_payloads: bool,
     /// Offline only: tolerate identity binding errors (e.g. `disk rebind`).
     pub allow_bind_errors: bool,
+    /// Offline only: explicitly claim the resolved target member's backing
+    /// device(s) read-write even when `!member.has_config()` (e.g. `remove --wipe-metadata`).
+    pub rw_member_spec: Option<String>,
 }
 
 impl OpenPoolOptions {
@@ -124,6 +127,7 @@ impl OpenPoolOptions {
             reject_other_disk_pools: false,
             allow_missing_payloads: false,
             allow_bind_errors: false,
+            rw_member_spec: None,
         }
     }
 }
@@ -199,6 +203,14 @@ pub struct OfflineDisk {
     pub meta_path: Option<PathBuf>,
     pub payload_offset: u64,
     pub payload_len: u64,
+    /// Backing `DeviceKey` for payload slice (indexes into [`OfflinePool::locks`]).
+    pub payload_key: Option<DeviceKey>,
+    /// Backing `DeviceKey` for Partition 2 config slice (indexes into [`OfflinePool::locks`]).
+    pub meta_key: Option<DeviceKey>,
+    /// Backing `DeviceKey` for dedicated GPT intent partition (indexes into [`OfflinePool::locks`]).
+    pub intent_key: Option<DeviceKey>,
+    /// Backing path for dedicated GPT intent partition (may differ from `path`).
+    pub intent_path: Option<PathBuf>,
 }
 
 /// Pool opened offline for direct root administration (`open_offline_pool`).
@@ -213,8 +225,9 @@ pub struct OfflinePool {
     /// Present member disks keyed by member `part_uuid`.
     pub disks: BTreeMap<Guid, OfflineDisk>,
     pub intent_log_dir: PathBuf,
-    /// Exclusive `flock` handles kept alive for the lifetime of `OfflinePool`.
-    pub locks: Vec<FileDev>,
+    /// Exclusive `flock` handles kept alive for the lifetime of `OfflinePool`,
+    /// ordered deterministically by [`DeviceKey`].
+    pub locks: BTreeMap<DeviceKey, AnyExclusiveBacking>,
 }
 
 // ---- Shared single-open backing store --------------------------------------
@@ -301,6 +314,7 @@ struct ResolvedCoords {
     path: PathBuf,
     meta_path: Option<PathBuf>,
     intent_part: Option<(SliceCoord, IntentLocation)>,
+    intent_path: Option<PathBuf>,
 }
 
 struct OpenedPool {
@@ -407,16 +421,20 @@ fn try_open_partition_leaf_for_member(
         m.part_uuid,
         canon.display()
     );
-    let intent_part = if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-        let anchor = ParityDiskAnchor {
-            key: Some(key),
-            dev_num: Some(dev_num),
-            parent_dev_num,
+    let (intent_part, intent_path) =
+        if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
+            let anchor = ParityDiskAnchor {
+                key: Some(key),
+                dev_num: Some(dev_num),
+                parent_dev_num,
+            };
+            match open_parity_intent_part(array_guid, m, &anchor, disks, intent_access, store)? {
+                Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
         };
-        open_parity_intent_part(array_guid, m, &anchor, disks, intent_access, store)?
-    } else {
-        None
-    };
     Ok(Some(ResolvedCoords {
         payload: Some(SliceCoord {
             key,
@@ -429,6 +447,7 @@ fn try_open_partition_leaf_for_member(
         path: canon,
         meta_path: None,
         intent_part,
+        intent_path,
     }))
 }
 
@@ -439,7 +458,7 @@ fn open_parity_intent_part(
     disks: &[ProbedDisk],
     access: AccessMode,
     store: &mut BackingStore,
-) -> Result<Option<(SliceCoord, IntentLocation)>> {
+) -> Result<Option<(SliceCoord, IntentLocation, PathBuf)>> {
     let Some(intent_uuid) = m.intent_part_uuid() else {
         return Ok(None);
     };
@@ -473,6 +492,7 @@ fn open_parity_intent_part(
             len: slice_len,
         },
         resolved.location,
+        resolved.path,
     )))
 }
 
@@ -711,6 +731,48 @@ fn open_pool_locked(
             rw_keys.insert(resolved.key);
         }
     }
+    // Explicit offline RW opt-in (e.g. `remove --wipe-metadata` on `!has_config` targets).
+    if mode == OpenMode::Offline
+        && !read_only
+        && let Some(ref spec) = opts.rw_member_spec
+        && let Ok(target) = p1_meta.resolve_member_spec(spec)
+    {
+        if let Some(binding) = bind_res.binding_for(target.part_uuid.as_guid())
+            && let Some((disk, _)) = find_slice_for_candidate(&selected.disks, &binding.candidate)
+        {
+            rw_keys.insert(disk.key);
+        }
+        if let Some(mpu) = target.meta_part_uuid
+            && let Some(rep) = selected
+                .disk_config_slices
+                .iter()
+                .find(|r| r.part_uuid == Some(mpu.as_guid()))
+        {
+            rw_keys.insert(rep.key);
+        }
+        if let Some(intent_uuid) = target.intent_part_uuid() {
+            let anchor = if let Some(binding) = bind_res.binding_for(target.part_uuid.as_guid())
+                && let Some((disk, slice)) =
+                    find_slice_for_candidate(&selected.disks, &binding.candidate)
+            {
+                ParityDiskAnchor {
+                    key: Some(disk.key),
+                    dev_num: Some(disk.dev_num),
+                    parent_dev_num: match slice.origin {
+                        SliceOrigin::GptVirtual => Some(disk.dev_num),
+                        SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
+                    },
+                }
+            } else {
+                ParityDiskAnchor::default()
+            };
+            if let Ok(Some(resolved)) =
+                resolve_from_probed_disks(&target.label(), intent_uuid, &anchor, &selected.disks)
+            {
+                rw_keys.insert(resolved.key);
+            }
+        }
+    }
 
     let rep_access = if read_only {
         AccessMode::ReadOnly
@@ -914,27 +976,31 @@ fn open_pool_locked(
                 Err(e) => return Err(e),
             }
 
-            let intent_part = if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-                let slice_parent = match slice.origin {
-                    SliceOrigin::GptVirtual => Some(disk.dev_num),
-                    SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
+            let (intent_part, intent_path) =
+                if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
+                    let slice_parent = match slice.origin {
+                        SliceOrigin::GptVirtual => Some(disk.dev_num),
+                        SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
+                    };
+                    let anchor = ParityDiskAnchor {
+                        key: Some(disk.key),
+                        dev_num: Some(disk.dev_num),
+                        parent_dev_num: slice_parent,
+                    };
+                    match open_parity_intent_part(
+                        array_guid,
+                        m,
+                        &anchor,
+                        &selected.disks,
+                        rep_access,
+                        &mut store,
+                    )? {
+                        Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
                 };
-                let anchor = ParityDiskAnchor {
-                    key: Some(disk.key),
-                    dev_num: Some(disk.dev_num),
-                    parent_dev_num: slice_parent,
-                };
-                open_parity_intent_part(
-                    array_guid,
-                    m,
-                    &anchor,
-                    &selected.disks,
-                    rep_access,
-                    &mut store,
-                )?
-            } else {
-                None
-            };
 
             let usable = m.usable_bytes;
             anyhow::ensure!(
@@ -970,6 +1036,7 @@ fn open_pool_locked(
                     path: slice.path.clone(),
                     meta_path,
                     intent_part,
+                    intent_path,
                 },
             );
         } else if auto_scanned
@@ -991,32 +1058,36 @@ fn open_pool_locked(
         } else if opts.allow_missing_payloads
             && let Some(r) = opened_rep
         {
-            let intent_part = if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-                let rep_parent = if r.is_whole_container() {
-                    None
+            let (intent_part, intent_path) =
+                if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
+                    let rep_parent = if r.is_whole_container() {
+                        None
+                    } else {
+                        selected
+                            .disks
+                            .iter()
+                            .find(|d| d.key == r.key)
+                            .map(|d| d.dev_num)
+                    };
+                    let anchor = ParityDiskAnchor {
+                        key: Some(r.key),
+                        dev_num: None,
+                        parent_dev_num: rep_parent,
+                    };
+                    match open_parity_intent_part(
+                        array_guid,
+                        m,
+                        &anchor,
+                        &selected.disks,
+                        rep_access,
+                        &mut store,
+                    )? {
+                        Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
+                        None => (None, None),
+                    }
                 } else {
-                    selected
-                        .disks
-                        .iter()
-                        .find(|d| d.key == r.key)
-                        .map(|d| d.dev_num)
+                    (None, None)
                 };
-                let anchor = ParityDiskAnchor {
-                    key: Some(r.key),
-                    dev_num: None,
-                    parent_dev_num: rep_parent,
-                };
-                open_parity_intent_part(
-                    array_guid,
-                    m,
-                    &anchor,
-                    &selected.disks,
-                    rep_access,
-                    &mut store,
-                )?
-            } else {
-                None
-            };
             present.insert(
                 m.part_uuid.as_guid(),
                 ResolvedCoords {
@@ -1027,6 +1098,7 @@ fn open_pool_locked(
                     path: r.path.clone(),
                     meta_path: (r.slice_off == 0).then(|| r.path.clone()),
                     intent_part,
+                    intent_path,
                 },
             );
         }
@@ -1119,6 +1191,9 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         let Some(rc) = opened.present.remove(&m.part_uuid.as_guid()) else {
             continue;
         };
+        let payload_key = rc.payload.map(|c| c.key);
+        let meta_key = rc.meta.map(|c| c.key);
+        let intent_key = rc.intent_part.map(|(c, _)| c.key);
         let dev = slice_opt(rc.payload, &opened.store)?;
         let meta_dev = slice_opt(rc.meta, &opened.store)?;
         let intent_part = match rc.intent_part {
@@ -1139,6 +1214,10 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
                 meta_path: rc.meta_path,
                 payload_offset: rc.payload_offset,
                 payload_len: rc.payload_len,
+                payload_key,
+                meta_key,
+                intent_key,
+                intent_path: rc.intent_path,
             },
         );
     }
@@ -1152,13 +1231,6 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         (m, rep)
     };
 
-    let locks: Vec<FileDev> = opened
-        .store
-        .exclusive
-        .into_values()
-        .map(AnyExclusiveBacking::into_file_dev)
-        .collect::<Result<Vec<_>>>()?;
-
     Ok(OfflinePool {
         meta: opened.meta,
         seqno: opened.seqno,
@@ -1169,7 +1241,7 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         host_paths: opened.host_paths,
         disks,
         intent_log_dir: opened.intent_log_dir,
-        locks,
+        locks: opened.store.exclusive,
     })
 }
 
