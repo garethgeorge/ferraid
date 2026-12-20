@@ -272,12 +272,12 @@ impl<D: BlockDev> ManagedDisk<D> {
                     unreachable!("intent IO errors are recorded by IntentMeteredDev");
                 }
             }
-            if core_err.transient {
+            if core_err.class.is_transient() {
                 m.transient_errors += 1;
             }
             m.last_error = Some(core_err);
         });
-        if err.is_fatal() {
+        if core_err.class.is_fatal() {
             self.mark_failed(err);
         }
     }
@@ -285,9 +285,26 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Apply the failure policy to a physical IO result: any error bumps this
     /// disk's error counter + `last_error`; a fatal error ([`DevError::is_fatal`])
     /// additionally marks this disk Failed before it propagates.
-    fn fail_on_fatal(&self, res: DevResult<()>, op: IoOpKind, offset: u64) -> DevResult<()> {
+    ///
+    /// If `self.dev` was swapped to a newer spare via [`Self::replace_dev`]
+    /// while `dev`'s IO was still in flight, a late error from the evicted
+    /// handle is returned to its caller without failing the replacement spare.
+    fn fail_on_fatal(
+        &self,
+        dev: &Rc<D>,
+        res: DevResult<()>,
+        op: IoOpKind,
+        offset: u64,
+    ) -> DevResult<()> {
         if let Err(e) = &res {
-            self.record_io_error(e, op, offset);
+            let replaced = self
+                .dev
+                .borrow()
+                .as_ref()
+                .is_some_and(|cur| !Rc::ptr_eq(cur, dev));
+            if !replaced {
+                self.record_io_error(e, op, offset);
+            }
         }
         res
     }
@@ -299,7 +316,7 @@ impl<D: BlockDev> ManagedDisk<D> {
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_read(buf.len() as u64);
         let res = dev.read_at(off, buf).await;
-        self.fail_on_fatal(res, IoOpKind::Read, off)
+        self.fail_on_fatal(&dev, res, IoOpKind::Read, off)
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -309,7 +326,7 @@ impl<D: BlockDev> ManagedDisk<D> {
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_write(buf.len() as u64);
         let res = dev.write_at(off, buf).await;
-        self.fail_on_fatal(res, IoOpKind::Write, off)
+        self.fail_on_fatal(&dev, res, IoOpKind::Write, off)
     }
 
     pub async fn flush(&self) -> DevResult<()> {
@@ -319,7 +336,7 @@ impl<D: BlockDev> ManagedDisk<D> {
         let _inflight = InflightGuard::enter(&self.metrics);
         self.note_dev_flush();
         let res = dev.flush().await;
-        self.fail_on_fatal(res, IoOpKind::Flush, 0)
+        self.fail_on_fatal(&dev, res, IoOpKind::Flush, 0)
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.
@@ -350,5 +367,38 @@ impl<D: BlockDev> ManagedDisk<D> {
             self.len.set(new.len_bytes());
         }
         *self.dev.borrow_mut() = Some(Rc::new(new));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::metrics::DevErrorClass;
+    use crate::test_support::{MemDev, block_on};
+
+    #[test]
+    fn invalid_range_classifies_non_fatal_non_transient_and_keeps_disk_healthy() {
+        let dev = MemDev::with_align(8192, 4096);
+        let disk = ManagedDisk::new(DiskRef::Data(0), dev);
+
+        // Out-of-bounds read triggers `DevError::InvalidRange`.
+        let mut buf = AlignedBuf::new(4096);
+        let err = block_on(disk.read_at(16384, &mut buf)).unwrap_err();
+        assert_eq!(err, DevError::InvalidRange);
+
+        assert_eq!(disk.health(), DiskHealth::Healthy);
+        let m = disk.metrics();
+        assert_eq!(m.failed, 0);
+        assert_eq!(m.read_errors, 1);
+        assert_eq!(m.transient_errors, 0);
+        assert_eq!(
+            m.last_error,
+            Some(CoreDiskError {
+                op: IoOpKind::Read,
+                offset: 16384,
+                errno: None,
+                class: DevErrorClass::InvalidRange,
+            })
+        );
     }
 }

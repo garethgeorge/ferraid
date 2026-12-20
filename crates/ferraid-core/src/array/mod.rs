@@ -74,6 +74,9 @@ pub enum ArrayError {
     Parity(ParityError),
     /// Geometry mismatch between layout, devices, and intent log.
     Geometry(&'static str),
+    /// An in-flight background sweep step was superseded by cancellation
+    /// (or a cancelled-and-restarted sweep generation).
+    Cancelled,
 }
 
 impl std::fmt::Display for ArrayError {
@@ -85,6 +88,7 @@ impl std::fmt::Display for ArrayError {
             ArrayError::Intent(e) => write!(f, "intent log error: {e}"),
             ArrayError::Parity(e) => write!(f, "parity error: {e}"),
             ArrayError::Geometry(msg) => write!(f, "geometry mismatch: {msg}"),
+            ArrayError::Cancelled => write!(f, "operation cancelled"),
         }
     }
 }
@@ -199,6 +203,7 @@ mod rebuild;
 mod recover;
 mod scrub;
 pub mod status;
+mod sweep;
 mod verify;
 
 pub use rebuild::RebuildReport;
@@ -208,10 +213,9 @@ pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
 use dirty_tracker::RegionDirtyTracker;
-use rebuild::RebuildState;
-use recover::RecoverState;
-use scrub::ScrubState;
-use verify::VerifyState;
+use rebuild::{RebuildBufs, RebuildState};
+use recover::{RecoverBufs, RecoverState};
+use sweep::{ConsistencyBufs, SweepSlot};
 
 /// Unforgeable zero-sized flush proof tokens.
 ///
@@ -315,12 +319,12 @@ pub struct ArrayCore<D: BlockDev> {
     parity_cover: u64,
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
-    rebuild: RefCell<Option<RebuildState>>,
+    rebuild: SweepSlot<RebuildState, RebuildBufs>,
     /// In-flight scrub state: report plus retained `N + 2P` sweep buffers.
-    scrub: RefCell<Option<ScrubState>>,
+    scrub: SweepSlot<ScrubReport, ConsistencyBufs>,
     /// In-flight read-only verify state: report plus retained `N + P` sweep buffers.
-    verify: RefCell<Option<VerifyState>>,
-    recover_state: RefCell<Option<RecoverState>>,
+    verify: SweepSlot<VerifyReport, ConsistencyBufs>,
+    recover_state: SweepSlot<RecoverState, RecoverBufs>,
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
     now_ticks: Cell<u64>,
@@ -548,10 +552,10 @@ impl<D: BlockDev> ArrayCore<D> {
             parity_cover,
             code: RefCell::new(code),
             locks: RangeLockTable::new(),
-            rebuild: RefCell::new(None),
-            scrub: RefCell::new(None),
-            verify: RefCell::new(None),
-            recover_state: RefCell::new(None),
+            rebuild: SweepSlot::new(),
+            scrub: SweepSlot::new(),
+            verify: SweepSlot::new(),
+            recover_state: SweepSlot::new(),
             now_ticks: Cell::new(0),
             dirty: RefCell::new(RegionDirtyTracker::new(region_count)),
             // 32 buffers comfortably covers the deepest realistic op overlap
@@ -1671,29 +1675,29 @@ mod tests {
 
         // 1. Scrub retains N+2P buffers across steps, releases on cancel & completion.
         smol::block_on(core.scrub_step(1)).unwrap();
-        let scrub_ptrs1 = core.scrub.borrow().as_ref().unwrap().buf_ptrs();
+        let scrub_ptrs1 = core.scrub.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(scrub_ptrs1.len(), 7);
         smol::block_on(core.scrub_step(2)).unwrap();
-        let scrub_ptrs2 = core.scrub.borrow().as_ref().unwrap().buf_ptrs();
+        let scrub_ptrs2 = core.scrub.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(scrub_ptrs1, scrub_ptrs2);
         assert!(core.cancel_scrub().is_some());
-        assert!(core.scrub.borrow().is_none());
+        assert!(!core.scrub.is_active());
 
         smol::block_on(core.scrub_step(100)).unwrap();
-        assert!(core.scrub.borrow().is_none());
+        assert!(!core.scrub.is_active());
 
         // 2. Verify retains N+P buffers across steps, releases on cancel & completion.
         smol::block_on(core.verify_step(1)).unwrap();
-        let ver_ptrs1 = core.verify.borrow().as_ref().unwrap().buf_ptrs();
+        let ver_ptrs1 = core.verify.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(ver_ptrs1.len(), 5);
         smol::block_on(core.verify_step(2)).unwrap();
-        let ver_ptrs2 = core.verify.borrow().as_ref().unwrap().buf_ptrs();
+        let ver_ptrs2 = core.verify.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(ver_ptrs1, ver_ptrs2);
         assert!(core.cancel_verify().is_some());
-        assert!(core.verify.borrow().is_none());
+        assert!(!core.verify.is_active());
 
         smol::block_on(core.verify_step(100)).unwrap();
-        assert!(core.verify.borrow().is_none());
+        assert!(!core.verify.is_active());
 
         // 3. Recover retains N+P buffers across dirty-region steps, releases on completion.
         let mut wbuf = AlignedBuf::new(4096);
@@ -1703,33 +1707,33 @@ mod tests {
         }
         let rep1 = smol::block_on(core.recover_step(1)).unwrap();
         assert!(!rep1.progress.done);
-        let rec_ptrs1 = core.recover_state.borrow().as_ref().unwrap().buf_ptrs();
+        let rec_ptrs1 = core.recover_state.with_bufs(RecoverBufs::buf_ptrs).unwrap();
         assert_eq!(rec_ptrs1.len(), 5);
         let rep2 = smol::block_on(core.recover_step(1)).unwrap();
         assert!(!rep2.progress.done);
-        let rec_ptrs2 = core.recover_state.borrow().as_ref().unwrap().buf_ptrs();
+        let rec_ptrs2 = core.recover_state.with_bufs(RecoverBufs::buf_ptrs).unwrap();
         assert_eq!(rec_ptrs1, rec_ptrs2);
         let rep3 = smol::block_on(core.recover_step(10)).unwrap();
         assert!(rep3.progress.done);
-        assert!(core.recover_state.borrow().is_none());
+        assert!(!core.recover_state.is_active());
 
         // 4. Rebuild retains N+P buffers across steps, releases on cancel & completion.
         core.fail_disk(DiskRef::Data(1));
         core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
-        let rb_ptrs0 = core.rebuild.borrow().as_ref().unwrap().buf_ptrs();
+        let rb_ptrs0 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
         assert_eq!(rb_ptrs0.len(), 5);
         smol::block_on(core.rebuild_step(2)).unwrap();
-        let rb_ptrs1 = core.rebuild.borrow().as_ref().unwrap().buf_ptrs();
+        let rb_ptrs1 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
         assert_eq!(rb_ptrs0, rb_ptrs1);
         assert!(core.cancel_rebuild().is_some());
-        assert!(core.rebuild.borrow().is_none());
+        assert!(!core.rebuild.is_active());
 
         core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
         let rb_done = smol::block_on(core.rebuild_step(100)).unwrap();
         assert!(rb_done.progress.done);
-        assert!(core.rebuild.borrow().is_none());
+        assert!(!core.rebuild.is_active());
 
         // 5. Write error path still returns RAII PooledBufs to ScratchPool.
         let free_before = core.scratch.borrow().free_len();
@@ -2442,5 +2446,320 @@ mod tests {
         let ver = smol::block_on(core.verify_step(100)).unwrap();
         assert!(ver.progress.done);
         assert_eq!(ver.mismatched_granules, 0);
+    }
+
+    #[derive(Clone)]
+    struct GatedDev {
+        inner: MemDev,
+        gate_reads: Rc<Cell<bool>>,
+    }
+
+    impl GatedDev {
+        fn new(len: usize) -> Self {
+            Self {
+                inner: MemDev::with_align(len, 4096),
+                gate_reads: Rc::new(Cell::new(false)),
+            }
+        }
+    }
+
+    impl BlockDev for GatedDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            struct WaitGate(Rc<Cell<bool>>);
+            impl std::future::Future for WaitGate {
+                type Output = ();
+                fn poll(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<()> {
+                    if self.0.get() {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                }
+            }
+            WaitGate(Rc::clone(&self.gate_reads)).await;
+            self.inner.read_at(off, buf).await
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            self.inner.write_at(off, buf).await
+        }
+        async fn flush(&self) -> DevResult<()> {
+            self.inner.flush().await
+        }
+    }
+
+    fn make_gated_array(
+        n_data: usize,
+        n_parity: usize,
+    ) -> (Rc<ArrayCore<GatedDev>>, Vec<GatedDev>, Vec<GatedDev>) {
+        let granule = 4096u64;
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let region_count = disk_len as u64 / region;
+        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let data_devs: Vec<GatedDev> = (0..n_data).map(|_| GatedDev::new(disk_len)).collect();
+        let parity_devs: Vec<GatedDev> = (0..n_parity).map(|_| GatedDev::new(disk_len)).collect();
+        let params = IntentParams::new([0x42; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+        let intents: Vec<IntentLog<GatedDev>> = (0..n_parity)
+            .map(|_| {
+                smol::block_on(IntentLog::create(GatedDev::new(ilen), params.clone())).unwrap()
+            })
+            .collect();
+        let core = ArrayCore::new(layout, data_devs.clone(), parity_devs.clone(), intents).unwrap();
+        (core, data_devs, parity_devs)
+    }
+
+    fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.poll(&mut cx)
+    }
+
+    #[test]
+    fn cancel_scrub_mid_await_and_immediate_restart_returns_cancelled_without_mutating_new_run() {
+        let (core, data_devs, parity_devs) = make_gated_array(2, 1);
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x55);
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Corrupt parity granule 0 directly so scrub has a real mismatch to repair.
+        let mut bad = AlignedBuf::new(4096);
+        bad.as_mut_slice().fill(0xFF);
+        smol::block_on(parity_devs[0].write_at(0, &bad)).unwrap();
+        let parity_writes_before = core.parity[0].metrics().dev_writes;
+
+        // Park scrub #1 mid-read on parity[0].
+        parity_devs[0].gate_reads.set(true);
+        let mut stale_fut = Box::pin(core.scrub_step(4));
+        assert!(poll_once(stale_fut.as_mut()).is_pending());
+        assert_eq!(core.scrub_report().unwrap().progress.cursor, 0);
+
+        // Cancel scrub #1 mid-await and IMMEDIATELY start scrub #2.
+        let cancelled = core.cancel_scrub().expect("active scrub cancelled");
+        assert!(cancelled.aborted);
+        assert_eq!(cancelled.progress.cursor, 0);
+        assert!(!core.scrub.is_active());
+
+        let mut fresh_fut = Box::pin(core.scrub_step(1));
+        assert!(
+            poll_once(fresh_fut.as_mut()).is_pending(),
+            "fresh scrub serializes on step_lock until stale step unwinds"
+        );
+
+        // Unblock stale read: stale_fut MUST return Cancelled WITHOUT writing
+        // parity or installing stale state.
+        parity_devs[0].gate_reads.set(false);
+        match poll_once(stale_fut.as_mut()) {
+            std::task::Poll::Ready(Err(ArrayError::Cancelled)) => {}
+            other => panic!("expected Cancelled from stale scrub, got {other:?}"),
+        }
+        assert_eq!(
+            core.parity[0].metrics().dev_writes,
+            parity_writes_before,
+            "cancelled scrub must not rewrite parity after cancel"
+        );
+        assert!(!core.scrub.is_active());
+
+        // Fresh scrub #2 acquires step_lock, repairs granule 0, and completes cleanly.
+        let rep2_step1 = match poll_once(fresh_fut.as_mut()) {
+            std::task::Poll::Ready(Ok(r)) => r,
+            other => panic!("expected Ready(Ok) from fresh scrub, got {other:?}"),
+        };
+        assert!(!rep2_step1.aborted);
+        assert_eq!(rep2_step1.progress.cursor, 1);
+        assert_eq!(rep2_step1.repaired_parity, 1);
+
+        let rep2_done = smol::block_on(core.scrub_step(100)).unwrap();
+        assert!(rep2_done.progress.done);
+        assert!(!rep2_done.aborted);
+        assert_eq!(rep2_done.repaired_parity, 1);
+        assert_eq!(data_devs[0].len_bytes(), 32 * 1024);
+    }
+
+    #[test]
+    fn cancel_verify_mid_await_and_immediate_restart_returns_cancelled_without_mutating_new_run() {
+        let (core, data_devs, _parity_devs) = make_gated_array(2, 1);
+        smol::block_on(core.settle()).unwrap();
+
+        // Advance verify #1 by 2 granules, then park its next step mid-read.
+        let step1 = smol::block_on(core.verify_step(2)).unwrap();
+        assert_eq!(step1.progress.cursor, 2);
+        data_devs[0].gate_reads.set(true);
+        let mut stale_fut = Box::pin(core.verify_step(4));
+        assert!(poll_once(stale_fut.as_mut()).is_pending());
+
+        // Cancel mid-await and immediately start fresh verify #2.
+        let cancelled = core.cancel_verify().expect("active verify cancelled");
+        assert!(cancelled.aborted);
+        assert_eq!(cancelled.progress.cursor, 2);
+
+        let mut fresh_fut = Box::pin(core.verify_step(3));
+        assert!(poll_once(fresh_fut.as_mut()).is_pending());
+
+        // Unblock stale read -> returns Cancelled without mutating run #2.
+        data_devs[0].gate_reads.set(false);
+        match poll_once(stale_fut.as_mut()) {
+            std::task::Poll::Ready(Err(ArrayError::Cancelled)) => {}
+            other => panic!("expected Cancelled from stale verify, got {other:?}"),
+        }
+        assert!(!core.verify.is_active());
+
+        // Fresh verify #2 starts cleanly at cursor 0 -> advances to 3, then finishes.
+        let rep2 = match poll_once(fresh_fut.as_mut()) {
+            std::task::Poll::Ready(Ok(r)) => r,
+            other => panic!("expected Ready(Ok) from fresh verify, got {other:?}"),
+        };
+        assert!(!rep2.aborted);
+        assert_eq!(rep2.progress.cursor, 3);
+        assert_eq!(rep2.clean_granules, 3);
+
+        let done = smol::block_on(core.verify_step(100)).unwrap();
+        assert!(done.progress.done);
+        assert!(!done.aborted);
+        assert_eq!(done.clean_granules, 8);
+    }
+
+    #[test]
+    fn cancel_rebuild_mid_await_and_immediate_restart_aba_returns_cancelled_without_mutating_new_run()
+     {
+        let (core, data_devs, _parity_devs) = make_gated_array(2, 1);
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0xA5);
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0x5A);
+        smol::block_on(core.write(0, 0, &w0)).unwrap();
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Fail Data(0), install spare #1, advance 2 granules.
+        core.fail_disk(DiskRef::Data(0));
+        let spare1 = GatedDev::new(32 * 1024);
+        core.replace_disk(DiskRef::Data(0), spare1, None).unwrap();
+        let rb1_part = smol::block_on(core.rebuild_step(2)).unwrap();
+        assert_eq!(rb1_part.progress.cursor, 2);
+
+        // Park rebuild #1 mid-await during survivor read on Data(1).
+        data_devs[1].gate_reads.set(true);
+        let mut stale_fut = Box::pin(core.rebuild_step(4));
+        assert!(poll_once(stale_fut.as_mut()).is_pending());
+
+        // Cancel rebuild #1 AND immediately restart rebuild #2 on the SAME
+        // target slot (true ABA: Data(0) is `DiskHealth::Rebuilding` again!).
+        let cancelled = core.cancel_rebuild().expect("active rebuild cancelled");
+        assert_eq!(cancelled.progress.cursor, 2);
+        let spare2 = GatedDev::new(32 * 1024);
+        core.replace_disk(DiskRef::Data(0), spare2, None).unwrap();
+        assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+        let run2_buf_ptrs = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
+        let spare2_writes_before = core.data[0].metrics().dev_writes;
+
+        let mut fresh_fut = Box::pin(core.rebuild_step(100));
+        assert!(poll_once(fresh_fut.as_mut()).is_pending());
+
+        // Unblock survivor read: stale_fut MUST see generation mismatch, return
+        // Cancelled, leave spare2 untouched (0 writes), keep Data(0) Rebuilding
+        // at cursor 0, and preserve run #2's retained buffers.
+        data_devs[1].gate_reads.set(false);
+        match poll_once(stale_fut.as_mut()) {
+            std::task::Poll::Ready(Err(ArrayError::Cancelled)) => {}
+            other => panic!("expected Cancelled from stale rebuild, got {other:?}"),
+        }
+        assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+        assert_eq!(
+            core.data[0].metrics().dev_writes,
+            spare2_writes_before,
+            "cancelled rebuild must not write into restarted rebuild's spare"
+        );
+        assert_eq!(core.rebuild_report().unwrap().progress.cursor, 0);
+        assert_eq!(
+            core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap(),
+            run2_buf_ptrs,
+            "cancelled rebuild drop must not clobber restarted rebuild's buffers"
+        );
+
+        // Fresh rebuild #2 acquires step_lock and completes cleanly to Healthy.
+        let done = match poll_once(fresh_fut.as_mut()) {
+            std::task::Poll::Ready(Ok(r)) => r,
+            other => panic!("expected Ready(Ok) from fresh rebuild, got {other:?}"),
+        };
+        assert!(done.progress.done);
+        assert_eq!(done.progress.cursor, 8);
+        assert_eq!(core.data[0].health(), DiskHealth::Healthy);
+        assert!(!core.rebuild.is_active());
+
+        let mut r0 = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap();
+        assert_eq!(r0.as_slice(), &[0xA5; 4096]);
+    }
+
+    #[test]
+    fn degraded_while_waiting_on_step_lock_does_not_install_phantom_consistency_sweep() {
+        // 1. Scrub: waiter passes pre-lock health check and parks on step_lock;
+        //    in-flight run cancels and a disk fails before waiter acquires lock.
+        let (core, data_devs, _parity_devs) = make_gated_array(2, 1);
+        smol::block_on(core.settle()).unwrap();
+
+        data_devs[0].gate_reads.set(true);
+        let mut fut1 = Box::pin(core.scrub_step(100));
+        assert!(poll_once(fut1.as_mut()).is_pending());
+
+        let mut waiter = Box::pin(core.scrub_step(1));
+        assert!(poll_once(waiter.as_mut()).is_pending());
+
+        assert!(core.cancel_scrub().is_some());
+        core.fail_disk(DiskRef::Data(1));
+        data_devs[0].gate_reads.set(false);
+        assert!(matches!(
+            poll_once(fut1.as_mut()),
+            std::task::Poll::Ready(Err(ArrayError::Cancelled))
+        ));
+
+        assert!(matches!(
+            poll_once(waiter.as_mut()),
+            std::task::Poll::Ready(Err(ArrayError::Geometry("scrub requires a healthy array")))
+        ));
+        assert!(
+            core.scrub_report().is_none() && !core.scrub.is_active(),
+            "degraded waiter must not install a phantom active scrub"
+        );
+
+        // 2. Verify: waiter parks on step_lock while run 1 completes normally,
+        //    then a disk fails before waiter polls again.
+        let (core2, data_devs2, _parity_devs2) = make_gated_array(2, 1);
+        smol::block_on(core2.settle()).unwrap();
+
+        data_devs2[0].gate_reads.set(true);
+        let mut v1 = Box::pin(core2.verify_step(100));
+        assert!(poll_once(v1.as_mut()).is_pending());
+
+        let mut v_waiter = Box::pin(core2.verify_step(1));
+        assert!(poll_once(v_waiter.as_mut()).is_pending());
+
+        data_devs2[0].gate_reads.set(false);
+        let rep1 = match poll_once(v1.as_mut()) {
+            std::task::Poll::Ready(Ok(r)) => r,
+            other => panic!("expected v1 completion, got {other:?}"),
+        };
+        assert!(rep1.progress.done);
+        assert!(!core2.verify.is_active());
+
+        core2.fail_disk(DiskRef::Data(1));
+        assert!(matches!(
+            poll_once(v_waiter.as_mut()),
+            std::task::Poll::Ready(Err(ArrayError::Geometry("verify requires a healthy array")))
+        ));
+        assert!(
+            core2.verify_report().is_none() && !core2.verify.is_active(),
+            "degraded waiter must not install a phantom active verify"
+        );
     }
 }

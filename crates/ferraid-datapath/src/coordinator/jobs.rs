@@ -512,6 +512,10 @@ where
                 after_step(&r).await;
                 last = Some(r);
             }
+            // `ArrayError::Cancelled` means this step's SweepGen was already
+            // cancelled (and possibly superseded by a restarted run); never
+            // invoke `cancel_fn()` here or we could cancel the successor run.
+            Err(ArrayError::Cancelled) => return StepJobOutcome::Cancelled(last),
             Err(e) => return StepJobOutcome::Failed(last, e),
         }
     }
@@ -1113,5 +1117,54 @@ mod tests {
         assert!(!registry.rebuild.running());
         assert!(registry.rebuild.op_progress().is_none());
         assert_eq!(registry.history_snapshot(), vec![completed, idle_done]);
+    }
+
+    #[test]
+    fn drive_step_job_cancelled_error_does_not_call_cancel_fn() {
+        let job = BackgroundJob::new(4096, true);
+        let shutdown = Cell::new(false);
+        let calls = Cell::new(0u32);
+        let cancel_called = Cell::new(false);
+
+        let fut = drive_step_job_with_hook(
+            &job,
+            &shutdown,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                async move {
+                    if n == 0 {
+                        Ok(scrub_report(1, 4, false, &[]))
+                    } else {
+                        Err(ArrayError::Cancelled)
+                    }
+                }
+            },
+            || {
+                cancel_called.set(true);
+                Some(scrub_report(9, 9, true, &[]))
+            },
+            |r| LiveJobSnapshot::Scrub(r.clone()),
+            |r| r.progress.cursor >= r.progress.total,
+            |_| async {},
+        );
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        let outcome = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("drive_step_job_with_hook unexpectedly parked"),
+        };
+
+        assert!(
+            !cancel_called.get(),
+            "cancel_fn must not run on ArrayError::Cancelled"
+        );
+        match outcome {
+            StepJobOutcome::Cancelled(Some(r)) => {
+                assert_eq!(r.progress.cursor, 1);
+                assert_eq!(r.progress.total, 4);
+            }
+            other => panic!("expected Cancelled(Some(last)), got {other:?}"),
+        }
     }
 }

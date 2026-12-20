@@ -23,6 +23,36 @@ pub enum IoOpKind {
     IntentFlush,
 }
 
+/// Classification of a [`DevError`] carried by [`CoreDiskError`].
+///
+/// Mirrors [`DevError::is_fatal`] without collapsing [`DevError::InvalidRange`]
+/// (a non-fatal caller/alignment error) into [`DevErrorClass::Fatal`] (a hard
+/// media or dead-device failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevErrorClass {
+    /// Permanent media/device failure (`DevError::Io { transient: false }` or
+    /// `DevError::Dead`).
+    Fatal,
+    /// Retryable transient IO error (`DevError::Io { transient: true }`).
+    Transient,
+    /// Non-fatal caller/bounds/alignment rejection (`DevError::InvalidRange`).
+    InvalidRange,
+}
+
+impl DevErrorClass {
+    /// True iff this error class represents a fatal media/device failure
+    /// (agrees identically with [`DevError::is_fatal`]).
+    pub fn is_fatal(self) -> bool {
+        matches!(self, DevErrorClass::Fatal)
+    }
+
+    /// True iff this error class represents a retryable transient IO error.
+    pub fn is_transient(self) -> bool {
+        matches!(self, DevErrorClass::Transient)
+    }
+}
+
 /// Pure, clock-free record of the most recent device or intent-log IO error
 /// observed on a disk. Wall-clock age (`last_error_age_ms`) is tracked outside
 /// `ferraid-core` at the OS boundary.
@@ -32,7 +62,8 @@ pub struct CoreDiskError {
     pub offset: u64,
     /// Raw OS errno when available; `None` for `DevError::Dead` / `InvalidRange`.
     pub errno: Option<i32>,
-    pub transient: bool,
+    /// Failure classification matching [`DevError::is_fatal`].
+    pub class: DevErrorClass,
 }
 
 impl CoreDiskError {
@@ -43,15 +74,35 @@ impl CoreDiskError {
                 op,
                 offset,
                 errno: Some(errno),
-                transient,
+                class: if transient {
+                    DevErrorClass::Transient
+                } else {
+                    DevErrorClass::Fatal
+                },
             },
-            DevError::Dead | DevError::InvalidRange => Self {
+            DevError::Dead => Self {
                 op,
                 offset,
                 errno: None,
-                transient: false,
+                class: DevErrorClass::Fatal,
+            },
+            DevError::InvalidRange => Self {
+                op,
+                offset,
+                errno: None,
+                class: DevErrorClass::InvalidRange,
             },
         }
+    }
+
+    /// True iff this error represents a fatal media/device failure.
+    pub fn is_fatal(&self) -> bool {
+        self.class.is_fatal()
+    }
+
+    /// True iff this error represents a retryable transient IO error.
+    pub fn is_transient(&self) -> bool {
+        self.class.is_transient()
     }
 }
 
@@ -118,4 +169,78 @@ pub struct DiskMetrics {
     pub intent_errors: u64,
     /// Most recent IO error observed on this disk (device or intent log).
     pub last_error: Option<CoreDiskError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_error_class_matches_dev_error_fatality_across_all_variants() {
+        let cases = [
+            (
+                DevError::Io {
+                    errno: 5,
+                    transient: false,
+                },
+                Some(5),
+                DevErrorClass::Fatal,
+                true,
+                false,
+                "\"fatal\"",
+            ),
+            (
+                DevError::Io {
+                    errno: 11,
+                    transient: true,
+                },
+                Some(11),
+                DevErrorClass::Transient,
+                false,
+                true,
+                "\"transient\"",
+            ),
+            (
+                DevError::Dead,
+                None,
+                DevErrorClass::Fatal,
+                true,
+                false,
+                "\"fatal\"",
+            ),
+            (
+                DevError::InvalidRange,
+                None,
+                DevErrorClass::InvalidRange,
+                false,
+                false,
+                "\"invalid_range\"",
+            ),
+        ];
+
+        for (
+            dev_err,
+            expected_errno,
+            expected_class,
+            expected_fatal,
+            expected_transient,
+            json_tag,
+        ) in cases
+        {
+            let ce = CoreDiskError::from_dev_error(IoOpKind::Read, 4096, &dev_err);
+            assert_eq!(ce.op, IoOpKind::Read);
+            assert_eq!(ce.offset, 4096);
+            assert_eq!(ce.errno, expected_errno);
+            assert_eq!(ce.class, expected_class);
+            assert_eq!(ce.is_fatal(), expected_fatal);
+            assert_eq!(ce.is_fatal(), dev_err.is_fatal());
+            assert_eq!(ce.is_transient(), expected_transient);
+
+            let class_json = serde_json::to_string(&ce.class).unwrap();
+            assert_eq!(class_json, json_tag);
+            let roundtrip: CoreDiskError =
+                serde_json::from_str(&serde_json::to_string(&ce).unwrap()).unwrap();
+            assert_eq!(roundtrip, ce);
+        }
+    }
 }

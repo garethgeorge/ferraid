@@ -26,11 +26,21 @@ impl RecoverBufs {
             parity_out: (0..n_parity).map(|_| AlignedBuf::new(gsize)).collect(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
+        self.shards
+            .iter()
+            .chain(self.parity_out.iter())
+            .map(AlignedBuf::as_ptr)
+            .collect()
+    }
 }
 
 /// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`]). The
 /// embedded report is the single progress record — steps mutate it in place;
-/// the getter and each step's return value are clones of it.
+/// the getter and each step's return value are clones of it. Buffers and
+/// step serialization are managed by [`super::sweep::SweepSlot`].
 pub(super) struct RecoverState {
     /// The dirty union snapshot at start, kept DENSE (1 bit/region — never
     /// materialize the indices: a fresh all-dirty 20 TB array would cost
@@ -45,23 +55,6 @@ pub(super) struct RecoverState {
     /// INDEX, unlike the report's cursor which counts regions done).
     next_region: u64,
     report: RecoveryReport,
-    /// Retained sweep buffers temporarily taken out during each step so no
-    /// `RefCell` borrow spans an `.await`.
-    bufs: Option<RecoverBufs>,
-}
-
-#[cfg(test)]
-impl RecoverState {
-    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
-        let Some(b) = self.bufs.as_ref() else {
-            return Vec::new();
-        };
-        b.shards
-            .iter()
-            .chain(b.parity_out.iter())
-            .map(AlignedBuf::as_ptr)
-            .collect()
-    }
 }
 
 /// Progress + counters of a recovery, returned by every
@@ -136,75 +129,61 @@ impl<D: BlockDev> ArrayCore<D> {
     /// a fatal read error on a member believed HEALTHY still aborts with it
     /// marked Failed: recovery cannot trust a codeword it could not read.
     pub async fn recover_step(&self, max_regions: u64) -> Result<RecoveryReport, ArrayError> {
-        // First call: snapshot the dirty union as the (dense) work list.
-        if self.recover_state.borrow().is_none() {
-            let dirty = self.dirty_region_union();
-            let all_clean = self.writable_parity().all(|p| p.was_clean_shutdown());
-            if all_clean && dirty.is_empty() {
-                self.release_failed_devices();
-                return Ok(RecoveryReport {
-                    progress: recovery_progress(0, 0, true),
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    was_clean: true,
-                });
-            }
-            let region_cap = dirty.len();
-            let regions_total = dirty.count_ones();
-            *self.recover_state.borrow_mut() = Some(RecoverState {
-                work: dirty,
-                recovered_clean: Bitset::new(region_cap),
-                next_region: 0,
-                report: RecoveryReport {
-                    progress: recovery_progress(0, regions_total, false),
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    was_clean: false,
-                },
-                bufs: None,
-            });
-        }
-
         let g = self.layout.granule_size();
         let gsize = g as usize;
         let n_data = self.data.len();
         let n_parity = self.parity.len();
 
-        // This step's batch: the next `max_regions` set bits at/after the
-        // scan cursor (a bounded, step-sized materialization only).
-        let (batch, mut report, bufs) = {
-            let mut slot = self.recover_state.borrow_mut();
-            let st = slot.as_mut().expect("state initialized above");
-            let batch: Vec<u64> = st
-                .work
-                .ones()
-                .filter(|&r| r >= st.next_region)
-                .take(max_regions as usize)
-                .collect();
-            let bufs = st
-                .bufs
-                .take()
-                .or_else(|| (!batch.is_empty()).then(|| RecoverBufs::new(n_data, n_parity, gsize)));
-            (batch, st.report, bufs)
+        // First call: snapshot the dirty union as the (dense) work list (or
+        // take the clean-shutdown fast path). Subsequent calls reuse the
+        // retained `N + P` sweep buffers under `SweepSlot`'s `step_lock`.
+        let Some((mut step, (batch, mut report))) = self
+            .recover_state
+            .begin_or_try_init(
+                || {
+                    let dirty = self.dirty_region_union();
+                    let all_clean = self.writable_parity().all(|p| p.was_clean_shutdown());
+                    if all_clean && dirty.is_empty() {
+                        return None;
+                    }
+                    let region_cap = dirty.len();
+                    let regions_total = dirty.count_ones();
+                    Some(RecoverState {
+                        work: dirty,
+                        recovered_clean: Bitset::new(region_cap),
+                        next_region: 0,
+                        report: RecoveryReport {
+                            progress: recovery_progress(0, regions_total, false),
+                            granules_rewritten: 0,
+                            unrecoverable_granules: 0,
+                            was_clean: false,
+                        },
+                    })
+                },
+                |st| {
+                    let batch: Vec<u64> = st
+                        .work
+                        .ones()
+                        .filter(|&r| r >= st.next_region)
+                        .take(max_regions as usize)
+                        .collect();
+                    (batch, st.report)
+                },
+                |_, (batch, _)| !batch.is_empty(),
+                || RecoverBufs::new(n_data, n_parity, gsize),
+            )
+            .await
+        else {
+            self.release_failed_devices();
+            return Ok(RecoveryReport {
+                progress: recovery_progress(0, 0, true),
+                granules_rewritten: 0,
+                unrecoverable_granules: 0,
+                was_clean: true,
+            });
         };
 
-        struct RestoreRecoverBufs<'a, D: BlockDev> {
-            core: &'a ArrayCore<D>,
-            bufs: Option<RecoverBufs>,
-        }
-        impl<D: BlockDev> Drop for RestoreRecoverBufs<'_, D> {
-            fn drop(&mut self) {
-                if let Some(bufs) = self.bufs.take()
-                    && let Ok(mut slot) = self.core.recover_state.try_borrow_mut()
-                    && let Some(st) = slot.as_mut()
-                {
-                    st.bufs = Some(bufs);
-                }
-            }
-        }
-        let mut buf_guard = RestoreRecoverBufs { core: self, bufs };
-
-        if let Some(bufs) = buf_guard.bufs.as_mut() {
+        if let (tok, Some(bufs)) = step.split_mut() {
             for &region in &batch {
                 let rstart = region * self.layout.region_size();
                 let rend = (rstart + self.layout.region_size()).min(self.parity_cover);
@@ -263,13 +242,13 @@ impl<D: BlockDev> ArrayCore<D> {
                 report.progress.cursor += 1;
                 // Persist progress after every region so an error retry (or a
                 // status snapshot) sees the true cursor.
-                if let Some(st) = self.recover_state.borrow_mut().as_mut() {
+                tok.update_state(|st| {
                     if !region_unrecoverable {
                         st.recovered_clean.set(region);
                     }
                     st.next_region = region + 1;
                     st.report = report;
-                }
+                })?;
             }
         }
 
@@ -283,16 +262,10 @@ impl<D: BlockDev> ArrayCore<D> {
         // disks are deliberately NOT flushed here: recovery never writes them
         // and their durable contents are the ground truth it just read.
         let proof = self.flush_writable_parity().await?;
-        let recovered_clean = {
-            let slot = self.recover_state.borrow();
-            slot.as_ref()
-                .expect("recover state present until settled")
-                .recovered_clean
-                .clone()
-        };
+        let recovered_clean = step.read_state(|st| st.recovered_clean.clone())?;
         self.settle_recovered_parity_logs(proof, &recovered_clean)
             .await?;
-        *self.recover_state.borrow_mut() = None;
+        step.finish()?;
         self.release_failed_devices();
 
         if report.unrecoverable_granules > 0 {
@@ -392,6 +365,6 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Live snapshot of the in-flight recovery, if one is running (equal to
     /// what the last `recover_step` returned, with `done == false`).
     pub fn recovery_report(&self) -> Option<RecoveryReport> {
-        self.recover_state.borrow().as_ref().map(|st| st.report)
+        self.recover_state.with_state(|st| st.report)
     }
 }

@@ -14,5 +14,5 @@ pub mod parity;
 
 pub use data::DataDiskManager;
 pub use managed::ManagedDisk;
-pub use metrics::{CoreDiskError, DiskMetrics, IoOpKind};
+pub use metrics::{CoreDiskError, DevErrorClass, DiskMetrics, IoOpKind};
 pub use parity::{ExternalIntentErrorPolicy, IntentLocation, IntentMeteredDev, ParityDiskManager};

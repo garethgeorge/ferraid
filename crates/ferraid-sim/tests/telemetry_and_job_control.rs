@@ -30,7 +30,7 @@ use ferraid_core::array::{
     OpKind, VERIFY_MISMATCH_SAMPLE_CAP,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
-use ferraid_core::disk::{DiskMetrics, IntentMeteredDev, IoOpKind};
+use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
@@ -395,7 +395,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     assert_eq!(rig.core.stats().inflight, 0);
 
     // Transient read error: bumps read_errors + transient_errors, records
-    // CoreDiskError { op: Read, offset: 8192, errno: Some(_), transient: true },
+    // CoreDiskError { op: Read, offset: 8192, errno: Some(_), class: Transient },
     // disk stays Healthy (failed == 0).
     rig.data[0].push_fault(DevOp::Read, FaultAction::ErrIo { transient: true });
     {
@@ -424,7 +424,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     assert_eq!(last.op, IoOpKind::Read);
     assert_eq!(last.offset, 8192);
     assert!(last.errno.is_some());
-    assert!(last.transient);
+    assert_eq!(last.class, DevErrorClass::Transient);
 
     // Fatal write error on Data(1): bumps write_errors, does NOT bump
     // transient_errors, transitions disk to Failed (failed == 1), stamps
@@ -455,7 +455,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     assert_eq!(last1.op, IoOpKind::Write);
     assert_eq!(last1.offset, 12288);
     assert!(last1.errno.is_some());
-    assert!(!last1.transient);
+    assert_eq!(last1.class, DevErrorClass::Fatal);
 
     // Direct IntentMeteredDev verification (read/write/flush + cancellation + errors).
     let shared = Rc::new(Cell::new(DiskMetrics::default()));
@@ -490,7 +490,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
         let e1 = snap1.last_error.unwrap();
         assert_eq!(e1.op, IoOpKind::IntentRead);
         assert_eq!(e1.offset, 4096);
-        assert!(e1.transient);
+        assert_eq!(e1.class, DevErrorClass::Transient);
 
         assert!(metered.flush().await.is_err());
         let snap2 = m_shared.get();
@@ -500,7 +500,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
         let e2 = snap2.last_error.unwrap();
         assert_eq!(e2.op, IoOpKind::IntentFlush);
         assert_eq!(e2.offset, 0);
-        assert!(!e2.transient);
+        assert_eq!(e2.class, DevErrorClass::Fatal);
     });
 }
 
@@ -577,7 +577,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
         assert_eq!(pm.intent_errors, 1);
         let last = pm.last_error.expect("last_error set on intent EIO");
         assert_eq!(last.op, expected_op);
-        assert!(!last.transient);
+        assert_eq!(last.class, DevErrorClass::Fatal);
         assert_eq!(core.stats().intent_errors, 1);
         assert_stats_sum_matches_disks(&core);
     }

@@ -10,6 +10,7 @@ use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 
 use super::status::{OpKind, OpUnit, Progress};
+use super::sweep::{SweepStepGuard, SweepToken};
 use super::{ArrayCore, ArrayError, DiskHealth};
 
 /// Progress + counters of a rebuild, returned by every [`ArrayCore::rebuild_step`]
@@ -26,7 +27,7 @@ pub struct RebuildReport {
     pub read_errors: u64,
 }
 
-/// Reusable `N + P` granule buffers retained inside [`RebuildState`] across
+/// Reusable `N + P` granule buffers retained inside `ArrayCore::rebuild` across
 /// `rebuild_step` calls (released on completion, cancellation, or spare failure)
 /// so rebuild reconstruction neither allocates per granule nor contends with
 /// live guest RMW writes in `ArrayCore::scratch`.
@@ -42,28 +43,20 @@ impl RebuildBufs {
             is_present: vec![false; total_members],
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
+        self.members.iter().map(AlignedBuf::as_ptr).collect()
+    }
 }
 
-/// In-flight rebuild state: report + error baseline + retained reconstruction
-/// buffers.
+/// In-flight rebuild state: report + error baseline (buffers and generation
+/// lifecycle are managed by [`super::sweep::SweepSlot`]).
 pub(super) struct RebuildState {
     report: RebuildReport,
     /// `stats().read_errors` when the rebuild began, so the report carries
     /// the errors attributable to this rebuild's lifetime as a delta.
     read_errors_base: u64,
-    /// Temporarily taken out while a step executes so no `RefCell` borrow is
-    /// held across `.await`, then restored on exit unless cleared.
-    bufs: Option<RebuildBufs>,
-}
-
-#[cfg(test)]
-impl RebuildState {
-    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
-        self.bufs
-            .as_ref()
-            .map(|b| b.members.iter().map(AlignedBuf::as_ptr).collect())
-            .unwrap_or_default()
-    }
 }
 
 impl<D: BlockDev> ArrayCore<D> {
@@ -112,16 +105,12 @@ impl<D: BlockDev> ArrayCore<D> {
         // A rebuild whose target has since gone Failed or Absent (a fatal spare
         // error self-marked it, an admin failed it, or the spare vanished) can
         // never finish; discard the stale state so it doesn't block this replace.
-        let stale = self.rebuild.borrow().as_ref().is_some_and(|st| {
-            match self.member(st.report.target).health() {
+        self.rebuild
+            .clear_if(|st| match self.member(st.report.target).health() {
                 DiskHealth::Failed | DiskHealth::Absent => true,
                 DiskHealth::Rebuilding | DiskHealth::Healthy => false,
-            }
-        });
-        if stale {
-            *self.rebuild.borrow_mut() = None;
-        }
-        if self.rebuild.borrow().is_some() {
+            });
+        if self.rebuild.is_active() {
             return Err(ArrayError::Geometry("another rebuild is in progress"));
         }
         let required = match disk {
@@ -175,21 +164,23 @@ impl<D: BlockDev> ArrayCore<D> {
                 self.layout.granule_size() as usize,
             )
         });
-        *self.rebuild.borrow_mut() = Some(RebuildState {
-            report: RebuildReport {
-                target: disk,
-                progress: Progress {
-                    kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: start_granule,
-                    total,
-                    done: false,
+        self.rebuild.install(
+            RebuildState {
+                report: RebuildReport {
+                    target: disk,
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: start_granule,
+                        total,
+                        done: false,
+                    },
+                    read_errors: 0,
                 },
-                read_errors: 0,
+                read_errors_base: self.stats().read_errors,
             },
-            read_errors_base: self.stats().read_errors,
             bufs,
-        });
+        );
         Ok(())
     }
 
@@ -197,9 +188,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// what the last `rebuild_step` returned, with `done == false`).
     pub fn rebuild_report(&self) -> Option<RebuildReport> {
         self.rebuild
-            .borrow()
-            .as_ref()
-            .map(|st| self.refresh_report(st.report, st.read_errors_base))
+            .with_state(|st| self.refresh_report(st.report, st.read_errors_base))
     }
 
     /// Cancel an in-flight rebuild, clearing the core's rebuild state,
@@ -208,7 +197,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// (and parity intent handle, if any), and returning the partial
     /// [`RebuildReport`]. Returns `None` if no rebuild is currently in progress.
     pub fn cancel_rebuild(&self) -> Option<RebuildReport> {
-        let st = self.rebuild.borrow_mut().take()?;
+        let st = self.rebuild.cancel()?;
         let report = self.refresh_report(st.report, st.read_errors_base);
         let target = self.member(report.target);
         if target.health() == DiskHealth::Rebuilding {
@@ -227,6 +216,72 @@ impl<D: BlockDev> ArrayCore<D> {
         report
     }
 
+    /// Reconstruct and write a single granule onto `target_ref` under the
+    /// granule's stripe lock, checking both generation liveness (`tok`) and
+    /// `DiskHealth::Rebuilding` around every `.await`.
+    async fn rebuild_one_granule(
+        &self,
+        tok: SweepToken<'_, RebuildState, RebuildBufs>,
+        target_ref: DiskRef,
+        target_idx: usize,
+        granule: u64,
+        bufs: &mut RebuildBufs,
+    ) -> Result<(), ArrayError> {
+        let g = self.layout.granule_size();
+        let target = self.member(target_ref);
+        let gstart = self.layout.granule_start(granule);
+        let _guard = self.locks.lock(granule..granule + 1).await;
+        tok.ensure_current()?;
+        if target.health() != DiskHealth::Rebuilding {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        let rec_res = self
+            .reconstruct_missing_into(granule, &mut bufs.members, &mut bufs.is_present)
+            .await;
+        tok.ensure_current()?;
+        rec_res?;
+        if target.health() != DiskHealth::Rebuilding {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        if bufs.is_present[target_idx] {
+            return Err(ArrayError::Geometry("rebuild target not missing"));
+        }
+
+        // Write the reconstructed granule directly (no staging copy), its
+        // visible length clamped to the device end for a data disk's tail
+        // granule or `parity_cover` for a parity disk's partial final granule.
+        let write_len = match target_ref {
+            DiskRef::Data(_) => (target.len() - gstart).min(g) as usize,
+            DiskRef::Parity(_) => (self.parity_cover - gstart).min(g) as usize,
+        };
+        let content = &mut bufs.members[target_idx];
+        content.set_len(write_len);
+        let write_res = target.write_at(gstart, content).await;
+        tok.ensure_current()?;
+        write_res?;
+        Ok(())
+    }
+
+    /// If `step` is STILL the active rebuild generation and `target` left
+    /// `Rebuilding` (spare died or admin failed it), clear the dead rebuild
+    /// state and release the dead spare's handles. Never touches a newer
+    /// generation if `step` was cancelled and replaced.
+    fn cleanup_dead_rebuild(
+        &self,
+        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        target: DiskRef,
+    ) {
+        if step.is_current()
+            && self.member(target).health() != DiskHealth::Rebuilding
+            && step.abort_if_current()
+        {
+            self.member(target).drop_dev();
+            if let DiskRef::Parity(j) = target {
+                self.parity[j as usize].drop_intent();
+            }
+        }
+    }
+
     /// Advance the in-flight rebuild by up to `max_granules` granules.
     /// Resumable and executor-agnostic: the caller (coordinator, sim, or
     /// CLI-driven loop) decides pacing. Coexists with live IO via the
@@ -237,66 +292,41 @@ impl<D: BlockDev> ArrayCore<D> {
     /// rebuild state is dropped so a fresh `replace_disk` with a new spare
     /// can start cleanly. A fatal error on a survivor mid-reconstruction
     /// follows `reconstruct_missing_into`'s mark-and-retry policy; other errors
-    /// leave the rebuild resumable.
+    /// leave the rebuild resumable. If `cancel_rebuild` fires while a step is
+    /// suspended at an `.await`, the step returns [`ArrayError::Cancelled`]
+    /// without mutating any restarted run.
     pub async fn rebuild_step(&self, max_granules: u64) -> Result<RebuildReport, ArrayError> {
-        let (report, read_errors_base, bufs) = {
-            let mut slot = self.rebuild.borrow_mut();
-            let Some(st) = slot.as_mut() else {
-                return Err(ArrayError::Geometry("no rebuild in progress"));
-            };
-            let need_bufs =
-                max_granules > 0 && st.report.progress.cursor < st.report.progress.total;
-            let bufs = st.bufs.take().or_else(|| {
-                need_bufs.then(|| {
+        let (mut step, (report, read_errors_base)) = self
+            .rebuild
+            .begin_existing(
+                ArrayError::Geometry("no rebuild in progress"),
+                |st| (st.report, st.read_errors_base),
+                |st, _| max_granules > 0 && st.report.progress.cursor < st.report.progress.total,
+                || {
                     RebuildBufs::new(
                         self.data.len() + self.parity.len(),
                         self.layout.granule_size() as usize,
                     )
-                })
-            });
-            (st.report, st.read_errors_base, bufs)
-        };
+                },
+            )
+            .await?;
         let target = report.target;
         let res = self
-            .rebuild_step_inner(report, read_errors_base, bufs, max_granules)
+            .rebuild_step_inner(&mut step, report, read_errors_base, max_granules)
             .await;
-        if res.is_err() && self.member(target).health() != DiskHealth::Rebuilding {
-            // The spare died (or was administratively failed): this rebuild
-            // can never complete. Clear the state and release spare handles so
-            // replace can run again.
-            *self.rebuild.borrow_mut() = None;
-            self.member(target).drop_dev();
-            if let DiskRef::Parity(j) = target {
-                self.parity[j as usize].drop_intent();
-            }
+        if res.is_err() {
+            self.cleanup_dead_rebuild(&mut step, target);
         }
         res
     }
 
     async fn rebuild_step_inner(
         &self,
+        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         mut report: RebuildReport,
         read_errors_base: u64,
-        bufs: Option<RebuildBufs>,
         max_granules: u64,
     ) -> Result<RebuildReport, ArrayError> {
-        struct RestoreRebuildBufs<'a, D: BlockDev> {
-            core: &'a ArrayCore<D>,
-            bufs: Option<RebuildBufs>,
-        }
-        impl<D: BlockDev> Drop for RestoreRebuildBufs<'_, D> {
-            fn drop(&mut self) {
-                if let Some(bufs) = self.bufs.take()
-                    && let Ok(mut slot) = self.core.rebuild.try_borrow_mut()
-                    && let Some(st) = slot.as_mut()
-                {
-                    st.bufs = Some(bufs);
-                }
-            }
-        }
-        let mut buf_guard = RestoreRebuildBufs { core: self, bufs };
-
-        let g = self.layout.granule_size();
         let target = self.member(report.target);
         let total = report.progress.total;
         let target_idx = match report.target {
@@ -304,70 +334,42 @@ impl<D: BlockDev> ArrayCore<D> {
             DiskRef::Parity(j) => self.data.len() + j as usize,
         };
 
+        step.ensure_current()?;
         if target.health() != DiskHealth::Rebuilding {
-            *self.rebuild.borrow_mut() = None;
             return Err(ArrayError::Dev(DevError::Dead));
         }
 
-        if let Some(bufs) = buf_guard.bufs.as_mut() {
+        if let (tok, Some(bufs)) = step.split_mut() {
             for _ in 0..max_granules {
                 if report.progress.cursor >= total {
                     break;
                 }
                 let granule = report.progress.cursor;
-                let gstart = self.layout.granule_start(granule);
-                {
-                    let _guard = self.locks.lock(granule..granule + 1).await;
-                    if target.health() != DiskHealth::Rebuilding {
-                        *self.rebuild.borrow_mut() = None;
-                        return Err(ArrayError::Dev(DevError::Dead));
-                    }
-                    self.reconstruct_missing_into(granule, &mut bufs.members, &mut bufs.is_present)
-                        .await?;
-                    if target.health() != DiskHealth::Rebuilding {
-                        *self.rebuild.borrow_mut() = None;
-                        return Err(ArrayError::Dev(DevError::Dead));
-                    }
-                    if bufs.is_present[target_idx] {
-                        return Err(ArrayError::Geometry("rebuild target not missing"));
-                    }
-
-                    // Write the reconstructed granule directly (no staging
-                    // copy), its visible length clamped to the device end for a
-                    // data disk's tail granule or `parity_cover` for a parity
-                    // disk's partial final granule.
-                    let write_len = match report.target {
-                        DiskRef::Data(_) => (target.len() - gstart).min(g) as usize,
-                        DiskRef::Parity(_) => (self.parity_cover - gstart).min(g) as usize,
-                    };
-                    let content = &mut bufs.members[target_idx];
-                    content.set_len(write_len);
-                    target.write_at(gstart, content).await?;
-                }
+                self.rebuild_one_granule(tok, report.target, target_idx, granule, bufs)
+                    .await?;
                 report.progress.cursor += 1;
                 report = self.refresh_report(report, read_errors_base);
-                if let Some(st) = self.rebuild.borrow_mut().as_mut() {
-                    st.report = report;
-                }
+                tok.update_state(|st| st.report = report)?;
             }
         }
 
         report = self.refresh_report(report, read_errors_base);
         report.progress.done = report.progress.cursor >= total;
         if report.progress.done {
+            step.ensure_current()?;
             if target.health() != DiskHealth::Rebuilding {
-                *self.rebuild.borrow_mut() = None;
                 return Err(ArrayError::Dev(DevError::Dead));
             }
-            target.flush().await?;
+            let flush_res = target.flush().await;
+            step.ensure_current()?;
+            flush_res?;
             // Re-check after the flush await: an admin `fail` during flush
             // must never be overwritten back to `Healthy`.
             if target.health() != DiskHealth::Rebuilding {
-                *self.rebuild.borrow_mut() = None;
                 return Err(ArrayError::Dev(DevError::Dead));
             }
+            step.finish()?;
             target.set_health(DiskHealth::Healthy);
-            *self.rebuild.borrow_mut() = None;
             log::info!("rebuild of {:?} complete ({total} granules)", report.target,);
         }
         Ok(report)
@@ -378,13 +380,20 @@ impl<D: BlockDev> ArrayCore<D> {
     /// the target spare. Used before resuming a crashed parity rebuild whose
     /// `rebuild.state` checkpoint had `clean_pause == false`.
     pub async fn rebuild_regions(&self, regions: &[u64]) -> Result<(), ArrayError> {
-        let target_ref = {
-            let slot = self.rebuild.borrow();
-            let Some(st) = slot.as_ref() else {
-                return Err(ArrayError::Geometry("no rebuild in progress"));
-            };
-            st.report.target
-        };
+        let (mut step, target_ref) = self
+            .rebuild
+            .begin_existing(
+                ArrayError::Geometry("no rebuild in progress"),
+                |st| st.report.target,
+                |_, _| !regions.is_empty(),
+                || {
+                    RebuildBufs::new(
+                        self.data.len() + self.parity.len(),
+                        self.layout.granule_size() as usize,
+                    )
+                },
+            )
+            .await?;
         let DiskRef::Parity(j) = target_ref else {
             return Err(ArrayError::Geometry(
                 "rebuild_regions applies only to parity rebuilds",
@@ -393,25 +402,18 @@ impl<D: BlockDev> ArrayCore<D> {
         if regions.is_empty() {
             return Ok(());
         }
-        let target = self.member(target_ref);
-        if target.health() != DiskHealth::Rebuilding {
-            *self.rebuild.borrow_mut() = None;
-            target.drop_dev();
-            self.parity[j as usize].drop_intent();
-            return Err(ArrayError::Dev(DevError::Dead));
-        }
-
-        let res = self.rebuild_regions_inner(target_ref, j, regions).await;
-        if res.is_err() && self.member(target_ref).health() != DiskHealth::Rebuilding {
-            *self.rebuild.borrow_mut() = None;
-            self.member(target_ref).drop_dev();
-            self.parity[j as usize].drop_intent();
+        let res = self
+            .rebuild_regions_inner(&mut step, target_ref, j, regions)
+            .await;
+        if res.is_err() {
+            self.cleanup_dead_rebuild(&mut step, target_ref);
         }
         res
     }
 
     async fn rebuild_regions_inner(
         &self,
+        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         target_ref: DiskRef,
         parity_slot: u32,
         regions: &[u64],
@@ -422,39 +424,29 @@ impl<D: BlockDev> ArrayCore<D> {
         let target = self.member(target_ref);
         let target_idx = self.data.len() + parity_slot as usize;
 
+        step.ensure_current()?;
+        if target.health() != DiskHealth::Rebuilding {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+
         let mut sorted = regions.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
 
-        let mut bufs = RebuildBufs::new(self.data.len() + self.parity.len(), g as usize);
-        for r in sorted {
-            let start_g = r.saturating_mul(gpr);
-            let end_g = start_g.saturating_add(gpr).min(total);
-            for granule in start_g..end_g {
-                let gstart = self.layout.granule_start(granule);
-                let _guard = self.locks.lock(granule..granule + 1).await;
-                if target.health() != DiskHealth::Rebuilding {
-                    *self.rebuild.borrow_mut() = None;
-                    return Err(ArrayError::Dev(DevError::Dead));
+        if let (tok, Some(bufs)) = step.split_mut() {
+            for r in sorted {
+                let start_g = r.saturating_mul(gpr);
+                let end_g = start_g.saturating_add(gpr).min(total);
+                for granule in start_g..end_g {
+                    self.rebuild_one_granule(tok, target_ref, target_idx, granule, bufs)
+                        .await?;
                 }
-                self.reconstruct_missing_into(granule, &mut bufs.members, &mut bufs.is_present)
-                    .await?;
-                if target.health() != DiskHealth::Rebuilding {
-                    *self.rebuild.borrow_mut() = None;
-                    return Err(ArrayError::Dev(DevError::Dead));
-                }
-                if bufs.is_present[target_idx] {
-                    return Err(ArrayError::Geometry("rebuild target not missing"));
-                }
-                let write_len = (self.parity_cover - gstart).min(g) as usize;
-                let content = &mut bufs.members[target_idx];
-                content.set_len(write_len);
-                target.write_at(gstart, content).await?;
             }
         }
-        target.flush().await?;
+        let flush_res = target.flush().await;
+        step.ensure_current()?;
+        flush_res?;
         if target.health() != DiskHealth::Rebuilding {
-            *self.rebuild.borrow_mut() = None;
             return Err(ArrayError::Dev(DevError::Dead));
         }
         Ok(())

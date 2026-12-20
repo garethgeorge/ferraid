@@ -55,7 +55,7 @@ impl<D: BlockDev> IntentMeteredDev<D> {
         let core_err = CoreDiskError::from_dev_error(op, offset, err);
         self.bump(|m| {
             m.intent_errors += 1;
-            if core_err.transient {
+            if core_err.class.is_transient() {
                 m.transient_errors += 1;
             }
             m.last_error = Some(core_err);
