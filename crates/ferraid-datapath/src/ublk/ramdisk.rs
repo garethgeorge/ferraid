@@ -34,29 +34,52 @@ impl Default for RamdiskConfig {
 
 fn handle_io(q: &UblkQueue, tag: u16, io_buf: &mut [u8], storage: &mut [u8]) -> i32 {
     let iod = q.get_iod(tag);
-    let off = (iod.start_sector << 9) as usize;
-    let bytes = iod.nr_sectors << 9;
+    let Some(off) = iod
+        .start_sector
+        .checked_mul(512)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return -libc::EINVAL;
+    };
+    let Some(bytes) = u64::from(iod.nr_sectors)
+        .checked_mul(512)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return -libc::EINVAL;
+    };
+    let Ok(res_len) = i32::try_from(bytes) else {
+        return -libc::EINVAL;
+    };
     let op = iod.op_flags & 0xff;
 
     match op {
         libublk::sys::UBLK_IO_OP_READ => {
-            let bytes = bytes as usize;
-            if off + bytes > storage.len() || bytes > io_buf.len() {
+            let Some(end) = off.checked_add(bytes) else {
+                return -libc::EINVAL;
+            };
+            if end > storage.len() || bytes > io_buf.len() {
                 return -libc::EINVAL;
             }
-            io_buf[..bytes].copy_from_slice(&storage[off..off + bytes]);
-            bytes as i32
+            io_buf[..bytes].copy_from_slice(&storage[off..end]);
+            res_len
         }
         libublk::sys::UBLK_IO_OP_WRITE => {
-            let bytes = bytes as usize;
-            if off + bytes > storage.len() || bytes > io_buf.len() {
+            let Some(end) = off.checked_add(bytes) else {
+                return -libc::EINVAL;
+            };
+            if end > storage.len() || bytes > io_buf.len() {
                 return -libc::EINVAL;
             }
-            storage[off..off + bytes].copy_from_slice(&io_buf[..bytes]);
-            bytes as i32
+            storage[off..end].copy_from_slice(&io_buf[..bytes]);
+            res_len
         }
         libublk::sys::UBLK_IO_OP_FLUSH => 0,
-        libublk::sys::UBLK_IO_OP_DISCARD => bytes as i32,
+        libublk::sys::UBLK_IO_OP_DISCARD => {
+            if off.checked_add(bytes).is_none_or(|end| end > storage.len()) {
+                return -libc::EINVAL;
+            }
+            res_len
+        }
         _ => {
             log::warn!("unsupported ublk op: {}", op);
             -libc::EINVAL

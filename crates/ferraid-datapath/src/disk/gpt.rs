@@ -449,9 +449,20 @@ fn parse_gpt_from_header(
     hdr: &[u8],
 ) -> Result<Option<GptTable>> {
     let total_lbas = dev_len / logical_bs;
+    if header_lba == 0 || header_lba >= total_lbas {
+        return Ok(None);
+    }
+
+    let revision = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if revision != GPT_REVISION_1_0 {
+        return Ok(None);
+    }
 
     let header_size = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
     if header_size < GPT_HEADER_SIZE || u64::from(header_size) > logical_bs {
+        return Ok(None);
+    }
+    if hdr[20..24] != [0u8; 4] {
         return Ok(None);
     }
     let stored_hdr_crc = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
@@ -465,11 +476,24 @@ fn parse_gpt_from_header(
     if my_lba != header_lba {
         return Ok(None);
     }
-    let first_usable_lba = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
-    let last_usable_lba = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
-    if first_usable_lba > last_usable_lba || last_usable_lba >= total_lbas {
+    let alternate_lba = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+    if alternate_lba == 0 || alternate_lba >= total_lbas || alternate_lba == my_lba {
         return Ok(None);
     }
+
+    let first_usable_lba = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+    let last_usable_lba = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+    if first_usable_lba < 2 || first_usable_lba > last_usable_lba || last_usable_lba >= total_lbas {
+        return Ok(None);
+    }
+    if header_lba == 1 {
+        if alternate_lba <= last_usable_lba {
+            return Ok(None);
+        }
+    } else if alternate_lba != 1 || last_usable_lba >= header_lba {
+        return Ok(None);
+    }
+
     let mut disk_guid = [0u8; 16];
     disk_guid.copy_from_slice(&hdr[56..72]);
 
@@ -487,6 +511,21 @@ fn parse_gpt_from_header(
     if entries_bytes > MAX_ENTRY_ARRAY_BYTES {
         return Ok(None);
     }
+    let entry_lbas = entries_bytes.div_ceil(logical_bs);
+    let Some(entry_last_lba) = entry_lba.checked_add(entry_lbas - 1) else {
+        return Ok(None);
+    };
+    if entry_lba == 0 || entry_last_lba >= total_lbas {
+        return Ok(None);
+    }
+    if header_lba == 1 {
+        if entry_lba < 2 || entry_last_lba >= first_usable_lba {
+            return Ok(None);
+        }
+    } else if entry_lba <= last_usable_lba || entry_last_lba >= header_lba {
+        return Ok(None);
+    }
+
     let Some(entries_off) = entry_lba.checked_mul(logical_bs) else {
         return Ok(None);
     };
@@ -497,8 +536,7 @@ fn parse_gpt_from_header(
         return Ok(None);
     }
 
-    let Some(entries_aligned_len) = entries_bytes.div_ceil(logical_bs).checked_mul(logical_bs)
-    else {
+    let Some(entries_aligned_len) = entry_lbas.checked_mul(logical_bs) else {
         return Ok(None);
     };
     if entries_off
@@ -517,6 +555,7 @@ fn parse_gpt_from_header(
     }
 
     let mut partitions = Vec::new();
+    let mut seen_part_uuids = BTreeSet::new();
     let esz = entry_size as usize;
     for idx in 0..(num_entries as usize) {
         let raw = &entries_buf[idx * esz..(idx + 1) * esz];
@@ -527,6 +566,9 @@ fn parse_gpt_from_header(
         type_guid.copy_from_slice(&raw[0..16]);
         let mut part_uuid = [0u8; 16];
         part_uuid.copy_from_slice(&raw[16..32]);
+        if part_uuid == [0u8; 16] || !seen_part_uuids.insert(part_uuid) {
+            return Ok(None);
+        }
         let first_lba = u64::from_le_bytes(raw[32..40].try_into().unwrap());
         let last_lba = u64::from_le_bytes(raw[40..48].try_into().unwrap());
         if first_lba > last_lba || first_lba < first_usable_lba || last_lba > last_usable_lba {
@@ -545,6 +587,17 @@ fn parse_gpt_from_header(
             attributes,
             name,
         });
+    }
+
+    let mut intervals: Vec<(u64, u64)> = partitions
+        .iter()
+        .map(|p| (p.first_lba, p.last_lba))
+        .collect();
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    for pair in intervals.windows(2) {
+        if pair[0].1 >= pair[1].0 {
+            return Ok(None);
+        }
     }
 
     Ok(Some(GptTable {
@@ -672,6 +725,7 @@ pub fn write_gpt_layout(
         standard_gpt_bounds(dev_len, logical_bs)?;
 
     let mut seen_nums = BTreeSet::new();
+    let mut seen_uuids = BTreeSet::new();
     let mut intervals: Vec<(u64, u64, u32)> = Vec::with_capacity(partitions.len());
     for part in partitions {
         ensure!(
@@ -688,6 +742,16 @@ pub fn write_gpt_layout(
             part.type_guid != [0u8; 16],
             "partition {} has all-zero type GUID",
             part.part_num
+        );
+        ensure!(
+            part.part_uuid != [0u8; 16],
+            "partition {} has all-zero unique partition GUID",
+            part.part_num
+        );
+        ensure!(
+            seen_uuids.insert(part.part_uuid),
+            "duplicate partition GUID {}",
+            part.part_uuid_str()
         );
         ensure!(
             part.first_lba <= part.last_lba,
@@ -1590,6 +1654,360 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Helper: rewrite a header sector at `header_lba` after applying `mutate`,
+    /// recomputing the HeaderCRC32 so structural checks (not CRC failure) are exercised.
+    fn mutate_header_rechecksum(
+        file: &File,
+        lbs: u64,
+        header_lba: u64,
+        mutate: impl FnOnce(&mut [u8]),
+    ) {
+        let mut hdr = vec![0u8; lbs as usize];
+        file.read_exact_at(&mut hdr, header_lba * lbs).unwrap();
+        mutate(&mut hdr);
+        hdr[16..20].fill(0);
+        let crc = crc32_ieee(&hdr[..GPT_HEADER_SIZE as usize]);
+        hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        file.write_all_at(&hdr, header_lba * lbs).unwrap();
+    }
+
+    /// Helper: write a raw partition entry array at `entry_lba` and update the
+    /// header at `header_lba` with its CRC32 and header CRC32.
+    fn write_raw_entries_rechecksum(
+        file: &File,
+        lbs: u64,
+        header_lba: u64,
+        entry_lba: u64,
+        parts: &[GptPartition],
+    ) {
+        let array_bytes = (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) as usize;
+        let mut buf = vec![0u8; array_bytes];
+        let esz = GPT_ENTRY_SIZE as usize;
+        for part in parts {
+            let slot = (part.part_num - 1) as usize;
+            encode_partition_entry(part, &mut buf[slot * esz..(slot + 1) * esz]);
+        }
+        let entries_crc = crc32_ieee(&buf);
+        file.write_all_at(&buf, entry_lba * lbs).unwrap();
+        mutate_header_rechecksum(file, lbs, header_lba, |hdr| {
+            hdr[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+            hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        });
+    }
+
+    #[test]
+    fn parse_gpt_rejects_bad_revision_reserved_and_alternate_lba() {
+        let lbs = 512u64;
+        let dev_len = 8u64 << 20;
+        let total_lbas = dev_len / lbs;
+        let backup_lba = total_lbas - 1;
+        let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
+
+        let make_valid_disk = || {
+            let tmp = temp_disk(dev_len);
+            let dg = generate_gpt_uuid().unwrap();
+            let specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Data,
+                "ferraid-data-t",
+                "t",
+                true,
+                DEFAULT_META_PARTITION_BYTES,
+            )
+            .unwrap();
+            write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
+            tmp
+        };
+
+        // 1. Bad revision on primary.
+        for bad_rev in [0u32, 0x0002_0000] {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
+                hdr[8..12].copy_from_slice(&bad_rev.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "revision {bad_rev:#x} must be rejected"
+            );
+        }
+
+        // 2. Non-zero header reserved bytes.
+        {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
+                hdr[20] = 1;
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 3. Invalid alternate_lba on primary: 0, my_lba(1), inside usable, last_usable, >= total_lbas.
+        for bad_alt in [0, 1, first_usable, last_usable, total_lbas, u64::MAX] {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
+                hdr[32..40].copy_from_slice(&bad_alt.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "primary alternate_lba={bad_alt} must be rejected"
+            );
+        }
+
+        // 4. Invalid alternate_lba on backup: must be 1.
+        for bad_alt in [0, 2, backup_lba, total_lbas] {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, backup_lba, |hdr| {
+                hdr[32..40].copy_from_slice(&bad_alt.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, backup_lba)
+                    .unwrap()
+                    .is_none(),
+                "backup alternate_lba={bad_alt} must be rejected"
+            );
+        }
+
+        // 5. Grown disk: primary with valid alternate_lba < new_total_lbas - 1 still parses.
+        {
+            let tmp = make_valid_disk();
+            let grown_len = dev_len + (4 << 20);
+            tmp.as_file().set_len(grown_len).unwrap();
+            assert!(
+                read_gpt_at(tmp.as_file(), grown_len, lbs, 1)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gpt_rejects_entry_array_overlaps() {
+        let lbs = 512u64;
+        let dev_len = 8u64 << 20;
+        let total_lbas = dev_len / lbs;
+        let backup_lba = total_lbas - 1;
+        let (_, array_lbas, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
+
+        let make_valid_disk = || {
+            let tmp = temp_disk(dev_len);
+            let dg = generate_gpt_uuid().unwrap();
+            let specs = plan_member_gpt(
+                dev_len,
+                lbs,
+                MemberRole::Data,
+                "ferraid-data-t",
+                "t",
+                false,
+                0,
+            )
+            .unwrap();
+            write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
+            tmp
+        };
+
+        // Primary entry array overlapping PMBR (0), primary header (1), usable range (3..),
+        // or backup area.
+        for bad_entry_lba in [
+            0,
+            1,
+            3,
+            first_usable - 1,
+            first_usable,
+            last_usable + 1,
+            backup_lba - array_lbas,
+        ] {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, 1, |hdr| {
+                hdr[72..80].copy_from_slice(&bad_entry_lba.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "primary entry_lba={bad_entry_lba} must be rejected"
+            );
+        }
+
+        // Backup entry array overlapping usable range, backup header, or primary area.
+        for bad_entry_lba in [
+            0,
+            1,
+            2,
+            last_usable,
+            backup_lba - array_lbas + 1,
+            backup_lba,
+        ] {
+            let tmp = make_valid_disk();
+            mutate_header_rechecksum(tmp.as_file(), lbs, backup_lba, |hdr| {
+                hdr[72..80].copy_from_slice(&bad_entry_lba.to_le_bytes());
+            });
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, backup_lba)
+                    .unwrap()
+                    .is_none(),
+                "backup entry_lba={bad_entry_lba} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gpt_rejects_overlapping_partitions_duplicate_uuids_and_zero_uuid() {
+        let lbs = 512u64;
+        let dev_len = 8u64 << 20;
+        let make_base = || {
+            let tmp = temp_disk(dev_len);
+            let dg = generate_gpt_uuid().unwrap();
+            write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &[]).unwrap();
+            tmp
+        };
+
+        // 1. Touching on inclusive boundary LBA (p1.last_lba == p2.first_lba).
+        {
+            let tmp = make_base();
+            let parts = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 2048,
+                    last_lba: 4096,
+                    attributes: 0,
+                    name: "a".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 4096,
+                    last_lba: 6143,
+                    attributes: 0,
+                    name: "b".into(),
+                },
+            ];
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, 2, &parts);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "boundary-touching partitions must be rejected"
+            );
+        }
+
+        // 2. Out-of-order overlapping partitions (slot 1 after slot 2).
+        {
+            let tmp = make_base();
+            let parts = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 3000,
+                    last_lba: 6000,
+                    attributes: 0,
+                    name: "later".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid().unwrap(),
+                    first_lba: 2048,
+                    last_lba: 4000,
+                    attributes: 0,
+                    name: "earlier".into(),
+                },
+            ];
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, 2, &parts);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "out-of-order overlapping partitions must be rejected"
+            );
+        }
+
+        // 3. Duplicate partition UUID across disjoint partitions.
+        {
+            let tmp = make_base();
+            let dup = generate_gpt_uuid().unwrap();
+            let parts = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: dup,
+                    first_lba: 2048,
+                    last_lba: 4095,
+                    attributes: 0,
+                    name: "a".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: dup,
+                    first_lba: 4096,
+                    last_lba: 6143,
+                    attributes: 0,
+                    name: "b".into(),
+                },
+            ];
+            assert!(
+                write_gpt_layout(
+                    tmp.as_file(),
+                    dev_len,
+                    lbs,
+                    generate_gpt_uuid().unwrap(),
+                    &parts
+                )
+                .is_err()
+            );
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, 2, &parts);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "duplicate part_uuid must be rejected"
+            );
+        }
+
+        // 4. All-zero partition UUID on populated entry.
+        {
+            let tmp = make_base();
+            let parts = vec![GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: [0u8; 16],
+                first_lba: 2048,
+                last_lba: 4095,
+                attributes: 0,
+                name: "zero-uuid".into(),
+            }];
+            assert!(
+                write_gpt_layout(
+                    tmp.as_file(),
+                    dev_len,
+                    lbs,
+                    generate_gpt_uuid().unwrap(),
+                    &parts
+                )
+                .is_err()
+            );
+            write_raw_entries_rechecksum(tmp.as_file(), lbs, 1, 2, &parts);
+            assert!(
+                read_gpt_at(tmp.as_file(), dev_len, lbs, 1)
+                    .unwrap()
+                    .is_none(),
+                "all-zero part_uuid must be rejected"
+            );
         }
     }
 }

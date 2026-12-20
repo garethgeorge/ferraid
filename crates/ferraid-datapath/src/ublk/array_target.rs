@@ -12,7 +12,7 @@
 //!   or cleaning up stale/partial quiesced devices and falling back to fresh
 //!   creation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,7 @@ use crate::io::metered_dev::AtomicIoClassHist;
 struct ReplyRouter {
     results: RefCell<Vec<Option<IoReply>>>,
     wakers: RefCell<Vec<Option<Waker>>>,
+    pump_failed: Cell<bool>,
 }
 
 impl ReplyRouter {
@@ -55,13 +56,47 @@ impl ReplyRouter {
         Rc::new(Self {
             results: RefCell::new((0..depth).map(|_| None).collect()),
             wakers: RefCell::new((0..depth).map(|_| None).collect()),
+            pump_failed: Cell::new(false),
         })
+    }
+
+    fn is_failed(&self) -> bool {
+        self.pump_failed.get()
     }
 
     fn deliver(&self, reply: IoReply) {
         let tag = reply.tag as usize;
         self.results.borrow_mut()[tag] = Some(reply);
-        if let Some(w) = self.wakers.borrow_mut()[tag].take() {
+        let waker = self.wakers.borrow_mut()[tag].take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// Mark the completion pump permanently dead and wake every parked tag
+    /// without an already-delivered reply using `errno` (typically `-EIO`).
+    fn fail_parked(&self, errno: i32) {
+        self.pump_failed.set(true);
+        let mut to_wake = Vec::new();
+        {
+            let mut results = self.results.borrow_mut();
+            let mut wakers = self.wakers.borrow_mut();
+            for (tag, (res_slot, waker_slot)) in
+                results.iter_mut().zip(wakers.iter_mut()).enumerate()
+            {
+                if let Some(w) = waker_slot.take() {
+                    if res_slot.is_none() {
+                        *res_slot = Some(IoReply {
+                            tag: tag as u16,
+                            result: errno,
+                            data: None,
+                        });
+                    }
+                    to_wake.push(w);
+                }
+            }
+        }
+        for w in to_wake {
             w.wake();
         }
     }
@@ -78,6 +113,13 @@ impl Future for TagReply<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<IoReply> {
         if let Some(r) = self.router.results.borrow_mut()[self.tag as usize].take() {
             return Poll::Ready(r);
+        }
+        if self.router.pump_failed.get() {
+            return Poll::Ready(IoReply {
+                tag: self.tag,
+                result: -libc::EIO,
+                data: None,
+            });
         }
         self.router.wakers.borrow_mut()[self.tag as usize] = Some(cx.waker().clone());
         Poll::Pending
@@ -116,6 +158,10 @@ impl super::UblkIoHandler for VdQueueHandler {
             )
         {
             return -libc::EROFS;
+        }
+
+        if self.router.is_failed() {
+            return -libc::EIO;
         }
 
         let vop = if bytes as usize > io_buf.len() {
@@ -197,8 +243,35 @@ impl super::UblkIoHandler for VdQueueHandler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpReadAction {
+    Deliver,
+    Retry,
+    Fatal,
+}
+
+fn classify_pump_read(res: &std::result::Result<i32, libublk::UblkError>) -> PumpReadAction {
+    match res {
+        Ok(8) => PumpReadAction::Deliver,
+        Ok(r) if *r == -libc::EINTR || *r == -libc::EAGAIN => PumpReadAction::Retry,
+        Err(libublk::UblkError::UringIOError(r) | libublk::UblkError::OtherError(r))
+            if *r == -libc::EINTR || *r == -libc::EAGAIN =>
+        {
+            PumpReadAction::Retry
+        }
+        Err(libublk::UblkError::IOError(e))
+            if matches!(e.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) =>
+        {
+            PumpReadAction::Retry
+        }
+        _ => PumpReadAction::Fatal,
+    }
+}
+
 /// Pump: keep an eventfd read armed on this queue's ring; on completion,
-/// route everything the coordinator delivered and re-arm.
+/// route everything the coordinator delivered and re-arm. Retries transient
+/// `-EINTR`/`-EAGAIN` completions and fails parked tags with `-EIO` on fatal
+/// errors so queue tasks never hang indefinitely.
 async fn vd_pump_task(bridge: Arc<QueueBridge>, router: Rc<ReplyRouter>) {
     let mut counter = Box::new(0u64);
     loop {
@@ -209,14 +282,18 @@ async fn vd_pump_task(bridge: Arc<QueueBridge>, router: Rc<ReplyRouter>) {
         )
         .build();
         let res = ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await;
-        match res {
-            Ok(8) => {
+        match classify_pump_read(&res) {
+            PumpReadAction::Deliver | PumpReadAction::Retry => {
                 for reply in bridge.drain() {
                     router.deliver(reply);
                 }
             }
-            other => {
-                log::warn!("queue pump eventfd read ended: {other:?}");
+            PumpReadAction::Fatal => {
+                log::warn!("queue pump eventfd read ended: {res:?}");
+                for reply in bridge.drain() {
+                    router.deliver(reply);
+                }
+                router.fail_parked(-libc::EIO);
                 return;
             }
         }
@@ -1407,5 +1484,124 @@ mod tests {
         assert!(ublk_path.exists());
         cleanup_failed_fresh_ublk_table(None, Some(&ublk_path));
         assert!(!ublk_path.exists());
+    }
+
+    #[test]
+    fn classify_pump_read_retries_eintr_eagain_and_fails_fatal() {
+        use libublk::UblkError;
+        assert_eq!(classify_pump_read(&Ok(8)), PumpReadAction::Deliver);
+        assert_eq!(classify_pump_read(&Ok(-libc::EINTR)), PumpReadAction::Retry);
+        assert_eq!(
+            classify_pump_read(&Ok(-libc::EAGAIN)),
+            PumpReadAction::Retry
+        );
+        assert_eq!(
+            classify_pump_read(&Err(UblkError::UringIOError(-libc::EINTR))),
+            PumpReadAction::Retry
+        );
+        assert_eq!(
+            classify_pump_read(&Err(UblkError::OtherError(-libc::EAGAIN))),
+            PumpReadAction::Retry
+        );
+        assert_eq!(
+            classify_pump_read(&Err(UblkError::IOError(std::io::Error::from_raw_os_error(
+                libc::EINTR
+            )))),
+            PumpReadAction::Retry
+        );
+        assert_eq!(classify_pump_read(&Ok(0)), PumpReadAction::Fatal);
+        assert_eq!(classify_pump_read(&Ok(4)), PumpReadAction::Fatal);
+        assert_eq!(classify_pump_read(&Ok(-libc::EBADF)), PumpReadAction::Fatal);
+        assert_eq!(
+            classify_pump_read(&Err(UblkError::QueueIsDown)),
+            PumpReadAction::Fatal
+        );
+        assert_eq!(
+            classify_pump_read(&Err(UblkError::UringIOError(-libc::EIO))),
+            PumpReadAction::Fatal
+        );
+    }
+
+    #[test]
+    fn reply_router_fail_parked_wakes_pending_tags_with_eio_and_preserves_delivered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let router = ReplyRouter::new(4);
+        let w0 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let w1 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker0 = Waker::from(w0.clone());
+        let waker1 = Waker::from(w1.clone());
+
+        // Park tag 0 and tag 1; deliver a valid completion to tag 2 beforehand.
+        let mut fut0 = Box::pin(TagReply {
+            router: &router,
+            tag: 0,
+        });
+        let mut fut1 = Box::pin(TagReply {
+            router: &router,
+            tag: 1,
+        });
+        let mut cx0 = TaskContext::from_waker(&waker0);
+        let mut cx1 = TaskContext::from_waker(&waker1);
+        assert!(matches!(fut0.as_mut().poll(&mut cx0), Poll::Pending));
+        assert!(matches!(fut1.as_mut().poll(&mut cx1), Poll::Pending));
+
+        router.deliver(IoReply {
+            tag: 2,
+            result: 4096,
+            data: None,
+        });
+
+        // Fatal pump failure wakes parked tags 0 and 1 with -EIO while keeping
+        // tag 2's already-delivered reply intact.
+        router.fail_parked(-libc::EIO);
+        assert!(router.is_failed());
+        assert_eq!(w0.0.load(Ordering::SeqCst), 1);
+        assert_eq!(w1.0.load(Ordering::SeqCst), 1);
+
+        match fut0.as_mut().poll(&mut cx0) {
+            Poll::Ready(r) => {
+                assert_eq!(r.tag, 0);
+                assert_eq!(r.result, -libc::EIO);
+            }
+            Poll::Pending => panic!("tag 0 should resolve with -EIO"),
+        }
+        match fut1.as_mut().poll(&mut cx1) {
+            Poll::Ready(r) => {
+                assert_eq!(r.tag, 1);
+                assert_eq!(r.result, -libc::EIO);
+            }
+            Poll::Pending => panic!("tag 1 should resolve with -EIO"),
+        }
+
+        let mut fut2 = Box::pin(TagReply {
+            router: &router,
+            tag: 2,
+        });
+        match fut2.as_mut().poll(&mut cx0) {
+            Poll::Ready(r) => assert_eq!(r.result, 4096),
+            Poll::Pending => panic!("tag 2 should keep delivered reply"),
+        }
+
+        // Any tag polled after pump failure resolves immediately with -EIO.
+        let mut fut3 = Box::pin(TagReply {
+            router: &router,
+            tag: 3,
+        });
+        match fut3.as_mut().poll(&mut cx0) {
+            Poll::Ready(r) => {
+                assert_eq!(r.tag, 3);
+                assert_eq!(r.result, -libc::EIO);
+            }
+            Poll::Pending => panic!("tag 3 must not park on dead pump"),
+        }
     }
 }

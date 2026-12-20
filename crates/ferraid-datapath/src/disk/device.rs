@@ -33,6 +33,18 @@ pub enum AccessMode {
     ReadWrite,
 }
 
+/// Validated identity and geometry of an opened backing store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackingIdentity {
+    pub is_block: bool,
+    pub is_partition: bool,
+    pub len_bytes: u64,
+    pub logical_bs: u32,
+    pub physical_bs: u32,
+    pub key: DeviceKey,
+    pub dev_num: (u32, u32),
+}
+
 /// Opaque exclusive backing handle. Constructible ONLY via
 /// [`open_exclusive_backing`].
 ///
@@ -43,12 +55,7 @@ pub enum AccessMode {
 pub struct ExclusiveBacking {
     file: File,
     access: AccessMode,
-    is_block: bool,
-    is_partition: bool,
-    len_bytes: u64,
-    logical_bs: u32,
-    key: DeviceKey,
-    dev_num: (u32, u32),
+    identity: BackingIdentity,
 }
 
 impl ExclusiveBacking {
@@ -60,28 +67,36 @@ impl ExclusiveBacking {
         self.access
     }
 
+    pub fn identity(&self) -> BackingIdentity {
+        self.identity
+    }
+
     pub fn is_block(&self) -> bool {
-        self.is_block
+        self.identity.is_block
     }
 
     pub fn is_partition(&self) -> bool {
-        self.is_partition
+        self.identity.is_partition
     }
 
     pub fn len_bytes(&self) -> u64 {
-        self.len_bytes
+        self.identity.len_bytes
     }
 
     pub fn logical_bs(&self) -> u32 {
-        self.logical_bs
+        self.identity.logical_bs
+    }
+
+    pub fn physical_bs(&self) -> u32 {
+        self.identity.physical_bs
     }
 
     pub fn key(&self) -> DeviceKey {
-        self.key
+        self.identity.key
     }
 
     pub fn dev_num(&self) -> (u32, u32) {
-        self.dev_num
+        self.identity.dev_num
     }
 
     pub fn into_file(self) -> File {
@@ -89,23 +104,27 @@ impl ExclusiveBacking {
     }
 
     pub fn into_file_dev(self) -> Result<FileDev> {
-        let align = self.logical_bs.max(512);
+        let align = self.identity.logical_bs.max(512);
         FileDev::from_file_with_align(self.file, align)
-            .with_context(|| format!("wrap {} as FileDev (align={align})", self.key))
+            .with_context(|| format!("wrap {} as FileDev (align={align})", self.identity.key))
     }
 
     pub fn clone_file_dev(&self) -> Result<FileDev> {
-        let align = self.logical_bs.max(512);
+        let align = self.identity.logical_bs.max(512);
         let cloned = self
             .file
             .try_clone()
-            .with_context(|| format!("clone backing fd for {}", self.key))?;
-        FileDev::from_file_with_align(cloned, align)
-            .with_context(|| format!("wrap cloned {} as FileDev (align={align})", self.key))
+            .with_context(|| format!("clone backing fd for {}", self.identity.key))?;
+        FileDev::from_file_with_align(cloned, align).with_context(|| {
+            format!(
+                "wrap cloned {} as FileDev (align={align})",
+                self.identity.key
+            )
+        })
     }
 
     pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        read_aligned_at(&self.file, u64::from(self.logical_bs), offset, dst)
+        read_aligned_at(&self.file, u64::from(self.identity.logical_bs), offset, dst)
     }
 }
 
@@ -117,12 +136,7 @@ impl ExclusiveBacking {
 /// - On regular files: `O_RDONLY | O_CLOEXEC`.
 pub struct InspectBacking {
     file: File,
-    is_block: bool,
-    is_partition: bool,
-    len_bytes: u64,
-    logical_bs: u32,
-    key: DeviceKey,
-    dev_num: (u32, u32),
+    identity: BackingIdentity,
 }
 
 impl InspectBacking {
@@ -130,28 +144,36 @@ impl InspectBacking {
         &self.file
     }
 
+    pub fn identity(&self) -> BackingIdentity {
+        self.identity
+    }
+
     pub fn is_block(&self) -> bool {
-        self.is_block
+        self.identity.is_block
     }
 
     pub fn is_partition(&self) -> bool {
-        self.is_partition
+        self.identity.is_partition
     }
 
     pub fn len_bytes(&self) -> u64 {
-        self.len_bytes
+        self.identity.len_bytes
     }
 
     pub fn logical_bs(&self) -> u32 {
-        self.logical_bs
+        self.identity.logical_bs
+    }
+
+    pub fn physical_bs(&self) -> u32 {
+        self.identity.physical_bs
     }
 
     pub fn key(&self) -> DeviceKey {
-        self.key
+        self.identity.key
     }
 
     pub fn dev_num(&self) -> (u32, u32) {
-        self.dev_num
+        self.identity.dev_num
     }
 
     pub fn into_file(self) -> File {
@@ -159,23 +181,27 @@ impl InspectBacking {
     }
 
     pub fn into_file_dev(self) -> Result<FileDev> {
-        let align = self.logical_bs.max(512);
+        let align = self.identity.logical_bs.max(512);
         FileDev::from_file_with_align(self.file, align)
-            .with_context(|| format!("wrap {} as FileDev (align={align})", self.key))
+            .with_context(|| format!("wrap {} as FileDev (align={align})", self.identity.key))
     }
 
     pub fn clone_file_dev(&self) -> Result<FileDev> {
-        let align = self.logical_bs.max(512);
+        let align = self.identity.logical_bs.max(512);
         let cloned = self
             .file
             .try_clone()
-            .with_context(|| format!("clone inspect fd for {}", self.key))?;
-        FileDev::from_file_with_align(cloned, align)
-            .with_context(|| format!("wrap cloned {} as FileDev (align={align})", self.key))
+            .with_context(|| format!("clone inspect fd for {}", self.identity.key))?;
+        FileDev::from_file_with_align(cloned, align).with_context(|| {
+            format!(
+                "wrap cloned {} as FileDev (align={align})",
+                self.identity.key
+            )
+        })
     }
 
     pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        read_aligned_at(&self.file, u64::from(self.logical_bs), offset, dst)
+        read_aligned_at(&self.file, u64::from(self.identity.logical_bs), offset, dst)
     }
 }
 
@@ -207,6 +233,41 @@ pub fn read_aligned_at(file: &File, align: u64, offset: u64, dst: &mut [u8]) -> 
     let head = (offset - aligned_start) as usize;
     dst.copy_from_slice(&buf.as_slice()[head..head + dst.len()]);
     Ok(())
+}
+
+fn inspect_opened_identity(
+    file: &File,
+    path: &Path,
+    expected_is_block: bool,
+    open_kind: &str,
+) -> Result<BackingIdentity> {
+    let md = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported target type for {} (expected block device or regular file)",
+            path.display()
+        )
+    })?;
+    if actual_is_block != expected_is_block {
+        bail!(
+            "device {} changed file type during {open_kind}; aborting",
+            path.display()
+        );
+    }
+    let geo = backing_geometry(file)?;
+    let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
+
+    Ok(BackingIdentity {
+        is_block: actual_is_block,
+        is_partition,
+        len_bytes: geo.size_bytes,
+        logical_bs: geo.logical_bs,
+        physical_bs: geo.physical_bs,
+        key,
+        dev_num,
+    })
 }
 
 /// Open `path` exclusively for member I/O, formatting, or preflight checks.
@@ -252,34 +313,11 @@ pub fn open_exclusive_backing(path: &Path, access: AccessMode) -> Result<Exclusi
 
     flock_exclusive_fd(&file, path)?;
 
-    let md = file
-        .metadata()
-        .with_context(|| format!("fstat {}", path.display()))?;
-    let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unsupported target type for {} (expected block device or regular file)",
-            path.display()
-        )
-    })?;
-    if actual_is_block != is_block {
-        bail!(
-            "device {} changed file type during open; aborting",
-            path.display()
-        );
-    }
-    let geo = backing_geometry(&file)?;
-    let logical_bs = 1u32 << geo.logical_bs_shift;
-    let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
-
+    let identity = inspect_opened_identity(&file, path, is_block, "open")?;
     Ok(ExclusiveBacking {
         file,
         access,
-        is_block: actual_is_block,
-        is_partition,
-        len_bytes: geo.size_bytes,
-        logical_bs,
-        key,
-        dev_num,
+        identity,
     })
 }
 
@@ -305,34 +343,8 @@ pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
         .open(path)
         .with_context(|| format!("open {} read-only for inspection", path.display()))?;
 
-    let md = file
-        .metadata()
-        .with_context(|| format!("fstat {}", path.display()))?;
-    let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unsupported target type for {} (expected block device or regular file)",
-            path.display()
-        )
-    })?;
-    if actual_is_block != is_block {
-        bail!(
-            "device {} changed file type during inspection open; aborting",
-            path.display()
-        );
-    }
-    let geo = backing_geometry(&file)?;
-    let logical_bs = 1u32 << geo.logical_bs_shift;
-    let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
-
-    Ok(InspectBacking {
-        file,
-        is_block: actual_is_block,
-        is_partition,
-        len_bytes: geo.size_bytes,
-        logical_bs,
-        key,
-        dev_num,
-    })
+    let identity = inspect_opened_identity(&file, path, is_block, "inspection open")?;
+    Ok(InspectBacking { file, identity })
 }
 
 /// Canonical deduplication key for scanned block devices and regular test
@@ -658,6 +670,9 @@ mod tests {
         assert!(!rw.is_partition());
         assert_eq!(rw.len_bytes(), 16 * 1024);
         assert_eq!(rw.logical_bs(), 512);
+        assert_eq!(rw.physical_bs(), 4096);
+        assert_eq!(rw.identity().logical_bs, 512);
+        assert_eq!(rw.identity().physical_bs, 4096);
 
         // Second exclusive open (RW or RO) fails with "flock contention".
         let err_rw = open_exclusive_backing(&path, AccessMode::ReadWrite)
@@ -705,6 +720,10 @@ mod tests {
         let insp = open_inspect_backing(&path).unwrap();
         assert!(!insp.is_block());
         assert_eq!(insp.len_bytes(), len as u64);
+        assert_eq!(insp.logical_bs(), 512);
+        assert_eq!(insp.physical_bs(), 4096);
+        assert_eq!(insp.identity().logical_bs, 512);
+        assert_eq!(insp.identity().physical_bs, 4096);
 
         // Empty read is a no-op.
         insp.read_aligned_at(123, &mut []).unwrap();

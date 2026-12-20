@@ -12,6 +12,7 @@ use io_uring::{opcode, squeue, types};
 use libublk::ctrl::UblkCtrl;
 use libublk::io::{UblkDev, UblkQueue};
 use libublk::uring_async::ublk_submit_sqe_async;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -137,6 +138,7 @@ impl PassthroughDevice {
                     std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)
+                        .custom_flags(libc::O_CLOEXEC)
                         .open(&config.backing_path)
                         .with_context(|| {
                             format!(

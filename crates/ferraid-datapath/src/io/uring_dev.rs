@@ -65,6 +65,7 @@ struct ReactorInner {
     ops: Vec<Option<OpSlot>>,
     free: Vec<usize>,
     doorbell_fired: bool,
+    doorbell_armed: bool,
 }
 
 impl ReactorInner {
@@ -93,6 +94,34 @@ impl ReactorInner {
             self.ops.len() - 1
         }
     }
+
+    fn drain_cancel_cqes(&mut self) {
+        let ReactorInner {
+            ring,
+            ops,
+            free,
+            doorbell_fired,
+            doorbell_armed,
+        } = self;
+        for cqe in ring.completion() {
+            let user_data = cqe.user_data();
+            let res = cqe.result();
+            if user_data == CANCEL_USER_DATA {
+                continue;
+            }
+            if user_data == DOORBELL_USER_DATA {
+                *doorbell_armed = false;
+                if res == 8 || res == -libc::EINTR {
+                    *doorbell_fired = true;
+                }
+                continue;
+            }
+            let slot = user_data as usize;
+            if slot < ops.len() && ops[slot].take().is_some() {
+                free.push(slot);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -109,6 +138,7 @@ impl UringReactor {
                 ops: Vec::new(),
                 free: Vec::new(),
                 doorbell_fired: false,
+                doorbell_armed: false,
             })),
         })
     }
@@ -116,10 +146,14 @@ impl UringReactor {
     /// Arm (or re-arm) the doorbell: an 8-byte read of the eventfd. The
     /// caller owns `buf` (8 bytes) for the reactor's lifetime.
     pub fn arm_doorbell(&self, eventfd: i32, buf: *mut u8) -> Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        anyhow::ensure!(!inner.doorbell_armed, "doorbell already armed");
         let sqe = opcode::Read::new(types::Fd(eventfd), buf, 8)
             .build()
             .user_data(DOORBELL_USER_DATA);
-        self.inner.borrow_mut().push_sqe(sqe)
+        inner.push_sqe(sqe)?;
+        inner.doorbell_armed = true;
+        Ok(())
     }
 
     /// Submit pending SQEs and block until at least one CQE arrives, then
@@ -132,8 +166,13 @@ impl UringReactor {
             ops,
             free,
             doorbell_fired,
+            doorbell_armed,
         } = &mut *inner;
-        submit_and_wait_retry_eintr(ring, 1).context("submit_and_wait")?;
+        if *doorbell_fired {
+            submit_retry_eintr(ring).context("submit")?;
+        } else {
+            submit_and_wait_retry_eintr(ring, 1).context("submit_and_wait")?;
+        }
         for cqe in ring.completion() {
             let user_data = cqe.user_data();
             let res = cqe.result();
@@ -141,8 +180,12 @@ impl UringReactor {
                 continue;
             }
             if user_data == DOORBELL_USER_DATA {
+                *doorbell_armed = false;
                 if res == 8 || res == -libc::EINTR {
                     *doorbell_fired = true;
+                    continue;
+                }
+                if res == -libc::ECANCELED {
                     continue;
                 }
                 anyhow::bail!("doorbell read failed: {res}");
@@ -170,12 +213,24 @@ impl UringReactor {
         self.inner.borrow().ops.iter().any(Option::is_some)
     }
 
-    /// Cancel every in-flight op on the ring and drain all CQEs until the ring
-    /// is quiescent. Called on early error teardown (e.g. `drive_to_completion`
-    /// error paths) BEFORE dropping futures so the kernel never writes into
-    /// freed `AlignedBuf`s.
+    /// Cancel every in-flight op (and any armed doorbell read) on the ring and
+    /// drain all CQEs until the ring is quiescent. Called on early error
+    /// teardown (e.g. `drive_to_completion` error paths) BEFORE dropping
+    /// futures so the kernel never writes into freed `AlignedBuf`s or doorbell
+    /// buffers. Preserves `doorbell_fired` if the doorbell completed before
+    /// cancellation took effect.
     pub fn cancel_and_drain(&self) {
         let mut inner = self.inner.borrow_mut();
+        // Drain any already-ready CQEs and flush queued-but-unsubmitted SQEs
+        // before issuing AsyncCancel so every in-flight op is known to the
+        // kernel.
+        inner.drain_cancel_cqes();
+        if let Err(e) = submit_retry_eintr(&inner.ring) {
+            log::error!("cancel_and_drain initial submit failed: {e}");
+            return;
+        }
+        inner.drain_cancel_cqes();
+
         let mut to_cancel = Vec::new();
         {
             let ReactorInner { ops, free, .. } = &mut *inner;
@@ -194,34 +249,39 @@ impl UringReactor {
                 }
             }
         }
+        let mut cancel_push_failed = false;
         for slot in to_cancel {
             let sqe = opcode::AsyncCancel::new(slot as u64)
                 .build()
                 .user_data(CANCEL_USER_DATA);
             if let Err(e) = inner.push_sqe(sqe) {
                 log::warn!("failed to push AsyncCancel for slot {slot}: {e}");
+                cancel_push_failed = true;
             }
         }
-        let ReactorInner {
-            ring, ops, free, ..
-        } = &mut *inner;
-        while ops.iter().any(Option::is_some) {
-            if let Err(e) = submit_and_wait_retry_eintr(ring, 1) {
+        if inner.doorbell_armed {
+            let sqe = opcode::AsyncCancel::new(DOORBELL_USER_DATA)
+                .build()
+                .user_data(CANCEL_USER_DATA);
+            if let Err(e) = inner.push_sqe(sqe) {
+                log::warn!("failed to push AsyncCancel for doorbell: {e}");
+                cancel_push_failed = true;
+            }
+        }
+        if cancel_push_failed {
+            let _ = submit_retry_eintr(&inner.ring);
+            inner.drain_cancel_cqes();
+            return;
+        }
+        while inner.ops.iter().any(Option::is_some) || inner.doorbell_armed {
+            if let Err(e) = submit_and_wait_retry_eintr(&inner.ring, 1) {
                 log::error!("cancel_and_drain submit_and_wait failed: {e}");
                 break;
             }
-            for cqe in ring.completion() {
-                let user_data = cqe.user_data();
-                if user_data == DOORBELL_USER_DATA || user_data == CANCEL_USER_DATA {
-                    continue;
-                }
-                let slot = user_data as usize;
-                if slot < ops.len() {
-                    ops[slot] = None;
-                    free.push(slot);
-                }
-            }
+            inner.drain_cancel_cqes();
         }
+        // Reap any trailing CANCEL_USER_DATA CQEs once ops & doorbell drained.
+        inner.drain_cancel_cqes();
     }
 
     fn submit_op(&self, sqe_for_slot: impl FnOnce(u64) -> io_uring::squeue::Entry) -> OpFuture {
@@ -290,7 +350,13 @@ impl Drop for OpFuture {
                 inner.ops[self.slot] = Some(OpSlot::Orphaned);
                 log::warn!("io op orphaned mid-flight (slot {})", self.slot);
             }
-            Some(OpSlot::Orphaned) => unreachable!(),
+            // Already marked Orphaned by a `cancel_and_drain` call that exited
+            // early on a ring error before this slot's CQE drained. Keep it
+            // Orphaned so any subsequent CQE still reclaims the slot without
+            // panicking or aborting during unwind.
+            Some(OpSlot::Orphaned) => {
+                inner.ops[self.slot] = Some(OpSlot::Orphaned);
+            }
         }
     }
 }
@@ -721,5 +787,97 @@ mod tests {
             inner.read_at(0, &mut rbuf).await.unwrap();
             assert_eq!(rbuf.as_slice(), wbuf2.as_slice());
         });
+    }
+
+    #[test]
+    fn cancel_and_drain_cancels_armed_doorbell_and_allows_rearm() {
+        let reactor = UringReactor::new(16).unwrap();
+        let efd = new_unset_eventfd();
+        let mut buf = Box::new(0u64);
+
+        reactor
+            .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+            .unwrap();
+        assert!(reactor.inner.borrow().doorbell_armed);
+        // Double-arming while already armed is rejected.
+        assert!(
+            reactor
+                .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+                .is_err()
+        );
+
+        // Cancel before submitting to the kernel: must submit, cancel, drain,
+        // and clear doorbell_armed without hanging or falsely setting fired.
+        reactor.cancel_and_drain();
+        {
+            let inner = reactor.inner.borrow();
+            assert!(!inner.doorbell_armed);
+            assert!(!inner.doorbell_fired);
+        }
+
+        // Re-arming after cancel_and_drain succeeds and receives a real wakeup.
+        reactor
+            .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+            .unwrap();
+        let val: u64 = 1;
+        // Safety: writing an 8-byte u64 to our valid eventfd.
+        let rc = unsafe { libc::write(efd.as_raw_fd(), &val as *const u64 as *const _, 8) };
+        assert_eq!(rc, 8);
+        assert!(reactor.submit_and_drain().unwrap());
+        assert!(!reactor.inner.borrow().doorbell_armed);
+        assert_eq!(*buf, 1);
+    }
+
+    #[test]
+    fn cancel_and_drain_preserves_doorbell_fired_wakeup() {
+        let reactor = UringReactor::new(16).unwrap();
+        let efd = new_unset_eventfd();
+        let mut buf = Box::new(0u64);
+
+        // Signal eventfd first, arm doorbell, then run cancel_and_drain.
+        let val: u64 = 1;
+        // Safety: writing an 8-byte u64 to our valid eventfd.
+        let rc = unsafe { libc::write(efd.as_raw_fd(), &val as *const u64 as *const _, 8) };
+        assert_eq!(rc, 8);
+
+        reactor
+            .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+            .unwrap();
+        reactor.cancel_and_drain();
+
+        {
+            let inner = reactor.inner.borrow();
+            assert!(!inner.doorbell_armed);
+            assert!(
+                inner.doorbell_fired,
+                "completed doorbell wakeup must be preserved across cancel_and_drain"
+            );
+        }
+
+        // Subsequent submit_and_drain returns Ok(true) immediately without
+        // blocking even though nothing is currently in flight on the ring.
+        assert!(reactor.submit_and_drain().unwrap());
+        assert!(!reactor.inner.borrow().doorbell_fired);
+    }
+
+    #[test]
+    fn op_future_drop_preserves_already_orphaned_slot_without_panic() {
+        let reactor = UringReactor::new(8).unwrap();
+        let fut = reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud));
+        let slot = fut.slot;
+
+        // Simulate an early-exiting cancel_and_drain that marked the slot
+        // Orphaned before its CQE arrived.
+        reactor.inner.borrow_mut().ops[slot] = Some(OpSlot::Orphaned);
+        drop(fut);
+        assert!(matches!(
+            reactor.inner.borrow().ops[slot],
+            Some(OpSlot::Orphaned)
+        ));
+
+        // Draining the CQE reclaims the orphaned slot cleanly.
+        assert!(!reactor.submit_and_drain().unwrap());
+        assert!(reactor.inner.borrow().ops[slot].is_none());
+        assert_eq!(reactor.inner.borrow().free, vec![slot]);
     }
 }
