@@ -408,3 +408,95 @@ pub fn check_parity(
     }
     Ok(())
 }
+
+/// `'static`-friendly interior-mutable test wrapper over [`ConfigMirror`] for
+/// deterministic simulator tests whose executor requires `'static` futures.
+pub struct SimMirror(
+    std::rc::Rc<std::cell::RefCell<Option<ferraid_core::config_store::ConfigMirror<SimDev>>>>,
+);
+
+impl Clone for SimMirror {
+    fn clone(&self) -> Self {
+        Self(std::rc::Rc::clone(&self.0))
+    }
+}
+
+impl SimMirror {
+    pub fn new(mirror: ferraid_core::config_store::ConfigMirror<SimDev>) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(Some(mirror))))
+    }
+
+    pub fn into_inner(self) -> ferraid_core::config_store::ConfigMirror<SimDev> {
+        let mut slot = self.0.borrow_mut();
+        slot.take().expect("SimMirror inner missing")
+    }
+
+    pub fn current(&self) -> ferraid_core::meta::ArrayMeta {
+        self.0
+            .borrow()
+            .as_ref()
+            .expect("SimMirror in use")
+            .current()
+    }
+
+    pub fn seqno(&self) -> u64 {
+        self.0.borrow().as_ref().expect("SimMirror in use").seqno()
+    }
+
+    async fn with_mut<R>(
+        &self,
+        f: impl AsyncFnOnce(&mut ferraid_core::config_store::ConfigMirror<SimDev>) -> R,
+    ) -> R {
+        struct Restore<'a>(
+            &'a std::cell::RefCell<Option<ferraid_core::config_store::ConfigMirror<SimDev>>>,
+            Option<ferraid_core::config_store::ConfigMirror<SimDev>>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(m) = self.1.take() {
+                    *self.0.borrow_mut() = Some(m);
+                }
+            }
+        }
+        let mut guard = Restore(
+            &self.0,
+            Some(
+                self.0
+                    .borrow_mut()
+                    .take()
+                    .expect("SimMirror already borrowed"),
+            ),
+        );
+        f(guard.1.as_mut().unwrap()).await
+    }
+
+    pub async fn update(
+        &self,
+        edit: impl FnOnce(&mut ferraid_core::meta::ArrayMeta),
+    ) -> Result<u64, ferraid_core::config_store::ConfigStoreError> {
+        self.with_mut(async move |m| m.update(edit).await).await
+    }
+
+    pub async fn update_reporting_failed(
+        &self,
+        edit: impl FnOnce(&mut ferraid_core::meta::ArrayMeta),
+    ) -> Result<
+        u64,
+        (
+            Option<ferraid_core::config_store::FailedReplica>,
+            ferraid_core::config_store::ConfigStoreError,
+        ),
+    > {
+        self.with_mut(async move |m| m.update_reporting_failed(edit).await)
+            .await
+    }
+
+    pub async fn roll_forward(
+        &self,
+    ) -> Result<
+        ferraid_core::config_store::AssembleReport,
+        ferraid_core::config_store::ConfigStoreError,
+    > {
+        self.with_mut(async move |m| m.roll_forward().await).await
+    }
+}

@@ -789,11 +789,14 @@ pub(super) fn assemble_core(
         .data
         .iter()
         .enumerate()
-        .map(|(i, md)| VdevSpec {
-            label: md.member.label(),
-            guid: md.member.part_uuid.as_guid(),
-            size_bytes: vdev_sizes[i],
-            io_align: core.vdev_io_align(i).unwrap_or(512),
+        .map(|(i, md)| {
+            let vdev_align = core.vdev_io_align(i).unwrap_or(512);
+            VdevSpec {
+                label: md.member.label(),
+                guid: md.member.part_uuid.as_guid(),
+                size_bytes: ferraid_core::layout::align_down(vdev_sizes[i], u64::from(vdev_align)),
+                io_align: vdev_align,
+            }
         })
         .collect();
 

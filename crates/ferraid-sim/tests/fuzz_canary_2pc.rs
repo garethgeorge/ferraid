@@ -7,8 +7,6 @@
 //! commit + return fuzz coverage is genuinely falsifiable.
 #![cfg(feature = "canary-2pc-skip-prepare")]
 
-use std::rc::Rc;
-
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
@@ -113,13 +111,11 @@ fn run_seed(seed: u64) -> Result<(), u64> {
     // Tentative(2, "branch-A"); under `canary-2pc-skip-prepare`, p0 already
     // wrote Committed(2, "branch-A")!
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let m_rc = Rc::new(mirror);
-    let r = m_rc.clone();
+    let mut m = mirror;
     let _ = drive(&mut ex, async move {
-        r.update(|m| m.array_name = PoolName::new("branch-A").expect("valid pool name"))
+        m.update(|m| m.array_name = PoolName::new("branch-A").expect("valid pool name"))
             .await
     });
-    drop(m_rc);
     p_devs[1].clear_faults();
 
     // Step 2: p0 vanishes! Survivors {p1.., host} assemble (seeing only
@@ -131,14 +127,12 @@ fn run_seed(seed: u64) -> Result<(), u64> {
         })
         .expect("survivors assemble cleanly")
     };
-    let s_rc = Rc::new(surv);
-    let sr = s_rc.clone();
+    let mut sr = surv;
     drive(&mut ex, async move {
         sr.update(|m| m.array_name = PoolName::new("branch-B").expect("valid pool name"))
             .await
     })
     .expect("survivors commit branch-B");
-    drop(s_rc);
 
     // Step 3: p0 returns! Under real 2PC Row 3 this succeeds cleanly; under
     // `canary-2pc-skip-prepare` p0 holds Committed(2, "branch-A") vs p1's

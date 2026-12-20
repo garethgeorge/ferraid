@@ -538,7 +538,7 @@ mod tests {
         let exe = std::rc::Rc::new(smol::LocalExecutor::new());
         let cfg_path_async = cfg_path.clone();
         let seq = crate::coordinator::drive_to_completion(&exe, &reactor, async move {
-            let mirror = ConfigMirror::format(vec![(udev, ReplicaId::Host(0))], meta.clone())
+            let mut mirror = ConfigMirror::format(vec![(udev, ReplicaId::Host(0))], meta.clone())
                 .await
                 .unwrap();
             let s2 = mirror
@@ -634,7 +634,7 @@ mod tests {
         drop(m1_mirror);
 
         let expected_g1 = PoolGuid::try_from(g1).unwrap();
-        let dir_b_mirror = smol::block_on(ConfigMirror::assemble(
+        let mut dir_b_mirror = smol::block_on(ConfigMirror::assemble(
             vec![(FileDev::open(&p1_b, true).unwrap(), ReplicaId::Host(0))],
             Some(&expected_g1),
         ))

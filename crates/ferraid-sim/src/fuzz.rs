@@ -562,23 +562,30 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
         }
     };
 
-    let max_par_au = parity_au.iter().copied().max().unwrap_or(512);
+    // Under immutable pool `io_align` (Option 3A), every vdev enforces
+    // `pool_au = max(all data_au, all parity_au)`.
+    let max_par_au = data_au
+        .iter()
+        .chain(&parity_au)
+        .copied()
+        .max()
+        .unwrap_or(512);
     let data_lens: Vec<u64> = match shape_kind {
         ShapeKind::SingleData => {
-            let align = data_au[0].max(max_par_au) as u64;
+            let align = max_par_au as u64;
             let gc = rng.random_range(3..=8u64);
             vec![(gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)]
         }
         ShapeKind::WideMultiPage => (0..n_data)
-            .map(|i| {
-                let align = data_au[i].max(max_par_au) as u64;
+            .map(|_| {
+                let align = max_par_au as u64;
                 let gc = rng.random_range(2..=4u64);
                 (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
             })
             .collect(),
         ShapeKind::TripleParity => (0..n_data)
-            .map(|i| {
-                let align = data_au[i].max(max_par_au) as u64;
+            .map(|_| {
+                let align = max_par_au as u64;
                 let gc = rng.random_range(3..=5u64);
                 (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
             })
@@ -588,7 +595,7 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
             let deep_idx = (shallow_idx + rng.random_range(1..n_data)) % n_data;
             (0..n_data)
                 .map(|i| {
-                    let align = data_au[i].max(max_par_au) as u64;
+                    let align = max_par_au as u64;
                     if i == shallow_idx {
                         granule
                     } else if i == deep_idx {
@@ -602,8 +609,8 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
                 .collect()
         }
         ShapeKind::TinySubRegion => (0..n_data)
-            .map(|i| {
-                let align = data_au[i].max(max_par_au) as u64;
+            .map(|_| {
+                let align = max_par_au as u64;
                 let gc = rng.random_range(1..=2u64);
                 if gc == 1 {
                     granule
@@ -621,7 +628,7 @@ fn pick_geometry(seed: u64, cfg: &FuzzConfig) -> Geometry {
             };
             (0..n_data)
                 .map(|i| {
-                    let align = data_au[i].max(max_par_au) as u64;
+                    let align = max_par_au as u64;
                     let gc = if i == deep_idx {
                         rng.random_range(12..=24u64)
                     } else {
@@ -6082,13 +6089,22 @@ fn topo_add_data_disk(
 ) -> Result<(), Failure> {
     let seed = h.seed;
     let old_pcover = h.pcover();
-    let max_par_au = h.geo.parity_au.iter().copied().max().unwrap_or(512);
-    let new_au = if cfg.shapes && trng.random_bool(0.5) {
+    let pool_au = h
+        .geo
+        .data_au
+        .iter()
+        .chain(&h.geo.parity_au)
+        .copied()
+        .max()
+        .unwrap_or(512);
+    // Match production `add_data_disks_with_options`: new disks must have logical
+    // sector size <= persisted pool `io_align`.
+    let new_au = if cfg.shapes && pool_au >= 4096 && trng.random_bool(0.5) {
         4096u32
     } else {
         512u32
     };
-    let align = new_au.max(max_par_au) as u64;
+    let align = pool_au as u64;
     let raise_pcover = trng.random_bool(0.65);
     let new_len = if raise_pcover {
         let extra_g = if old_pcover >= 12 * h.geo.granule {
@@ -6096,7 +6112,7 @@ fn topo_add_data_disk(
         } else {
             trng.random_range(1..=2u64)
         };
-        old_pcover + extra_g * h.geo.granule
+        ferraid_core::layout::align_up(old_pcover, align) + extra_g * h.geo.granule
     } else {
         let gc = trng.random_range(1..=3u64);
         ((gc * h.geo.granule) / align) * align

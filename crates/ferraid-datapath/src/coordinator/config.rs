@@ -637,7 +637,7 @@ mod tests {
         let scratch_dev = FileDev::open(&scratch_path, true).unwrap();
         let mut decoy_base = mgr.current().0;
         decoy_base.array_name = PoolName::new("decoy-pre").unwrap();
-        let decoy_mirror = smol::block_on(ConfigMirror::format(
+        let mut decoy_mirror = smol::block_on(ConfigMirror::format(
             vec![(scratch_dev, ReplicaId::Disk(m0))],
             decoy_base,
         ))

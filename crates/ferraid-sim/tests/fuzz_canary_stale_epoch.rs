@@ -9,8 +9,6 @@
 //! falsifiable.
 #![cfg(feature = "canary-stale-parity-epoch")]
 
-use std::rc::Rc;
-
 use ferraid_core::array::{ArrayCore, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
@@ -276,18 +274,15 @@ fn run_rw_degraded_seed(seed: u64) -> Result<(), String> {
         })
         .unwrap()
     };
-    let m_rc = Rc::new(mirror);
-    let m_ref = m_rc.clone();
     let p0g = rig.p0_guid;
     drive(&mut ex, async move {
-        m_ref
-            .update(|m| {
-                m.fence_absent_parity_for_rw_degraded(&[p0g]).unwrap();
-            })
-            .await
+        let mut m = mirror;
+        m.update(|m| {
+            m.fence_absent_parity_for_rw_degraded(&[p0g]).unwrap();
+        })
+        .await
     })
     .unwrap();
-    drop(m_rc);
 
     // 2. Land fresh distinct guest writes on d0 while p0 is detached (no stand-in).
     {
@@ -411,16 +406,16 @@ fn run_foreign_import_matches_expected_seed(seed: u64) -> Result<(), String> {
         })
         .unwrap()
     };
-    let m_rc = Rc::new(mirror);
-    let m_ref = m_rc.clone();
-    drive(&mut ex, async move {
-        m_ref
+    let (m_rc, res) = drive(&mut ex, async move {
+        let mut m = mirror;
+        let r = m
             .update(|m| {
                 assert_eq!(m.bump_all_parity_epochs().unwrap(), 1);
             })
-            .await
-    })
-    .unwrap();
+            .await;
+        (m, r)
+    });
+    res.unwrap();
     let cfg_epoch = m_rc.current().member(rig.p0_guid).unwrap().parity_epoch();
     assert_eq!(cfg_epoch, 1, "bump_all_parity_epochs incremented to 1");
     drop(m_rc);

@@ -14,10 +14,10 @@
 //!   `dev.flush()` completes, guaranteeing a failed write never advances the
 //!   in-memory live pointer past what is durable.
 
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::format::sealed::{EpochSealedRecord, PAGE_SIZE, SealedPage};
+use crate::format::sealed::{EpochSealedRecord, PAGE_SIZE, SealedPage, SealedRecord};
 
 /// Tracks an A/B pair of 4 KiB pages on a [`BlockDev`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,34 +57,33 @@ impl AbPair {
         if slot == 0 { self.page_a } else { self.page_b }
     }
 
-    /// Read and checksum-verify both slots (`page_a` and `page_b`).
+    /// Read both slots (`page_a` and `page_b`), verify each slot's XXH3-128
+    /// trailer, and parse strictly via [`SealedRecord::parse_wire`] under
+    /// `ctx`.
     ///
-    /// Invalid or torn slots yield `None` in their respective entry; device IO
-    /// errors propagate immediately.
-    pub async fn read_slots<T: FromBytes + Immutable + KnownLayout + Copy, D: BlockDev>(
+    /// Invalid, torn, or semantically malformed slots yield `None` in their
+    /// respective entry; device I/O errors propagate immediately. Never returns
+    /// raw unvalidated wire bytes.
+    pub async fn read_parsed_slots<R: SealedRecord, D: BlockDev>(
         dev: &D,
         page_a: u64,
         page_b: u64,
-    ) -> DevResult<[Option<T>; 2]> {
+        ctx: R::Context,
+    ) -> DevResult<[Option<R>; 2]> {
         let mut buf = AlignedBuf::new(PAGE_SIZE);
-        let off_a = page_a
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(DevError::InvalidRange)?;
-        dev.read_at(off_a, &mut buf).await?;
-        let slot_a = SealedPage::open::<T>(buf.as_slice()).copied();
-
-        let off_b = page_b
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(DevError::InvalidRange)?;
-        dev.read_at(off_b, &mut buf).await?;
-        let slot_b = SealedPage::open::<T>(buf.as_slice()).copied();
-
-        Ok([slot_a, slot_b])
+        let mut out = [None, None];
+        for (dst, page) in out.iter_mut().zip([page_a, page_b]) {
+            let off = page
+                .checked_mul(PAGE_SIZE as u64)
+                .ok_or(DevError::InvalidRange)?;
+            dev.read_at(off, &mut buf).await?;
+            *dst = R::decode_page(buf.as_slice(), ctx);
+        }
+        Ok(out)
     }
 
-    /// Read both slots (`page_a` and `page_b`), verify each slot's XXH3-128
-    /// trailer and parse it strictly via [`EpochSealedRecord::parse_wire`]
-    /// under `ctx` BEFORE comparing epochs, and return the highest-epoch valid
+    /// Read both slots (`page_a` and `page_b`) via [`Self::read_parsed_slots`]
+    /// BEFORE comparing epochs, and return the highest-epoch valid
     /// `(AbPair, R)` (ties resolve to slot 0), or `Ok(None)` if neither slot
     /// validates.
     ///
@@ -92,56 +91,25 @@ impl AbPair {
     /// slot with malformed payload, non-zero reserved bytes, or out-of-bounds
     /// geometry is rejected during `parse_wire`, falling back to the intact
     /// lower-epoch slot.
-    pub async fn open_parsed<R, D>(
+    pub async fn open_parsed<R: EpochSealedRecord, D: BlockDev>(
         dev: &D,
         page_a: u64,
         page_b: u64,
-        ctx: R::Context<'_>,
-    ) -> DevResult<Option<(Self, R)>>
-    where
-        R: EpochSealedRecord,
-        for<'a> R::Context<'a>: Copy,
-        D: BlockDev,
-    {
-        let mut buf = AlignedBuf::new(PAGE_SIZE);
+        ctx: R::Context,
+    ) -> DevResult<Option<(Self, R)>> {
+        let [parsed_a, parsed_b] =
+            Self::read_parsed_slots::<R, D>(dev, page_a, page_b, ctx).await?;
+        let parsed_a = parsed_a.filter(|r| r.epoch() > 0);
+        let parsed_b = parsed_b.filter(|r| r.epoch() > 0);
 
-        let off_a = page_a
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(DevError::InvalidRange)?;
-        dev.read_at(off_a, &mut buf).await?;
-        let parsed_a = R::decode_page(buf.as_slice(), ctx).filter(|r| r.epoch() > 0);
-
-        let off_b = page_b
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(DevError::InvalidRange)?;
-        dev.read_at(off_b, &mut buf).await?;
-        let parsed_b = R::decode_page(buf.as_slice(), ctx).filter(|r| r.epoch() > 0);
-
-        let winner = match (parsed_a, parsed_b) {
-            (Some(a), Some(b)) => {
-                let ea = a.epoch();
-                let eb = b.epoch();
-                if eb > ea {
-                    Some((1u8, eb, b))
-                } else {
-                    Some((0u8, ea, a))
-                }
-            }
-            (Some(a), None) => {
-                let ea = a.epoch();
-                Some((0u8, ea, a))
-            }
-            (None, Some(b)) => {
-                let eb = b.epoch();
-                Some((1u8, eb, b))
-            }
-            (None, None) => None,
+        let (live_slot, val) = match (parsed_a, parsed_b) {
+            (Some(a), Some(b)) if b.epoch() > a.epoch() => (1u8, b),
+            (Some(a), _) => (0u8, a),
+            (None, Some(b)) => (1u8, b),
+            (None, None) => return Ok(None),
         };
-
-        Ok(
-            winner
-                .map(|(live_slot, epoch, val)| (Self::new(page_a, page_b, live_slot, epoch), val)),
-        )
+        let epoch = val.epoch();
+        Ok(Some((Self::new(page_a, page_b, live_slot, epoch), val)))
     }
 
     /// Plan the next write: `(target_slot = 1 - live_slot, page_no(target_slot), epoch + 1)`
@@ -203,11 +171,11 @@ impl AbPair {
 #[cfg(test)]
 mod tests {
     use zerocopy::little_endian::{U32, U64};
+    use zerocopy::{FromBytes, KnownLayout};
 
     use super::*;
     use crate::format::sealed::{
-        FORMAT_MAGIC, FORMAT_VERSION, PageRole, SEALED_BODY_LEN, SealedRecord, check_common_header,
-        is_all_zero,
+        FORMAT_MAGIC, FORMAT_VERSION, PageRole, SEALED_BODY_LEN, check_common_header, is_all_zero,
     };
     use crate::test_support::{MemDev, block_on};
 
@@ -233,7 +201,7 @@ mod tests {
 
     impl SealedRecord for ParsedTestPage {
         type Wire = TestPage;
-        type Context<'a> = u64; // max allowed value
+        type Context = u64; // max allowed value
         const ROLE: PageRole = PageRole::Config;
 
         fn parse_wire(p: &TestPage, max_value: u64) -> Option<Self> {

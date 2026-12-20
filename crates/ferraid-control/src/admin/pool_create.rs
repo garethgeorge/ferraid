@@ -81,8 +81,9 @@ pub struct CreateOptions {
     /// Override directory for host parity intent files (`<dir>/<pool_id>/intent_<member_id>.img`)
     /// and `rebuild.state`.
     pub intent_log_dir: Option<PathBuf>,
-    /// IO alignment floor for `layout.required_parity_len_aligned` (bytes;
-    /// defaults to `BLOCK_ALIGN` = 4096; `0` also uses `BLOCK_ALIGN`).
+    /// IO alignment floor for `layout.required_parity_len_aligned` and the
+    /// persisted pool block size (bytes; `0` = auto: `BLOCK_ALIGN` = 4096 for
+    /// [`DataInitMode::Fresh`], max backing `logical_bs` for [`DataInitMode::Adopt`]).
     pub io_align: u64,
 }
 
@@ -94,7 +95,7 @@ impl Default for CreateOptions {
             force: false,
             host_config_dirs: Vec::new(),
             intent_log_dir: None,
-            io_align: BLOCK_ALIGN as u64,
+            io_align: 0,
         }
     }
 }
@@ -221,7 +222,10 @@ pub fn format_pool_with_options(
 
     let max_logical_bs = pf_reports.iter().map(|r| r.logical_bs).max().unwrap_or(512);
     let effective_io_align_u64 = if opts.io_align == 0 {
-        BLOCK_ALIGN as u64
+        match opts.data_init {
+            DataInitMode::Fresh => BLOCK_ALIGN as u64,
+            DataInitMode::Adopt => max_logical_bs,
+        }
     } else {
         opts.io_align
     }
@@ -415,6 +419,12 @@ pub fn format_pool_with_options(
         }
     }
 
+    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
+    let pool_id = array_guid.to_hex();
+    let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
+    let expected_host_replicas =
+        u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
+
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         config_placement: opts.config_placement,
@@ -423,7 +433,7 @@ pub fn format_pool_with_options(
         granule_size,
         region_size,
         io_align: effective_io_align,
-        expected_host_replicas: 0,
+        expected_host_replicas,
         members,
         lineage: Vec::new(),
     };
@@ -431,9 +441,6 @@ pub fn format_pool_with_options(
         .map_err(|e| anyhow::anyhow!("generated config invalid (bug): {e}"))?;
 
     // ---- 4. Format equal host `config.img` replicas and intent logs ----
-    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
-    let pool_id = array_guid.to_hex();
-    let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
     for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         create_or_ensure_config_img(cfg_path)?;
         let host_dev = open_exclusive_backing(cfg_path, AccessMode::ReadWrite)
@@ -1087,5 +1094,70 @@ mod tests {
             .collect();
         assert_eq!(d_slots, vec![0, 1]);
         assert_eq!(p_slots, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn host_only_create_persists_expected_host_replicas_and_adopt_defaults_io_align() {
+        let dir = tempdir();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let host_a = dir.path().join("host-a");
+        let host_b = dir.path().join("host-b");
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
+
+        // Fresh default: io_align == 4096, expected_host_replicas == cfg_paths.len() (2).
+        let fresh_opts = CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_a.clone(), host_b.clone()],
+            ..Default::default()
+        };
+        let fresh_rep = format_pool_with_options(
+            "host-two",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+            &fresh_opts,
+        )
+        .unwrap();
+        let fresh_cfg = read_verified_config_img(&host_config_path(
+            &host_a.join(fresh_rep.array_guid.to_hex()),
+        ))
+        .unwrap();
+        assert_eq!(fresh_cfg.meta.expected_host_replicas, 2);
+        assert_eq!(fresh_cfg.meta.io_align, 4096);
+
+        // Adopt default on 512 B-logical backing files: io_align defaults to 512.
+        let ad0 = dir.path().join("ad0.img");
+        let ap0 = dir.path().join("ap0.img");
+        make_disk(&ad0, DISK_LEN);
+        make_disk(&ap0, DISK_LEN);
+        let first_lba = (1 << 20) / 512;
+        let last_lba = (5 << 20) / 512 - 1;
+        write_test_gpt_p1(&ad0, DISK_LEN, first_lba, last_lba, 0, "adopt-d0");
+        let adopt_host = dir.path().join("host-adopt");
+        let adopt_opts = CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Adopt,
+            host_config_dirs: vec![adopt_host.clone()],
+            ..Default::default()
+        };
+        let adopt_rep = format_pool_with_options(
+            "adopt-512",
+            std::slice::from_ref(&ad0),
+            std::slice::from_ref(&ap0),
+            GRANULE,
+            REGION,
+            &adopt_opts,
+        )
+        .unwrap();
+        let adopt_cfg = read_verified_config_img(&host_config_path(
+            &adopt_host.join(adopt_rep.array_guid.to_hex()),
+        ))
+        .unwrap();
+        assert_eq!(adopt_cfg.meta.expected_host_replicas, 1);
+        assert_eq!(adopt_cfg.meta.io_align, 512);
     }
 }

@@ -948,7 +948,17 @@ pub fn import_pool(
         0
     };
 
+    let expected_host_replicas =
+        u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
+    if expected_host_replicas > ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS {
+        bail!(
+            "too many host config directories ({expected_host_replicas} > {})",
+            ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS
+        );
+    }
+
     let seqno = smol::block_on(mirror.update(|m| {
+        m.expected_host_replicas = expected_host_replicas;
         if !assume_clean {
             let _ = m.bump_all_parity_epochs();
         }

@@ -18,8 +18,6 @@
 //!    (sliced from unified disks via `SimDev::slice`), `ConfigPlacement::Parity`,
 //!    and `ConfigPlacement::Host` whole data + parity disks.
 
-use std::rc::Rc;
-
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
     AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
@@ -34,7 +32,7 @@ use ferraid_core::meta::{
     MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{SimMirror, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
@@ -236,7 +234,7 @@ fn matrix_row_01_clean_steady_state() {
         ConfigMirror::format(disk_and_host(&p_devs, &disk_ids, &host), meta),
     )
     .expect("format");
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     let s2 = drive(&mut ex, async move {
         m_ref
@@ -290,7 +288,7 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
 
     // Fail host Phase-1 write AFTER both p0 and p1 flushed Phase 1 Tentative(2).
     host.push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     let res = drive(&mut ex, async move {
         m_ref
@@ -366,7 +364,7 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
     }
 
     // Next update must allocate past discarded seqno 2 and commit cleanly everywhere.
-    let m_rc = Rc::new(assembled);
+    let m_rc = SimMirror::new(assembled);
     let m_ref = m_rc.clone();
     let next_s = drive(&mut ex, async move {
         m_ref
@@ -400,7 +398,7 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
 
     // Fault p1 on Write during Phase 1 so ONLY p0 gets Tentative(2, "branch-A").
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
@@ -431,7 +429,7 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
     let (surv, _) = assemble_host(&mut ex, &p_devs[1..2], &disk_ids[1..2], &host, array_guid)
         .expect("survivors assemble");
     assert_eq!(surv.seqno(), 1);
-    let s_rc = Rc::new(surv);
+    let s_rc = SimMirror::new(surv);
     let s_ref = s_rc.clone();
     let s2 = drive(&mut ex, async move {
         s_ref
@@ -491,7 +489,7 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
     host.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     host.push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
 
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
@@ -596,7 +594,7 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
     host.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     host.push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
@@ -662,7 +660,7 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
     // p0 gets Tentative(2) while p1 fails in Phase 1 (stays at Committed(1)).
     // Then pretend p1 is the one that vanished (only p0 is present at boot!).
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     assert!(
         drive(&mut ex, async move {
@@ -715,7 +713,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     let snap_s1 = host.snapshot();
 
     // Advance by +1 (S=2), restore OS snapshot at S=1 -> MemberDisk wins!
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     drive(&mut ex, async move {
         m_ref
@@ -748,7 +746,7 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
     assert_eq!(host_best.meta.array_name, "v2");
 
     // Advance by +3 more (S=5), restore OS snapshot at S=1 -> MemberDisk wins!
-    let m_rc = Rc::new(assembled);
+    let m_rc = SimMirror::new(assembled);
     for v in 3..=5u64 {
         let m_ref = m_rc.clone();
         drive(&mut ex, async move {
@@ -803,7 +801,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     let snap_s1 = host.snapshot();
 
     // Member disks + host advance to seqno 2 ("disk-truth").
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let m_ref = m_rc.clone();
     drive(&mut ex, async move {
         m_ref
@@ -817,7 +815,7 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
     // without member disks attached (e.g. degraded host-only edit after snapshot restore).
     host.restore(&snap_s1);
     let (host_only_mirror, _) = assemble_host(&mut ex, &[], &[], &host, array_guid).unwrap();
-    let h_rc = Rc::new(host_only_mirror);
+    let h_rc = SimMirror::new(host_only_mirror);
     let h_ref = h_rc.clone();
     drive(&mut ex, async move {
         h_ref
@@ -873,8 +871,8 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
     // Independent partitions mutate p0 vs p1 at seqno 2.
     let m0 = read_agree_disks(&mut ex, &p_devs[0..1], &disk_ids[0..1], array_guid).unwrap();
     let m1 = read_agree_disks(&mut ex, &p_devs[1..2], &disk_ids[1..2], array_guid).unwrap();
-    let m0_rc = Rc::new(m0);
-    let m1_rc = Rc::new(m1);
+    let m0_rc = SimMirror::new(m0);
+    let m1_rc = SimMirror::new(m1);
     let r0 = m0_rc.clone();
     let r1 = m1_rc.clone();
     drive(&mut ex, async move {
@@ -934,10 +932,12 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         )
         .unwrap();
 
-        let ma =
-            Rc::new(read_agree_disks(&mut ex, &p_devs[0..1], &disk_ids[0..1], array_guid).unwrap());
-        let mb =
-            Rc::new(read_agree_disks(&mut ex, &p_devs[1..2], &disk_ids[1..2], array_guid).unwrap());
+        let ma = SimMirror::new(
+            read_agree_disks(&mut ex, &p_devs[0..1], &disk_ids[0..1], array_guid).unwrap(),
+        );
+        let mb = SimMirror::new(
+            read_agree_disks(&mut ex, &p_devs[1..2], &disk_ids[1..2], array_guid).unwrap(),
+        );
         // p0 commits 2_A; p1 commits 2_B -> 3_B.
         let r = ma.clone();
         drive(&mut ex, async move {
@@ -1021,7 +1021,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         let snap_s1 = host.snapshot();
 
         // Disks advance to 2_M.
-        let md = Rc::new(read_agree_disks(&mut ex, &p_devs, &disk_ids, array_guid).unwrap());
+        let md = SimMirror::new(read_agree_disks(&mut ex, &p_devs, &disk_ids, array_guid).unwrap());
         let r = md.clone();
         drive(&mut ex, async move {
             r.update(|m| m.array_name = PoolName::new("2M").expect("valid pool name"))
@@ -1031,7 +1031,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
 
         // Host rolls back to S=1 and independently advances 2_H -> 3_H.
         host.restore(&snap_s1);
-        let mh = Rc::new(read_agree_host(&mut ex, &[], &[], &host, array_guid).unwrap());
+        let mh = SimMirror::new(read_agree_host(&mut ex, &[], &[], &host, array_guid).unwrap());
         for name in ["2H", "3H"] {
             let r = mh.clone();
             drive(&mut ex, async move {
@@ -1094,7 +1094,7 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
         // Drop p1 (index 1) at seqno 1, advance p0 + host by 11 commits (to seqno 12;
         // MAX_LINEAGE_ENTRIES = 4 retains 8..=11).
         m.retain_replicas(|i| i != 1);
-        let m_rc = Rc::new(m);
+        let m_rc = SimMirror::new(m);
         for k in 2..=12u64 {
             let r = m_rc.clone();
             drive(&mut ex, async move {
@@ -1138,7 +1138,7 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
         ConfigMirror::format(disk_and_host(&p_devs, &disk_ids, &host), meta),
     )
     .expect("format");
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
     drive(&mut ex, async move {
         r.update(|m| m.array_name = PoolName::new("p1-live-v2").expect("valid pool name"))
@@ -1237,7 +1237,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let p_devs = make_config_devs(seed, n_disks, "disk-measure");
             let host = make_host_dev(seed, "host-measure");
             let mut ex = SimExecutor::from_seed(seed);
-            let m = Rc::new(
+            let m = SimMirror::new(
                 drive(
                     &mut ex,
                     ConfigMirror::format(
@@ -1264,7 +1264,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let host = make_host_dev(cut_seed, "host");
             let mut ex = SimExecutor::from_seed(cut_seed);
 
-            let m = Rc::new(
+            let m = SimMirror::new(
                 drive(
                     &mut ex,
                     ConfigMirror::format(
@@ -1350,7 +1350,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
             let host = make_host_dev(cut_seed, "host-vanish");
             let mut ex = SimExecutor::from_seed(cut_seed);
 
-            let m = Rc::new(
+            let m = SimMirror::new(
                 drive(
                     &mut ex,
                     ConfigMirror::format(
@@ -1383,7 +1383,7 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
                 .unwrap_or_else(|e| {
                     panic!("P={n_parity} vanish cut={cut}: survivor assemble failed: {e}")
                 });
-            let s_rc = Rc::new(surv);
+            let s_rc = SimMirror::new(surv);
             let sr = s_rc.clone();
             let post_seq = drive(&mut ex, async move {
                 sr.update(|m| {
@@ -1430,7 +1430,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
         ConfigMirror::format(disk_and_host(&p_devs, &disk_ids, &host), meta),
     )
     .unwrap();
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
     drive(&mut ex, async move {
         r.update(|m| m.array_name = PoolName::new("v2-truth").expect("valid pool name"))
@@ -1597,7 +1597,7 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         assert_eq!(meta.validate(), Ok(()));
         let array_guid = meta.array_guid;
 
-        let mirror = Rc::new(
+        let mirror = SimMirror::new(
             drive(
                 &mut ex,
                 ConfigMirror::format(disk_and_host(&part2s, &disk_ids, &host), meta),
@@ -1695,7 +1695,7 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
         assert_eq!(meta.validate(), Ok(()));
         let array_guid = meta.array_guid;
 
-        let mirror = Rc::new(
+        let mirror = SimMirror::new(
             drive(
                 &mut ex,
                 ConfigMirror::format(disk_and_host(&p_part2s, &disk_ids, &host), meta),
@@ -1760,8 +1760,9 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
             .map(|(j, h)| (h.clone(), ReplicaId::Host(j)))
             .collect();
 
-        let mirror =
-            Rc::new(drive(&mut ex, ConfigMirror::format(host_replicas.clone(), meta)).unwrap());
+        let mirror = SimMirror::new(
+            drive(&mut ex, ConfigMirror::format(host_replicas.clone(), meta)).unwrap(),
+        );
         for k in 2..=11u64 {
             let r = mirror.clone();
             let s = drive(&mut ex, async move {
@@ -1909,7 +1910,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
     p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
 
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
     let res = drive(&mut ex, async move {
         r.update_reporting_failed(|m| {
@@ -1917,7 +1918,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
         })
         .await
     });
-    let mut mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+    let mut mirror = m_rc.into_inner();
     match res {
         Err((
             Some(FailedReplica {
@@ -1986,7 +1987,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     ]);
     p_devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
 
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
     let res3 = drive(&mut ex, async move {
         r.update_reporting_failed(|m| {
@@ -1997,7 +1998,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
         })
         .await
     });
-    let mut mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+    let mut mirror = m_rc.into_inner();
     assert!(matches!(
         res3,
         Err((
@@ -2012,7 +2013,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
 
     // Drop `p0` too; retry on `[p2, host]` -> commits seqno 4 with lineage [(1, H1), (2, H2)].
     mirror.retain_replicas(|i| i != 0);
-    let m_rc = Rc::new(mirror);
+    let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
     let seq4 = drive(&mut ex, async move {
         r.update_reporting_failed(|m| {
@@ -2090,7 +2091,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         p_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
         p_devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
 
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
             r.update_reporting_failed(|m| {
@@ -2098,7 +2099,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
             })
             .await
         });
-        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
             Err((
@@ -2123,7 +2124,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         assert_eq!(host_best.seqno, 2);
 
         mirror.retain_replicas(|i| i != 0);
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
             r.update(|m| {
@@ -2172,7 +2173,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
         p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
 
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
             r.update_reporting_failed(|m| {
@@ -2180,7 +2181,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
             })
             .await
         });
-        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
             Err((
@@ -2200,7 +2201,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         // Drop dead `p0` and commit seqno 3 on `p1`.
         mirror.retain_replicas(|i| i != 0);
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
             r.update(|m| {
@@ -2246,7 +2247,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         host.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
         host.push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
             r.update_reporting_failed(|m| {
@@ -2254,7 +2255,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
             })
             .await
         });
-        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
             Err((
@@ -2280,7 +2281,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
         // Drop `p0` (leaving `p0` at Committed(2)) and commit a follow-up edit on `p1 + host`.
         mirror.retain_replicas(|i| i != 0);
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
             r.update(|m| {
@@ -2331,7 +2332,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         host.push_fault(OpKind::Write, FaultAction::DelaySteps(0));
         host.push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
 
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
             r.update_reporting_failed(|m| {
@@ -2339,7 +2340,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
             })
             .await
         });
-        let mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        let mirror = m_rc.into_inner();
         assert!(matches!(
             res,
             Err((
@@ -2360,7 +2361,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         assert_eq!(mirror.next_seqno(), 3);
         assert_eq!(mirror.current().array_name, init_name);
 
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
             r.update(|m| {
@@ -2400,7 +2401,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         p_devs[1].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
         p_devs[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
 
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let res = drive(&mut ex, async move {
             r.update_reporting_failed(|m| {
@@ -2408,7 +2409,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
             })
             .await
         });
-        let mut mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+        let mut mirror = m_rc.into_inner();
         match res {
             Err((
                 Some(FailedReplica {
@@ -2434,7 +2435,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         assert_eq!(host_best.seqno, 2);
 
         mirror.retain_replicas(|i| i != 1);
-        let m_rc = Rc::new(mirror);
+        let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
         let seq3 = drive(&mut ex, async move {
             r.update(|m| m.array_name = PoolName::new("after-mixed-drop").expect("valid pool name"))

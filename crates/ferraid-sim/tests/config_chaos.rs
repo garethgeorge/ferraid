@@ -19,7 +19,6 @@
 //!    (crash-during-recovery).
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId, read_best, read_best_with_slot,
@@ -31,7 +30,7 @@ use ferraid_core::meta::{
     PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{SimMirror, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -256,7 +255,7 @@ fn multi_seed_config_mirror_chaos() {
                     expected_next_seqno += 1;
                     seqno_model.insert(allocated, expected_meta.clone());
 
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let res = drive(&mut ex, async move {
                         m_ref
@@ -265,7 +264,7 @@ fn multi_seed_config_mirror_chaos() {
                             })
                             .await
                     });
-                    mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+                    mirror = m_rc.into_inner();
 
                     let got = res.unwrap_or_else(|e| {
                         panic!("seed {seed} round {round}: clean update failed: {e}")
@@ -304,7 +303,7 @@ fn multi_seed_config_mirror_chaos() {
                         expected_next_seqno += 1;
                         seqno_model.insert(allocated, attempted_meta.clone());
 
-                        let m_rc = Rc::new(mirror);
+                        let m_rc = SimMirror::new(mirror);
                         let m_ref = m_rc.clone();
                         let res = drive(&mut ex, async move {
                             m_ref
@@ -313,7 +312,7 @@ fn multi_seed_config_mirror_chaos() {
                                 })
                                 .await
                         });
-                        mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+                        mirror = m_rc.into_inner();
 
                         match res {
                             Err((
@@ -366,7 +365,7 @@ fn multi_seed_config_mirror_chaos() {
                     expected_next_seqno += 1;
                     seqno_model.insert(allocated, followup_meta.clone());
 
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let res = drive(&mut ex, async move {
                         m_ref
@@ -375,7 +374,7 @@ fn multi_seed_config_mirror_chaos() {
                             })
                             .await
                     });
-                    mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+                    mirror = m_rc.into_inner();
                     let got = res.unwrap_or_else(|e| {
                         panic!("seed {seed} round {round}: follow-up update failed: {e}")
                     });
@@ -394,7 +393,7 @@ fn multi_seed_config_mirror_chaos() {
                     let allocated = expected_next_seqno;
                     seqno_model.insert(allocated, inflight_meta.clone());
 
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     {
                         let m_ref = m_rc.clone();
                         ex.spawn(async move {
@@ -489,13 +488,13 @@ fn multi_seed_config_mirror_chaos() {
                     active = active_set;
 
                     // Phase 2: roll_forward must touch ONLY active disks, never trapped zombies.
-                    let m_rc = Rc::new(reassembled);
+                    let m_rc = SimMirror::new(reassembled);
                     let m_ref = m_rc.clone();
                     let report = drive(&mut ex, async move { m_ref.roll_forward().await })
                         .unwrap_or_else(|e| {
                             panic!("seed {seed} round {round}: roll_forward failed: {e}")
                         });
-                    mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
+                    mirror = m_rc.into_inner();
                     assert_eq!(report.adopted_seqno, adopted);
 
                     // Verify every zombie was completely untouched (no trap fires, identical bytes).
@@ -581,7 +580,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
             let step_start = match mode {
                 0 | 1 => {
                     devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let err = drive(&mut ex, async move {
                         m_ref
@@ -592,12 +591,12 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                             .await
                     });
                     assert!(err.is_err());
-                    mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                    mirror = m_rc.into_inner();
                     if mode == 1 {
                         mirror.set_replicas(replicas(&devs, &init_meta));
                     }
                     let start = ex.step_count();
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let nm = new_meta.clone();
                     let s = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await })
@@ -608,7 +607,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                 }
                 _ => {
                     devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let _ = drive(&mut ex, async move {
                         m_ref
@@ -618,9 +617,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                             })
                             .await
                     });
-                    mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                    mirror = m_rc.into_inner();
                     mirror.retain_replicas(|i| i == 0);
-                    let m_rc = Rc::new(mirror);
+                    let m_rc = SimMirror::new(mirror);
                     let m_ref = m_rc.clone();
                     let nm = new_meta.clone();
                     let s3 = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await })
@@ -635,7 +634,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     .expect("read_agree");
                     assert_eq!(assembled.seqno(), 3);
                     let start = ex.step_count();
-                    let m_rc = Rc::new(assembled);
+                    let m_rc = SimMirror::new(assembled);
                     let m_ref = m_rc.clone();
                     let rep = drive(&mut ex, async move { m_ref.roll_forward().await })
                         .expect("roll_forward");
@@ -674,7 +673,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                 let target_mirror = match mode {
                     0 | 1 => {
                         devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-                        let m_rc = Rc::new(mirror);
+                        let m_rc = SimMirror::new(mirror);
                         let m_ref = m_rc.clone();
                         let _ = drive(&mut ex, async move {
                             m_ref
@@ -684,11 +683,11 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                                 })
                                 .await
                         });
-                        mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                        mirror = m_rc.into_inner();
                         if mode == 1 {
                             mirror.set_replicas(replicas(&devs, &init_meta));
                         }
-                        let m_rc = Rc::new(mirror);
+                        let m_rc = SimMirror::new(mirror);
                         let m_ref = m_rc.clone();
                         let nm = new_meta.clone();
                         ex.spawn(async move {
@@ -698,7 +697,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                     }
                     _ => {
                         devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-                        let m_rc = Rc::new(mirror);
+                        let m_rc = SimMirror::new(mirror);
                         let m_ref = m_rc.clone();
                         let _ = drive(&mut ex, async move {
                             m_ref
@@ -708,9 +707,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                                 })
                                 .await
                         });
-                        mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                        mirror = m_rc.into_inner();
                         mirror.retain_replicas(|i| i == 0);
-                        let m_rc = Rc::new(mirror);
+                        let m_rc = SimMirror::new(mirror);
                         let m_ref = m_rc.clone();
                         let nm = new_meta.clone();
                         let s3 = drive(&mut ex, async move { m_ref.update(|m| *m = nm).await })
@@ -723,7 +722,7 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                             ConfigMirror::read_agree(reps, Some(&array_guid)).await
                         })
                         .expect("read_agree");
-                        let m_rc = Rc::new(assembled);
+                        let m_rc = SimMirror::new(assembled);
                         let m_ref = m_rc.clone();
                         ex.spawn(async move {
                             let _ = m_ref.roll_forward().await;
@@ -822,10 +821,10 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
                 let mut next = mirror.current();
                 next.array_name =
                     PoolName::new(format!("pool-z{z_step}-e{edit_id}")).expect("valid pool name");
-                let m_rc = Rc::new(mirror);
+                let m_rc = SimMirror::new(mirror);
                 let m_ref = m_rc.clone();
                 drive(&mut ex, async move { m_ref.update(|m| *m = next).await }).expect("update");
-                mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+                mirror = m_rc.into_inner();
             }
 
             let pick_pos = rng.random_range(0..live.len());
@@ -835,7 +834,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
 
             // Mark the ejected disk Failed on the surviving mirror.
             let ejected_guid = init_meta.members[disk_idx].part_uuid;
-            let m_rc = Rc::new(mirror);
+            let m_rc = SimMirror::new(mirror);
             let m_ref = m_rc.clone();
             drive(&mut ex, async move {
                 m_ref
@@ -850,14 +849,14 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
                     .await
             })
             .expect("mark failed");
-            mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+            mirror = m_rc.into_inner();
         }
 
         // Advance the minority surviving set a couple more times; leave one live
         // disk (if >= 2 live) behind by 1 committed seqno to force real roll-forward work.
         if live.len() >= 2 {
             mirror.retain_replicas(|i| i + 1 < live.len());
-            let m_rc = Rc::new(mirror);
+            let m_rc = SimMirror::new(mirror);
             let m_ref = m_rc.clone();
             drive(&mut ex, async move {
                 m_ref
@@ -867,7 +866,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
                     .await
             })
             .expect("commit on live[0..len-1]");
-            mirror = Rc::try_unwrap(m_rc).ok().unwrap();
+            mirror = m_rc.into_inner();
         }
         let expected_seqno = mirror.seqno();
         drop(mirror);
@@ -928,7 +927,7 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
                 .is_some_and(|m| m.state == MemberState::Ok)
         });
 
-        let m_rc = Rc::new(assembled);
+        let m_rc = SimMirror::new(assembled);
         let m_ref = m_rc.clone();
         let report = drive(&mut ex, async move { m_ref.roll_forward().await })
             .unwrap_or_else(|e| panic!("seed {seed}: roll_forward failed: {e}"));
@@ -1000,8 +999,8 @@ fn split_brain_partitions_detected_as_diverged() {
         .expect("part B agree");
 
         let steps: usize = rng.random_range(1..=4);
-        let a_rc = Rc::new(part_a);
-        let b_rc = Rc::new(part_b);
+        let a_rc = SimMirror::new(part_a);
+        let b_rc = SimMirror::new(part_b);
 
         for k in 0..steps {
             let mut meta_a = a_rc.current();
@@ -1071,14 +1070,14 @@ fn split_brain_partitions_detected_as_diverged() {
     same_next.array_name = PoolName::new("identical-content").expect("valid pool name");
 
     let pa_reps = replicas_range(&devs, &init_meta, 0..2);
-    let pa = Rc::new(
+    let pa = SimMirror::new(
         drive(&mut ex, async move {
             ConfigMirror::read_agree(pa_reps, Some(&array_guid)).await
         })
         .unwrap(),
     );
     let pb_reps = replicas_range(&devs, &init_meta, 2..4);
-    let pb = Rc::new(
+    let pb = SimMirror::new(
         drive(&mut ex, async move {
             ConfigMirror::read_agree(pb_reps, Some(&array_guid)).await
         })
@@ -1120,7 +1119,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     let update_steps = {
         let devs = make_devs(seed, 4);
         let mut ex = SimExecutor::from_seed(seed);
-        let m = Rc::new(
+        let m = SimMirror::new(
             drive(
                 &mut ex,
                 ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
@@ -1142,7 +1141,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     for cut in 0..=update_steps {
         let devs = make_devs(seed ^ cut.wrapping_mul(0x9E37), 4);
         let mut ex = SimExecutor::from_seed(seed);
-        let m = Rc::new(
+        let m = SimMirror::new(
             drive(
                 &mut ex,
                 ConfigMirror::format(replicas(&devs, &init_meta), init_meta.clone()),
@@ -1218,7 +1217,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
         .unwrap();
         // Skip seqno 2 by failing disk 0 on write.
         devs[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
-        let m = Rc::new(mirror);
+        let m = SimMirror::new(mirror);
         let m2 = m.clone();
         assert!(
             drive(&mut ex, async move {
@@ -1227,10 +1226,10 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
             })
             .is_err()
         );
-        mirror = Rc::try_unwrap(m).ok().unwrap();
+        mirror = m.into_inner();
         // Commit seqno 3 on disk 0 only so disks 1..4 remain at seqno 1 (slot 1 live).
         mirror.retain_replicas(|i| i == 0);
-        let m = Rc::new(mirror);
+        let m = SimMirror::new(mirror);
         let m2 = m.clone();
         let nm = next_meta.clone();
         assert_eq!(
@@ -1247,7 +1246,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     let rf_steps = {
         let (devs, mut ex) = setup_torn_state(seed);
         let all_p = replicas(&devs, &init_meta);
-        let m = Rc::new(
+        let m = SimMirror::new(
             drive(&mut ex, async move {
                 ConfigMirror::read_agree(all_p, Some(&array_guid)).await
             })
@@ -1265,7 +1264,7 @@ fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
     for cut in 0..=rf_steps {
         let (devs, mut ex) = setup_torn_state(seed ^ cut.wrapping_mul(0x517C));
         let all_p = replicas(&devs, &init_meta);
-        let m = Rc::new(
+        let m = SimMirror::new(
             drive(&mut ex, async move {
                 ConfigMirror::read_agree(all_p, Some(&array_guid)).await
             })

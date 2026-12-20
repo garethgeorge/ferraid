@@ -45,19 +45,6 @@ pub enum PageRole {
     RebuildState = 4,
 }
 
-impl PageRole {
-    /// Parse a raw discriminant back into a [`PageRole`], or `None` if unknown.
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::Config),
-            2 => Some(Self::IntentHeader),
-            3 => Some(Self::IntentBitmap),
-            4 => Some(Self::RebuildState),
-            _ => None,
-        }
-    }
-}
-
 /// Returns `true` iff every byte in `bytes` is `0`.
 #[inline]
 pub fn is_all_zero(bytes: &[u8]) -> bool {
@@ -87,19 +74,19 @@ pub trait SealedRecord: Sized {
     /// Exact 4080-byte `zerocopy` wire representation.
     type Wire: FromBytes + IntoBytes + Immutable + KnownLayout + Copy;
     /// Caller-supplied validation context (e.g. `dev_len: u64`, expected
-    /// `array_guid: &[u8; 16]`, or `()`).
-    type Context<'a>;
+    /// `array_guid: [u8; 16]`, `Option<PoolGuid>`, or `()`).
+    type Context: Copy;
 
     /// Expected [`PageRole`] discriminant for this record type.
     const ROLE: PageRole;
 
     /// Strictly validate `wire` under `ctx` and construct the parsed domain
     /// record, returning `None` on any malformed or out-of-bounds field.
-    fn parse_wire(wire: &Self::Wire, ctx: Self::Context<'_>) -> Option<Self>;
+    fn parse_wire(wire: &Self::Wire, ctx: Self::Context) -> Option<Self>;
 
     /// Verify the 16-byte XXH3-128 trailer of a 4096-byte page and parse it
     /// strictly via [`Self::parse_wire`].
-    fn decode_page(buf: &[u8], ctx: Self::Context<'_>) -> Option<Self> {
+    fn decode_page(buf: &[u8], ctx: Self::Context) -> Option<Self> {
         const { assert!(size_of::<Self::Wire>() == SEALED_BODY_LEN) };
         let wire = SealedPage::open::<Self::Wire>(buf)?;
         Self::parse_wire(wire, ctx)
@@ -136,7 +123,6 @@ impl SealedPage {
     }
 
     fn seal_into_slice<T: IntoBytes + Immutable>(val: &T, dst: &mut [u8]) {
-        assert_eq!(size_of::<T>(), SEALED_BODY_LEN);
         assert_eq!(dst.len(), PAGE_SIZE);
         dst[..SEALED_BODY_LEN].copy_from_slice(val.as_bytes());
         let trailer = xxh3_128(&dst[..SEALED_BODY_LEN]).to_le_bytes();
@@ -255,21 +241,6 @@ mod tests {
         assert!(SealedPage::open::<TestBody>(&zeros).is_none());
     }
 
-    #[test]
-    fn page_role_from_u8_roundtrip() {
-        for role in [
-            PageRole::Config,
-            PageRole::IntentHeader,
-            PageRole::IntentBitmap,
-            PageRole::RebuildState,
-        ] {
-            assert_eq!(PageRole::from_u8(role as u8), Some(role));
-        }
-        assert_eq!(PageRole::from_u8(0), None);
-        assert_eq!(PageRole::from_u8(5), None);
-        assert_eq!(PageRole::from_u8(255), None);
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     struct ParsedTestBody {
         epoch: u64,
@@ -277,7 +248,7 @@ mod tests {
 
     impl SealedRecord for ParsedTestBody {
         type Wire = TestBody;
-        type Context<'a> = ();
+        type Context = ();
         const ROLE: PageRole = PageRole::IntentHeader;
 
         fn parse_wire(wire: &TestBody, _ctx: ()) -> Option<Self> {

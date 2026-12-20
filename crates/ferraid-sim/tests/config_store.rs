@@ -11,8 +11,6 @@
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
-use std::rc::Rc;
-
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
     CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId, canonical_meta_hash,
@@ -26,7 +24,7 @@ use ferraid_core::meta::{
     MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::drive as run_to;
+use ferraid_sim::testkit::{SimMirror, drive as run_to};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -129,7 +127,7 @@ fn slot_roundtrip_and_best_pick() {
     let devs = make_disks(master, 2);
     let mut ex = SimExecutor::from_seed(master);
 
-    let mirror = Rc::new(
+    let mirror = SimMirror::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs);
             async move { ConfigMirror::format(set, base_meta()).await }
@@ -201,7 +199,7 @@ fn torn_slot_write_falls_back() {
         })
         .expect("format");
         let before = ex.step_count();
-        let m = Rc::new(mirror);
+        let m = SimMirror::new(mirror);
         run_to(&mut ex, async move {
             m.update(|d| d.array_name = PoolName::new("renamed").expect("valid pool name"))
                 .await
@@ -228,7 +226,7 @@ fn torn_slot_write_falls_back() {
                 async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format");
-            let m = Rc::new(mirror);
+            let m = SimMirror::new(mirror);
             ex.spawn(async move {
                 let _ = m
                     .update(|d| d.array_name = PoolName::new("renamed").expect("valid pool name"))
@@ -358,7 +356,7 @@ fn stale_disk_never_overrides() {
     let init = meta_with_members(3);
 
     // Live pair: disks 0 and 1, updated to seqno 5.
-    let mirror = Rc::new(
+    let mirror = SimMirror::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs[..2]);
             let m = init.clone();
@@ -576,7 +574,7 @@ fn update_survives_crash_then_retry() {
                 async move { ConfigMirror::format(set, base_meta()).await }
             })
             .expect("format");
-            let m = Rc::new(mirror);
+            let m = SimMirror::new(mirror);
             ex.spawn(async move {
                 let _ = m
                     .update(|d| {
@@ -610,7 +608,7 @@ fn update_survives_crash_then_retry() {
         );
 
         // ...and a fresh committed update lands strictly past adopted everywhere.
-        let mirror = Rc::new(mirror);
+        let mirror = SimMirror::new(mirror);
         let new_seq = {
             let m = mirror.clone();
             run_to(&mut ex, async move {
@@ -645,7 +643,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);
 
-    let mirror = run_to(&mut ex, {
+    let mut mirror = run_to(&mut ex, {
         let set = mirror_set(&devs);
         async move { ConfigMirror::format(set, init).await }
     })
@@ -720,7 +718,7 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     // Scenario B: partial edit_C writes disk 0 then fails on disk 1; disk 0 is
     // then dropped and edit_D commits cleanly to [disk 1, disk 2]. Reopening
     // all three disks must adopt edit_D without Diverged.
-    let mirror = assembled;
+    let mut mirror = assembled;
     let base_seq = mirror.seqno();
     devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     let (mut mirror, res) = run_to(&mut ex, async move {
@@ -765,7 +763,7 @@ fn skipped_seqno_preserves_ab_fallback() {
     {
         let devs = make_disks(master, 2);
         let mut ex = SimExecutor::from_seed(master);
-        let mirror = Rc::new(
+        let mirror = SimMirror::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
                 async move { ConfigMirror::format(set, base_meta()).await }
@@ -821,7 +819,7 @@ fn skipped_seqno_preserves_ab_fallback() {
         let seed = master ^ ((k as u64) << 16);
         let devs = make_disks(seed, 2);
         let mut ex = SimExecutor::from_seed(seed);
-        let mirror = Rc::new(
+        let mirror = SimMirror::new(
             run_to(&mut ex, {
                 let set = mirror_set(&devs);
                 async move { ConfigMirror::format(set, base_meta()).await }

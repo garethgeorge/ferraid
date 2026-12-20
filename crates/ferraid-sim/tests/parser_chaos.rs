@@ -1172,7 +1172,7 @@ fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
             )
             .await
             {
-                Ok(m) => {
+                Ok(mut m) => {
                     let pre_seq = m.seqno();
                     let rf = m.roll_forward().await;
                     let mut upd = Ok(pre_seq);

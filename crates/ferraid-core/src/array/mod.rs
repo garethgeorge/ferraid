@@ -395,97 +395,64 @@ impl<D: BlockDev> ParityMemberInit<D> {
 /// Typed borrowed handle to one member disk (data or parity) inside
 /// [`ArrayCore`], routing every health transition and I/O operation through
 /// the role-specific manager so parity handle cleanup can never be bypassed.
-pub(super) enum MemberMut<'a, D: BlockDev> {
+pub(super) enum MemberRef<'a, D: BlockDev> {
     Data(&'a DataDiskManager<D>),
     Parity(&'a ParityDiskManager<D>),
 }
 
-impl<D: BlockDev> Clone for MemberMut<'_, D> {
+impl<D: BlockDev> Clone for MemberRef<'_, D> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<D: BlockDev> Copy for MemberMut<'_, D> {}
+impl<D: BlockDev> Copy for MemberRef<'_, D> {}
 
-impl<D: BlockDev> MemberMut<'_, D> {
+macro_rules! dispatch_member {
+    ($self:expr, $m:ident => $body:expr) => {
+        match $self {
+            Self::Data($m) => $body,
+            Self::Parity($m) => $body,
+        }
+    };
+}
+
+impl<D: BlockDev> MemberRef<'_, D> {
     pub(super) fn id(self) -> DiskRef {
-        match self {
-            Self::Data(d) => d.id(),
-            Self::Parity(p) => p.id(),
-        }
+        dispatch_member!(self, m => m.id())
     }
-
     pub(super) fn len(self) -> u64 {
-        match self {
-            Self::Data(d) => d.len(),
-            Self::Parity(p) => p.len(),
-        }
+        dispatch_member!(self, m => m.len())
     }
-
     pub(super) fn health(self) -> DiskHealth {
-        match self {
-            Self::Data(d) => d.health(),
-            Self::Parity(p) => p.health(),
-        }
+        dispatch_member!(self, m => m.health())
     }
-
     pub(super) fn healthy(self) -> bool {
-        match self {
-            Self::Data(d) => d.healthy(),
-            Self::Parity(p) => p.healthy(),
-        }
+        dispatch_member!(self, m => m.healthy())
     }
-
     pub(super) fn metrics(self) -> DiskMetrics {
-        match self {
-            Self::Data(d) => d.metrics(),
-            Self::Parity(p) => p.metrics(),
-        }
+        dispatch_member!(self, m => m.metrics())
     }
-
     pub(super) fn note_reconstructed(self) {
-        match self {
-            Self::Data(d) => d.note_reconstructed(),
-            Self::Parity(p) => p.note_reconstructed(),
-        }
+        dispatch_member!(self, m => m.note_reconstructed())
     }
-
     pub(super) fn cancel_rebuilding(self) {
-        match self {
-            Self::Data(d) => d.cancel_rebuilding(),
-            Self::Parity(p) => p.cancel_rebuilding(),
-        }
+        dispatch_member!(self, m => m.cancel_rebuilding())
     }
-
     pub(super) fn promote_rebuilding_to_healthy(self) -> bool {
-        match self {
-            Self::Data(d) => d.promote_rebuilding_to_healthy(),
-            Self::Parity(p) => p.promote_rebuilding_to_healthy(),
-        }
+        dispatch_member!(self, m => m.promote_rebuilding_to_healthy())
     }
-
     pub(super) fn release_dead_handles(self) {
         match self {
             Self::Data(d) => d.drop_dev(),
-            Self::Parity(p) => {
-                debug_assert!(!p.has_dev() && !p.has_intent());
-            }
+            Self::Parity(p) => debug_assert!(!p.has_dev() && !p.has_intent()),
         }
     }
-
     pub(super) async fn write_at(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        match self {
-            Self::Data(d) => d.write_at(off, buf).await,
-            Self::Parity(p) => p.write_at(off, buf).await,
-        }
+        dispatch_member!(self, m => m.write_at(off, buf).await)
     }
-
     pub(super) async fn flush(self) -> DevResult<()> {
-        match self {
-            Self::Data(d) => d.flush().await,
-            Self::Parity(p) => p.flush().await,
-        }
+        dispatch_member!(self, m => m.flush().await)
     }
 }
 
@@ -713,18 +680,11 @@ impl<D: BlockDev> ArrayCore<D> {
         self.parity.get(idx).is_some_and(|p| p.intent_degraded())
     }
 
-    /// Effective logical IO alignment for `vdev`: the maximum of `vdev`'s own
-    /// alignment and every parity member's alignment (since RMW writes touch
-    /// parity at the exact `[off, off+len)` of the guest write).
+    /// Exported logical I/O alignment for `vdev`: always the pool's persisted
+    /// `io_align` (`ArrayMeta::io_align`), invariant across healthy boots,
+    /// degraded boots, and 4Kn hot-replacements.
     pub fn vdev_io_align(&self, vdev: usize) -> Option<u32> {
-        let d_align = self.data.get(vdev)?.io_align();
-        let p_align = self
-            .parity
-            .iter()
-            .map(|p| p.io_align())
-            .max()
-            .unwrap_or(d_align);
-        Some(d_align.max(p_align))
+        self.data.get(vdev).map(|_| self.io_align)
     }
 
     /// Array-level activity totals, summed on demand from every disk's own
@@ -766,18 +726,18 @@ impl<D: BlockDev> ArrayCore<D> {
         self.all_members().map(|d| (d.id(), d.metrics())).collect()
     }
 
-    /// Every member (data then parity) as a typed [`MemberMut`], for health
+    /// Every member (data then parity) as a typed [`MemberRef`], for health
     /// and metric aggregation without exposing `&ManagedDisk` on parity slots.
-    fn all_members(&self) -> impl Iterator<Item = MemberMut<'_, D>> {
+    fn all_members(&self) -> impl Iterator<Item = MemberRef<'_, D>> {
         self.data
             .iter()
-            .map(MemberMut::Data)
-            .chain(self.parity.iter().map(MemberMut::Parity))
+            .map(MemberRef::Data)
+            .chain(self.parity.iter().map(MemberRef::Parity))
     }
 
     /// True iff every data and parity member is strictly [`DiskHealth::Healthy`].
     pub(super) fn all_healthy(&self) -> bool {
-        self.all_members().all(MemberMut::healthy)
+        self.all_members().all(MemberRef::healthy)
     }
 
     /// Live (non-Failed) parity disks — those that take writes, intent marks,
@@ -870,10 +830,10 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    pub(super) fn member_mut(&self, disk: DiskRef) -> MemberMut<'_, D> {
+    pub(super) fn member_mut(&self, disk: DiskRef) -> MemberRef<'_, D> {
         match disk {
-            DiskRef::Data(i) => MemberMut::Data(&self.data[i as usize]),
-            DiskRef::Parity(j) => MemberMut::Parity(&self.parity[j as usize]),
+            DiskRef::Data(i) => MemberRef::Data(&self.data[i as usize]),
+            DiskRef::Parity(j) => MemberRef::Parity(&self.parity[j as usize]),
         }
     }
 
@@ -978,7 +938,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
         let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
-        let align = self.vdev_io_align(vdev).unwrap_or(disk.io_align()) as u64;
+        let align = self.io_align as u64;
         if len == 0
             || !off.is_multiple_of(align)
             || !(len as u64).is_multiple_of(align)
@@ -1164,10 +1124,17 @@ impl<D: BlockDev> ArrayCore<D> {
             }
             let mut orig_data = delta;
             crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
-            let _ = disk.write_at(off, &orig_data).await;
+            if let Err(de) = disk.write_at(off, &orig_data).await {
+                // Fatal errors already self-marked `disk` Failed; transient
+                // rollback errors leave `disk` out of sync with parity, so fail
+                // it explicitly to prevent silent degraded-read / RMW corruption.
+                disk.mark_failed(&de);
+            }
             for (k, p) in self.parity[..failed_j].iter().enumerate() {
-                if p.accepts_writes() {
-                    let _ = p.write_at(off, &old_parity[k]).await;
+                if p.accepts_writes()
+                    && let Err(pe) = p.write_at(off, &old_parity[k]).await
+                {
+                    p.mark_failed(&pe);
                 }
             }
             self.dirty.borrow_mut().pin_unsettled_range(regions);
@@ -1203,78 +1170,26 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    /// The SECOND half of the settlement invariant (clean-shutdown path): each
-    /// strictly-HEALTHY parity member's log clears its own settled dirty bits
-    /// and records its own clean shutdown — LAST, strictly after
-    /// [`Self::flush_all_writable`] mints [`AllWritableFlushedProof`].
+    /// Shared parity-log settlement engine invoked strictly after a flush proof
+    /// (`AllWritableFlushedProof` or `ParityFlushedProof`) has been minted.
     ///
-    /// - `Rebuilding` parity members are skipped: their all-dirty intent log
-    ///   must remain intact until rebuild finishes and promotes them `Healthy`.
-    /// - Regions pinned unsettled in [`RegionDirtyTracker`] (from a transient
-    ///   parity write error or an unrecoverable recovery region) stay dirty,
-    ///   and `set_clean_shutdown` is skipped whenever any unsettled region
-    ///   exists or the parity disk still carries dirty bits so the next boot's
-    ///   `recover()` recomputes them from data.
-    /// - A fatal intent-log IO error marks that parity disk `Failed` (via
-    ///   `ParityDiskManager`) and continues to the surviving parity disks so
-    ///   one flaky parity disk never wedges clean stop on `P>=2`.
-    async fn settle_parity_logs(&self, _proof: AllWritableFlushedProof) -> Result<(), ArrayError> {
-        for p in self.healthy_parity() {
-            if p.intent_degraded() {
-                continue;
-            }
-            let dirty: Vec<u64> = {
-                let tracker = self.dirty.borrow();
-                p.dirty_regions()
-                    .into_iter()
-                    .filter(|&r| !tracker.is_unsettled(r))
-                    .collect()
-            };
-            if !dirty.is_empty() {
-                match p.clear_dirty(&dirty).await {
-                    Ok(()) => {}
-                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if !p.intent_degraded()
-                && !self.dirty.borrow().has_any_unsettled()
-                && p.dirty_regions().is_empty()
-            {
-                match p.set_clean_shutdown().await {
-                    Ok(()) => {}
-                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Recovery settlement: strictly after [`Self::flush_writable_parity`]
-    /// mints [`ParityFlushedProof`], clear ONLY dirty regions present in the
-    /// positive `recovered_clean` allowlist (and not pinned unsettled in
-    /// [`RegionDirtyTracker`]). Record `clean_shutdown = 1` on a healthy parity
-    /// log ONLY when it is not degraded, the tracker has zero unsettled
-    /// regions, AND its own dirty bitmap is now completely empty.
-    ///
-    /// Unrecoverable regions (omitted from `recovered_clean` and pinned
-    /// unsettled) therefore stay dirty on disk with `!was_clean_shutdown()`, so
-    /// a subsequent boot after the missing disk(s) return recomputes them.
-    async fn settle_recovered_parity_logs(
+    /// - Only iterates strictly-healthy, non-degraded parity members
+    ///   (`healthy_parity()`), so `Rebuilding` and `intent_degraded` logs keep
+    ///   their dirty bits intact.
+    /// - Clears dirty regions satisfying `!tracker.is_unsettled(r) && should_clear(r)`.
+    /// - Records `clean_shutdown = 1` ONLY when the parity log is still
+    ///   non-degraded after clearing, zero unsettled regions exist, AND its own
+    ///   dirty bitmap is now completely empty.
+    async fn settle_logs_inner(
         &self,
-        _proof: ParityFlushedProof,
-        recovered_clean: &Bitset,
+        mut should_clear: impl FnMut(u64) -> bool,
     ) -> Result<(), ArrayError> {
         for p in self.healthy_parity() {
-            if p.intent_degraded() {
-                continue;
-            }
             let to_clear: Vec<u64> = {
                 let tracker = self.dirty.borrow();
                 p.dirty_regions()
                     .into_iter()
-                    .filter(|&r| recovered_clean.get(r) && !tracker.is_unsettled(r))
+                    .filter(|&r| !tracker.is_unsettled(r) && should_clear(r))
                     .collect()
             };
             if !to_clear.is_empty() {
@@ -1295,6 +1210,27 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The SECOND half of the settlement invariant (clean-shutdown path): clear
+    /// every non-unsettled dirty bit and record `clean_shutdown = 1` strictly
+    /// after [`Self::flush_all_writable`] mints [`AllWritableFlushedProof`].
+    async fn settle_parity_logs(&self, _proof: AllWritableFlushedProof) -> Result<(), ArrayError> {
+        self.settle_logs_inner(|_| true).await
+    }
+
+    /// Recovery settlement: strictly after [`Self::flush_writable_parity`]
+    /// mints [`ParityFlushedProof`], clear ONLY dirty regions present in the
+    /// positive `recovered_clean` allowlist (and not pinned unsettled in
+    /// [`RegionDirtyTracker`]). Unrecoverable regions stay dirty on disk with
+    /// `!was_clean_shutdown()`.
+    async fn settle_recovered_parity_logs(
+        &self,
+        _proof: ParityFlushedProof,
+        recovered_clean: &Bitset,
+    ) -> Result<(), ArrayError> {
+        self.settle_logs_inner(|r| recovered_clean.get(r)).await?;
         let mut tracker = self.dirty.borrow_mut();
         for r in recovered_clean.ones() {
             if !tracker.is_unsettled(r) {
@@ -1307,9 +1243,17 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Full settle for clean shutdown: flush every device, then clear every
     /// strictly-healthy parity member's log and record its clean shutdown (the
     /// flush-first/clear-last invariant — see `flush_all_writable`).
+    /// Refuses while crash recovery is active so unvisited dirty regions are
+    /// never cleared or marked cleanly shut down.
     /// The caller guarantees quiescence (no in-flight writes).
     pub async fn settle(&self) -> Result<(), ArrayError> {
+        if self.recover_state.is_active() {
+            return Err(ArrayError::Geometry("recovery in progress"));
+        }
         let proof = self.flush_all_writable().await?;
+        if self.recover_state.is_active() {
+            return Err(ArrayError::Geometry("recovery in progress"));
+        }
         self.settle_parity_logs(proof).await?;
         self.dirty.borrow_mut().on_settled();
         Ok(())
@@ -1366,6 +1310,9 @@ impl<D: BlockDev> ArrayCore<D> {
     /// or if it is no longer idle; only then clear on `healthy_parity()`. A
     /// torn clear merely re-runs recovery for that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
+        if self.recover_state.is_active() {
+            return Err(ArrayError::Geometry("recovery in progress"));
+        }
         self.now_ticks.set(now_ticks);
         let now = now_ticks;
 
@@ -1404,12 +1351,19 @@ impl<D: BlockDev> ArrayCore<D> {
         #[cfg(feature = "canary-clear-idle-no-flush")]
         let proof = self.canary_skip_all_writable_flush();
 
+        if self.recover_state.is_active() {
+            return Err(ArrayError::Geometry("recovery in progress"));
+        }
+
         let gpr = self.layout.granules_per_region();
         let mut cleared = 0u64;
         for r in candidates {
             // One region at a time: the stripe lock is all-or-nothing over
             // one contiguous range (no hold-and-wait ⇒ no deadlock).
             let _guard = self.locks.lock(r * gpr..(r + 1) * gpr).await;
+            if self.recover_state.is_active() {
+                return Err(ArrayError::Geometry("recovery in progress"));
+            }
             // Re-check under the lock: skip if pinned unsettled, if any write
             // touched this region since before our flush (handles `dwell == 0`
             // and transient errors), or if re-stamped within the dwell.
@@ -2459,32 +2413,27 @@ mod tests {
     fn clear_idle_and_settle_evict_dirty_tracker_maps() {
         let (core, _d0) = make_array(2, 1);
         smol::block_on(core.settle()).unwrap();
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
 
         let mut w = AlignedBuf::new(4096);
         w.as_mut_slice().fill(0x42);
         for r in 0..4u64 {
             smol::block_on(core.write(0, r * 8192, &w)).unwrap();
         }
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 4);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 4);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 4);
 
-        // Clearing idle regions must evict BOTH `region_write_gen` and `last_write`.
+        // Clearing idle regions must evict per-region stamps.
         let cleared = smol::block_on(core.clear_idle(100, 10)).unwrap();
         assert_eq!(cleared, 4);
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
 
-        // `settle()` must likewise evict both maps.
+        // `settle()` must likewise evict the stamp map.
         for r in 0..4u64 {
             smol::block_on(core.write(1, r * 8192, &w)).unwrap();
         }
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 4);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 4);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 4);
         smol::block_on(core.settle()).unwrap();
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
     }
 
     #[test]
@@ -2528,8 +2477,7 @@ mod tests {
         assert!(!core.parity[0].was_clean_shutdown());
         assert!(core.dirty.borrow().is_unsettled(0));
         assert!(core.dirty.borrow().is_unsettled(1));
-        assert_eq!(core.dirty.borrow().tracked_write_gen_len(), 0);
-        assert_eq!(core.dirty.borrow().tracked_last_write_len(), 0);
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
     }
 
     #[test]
@@ -3139,18 +3087,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core0.parity_cover(), granule + 4096);
+        assert_eq!(core0.vdev_io_align(0), Some(4096));
+        assert_eq!(core0.vdev_io_align(1), Some(4096));
 
-        let mut tail_d0 = AlignedBuf::new(512);
-        tail_d0.as_mut_slice().fill(0xAB);
+        // 512 B guest write is rejected because exported vdev_io_align is the
+        // pool's persisted 4096 B io_align (F-3 Option 3A).
+        let mut tail_512 = AlignedBuf::new(512);
+        tail_512.as_mut_slice().fill(0xAB);
+        assert!(matches!(
+            smol::block_on(core0.write(0, granule, &tail_512)),
+            Err(ArrayError::InvalidRequest)
+        ));
+
+        let mut head_d0 = AlignedBuf::new(4096);
+        head_d0.as_mut_slice().fill(0xAB);
         let mut tail_d1 = AlignedBuf::new(4096);
         tail_d1.as_mut_slice().fill(0xCD);
-        smol::block_on(core0.write(0, granule, &tail_d0)).unwrap();
+        smol::block_on(core0.write(0, 0, &head_d0)).unwrap();
         smol::block_on(core0.write(1, granule, &tail_d1)).unwrap();
         smol::block_on(core0.settle()).unwrap();
 
         // Step 2: Degraded boot where ONLY 512 B disks (d0 and p0) are present;
         // d1 (4Kn) is Absent. Even though every present disk has io_align=512,
-        // persisted io_align=4096 keeps parity_cover = 64 KiB + 4096 B!
+        // persisted io_align=4096 keeps parity_cover = 64 KiB + 4096 B and
+        // vdev_io_align invariant at 4096 B!
         let reopened_log = smol::block_on(IntentLog::open(i0)).unwrap();
         let deg = ArrayCore::new(
             layout,
@@ -3175,6 +3135,8 @@ mod tests {
         .unwrap();
         assert_eq!(deg.io_align(), 4096);
         assert_eq!(deg.parity_cover(), granule + 4096);
+        assert_eq!(deg.vdev_io_align(0), Some(4096));
+        assert_eq!(deg.vdev_io_align(1), Some(4096));
 
         // Step 3: Replace absent d1 with a 4Kn spare -> tail granule rebuild writes
         // 4096 bytes cleanly and restores exact 0xCD payload without InvalidRange!
@@ -3197,6 +3159,8 @@ mod tests {
         let p0_log = smol::block_on(IntentLog::create(i0_4k, params.clone())).unwrap();
         deg.replace_disk(DiskRef::Parity(0), p0_4k_spare, Some(p0_log))
             .unwrap();
+        assert_eq!(deg.vdev_io_align(0), Some(4096));
+        assert_eq!(deg.vdev_io_align(1), Some(4096));
         let rb_p0 = smol::block_on(deg.rebuild_step(16)).unwrap();
         assert!(rb_p0.progress.done);
         assert_eq!(deg.parity[0].health(), DiskHealth::Healthy);
@@ -3205,8 +3169,8 @@ mod tests {
         assert!(ver.progress.done);
         assert_eq!(ver.mismatched_granules, 0);
 
-        // Step 5: A 512 B-only array (io_align = 512) cleanly rejects a 4Kn spare
-        // at replace_disk time rather than failing mid-rebuild on the tail granule.
+        // Step 5: A 512 B-only array (io_align = 512) exports 512 B alignment,
+        // accepts 512 B tail writes, and cleanly rejects a 4Kn spare at replace_disk.
         let i_512 = MemDev::with_align(ilen, 512);
         let log_512 = smol::block_on(IntentLog::create(i_512, params)).unwrap();
         let array_512 = ArrayCore::new(
@@ -3224,6 +3188,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(array_512.parity_cover(), d0_len);
+        assert_eq!(array_512.vdev_io_align(0), Some(512));
+        smol::block_on(array_512.write(0, granule, &tail_512)).unwrap();
         array_512.fail_disk(DiskRef::Data(0));
         let err = array_512
             .replace_disk(
@@ -3233,5 +3199,299 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ArrayError::Geometry(_)));
+    }
+
+    #[test]
+    fn interrupted_recovery_blocks_settle_and_clear_idle_preserving_dirty_and_unclean() {
+        // F-2 / F-13a regression test: while crash recovery is active (paused
+        // mid-sweep or after a transient step error), `settle()` and
+        // `clear_idle()` MUST refuse with `Geometry("recovery in progress")`
+        // and leave unvisited dirty regions untouched with `!was_clean_shutdown()`.
+        let (core, d0) = make_array(2, 1);
+        smol::block_on(core.settle()).unwrap();
+
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x5A);
+        for r in 0..4u64 {
+            smol::block_on(core.write(0, r * 8192, &w)).unwrap();
+        }
+        assert_eq!(core.dirty_region_union().count_ones(), 4);
+        assert!(!core.parity[0].was_clean_shutdown());
+
+        // 1. Mid-recovery pause after 1 of 4 regions: `recover_state` is active.
+        let step1 = smol::block_on(core.recover_step(1)).unwrap();
+        assert!(!step1.progress.done);
+        assert!(core.recover_state.is_active());
+
+        assert!(matches!(
+            smol::block_on(core.settle()),
+            Err(ArrayError::Geometry("recovery in progress"))
+        ));
+        assert!(matches!(
+            smol::block_on(core.clear_idle(100_000, 0)),
+            Err(ArrayError::Geometry("recovery in progress"))
+        ));
+        assert_eq!(core.dirty_region_union().count_ones(), 4);
+        assert!(!core.parity[0].was_clean_shutdown());
+
+        // 2. Transient read error interrupts `recover_step`, leaving recovery active.
+        d0.fail_read.set(Some(DevError::Io {
+            errno: 5,
+            transient: true,
+        }));
+        assert!(matches!(
+            smol::block_on(core.recover_step(1)),
+            Err(ArrayError::Dev(DevError::Io {
+                transient: true,
+                ..
+            }))
+        ));
+        assert!(core.recover_state.is_active());
+
+        assert!(matches!(
+            smol::block_on(core.settle()),
+            Err(ArrayError::Geometry("recovery in progress"))
+        ));
+        assert!(matches!(
+            smol::block_on(core.clear_idle(200_000, 0)),
+            Err(ArrayError::Geometry("recovery in progress"))
+        ));
+        assert_eq!(core.dirty_region_union().count_ones(), 4);
+        assert!(!core.parity[0].was_clean_shutdown());
+
+        // 3. Clearing the fault lets recovery finish cleanly; settle/clear_idle work again.
+        d0.fail_read.set(None);
+        let done = smol::block_on(core.recover()).unwrap();
+        assert!(done.progress.done);
+        assert!(!core.recover_state.is_active());
+        assert_eq!(core.dirty_region_union().count_ones(), 0);
+        assert!(core.parity[0].was_clean_shutdown());
+        assert_eq!(smol::block_on(core.clear_idle(300_000, 0)).unwrap(), 0);
+        smol::block_on(core.settle()).unwrap();
+    }
+
+    /// `MemDev` wrapper that fails the Nth `write_at` call after a countdown
+    /// with a configurable error (used to inject transient rollback write faults).
+    #[derive(Clone)]
+    struct CountdownWriteDev {
+        inner: MemDev,
+        fail_after_writes: Rc<Cell<Option<(u32, DevError)>>>,
+    }
+
+    impl CountdownWriteDev {
+        fn new(len: usize) -> Self {
+            Self {
+                inner: MemDev::with_align(len, 4096),
+                fail_after_writes: Rc::new(Cell::new(None)),
+            }
+        }
+
+        fn arm_write_fail(&self, skip_writes: u32, err: DevError) {
+            self.fail_after_writes.set(Some((skip_writes, err)));
+        }
+    }
+
+    impl BlockDev for CountdownWriteDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            self.inner.read_at(off, buf).await
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            if let Some((skip, err)) = self.fail_after_writes.get() {
+                if skip == 0 {
+                    self.fail_after_writes.set(None);
+                    return Err(err);
+                }
+                self.fail_after_writes.set(Some((skip - 1, err)));
+            }
+            self.inner.write_at(off, buf).await
+        }
+        async fn flush(&self) -> DevResult<()> {
+            self.inner.flush().await
+        }
+    }
+
+    #[test]
+    fn transient_rollback_write_failure_marks_affected_disk_failed() {
+        // F-4 / F-13b regression test: if a guest write hits a transient error
+        // on Parity(1) and the subsequent rollback write fails transiently on
+        // Data(0) or Parity(0), that member MUST be marked Failed rather than
+        // staying Healthy with silent data/parity mismatch.
+        let disk_len = 32 * 1024usize;
+        let layout = ArrayLayout::new(4096, 8192, 2, 2).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
+        let ilen = params.device_len_required() as usize;
+        let transient_io = DevError::Io {
+            errno: 5,
+            transient: true,
+        };
+
+        let make_p2 = || {
+            let d0 = CountdownWriteDev::new(disk_len);
+            let d1 = CountdownWriteDev::new(disk_len);
+            let p0 = CountdownWriteDev::new(disk_len);
+            let p1 = CountdownWriteDev::new(disk_len);
+            let i0 = CountdownWriteDev::new(ilen);
+            let i1 = CountdownWriteDev::new(ilen);
+            let log0 = smol::block_on(IntentLog::create(i0, params.clone())).unwrap();
+            let log1 = smol::block_on(IntentLog::create(i1, params.clone())).unwrap();
+            let core = ArrayCore::new(
+                layout,
+                DEFAULT_IO_ALIGN,
+                dense_data(vec![d0.clone(), d1.clone()]),
+                dense_parity(vec![p0.clone(), p1.clone()], vec![log0, log1]),
+            )
+            .unwrap();
+            let mut w0 = AlignedBuf::new(4096);
+            w0.as_mut_slice().fill(0x11);
+            let mut w1 = AlignedBuf::new(4096);
+            w1.as_mut_slice().fill(0x22);
+            smol::block_on(core.write(0, 0, &w0)).unwrap();
+            smol::block_on(core.write(1, 0, &w1)).unwrap();
+            smol::block_on(core.settle()).unwrap();
+            (core, d0, p0, p1)
+        };
+
+        let mut new_data = AlignedBuf::new(4096);
+        new_data.as_mut_slice().fill(0x99);
+
+        // Subcase A: Data(0) rollback write fails transiently -> Data(0) becomes Failed;
+        // Parity(0) rolls back cleanly so degraded read of Data(0) reconstructs 0x11.
+        let (core_a, d0_a, _p0_a, p1_a) = make_p2();
+        p1_a.arm_write_fail(0, transient_io);
+        d0_a.arm_write_fail(1, transient_io); // 1st write succeeds (new data), 2nd fails (rollback)
+        assert!(matches!(
+            smol::block_on(core_a.write(0, 0, &new_data)),
+            Err(ArrayError::Dev(DevError::Io {
+                transient: true,
+                ..
+            }))
+        ));
+        assert_eq!(core_a.data[0].health(), DiskHealth::Failed);
+        assert!(!core_a.data[0].has_dev());
+        assert_eq!(core_a.parity[0].health(), DiskHealth::Healthy);
+        assert_eq!(core_a.parity[1].health(), DiskHealth::Healthy);
+        assert!(core_a.dirty.borrow().is_unsettled(0));
+
+        let mut r0 = AlignedBuf::new(4096);
+        smol::block_on(core_a.read(0, 0, &mut r0)).unwrap();
+        assert_eq!(r0.as_slice(), &[0x11; 4096]);
+
+        // Subcase B: Parity(0) rollback write fails transiently -> Parity(0) becomes Failed
+        // (and drops handles); Data(0) rolls back cleanly and stays Healthy.
+        let (core_b, _d0_b, p0_b, p1_b) = make_p2();
+        p1_b.arm_write_fail(0, transient_io);
+        p0_b.arm_write_fail(1, transient_io); // 1st write succeeds (new parity), 2nd fails (rollback)
+        assert!(matches!(
+            smol::block_on(core_b.write(0, 0, &new_data)),
+            Err(ArrayError::Dev(DevError::Io {
+                transient: true,
+                ..
+            }))
+        ));
+        assert_eq!(core_b.data[0].health(), DiskHealth::Healthy);
+        assert_eq!(core_b.parity[0].health(), DiskHealth::Failed);
+        assert!(!core_b.parity[0].has_dev() && !core_b.parity[0].has_intent());
+        assert_eq!(core_b.parity[1].health(), DiskHealth::Healthy);
+        assert!(core_b.dirty.borrow().is_unsettled(0));
+
+        let mut r0_b = AlignedBuf::new(4096);
+        smol::block_on(core_b.read(0, 0, &mut r0_b)).unwrap();
+        assert_eq!(r0_b.as_slice(), &[0x11; 4096]);
+    }
+
+    #[test]
+    fn vdev_io_align_invariant_across_healthy_degraded_and_4kn_replace() {
+        // F-3 / F-13c regression test: even when every initial member is 512e,
+        // a pool with persisted `io_align = 4096` exports 4096 across healthy
+        // boot, degraded boot (Absent member), and 4Kn parity hot-replacement.
+        let disk_len = 32 * 1024usize;
+        let layout = ArrayLayout::new(4096, 8192, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
+        let ilen = params.device_len_required() as usize;
+
+        let d0 = MemDev::with_align(disk_len, 512);
+        let d1 = MemDev::with_align(disk_len, 512);
+        let p0 = MemDev::with_align(disk_len, 512);
+        let i0 = MemDev::with_align(ilen, 512);
+        let log0 = smol::block_on(IntentLog::create(i0.clone(), params.clone())).unwrap();
+
+        // 1. Healthy boot with all 512e disks: still exports persisted 4096.
+        let healthy = ArrayCore::new(
+            layout,
+            4096,
+            dense_data(vec![d0.clone(), d1.clone()]),
+            dense_parity(vec![p0.clone()], vec![log0]),
+        )
+        .unwrap();
+        assert_eq!(healthy.vdev_io_align(0), Some(4096));
+        assert_eq!(healthy.vdev_io_align(1), Some(4096));
+        assert_eq!(healthy.vdev_io_align(2), None);
+        assert!(matches!(
+            smol::block_on(healthy.write(0, 0, &AlignedBuf::new(512))),
+            Err(ArrayError::InvalidRequest)
+        ));
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x77);
+        smol::block_on(healthy.write(0, 0, &w)).unwrap();
+        smol::block_on(healthy.settle()).unwrap();
+
+        // 2. Degraded boot with Data(1) Absent: alignment stays 4096 (no 512 -> 4096 jump).
+        let reopened_log = smol::block_on(IntentLog::open(i0)).unwrap();
+        let degraded = ArrayCore::new(
+            layout,
+            4096,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0,
+                },
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(1).unwrap(),
+                    len_bytes: disk_len as u64,
+                    io_align: 4096,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0,
+                intent: reopened_log,
+            }],
+        )
+        .unwrap();
+        assert_eq!(degraded.vdev_io_align(0), Some(4096));
+        assert_eq!(degraded.vdev_io_align(1), Some(4096));
+
+        // 3. Hot-replace 512e Parity(0) with a 4Kn spare: alignment remains 4096
+        //    before, during, and after rebuild.
+        degraded.replace_disk(DiskRef::Data(1), d1, None).unwrap();
+        assert!(
+            smol::block_on(degraded.rebuild_step(16))
+                .unwrap()
+                .progress
+                .done
+        );
+        degraded.fail_disk(DiskRef::Parity(0));
+        let p0_4k = MemDev::with_align(disk_len, 4096);
+        let i0_4k = MemDev::with_align(ilen, 4096);
+        let p0_log = smol::block_on(IntentLog::create(i0_4k, params)).unwrap();
+        degraded
+            .replace_disk(DiskRef::Parity(0), p0_4k, Some(p0_log))
+            .unwrap();
+        assert_eq!(degraded.vdev_io_align(0), Some(4096));
+        assert_eq!(degraded.vdev_io_align(1), Some(4096));
+        assert!(
+            smol::block_on(degraded.rebuild_step(16))
+                .unwrap()
+                .progress
+                .done
+        );
+        assert_eq!(degraded.vdev_io_align(0), Some(4096));
+        assert_eq!(degraded.vdev_io_align(1), Some(4096));
     }
 }

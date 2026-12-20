@@ -136,7 +136,7 @@ impl RebuildState {
 
 impl SealedRecord for RebuildState {
     type Wire = RebuildStatePage;
-    type Context<'a> = ();
+    type Context = ();
     const ROLE: PageRole = PageRole::RebuildState;
 
     fn parse_wire(wire: &RebuildStatePage, _ctx: ()) -> Option<Self> {

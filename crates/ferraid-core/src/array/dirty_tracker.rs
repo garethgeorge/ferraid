@@ -15,10 +15,15 @@ use std::ops::Range;
 
 use crate::bitset::Bitset;
 
+#[derive(Clone, Copy)]
+struct RegionStamp {
+    write_gen: u64,
+    last_write: u64,
+}
+
 pub(super) struct RegionDirtyTracker {
     write_gen: u64,
-    region_write_gen: BTreeMap<u64, u64>,
-    last_write: BTreeMap<u64, u64>,
+    stamps: BTreeMap<u64, RegionStamp>,
     unsettled: Bitset,
 }
 
@@ -26,8 +31,7 @@ impl RegionDirtyTracker {
     pub(super) fn new(region_count: u64) -> Self {
         Self {
             write_gen: 0,
-            region_write_gen: BTreeMap::new(),
-            last_write: BTreeMap::new(),
+            stamps: BTreeMap::new(),
             unsettled: Bitset::new(region_count),
         }
     }
@@ -36,14 +40,16 @@ impl RegionDirtyTracker {
         self.write_gen
     }
 
-    /// Bump the monotonic write generation and record `write_gen` and
-    /// `now_ticks` for every region in `regions` (caller holds stripe lock).
+    /// Bump the monotonic write generation and record `(write_gen, now_ticks)`
+    /// for every region in `regions` (caller holds stripe lock).
     pub(super) fn stamp_regions(&mut self, regions: Range<u64>, now_ticks: u64) {
         self.write_gen = self.write_gen.wrapping_add(1);
-        let wgen = self.write_gen;
+        let stamp = RegionStamp {
+            write_gen: self.write_gen,
+            last_write: now_ticks,
+        };
         for r in regions {
-            self.region_write_gen.insert(r, wgen);
-            self.last_write.insert(r, now_ticks);
+            self.stamps.insert(r, stamp);
         }
     }
 
@@ -85,9 +91,9 @@ impl RegionDirtyTracker {
     }
 
     pub(super) fn is_idle(&self, region: u64, now_ticks: u64, dwell_ticks: u64) -> bool {
-        self.last_write
+        self.stamps
             .get(&region)
-            .is_none_or(|&t| now_ticks.saturating_sub(t) >= dwell_ticks)
+            .is_none_or(|s| now_ticks.saturating_sub(s.last_write) >= dwell_ticks)
     }
 
     /// Whether `region` is eligible to enter `clear_idle`'s flush pass.
@@ -111,35 +117,26 @@ impl RegionDirtyTracker {
         dwell_ticks: u64,
     ) -> bool {
         !self.is_unsettled(region)
-            && !self
-                .region_write_gen
-                .get(&region)
-                .is_some_and(|&g| g > gen_before)
-            && self.is_idle(region, now_ticks, dwell_ticks)
+            && self.stamps.get(&region).is_none_or(|s| {
+                s.write_gen <= gen_before && now_ticks.saturating_sub(s.last_write) >= dwell_ticks
+            })
     }
 
     /// Evict per-region tracking state after `clear_idle` clears `region` on
-    /// disk so `region_write_gen` and `last_write` stay bounded.
+    /// disk so `stamps` stays bounded to active dirty regions.
     pub(super) fn on_region_cleared(&mut self, region: u64) {
-        self.last_write.remove(&region);
-        self.region_write_gen.remove(&region);
+        self.stamps.remove(&region);
     }
 
-    /// Clear transient scheduling maps after `settle()`, intentionally
+    /// Clear transient scheduling map after `settle()`, intentionally
     /// preserving `unsettled` pins.
     pub(super) fn on_settled(&mut self) {
-        self.last_write.clear();
-        self.region_write_gen.clear();
+        self.stamps.clear();
     }
 
     #[cfg(test)]
-    pub(super) fn tracked_write_gen_len(&self) -> usize {
-        self.region_write_gen.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn tracked_last_write_len(&self) -> usize {
-        self.last_write.len()
+    pub(super) fn tracked_stamps_len(&self) -> usize {
+        self.stamps.len()
     }
 
     #[cfg(test)]
@@ -156,14 +153,12 @@ mod tests {
     fn stamp_clear_and_settle_keep_maps_bounded_and_preserve_unsettled() {
         let mut tracker = RegionDirtyTracker::new(4);
         assert_eq!(tracker.current_write_gen(), 0);
-        assert_eq!(tracker.tracked_write_gen_len(), 0);
-        assert_eq!(tracker.tracked_last_write_len(), 0);
+        assert_eq!(tracker.tracked_stamps_len(), 0);
         assert!(!tracker.has_any_unsettled());
 
         tracker.stamp_regions(0..3, 100);
         assert_eq!(tracker.current_write_gen(), 1);
-        assert_eq!(tracker.tracked_write_gen_len(), 3);
-        assert_eq!(tracker.tracked_last_write_len(), 3);
+        assert_eq!(tracker.tracked_stamps_len(), 3);
         assert!(!tracker.is_idle(0, 105, 10));
         assert!(tracker.is_idle(0, 110, 10));
         assert!(tracker.is_candidate_for_clear(0, 110, 10));
@@ -174,10 +169,9 @@ mod tests {
         assert!(!tracker.can_clear_after_flush(1, gen_before, 110, 0));
         assert!(tracker.can_clear_after_flush(0, gen_before, 110, 10));
 
-        // Evicting region 0 removes it from BOTH maps.
+        // Evicting region 0 removes its stamp entry.
         tracker.on_region_cleared(0);
-        assert_eq!(tracker.tracked_write_gen_len(), 2);
-        assert_eq!(tracker.tracked_last_write_len(), 2);
+        assert_eq!(tracker.tracked_stamps_len(), 2);
 
         // Pinning unsettled blocks clear and survives `on_settled`, even when
         // growing past the initial `region_count`.
@@ -192,8 +186,7 @@ mod tests {
         assert!(!tracker.is_unsettled(5));
 
         tracker.on_settled();
-        assert_eq!(tracker.tracked_write_gen_len(), 0);
-        assert_eq!(tracker.tracked_last_write_len(), 0);
+        assert_eq!(tracker.tracked_stamps_len(), 0);
         assert!(tracker.has_any_unsettled());
         assert_eq!(tracker.unsettled_count(), 3);
 

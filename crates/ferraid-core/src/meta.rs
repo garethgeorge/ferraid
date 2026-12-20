@@ -26,12 +26,14 @@ use crate::disk_ref::DiskRef;
 use crate::layout::{
     ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, LayoutError, align_up,
 };
-use crate::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
+use crate::parity::{DataSlot, MAX_PARITY, ParityKind};
 
 /// Current [`ArrayMeta::format_version`] (v2 binary `ConfigPage` format).
 pub const ARRAY_META_FORMAT_VERSION: u32 = 2;
 /// Maximum total member count supported by the v2 fixed-size `ConfigPage`.
 pub const MAX_MEMBERS: usize = 64;
+/// Maximum expected host config replicas (`config.img`) accepted in [`ArrayMeta`].
+pub const MAX_HOST_CONFIG_REPLICAS: u16 = 64;
 /// Maximum ancestor entries retained in [`ArrayMeta::lineage`].
 pub const MAX_LINEAGE_ENTRIES: usize = 4;
 /// Maximum ASCII byte length of a validated [`PoolName`] (reconciled with
@@ -438,21 +440,6 @@ impl PoolName {
         &self.0
     }
 
-    /// Borrow the validated ASCII bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-
-    /// Length in ASCII bytes (`1..=MAX_ARRAY_NAME_LEN`).
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Always `false` (valid pool names are non-empty).
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Consume into the underlying `String`.
     pub fn into_string(self) -> String {
         self.0
@@ -595,24 +582,6 @@ pub enum MemberRoleSpec {
 }
 
 impl MemberRoleSpec {
-    /// Construct a data role spec at validated `slot`.
-    pub const fn data(slot: DataSlot) -> Self {
-        Self::Data { slot }
-    }
-
-    /// Construct a parity role spec.
-    pub const fn parity(
-        kind: ParityKind,
-        parity_epoch: u64,
-        intent_part_uuid: Option<PartUuid>,
-    ) -> Self {
-        Self::Parity {
-            kind,
-            parity_epoch,
-            intent_part_uuid,
-        }
-    }
-
     /// Coarse role discriminant (`Data` or `Parity`).
     pub const fn role(&self) -> MemberRole {
         match self {
@@ -977,10 +946,10 @@ pub enum MetaError {
     NoParityMembers,
     /// Total members exceed [`MAX_MEMBERS`] (`64`).
     TooManyMembers(usize),
-    /// More than [`MAX_DATA_DISKS`] (`255`) data members.
-    TooManyDataMembers(usize),
     /// More than [`MAX_PARITY`] (`3`) parity members.
     TooManyParityMembers(usize),
+    /// `expected_host_replicas` exceeds [`MAX_HOST_CONFIG_REPLICAS`] (`64`).
+    TooManyHostReplicas(u16),
     /// Two identifiers within the array share a UUID (across `array_guid`,
     /// member `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`).
     DuplicateGuid(Guid),
@@ -1020,11 +989,14 @@ impl fmt::Display for MetaError {
             MetaError::TooManyMembers(n) => {
                 write!(f, "too many members ({n} > max {MAX_MEMBERS})")
             }
-            MetaError::TooManyDataMembers(n) => {
-                write!(f, "too many data members ({n} > max {MAX_DATA_DISKS})")
-            }
             MetaError::TooManyParityMembers(n) => {
                 write!(f, "too many parity members ({n} > max {MAX_PARITY})")
+            }
+            MetaError::TooManyHostReplicas(n) => {
+                write!(
+                    f,
+                    "too many expected host config replicas ({n} > max {MAX_HOST_CONFIG_REPLICAS})"
+                )
             }
             MetaError::DuplicateGuid(g) => write!(f, "duplicate array/partition UUID: {g}"),
             MetaError::BadMemberUsable(g) => {
@@ -1080,11 +1052,11 @@ impl ArrayMeta {
         if n_parity == 0 {
             return Err(MetaError::NoParityMembers);
         }
-        if n_data > MAX_DATA_DISKS {
-            return Err(MetaError::TooManyDataMembers(n_data));
-        }
         if n_parity > MAX_PARITY {
             return Err(MetaError::TooManyParityMembers(n_parity));
+        }
+        if self.expected_host_replicas > MAX_HOST_CONFIG_REPLICAS {
+            return Err(MetaError::TooManyHostReplicas(self.expected_host_replicas));
         }
 
         if !self.io_align.is_power_of_two()
@@ -1748,6 +1720,20 @@ mod tests {
         }
         m.members.push(parity_member(200, ParityKind::P));
         assert_eq!(m.validate(), Err(MetaError::TooManyMembers(65)));
+
+        // MAX_HOST_CONFIG_REPLICAS = 64 (0 remains valid for Parity placement / fixtures)
+        let mut m = base();
+        m.expected_host_replicas = 0;
+        assert_eq!(m.validate(), Ok(()));
+        m.expected_host_replicas = MAX_HOST_CONFIG_REPLICAS;
+        assert_eq!(m.validate(), Ok(()));
+        m.expected_host_replicas = MAX_HOST_CONFIG_REPLICAS + 1;
+        assert_eq!(
+            m.validate(),
+            Err(MetaError::TooManyHostReplicas(MAX_HOST_CONFIG_REPLICAS + 1))
+        );
+        m.expected_host_replicas = u16::MAX;
+        assert_eq!(m.validate(), Err(MetaError::TooManyHostReplicas(u16::MAX)));
     }
 
     #[test]

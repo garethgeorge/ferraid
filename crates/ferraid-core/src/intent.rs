@@ -254,7 +254,7 @@ impl SealedRecord for ParsedIntentHeader {
     type Wire = IntentHeaderPage;
     /// Backing device length in bytes (`dev.len_bytes()`), checked against
     /// `checked_device_len_required(region_count)` BEFORE A/B epoch selection.
-    type Context<'a> = u64;
+    type Context = u64;
     const ROLE: PageRole = PageRole::IntentHeader;
 
     fn parse_wire(h: &IntentHeaderPage, dev_len: u64) -> Option<Self> {
@@ -308,14 +308,14 @@ pub struct ParsedIntentBitmap {
 impl SealedRecord for ParsedIntentBitmap {
     type Wire = IntentBitmapPage;
     /// Expected `array_guid` from the validated header slot.
-    type Context<'a> = &'a [u8; 16];
+    type Context = [u8; 16];
     const ROLE: PageRole = PageRole::IntentBitmap;
 
-    fn parse_wire(b: &IntentBitmapPage, expected_array_guid: &[u8; 16]) -> Option<Self> {
+    fn parse_wire(b: &IntentBitmapPage, expected_array_guid: [u8; 16]) -> Option<Self> {
         if !check_common_header(b.magic, b.format_version.get(), b.role, Self::ROLE)
             || !is_all_zero(&b.reserved)
             || is_all_zero(&b.array_guid)
-            || &b.array_guid != expected_array_guid
+            || b.array_guid != expected_array_guid
         {
             return None;
         }
@@ -659,8 +659,7 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
         let page_a = bitmap_page_no(k, 0);
         let page_b = bitmap_page_no(k, 1);
         let (start, end) = pair_byte_range(k, region_count);
-        match AbPair::open_parsed::<ParsedIntentBitmap, D>(dev, page_a, page_b, &array_uuid).await?
-        {
+        match AbPair::open_parsed::<ParsedIntentBitmap, D>(dev, page_a, page_b, array_uuid).await? {
             Some((pair, page)) => {
                 bitmap_pairs.push(pair);
                 let n = end - start;
@@ -1143,19 +1142,19 @@ mod tests {
         // Bitmap page roundtrip, array_guid check, and non-zero reserved rejection.
         let bm = IntentBitmapPage::new(UUID, 9, &[0b1010_0101, 0xFF]);
         let bm_bytes = SealedPage::seal_to_bytes(&bm);
-        let bm_parsed = ParsedIntentBitmap::decode_page(&bm_bytes, &UUID).unwrap();
+        let bm_parsed = ParsedIntentBitmap::decode_page(&bm_bytes, UUID).unwrap();
         assert_eq!(bm_parsed.epoch(), 9);
         assert_eq!(&bm_parsed.bits[..2], &[0b1010_0101, 0xFF]);
 
         let mut other_uuid = UUID;
         other_uuid[0] ^= 1;
-        assert_eq!(ParsedIntentBitmap::parse_wire(&bm, &other_uuid), None);
+        assert_eq!(ParsedIntentBitmap::parse_wire(&bm, other_uuid), None);
 
         for idx in 0..3 {
             let mut bad_bm_res = bm;
             bad_bm_res.reserved[idx] = 1;
             assert_eq!(
-                ParsedIntentBitmap::decode_page(&SealedPage::seal_to_bytes(&bad_bm_res), &UUID),
+                ParsedIntentBitmap::decode_page(&SealedPage::seal_to_bytes(&bad_bm_res), UUID),
                 None,
                 "non-zero bitmap reserved[{idx}] must be rejected"
             );

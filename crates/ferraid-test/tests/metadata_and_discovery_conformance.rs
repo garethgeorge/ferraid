@@ -1656,7 +1656,7 @@ fn doc1_foreign_import_roundtrip() {
             p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
         )
         .unwrap();
-        let (mirror, _rep) = block_on(ConfigMirror::assemble(
+        let (mut mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
                 (d0_p2_fdev, ReplicaId::Disk(d0_meta_uuid)),
                 (d1_p2_fdev, ReplicaId::Disk(d1_meta_uuid)),

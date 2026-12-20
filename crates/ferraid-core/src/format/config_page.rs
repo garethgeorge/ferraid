@@ -24,11 +24,12 @@ use core::mem::{align_of, offset_of, size_of};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_128;
 use zerocopy::little_endian::{U16, U32, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevResult};
 use crate::format::sealed::{
-    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage, is_all_zero,
+    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage, SealedRecord,
+    is_all_zero,
 };
 use crate::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, LineageEntry,
@@ -211,6 +212,16 @@ pub struct DecodedConfigPage {
     pub meta: ArrayMeta,
 }
 
+impl SealedRecord for DecodedConfigPage {
+    type Wire = ConfigPage;
+    type Context = Option<PoolGuid>;
+    const ROLE: PageRole = PageRole::Config;
+
+    fn parse_wire(wire: &ConfigPage, expect_guid: Option<PoolGuid>) -> Option<Self> {
+        wire.decode_and_verify(expect_guid.as_ref()).ok()
+    }
+}
+
 /// Specific reason [`ConfigPage::decode_and_verify`] rejected a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigDecodeError {
@@ -289,53 +300,28 @@ impl ConfigPayload {
     pub fn try_from_meta(meta: &ArrayMeta) -> Result<Self, MetaError> {
         meta.validate()?;
 
-        let mut array_name = [0u8; ARRAY_NAME_WIRE_BYTES];
+        let mut payload = Self::new_zeroed();
         let name_bytes = meta.array_name.as_bytes();
-        array_name[..name_bytes.len()].copy_from_slice(name_bytes);
-
-        let config_placement = match meta.config_placement {
+        payload.meta_header.array_name[..name_bytes.len()].copy_from_slice(name_bytes);
+        payload.meta_header.granule_size = U64::new(meta.granule_size);
+        payload.meta_header.region_size = U64::new(meta.region_size);
+        payload.meta_header.member_count = U16::new(meta.members.len() as u16);
+        payload.meta_header.array_name_len = name_bytes.len() as u8;
+        payload.meta_header.config_placement = match meta.config_placement {
             ConfigPlacement::All => PLACEMENT_ALL,
             ConfigPlacement::Parity => PLACEMENT_PARITY,
             ConfigPlacement::Host => PLACEMENT_HOST,
         };
+        payload.meta_header.lineage_len = meta.lineage.len() as u8;
+        payload.meta_header.io_align = U32::new(meta.io_align);
+        payload.meta_header.expected_host_replicas = U16::new(meta.expected_host_replicas);
 
-        let meta_header = ArrayMetaHeader {
-            array_name,
-            granule_size: U64::new(meta.granule_size),
-            region_size: U64::new(meta.region_size),
-            member_count: U16::new(meta.members.len() as u16),
-            array_name_len: name_bytes.len() as u8,
-            config_placement,
-            lineage_len: meta.lineage.len() as u8,
-            io_align: U32::new(meta.io_align),
-            expected_host_replicas: U16::new(meta.expected_host_replicas),
-            reserved: [0u8; 37],
-        };
-
-        let mut parity_extra = [WireParityExtra {
-            parity_epoch: U64::ZERO,
-            intent_part_uuid: [0u8; 16],
-        }; 3];
-
-        let mut lineage = [WireLineageEntry {
-            seqno: U64::ZERO,
-            blob_hash: [0u8; 16],
-        }; MAX_LINEAGE_ENTRIES];
-        for (dst, src) in lineage.iter_mut().zip(meta.lineage.iter()) {
+        for (dst, src) in payload.lineage.iter_mut().zip(meta.lineage.iter()) {
             dst.seqno = U64::new(src.seqno);
             dst.blob_hash = src.blob_hash.0;
         }
 
-        let mut members = [WireMemberEntry {
-            flags: U32::ZERO,
-            slot: 0,
-            reserved: [0u8; 3],
-            part_uuid: [0u8; 16],
-            meta_part_uuid: [0u8; 16],
-            usable_bytes: U64::ZERO,
-        }; MAX_MEMBERS];
-
-        for (dst, src) in members.iter_mut().zip(meta.members.iter()) {
+        for (dst, src) in payload.members.iter_mut().zip(meta.members.iter()) {
             let mut flags = 0u32;
             let slot = match src.role_spec {
                 MemberRoleSpec::Data { slot } => slot.get(),
@@ -345,7 +331,7 @@ impl ConfigPayload {
                     intent_part_uuid,
                 } => {
                     flags |= MEMBER_FLAG_IS_PARITY;
-                    parity_extra[kind as usize] = WireParityExtra {
+                    payload.parity_extra[kind as usize] = WireParityExtra {
                         parity_epoch: U64::new(parity_epoch),
                         intent_part_uuid: intent_part_uuid.map_or([0u8; 16], |u| *u.as_bytes()),
                     };
@@ -355,23 +341,14 @@ impl ConfigPayload {
             if src.state == MemberState::Failed {
                 flags |= MEMBER_FLAG_IS_FAILED;
             }
-            *dst = WireMemberEntry {
-                flags: U32::new(flags),
-                slot,
-                reserved: [0u8; 3],
-                part_uuid: *src.part_uuid.as_bytes(),
-                meta_part_uuid: src.meta_part_uuid.map_or([0u8; 16], |u| *u.as_bytes()),
-                usable_bytes: U64::new(src.usable_bytes),
-            };
+            dst.flags = U32::new(flags);
+            dst.slot = slot;
+            dst.part_uuid = *src.part_uuid.as_bytes();
+            dst.meta_part_uuid = src.meta_part_uuid.map_or([0u8; 16], |u| *u.as_bytes());
+            dst.usable_bytes = U64::new(src.usable_bytes);
         }
 
-        Ok(Self {
-            meta_header,
-            parity_extra,
-            lineage,
-            members,
-            reserved_tail: [0u8; 616],
-        })
+        Ok(payload)
     }
 
     /// 128-bit XXH3 hash over this exact 3984-byte wire payload.
@@ -551,6 +528,9 @@ impl ConfigPage {
                 blob_hash: Hash128(e.blob_hash),
             })
             .collect();
+        if lineage.iter().any(|e| e.seqno >= seqno) {
+            return Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage));
+        }
 
         let mut used_parity_slots = [false; 3];
         let mut members = Vec::with_capacity(member_count);
@@ -1159,6 +1139,14 @@ mod tests {
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::BadConfigPlacement(9))
         );
+
+        // Lineage entry with seqno >= header.seqno is rejected (F-8c).
+        let mut p = base;
+        p.payload.lineage[1].seqno = base.header.seqno;
+        assert_eq!(
+            resign(p).decode_and_verify(None),
+            Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage))
+        );
     }
 
     #[test]
@@ -1175,12 +1163,12 @@ mod tests {
         );
         assert_eq!(rep.active_slot, None);
 
-        // 8 KiB device: slot 0 = Valid(Committed seqno=2, epoch=3), slot 1 = Valid(Tentative seqno=3, epoch=4)
+        // 8 KiB device: slot 0 = Valid(Committed seqno=3, epoch=3), slot 1 = Valid(Tentative seqno=4, epoch=4)
         let dev = MemDev::with_pages(2);
         let p0 =
-            ConfigPage::encode_page(&meta, 2, 3, CommitPhase::Committed, Hash128::ZERO).unwrap();
+            ConfigPage::encode_page(&meta, 3, 3, CommitPhase::Committed, Hash128::ZERO).unwrap();
         let p1 =
-            ConfigPage::encode_page(&meta, 3, 4, CommitPhase::Tentative, Hash128::ZERO).unwrap();
+            ConfigPage::encode_page(&meta, 4, 4, CommitPhase::Tentative, Hash128::ZERO).unwrap();
         dev.data.borrow_mut()[..PAGE_SIZE].copy_from_slice(&p0);
         dev.data.borrow_mut()[PAGE_SIZE..].copy_from_slice(&p1);
 

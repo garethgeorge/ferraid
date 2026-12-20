@@ -630,10 +630,13 @@ fn open_pool_locked(
 
     // Symmetric equal-directory handling: warn/continue on non-contention error
     // across ANY host config directory; propagate lock contention immediately.
+    // Assign `ReplicaId::Host(dir_ordinal)` from the configured dir list order
+    // (never compacted on skipped dirs) and deduplicate symlink/bind aliases
+    // by `DeviceKey`.
     let mut host_paths: Vec<PathBuf> = Vec::new();
-    let mut host_idx = 0usize;
+    let mut seen_host_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let host_exclusive = mode.always_exclusive() || !read_only;
-    for cfg_path in &selected.host_config_paths {
+    for (dir_ordinal, cfg_path) in selected.host_config_paths.iter().enumerate() {
         if !read_only {
             if let Err(e) = create_or_ensure_config_img(cfg_path) {
                 log::warn!(
@@ -665,10 +668,16 @@ fn open_pool_locked(
         let Some((key, _, _)) = device_key_for(&md) else {
             continue;
         };
+        if !seen_host_keys.insert(key) {
+            log::warn!(
+                "ignoring duplicate host config alias {} (same backing device as earlier dir)",
+                cfg_path.display()
+            );
+            continue;
+        }
         match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
             Ok((hdev, len)) => {
-                mirror_inputs.push((hdev, ReplicaId::Host(host_idx)));
-                host_idx += 1;
+                mirror_inputs.push((hdev, ReplicaId::Host(dir_ordinal)));
                 mirror_coords.push(SliceCoord { key, off: 0, len });
                 replica_tags.push(MirrorReplicaTag::Host(cfg_path.clone()));
                 host_paths.push(cfg_path.clone());
@@ -1005,7 +1014,7 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
     let (mirror, assemble_report) = if opts.read_only {
         (opened.mirror, zero_write_report(opened.seqno))
     } else {
-        let m = opened.mirror;
+        let mut m = opened.mirror;
         let rep = smol::block_on(m.roll_forward())
             .map_err(|e| anyhow::anyhow!("roll forward config: {e}"))?;
         (m, rep)
@@ -1473,6 +1482,47 @@ mod tests {
             asm.host_paths,
             vec![host_config_path(&host_b.join(pool_guid.to_hex()))]
         );
+        // Host ordinal must stay 1 (NOT renumbered to 0) when dir 0 was skipped.
+        let host_ids: Vec<ReplicaId> = asm
+            .mirror
+            .replicas()
+            .map(|(_, id)| id)
+            .filter(|id| id.is_host())
+            .collect();
+        assert_eq!(host_ids, vec![ReplicaId::Host(1)]);
+    }
+
+    #[test]
+    fn host_config_symlink_alias_is_deduplicated_by_device_key() {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_real = tmp.path().join("host-real");
+        let host_alias = tmp.path().join("host-alias");
+        let bad_host = tmp.path().join("not-a-dir");
+        std::fs::write(&bad_host, b"blocker").unwrap();
+
+        let (pool_guid, _, _) = format_gpt_pool_fixture(
+            "alias-pool",
+            std::slice::from_ref(&d0),
+            &p0,
+            std::slice::from_ref(&host_real),
+            ConfigPlacement::Host,
+        );
+        std::os::unix::fs::symlink(&host_real, &host_alias).unwrap();
+
+        let mut opts = OpenPoolOptions::for_pool("alias-pool");
+        opts.host_config_dirs = vec![bad_host, host_real.clone(), host_alias];
+        opts.auto_scan_when_empty = false;
+        let off = open_offline_pool(&[d0, p0], &opts).unwrap();
+        assert_eq!(off.meta.array_guid.as_guid(), pool_guid);
+        let host_ids: Vec<ReplicaId> = off
+            .mirror
+            .replicas()
+            .map(|(_, id)| id)
+            .filter(|id| id.is_host())
+            .collect();
+        assert_eq!(host_ids, vec![ReplicaId::Host(1)]);
     }
 
     #[test]

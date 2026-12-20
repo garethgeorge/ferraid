@@ -518,19 +518,19 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     };
     assert_eq!(host_only_mirror.seqno(), 1);
 
-    let m_rc = Rc::new(host_only_mirror);
-    let m_ref = m_rc.clone();
-    let seq2 = drive(&mut ex, async move {
-        m_ref
+    let (m_rc, seq2) = drive(&mut ex, async move {
+        let mut m = host_only_mirror;
+        let s = m
             .update(|m| {
                 let fenced = m
                     .fence_absent_parity_for_rw_degraded(&[p0_guid])
                     .expect("fence p0");
                 assert_eq!(fenced, vec![p0_guid]);
             })
-            .await
-    })
-    .expect("commit S+1 pre-write fence to host replica");
+            .await;
+        (m, s)
+    });
+    let seq2 = seq2.expect("commit S+1 pre-write fence to host replica");
     assert_eq!(seq2, 2);
 
     let fenced_meta = m_rc.current();
@@ -675,10 +675,9 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     }
 
     // Commit p0 back to Ok at parity_epoch == 1.
-    let m_rc = Rc::new(replug_mirror);
-    let m_ref = m_rc.clone();
-    let seq3 = drive(&mut ex, async move {
-        m_ref
+    let (m_rc, seq3) = drive(&mut ex, async move {
+        let mut m = replug_mirror;
+        let s = m
             .update(|m| {
                 let p0 = m
                     .members
@@ -687,9 +686,10 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
                     .unwrap();
                 p0.state = MemberState::Ok;
             })
-            .await
-    })
-    .unwrap();
+            .await;
+        (m, s)
+    });
+    let seq3 = seq3.unwrap();
     assert_eq!(seq3, 3);
     assert_eq!(m_rc.current().member(p0_guid).unwrap().parity_epoch(), 1);
     drop(m_rc);
@@ -912,17 +912,17 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
         };
 
         // Foreign import without `--trust-existing-parity` bumps EVERY parity member's epoch (0 -> 1).
-        let m_rc = Rc::new(import_mirror);
-        let m_ref = m_rc.clone();
-        let seq_import = drive(&mut ex, async move {
-            m_ref
+        let (m_rc, seq_import) = drive(&mut ex, async move {
+            let mut m = import_mirror;
+            let s = m
                 .update(|m| {
                     let bumped = m.bump_all_parity_epochs().expect("bump all parity epochs");
                     assert_eq!(bumped, n_parity);
                 })
-                .await
-        })
-        .expect("commit bumped epochs to new host + parity disks");
+                .await;
+            (m, s)
+        });
+        let seq_import = seq_import.expect("commit bumped epochs to new host + parity disks");
         assert_eq!(seq_import, 2);
 
         let imported_meta = m_rc.current();
@@ -1132,18 +1132,18 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         })
         .expect("degraded survivor assemble")
     };
-    let m_rc = Rc::new(surv_mirror);
-    let m_ref = m_rc.clone();
     let fg = absent_guids.clone();
-    let seq2 = drive(&mut ex, async move {
-        m_ref
+    let (m_rc, seq2) = drive(&mut ex, async move {
+        let mut m = surv_mirror;
+        let s = m
             .update(|m| {
                 let fenced = m.fence_absent_parity_for_rw_degraded(&fg).unwrap();
                 assert_eq!(fenced.len(), fg.len());
             })
-            .await
-    })
-    .expect("commit degraded R/W fence");
+            .await;
+        (m, s)
+    });
+    let seq2 = seq2.expect("commit degraded R/W fence");
     assert_eq!(seq2, 2);
 
     let fenced_meta = m_rc.current();
@@ -1289,24 +1289,21 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     }
 
     // Commit fenced parity disks back to Ok (preserving parity_epoch == 1).
-    let m_rc = Rc::new(replug_mirror);
-    let m_ref = m_rc.clone();
     let ags = absent_guids.clone();
     drive(&mut ex, async move {
-        m_ref
-            .update(|m| {
-                for g in &ags {
-                    m.members
-                        .iter_mut()
-                        .find(|x| x.part_uuid == *g)
-                        .unwrap()
-                        .state = MemberState::Ok;
-                }
-            })
-            .await
+        let mut m = replug_mirror;
+        m.update(|m| {
+            for g in &ags {
+                m.members
+                    .iter_mut()
+                    .find(|x| x.part_uuid == *g)
+                    .unwrap()
+                    .state = MemberState::Ok;
+            }
+        })
+        .await
     })
     .unwrap();
-    drop(m_rc);
 
     rig.check_parity(None)
         .unwrap_or_else(|e| panic!("seed {seed:#x} (P={n_parity}) parity mismatch: {e}"));

@@ -44,6 +44,17 @@ struct SlotInner<S, B> {
     active: Option<ActiveSweep<S, B>>,
 }
 
+impl<S, B> SlotInner<S, B> {
+    fn alloc_gen(&mut self) -> SweepGen {
+        let generation = SweepGen(self.next_gen);
+        self.next_gen = self
+            .next_gen
+            .checked_add(1)
+            .expect("sweep generation overflow");
+        generation
+    }
+}
+
 /// Interior-mutable slot owning an optional active sweep `(S, B)`, its
 /// monotonic [`SweepGen`], and an [`AsyncMutex`] serializing async step
 /// execution.
@@ -75,11 +86,7 @@ impl<S, B> SweepSlot<S, B> {
     /// dropping any previous active run.
     pub(super) fn install(&self, state: S, bufs: Option<B>) -> SweepGen {
         let mut inner = self.inner.borrow_mut();
-        let generation = SweepGen(inner.next_gen);
-        inner.next_gen = inner
-            .next_gen
-            .checked_add(1)
-            .expect("sweep generation overflow");
+        let generation = inner.alloc_gen();
         inner.active = Some(ActiveSweep {
             generation,
             state,
@@ -116,26 +123,9 @@ impl<S, B> SweepSlot<S, B> {
         need_bufs: impl FnOnce(&S, &T) -> bool,
         make_bufs: impl FnOnce() -> B,
     ) -> Result<(SweepStepGuard<'_, S, B>, T), ArrayError> {
-        let lock = self.step_lock.lock().await;
-        let (generation, snap, bufs) = {
-            let mut inner = self.inner.borrow_mut();
-            let Some(active) = inner.active.as_mut() else {
-                return Err(if_missing);
-            };
-            let snap = snapshot(&active.state);
-            let need = need_bufs(&active.state, &snap);
-            let bufs = active.bufs.take().or_else(|| need.then(make_bufs));
-            (active.generation, snap, bufs)
-        };
-        Ok((
-            SweepStepGuard {
-                slot: self,
-                generation,
-                bufs,
-                _lock: lock,
-            },
-            snap,
-        ))
+        self.begin_or_try_init(|| None, snapshot, need_bufs, make_bufs)
+            .await
+            .ok_or(if_missing)
     }
 
     /// Acquire `step_lock`, lazily initializing a fresh run via `try_init` if
@@ -153,11 +143,7 @@ impl<S, B> SweepSlot<S, B> {
             let mut inner = self.inner.borrow_mut();
             if inner.active.is_none() {
                 let state = try_init()?;
-                let generation = SweepGen(inner.next_gen);
-                inner.next_gen = inner
-                    .next_gen
-                    .checked_add(1)
-                    .expect("sweep generation overflow");
+                let generation = inner.alloc_gen();
                 inner.active = Some(ActiveSweep {
                     generation,
                     state,

@@ -680,9 +680,9 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     const REGION: u64 = 65536;
     const UUID: [u8; 16] = [0x51; 16];
 
-    // --- Subcase A: All-512e parity + mixed 512e / 4Kn data disks ---
+    // --- Subcase A: All-512e pool with ragged sub-4KiB lengths ---
     // Data(0): 512e, ragged 4096 + 512 = 4608 bytes (sub-4KiB-aligned!)
-    // Data(1): 4Kn,  ragged 65536 + 12288 = 77824 bytes (non-64KiB-aligned)
+    // Data(1): 512e, ragged 65536 + 12288 = 77824 bytes (non-64KiB-aligned)
     // Data(2): 512e, ragged 2 * 65536 + 1536 = 132608 bytes (non-4KiB, non-64KiB!)
     // Parity(0): 512e
     {
@@ -693,7 +693,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         let mut rng = substream(seed, "mixed.a");
 
         let d0 = SimDev::with_atomic_unit(data_lens[0], 512, substream(seed, "d0"));
-        let d1 = SimDev::with_atomic_unit(data_lens[1], 4096, substream(seed, "d1"));
+        let d1 = SimDev::with_atomic_unit(data_lens[1], 512, substream(seed, "d1"));
         let d2 = SimDev::with_atomic_unit(data_lens[2], 512, substream(seed, "d2"));
         let p0 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 512, substream(seed, "p0"));
         let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(seed, "i0"));
@@ -714,24 +714,24 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             parity_devs.clone(),
             vec![intent0],
         )
-        .expect("mixed 512e/4Kn array build");
+        .expect("512e ragged array build");
 
-        // Alignment contract: max(vdev align, max parity align).
+        // Immutable pool alignment contract: every vdev exports persisted pool io_align (512).
         assert_eq!(core.vdev_io_align(0), Some(512));
-        assert_eq!(core.vdev_io_align(1), Some(4096));
+        assert_eq!(core.vdev_io_align(1), Some(512));
         assert_eq!(core.vdev_io_align(2), Some(512));
         assert_eq!(core.vdev_io_align(3), None);
 
-        // 512-byte IO on 4Kn Data(1) MUST be rejected with InvalidRequest!
+        // Unaligned 256-byte IO on Data(1) MUST be rejected with InvalidRequest!
         {
             let c = core.clone();
-            let b = make_buf(512, &mut rng);
+            let b = make_buf(256, &mut rng);
             let res = drive(&mut ex, async move { c.write(1, 0, &b).await });
             assert!(matches!(res, Err(ArrayError::InvalidRequest)));
             let c = core.clone();
             let res = drive(&mut ex, async move {
                 let mut rb = AlignedBuf::new(512);
-                c.read(1, 512, &mut rb).await
+                c.read(1, 256, &mut rb).await
             });
             assert!(matches!(res, Err(ArrayError::InvalidRequest)));
         }
@@ -929,7 +929,9 @@ fn coord_pool_guid(seed: u64, tag: u8, idx: u8) -> PoolGuid {
 /// so no `RefCell` borrow is ever held across an `.await`.
 struct CoordinatorConfig {
     lock: AsyncMutex,
-    mirror: RefCell<Rc<ConfigMirror<SimDev>>>,
+    mirror: RefCell<Option<ConfigMirror<SimDev>>>,
+    cached_meta: RefCell<ArrayMeta>,
+    cached_seqno: Cell<u64>,
     fanout_guids: RefCell<Vec<PartUuid>>,
     all_disks: RefCell<Vec<(PartUuid, PartUuid, SimDev, u64)>>,
     commits: Cell<u64>,
@@ -941,9 +943,13 @@ impl CoordinatorConfig {
         initial_disks: Vec<(PartUuid, PartUuid, SimDev, u64)>,
     ) -> Rc<Self> {
         let guids: Vec<PartUuid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
+        let cached_meta = mirror.current();
+        let cached_seqno = mirror.seqno();
         Rc::new(Self {
             lock: AsyncMutex::new(),
-            mirror: RefCell::new(Rc::new(mirror)),
+            mirror: RefCell::new(Some(mirror)),
+            cached_meta: RefCell::new(cached_meta),
+            cached_seqno: Cell::new(cached_seqno),
             fanout_guids: RefCell::new(guids),
             all_disks: RefCell::new(initial_disks),
             commits: Cell::new(0),
@@ -951,23 +957,47 @@ impl CoordinatorConfig {
     }
 
     fn current(&self) -> ArrayMeta {
-        self.mirror.borrow().current()
+        self.cached_meta.borrow().clone()
     }
 
     fn seqno(&self) -> u64 {
-        self.mirror.borrow().seqno()
+        self.cached_seqno.get()
     }
 
     /// Serialized `ConfigMirror` commit with automatic dead-peer pruning & retry
     /// (simulating the coordinator's `ConfigManager::update`).
     async fn commit(&self, mut edit: impl FnMut(&mut ArrayMeta)) -> Result<u64, String> {
+        struct Restore<'a>(
+            &'a RefCell<Option<ConfigMirror<SimDev>>>,
+            Option<ConfigMirror<SimDev>>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(m) = self.1.take() {
+                    *self.0.borrow_mut() = Some(m);
+                }
+            }
+        }
+
         let _guard = self.lock.lock().await;
         loop {
-            let m = self.mirror.borrow().clone();
+            let mut guard = Restore(
+                &self.mirror,
+                Some(
+                    self.mirror
+                        .borrow_mut()
+                        .take()
+                        .expect("mirror present under AsyncMutex"),
+                ),
+            );
+            let m = guard.1.as_mut().unwrap();
             let mut candidate = m.current();
             edit(&mut candidate);
             match m.update_reporting_failed(|meta| *meta = candidate).await {
                 Ok(seq) => {
+                    *self.cached_meta.borrow_mut() = m.current();
+                    self.cached_seqno.set(seq);
+                    drop(guard);
                     self.commits.set(self.commits.get() + 1);
                     return Ok(seq);
                 }
@@ -979,20 +1009,14 @@ impl CoordinatorConfig {
                     _err,
                 )) => {
                     // Drop the dead peer from the mirror fan-out and retry with a fresh
-                    // monotonic seqno. Rebuild the Rc by unwrapping (we hold `self.lock`,
-                    // so nobody else holds a clone except `self.mirror` and local `m`).
-                    drop(m);
+                    // monotonic seqno.
                     let mut guids = self.fanout_guids.borrow_mut();
                     if guids.len() <= 1 {
                         return Err("all config mirror peers died".into());
                     }
                     guids.remove(failed_idx);
                     drop(guids);
-                    // Mutate via Rc::get_mut on the sole remaining Rc in `self.mirror`.
-                    let mut slot = self.mirror.borrow_mut();
-                    Rc::get_mut(&mut *slot)
-                        .expect("sole mirror owner under AsyncMutex")
-                        .retain_replicas(|i| i != failed_idx);
+                    m.retain_replicas(|i| i != failed_idx);
                 }
                 Err((failed, err)) => {
                     return Err(format!("config commit failed ({failed:?}): {err}"));
@@ -1033,8 +1057,8 @@ impl CoordinatorConfig {
             };
             drop(guids);
             let mut slot = self.mirror.borrow_mut();
-            Rc::get_mut(&mut *slot)
-                .expect("sole mirror owner under AsyncMutex")
+            slot.as_mut()
+                .expect("mirror present under AsyncMutex")
                 .set_replicas(live_set);
         }
         self.commit(edit).await

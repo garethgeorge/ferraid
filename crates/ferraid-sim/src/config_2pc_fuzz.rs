@@ -7,7 +7,6 @@
 //! clock, zero OS entropy, zero `SmallRng`.
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use ferraid_core::config_store::{
     AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
@@ -336,18 +335,17 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 edit_id += 1;
                 let name =
                     PoolName::new(format!("s{seed}-r{round}-e{edit_id}")).expect("valid pool name");
-                let m_rc = Rc::new(mirror);
-                let r = m_rc.clone();
                 let n = name.clone();
-                let s = drive(
-                    &mut ex,
-                    async move { r.update(|doc| doc.array_name = n).await },
-                )
-                .map_err(|e| Failure {
+                let (m_out, res) = drive(&mut ex, async move {
+                    let mut m = mirror;
+                    let r = m.update(|doc| doc.array_name = n).await;
+                    (m, r)
+                });
+                mirror = m_out;
+                let s = res.map_err(|e| Failure {
                     seed,
                     context: format!("round {round} clean update failed: {e}"),
                 })?;
-                mirror = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
                 if s <= committed_seqno {
                     return Err(Failure {
                         seed,
@@ -420,13 +418,12 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     victim_dev.push_fault(OpKind::Flush, FaultAction::ErrIo { transient });
                 }
 
-                let m_rc = Rc::new(mirror);
-                let r = m_rc.clone();
                 let n = name.clone();
-                let res = drive(&mut ex, async move {
-                    r.update_reporting_failed(|doc| doc.array_name = n).await
+                let (mut surviving, res) = drive(&mut ex, async move {
+                    let mut m = mirror;
+                    let r = m.update_reporting_failed(|doc| doc.array_name = n).await;
+                    (m, r)
                 });
-                let mut surviving = Rc::try_unwrap(m_rc).ok().expect("unique mirror");
                 match res {
                     Err((Some(rep), _)) if rep == expected_victim => {}
                     other => {
@@ -472,21 +469,15 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                         let retry_name =
                             PoolName::new(format!("retry-s{seed}-r{round}-e{edit_id}"))
                                 .expect("valid pool name");
-                        let m_rc = Rc::new(surviving);
-                        let r = m_rc.clone();
                         let rn = retry_name.clone();
-                        let s2 =
-                            drive(
-                                &mut ex,
-                                async move { r.update(|doc| doc.array_name = rn).await },
-                            )
-                            .map_err(|e| Failure {
-                                seed,
-                                context: format!(
-                                    "round {round} post-prune retry update failed: {e}"
-                                ),
-                            })?;
-                        drop(m_rc);
+                        let s2 = drive(&mut ex, async move {
+                            let mut m = surviving;
+                            m.update(|doc| doc.array_name = rn).await
+                        })
+                        .map_err(|e| Failure {
+                            seed,
+                            context: format!("round {round} post-prune retry update failed: {e}"),
+                        })?;
                         committed_seqno = s2;
                         model.insert(s2, retry_name);
                     }
@@ -519,16 +510,12 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     h.clear_faults();
                 }
 
-                let report = drive(&mut ex, {
-                    let m = Rc::new(mirror_ro);
-                    let mr = m.clone();
-                    async move {
-                        let rep = mr.roll_forward().await;
-                        (m, rep)
-                    }
+                let (reassembled, report) = drive(&mut ex, async move {
+                    let mut m = mirror_ro;
+                    let rep = m.roll_forward().await;
+                    (m, rep)
                 });
-                let reassembled = Rc::try_unwrap(report.0).ok().expect("unique mirror");
-                let report = report.1.map_err(|e| Failure {
+                let report = report.map_err(|e| Failure {
                     seed,
                     context: format!("round {round} post-fault roll_forward failed: {e}"),
                 })?;
@@ -572,12 +559,11 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 let alloc_seq = mirror.next_seqno();
                 model.insert(alloc_seq, name.clone());
 
-                let m_rc = Rc::new(mirror);
                 {
-                    let r = m_rc.clone();
                     let n = name.clone();
+                    let mut m = mirror;
                     ex.spawn(async move {
-                        let _ = r.update(|doc| doc.array_name = n).await;
+                        let _ = m.update(|doc| doc.array_name = n).await;
                     });
                 }
                 let steps = if is_host_only {
@@ -589,7 +575,6 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     ex.step();
                 }
                 ex.clear_tasks();
-                drop(m_rc);
 
                 for d in &disks {
                     d.power_cut();
