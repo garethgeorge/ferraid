@@ -1210,6 +1210,18 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
+    /// True if any non-writable (Failed/Absent) data member accepted writes
+    /// during this boot that were never confirmed durable by `flush()`.
+    ///
+    /// When true, `flush_all_writable()` skips that disk while flushing parity,
+    /// so clearing dirty bits or recording `clean_shutdown = 1` would open a
+    /// write hole if power cuts before config commits the failure.
+    fn has_unflushed_failed_data(&self) -> bool {
+        self.data
+            .iter()
+            .any(|d| !d.writable() && d.has_unflushed_writes())
+    }
+
     /// Shared parity-log settlement engine invoked strictly after a flush proof
     /// (`AllWritableFlushedProof` or `ParityFlushedProof`) has been minted.
     ///
@@ -1224,6 +1236,9 @@ impl<D: BlockDev> ArrayCore<D> {
         &self,
         mut should_clear: impl FnMut(u64) -> bool,
     ) -> Result<(), ArrayError> {
+        if self.has_unflushed_failed_data() {
+            return Ok(());
+        }
         for p in self.healthy_parity() {
             if p.has_dirty_regions() {
                 let to_clear: Vec<u64> = {
@@ -1297,7 +1312,9 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         self.settle_parity_logs(proof).await?;
-        self.dirty.borrow_mut().on_settled();
+        if !self.has_unflushed_failed_data() {
+            self.dirty.borrow_mut().on_settled();
+        }
         Ok(())
     }
 
@@ -1355,6 +1372,9 @@ impl<D: BlockDev> ArrayCore<D> {
         if self.recover_state.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
+        if self.has_unflushed_failed_data() {
+            return Ok(0);
+        }
         self.now_ticks.set(now_ticks);
         let now = now_ticks;
 
@@ -1396,6 +1416,9 @@ impl<D: BlockDev> ArrayCore<D> {
         if self.recover_state.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
+        if self.has_unflushed_failed_data() {
+            return Ok(0);
+        }
 
         let gpr = self.layout.granules_per_region();
         let mut cleared = 0u64;
@@ -1409,6 +1432,9 @@ impl<D: BlockDev> ArrayCore<D> {
             // Re-check under the lock: skip if pinned unsettled, if any write
             // touched this region since before our flush (handles `dwell == 0`
             // and transient errors), or if re-stamped within the dwell.
+            if self.has_unflushed_failed_data() {
+                return Ok(cleared);
+            }
             if !self
                 .dirty
                 .borrow()

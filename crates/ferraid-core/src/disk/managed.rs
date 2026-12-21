@@ -110,6 +110,11 @@ pub struct ManagedDisk<D: BlockDev> {
     io_align: Cell<u32>,
     health: Cell<DiskHealth>,
     metrics: Cell<DiskMetrics>,
+    /// Monotonic counter incremented on every write that may have placed bytes
+    /// in the backing device's volatile cache (reset on `install_rebuilding`).
+    write_epoch: Cell<u64>,
+    /// Highest `write_epoch` snapshot confirmed durable by a successful `flush()`.
+    flushed_epoch: Cell<u64>,
 }
 
 impl<D: BlockDev> ManagedDisk<D> {
@@ -123,6 +128,8 @@ impl<D: BlockDev> ManagedDisk<D> {
             io_align: Cell::new(io_align),
             health: Cell::new(DiskHealth::Healthy),
             metrics: Cell::new(DiskMetrics::default()),
+            write_epoch: Cell::new(0),
+            flushed_epoch: Cell::new(0),
         }
     }
 
@@ -139,6 +146,8 @@ impl<D: BlockDev> ManagedDisk<D> {
                 failed: 1,
                 ..DiskMetrics::default()
             }),
+            write_epoch: Cell::new(0),
+            flushed_epoch: Cell::new(0),
         }
     }
 
@@ -158,6 +167,8 @@ impl<D: BlockDev> ManagedDisk<D> {
                 failed: 1,
                 ..DiskMetrics::default()
             }),
+            write_epoch: Cell::new(0),
+            flushed_epoch: Cell::new(0),
         }
     }
 
@@ -176,6 +187,8 @@ impl<D: BlockDev> ManagedDisk<D> {
                 failed: 1,
                 ..DiskMetrics::default()
             }),
+            write_epoch: Cell::new(0),
+            flushed_epoch: Cell::new(0),
         }
     }
 
@@ -210,6 +223,12 @@ impl<D: BlockDev> ManagedDisk<D> {
             self.health.get(),
             DiskHealth::Healthy | DiskHealth::Rebuilding
         )
+    }
+
+    /// True if at least one write accepted by this disk has not yet been
+    /// confirmed durable by a subsequent `flush()`.
+    pub fn has_unflushed_writes(&self) -> bool {
+        self.write_epoch.get() > self.flushed_epoch.get()
     }
 
     pub fn io_align(&self) -> u32 {
@@ -320,6 +339,8 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// length while updating `io_align` to the replacement device's alignment.
     pub fn install_rebuilding(&self, new: D) {
         self.io_align.set(new.io_align());
+        self.write_epoch.set(0);
+        self.flushed_epoch.set(0);
         let evicted = self.dev.borrow_mut().replace(Rc::new(new));
         self.health.set(DiskHealth::Rebuilding);
         drop(evicted);
@@ -360,7 +381,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        run_metered_dev_io(
+        let res = run_metered_dev_io(
             &self.metrics,
             IoOpKind::Write,
             off,
@@ -369,11 +390,19 @@ impl<D: BlockDev> ManagedDisk<D> {
             |e| self.mark_failed(e),
             async |dev| dev.write_at(off, buf).await,
         )
-        .await
+        .await;
+        if match &res {
+            Ok(()) => true,
+            Err(e) => !e.is_fatal(),
+        } {
+            self.write_epoch.set(self.write_epoch.get().wrapping_add(1));
+        }
+        res
     }
 
     pub async fn flush(&self) -> DevResult<()> {
-        run_metered_dev_io(
+        let snap = self.write_epoch.get();
+        let res = run_metered_dev_io(
             &self.metrics,
             IoOpKind::Flush,
             0,
@@ -382,7 +411,11 @@ impl<D: BlockDev> ManagedDisk<D> {
             |e| self.mark_failed(e),
             async |dev| dev.flush().await,
         )
-        .await
+        .await;
+        if res.is_ok() && snap > self.flushed_epoch.get() {
+            self.flushed_epoch.set(snap);
+        }
+        res
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.
