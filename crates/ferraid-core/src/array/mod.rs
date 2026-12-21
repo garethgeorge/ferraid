@@ -1312,9 +1312,7 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         self.settle_parity_logs(proof).await?;
-        if !self.has_unflushed_failed_data() {
-            self.dirty.borrow_mut().on_settled();
-        }
+        self.dirty.borrow_mut().on_settled();
         Ok(())
     }
 
