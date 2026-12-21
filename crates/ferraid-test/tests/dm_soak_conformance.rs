@@ -144,7 +144,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -317,6 +316,8 @@ struct DataMember {
     vdev: PathBuf,
     /// Writers skip this member when false (quiesced around admin fails).
     write_enabled: bool,
+    /// Active writer operations currently executing I/O on this member.
+    inflight_writes: usize,
     lanes: Vec<LaneState>,
 }
 
@@ -328,6 +329,7 @@ impl DataMember {
             backing,
             vdev: PathBuf::new(),
             write_enabled: true,
+            inflight_writes: 0,
             lanes: (0..LANES_PER_VDEV).map(|_| LaneState::fresh()).collect(),
         }
     }
@@ -360,6 +362,7 @@ struct Stats {
 
 struct Shared {
     model: Mutex<Model>,
+    write_quiesce_cv: std::sync::Condvar,
     trace: Mutex<Vec<String>>,
     /// First worker-detected invariant violation (readers stop on it; the
     /// driver folds it into the failing result at the next op boundary).
@@ -639,7 +642,7 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
             continue;
         };
 
-        // Issue: bump max/version, clear exact, then perform the write.
+        // Issue: bump max/version, clear exact, track inflight write, then perform the write.
         let (seq, ver) = {
             let mut m = sh.model.lock().unwrap();
             let Some(mem) = m.members.iter_mut().find(|mm| mm.name == t.name) else {
@@ -648,12 +651,29 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
             if !mem.write_enabled {
                 continue;
             }
+            mem.inflight_writes += 1;
             let l = &mut mem.lanes[t.lane as usize];
             l.max_seq += 1;
             l.version += 1;
             l.exact = None;
             (l.max_seq, l.version)
         };
+        struct InflightWriteGuard<'a> {
+            sh: &'a Shared,
+            name: &'a str,
+        }
+        impl Drop for InflightWriteGuard<'_> {
+            fn drop(&mut self) {
+                let mut m = self.sh.model.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mem) = m.members.iter_mut().find(|mm| mm.name == self.name) {
+                    mem.inflight_writes = mem.inflight_writes.saturating_sub(1);
+                    if mem.inflight_writes == 0 {
+                        self.sh.write_quiesce_cv.notify_all();
+                    }
+                }
+            }
+        }
+        let _inflight_guard = InflightWriteGuard { sh, name: &t.name };
         build_lane(buf.as_mut_slice(), t.pid, t.lane, seq);
 
         // (Re)open the fd for this member at the current generation.
@@ -667,6 +687,7 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
                     fds.insert(t.name.clone(), (t.generation, f));
                 }
                 Err(e) => {
+                    drop(_inflight_guard);
                     sh.stats.writes_err.fetch_add(1, Ordering::Relaxed);
                     if err_traced < 5 {
                         err_traced += 1;
@@ -698,6 +719,7 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
                 }
             }
         } else {
+            drop(_inflight_guard);
             sh.stats.writes_err.fetch_add(1, Ordering::Relaxed);
             fds.remove(&t.name);
             if err_traced < 5 {
@@ -712,6 +734,7 @@ fn writer_thread(sh: &Shared, widx: usize, seed: u64) {
             }
             continue;
         }
+        drop(_inflight_guard);
 
         since_sync += 1;
         if since_sync >= 12
@@ -862,169 +885,30 @@ fn rpc_plan_exec_ok(sock: &Path, action: ferraid_proto::rpc::PlanAction) -> Resu
 }
 
 fn rpc_stop_clean(sock: &Path) -> Result<(), String> {
-    let mut cursor = match rpc(
-        sock,
-        &RpcRequest::Events {
-            since_seq: None,
-            limit: Some(0),
-            wait_ms: None,
-        },
-    ) {
-        Ok(RpcResponse::Events { latest_seq, .. }) => Some(latest_seq),
-        _ => None,
-    };
-
-    match rpc(
-        sock,
-        &RpcRequest::Stop {
-            force: false,
-            timeout_ms: 60_000,
-        },
-    )? {
-        RpcResponse::Accepted { .. } | RpcResponse::Ok => {}
-        other => return Err(format!("stop must be accepted, got {other:?}")),
-    }
-
-    let client = ipc::IpcClient::new(sock);
-    let deadline = Instant::now() + Duration::from_secs(65);
-    loop {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for StopPhaseKind::Complete".to_string());
-        }
-        match client.events(cursor, None, Some(250)) {
-            Ok(reply) => {
-                for ev in &reply.events {
-                    match &ev.kind {
-                        ferraid_proto::status::EventKind::StopPhase {
-                            phase: ferraid_proto::status::StopPhaseKind::Complete,
-                            ..
-                        } => return Ok(()),
-                        ferraid_proto::status::EventKind::StopFailed { error } => {
-                            return Err(format!("stop failed: {error}"));
-                        }
-                        _ => {}
-                    }
-                }
-                let max_seq = reply.events.last().map_or(0, |e| e.seq);
-                cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
-            }
-            Err(e) if e.is_disconnected() => {
-                return Ok(());
-            }
-            Err(e) => return Err(format!("events poll during stop failed: {e}")),
-        }
-    }
+    ferraid_test::harness::stop_via_events(sock, 60_000).map_err(|e| format!("{e:#}"))
 }
 
 fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ipc::request(sock, &RpcRequest::Ping) {
-            Ok(RpcResponse::Pong) => return Ok(()),
-            Ok(other) => return Err(format!("unexpected ping reply: {other:?}")),
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    return Err(format!("daemon never answered ping: {e:#}"));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
+    ferraid_test::harness::wait_for_ping(sock, timeout).map_err(|e| format!("{e:#}"))
 }
 
 fn member_health(info: &StatusInfo, label: &str) -> Option<ferraid_core::array::DiskHealth> {
-    info.status
-        .members
-        .iter()
-        .find(|m| m.label() == label)
-        .map(|m| m.health)
+    ferraid_test::harness::status_member_health(info, label)
 }
 
 /// Run the `ferraid` CLI binary (offline verbs), returning combined output;
 /// `Err` carries the output on a non-zero exit.
 fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
-    let host_config_dir = var_dir.join("pools");
-    let out = Command::new(binary)
-        .arg("--host-config-dir")
-        .arg(&host_config_dir)
-        .args(args)
-        .env("FERRAID_VAR_DIR", var_dir)
-        .env("RUST_LOG", "info")
-        .output()
-        .map_err(|e| format!("run ferraid {args:?}: {e}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() {
-        Ok(text)
-    } else {
-        Err(format!("ferraid {args:?} failed ({}):\n{text}", out.status))
-    }
+    ferraid_test::harness::cli_with_var_dir(binary, var_dir, args).map_err(|e| format!("{e:#}"))
 }
 
 fn os(s: &str) -> &std::ffi::OsStr {
-    std::ffi::OsStr::new(s)
+    ferraid_test::harness::os(s)
 }
 
-/// Locate the built `ferraid` binary (same strategy as array_conformance):
-/// prefer `FERRAID_BIN` or the sibling of the test executable, else build into
-/// an isolated target dir.
+/// Locate the built `ferraid` binary.
 fn ferraid_binary() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("FERRAID_BIN")
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        if !path.is_file() {
-            return Err(format!(
-                "FERRAID_BIN points to missing binary: {}",
-                path.display()
-            ));
-        }
-        return Ok(path);
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    if let Some(target_bin) = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|d| d.join("ferraid"))
-        && target_bin.exists()
-    {
-        return Ok(target_bin);
-    }
-    if let Some(parent) = exe.parent() {
-        for anc in parent.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
-                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
-                    && target_bin.exists()
-                {
-                    return Ok(target_bin);
-                }
-                break;
-            }
-        }
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
-    log::info!(
-        "ferraid binary not prebuilt; building into {}",
-        out.display()
-    );
-    let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
-        .env("CARGO_TARGET_DIR", &out)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .map_err(|e| format!("run cargo build -p ferraid-cli --bin ferraid: {e}"))?;
-    if !status.success() {
-        return Err("cargo build -p ferraid-cli --bin ferraid failed".into());
-    }
-    let bin = out.join("debug").join("ferraid");
-    if !bin.exists() {
-        return Err(format!("ferraid missing after build: {}", bin.display()));
-    }
-    Ok(bin)
+    ferraid_test::harness::ferraid_binary().map_err(|e| format!("{e:#}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,13 +1178,19 @@ impl Driver<'_> {
     /// Quiesce writers on `name` (so its lanes keep `exact` knowledge and
     /// invariant 3 stays decidable) and let in-flight writes drain.
     fn quiesce_member(&self, name: &str) {
-        {
-            let mut m = self.sh.model.lock().unwrap();
-            if let Some(mem) = m.members.iter_mut().find(|mm| mm.name == name) {
-                mem.write_enabled = false;
-            }
+        let mut m = self.sh.model.lock().unwrap();
+        if let Some(mem) = m.members.iter_mut().find(|mm| mm.name == name) {
+            mem.write_enabled = false;
         }
-        std::thread::sleep(Duration::from_millis(400));
+        let (_guard, _) = self
+            .sh
+            .write_quiesce_cv
+            .wait_timeout_while(m, Duration::from_secs(10), |m| {
+                m.members
+                    .iter()
+                    .any(|mm| mm.name == name && mm.inflight_writes > 0)
+            })
+            .unwrap();
     }
 
     fn unquiesce_member(&self, name: &str) {
@@ -1948,6 +1838,7 @@ fn dm_soak_random_walk() {
             generation: 0,
             daemon_up: false,
         }),
+        write_quiesce_cv: std::sync::Condvar::new(),
         trace: Mutex::new(Vec::new()),
         failure: Mutex::new(None),
         shutdown: AtomicBool::new(false),

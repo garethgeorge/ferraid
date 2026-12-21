@@ -21,7 +21,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -70,7 +70,6 @@ use ferraid_test::harness::{
     DmDevice, LoopDev, blockdev_getsz, flush_bufs, read_dev, unique_name, write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
-use sha2::{Digest, Sha256};
 
 /// Minimum whole-disk size (MiB) whose GPT Partition 1 easily fits `mkfs.xfs`
 /// (modern `xfsprogs` requires >= 300 MiB).
@@ -94,19 +93,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn run_cmd_stdout(cmd: &mut Command) -> Result<String> {
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to spawn {cmd:?}"))?;
-    ensure!(
-        out.status.success(),
-        "{cmd:?} failed (status {:?}): stdout={} stderr={}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
+use ferraid_test::harness::run_cmd_stdout;
 
 fn sfdisk_verify(target: &Path) -> Result<String> {
     run_cmd_stdout(Command::new("sfdisk").arg("--verify").arg(target))
@@ -124,40 +111,19 @@ fn xfs_repair_check(dev: &Path) -> Result<()> {
 }
 
 fn sha256_path(path: &Path) -> Result<[u8; 32]> {
-    let mut f = File::open(path).with_context(|| format!("open {} for sha256", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .with_context(|| format!("read {} for sha256", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().into())
+    ferraid_test::harness::file_sha256(path)
 }
 
 fn read_range(path: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut buf = vec![0u8; len];
-    f.read_exact_at(&mut buf, off)
-        .with_context(|| format!("read {} bytes @ {off} from {}", len, path.display()))?;
-    Ok(buf)
+    read_dev(path, off, len)
 }
 
 fn marker(salt: u8) -> Vec<u8> {
-    (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0x5A).collect()
+    workload::marker_xor(MARK_LEN, salt, 0x5A)
 }
 
 fn small_workload(seed: u64) -> WorkloadConfig {
-    WorkloadConfig {
-        seed,
-        num_files: 16,
-        min_file_size: 4096,
-        max_file_size: 128 * 1024,
-    }
+    workload::small_workload(seed, 16, 4096)
 }
 
 /// Write a symmetric GPT table to a regular backing file, verify Primary &

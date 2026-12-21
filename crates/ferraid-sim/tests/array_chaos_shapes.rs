@@ -38,19 +38,13 @@ use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParitySh
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_core::sync::AsyncMutex;
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, max_io_align,
+    RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, make_buf, max_io_align,
     open_sim_core, parity_dev_len, parity_inits, pcover, verify_all,
 };
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream, yield_now};
 use rand::Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-
-fn make_buf(len: usize, rng: &mut rand_chacha::ChaCha8Rng) -> AlignedBuf {
-    let mut b = AlignedBuf::new(len);
-    rng.fill(b.as_mut_slice());
-    b
-}
 
 // ============================================================================
 // 1. P = 3 GF(2^8) array (N = 4..=6, P = 3): 3-disk degraded, rebuild, 4-disk fail

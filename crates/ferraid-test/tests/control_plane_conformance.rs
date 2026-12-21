@@ -52,145 +52,17 @@ const SMALL_DISK_BYTES: u64 = 96 << 20;
 const NOBODY_UID: u32 = 65_534;
 const NOBODY_GID: u32 = 65_534;
 
-// ---- Binary Discovery Helpers ----------------------------------------------
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-fn workspace_target_profile_dir_from(exe: &Path) -> Option<PathBuf> {
-    let parent = exe.parent()?;
-    if matches!(
-        parent.file_name().and_then(|n| n.to_str()),
-        Some("deps" | "out")
-    ) {
-        parent.parent().map(Path::to_path_buf)
-    } else {
-        Some(parent.to_path_buf())
-    }
-}
-
-/// Candidate directories where workspace binaries (`ferraid`)
-/// may live relative to a test executable `exe`:
-/// 1. `workspace_target_profile_dir_from(exe)` — handles both classic
-///    `target/<profile>/deps/<exe>` (`target/<profile>`) and Cargo 1.100.1+
-///    `target/<profile>/build/<pkg>/<hash>/out/<exe>` where `nix/run-conformance.sh`
-///    hardlinks binaries into `.../<hash>/`.
-/// 2. The `target/<profile>` ancestor above `.../build/...` when running under
-///    Cargo 1.100.1+ directly without hardlinks.
-fn workspace_binary_search_dirs(exe: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(primary) = workspace_target_profile_dir_from(exe) {
-        dirs.push(primary);
-    }
-    if let Some(parent) = exe.parent() {
-        for anc in parent.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
-                if let Some(profile_dir) = anc.parent().map(Path::to_path_buf)
-                    && !dirs.contains(&profile_dir)
-                {
-                    dirs.push(profile_dir);
-                }
-                break;
-            }
-        }
-    }
-    dirs
-}
-
-fn workspace_target_profile_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    workspace_target_profile_dir_from(&exe)
-}
-
-fn find_workspace_binary_with(
-    env_override: Option<&std::ffi::OsStr>,
-    exe: Option<&Path>,
-    pkg: &str,
-    bin: &str,
-    env_var: &str,
-) -> Result<PathBuf> {
-    if let Some(p) = env_override
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        ensure!(
-            is_executable_file(&path),
-            "{env_var} points to missing or non-executable binary {}",
-            path.display()
-        );
-        return Ok(path);
-    }
-
-    let search_dirs = exe
-        .map(workspace_binary_search_dirs)
-        .unwrap_or_else(|| workspace_target_profile_dir().into_iter().collect());
-
-    for dir in &search_dirs {
-        let candidate = dir.join(bin);
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-
-    if let Some(profile_dir) = search_dirs.last() {
-        // Build on demand in matching profile (debug vs release).
-        let is_release = profile_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "release");
-        let mut build = Command::new("cargo");
-        build.args(["build", "-p", pkg, "--bin", bin]);
-        if is_release {
-            build.arg("--release");
-        }
-        let status = build
-            .status()
-            .with_context(|| format!("failed to build {pkg}/{bin} via cargo"))?;
-        ensure!(status.success(), "cargo build -p {pkg} --bin {bin} failed");
-        for dir in &search_dirs {
-            let candidate = dir.join(bin);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    bail!(
-        "could not locate '{bin}' binary (set {env_var} or build with `cargo build -p {pkg} --bin {bin}`)"
-    )
-}
-
-fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf> {
-    let env_override = std::env::var_os(env_var);
-    let exe = std::env::current_exe().ok();
-    find_workspace_binary_with(env_override.as_deref(), exe.as_deref(), pkg, bin, env_var)
-}
-
-fn find_ferraid_binary() -> Result<PathBuf> {
-    find_workspace_binary("FERRAID_BIN", "ferraid-cli", "ferraid")
-}
-
-// ---- Process, Loopback & Mount RAII Guards ---------------------------------
+// ---- Binary Discovery & CLI Helpers (shared in `ferraid_test::harness`) ---
 
 fn run_cmd(cmd: &mut Command) -> Result<Output> {
     cmd.output()
         .with_context(|| format!("failed to execute {cmd:?}"))
 }
 
-fn run_cmd_ok(cmd: &mut Command) -> Result<String> {
-    let out = run_cmd(cmd)?;
-    ensure!(
-        out.status.success(),
-        "{cmd:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
+use ferraid_test::harness::{
+    create_short_run_dir, ferraid_binary as find_ferraid_binary, find_workspace_binary_with,
+    run_cmd_stdout as run_cmd_ok, wait_part_node,
+};
 
 struct ChildGuard {
     child: Option<Child>,
@@ -246,39 +118,10 @@ impl Drop for ChildGuard {
 
 // ---- Throwaway Conformance Pool Harness ------------------------------------
 
-/// Maximum Unix domain socket path length enforced for conformance fixtures,
-/// strictly below Linux's 108-byte `sockaddr_un.sun_path` limit (107 + NUL).
-const MAX_SAFE_SOCK_PATH_LEN: usize = 99;
-
-/// Create a short `/tmp/fr-XXXXXX` runtime directory so
-/// `<run_dir>/pools/<64-hex>/admin.sock` (~96 bytes) stays strictly below
-/// Linux's 108-byte `SUN_LEN` limit and is removed automatically on `Drop`.
-fn create_short_run_dir() -> Result<tempfile::TempDir> {
-    let dir = tempfile::Builder::new()
-        .prefix("fr-")
-        .tempdir_in("/tmp")
-        .context("create short run_dir under /tmp")?;
-    // Ensure traversal permissions so unprivileged `ferraid-mon` / `ferraid-web`
-    // child processes can reach `<run_dir>/pools/*/mon.sock`.
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
-    let worst_case_sock = dir
-        .path()
-        .join("pools")
-        .join("0".repeat(64))
-        .join("admin.sock");
-    ensure!(
-        worst_case_sock.as_os_str().len() <= MAX_SAFE_SOCK_PATH_LEN,
-        "short run_dir socket path {} ({} bytes) exceeds safe SUN_LEN bound ({MAX_SAFE_SOCK_PATH_LEN})",
-        worst_case_sock.display(),
-        worst_case_sock.as_os_str().len(),
-    );
-    Ok(dir)
-}
-
 struct Doc2PoolFixture {
     data_loops: Vec<LoopDev>,
     parity_loops: Vec<LoopDev>,
-    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<32-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` limit; cleaned up on `Drop`.
     _run_dir: tempfile::TempDir,
     /// Real-disk scratch dir for backing images, `var_dir`, and test mountpoints.
@@ -811,7 +654,7 @@ fn conformance_flock_exclusivity() -> Result<()> {
     // 3. Alternate `--run-dir` opener passing raw member devices -> blocked by
     //    ascending-`st_rdev` member `flock` -> exit 3!
     //    Keep `alt_run_dir` in a short `/tmp/fr-XXXXXX` tempdir (removed on Drop)
-    //    so `<alt_run_dir>/pools/<64-hex>/admin.sock` stays strictly < 100 bytes.
+    //    so `<alt_run_dir>/pools/<32-hex>/admin.sock` stays strictly < 100 bytes.
     let alt_run_guard = create_short_run_dir()?;
     let alt_run_dir = alt_run_guard.path();
     let mut alt_cmd = fx.cmd();
@@ -975,8 +818,22 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     // Launch active XFS write thread that runs right across the `SIGKILL` + restart window.
     let stop_writer = Arc::new(AtomicBool::new(false));
     let writer_flag = Arc::clone(&stop_writer);
+    let writer_progress = Arc::new((
+        std::sync::Mutex::new((0usize, false)),
+        std::sync::Condvar::new(),
+    ));
+    let progress_tx = Arc::clone(&writer_progress);
     let writer_mnt = mnt.clone();
     let writer_thread = std::thread::spawn(move || -> Result<usize> {
+        struct DoneGuard(Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>);
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                let mut st = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.1 = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _done = DoneGuard(Arc::clone(&progress_tx));
         let mut count = 0usize;
         let payload = vec![0x5Au8; 64 * 1024];
         while !writer_flag.load(Ordering::Acquire) {
@@ -985,6 +842,11 @@ fn conformance_ublk_user_recovery() -> Result<()> {
             f.write_all(&payload)?;
             f.sync_all()?;
             count += 1;
+            {
+                let mut st = progress_tx.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.0 = count;
+                progress_tx.1.notify_all();
+            }
             if count >= 40 {
                 break;
             }
@@ -993,8 +855,19 @@ fn conformance_ublk_user_recovery() -> Result<()> {
         Ok(count)
     });
 
-    // Give active writes time to dirty regions and have in-flight IO.
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait until the writer has completed several synced writes (or exited).
+    {
+        let (lock, cvar) = &*writer_progress;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (st, _) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(10), |s| s.0 < 4 && !s.1)
+            .unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            st.0 > 0,
+            "active XFS writer made no progress before SIGKILL (exited={})",
+            st.1
+        );
+    }
 
     // Crash worker #1 with SIGKILL; kernel quiesces `/dev/ublkbN` and queues XFS IO.
     worker1.kill_sigkill_and_wait()?;
@@ -1688,22 +1561,8 @@ fn conformance_systemd_unit() -> Result<()> {
     Ok(())
 }
 
-/// Poll for kernel partition node `<loop>p<n>` to appear after `--partscan` /
-/// `BLKRRPART`, without invoking `udevadm settle`.
 fn wait_loop_part(loop_path: &Path, part_num: u32) -> Result<PathBuf> {
-    let part = PathBuf::from(format!("{}p{part_num}", loop_path.display()));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !part.exists() {
-        if Instant::now() >= deadline {
-            bail!(
-                "partition node {} did not appear for {}",
-                part.display(),
-                loop_path.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(part)
+    wait_part_node(loop_path, part_num, false)
 }
 
 /// While the daemon holds whole-disk members with `O_DIRECT | O_EXCL`, direct

@@ -43,6 +43,8 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use xxhash_rust::xxh3::xxh3_128;
 
+use crate::testkit::mutate_bytes;
+
 use crate::fuzz::Failure;
 use crate::testkit::drive;
 use crate::{SimDev, SimExecutor, substream};
@@ -593,63 +595,6 @@ pub(crate) fn rand_bytes(rng: &mut ChaCha8Rng, len: usize) -> Vec<u8> {
     let mut v = vec![0u8; len];
     rng.fill(v.as_mut_slice());
     v
-}
-
-/// Deterministic structure-unaware byte mutator (bit flips, overwrites,
-/// truncations, trailing garbage, invalid UTF-8, extreme integer tokens).
-pub(crate) fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
-    let mut out = base.to_vec();
-    let ops = rng.random_range(1..=4usize);
-    for _ in 0..ops {
-        if out.is_empty() {
-            let n = rng.random_range(1..=16usize);
-            out = vec![0u8; n];
-            rng.fill(out.as_mut_slice());
-            break;
-        }
-        match rng.random_range(0..5u8) {
-            0 => {
-                // Bit flip.
-                let idx = rng.random_range(0..out.len());
-                let bit = rng.random_range(0..8u8);
-                out[idx] ^= 1u8 << bit;
-            }
-            1 => {
-                // Random slice overwrite.
-                let start = rng.random_range(0..out.len());
-                let max_len = (out.len() - start).min(64);
-                let len = rng.random_range(1..=max_len);
-                rng.fill(&mut out[start..start + len]);
-            }
-            2 => {
-                // Truncate at an arbitrary boundary (splits UTF-8 too).
-                let new_len = rng.random_range(0..=out.len());
-                out.truncate(new_len);
-            }
-            3 => {
-                // Append trailing garbage or invalid UTF-8 / extreme numeric tokens.
-                let suffix: &[u8] = match rng.random_range(0..4u8) {
-                    0 => b"\xff\xfe\xfd",
-                    1 => b"18446744073709551615",
-                    2 => b"null,\"extra\":{}",
-                    _ => b"\x00\x00\x00\x00",
-                };
-                out.extend_from_slice(suffix);
-            }
-            _ => {
-                // Splice/overwrite an interior ASCII digit sequence with extreme token.
-                let tok = if rng.random_bool(0.5) {
-                    b"18446744073709551615".as_slice()
-                } else {
-                    b"-9223372036854775808".as_slice()
-                };
-                let start = rng.random_range(0..out.len());
-                let take = tok.len().min(out.len() - start);
-                out[start..start + take].copy_from_slice(&tok[..take]);
-            }
-        }
-    }
-    out
 }
 
 fn run_guarded<F: FnOnce()>(seed: u64, parser: &str, round: usize, f: F) -> Result<(), Failure> {

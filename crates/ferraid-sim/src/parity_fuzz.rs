@@ -23,9 +23,10 @@ use ferraid_core::parity::{
 use rand::Rng;
 
 use crate::fuzz::Failure;
-use crate::parser_fuzz::{mutate_bytes, panic_payload_message, rand_bytes};
+use crate::parser_fuzz::{panic_payload_message, rand_bytes};
 use crate::seed::splitmix64;
 use crate::substream;
+use crate::testkit::mutate_bytes;
 
 const GUARD_LEN: usize = 16;
 const DIRTY_A: u8 = 0xA5;

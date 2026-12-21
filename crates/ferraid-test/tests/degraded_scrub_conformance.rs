@@ -38,17 +38,12 @@ const MARK_LEN: usize = 128 * 1024;
 
 /// A modest workload (few small files) — fast, and well within a 64 MiB fs.
 fn small_workload(seed: u64) -> WorkloadConfig {
-    WorkloadConfig {
-        seed,
-        num_files: 20,
-        min_file_size: 1,
-        max_file_size: 128 * 1024,
-    }
+    workload::small_workload(seed, 20, 1)
 }
 
 /// A deterministic marker byte pattern (never all-zero).
 fn marker(salt: u8) -> Vec<u8> {
-    (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0xA5).collect()
+    workload::marker(MARK_LEN, salt)
 }
 
 /// M7: fail a data disk mid-life, prove the surviving fs still verifies and the

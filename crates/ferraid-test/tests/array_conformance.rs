@@ -23,7 +23,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -33,7 +32,7 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_datapath::disk::host_config::effective_intent_dir;
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
-use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse};
+use ferraid_proto::rpc::{PlanAction, RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
@@ -43,22 +42,12 @@ use ferraid_test::harness::{
 };
 use ferraid_test::workload::{self, WorkloadConfig};
 
+use ferraid_test::harness::{self, admin_plan_exec, ferraid_binary, make_spare_like as spare_like};
+
 /// Format XFS on `dev`, mount it, run the randomized workload, then unmount.
 /// The `MountGuard` unmounts even if the workload panics.
 fn exercise_vdev(dev: &Path, wl: &WorkloadConfig) -> Result<()> {
-    fs::mkfs(dev, FsType::Xfs)?;
-    let mount_dir = tempfile::tempdir().context("mount point")?;
-    let guard = fs::mount(dev, mount_dir.path())?;
-    let res = workload::run_workload(guard.path(), wl)?;
-    log::info!(
-        "vdev {}: {} files, {} bytes written, {} verified",
-        dev.display(),
-        res.files_written,
-        res.bytes_written,
-        res.files_verified
-    );
-    guard.unmount()?;
-    Ok(())
+    workload::exercise_vdev(dev, wl)
 }
 
 /// 2 data disks (450 MiB + 400 MiB) + 1 parity: mkfs.xfs + mount + workload on
@@ -711,33 +700,6 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
     }
 }
 
-/// Execute an online admin action (`PreviewPlan -> Execute`), accepting `Ok` or `Accepted`.
-fn admin_plan_exec(sock: &Path, action: PlanAction) -> Result<()> {
-    match ipc::plan_and_execute(sock, action.clone(), ConfirmFlags::default())
-        .with_context(|| format!("{action:?} plan+exec"))?
-    {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
-        RpcResponse::Error { message, .. } => anyhow::bail!("{action:?} rejected: {message}"),
-        RpcResponse::Conflict(reason) => anyhow::bail!("{action:?} conflict: {reason:?}"),
-        other => anyhow::bail!("unexpected reply to {action:?}: {other:?}"),
-    }
-}
-
-/// A fresh zeroed spare the size of an existing backing file, dropped in the
-/// same scratch dir (so the rig's `Drop` cleans it). Used for parity spares,
-/// which `ArrayRig::make_spare` (data-only) does not cover.
-fn spare_like(existing: &Path, name: &str) -> Result<PathBuf> {
-    let len = std::fs::metadata(existing)
-        .with_context(|| format!("stat {}", existing.display()))?
-        .len();
-    let p = existing
-        .parent()
-        .context("backing file has no parent dir")?
-        .join(name);
-    create_sized_file(&p, len)?;
-    Ok(p)
-}
-
 const G1_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
 const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
 
@@ -1206,18 +1168,7 @@ fn array_missing_failed_parity_standin() {
 /// SHA-256 of an entire backing file (streamed, so a sparse multi-hundred-MiB
 /// file costs little). Used to prove a rejected replace wrote nothing.
 fn file_sha256(path: &Path) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut f = File::open(path).expect("open backing file for hashing");
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf).expect("read backing file for hashing");
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    hasher.finalize().into()
+    harness::file_sha256(path).expect("hash backing file")
 }
 
 /// Read `path` in chunks and assert every byte is zero. Spares are created as
@@ -1242,67 +1193,4 @@ fn assert_file_all_zero(path: &Path) {
         }
         off += n as u64;
     }
-}
-
-/// Locate the built `ferraid` binary. `cargo test -p ferraid-test` does not
-/// build `ferraid-cli`'s *bin* target, so fall back to building it
-/// into an isolated target dir.
-fn ferraid_binary() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("FERRAID_BIN")
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        anyhow::ensure!(
-            path.is_file(),
-            "FERRAID_BIN points to missing binary: {}",
-            path.display()
-        );
-        return Ok(path);
-    }
-    let exe = std::env::current_exe().context("current_exe")?;
-    // target/<profile>/deps/<test-exe> or target/<profile>/build/<pkg>/<hash>/out/<test-exe>
-    if let Some(target_bin) = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|d| d.join("ferraid"))
-        && target_bin.exists()
-    {
-        return Ok(target_bin);
-    }
-    if let Some(parent) = exe.parent() {
-        for anc in parent.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
-                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
-                    && target_bin.exists()
-                {
-                    return Ok(target_bin);
-                }
-                break;
-            }
-        }
-    }
-
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
-    log::info!(
-        "ferraid binary not prebuilt; building into {}",
-        out.display()
-    );
-    let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
-        .env("CARGO_TARGET_DIR", &out)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .context("run cargo build -p ferraid-cli --bin ferraid")?;
-    anyhow::ensure!(
-        status.success(),
-        "cargo build -p ferraid-cli --bin ferraid failed"
-    );
-    let bin = out.join("debug").join("ferraid");
-    anyhow::ensure!(
-        bin.exists(),
-        "ferraid missing after build: {}",
-        bin.display()
-    );
-    Ok(bin)
 }

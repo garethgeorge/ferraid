@@ -21,7 +21,6 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::MemberRole;
@@ -30,12 +29,11 @@ use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_r
 use ferraid_sim::exec::yield_now;
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, data_inits, drive, intent_dev_len,
-    max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, power_cut_all,
-    verify_all,
+    RigParams, SimRig, check_parity, create_intent, data_inits, drive, health_for, intent_dev_len,
+    make_buf, max_io_align, metrics_for, open_or_recreate_intent, open_sim_core, parity_dev_len,
+    pcover, power_cut_all, verify_all,
 };
 use ferraid_sim::{FuzzProfile, RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
-use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 const GRANULE: u64 = 8 * 1024;
@@ -43,28 +41,6 @@ const REGION: u64 = 32 * 1024;
 const UUID: [u8; 16] = [0xC7; 16];
 
 type TaskSlot<T> = Rc<RefCell<Option<Result<T, String>>>>;
-
-fn make_buf(len: usize, rng: &mut ChaCha8Rng) -> AlignedBuf {
-    let mut b = AlignedBuf::new(len);
-    rng.fill(b.as_mut_slice());
-    b
-}
-
-fn health_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskHealth {
-    core.health()
-        .into_iter()
-        .find(|&(d, _)| d == disk)
-        .expect("disk exists")
-        .1
-}
-
-fn metrics_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskMetrics {
-    core.disk_metrics()
-        .into_iter()
-        .find(|&(d, _)| d == disk)
-        .expect("disk exists")
-        .1
-}
 
 fn populate_and_settle(
     ex: &mut SimExecutor,

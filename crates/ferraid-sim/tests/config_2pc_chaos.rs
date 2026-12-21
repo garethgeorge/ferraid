@@ -28,11 +28,14 @@ use ferraid_core::format::config_page::{
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Hash128,
     MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::{SimMirror, drive};
+use ferraid_sim::testkit::{
+    SimMirror, arm_write_trap, clear_write_trap, drive, make_meta_uuid, make_payload_uuid,
+    make_pool_guid,
+};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
@@ -45,31 +48,6 @@ const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
 const _: () = assert!(CONFIG_BYTES == CONFIG_MIN_BYTES);
-
-fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 16];
-    b[0] = tag;
-    b[1] = idx;
-    b[2..10].copy_from_slice(&salt.to_le_bytes());
-    for (k, byte) in b[10..].iter_mut().enumerate() {
-        *byte = tag.wrapping_mul(37).wrapping_add(idx).wrapping_add(k as u8);
-    }
-    Guid(b)
-}
-
-fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::PayloadPartUuid {
-    ferraid_core::meta::PayloadPartUuid::try_new(make_guid(tag, idx, salt))
-        .expect("non-zero payload part uuid")
-}
-
-fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::MetaPartUuid {
-    ferraid_core::meta::MetaPartUuid::try_new(make_guid(tag, idx, salt))
-        .expect("non-zero meta part uuid")
-}
-
-fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
-    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
-}
 
 fn doc_with_placement(
     seed: u64,
@@ -171,16 +149,6 @@ fn disk_and_host(
     let mut out = disk_only(disks, ids);
     out.push((host.clone(), ReplicaId::Host(0)));
     out
-}
-
-fn arm_write_trap(dev: &SimDev) {
-    dev.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-    dev.set_fault_all(OpKind::Flush, FaultAction::ErrIo { transient: false });
-}
-
-fn clear_write_trap(dev: &SimDev) {
-    dev.clear_fault_all(OpKind::Write);
-    dev.clear_fault_all(OpKind::Flush);
 }
 
 fn strip_lineage(mut m: ArrayMeta) -> ArrayMeta {

@@ -36,78 +36,12 @@ use ferraid_core::intent::{
     IntentError, IntentHeaderPage, IntentLog, IntentParams, device_len_required,
 };
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
-use ferraid_sim::testkit::{drive, open_sim_core};
+use ferraid_sim::testkit::{check_parity_exact, drive, make_buf, open_sim_core};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
-use rand::Rng;
 
 const GRANULE_64K: u64 = 64 * 1024;
 const REGION_64K: u64 = 64 * 1024;
 const UUID: [u8; 16] = [0xD1; 16];
-
-fn make_buf(len: usize, rng: &mut impl Rng) -> AlignedBuf {
-    let mut b = AlignedBuf::new(len);
-    for byte in b.as_mut_slice() {
-        *byte = rng.random();
-    }
-    b
-}
-
-/// Pure durable parity audit over exact `[0, parity_cover)`, clamping the final
-/// partial granule to `span = (parity_cover - gstart).min(granule)`.
-fn check_parity_exact(
-    data: &[SimDev],
-    parity: &[SimDev],
-    data_lens: &[u64],
-    granule: u64,
-    parity_cover: u64,
-    live: Option<&[usize]>,
-) -> Result<(), String> {
-    let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
-    let psnaps: Vec<Vec<u8>> = parity.iter().map(|p| p.durable_snapshot()).collect();
-    let n_parity = parity.len();
-    let all: Vec<usize> = (0..n_parity).collect();
-    let indices: &[usize] = live.unwrap_or(&all);
-    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
-
-    for gpos in 0..parity_cover.div_ceil(granule) {
-        let gs = (gpos * granule) as usize;
-        let span = (parity_cover - gpos * granule).min(granule) as usize;
-        let shards: Vec<Vec<u8>> = dsnaps
-            .iter()
-            .map(|s| {
-                let mut v = vec![0u8; span];
-                if gs < s.len() {
-                    let n = (s.len() - gs).min(span);
-                    v[..n].copy_from_slice(&s[gs..gs + n]);
-                }
-                v
-            })
-            .collect();
-        let data_shards: Vec<DataShard<'_>> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
-            .collect();
-        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut par_shards: Vec<ParityShardMut<'_>> = pout
-            .iter_mut()
-            .enumerate()
-            .map(|(j, v)| {
-                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
-            })
-            .collect();
-        code.encode(&data_shards, &mut par_shards).unwrap();
-        for &j in indices {
-            if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
-                return Err(format!(
-                    "parity {j} inconsistent at granule {gpos} (span {span})"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Read every vdev completely through `core` (using `io_align`-sized final
 /// chunks so partial tails are read cleanly) and compare against `shadow`.

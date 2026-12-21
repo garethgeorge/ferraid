@@ -41,9 +41,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ferraid_control::control::ipc;
 use ferraid_core::array::OpKind;
-use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
@@ -60,131 +58,7 @@ const POOL: &str = "rig";
 // Shared plumbing (binary lookup)
 // ===========================================================================
 
-/// Locate the built `ferraid` binary, or build it into an isolated target dir
-/// (`cargo test -p ferraid-test` builds `ferraid-cli`'s lib, not its bin).
-fn ferraid_binary() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("FERRAID_BIN")
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        anyhow::ensure!(
-            path.is_file(),
-            "FERRAID_BIN points to missing binary: {}",
-            path.display()
-        );
-        return Ok(path);
-    }
-    let exe = std::env::current_exe().context("current_exe")?;
-    if let Some(target_bin) = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|d| d.join("ferraid"))
-        && target_bin.exists()
-    {
-        return Ok(target_bin);
-    }
-    if let Some(parent) = exe.parent() {
-        for anc in parent.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
-                if let Some(target_bin) = anc.parent().map(|d| d.join("ferraid"))
-                    && target_bin.exists()
-                {
-                    return Ok(target_bin);
-                }
-                break;
-            }
-        }
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
-    log::info!(
-        "ferraid binary not prebuilt; building into {}",
-        out.display()
-    );
-    let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
-        .env("CARGO_TARGET_DIR", &out)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .context("run cargo build -p ferraid-cli --bin ferraid")?;
-    anyhow::ensure!(
-        status.success(),
-        "cargo build -p ferraid-cli --bin ferraid failed"
-    );
-    let bin = out.join("debug").join("ferraid");
-    anyhow::ensure!(
-        bin.exists(),
-        "ferraid missing after build: {}",
-        bin.display()
-    );
-    Ok(bin)
-}
-
-/// Kick a scrub and require it to repair no parity (invariant: post-recovery /
-/// settled state has no open write hole). A `recovering` rejection is retried.
-fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        match ipc::request(sock, &RpcRequest::Scrub { verify_only: false }).context("scrub rpc")? {
-            RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
-            RpcResponse::Error { message, .. } if message.contains("recover") => {
-                anyhow::ensure!(Instant::now() < deadline, "scrub never accepted: {message}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            other => anyhow::bail!("scrub kick-off must reply Accepted/Ok, got {other:?}"),
-        }
-    }
-    wait_status(sock, "scrub completion", Duration::from_secs(300), |i| {
-        i.status.op(OpKind::Scrub).is_none()
-    })?;
-    let info = wait_status(sock, "scrub summary", Duration::from_secs(15), |i| {
-        i.status.last_job(OpKind::Scrub).is_some()
-    })?;
-    let last = info.status.last_job(OpKind::Scrub).unwrap();
-    let report = last.scrub_report().unwrap();
-    log::info!(
-        "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
-        report.progress.total,
-        report.clean,
-        report.repaired_parity,
-        last.duration_ms
-    );
-    anyhow::ensure!(
-        report.repaired_parity == 0,
-        "write hole: scrub ({why}) repaired {} parity granules — {last:?}",
-        report.repaired_parity
-    );
-    Ok(())
-}
-
-/// Run the `ferraid` CLI (offline verbs), returning combined output; `Err`
-/// carries the output on a non-zero exit.
-fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
-    let host_config_dir = var_dir.join("pools");
-    let out = Command::new(binary)
-        .arg("--host-config-dir")
-        .arg(&host_config_dir)
-        .args(args)
-        .env("FERRAID_VAR_DIR", var_dir)
-        .env("RUST_LOG", "info")
-        .output()
-        .with_context(|| format!("run ferraidd {args:?}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    anyhow::ensure!(
-        out.status.success(),
-        "ferraidd {args:?} failed ({}):\n{text}",
-        out.status
-    );
-    Ok(text)
-}
-
-fn os(s: &str) -> &std::ffi::OsStr {
-    std::ffi::OsStr::new(s)
-}
+use ferraid_test::harness::{cli_with_var_dir as cli, ferraid_binary, os, scrub_assert_zero};
 
 /// An XFS mount that force-unmounts (plain → lazy, retried) on drop, so a
 /// panicking test — or a mount left dead by a `kill -9`'d daemon — never leaks.

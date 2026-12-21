@@ -44,8 +44,11 @@ use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberRole, MemberRoleSpec, MemberState, MetaError, PoolGuid, PoolName,
 };
-use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
-use ferraid_sim::testkit::{data_inits, drive, max_io_align, open_sim_core};
+use ferraid_core::parity::{DataSlot, ParityKind};
+use ferraid_sim::testkit::{
+    check_parity_exact, data_inits, drive, make_buf, make_guid_with_mul, max_io_align,
+    open_sim_core,
+};
 use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -58,22 +61,7 @@ const REGION: u64 = 16384;
 type SimCore = ArrayCore<SimDev>;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 16];
-    b[0] = tag;
-    b[1] = idx;
-    b[2..10].copy_from_slice(&salt.to_le_bytes());
-    for (k, byte) in b[10..].iter_mut().enumerate() {
-        *byte = tag.wrapping_mul(29).wrapping_add(idx).wrapping_add(k as u8);
-    }
-    Guid(b)
-}
-
-fn make_buf(len: usize, rng: &mut ChaCha8Rng) -> AlignedBuf {
-    let mut b = AlignedBuf::new(len);
-    for byte in b.as_mut_slice() {
-        *byte = rng.random();
-    }
-    b
+    make_guid_with_mul(tag, idx, salt, 29)
 }
 
 /// Write a random non-zero-diff payload to `(vdev, off, len)` so we guarantee
@@ -84,62 +72,6 @@ fn make_distinct_buf(prev: &[u8], rng: &mut ChaCha8Rng) -> AlignedBuf {
         b.as_mut_slice()[0] ^= 0xFF;
     }
     b
-}
-
-/// Pure durable parity audit over `[0, parity_cover)` against the durable bytes
-/// of `data` and `parity`.
-fn check_parity_exact(
-    data: &[SimDev],
-    parity: &[SimDev],
-    data_lens: &[u64],
-    granule: u64,
-    parity_cover: u64,
-    live_parity: Option<&[usize]>,
-) -> Result<(), String> {
-    let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
-    let psnaps: Vec<Vec<u8>> = parity.iter().map(|p| p.durable_snapshot()).collect();
-    let n_parity = parity.len();
-    let all: Vec<usize> = (0..n_parity).collect();
-    let indices: &[usize] = live_parity.unwrap_or(&all);
-    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
-
-    for gpos in 0..parity_cover.div_ceil(granule) {
-        let gs = (gpos * granule) as usize;
-        let span = (parity_cover - gpos * granule).min(granule) as usize;
-        let shards: Vec<Vec<u8>> = dsnaps
-            .iter()
-            .map(|s| {
-                let mut v = vec![0u8; span];
-                if gs < s.len() {
-                    let n = (s.len() - gs).min(span);
-                    v[..n].copy_from_slice(&s[gs..gs + n]);
-                }
-                v
-            })
-            .collect();
-        let data_shards: Vec<DataShard<'_>> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
-            .collect();
-        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut par_shards: Vec<ParityShardMut<'_>> = pout
-            .iter_mut()
-            .enumerate()
-            .map(|(j, v)| {
-                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
-            })
-            .collect();
-        code.encode(&data_shards, &mut par_shards).unwrap();
-        for &j in indices {
-            if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
-                return Err(format!(
-                    "parity {j} inconsistent at granule {gpos} (span {span})"
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Read every byte of every data vdev through `core` and assert exact oracle match.

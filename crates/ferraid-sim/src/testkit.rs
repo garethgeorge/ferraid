@@ -28,15 +28,20 @@ use std::future::Future;
 use std::rc::Rc;
 
 use ferraid_core::array::{
-    ArrayCore, ArrayError, DataMemberInit, ExternalIntentErrorPolicy, IntentLocation,
+    ArrayCore, ArrayError, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     ParityMemberInit,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::disk::DiskMetrics;
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta::{Guid, IntentPartUuid, MetaPartUuid, PayloadPartUuid, PoolGuid};
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
+use rand::Rng;
+use rand_chacha::ChaCha8Rng;
 
-use crate::{RunOutcome, SimDev, SimExecutor, substream};
+use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
 /// Geometry + identity knobs shared by every rig builder. `granule`/`region`
 /// are fixed constants in the integration tests and randomized in the fuzz
@@ -669,6 +674,149 @@ pub async fn verify_all(
     Ok(())
 }
 
+/// Allocate a new `len`-byte [`AlignedBuf`] filled with random bytes from `rng`.
+pub fn make_buf(len: usize, rng: &mut impl Rng) -> AlignedBuf {
+    let mut b = AlignedBuf::new(len);
+    rng.fill(b.as_mut_slice());
+    b
+}
+
+/// Deterministic 128-bit test GUID with a configurable tail multiplier `mul`.
+pub fn make_guid_with_mul(tag: u8, idx: u8, salt: u64, mul: u8) -> Guid {
+    let mut b = [0u8; 16];
+    b[0] = tag;
+    b[1] = idx;
+    b[2..10].copy_from_slice(&salt.to_le_bytes());
+    for (k, byte) in b[10..].iter_mut().enumerate() {
+        *byte = tag
+            .wrapping_mul(mul)
+            .wrapping_add(idx)
+            .wrapping_add(k as u8);
+    }
+    Guid(b)
+}
+
+/// Deterministic 128-bit test GUID (default multiplier `37`).
+pub fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
+    make_guid_with_mul(tag, idx, salt, 37)
+}
+
+pub fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> PayloadPartUuid {
+    PayloadPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero payload part uuid")
+}
+
+pub fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> MetaPartUuid {
+    MetaPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero meta part uuid")
+}
+
+pub fn make_intent_uuid(tag: u8, idx: u8, salt: u64) -> IntentPartUuid {
+    IntentPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero intent part uuid")
+}
+
+pub fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
+    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
+}
+
+/// Arm persistent write and flush `ErrIo` traps on `dev`.
+pub fn arm_write_trap(dev: &SimDev) {
+    dev.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    dev.set_fault_all(OpKind::Flush, FaultAction::ErrIo { transient: false });
+}
+
+/// Clear persistent write and flush traps on `dev`.
+pub fn clear_write_trap(dev: &SimDev) {
+    dev.clear_fault_all(OpKind::Write);
+    dev.clear_fault_all(OpKind::Flush);
+}
+
+/// Look up the current [`DiskHealth`] for `disk` in `core`.
+pub fn health_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskHealth {
+    core.health()
+        .into_iter()
+        .find(|&(d, _)| d == disk)
+        .expect("disk exists")
+        .1
+}
+
+/// Look up the current [`DiskMetrics`] for `disk` in `core`.
+pub fn metrics_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskMetrics {
+    core.disk_metrics()
+        .into_iter()
+        .find(|&(d, _)| d == disk)
+        .expect("disk exists")
+        .1
+}
+
+/// Deterministic structure-unaware byte mutator (bit flips, burst overwrites,
+/// truncations, trailing garbage, invalid UTF-8, extreme decimal integer
+/// tokens, and slice deletions).
+pub fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
+    let mut out = base.to_vec();
+    let ops = rng.random_range(1..=4usize);
+    for _ in 0..ops {
+        let mode: u8 = rng.random_range(0..7);
+        match mode {
+            // Single bit flip
+            0 if !out.is_empty() => {
+                let idx = rng.random_range(0..out.len());
+                let bit = rng.random_range(0..8u32);
+                out[idx] ^= 1u8 << bit;
+            }
+            // Random burst overwrite
+            1 if !out.is_empty() => {
+                let start = rng.random_range(0..out.len());
+                let max_len = (out.len() - start).min(64);
+                let len = rng.random_range(1..=max_len);
+                for b in &mut out[start..start + len] {
+                    *b = rng.random();
+                }
+            }
+            // Truncation
+            2 if !out.is_empty() => {
+                let new_len = rng.random_range(0..out.len());
+                out.truncate(new_len);
+            }
+            // Append trailing garbage (including NULs and invalid UTF-8)
+            3 => {
+                let extra = rng.random_range(1..=64usize);
+                for _ in 0..extra {
+                    out.push(rng.random());
+                }
+            }
+            // Inject invalid UTF-8 bytes
+            4 if !out.is_empty() => {
+                const BAD_UTF8: &[u8] = &[0xFF, 0xFE, 0xC0, 0xAF, 0xED, 0xA0, 0x80, 0x80, 0x00];
+                let idx = rng.random_range(0..out.len());
+                out[idx] = BAD_UTF8[rng.random_range(0..BAD_UTF8.len())];
+            }
+            // Splice extreme decimal integer string into JSON-like text
+            5 if out.len() > 4 => {
+                const EXTREMES: &[&[u8]] = &[
+                    b"18446744073709551615",
+                    b"18446744073709551616",
+                    b"9223372036854775808",
+                    b"18446744073709547520",
+                    b"-1",
+                    b"0",
+                    b"1e309",
+                ];
+                let pos = rng.random_range(0..out.len());
+                let tok = EXTREMES[rng.random_range(0..EXTREMES.len())];
+                out.splice(pos..pos, tok.iter().copied());
+            }
+            // Delete slice (or no-op if buffer is tiny)
+            _ => {
+                if out.len() > 2 {
+                    let a = rng.random_range(0..out.len());
+                    let b = rng.random_range(a..=out.len());
+                    out.drain(a..b);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Parity codeword audit comparing raw expected data byte images (e.g. durable
 /// snapshots OR a harness shadow when one or more data disks are `Absent` and
 /// have no physical device) against surviving parity durable snapshots over
@@ -683,14 +831,26 @@ pub fn check_parity_against_images(
     granule: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
-    let gsize = granule as usize;
     let align = (io_align as u64).max(2);
     let max_data = data_images
         .iter()
         .map(|s| s.len() as u64)
         .max()
         .unwrap_or(0);
-    let pc = ferraid_core::layout::align_up(max_data, align) as usize;
+    let pc = ferraid_core::layout::align_up(max_data, align);
+    check_parity_against_images_with_cover(data_images, parity, pc, n_parity, granule, live)
+}
+
+fn check_parity_against_images_with_cover(
+    data_images: &[&[u8]],
+    parity: &[SimDev],
+    parity_cover: u64,
+    n_parity: u32,
+    granule: u64,
+    live: Option<&[usize]>,
+) -> Result<(), String> {
+    let gsize = granule as usize;
+    let pc = parity_cover as usize;
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
@@ -735,11 +895,36 @@ pub fn check_parity_against_images(
         for &j in indices {
             let psnap = psnaps[j].as_ref().expect("live parity snapshot present");
             if pout[j].as_slice() != &psnap[gs..gs + span] {
-                return Err(format!("parity {j} inconsistent at granule {gpos}"));
+                return Err(format!(
+                    "parity {j} inconsistent at granule {gpos} (span {span})"
+                ));
             }
         }
     }
     Ok(())
+}
+
+/// Pure durable parity audit over exact `[0, parity_cover)`, clamping the final
+/// partial granule to `span = (parity_cover - gstart).min(granule)`.
+pub fn check_parity_exact(
+    data: &[SimDev],
+    parity: &[SimDev],
+    data_lens: &[u64],
+    granule: u64,
+    parity_cover: u64,
+    live: Option<&[usize]>,
+) -> Result<(), String> {
+    debug_assert_eq!(data.len(), data_lens.len());
+    let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
+    let slices: Vec<&[u8]> = dsnaps.iter().map(Vec::as_slice).collect();
+    check_parity_against_images_with_cover(
+        &slices,
+        parity,
+        parity_cover,
+        parity.len() as u32,
+        granule,
+        live,
+    )
 }
 
 /// Parity codeword audit on durable snapshots over `[0, parity_cover)` —

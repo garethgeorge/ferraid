@@ -56,7 +56,7 @@ pub struct ArrayRig {
     /// Held (not `_`-discarded at construction) so cleanup runs on rig
     /// drop, after any `ArrayHandle` has been stopped.
     _dir: tempfile::TempDir,
-    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
+    /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<32-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` Unix socket limit.
     _run_dir: tempfile::TempDir,
     /// Isolated per-rig host config store directory (`<dir>/pools`).

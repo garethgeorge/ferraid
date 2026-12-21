@@ -39,10 +39,6 @@ fn pcover(data_lens: &[u64]) -> u64 {
     testkit::pcover(data_lens, GRANULE)
 }
 
-fn parity_dev_len(pcover: u64) -> u64 {
-    testkit::parity_dev_len(pcover, REGION)
-}
-
 /// Format a fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
 async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<SimDev> {
     testkit::create_intent(dev, REGION, pc, UUID, all_dirty)
@@ -251,7 +247,7 @@ fn rebuild_case(master: u64, target: DiskRef) {
     let pc = pcover(&lens);
     let (old_dev, spare_len) = match target {
         DiskRef::Data(i) => (&rig.data[i as usize], lens[i as usize]),
-        DiskRef::Parity(j) => (&rig.parity[j as usize], parity_dev_len(pc)),
+        DiskRef::Parity(j) => (&rig.parity[j as usize], testkit::parity_dev_len(pc, REGION)),
     };
     old_dev.kill();
     rig.core.fail_disk(target);

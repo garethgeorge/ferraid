@@ -40,37 +40,15 @@ use ferraid_core::parity::ParityKind;
 use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_proto::telemetry::{LatencyHist, compute_array_totals, compute_disk_rates};
 use ferraid_sim::testkit::{
-    RigParams, SimRig, check_parity, create_intent, data_inits, drive, intent_dev_len,
-    max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, verify_all,
+    RigParams, SimRig, check_parity, create_intent, data_inits, drive, health_for, intent_dev_len,
+    make_buf, max_io_align, metrics_for, open_or_recreate_intent, open_sim_core, parity_dev_len,
+    pcover, verify_all,
 };
 use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, sim_test_seed, substream};
-use rand::Rng;
 
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16 * 1024;
 const UUID: [u8; 16] = [0xD2; 16];
-
-fn make_buf(len: usize, rng: &mut rand_chacha::ChaCha8Rng) -> AlignedBuf {
-    let mut b = AlignedBuf::new(len);
-    rng.fill(b.as_mut_slice());
-    b
-}
-
-fn metrics_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskMetrics {
-    core.disk_metrics()
-        .into_iter()
-        .find(|&(d, _)| d == disk)
-        .expect("disk exists")
-        .1
-}
-
-fn health_for<D: BlockDev>(core: &ArrayCore<D>, disk: DiskRef) -> DiskHealth {
-    core.health()
-        .into_iter()
-        .find(|&(d, _)| d == disk)
-        .expect("disk exists")
-        .1
-}
 
 fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
     let stats = core.stats();

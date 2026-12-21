@@ -15,11 +15,10 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
 use ferraid_control::control::ipc;
 use ferraid_core::array::{OpKind, OpUnit};
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
@@ -36,6 +35,9 @@ use ferraid_test::harness::{
     DaemonChild, DaemonOpts, read_marker_flushed, wait_for_ping, wait_status, write_marker,
 };
 
+use ferraid_test::harness::{self, ferraid_binary, os};
+use ferraid_test::workload;
+
 const POOL: &str = "clipool";
 /// Usable bytes per data disk (small keeps the two full parity syncs quick).
 const DATA_USABLE: u64 = 64 << 20;
@@ -43,49 +45,19 @@ const DATA_USABLE: u64 = 64 << 20;
 /// Run the `ferraid` binary with `args`, returning combined stdout+stderr;
 /// panics on a non-zero exit (the message carries the output for diagnosis).
 fn cli_ok(binary: &Path, args: &[&std::ffi::OsStr]) -> String {
-    let out = Command::new(binary)
-        .args(args)
-        .env("RUST_LOG", "info")
-        .output()
-        .expect("run ferraid");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        out.status.success(),
-        "ferraid {:?} failed ({}):\n{text}",
-        args,
-        out.status
-    );
-    text
+    harness::cli_ok(binary, args).expect("cli_ok")
 }
 
-fn os(s: &str) -> &std::ffi::OsStr {
-    std::ffi::OsStr::new(s)
-}
-
-/// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<64-hex>/admin.sock`
+/// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<32-hex>/admin.sock`
 /// fits strictly under Linux's 108-byte `SUN_LEN` limit.
 fn short_run_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("fr-")
-        .tempdir_in("/tmp")
-        .expect("short run_dir under /tmp")
+    harness::create_short_run_dir().expect("short run_dir under /tmp")
 }
 
 /// Run the `ferraid` binary with `args`, returning `(exit_code, stdout, combined)`
 /// for cases asserting exact exit codes (`0`, `1`, `2`, `3`).
 fn cli_run(binary: &Path, args: &[&std::ffi::OsStr]) -> (Option<i32>, String, String) {
-    let out = Command::new(binary)
-        .args(args)
-        .env("RUST_LOG", "info")
-        .output()
-        .expect("run ferraid");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let combined = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    (out.status.code(), stdout, combined)
+    harness::cli_run(binary, args).expect("cli_run")
 }
 
 /// Parse a `CliJsonEnvelope` from stdout, asserting outer `status` and
@@ -108,7 +80,7 @@ const MARK_OFF: u64 = 8 * 1024 * 1024;
 const MARK_LEN: usize = 128 * 1024;
 
 fn marker(salt: u8) -> Vec<u8> {
-    (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0xA5).collect()
+    workload::marker(MARK_LEN, salt)
 }
 
 fn parse_seqno(text: &str) -> u64 {
@@ -1941,61 +1913,4 @@ fn parse_recovered_regions(line: &str) -> u64 {
             digits.parse().ok()
         })
         .unwrap_or(0)
-}
-
-/// Locate the built `ferraid` binary (`FERRAID_BIN`, workspace target dir), or
-/// build it into an isolated target dir.
-fn ferraid_binary() -> Result<PathBuf> {
-    if let Some(env_bin) = std::env::var_os("FERRAID_BIN")
-        && !env_bin.is_empty()
-    {
-        let p = PathBuf::from(env_bin);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-
-    let exe = std::env::current_exe().context("current_exe")?;
-    if let Some(target_bin) = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|d| d.join("ferraid"))
-        && target_bin.exists()
-    {
-        return Ok(target_bin);
-    }
-    if let Some(parent) = exe.parent() {
-        for anc in parent.ancestors() {
-            if anc.file_name().and_then(|n| n.to_str()) == Some("build")
-                && let Some(profile_bin) = anc.parent().map(|d| d.join("ferraid"))
-                && profile_bin.exists()
-            {
-                return Ok(profile_bin);
-            }
-        }
-    }
-
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::env::temp_dir().join("ferraid_test_ferraid_target");
-    log::info!(
-        "ferraid binary not prebuilt; building into {}",
-        out.display()
-    );
-    let status = Command::new(&cargo)
-        .args(["build", "-p", "ferraid-cli", "--bin", "ferraid"])
-        .env("CARGO_TARGET_DIR", &out)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .context("run cargo build -p ferraid-cli --bin ferraid")?;
-    anyhow::ensure!(
-        status.success(),
-        "cargo build -p ferraid-cli --bin ferraid failed"
-    );
-    let bin = out.join("debug").join("ferraid");
-    anyhow::ensure!(
-        bin.exists(),
-        "ferraid missing after build: {}",
-        bin.display()
-    );
-    Ok(bin)
 }

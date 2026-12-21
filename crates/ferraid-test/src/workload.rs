@@ -118,6 +118,43 @@ pub fn run_workload(mount_point: &Path, config: &WorkloadConfig) -> Result<Workl
     })
 }
 
+/// Deterministic non-zero byte pattern parameterized by `len`, `salt`, and `xor`.
+pub fn marker_xor(len: usize, salt: u8, xor: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8) ^ salt ^ xor).collect()
+}
+
+/// Deterministic non-zero marker byte pattern (XOR `0xA5`).
+pub fn marker(len: usize, salt: u8) -> Vec<u8> {
+    marker_xor(len, salt, 0xA5)
+}
+
+/// Modest XFS workload (`max_file_size = 128 KiB`).
+pub fn small_workload(seed: u64, num_files: usize, min_file_size: usize) -> WorkloadConfig {
+    WorkloadConfig {
+        seed,
+        num_files,
+        min_file_size,
+        max_file_size: 128 * 1024,
+    }
+}
+
+/// Format XFS on `dev`, mount it, run `wl`, and cleanly unmount (unmounts on panic too).
+pub fn exercise_vdev(dev: &Path, wl: &WorkloadConfig) -> Result<()> {
+    crate::fs::mkfs(dev, crate::fs::FsType::Xfs)?;
+    let mount_dir = tempfile::tempdir().context("mount point")?;
+    let guard = crate::fs::mount(dev, mount_dir.path())?;
+    let res = run_workload(guard.path(), wl)?;
+    log::info!(
+        "vdev {}: {} files, {} bytes written, {} verified",
+        dev.display(),
+        res.files_written,
+        res.bytes_written,
+        res.files_verified
+    );
+    guard.unmount()?;
+    Ok(())
+}
+
 /// Re-verify files previously written by [`run_workload`] with the same
 /// `config`, WITHOUT rewriting them: regenerate each file's expected content
 /// from the seed and compare byte-for-byte against what is on disk.

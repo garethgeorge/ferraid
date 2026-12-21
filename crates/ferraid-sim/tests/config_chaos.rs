@@ -29,7 +29,9 @@ use ferraid_core::meta::{
     MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_sim::testkit::{SimMirror, drive};
+use ferraid_sim::testkit::{
+    SimMirror, arm_write_trap, clear_write_trap, drive, make_guid_with_mul,
+};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -39,14 +41,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 const DISK_LEN: u64 = 2 * PAGE;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 16];
-    b[0] = tag;
-    b[1] = idx;
-    b[2..10].copy_from_slice(&salt.to_le_bytes());
-    for (k, byte) in b[10..].iter_mut().enumerate() {
-        *byte = tag.wrapping_mul(31).wrapping_add(idx).wrapping_add(k as u8);
-    }
-    Guid(b)
+    make_guid_with_mul(tag, idx, salt, 31)
 }
 
 fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::PayloadPartUuid {
@@ -194,16 +189,6 @@ fn apply_random_edit(meta: &mut ArrayMeta, rng: &mut ChaCha8Rng, edit_id: u64) {
         }
     }
     debug_assert_eq!(meta.validate(), Ok(()));
-}
-
-fn arm_write_trap(dev: &SimDev) {
-    dev.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-    dev.set_fault_all(OpKind::Flush, FaultAction::ErrIo { transient: false });
-}
-
-fn clear_write_trap(dev: &SimDev) {
-    dev.clear_fault_all(OpKind::Write);
-    dev.clear_fault_all(OpKind::Flush);
 }
 
 // ============================================================================

@@ -43,10 +43,9 @@ use ferraid_proto::rpc::{
     RpcResponse, StatusInfo, VdevStatus, WireRequest, WireResponse,
 };
 use ferraid_proto::status::{ArrayState, ArrayStatus, MemberStatus, MetadataStatus};
-use ferraid_sim::testkit::drive;
+use ferraid_sim::testkit::{drive, mutate_bytes};
 use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
-use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const CONFIG_BYTES: u64 = CONFIG_MIN_BYTES;
@@ -117,75 +116,6 @@ fn sample_rebuild_state() -> RebuildState {
 /// Stamp a valid XXH3-128 SealedPage trailer onto an arbitrary 4096-byte page buffer.
 fn stamp_sealed_trailer(page: &mut [u8]) {
     ferraid_sim::parser_fuzz::structured::stamp_sealed_trailer(page);
-}
-
-/// Mutate a byte buffer with deterministic structure-unaware perturbations
-/// (bit flips, byte overwrites, truncations, trailing garbage, invalid UTF-8).
-fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
-    let mut out = base.to_vec();
-    let ops = rng.random_range(1..=4usize);
-    for _ in 0..ops {
-        let mode: u8 = rng.random_range(0..7);
-        match mode {
-            // Single bit flip
-            0 if !out.is_empty() => {
-                let idx = rng.random_range(0..out.len());
-                let bit = rng.random_range(0..8u32);
-                out[idx] ^= 1u8 << bit;
-            }
-            // Random burst overwrite
-            1 if !out.is_empty() => {
-                let start = rng.random_range(0..out.len());
-                let max_len = (out.len() - start).min(64);
-                let len = rng.random_range(1..=max_len);
-                for b in &mut out[start..start + len] {
-                    *b = rng.random();
-                }
-            }
-            // Truncation
-            2 if !out.is_empty() => {
-                let new_len = rng.random_range(0..out.len());
-                out.truncate(new_len);
-            }
-            // Append trailing garbage (including NULs and invalid UTF-8)
-            3 => {
-                let extra = rng.random_range(1..=64usize);
-                for _ in 0..extra {
-                    out.push(rng.random());
-                }
-            }
-            // Inject invalid UTF-8 bytes
-            4 if !out.is_empty() => {
-                const BAD_UTF8: &[u8] = &[0xFF, 0xFE, 0xC0, 0xAF, 0xED, 0xA0, 0x80, 0x80, 0x00];
-                let idx = rng.random_range(0..out.len());
-                out[idx] = BAD_UTF8[rng.random_range(0..BAD_UTF8.len())];
-            }
-            // Splice extreme decimal integer string into JSON-like text
-            5 if out.len() > 4 => {
-                const EXTREMES: &[&[u8]] = &[
-                    b"18446744073709551615",
-                    b"18446744073709551616",
-                    b"9223372036854775808",
-                    b"18446744073709547520",
-                    b"-1",
-                    b"0",
-                    b"1e309",
-                ];
-                let pos = rng.random_range(0..out.len());
-                let tok = EXTREMES[rng.random_range(0..EXTREMES.len())];
-                out.splice(pos..pos, tok.iter().copied());
-            }
-            // Delete slice (or no-op if buffer is tiny)
-            _ => {
-                if out.len() > 2 {
-                    let a = rng.random_range(0..out.len());
-                    let b = rng.random_range(a..=out.len());
-                    out.drain(a..b);
-                }
-            }
-        }
-    }
-    out
 }
 
 async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {

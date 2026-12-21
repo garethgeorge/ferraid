@@ -44,7 +44,7 @@ use ferraid_test::array_rig::{
     ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, create_sized_file, data_backing_len,
     parity_backing_len,
 };
-use ferraid_test::fs::{self, FsType};
+use ferraid_test::fs;
 use ferraid_test::harness::{
     DmDevice, LoopDev, blockdev_getsz, dm_target_available, flush_bufs, read_dev, unique_name,
     wait_rebuild_done, write_marker,
@@ -659,34 +659,17 @@ const MARK_LEN: usize = GRAN as usize;
 
 /// A deterministic marker byte pattern (never all-zero).
 fn marker(salt: u8) -> Vec<u8> {
-    (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0xA5).collect()
+    workload::marker(MARK_LEN, salt)
 }
 
 /// A modest XFS workload — fast, well within a 400 MiB fs.
 fn small_workload(seed: u64) -> WorkloadConfig {
-    WorkloadConfig {
-        seed,
-        num_files: 20,
-        min_file_size: 1,
-        max_file_size: 128 * 1024,
-    }
+    workload::small_workload(seed, 20, 1)
 }
 
 /// Format XFS on `dev`, mount it, run the workload, then unmount.
 fn exercise_vdev(dev: &Path, wl: &WorkloadConfig) -> Result<()> {
-    fs::mkfs(dev, FsType::Xfs)?;
-    let mount_dir = tempfile::tempdir().context("mount point")?;
-    let guard = fs::mount(dev, mount_dir.path())?;
-    let res = workload::run_workload(guard.path(), wl)?;
-    log::info!(
-        "vdev {}: {} files, {} bytes written, {} verified",
-        dev.display(),
-        res.files_written,
-        res.bytes_written,
-        res.files_verified
-    );
-    guard.unmount()?;
-    Ok(())
+    workload::exercise_vdev(dev, wl)
 }
 
 /// The deterministic garbage pattern [`corrupt_backing`] writes (exposed so
@@ -716,13 +699,7 @@ fn corrupt_backing(path: &Path, off: u64, len: usize) -> Result<()> {
 
 /// The current health of member `disk`, if the status query succeeds.
 fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
-    handle
-        .status()
-        .ok()?
-        .members
-        .iter()
-        .find(|m| m.dref == disk)
-        .map(|m| m.health)
+    ferraid_test::harness::handle_member_health(handle, disk)
 }
 
 /// Outcome of a raw-write storm against one vdev.

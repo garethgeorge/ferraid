@@ -40,10 +40,6 @@ fn pcover(data_lens: &[u64]) -> u64 {
     testkit::pcover(data_lens, GRANULE)
 }
 
-fn parity_dev_len(pcover: u64) -> u64 {
-    testkit::parity_dev_len(pcover, REGION)
-}
-
 /// A fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
 async fn create_intent(dev: &SimDev, pc: u64, all_dirty: bool) -> IntentLog<SimDev> {
     testkit::create_intent(dev, REGION, pc, UUID, all_dirty)
@@ -367,7 +363,10 @@ fn failed_parity_skipped_and_replaced() {
     // settle: full redundancy again, both parities audit green.
     let rig = {
         let pc = pcover(&lens);
-        let spare = SimDev::new(parity_dev_len(pc), substream(master, "spare"));
+        let spare = SimDev::new(
+            testkit::parity_dev_len(pc, REGION),
+            substream(master, "spare"),
+        );
         let spare_intent = SimDev::new(
             intent_dev_len(pc, REGION),
             substream(master, "spare-intent"),
@@ -503,7 +502,10 @@ fn crash_mid_rebuild_all_dirty_recovers() {
     rig.parity[0].kill();
     rig.core.fail_disk(DiskRef::Parity(0));
     let pc = pcover(&lens);
-    let spare = SimDev::new(parity_dev_len(pc), substream(master, "spare"));
+    let spare = SimDev::new(
+        testkit::parity_dev_len(pc, REGION),
+        substream(master, "spare"),
+    );
     let spare_intent = SimDev::new(
         intent_dev_len(pc, REGION),
         substream(master, "spare-intent"),
@@ -953,7 +955,10 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
         rig.parity[0].kill();
         rig.core.fail_disk(DiskRef::Parity(0));
         let pc = pcover(&lens);
-        let spare = SimDev::new(parity_dev_len(pc), substream(master, &format!("sp-{tag}")));
+        let spare = SimDev::new(
+            testkit::parity_dev_len(pc, REGION),
+            substream(master, &format!("sp-{tag}")),
+        );
         let spare_intent = SimDev::new(
             intent_dev_len(pc, REGION),
             substream(master, &format!("sp-int-{tag}")),

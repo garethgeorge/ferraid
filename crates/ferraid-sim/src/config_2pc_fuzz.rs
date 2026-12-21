@@ -15,16 +15,15 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid,
-    MAX_LINEAGE_ENTRIES, MemberMeta, MemberRoleSpec, MemberState, MetaPartUuid, PayloadPartUuid,
-    PoolGuid, PoolName,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MAX_LINEAGE_ENTRIES,
+    MemberMeta, MemberRoleSpec, MemberState, MetaPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::fuzz::{Failure, FuzzProfile};
-use crate::testkit::drive;
+use crate::testkit::{drive, make_meta_uuid, make_payload_uuid, make_pool_guid};
 use crate::{FaultAction, OpKind, SimDev, SimDevSnapshot, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -50,29 +49,6 @@ crate::define_fuzz_summary! {
         pub power_cuts: u64 => "power_cuts",
         pub os_rollbacks: u64 => "os_rollbacks",
     }
-}
-
-fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
-    let mut b = [0u8; 16];
-    b[0] = tag;
-    b[1] = idx;
-    b[2..10].copy_from_slice(&salt.to_le_bytes());
-    for (k, byte) in b[10..].iter_mut().enumerate() {
-        *byte = tag.wrapping_mul(37).wrapping_add(idx).wrapping_add(k as u8);
-    }
-    Guid(b)
-}
-
-fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> PayloadPartUuid {
-    PayloadPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero payload part uuid")
-}
-
-fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> MetaPartUuid {
-    MetaPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero meta part uuid")
-}
-
-fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
-    PoolGuid::try_new(make_guid(tag, idx, salt)).expect("non-zero pool guid")
 }
 
 fn make_doc(

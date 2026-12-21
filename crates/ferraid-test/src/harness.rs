@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -15,8 +16,338 @@ use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_datapath::disk::pool_lock;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
-use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
+use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::{EventKind, StopPhaseKind};
+use sha2::{Digest, Sha256};
+
+// ---------------------------------------------------------------------------
+// Binary discovery, short run dirs & CLI wrappers
+// ---------------------------------------------------------------------------
+
+/// Maximum Unix domain socket path length enforced for conformance fixtures,
+/// strictly below Linux's 108-byte `sockaddr_un.sun_path` limit (107 + NUL).
+pub const MAX_SAFE_SOCK_PATH_LEN: usize = 99;
+
+pub fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+pub fn workspace_target_profile_dir_from(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if matches!(
+        parent.file_name().and_then(|n| n.to_str()),
+        Some("deps" | "out")
+    ) {
+        parent.parent().map(Path::to_path_buf)
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
+/// Candidate directories where workspace binaries (`ferraid`) may live relative
+/// to a test executable `exe` (handles classic `target/<profile>/deps/<exe>`
+/// and Cargo 1.100.1+ `target/<profile>/build/<pkg>/<hash>/out/<exe>`).
+pub fn workspace_binary_search_dirs(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(primary) = workspace_target_profile_dir_from(exe) {
+        dirs.push(primary);
+    }
+    if let Some(parent) = exe.parent() {
+        for anc in parent.ancestors() {
+            if anc.file_name().and_then(|n| n.to_str()) == Some("build") {
+                if let Some(profile_dir) = anc.parent().map(Path::to_path_buf)
+                    && !dirs.contains(&profile_dir)
+                {
+                    dirs.push(profile_dir);
+                }
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+pub fn find_workspace_binary_with(
+    env_override: Option<&std::ffi::OsStr>,
+    exe: Option<&Path>,
+    pkg: &str,
+    bin: &str,
+    env_var: &str,
+) -> Result<PathBuf> {
+    if let Some(p) = env_override
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        ensure!(
+            is_executable_file(&path),
+            "{env_var} points to missing or non-executable binary {}",
+            path.display()
+        );
+        return Ok(path);
+    }
+
+    let search_dirs: Vec<PathBuf> = exe.map(workspace_binary_search_dirs).unwrap_or_default();
+
+    for dir in &search_dirs {
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    if let Some(profile_dir) = search_dirs.last() {
+        let is_release = profile_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "release");
+        let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        build.args(["build", "-p", pkg, "--bin", bin]);
+        if is_release {
+            build.arg("--release");
+        }
+        let status = build
+            .status()
+            .with_context(|| format!("failed to build {pkg}/{bin} via cargo"))?;
+        ensure!(status.success(), "cargo build -p {pkg} --bin {bin} failed");
+        for dir in &search_dirs {
+            let candidate = dir.join(bin);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    bail!(
+        "could not locate '{bin}' binary (set {env_var} or build with `cargo build -p {pkg} --bin {bin}`)"
+    )
+}
+
+pub fn find_workspace_binary(env_var: &str, pkg: &str, bin: &str) -> Result<PathBuf> {
+    let env_override = std::env::var_os(env_var);
+    let exe = std::env::current_exe().ok();
+    find_workspace_binary_with(env_override.as_deref(), exe.as_deref(), pkg, bin, env_var)
+}
+
+/// Locate (or build on demand) the workspace `ferraid` binary.
+pub fn ferraid_binary() -> Result<PathBuf> {
+    find_workspace_binary("FERRAID_BIN", "ferraid-cli", "ferraid")
+}
+
+/// Create a short `/tmp/fr-XXXXXX` runtime directory (`0o755`) so
+/// `<run_dir>/pools/<32-hex>/admin.sock` stays strictly below Linux's 108-byte
+/// `SUN_LEN` limit and is removed automatically on `Drop`.
+pub fn create_short_run_dir() -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("fr-")
+        .tempdir_in("/tmp")
+        .context("create short run_dir under /tmp")?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
+    let worst_case_sock = dir
+        .path()
+        .join("pools")
+        .join("0".repeat(32))
+        .join("admin.sock");
+    ensure!(
+        worst_case_sock.as_os_str().len() <= MAX_SAFE_SOCK_PATH_LEN,
+        "short run_dir socket path {} ({} bytes) exceeds safe SUN_LEN bound ({MAX_SAFE_SOCK_PATH_LEN})",
+        worst_case_sock.display(),
+        worst_case_sock.as_os_str().len(),
+    );
+    Ok(dir)
+}
+
+pub fn os(s: &str) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(s)
+}
+
+/// Run the `ferraid` binary with `args`, returning `(exit_code, stdout, combined)`.
+pub fn cli_run(binary: &Path, args: &[&std::ffi::OsStr]) -> Result<(Option<i32>, String, String)> {
+    let out = Command::new(binary)
+        .args(args)
+        .env("RUST_LOG", "info")
+        .output()
+        .with_context(|| format!("run ferraid {args:?}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let combined = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.code(), stdout, combined))
+}
+
+/// Run the `ferraid` binary with `args`, returning combined stdout+stderr;
+/// fails with full output on non-zero exit.
+pub fn cli_ok(binary: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
+    let (code, _, combined) = cli_run(binary, args)?;
+    ensure!(
+        code == Some(0),
+        "ferraid {args:?} failed (code {code:?}):\n{combined}"
+    );
+    Ok(combined)
+}
+
+/// Run the `ferraid` CLI (offline verbs) scoped to `var_dir` (`--host-config-dir <var_dir>/pools`
+/// + `FERRAID_VAR_DIR=<var_dir>`), returning combined stdout+stderr.
+pub fn cli_with_var_dir(
+    binary: &Path,
+    var_dir: &Path,
+    args: &[&std::ffi::OsStr],
+) -> Result<String> {
+    let host_config_dir = var_dir.join("pools");
+    let out = Command::new(binary)
+        .arg("--host-config-dir")
+        .arg(&host_config_dir)
+        .args(args)
+        .env("FERRAID_VAR_DIR", var_dir)
+        .env("RUST_LOG", "info")
+        .output()
+        .with_context(|| format!("run ferraid {args:?}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(
+        out.status.success(),
+        "ferraid {args:?} failed ({}):\n{text}",
+        out.status
+    );
+    Ok(text)
+}
+
+/// Run an arbitrary command, requiring success; returns its trimmed stdout.
+pub fn run_cmd_stdout(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to execute {cmd:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Execute an online admin action (`PreviewPlan -> Execute`), accepting `Ok` or `Accepted`.
+pub fn admin_plan_exec(sock: &Path, action: PlanAction) -> Result<()> {
+    match ipc::plan_and_execute(sock, action.clone(), ConfirmFlags::default())
+        .with_context(|| format!("{action:?} plan+exec"))?
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
+        RpcResponse::Error { message, .. } => bail!("{action:?} rejected: {message}"),
+        RpcResponse::Conflict(reason) => bail!("{action:?} conflict: {reason:?}"),
+        other => bail!("unexpected reply to {action:?}: {other:?}"),
+    }
+}
+
+/// Kick a scrub and assert it repairs zero parity granules (retries while recovering).
+pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match ipc::request(sock, &RpcRequest::Scrub { verify_only: false }).context("scrub rpc")? {
+            RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
+            RpcResponse::Error { message, .. } if message.contains("recover") => {
+                ensure!(Instant::now() < deadline, "scrub never accepted: {message}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            other => bail!("scrub kick-off must reply Accepted/Ok, got {other:?}"),
+        }
+    }
+    wait_status(sock, "scrub completion", Duration::from_secs(300), |i| {
+        i.status.op(OpKind::Scrub).is_none()
+    })?;
+    let info = wait_status(sock, "scrub summary", Duration::from_secs(15), |i| {
+        i.status.last_job(OpKind::Scrub).is_some()
+    })?;
+    let last = info.status.last_job(OpKind::Scrub).unwrap();
+    let report = last.scrub_report().unwrap();
+    log::info!(
+        "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
+        report.progress.total,
+        report.clean,
+        report.repaired_parity,
+        last.duration_ms
+    );
+    ensure!(
+        report.repaired_parity == 0,
+        "write hole: scrub ({why}) repaired {} parity granules — {last:?}",
+        report.repaired_parity
+    );
+    Ok(())
+}
+
+/// Health of member named `label` in a [`StatusInfo`] snapshot.
+pub fn status_member_health(info: &StatusInfo, label: &str) -> Option<DiskHealth> {
+    info.status
+        .members
+        .iter()
+        .find(|m| m.label() == label)
+        .map(|m| m.health)
+}
+
+/// Health of member `disk` queried from a live [`ArrayHandle`].
+pub fn handle_member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
+    handle
+        .status()
+        .ok()?
+        .members
+        .iter()
+        .find(|m| m.dref == disk)
+        .map(|m| m.health)
+}
+
+/// Streamed SHA-256 digest of a regular file or backing device.
+pub fn file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let mut f = File::open(path).with_context(|| format!("open {} for sha256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("read {} for sha256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Create a fresh zeroed spare file sized identically to `existing`, placed
+/// alongside `existing` under `name`.
+pub fn make_spare_like(existing: &Path, name: &str) -> Result<PathBuf> {
+    let len = std::fs::metadata(existing)
+        .with_context(|| format!("stat {}", existing.display()))?
+        .len();
+    let p = existing
+        .parent()
+        .context("backing file has no parent dir")?
+        .join(name);
+    crate::array_rig::create_sized_file(&p, len)?;
+    Ok(p)
+}
+
+/// Poll for kernel partition node `<loop_path>p<part_num>` to appear (optionally
+/// calling `udevadm settle` first).
+pub fn wait_part_node(loop_path: &Path, part_num: u32, settle: bool) -> Result<PathBuf> {
+    let part = PathBuf::from(format!("{}p{part_num}", loop_path.display()));
+    if settle {
+        let _ = Command::new("udevadm").arg("settle").status();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !part.exists() {
+        if Instant::now() >= deadline {
+            bail!(
+                "partition node {} did not appear for {}",
+                part.display(),
+                loop_path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(part)
+}
 
 /// Best-effort cleanup of any quiesced ublk devices recorded in `run_dir` after
 /// a simulated crash or killed daemon child.
@@ -178,19 +509,7 @@ impl LoopDev {
 
     /// Wait for kernel partition node `<loop>p<n>` to appear after `--partscan`.
     pub fn wait_part(&self, part_num: u32) -> Result<PathBuf> {
-        let p = PathBuf::from(format!("{}p{part_num}", self.path.display()));
-        let _ = Command::new("udevadm").arg("settle").status();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !p.exists() {
-            if Instant::now() >= deadline {
-                bail!(
-                    "partition node {} did not appear after losetup --partscan",
-                    p.display()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(p)
+        wait_part_node(&self.path, part_num, true)
     }
 }
 
@@ -216,17 +535,6 @@ impl Drop for LoopDev {
 // Device-mapper helpers
 // ---------------------------------------------------------------------------
 
-/// Run a command, requiring success; returns its trimmed stdout.
-fn run_stdout(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("spawn {cmd:?}"))?;
-    ensure!(
-        out.status.success(),
-        "{cmd:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// A process-unique device-mapper name.
 pub fn unique_name(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
@@ -250,7 +558,7 @@ pub fn dm_target_available(name: &str) -> bool {
 
 /// The 512-byte sector count of a block device (`blockdev --getsz`).
 pub fn blockdev_getsz(dev: &Path) -> Result<u64> {
-    let s = run_stdout(Command::new("blockdev").arg("--getsz").arg(dev))?;
+    let s = run_cmd_stdout(Command::new("blockdev").arg("--getsz").arg(dev))?;
     s.parse::<u64>()
         .with_context(|| format!("parse sector count {s:?}"))
 }
