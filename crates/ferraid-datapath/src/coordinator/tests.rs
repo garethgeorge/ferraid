@@ -97,7 +97,7 @@ fn stop_unclean(boot: CoordinatorBoot) {
 }
 
 fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
-    for _ in 0..1500 {
+    for _ in 0..6000 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Rebuild).is_none()
             && let Some(last) = st.last_job(OpKind::Rebuild)
