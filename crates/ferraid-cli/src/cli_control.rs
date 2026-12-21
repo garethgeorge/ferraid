@@ -68,7 +68,7 @@ fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> 
             Err(e) => {
                 if Instant::now() >= deadline {
                     bail!(
-                        "operation outcome unknown: the daemon stopped answering ({e:#}); \
+                        "operation outcome unknown: the daemon stopped answering ({e}); \
                          the operation may still be running -- re-check with `ferraid status`"
                     );
                 }
@@ -357,27 +357,6 @@ pub fn cmd_pool_list(
     render_pool_list(&pools, json, style)
 }
 
-fn is_socket_closed_err(err: &anyhow::Error, allow_connect_closed: bool) -> bool {
-    let msg = format!("{err:#}");
-    if msg.contains("closed the connection") {
-        return true;
-    }
-    err.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
-            matches!(
-                ioe.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-            ) || (allow_connect_closed
-                && matches!(
-                    ioe.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                ))
-        })
-    })
-}
-
 /// Plain-TTY / piped fallback for `ferraid status --watch --plain` and
 /// `ferraid top --plain`.
 fn run_watch_plain_with_io<W: Write>(
@@ -418,8 +397,8 @@ fn run_watch_plain_with_polls<W: Write>(
             }
             Ok(RpcResponse::Error { message, .. }) => bail!("{message}"),
             Ok(other) => bail!("unexpected response: {other:?}"),
-            Err(e) if is_socket_closed_err(&e, polls > 0) => break,
-            Err(e) => return Err(e),
+            Err(e) if e.is_closed(polls > 0) => break,
+            Err(e) => return Err(e.into()),
         };
         polls += 1;
 
@@ -727,8 +706,8 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
         }
         let reply = match client.events(cursor, None, Some(15_000)) {
             Ok(r) => r,
-            Err(e) if is_socket_closed_err(&e, polls > 0) => break,
-            Err(e) => return Err(e),
+            Err(e) if e.is_closed(polls > 0) => break,
+            Err(e) => return Err(e.into()),
         };
         polls += 1;
 

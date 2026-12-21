@@ -905,23 +905,10 @@ fn rpc_stop_clean(sock: &Path) -> Result<(), String> {
                 let max_seq = reply.events.last().map_or(0, |e| e.seq);
                 cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
             }
-            Err(e)
-                if e.chain().any(|c| {
-                    c.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
-                        matches!(
-                            ioe.kind(),
-                            std::io::ErrorKind::ConnectionRefused
-                                | std::io::ErrorKind::NotFound
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                        )
-                    })
-                }) =>
-            {
+            Err(e) if e.is_disconnected() => {
                 return Ok(());
             }
-            Err(e) => return Err(format!("events poll during stop failed: {e:#}")),
+            Err(e) => return Err(format!("events poll during stop failed: {e}")),
         }
     }
 }

@@ -246,17 +246,11 @@ fn execute_tui_action(state: &mut AppState, action: TuiAction) {
         Ok(other) => {
             state.footer_notice = Some(format!("{label}: unexpected reply {other:?}"));
         }
-        Err(e)
-            if e.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::PermissionDenied)
-            }) =>
-        {
+        Err(e) if e.is_permission_denied() => {
             state.mark_pool_read_only(pool_idx);
         }
         Err(e) => {
-            state.footer_notice = Some(format!("{label} failed: {e:#}"));
+            state.footer_notice = Some(format!("{label} failed: {e}"));
         }
     }
 }

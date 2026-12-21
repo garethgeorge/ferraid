@@ -44,6 +44,11 @@ use ferraid_proto::rpc::{
 use ferraid_proto::status::{EventKind, Severity};
 use ferraid_proto::telemetry::DiskOsSnapshot;
 
+use crate::control::errors;
+pub use crate::control::errors::{
+    ClassifiedError, ExitClass, StructuredError, classify_error, classify_error_code,
+    classify_error_exit, exit_class_for_rpc_code,
+};
 use crate::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
 use crate::control::systemd::{
     NOTIFY_SOCKET_ENV, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
@@ -137,35 +142,6 @@ impl fmt::Display for CliExitError {
 }
 
 impl std::error::Error for CliExitError {}
-
-/// Classify any [`anyhow::Error`] into `(exit_code, already_printed)` (`3` for
-/// `PoolLockedError`, flock contention, mounted vdevs, stale plans, and
-/// unimported foreign pools).
-pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
-    if let Some(exit) = err.downcast_ref::<CliExitError>() {
-        return (exit.code, exit.already_printed);
-    }
-    if err.downcast_ref::<PoolLockedError>().is_some() {
-        return (EXIT_CONFLICT, false);
-    }
-    let full = format!("{err:#}");
-    let lower = full.to_ascii_lowercase();
-    if lower.contains("flock contention")
-        || lower.contains("already locked")
-        || lower.contains("locked by another running ferraid")
-        || lower.contains("o_excl ebusy")
-        || lower.contains("exclusively held by the kernel")
-        || lower.contains("already being served by a running daemon")
-        || lower.contains("is currently running")
-        || lower.contains("foreign pool")
-        || lower.contains("foreign (not imported)")
-        || lower.contains("is foreign (")
-        || lower.contains("stale plan")
-    {
-        return (EXIT_CONFLICT, false);
-    }
-    (EXIT_ERR, false)
-}
 
 // ---- Signal handling -------------------------------------------------------
 
@@ -812,7 +788,7 @@ impl IpcHandler for PoolIpcHandler {
                     Ok(Ok(op)) => HandlerAction::Reply(RpcResponse::Accepted { job: Some(op) }),
                     Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                     Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                        code: RpcErrorCode::Internal,
+                        code: errors::classify_error_code(&e),
                         message: format!("{e:#}"),
                     }),
                 }
@@ -821,7 +797,7 @@ impl IpcHandler for PoolIpcHandler {
                 Ok(Ok(())) => HandlerAction::Reply(RpcResponse::Ok),
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::Internal,
+                    code: errors::classify_error_code(&e),
                     message: format!("{e:#}"),
                 }),
             },
@@ -829,7 +805,7 @@ impl IpcHandler for PoolIpcHandler {
                 Ok(Ok(plan)) => HandlerAction::Reply(RpcResponse::Plan(plan)),
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::Internal,
+                    code: errors::classify_error_code(&e),
                     message: format!("{e:#}"),
                 }),
             },
@@ -848,7 +824,7 @@ impl IpcHandler for PoolIpcHandler {
                 }
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
-                    code: RpcErrorCode::Internal,
+                    code: errors::classify_error_code(&e),
                     message: format!("{e:#}"),
                 }),
             },
@@ -1281,16 +1257,11 @@ impl PoolService {
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
         let boot = coordinator::spawn_with_options(devices, start_opts).map_err(|e| {
-            let msg = format!("{e:#}");
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("locked by another running ferraid")
-                || lower.contains("flock contention")
-                || lower.contains("o_excl ebusy")
-                || lower.contains("exclusively held by the kernel")
-            {
+            let classified = errors::classify_error(&e);
+            if classified.exit_class == ExitClass::Conflict {
                 anyhow::Error::new(CliExitError::conflict(
-                    msg,
-                    Some(ConflictReason::PoolLocked { holder_pid: None }),
+                    format!("{e:#}"),
+                    classified.error.conflict,
                 ))
             } else {
                 e
@@ -1733,21 +1704,6 @@ pub enum DownOutcome {
     RpcError { code: RpcErrorCode, message: String },
 }
 
-fn is_peer_closed_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
-            matches!(
-                ioe.kind(),
-                std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-            )
-        })
-    })
-}
-
 /// Mount-aware phased stop of a running pool, plus `--force` cleanup of
 /// orphaned quiesced `ublk.json` devices after a crash loop when no worker is
 /// running.
@@ -1830,12 +1786,12 @@ where
         let step_ms = (deadline - now).as_millis().clamp(1, 250) as u64;
         let reply = match client.events(cursor, None, Some(step_ms)) {
             Ok(r) => r,
-            Err(e) if is_peer_closed_error(&e) => {
+            Err(e) if e.is_disconnected() => {
                 return Ok(DownOutcome::Stopped {
                     pool_name: target.pool_name,
                 });
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         cursor = Some(reply.latest_seq);
         for ev in reply.events {
@@ -2029,6 +1985,9 @@ mod tests {
 
     #[test]
     fn classify_exit_codes_for_locks_foreign_and_conflicts() {
+        use ferraid_datapath::disk::assemble::AssembleError;
+        use ferraid_datapath::disk::device::BackingOpenError;
+
         let locked_err: anyhow::Error = PoolLockedError {
             path: PathBuf::from("/tmp/pool.lock"),
             holder_pid: Some(42),
@@ -2048,20 +2007,28 @@ mod tests {
         let plain_err = anyhow::anyhow!("pool 'missing' not found");
         assert_eq!(classify_error_exit(&plain_err), (EXIT_ERR, false));
 
-        let o_excl_err = anyhow::anyhow!("device /dev/loop0 busy (O_EXCL EBUSY)");
-        assert_eq!(classify_error_exit(&o_excl_err), (EXIT_CONFLICT, false));
+        let flock_err: anyhow::Error = BackingOpenError::FlockContention {
+            path: PathBuf::from("/dev/loop0"),
+        }
+        .into();
+        assert_eq!(classify_error_exit(&flock_err), (EXIT_CONFLICT, false));
 
-        let kernel_held_err = anyhow::anyhow!(
-            "device /dev/sda is exclusively held by the kernel (O_EXCL EBUSY): mounted or in use"
-        );
+        let kernel_held_err: anyhow::Error =
+            AssembleError::LockContention(BackingOpenError::KernelExclusiveBusy {
+                path: PathBuf::from("/dev/sda"),
+            })
+            .into();
         assert_eq!(
             classify_error_exit(&kernel_held_err),
             (EXIT_CONFLICT, false)
         );
 
-        let assemble_foreign_err = anyhow::anyhow!(
-            "pool 'nomad' (11111111-1111-1111-1111-111111111111) is FOREIGN (no config.img in [/var/lib/ferraid/pools]); run `ferraid pool import nomad` to import it before starting"
-        );
+        let assemble_foreign_err: anyhow::Error = AssembleError::ForeignPool {
+            pool_name: "nomad".into(),
+            pool_guid: Guid([0x11; 16]),
+            detail: "pool 'nomad' is foreign".into(),
+        }
+        .into();
         assert_eq!(
             classify_error_exit(&assemble_foreign_err),
             (EXIT_CONFLICT, false)

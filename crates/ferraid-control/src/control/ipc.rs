@@ -29,22 +29,24 @@
 //!   [`MAX_LONG_POLL_WAIT`] (`30 s`).
 
 use std::cell::Cell;
+use std::fmt;
 use std::future::Future;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use ferraid_core::array::OpKind;
 use ferraid_datapath::coordinator::PeekHandle;
 use ferraid_proto::rpc::{
-    ArrayEvent, ConfirmFlags, PROTOCOL_VERSION, PlanAction, RpcErrorCode, RpcRequest, RpcResponse,
-    WireHeader, WireRequest, WireResponse,
+    ActionPlan, ArrayEvent, ConfirmFlags, ConflictReason, JobAction, PROTOCOL_VERSION, PlanAction,
+    RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, WireHeader, WireRequest, WireResponse,
 };
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -273,19 +275,156 @@ pub fn serve_fn(
     serve(admin_sock, None, FnHandler(f))
 }
 
+/// Typed error returned when preparing or binding an IPC Unix domain socket
+/// fails because the path is occupied by a non-socket or a live daemon.
+#[derive(Debug, thiserror::Error)]
+pub enum IpcBindError {
+    /// Target path exists and is not a Unix domain socket (regular file,
+    /// directory, symlink, FIFO, device node). Refuses to unlink or overwrite.
+    #[error(
+        "control socket path {} already exists and is not a Unix domain socket ({file_type}); \
+         refusing to unlink or overwrite it",
+        path.display()
+    )]
+    NotASocket {
+        path: PathBuf,
+        file_type: &'static str,
+    },
+
+    /// Target socket is actively served by another running daemon.
+    #[error(
+        "control socket {} is already served by a live daemon; refusing to \
+         bind over it (stop that daemon first)",
+        path.display()
+    )]
+    AlreadyServed { path: PathBuf },
+}
+
+/// Typed client error returned by [`IpcClient`] and the IPC convenience helpers.
+#[derive(Debug, thiserror::Error)]
+pub enum RpcClientError {
+    /// Server returned a structured [`RpcResponse::Error`].
+    #[error("RPC error ({code}): {message}")]
+    Rpc { code: RpcErrorCode, message: String },
+
+    /// Server returned a structured [`RpcResponse::Conflict`].
+    #[error("conflict: {0}")]
+    Conflict(ConflictReason),
+
+    /// Response line exceeded [`MAX_FRAME_BYTES`] (capped without unbounded buffering).
+    #[error("IPC response frame exceeds {limit} byte limit")]
+    FrameTooLarge { limit: usize },
+
+    /// Daemon closed the socket cleanly or abruptly before sending a full response.
+    #[error("daemon closed the connection without responding")]
+    Disconnected,
+
+    /// Kernel refused socket access (`EACCES` / `EPERM`).
+    #[error("permission denied connecting to control socket {}", path.display())]
+    PermissionDenied {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Control socket is absent or not listening (`ENOENT` / `ECONNREFUSED`).
+    #[error("daemon is not running (control socket {}: {source})", path.display())]
+    NotRunning {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Socket read or write timed out (`ETIMEDOUT` / `EAGAIN` / `EWOULDBLOCK`).
+    #[error("timed out waiting for daemon IPC response")]
+    Timeout,
+
+    /// Wire framing, UTF-8, JSON, protocol version, or unexpected reply variant error.
+    #[error("IPC protocol error: {0}")]
+    Protocol(String),
+
+    /// Other underlying Unix socket I/O error.
+    #[error("IPC I/O error: {0}")]
+    Io(#[source] io::Error),
+}
+
+impl RpcClientError {
+    /// True if the daemon closed the connection or is no longer listening.
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::NotRunning { .. })
+    }
+
+    /// True if the connection closed mid-stream, or (when `allow_not_running`
+    /// is set after at least one prior poll succeeded) the daemon socket is
+    /// gone or refusing new connections.
+    pub fn is_closed(&self, allow_not_running: bool) -> bool {
+        matches!(self, Self::Disconnected)
+            || (allow_not_running && matches!(self, Self::NotRunning { .. }))
+    }
+
+    /// True if access was denied either by kernel socket permissions or by the
+    /// server's read-only observer allowlist.
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::PermissionDenied { .. }
+                | Self::Rpc {
+                    code: RpcErrorCode::PermissionDenied,
+                    ..
+                }
+        )
+    }
+}
+
+fn describe_file_type(ft: std::fs::FileType) -> &'static str {
+    if ft.is_file() {
+        "regular file"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_fifo() {
+        "FIFO"
+    } else if ft.is_block_device() {
+        "block device"
+    } else if ft.is_char_device() {
+        "character device"
+    } else {
+        "non-socket"
+    }
+}
+
 fn prepare_socket_path(path: &Path) -> Result<()> {
-    // Reclaim a stale socket left by a previous crash — NEVER steal a live one.
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_socket()
-    {
-        if socket_is_live(path) {
-            bail!(
-                "control socket {} is already served by a live daemon; refusing to \
-                 bind over it (stop that daemon first)",
-                path.display()
-            );
+    // Reclaim a stale socket left by a previous crash — NEVER steal a live one
+    // and NEVER silently fall through on a non-socket path.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if !ft.is_socket() {
+                return Err(IpcBindError::NotASocket {
+                    path: path.to_path_buf(),
+                    file_type: describe_file_type(ft),
+                }
+                .into());
+            }
+            if socket_is_live(path) {
+                return Err(IpcBindError::AlreadyServed {
+                    path: path.to_path_buf(),
+                }
+                .into());
+            }
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e)
+                    .with_context(|| format!("remove stale control socket {}", path.display()));
+            }
         }
-        let _ = std::fs::remove_file(path);
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspect control socket path {}", path.display()));
+        }
     }
 
     if let Some(parent) = path.parent()
@@ -334,6 +473,58 @@ enum LineRead {
     Line(String),
     Eof,
     TooLong,
+    InvalidUtf8,
+}
+
+/// Bounded incremental NDJSON line accumulator shared by async server
+/// (`read_line_capped_async`) and sync client (`read_line_capped_sync`).
+struct CappedLineAcc {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl CappedLineAcc {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(256.min(max_bytes)),
+            max_bytes,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Option<LineRead> {
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if self.buf.len() + pos > self.max_bytes {
+                return Some(LineRead::TooLong);
+            }
+            self.buf.extend_from_slice(&chunk[..pos]);
+            if self.buf.ends_with(b"\r") {
+                self.buf.pop();
+            }
+            return Some(Self::finish_utf8(std::mem::take(&mut self.buf)));
+        }
+        if self.buf.len() + chunk.len() > self.max_bytes {
+            return Some(LineRead::TooLong);
+        }
+        self.buf.extend_from_slice(chunk);
+        None
+    }
+
+    fn finish_eof(mut self) -> LineRead {
+        if self.buf.is_empty() {
+            return LineRead::Eof;
+        }
+        if self.buf.ends_with(b"\r") {
+            self.buf.pop();
+        }
+        Self::finish_utf8(std::mem::take(&mut self.buf))
+    }
+
+    fn finish_utf8(bytes: Vec<u8>) -> LineRead {
+        match String::from_utf8(bytes) {
+            Ok(s) => LineRead::Line(s),
+            Err(_) => LineRead::InvalidUtf8,
+        }
+    }
 }
 
 struct ActiveConnGuard {
@@ -487,34 +678,49 @@ async fn handle_connection(
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
     // 1. Read one NDJSON request line capped strictly at 1 MiB.
-    let raw_line =
-        match with_timeout(IO_TIMEOUT, read_line_capped(&mut stream, MAX_FRAME_BYTES)).await {
-            None => {
-                let resp = WireResponse::new(
-                    None,
-                    RpcResponse::Error {
-                        code: RpcErrorCode::InvalidRequest,
-                        message: "timed out reading request".into(),
-                    },
-                );
-                let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
-                return Ok(());
-            }
-            Some(Ok(LineRead::Eof)) => return Ok(()),
-            Some(Ok(LineRead::TooLong)) => {
-                let resp = WireResponse::new(
-                    None,
-                    RpcResponse::Error {
-                        code: RpcErrorCode::InvalidRequest,
-                        message: format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
-                    },
-                );
-                let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
-                return Ok(());
-            }
-            Some(Ok(LineRead::Line(line))) => line,
-            Some(Err(e)) => return Err(e).context("read ipc request"),
-        };
+    let raw_line = match with_timeout(
+        IO_TIMEOUT,
+        read_line_capped_async(&mut stream, MAX_FRAME_BYTES),
+    )
+    .await
+    {
+        None => {
+            let resp = WireResponse::new(
+                None,
+                RpcResponse::Error {
+                    code: RpcErrorCode::InvalidRequest,
+                    message: "timed out reading request".into(),
+                },
+            );
+            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+            return Ok(());
+        }
+        Some(Ok(LineRead::Eof)) => return Ok(()),
+        Some(Ok(LineRead::TooLong)) => {
+            let resp = WireResponse::new(
+                None,
+                RpcResponse::Error {
+                    code: RpcErrorCode::InvalidRequest,
+                    message: format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
+                },
+            );
+            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+            return Ok(());
+        }
+        Some(Ok(LineRead::InvalidUtf8)) => {
+            let resp = WireResponse::new(
+                None,
+                RpcResponse::Error {
+                    code: RpcErrorCode::InvalidRequest,
+                    message: "request frame is not valid UTF-8".into(),
+                },
+            );
+            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+            return Ok(());
+        }
+        Some(Ok(LineRead::Line(line))) => line,
+        Some(Err(e)) => return Err(e).context("read ipc request"),
+    };
 
     // 2. Validate `protocol_version == PROTOCOL_VERSION` BEFORE decoding
     //    `RpcRequest` payload variants.
@@ -643,38 +849,38 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn read_line_capped(
+async fn read_line_capped_async(
     stream: &mut smol::Async<UnixStream>,
     max_bytes: usize,
 ) -> io::Result<LineRead> {
-    let mut out = Vec::with_capacity(256);
+    let mut acc = CappedLineAcc::new(max_bytes);
     let mut chunk = [0u8; 4096];
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            if out.is_empty() {
-                return Ok(LineRead::Eof);
-            }
-            let s = String::from_utf8(out)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(LineRead::Line(s));
+            return Ok(acc.finish_eof());
         }
-        if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-            if out.len() + pos > max_bytes {
-                return Ok(LineRead::TooLong);
-            }
-            out.extend_from_slice(&chunk[..pos]);
-            if out.ends_with(b"\r") {
-                out.pop();
-            }
-            let s = String::from_utf8(out)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(LineRead::Line(s));
+        if let Some(done) = acc.push_chunk(&chunk[..n]) {
+            return Ok(done);
         }
-        if out.len() + n > max_bytes {
-            return Ok(LineRead::TooLong);
+    }
+}
+
+fn read_line_capped_sync(stream: &mut impl Read, max_bytes: usize) -> io::Result<LineRead> {
+    let mut acc = CappedLineAcc::new(max_bytes);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Ok(acc.finish_eof());
         }
-        out.extend_from_slice(&chunk[..n]);
+        if let Some(done) = acc.push_chunk(&chunk[..n]) {
+            return Ok(done);
+        }
     }
 }
 
@@ -708,97 +914,203 @@ pub struct EventsReply {
     pub boot_id: u64,
 }
 
+fn classify_connect_io(path: &Path, err: io::Error) -> RpcClientError {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => RpcClientError::PermissionDenied {
+            path: path.to_path_buf(),
+            source: err,
+        },
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => RpcClientError::NotRunning {
+            path: path.to_path_buf(),
+            source: err,
+        },
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => RpcClientError::Timeout,
+        _ => RpcClientError::Io(err),
+    }
+}
+
+fn classify_stream_io(err: io::Error) -> RpcClientError {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => RpcClientError::Timeout,
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::UnexpectedEof => RpcClientError::Disconnected,
+        _ => RpcClientError::Io(err),
+    }
+}
+
 fn send_wire(
     mut stream: UnixStream,
     req: &RpcRequest,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-) -> Result<RpcResponse> {
+) -> Result<RpcResponse, RpcClientError> {
     stream.set_read_timeout(read_timeout).ok();
     stream.set_write_timeout(write_timeout).ok();
 
     let wire = WireRequest::new(req.clone());
-    let mut bytes = serde_json::to_vec(&wire).context("serialize wire request")?;
+    let mut bytes = serde_json::to_vec(&wire)
+        .map_err(|e| RpcClientError::Protocol(format!("serialize wire request: {e}")))?;
     bytes.push(b'\n');
-    stream.write_all(&bytes).context("write request")?;
-    stream.flush().context("flush request")?;
+    stream.write_all(&bytes).map_err(classify_stream_io)?;
+    stream.flush().map_err(classify_stream_io)?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).context("read response")?;
-    if n == 0 {
-        bail!("daemon closed the connection without responding");
-    }
-    let resp: WireResponse =
-        serde_json::from_str(line.trim_end()).context("parse wire response")?;
+    let line =
+        match read_line_capped_sync(&mut stream, MAX_FRAME_BYTES).map_err(classify_stream_io)? {
+            LineRead::Line(line) => line,
+            LineRead::Eof => return Err(RpcClientError::Disconnected),
+            LineRead::TooLong => {
+                return Err(RpcClientError::FrameTooLarge {
+                    limit: MAX_FRAME_BYTES,
+                });
+            }
+            LineRead::InvalidUtf8 => {
+                return Err(RpcClientError::Protocol(
+                    "daemon response frame is not valid UTF-8".into(),
+                ));
+            }
+        };
+
+    let resp: WireResponse = serde_json::from_str(line.trim_end())
+        .map_err(|e| RpcClientError::Protocol(format!("parse wire response: {e}")))?;
     if resp.protocol_version != PROTOCOL_VERSION {
-        bail!(
+        return Err(RpcClientError::Protocol(format!(
             "daemon protocol version {} != client version {}",
-            resp.protocol_version,
-            PROTOCOL_VERSION
-        );
+            resp.protocol_version, PROTOCOL_VERSION
+        )));
     }
     Ok(resp.resp)
 }
 
-fn open_read_only_stream(admin_sock: &Path, mon_sock: &Path) -> Result<(PathBuf, UnixStream)> {
+fn open_read_only_stream(
+    admin_sock: &Path,
+    mon_sock: &Path,
+) -> Result<(PathBuf, UnixStream), RpcClientError> {
     match UnixStream::connect(admin_sock) {
         Ok(stream) => Ok((admin_sock.to_path_buf(), stream)),
-        Err(e)
+        Err(admin_err)
             if matches!(
-                e.kind(),
+                admin_err.kind(),
                 io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
             ) =>
         {
-            let stream = UnixStream::connect(mon_sock).with_context(|| {
-                format!(
-                    "connect to monitor socket {} (fallback after {} on {})",
-                    mon_sock.display(),
-                    e,
-                    admin_sock.display()
-                )
-            })?;
-            Ok((mon_sock.to_path_buf(), stream))
+            match UnixStream::connect(mon_sock) {
+                Ok(stream) => Ok((mon_sock.to_path_buf(), stream)),
+                Err(mon_err)
+                    if admin_err.kind() == io::ErrorKind::PermissionDenied
+                        && mon_err.kind() == io::ErrorKind::NotFound =>
+                {
+                    Err(classify_connect_io(admin_sock, admin_err))
+                }
+                Err(mon_err) => Err(classify_connect_io(mon_sock, mon_err)),
+            }
         }
-        Err(e) => Err(e)
-            .with_context(|| format!("connect to admin control socket {}", admin_sock.display())),
+        Err(admin_err) => Err(classify_connect_io(admin_sock, admin_err)),
     }
 }
 
 /// Protocol v2 Unix-domain-socket NDJSON client.
-#[derive(Debug, Clone)]
+///
+/// [`Self::connect`] and [`Self::connect_read_only`] open a single `UnixStream`
+/// and cache it for immediate reuse by the first RPC call (single-connect, zero
+/// wasted probe `accept()`s); subsequent calls open a fresh connection per
+/// single-request/single-reply RPC.
 pub struct IpcClient {
     path: PathBuf,
+    fallback: Option<PathBuf>,
+    cached_stream: Mutex<Option<UnixStream>>,
+}
+
+impl fmt::Debug for IpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_cached = self
+            .cached_stream
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        f.debug_struct("IpcClient")
+            .field("path", &self.path)
+            .field("fallback", &self.fallback)
+            .field("has_cached_stream", &has_cached)
+            .finish()
+    }
+}
+
+impl Clone for IpcClient {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            fallback: self.fallback.clone(),
+            cached_stream: Mutex::new(None),
+        }
+    }
 }
 
 impl IpcClient {
+    /// Construct a lazy client targeting `path` (connects on each RPC call).
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            fallback: None,
+            cached_stream: Mutex::new(None),
+        }
     }
 
-    /// Probe connectivity to `path` and return an [`IpcClient`] bound to it.
-    pub fn connect(path: impl AsRef<Path>) -> Result<Self> {
+    /// Construct a lazy read-only client that tries `admin_sock` first and
+    /// falls back to `mon_sock` on `PermissionDenied` or `NotFound`.
+    pub fn read_only(admin_sock: impl Into<PathBuf>, mon_sock: impl Into<PathBuf>) -> Self {
+        Self {
+            path: admin_sock.into(),
+            fallback: Some(mon_sock.into()),
+            cached_stream: Mutex::new(None),
+        }
+    }
+
+    /// Connect once to `path` and cache the stream for the first RPC call.
+    pub fn connect(path: impl AsRef<Path>) -> Result<Self, RpcClientError> {
         let path = path.as_ref();
-        let _stream = UnixStream::connect(path)
-            .with_context(|| format!("connect to control socket {}", path.display()))?;
+        let stream = UnixStream::connect(path).map_err(|e| classify_connect_io(path, e))?;
         Ok(Self {
             path: path.to_path_buf(),
+            fallback: None,
+            cached_stream: Mutex::new(Some(stream)),
         })
     }
 
-    /// Connect for read-only observability, trying `admin_sock` first and
-    /// falling back to `mon_sock` on `PermissionDenied` or `NotFound`.
-    pub fn connect_read_only(admin_sock: &Path, mon_sock: &Path) -> Result<Self> {
-        let (chosen, _stream) = open_read_only_stream(admin_sock, mon_sock)?;
-        Ok(Self { path: chosen })
+    /// Connect once for read-only observability, trying `admin_sock` first and
+    /// falling back to `mon_sock` on `PermissionDenied` or `NotFound`, caching
+    /// the opened stream for the first RPC call.
+    pub fn connect_read_only(admin_sock: &Path, mon_sock: &Path) -> Result<Self, RpcClientError> {
+        let (chosen, stream) = open_read_only_stream(admin_sock, mon_sock)?;
+        Ok(Self {
+            path: chosen,
+            fallback: None,
+            cached_stream: Mutex::new(Some(stream)),
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    fn take_or_connect(&self) -> Result<UnixStream, RpcClientError> {
+        if let Some(stream) = self
+            .cached_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Ok(stream);
+        }
+        if let Some(ref mon_sock) = self.fallback {
+            let (_chosen, stream) = open_read_only_stream(&self.path, mon_sock)?;
+            return Ok(stream);
+        }
+        UnixStream::connect(&self.path).map_err(|e| classify_connect_io(&self.path, e))
+    }
+
     /// Execute one single-reply Protocol v2 RPC with default timeout.
-    pub fn call(&self, req: &RpcRequest) -> Result<RpcResponse> {
+    pub fn call(&self, req: &RpcRequest) -> Result<RpcResponse, RpcClientError> {
         self.call_timeout(req, Some(IO_TIMEOUT))
     }
 
@@ -807,10 +1119,33 @@ impl IpcClient {
         &self,
         req: &RpcRequest,
         read_timeout: Option<Duration>,
-    ) -> Result<RpcResponse> {
-        let stream = UnixStream::connect(&self.path)
-            .with_context(|| format!("connect to control socket {}", self.path.display()))?;
+    ) -> Result<RpcResponse, RpcClientError> {
+        let stream = self.take_or_connect()?;
         send_wire(stream, req, read_timeout, Some(IO_TIMEOUT))
+    }
+
+    /// Send a liveness `Ping` RPC.
+    pub fn ping(&self) -> Result<(), RpcClientError> {
+        match self.call(&RpcRequest::Ping)? {
+            RpcResponse::Pong => Ok(()),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to ping: {other:?}"
+            ))),
+        }
+    }
+
+    /// Fetch a live pool [`StatusInfo`] snapshot.
+    pub fn status(&self) -> Result<StatusInfo, RpcClientError> {
+        match self.call(&RpcRequest::Status)? {
+            RpcResponse::Status(info) => Ok(info),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to status: {other:?}"
+            ))),
+        }
     }
 
     /// Query pool events (optionally long-polling up to `wait_ms` when
@@ -820,7 +1155,7 @@ impl IpcClient {
         since_seq: Option<u64>,
         limit: Option<usize>,
         wait_ms: Option<u64>,
-    ) -> Result<EventsReply> {
+    ) -> Result<EventsReply, RpcClientError> {
         let read_timeout =
             Some(Duration::from_millis(wait_ms.unwrap_or(0)).saturating_add(IO_TIMEOUT));
         match self.call_timeout(
@@ -842,10 +1177,88 @@ impl IpcClient {
                 missed,
                 boot_id,
             }),
-            RpcResponse::Error { code, message } => {
-                bail!("events request failed ({code:?}): {message}")
-            }
-            other => bail!("unexpected response to events: {other:?}"),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to events: {other:?}"
+            ))),
+        }
+    }
+
+    /// Trigger a parity scrub (`verify_only == false`) or read-only parity
+    /// verification (`verify_only == true`).
+    pub fn scrub(&self, verify_only: bool) -> Result<Option<OpKind>, RpcClientError> {
+        match self.call(&RpcRequest::Scrub { verify_only })? {
+            RpcResponse::Accepted { job } => Ok(job),
+            RpcResponse::Ok => Ok(None),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to scrub: {other:?}"
+            ))),
+        }
+    }
+
+    /// Send a cooperative job control command (`cancel`, `pause`, `resume`).
+    pub fn job_control(&self, op: OpKind, action: JobAction) -> Result<(), RpcClientError> {
+        match self.call(&RpcRequest::JobControl { op, action })? {
+            RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to job_control: {other:?}"
+            ))),
+        }
+    }
+
+    /// Request phased daemon shutdown (`Stop`).
+    pub fn stop(&self, force: bool, timeout_ms: u64) -> Result<(), RpcClientError> {
+        match self.call(&RpcRequest::Stop { force, timeout_ms })? {
+            RpcResponse::Accepted { .. } | RpcResponse::Ok => Ok(()),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to stop: {other:?}"
+            ))),
+        }
+    }
+
+    /// Compute a stateless dry-run [`ActionPlan`] for an online mutation.
+    pub fn preview_plan(&self, action: PlanAction) -> Result<ActionPlan, RpcClientError> {
+        match self.call(&RpcRequest::PreviewPlan { action })? {
+            RpcResponse::Plan(plan) => Ok(plan),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to preview_plan: {other:?}"
+            ))),
+        }
+    }
+
+    /// Execute an online mutation using compare-and-swap guards from [`Self::preview_plan`].
+    pub fn execute(
+        &self,
+        action: PlanAction,
+        expected_fingerprint: String,
+        expected_seqno: u64,
+        confirm: ConfirmFlags,
+    ) -> Result<Option<OpKind>, RpcClientError> {
+        match self.call_timeout(
+            &RpcRequest::Execute {
+                action,
+                expected_fingerprint,
+                expected_seqno,
+                confirm,
+            },
+            Some(Duration::from_secs(60)),
+        )? {
+            RpcResponse::Ok => Ok(None),
+            RpcResponse::Accepted { job } => Ok(job),
+            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
+            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
+            other => Err(RpcClientError::Protocol(format!(
+                "unexpected response to execute: {other:?}"
+            ))),
         }
     }
 
@@ -854,7 +1267,7 @@ impl IpcClient {
         &self,
         action: PlanAction,
         confirm: ConfirmFlags,
-    ) -> Result<RpcResponse> {
+    ) -> Result<RpcResponse, RpcClientError> {
         let plan = match self.call(&RpcRequest::PreviewPlan {
             action: action.clone(),
         })? {
@@ -874,7 +1287,7 @@ impl IpcClient {
 }
 
 /// Send one Protocol v2 `RpcRequest` to `socket_path` with default timeout.
-pub fn request(socket_path: &Path, req: &RpcRequest) -> Result<RpcResponse> {
+pub fn request(socket_path: &Path, req: &RpcRequest) -> Result<RpcResponse, RpcClientError> {
     IpcClient::new(socket_path).call(req)
 }
 
@@ -883,7 +1296,7 @@ pub fn request_timeout(
     socket_path: &Path,
     req: &RpcRequest,
     read_timeout: Option<Duration>,
-) -> Result<RpcResponse> {
+) -> Result<RpcResponse, RpcClientError> {
     IpcClient::new(socket_path).call_timeout(req, read_timeout)
 }
 
@@ -893,7 +1306,7 @@ pub fn request_read_only(
     admin_sock: &Path,
     mon_sock: &Path,
     req: &RpcRequest,
-) -> Result<RpcResponse> {
+) -> Result<RpcResponse, RpcClientError> {
     request_read_only_timeout(admin_sock, mon_sock, req, Some(IO_TIMEOUT))
 }
 
@@ -905,7 +1318,7 @@ pub fn request_read_only_timeout(
     mon_sock: &Path,
     req: &RpcRequest,
     read_timeout: Option<Duration>,
-) -> Result<RpcResponse> {
+) -> Result<RpcResponse, RpcClientError> {
     let (_chosen, stream) = open_read_only_stream(admin_sock, mon_sock)?;
     send_wire(stream, req, read_timeout, Some(IO_TIMEOUT))
 }
@@ -915,17 +1328,17 @@ pub fn plan_and_execute(
     socket_path: &Path,
     action: PlanAction,
     confirm: ConfirmFlags,
-) -> Result<RpcResponse> {
+) -> Result<RpcResponse, RpcClientError> {
     IpcClient::new(socket_path).plan_and_execute(action, confirm)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::ErrorKind;
+    use std::io::{BufRead, BufReader, ErrorKind};
     use std::net::Shutdown;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{Barrier, Mutex, mpsc};
     use std::time::Instant;
 
@@ -1887,11 +2300,20 @@ mod tests {
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
 
-        // 5. Invalid UTF-8 and immediate empty EOF
+        // 5. Invalid UTF-8 (both newline-terminated and EOF-terminated) MUST
+        //    reply with explicit `RpcErrorCode::InvalidRequest` rather than
+        //    silently dropping the socket; immediate empty EOF stays CleanClose.
         match send_hostile_raw(&mon_sock, b"\xff\xfe\x80\x81\n", false).unwrap() {
-            HostileOutcome::CleanClose
-            | HostileOutcome::ErrorReply(RpcErrorCode::InvalidRequest, _) => {}
-            other => panic!("unexpected invalid UTF-8 outcome: {other:?}"),
+            HostileOutcome::ErrorReply(RpcErrorCode::InvalidRequest, msg) => {
+                assert!(msg.contains("UTF-8"), "got: {msg}");
+            }
+            other => panic!("expected InvalidRequest for invalid UTF-8 line, got {other:?}"),
+        }
+        match send_hostile_raw(&mon_sock, b"\xff\xfe\x80\x81", true).unwrap() {
+            HostileOutcome::ErrorReply(RpcErrorCode::InvalidRequest, msg) => {
+                assert!(msg.contains("UTF-8"), "got: {msg}");
+            }
+            other => panic!("expected InvalidRequest for invalid UTF-8 EOF, got {other:?}"),
         }
         assert!(matches!(
             send_hostile_raw(&mon_sock, b"", true).unwrap(),
@@ -1953,5 +2375,307 @@ mod tests {
         ));
 
         server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn client_rejects_oversized_response_frame_without_oom() {
+        let path = sock_path("client_frame_cap");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let _cleanup = UnlinkOnDrop(Some(path.clone()));
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut req_line);
+            // Stream > 2 MiB with NO newline; client must cap at MAX_FRAME_BYTES
+            // and drop the connection without OOM.
+            let chunk = vec![b'z'; 64 * 1024];
+            for _ in 0..40 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.flush();
+        });
+
+        let err = IpcClient::new(&path).ping().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RpcClientError::FrameTooLarge {
+                    limit: MAX_FRAME_BYTES
+                }
+            ),
+            "expected FrameTooLarge({MAX_FRAME_BYTES}), got: {err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_and_connect_read_only_use_single_accept() {
+        fn spawn_counting_server(
+            path: &Path,
+            expected_accepts: usize,
+        ) -> (Arc<AtomicUsize>, JoinHandle<()>) {
+            let _ = std::fs::remove_file(path);
+            let listener = UnixListener::bind(path).unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_bg = Arc::clone(&accepts);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..expected_accepts {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut req_line = String::new();
+                    let n = BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut req_line)
+                        .unwrap();
+                    assert!(
+                        n > 0,
+                        "client must send a request on the accepted socket (no probe-drop)"
+                    );
+                    let wire_req: WireRequest = serde_json::from_str(req_line.trim_end()).unwrap();
+                    let wire_resp = WireResponse::new(wire_req.id, test_handler(wire_req.req));
+                    let mut bytes = serde_json::to_vec(&wire_resp).unwrap();
+                    bytes.push(b'\n');
+                    stream.write_all(&bytes).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+            (accepts, handle)
+        }
+
+        // 1. IpcClient::connect(&path) + ping() -> exactly 1 accept(), then a second call -> 2nd accept().
+        let admin = sock_path("single_conn_admin");
+        let _cleanup_admin = UnlinkOnDrop(Some(admin.clone()));
+        let (accepts, srv) = spawn_counting_server(&admin, 2);
+        let client = IpcClient::connect(&admin).unwrap();
+        client.ping().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        client.ping().unwrap();
+        srv.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // 2. IpcClient::connect_read_only(missing_admin, &mon) + status() -> exactly 1 accept().
+        let missing_admin = sock_path("single_conn_missing_admin");
+        let mon = sock_path("single_conn_mon");
+        let _cleanup_mon = UnlinkOnDrop(Some(mon.clone()));
+        let (mon_accepts, mon_srv) = spawn_counting_server(&mon, 1);
+        let ro = IpcClient::connect_read_only(&missing_admin, &mon).unwrap();
+        assert_eq!(ro.path(), mon.as_path());
+        let info = ro.status().unwrap();
+        assert_eq!(info.status.array_name, "arr");
+        mon_srv.join().unwrap();
+        assert_eq!(mon_accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prepare_socket_path_rejects_non_socket_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferraid_nonsock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Regular file at socket path -> IpcBindError::NotASocket, file untouched.
+        let reg = dir.join("admin.sock");
+        std::fs::write(&reg, b"do not delete").unwrap();
+        let err = match serve_fn(&reg, test_handler) {
+            Ok(_) => panic!("serve must refuse regular file at socket path"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<IpcBindError>(),
+                Some(IpcBindError::NotASocket {
+                    file_type: "regular file",
+                    ..
+                })
+            ),
+            "expected IpcBindError::NotASocket(regular file), got: {err:#}"
+        );
+        assert_eq!(std::fs::read(&reg).unwrap(), b"do not delete");
+
+        // 2. Directory at socket path -> IpcBindError::NotASocket, dir untouched.
+        let subdir = dir.join("dir.sock");
+        std::fs::create_dir(&subdir).unwrap();
+        let err = match serve_fn(&subdir, test_handler) {
+            Ok(_) => panic!("serve must refuse directory at socket path"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<IpcBindError>(),
+                Some(IpcBindError::NotASocket {
+                    file_type: "directory",
+                    ..
+                })
+            ),
+            "expected IpcBindError::NotASocket(directory), got: {err:#}"
+        );
+        assert!(subdir.is_dir());
+
+        // 3. Live socket -> IpcBindError::AlreadyServed.
+        let live = sock_path("bind_live_typed");
+        let srv = serve_fn(&live, test_handler).unwrap();
+        let err = match serve_fn(&live, test_handler) {
+            Ok(_) => panic!("second serve must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<IpcBindError>(),
+                Some(IpcBindError::AlreadyServed { .. })
+            ),
+            "expected IpcBindError::AlreadyServed, got: {err:#}"
+        );
+        srv.shutdown().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_ipc_client_methods_and_error_variants() {
+        let admin = sock_path("typed_admin");
+        let mon = sock_path("typed_mon");
+        let server = serve(&admin, Some((&mon, None)), FnHandler(test_handler)).unwrap();
+
+        let client = IpcClient::new(&admin);
+        client.ping().unwrap();
+        let info = client.status().unwrap();
+        assert_eq!(info.status.array_name, "arr");
+        assert_eq!(client.scrub(false).unwrap(), Some(OpKind::Scrub));
+        assert_eq!(client.scrub(true).unwrap(), Some(OpKind::Verify));
+        client.job_control(OpKind::Scrub, JobAction::Pause).unwrap();
+        client.stop(false, 1000).unwrap();
+
+        let plan = client
+            .preview_plan(PlanAction::DiskFail { disk: "d0".into() })
+            .unwrap();
+        assert_eq!(plan.config_seqno, 7);
+        assert_eq!(plan.target_fingerprint, "fp-7");
+
+        // Good execute -> Ok(None)
+        assert_eq!(
+            client
+                .execute(
+                    PlanAction::DiskFail { disk: "d0".into() },
+                    "fp-7".into(),
+                    7,
+                    ConfirmFlags::default(),
+                )
+                .unwrap(),
+            None
+        );
+
+        // Stale execute -> RpcClientError::Rpc { code: Conflict }
+        let stale_err = client
+            .execute(
+                PlanAction::DiskFail { disk: "d0".into() },
+                "wrong".into(),
+                7,
+                ConfirmFlags::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            stale_err,
+            RpcClientError::Rpc {
+                code: RpcErrorCode::Conflict,
+                ..
+            }
+        ));
+
+        // Observer socket rejects scrub with RpcClientError::Rpc { code: PermissionDenied }
+        let obs = IpcClient::new(&mon);
+        let perm_err = obs.scrub(false).unwrap_err();
+        assert!(perm_err.is_permission_denied());
+        assert!(matches!(
+            perm_err,
+            RpcClientError::Rpc {
+                code: RpcErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+
+        // Lazy IpcClient::read_only works without probing at construction
+        let missing = sock_path("typed_missing_admin");
+        let lazy_ro = IpcClient::read_only(&missing, &mon);
+        lazy_ro.ping().unwrap();
+
+        // Missing socket -> RpcClientError::NotRunning
+        let not_running = IpcClient::new(&missing).ping().unwrap_err();
+        assert!(matches!(not_running, RpcClientError::NotRunning { .. }));
+        assert!(not_running.is_disconnected());
+        assert!(!not_running.is_closed(false));
+        assert!(not_running.is_closed(true));
+
+        server.shutdown().unwrap();
+
+        // Conflict variant returned directly from server -> RpcClientError::Conflict
+        let conflict_sock = sock_path("typed_conflict");
+        let conflict_srv = serve_fn(&conflict_sock, |_| {
+            RpcResponse::Conflict(ConflictReason::PoolLocked {
+                holder_pid: Some(99),
+            })
+        })
+        .unwrap();
+        let conf_err = IpcClient::new(&conflict_sock)
+            .stop(false, 1000)
+            .unwrap_err();
+        assert!(matches!(
+            conf_err,
+            RpcClientError::Conflict(ConflictReason::PoolLocked {
+                holder_pid: Some(99)
+            })
+        ));
+        conflict_srv.shutdown().unwrap();
+
+        // Immediate EOF from server -> RpcClientError::Disconnected
+        let eof_sock = sock_path("typed_eof");
+        let _cleanup_eof = UnlinkOnDrop(Some(eof_sock.clone()));
+        let eof_listener = UnixListener::bind(&eof_sock).unwrap();
+        let eof_srv = std::thread::spawn(move || {
+            let (_stream, _) = eof_listener.accept().unwrap();
+        });
+        let disc_err = IpcClient::new(&eof_sock).ping().unwrap_err();
+        assert!(matches!(disc_err, RpcClientError::Disconnected));
+        assert!(disc_err.is_disconnected());
+        assert!(disc_err.is_closed(false));
+        eof_srv.join().unwrap();
+
+        // Invalid UTF-8 response from server -> RpcClientError::Protocol
+        let utf8_sock = sock_path("typed_bad_utf8");
+        let _cleanup_utf8 = UnlinkOnDrop(Some(utf8_sock.clone()));
+        let utf8_listener = UnixListener::bind(&utf8_sock).unwrap();
+        let utf8_srv = std::thread::spawn(move || {
+            let (mut stream, _) = utf8_listener.accept().unwrap();
+            let mut req_line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut req_line);
+            let _ = stream.write_all(b"\xff\xfe\n");
+            let _ = stream.flush();
+        });
+        let proto_err = IpcClient::new(&utf8_sock).ping().unwrap_err();
+        assert!(matches!(proto_err, RpcClientError::Protocol(_)));
+        utf8_srv.join().unwrap();
+
+        // Stalled server -> RpcClientError::Timeout
+        let timeout_sock = sock_path("typed_timeout");
+        let _cleanup_timeout = UnlinkOnDrop(Some(timeout_sock.clone()));
+        let timeout_listener = UnixListener::bind(&timeout_sock).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let timeout_srv = std::thread::spawn(move || {
+            let (_stream, _) = timeout_listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let timeout_err = IpcClient::new(&timeout_sock)
+            .call_timeout(&RpcRequest::Ping, Some(Duration::from_millis(50)))
+            .unwrap_err();
+        assert!(matches!(timeout_err, RpcClientError::Timeout));
+        let _ = done_tx.send(());
+        timeout_srv.join().unwrap();
     }
 }

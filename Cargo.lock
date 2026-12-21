@@ -756,6 +756,7 @@ dependencies = [
  "ferraid-proto",
  "libc",
  "log",
+ "serde",
  "serde_json",
  "sha2",
  "smol",
