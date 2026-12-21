@@ -1184,3 +1184,16 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
 
     Ok(summary)
 }
+
+/// Assert that the default 2PC config fuzzer ([`FuzzProfile::Standard`])
+/// catches the named canary bug within `max_seeds` deterministic seeds.
+pub fn assert_2pc_fuzzer_catches_canary(name: &str, max_seeds: u64) {
+    for k in 0..max_seeds {
+        let seed = 0xCA4A_0000 + k;
+        if let Err(f) = fuzz_config_2pc_one(seed, FuzzProfile::Standard) {
+            eprintln!("canary '{name}' caught on seed {seed:#x} (iter {k}): {f}");
+            return;
+        }
+    }
+    panic!("default 2pc fuzzer (Standard) failed to catch canary '{name}' in {max_seeds} seeds");
+}

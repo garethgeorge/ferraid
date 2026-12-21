@@ -220,6 +220,50 @@ fn fuzz_standard_profile_liveness_and_shapes() {
 }
 
 #[test]
+fn canary_tests_use_default_fuzzer_only() {
+    let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut canary_files = Vec::new();
+    for entry in std::fs::read_dir(&tests_dir).expect("read tests dir") {
+        let path = entry.expect("dir entry").path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("fuzz_canary") && name.ends_with(".rs") {
+            canary_files.push((name.to_string(), path));
+        }
+    }
+    canary_files.sort();
+    assert_eq!(
+        canary_files.len(),
+        8,
+        "expected exactly 8 fuzz_canary*.rs files, found: {canary_files:?}"
+    );
+
+    for (name, path) in canary_files {
+        let src = std::fs::read_to_string(&path).expect("read canary file");
+        let code: String = src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["ArrayCore::", "ConfigMirror::", "SimDev::"] {
+            assert!(
+                !code.contains(forbidden),
+                "canary test {name} must not call {forbidden} directly (use assert_*_fuzzer_catches_canary)"
+            );
+        }
+        assert!(
+            code.contains("assert_array_fuzzer_catches_canary")
+                || code.contains("assert_2pc_fuzzer_catches_canary"),
+            "canary test {name} must invoke assert_array_fuzzer_catches_canary or assert_2pc_fuzzer_catches_canary"
+        );
+    }
+}
+
+#[test]
 fn parity_fuzz_smoke() {
     use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
 

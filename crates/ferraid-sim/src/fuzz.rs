@@ -191,10 +191,6 @@ impl FuzzConfig {
         }
     }
 
-    pub fn default_cfg() -> Self {
-        Self::from_profile(FuzzProfile::Standard)
-    }
-
     pub fn adversarial() -> Self {
         Self {
             profile: None,
@@ -1174,6 +1170,20 @@ fn committed(events: &[Ev], lanes: &[Lane]) -> Vec<usize> {
 
 pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
     fuzz_one_inner(seed, cfg).map_err(|f| f.with_profile(cfg.profile))
+}
+
+/// Assert that the default array fuzzer ([`FuzzProfile::Standard`]) catches
+/// the named canary bug within `max_seeds` deterministic seeds.
+pub fn assert_array_fuzzer_catches_canary(name: &str, max_seeds: u64) {
+    let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
+    for k in 0..max_seeds {
+        let seed = 0xCA4A_0000 + k;
+        if let Err(f) = fuzz_one(seed, &cfg) {
+            eprintln!("canary '{name}' caught on seed {seed:#x} (iter {k}): {f}");
+            return;
+        }
+    }
+    panic!("default array fuzzer (Standard) failed to catch canary '{name}' in {max_seeds} seeds");
 }
 
 fn fuzz_one_inner(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
@@ -8102,11 +8112,6 @@ mod tests {
             smoke.lanes_per_epoch < std_cfg.lanes_per_epoch
                 && std_cfg.lanes_per_epoch < deep.lanes_per_epoch
         );
-
-        // default_cfg() maps cleanly to Standard.
-        let legacy_def = FuzzConfig::default_cfg();
-        assert_eq!(legacy_def.profile, Some(FuzzProfile::Standard));
-        assert!(legacy_def.chaos && legacy_def.shapes && legacy_def.reentrant_wakers);
     }
 
     #[test]
