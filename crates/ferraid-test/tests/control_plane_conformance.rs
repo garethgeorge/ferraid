@@ -658,7 +658,6 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                     version: "0.1.0".into(),
                     pid: std::process::id(),
                     boot_id: 1,
-                    uptime_secs: 1,
                     uptime_ms: 1_000,
                     status: ArrayStatus {
                         array_name: "authpool".into(),
@@ -673,7 +672,6 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                         granule_size: 4096,
                         region_size: 65536,
                         parity_cover: 1 << 20,
-                        config_placement: ConfigPlacement::Host,
                         metadata: MetadataStatus {
                             config_placement: ConfigPlacement::Host,
                             disk_copies: 0,
@@ -681,7 +679,6 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
                             intent_dir: Some("/tmp/i".into()),
                         },
                         read_only: false,
-                        intent_degraded: false,
                         intent_degraded_members: Vec::new(),
                         warnings: Vec::new(),
                     },

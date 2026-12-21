@@ -246,7 +246,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             "{} ({data_cnt}D+{parity_cnt}P)",
             parity_coding_label(parity_cnt)
         );
-        let config_placement = config_placement_str(st.config_placement).to_string();
+        let config_placement = config_placement_str(st.metadata.config_placement).to_string();
         let disks = format!("{ok_cnt}/{} ok", st.members.len());
         return PoolSummary {
             name: st.array_name.clone(),

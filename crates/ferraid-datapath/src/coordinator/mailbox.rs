@@ -25,6 +25,7 @@ use std::time::Duration;
 use anyhow::Result;
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction, RpcErrorCode,
     Severity,
@@ -269,6 +270,7 @@ impl QueueBridge {
 /// registered with the coordinator once vdevs come online.
 #[derive(Debug, Clone)]
 pub struct AttachedVdevBinding {
+    pub dref: DiskRef,
     pub label: String,
     pub dev_id: i32,
     pub bdev_path: String,

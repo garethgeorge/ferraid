@@ -474,7 +474,6 @@ mod tests {
         for i in 1..=250u64 {
             let mut snap = sample_snapshot("tank", 10, true);
             snap.uptime_ms = 300_000 + i * 1_000;
-            snap.uptime_secs = 300 + i;
             snap.status.stats.guest_reads = i * 65;
             snap.status.stats.guest_writes = i * 42;
             snap.status.stats.guest_read_bytes = i * (25 << 20);

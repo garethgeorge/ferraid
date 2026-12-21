@@ -110,6 +110,7 @@ pub(crate) fn sample_member_status(
 
 pub(crate) fn sample_vdev_status(idx: usize, size_bytes: u64) -> VdevStatus {
     VdevStatus {
+        dref: DiskRef::Data(idx as u32),
         label: format!("data-{idx}"),
         dev_id: idx as i32,
         bdev_path: format!("/dev/ublkb{idx}"),
@@ -157,7 +158,6 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
         granule_size: 4096,
         region_size: 65536,
         parity_cover: 1 << 20,
-        config_placement: ConfigPlacement::All,
         metadata: MetadataStatus {
             config_placement: ConfigPlacement::All,
             disk_copies: 2,
@@ -165,7 +165,6 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
             intent_dir: None,
         },
         read_only: false,
-        intent_degraded: false,
         intent_degraded_members: Vec::new(),
         warnings: Vec::new(),
     }
@@ -176,7 +175,6 @@ pub(crate) fn status_info_from_array(status: ArrayStatus) -> StatusInfo {
         version: "0.1.0".into(),
         pid: 4120,
         boot_id: 1,
-        uptime_secs: 10,
         uptime_ms: 10_000,
         status,
         disk_os: Vec::new(),
@@ -192,7 +190,6 @@ pub(crate) fn sample_status_info(name: &str, guid: Guid) -> StatusInfo {
 pub(crate) fn with_boot_uptime(mut info: StatusInfo, boot_id: u64, uptime_ms: u64) -> StatusInfo {
     info.boot_id = boot_id;
     info.uptime_ms = uptime_ms;
-    info.uptime_secs = uptime_ms / 1000;
     info
 }
 

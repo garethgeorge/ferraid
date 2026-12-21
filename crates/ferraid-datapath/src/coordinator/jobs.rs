@@ -673,7 +673,7 @@ impl CoordState {
 mod tests {
     use super::*;
     use ferraid_core::array::{ArrayStats, BoundedSample, ScrubReport};
-    use ferraid_core::meta::{ConfigPlacement, Guid};
+    use ferraid_core::meta::Guid;
     use ferraid_proto::status::{ArrayState, ArrayStatus, MetadataStatus};
 
     use super::super::peek::CoreSnapshot;
@@ -696,10 +696,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
-                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
                 read_only: false,
-                intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },

@@ -91,6 +91,8 @@ pub struct VdevMount {
 /// histograms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdevStatus {
+    /// Data member identity (`DiskRef::Data(i)`).
+    pub dref: DiskRef,
     /// Deterministic member label (`data-{slot}`).
     pub label: String,
     /// Kernel ublk device id (`/dev/ublkb<dev_id>`).
@@ -715,18 +717,12 @@ pub struct ArrayStatus {
     pub region_size: u64,
     /// Bytes of each parity disk covering data (the parity extent).
     pub parity_cover: u64,
-    /// Pool config placement policy (`all`, `parity`, `host`).
-    #[serde(default)]
-    pub config_placement: ConfigPlacement,
     /// Structured metadata persistence details (`config_placement`/`copies`/`intent_dir`).
     #[serde(default)]
     pub metadata: MetadataStatus,
     /// True when the array is mounted/served strictly read-only.
     #[serde(default)]
     pub read_only: bool,
-    /// True when at least one parity member's external intent log latched degraded.
-    #[serde(default)]
-    pub intent_degraded: bool,
     /// Parity member labels whose host intent log latched `intent_degraded`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intent_degraded_members: Vec<String>,
@@ -766,13 +762,13 @@ impl ArrayStatus {
 
     /// Whether this [`ArrayStatus`] warrants operator attention (exit code `2`):
     /// non-healthy state, any config-`failed` member, accumulated IO errors
-    /// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
-    /// any active [`PoolWarning`], or any attention-worthy most-recent completed
-    /// job per `OpKind` (recorded failure, shutdown interruption, verify
-    /// mismatches, or unrecoverable recovery granules).
+    /// (`read_errors + write_errors + intent_errors > 0`), non-empty
+    /// `intent_degraded_members`, any active [`PoolWarning`], or any
+    /// attention-worthy most-recent completed job per `OpKind` (recorded
+    /// failure, shutdown interruption, verify mismatches, or unrecoverable
+    /// recovery granules).
     pub fn needs_attention(&self) -> bool {
         self.state != ArrayState::Healthy
-            || self.intent_degraded
             || !self.intent_degraded_members.is_empty()
             || !self.warnings.is_empty()
             || self.members.iter().any(|m| m.state == MemberState::Failed)
@@ -816,9 +812,7 @@ pub struct StatusInfo {
     /// Unique per-boot identifier (matches `meta.json` and `ArrayEvent.boot_id`).
     #[serde(default)]
     pub boot_id: u64,
-    /// Seconds since this worker started.
-    pub uptime_secs: u64,
-    /// Milliseconds since this worker started (for client delta rate math).
+    /// Milliseconds since this worker started (for uptime display and client delta rate math).
     #[serde(default)]
     pub uptime_ms: u64,
     /// The array-wide status document.
@@ -857,10 +851,8 @@ mod tests {
             "parity_cover": 65536
         });
         let st: ArrayStatus = serde_json::from_value(legacy).unwrap();
-        assert_eq!(st.config_placement, ConfigPlacement::All);
         assert_eq!(st.metadata, MetadataStatus::default());
         assert!(!st.read_only);
-        assert!(!st.intent_degraded);
         assert!(st.intent_degraded_members.is_empty());
         assert!(st.warnings.is_empty());
         assert!(st.recent_jobs.is_empty());
@@ -1078,10 +1070,8 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
-            config_placement: ConfigPlacement::All,
             metadata: MetadataStatus::default(),
             read_only: false,
-            intent_degraded: false,
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
         };
@@ -1236,10 +1226,8 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
-            config_placement: ConfigPlacement::All,
             metadata: MetadataStatus::default(),
             read_only: false,
-            intent_degraded: false,
             intent_degraded_members: Vec::new(),
             warnings: Vec::new(),
         };

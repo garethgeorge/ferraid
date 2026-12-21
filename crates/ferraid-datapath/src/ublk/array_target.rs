@@ -324,6 +324,7 @@ fn vd_queue_fn(
 
 /// Metadata + lock-free guest latency handle for one attached ublk data vdev.
 pub struct VdevInfo {
+    pub dref: ferraid_core::disk_ref::DiskRef,
     pub label: String,
     pub dev_id: i32,
     pub bdev_path: PathBuf,
@@ -1057,6 +1058,7 @@ pub fn attach_or_recover_vdevs(
     let bindings: Vec<AttachedVdevBinding> = vdevs
         .iter()
         .map(|v| AttachedVdevBinding {
+            dref: v.dref,
             label: v.label.clone(),
             dev_id: v.dev_id,
             bdev_path: v.bdev_path.display().to_string(),
@@ -1174,6 +1176,7 @@ fn spawn_all_vdevs(
         user_recovery_unavailable |= unavail;
 
         vdevs.push(VdevInfo {
+            dref: vspec.dref,
             label: label.clone(),
             dev_id,
             bdev_path: PathBuf::from(format!("/dev/ublkb{dev_id}")),

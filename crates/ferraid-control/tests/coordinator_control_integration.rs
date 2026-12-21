@@ -226,7 +226,6 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 
     let info = build_status_info(&boot.peek);
     assert_eq!(info.boot_id, boot.boot_id);
-    assert!(info.uptime_ms >= info.uptime_secs * 1000);
     assert_eq!(info.disk_os.len(), 3);
     assert!(
         info.disk_os[0].lat.class(IoClass::Data).write.count > 0,

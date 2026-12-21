@@ -112,6 +112,7 @@ impl StartOptions {
 /// Per-data-vdev geometry and identity established at boot, in `DiskRef::Data` order.
 #[derive(Debug, Clone)]
 pub struct VdevSpec {
+    pub dref: DiskRef,
     pub label: String,
     pub guid: Guid,
     pub size_bytes: u64,
@@ -869,6 +870,7 @@ pub(super) fn assemble_core(
         .map(|(i, md)| {
             let vdev_align = core.vdev_io_align(i).unwrap_or(512);
             VdevSpec {
+                dref: DiskRef::Data(i as u32),
                 label: md.member.label(),
                 guid: md.member.part_uuid.as_guid(),
                 size_bytes: ferraid_core::layout::align_down(vdev_sizes[i], u64::from(vdev_align)),

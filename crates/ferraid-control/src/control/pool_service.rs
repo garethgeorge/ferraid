@@ -686,7 +686,6 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
     let now = Instant::now();
     let snap = peek.snapshot();
     let uptime = now.saturating_duration_since(snap.started_at);
-    let uptime_secs = uptime.as_secs();
     let uptime_ms = u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX);
 
     let disk_os: Vec<DiskOsSnapshot> = snap
@@ -701,6 +700,7 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         .map(|v| {
             let hists = v.guest_telemetry.snapshot();
             VdevStatus {
+                dref: v.dref,
                 label: v.label.clone(),
                 dev_id: v.dev_id,
                 bdev_path: v.bdev_path.clone(),
@@ -718,7 +718,6 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         boot_id: snap.boot_id,
-        uptime_secs,
         uptime_ms,
         status: snap.status.clone(),
         disk_os,
@@ -2648,6 +2647,7 @@ mod tests {
             status,
             disk_telemetry: vec![d_telem, p_telem],
             vdevs: vec![AttachedVdevBinding {
+                dref: ferraid_core::disk_ref::DiskRef::Data(0),
                 label: "data-0".into(),
                 dev_id: 0,
                 bdev_path: "/dev/null".into(),
@@ -2671,7 +2671,6 @@ mod tests {
         let info = build_status_info(&peek);
         assert_eq!(info.boot_id, 987_654);
         assert!(info.uptime_ms >= 200);
-        assert!(info.uptime_secs <= info.uptime_ms / 1000 + 1);
         assert_eq!(info.disk_os.len(), 2);
         assert_eq!(info.disk_os[0].lat.class(IoClass::Data).read.count, 1);
         assert_eq!(info.disk_os[0].lat.class(IoClass::Data).write.count, 1);

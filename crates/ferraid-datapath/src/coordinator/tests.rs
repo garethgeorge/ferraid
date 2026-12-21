@@ -317,7 +317,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     assert!(outcome.recovered_regions > 0);
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.config_placement, ConfigPlacement::All);
+    assert_eq!(st.metadata.config_placement, ConfigPlacement::All);
     assert_eq!(
         st.metadata,
         MetadataStatus {
@@ -840,7 +840,7 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     );
 
     let st = boot.handle.status().unwrap();
-    assert_eq!(st.config_placement, ConfigPlacement::Host);
+    assert_eq!(st.metadata.config_placement, ConfigPlacement::Host);
     assert!(
         st.warnings
             .contains(&PoolWarning::SingleConfigCopy { parity_count: 1 })
@@ -943,7 +943,6 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
             }
         }
         let st_deg = b.handle.status().unwrap();
-        assert!(st_deg.intent_degraded);
         assert_eq!(st_deg.intent_degraded_members, vec!["parity-0".to_string()]);
         let p0_h = st_deg
             .members

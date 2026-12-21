@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
+use ferraid_core::meta::{Guid, MemberRole, MemberState};
 use ferraid_datapath::disk::gpt::{
     GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
 };
@@ -144,10 +144,8 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
         granule_size: 4096,
         region_size: 65536,
         parity_cover: 65536,
-        config_placement: ConfigPlacement::All,
         metadata: MetadataStatus::default(),
         read_only: false,
-        intent_degraded: false,
         intent_degraded_members: Vec::new(),
         warnings: Vec::new(),
     }
@@ -167,17 +165,16 @@ pub(crate) fn sample_status_info() -> StatusInfo {
         ..Default::default()
     };
     status.dirty_regions = 3;
-    status.config_placement = Default::default();
 
     StatusInfo {
         version: "test".into(),
         pid: std::process::id(),
         boot_id: 1,
-        uptime_secs: 10,
         uptime_ms: 10_000,
         status,
         disk_os: Vec::new(),
         vdevs: vec![VdevStatus {
+            dref: ferraid_core::disk_ref::DiskRef::Data(0),
             label: "data-0".into(),
             dev_id: 0,
             bdev_path: "/dev/ublkb0".into(),

@@ -2222,7 +2222,7 @@ fn doc1_external_secondary_mirror_recovery() {
             start_array_with_options(&devices, base_opts.clone()).expect("External boot #1");
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         let st = handle.status().unwrap();
-        assert_eq!(st.config_placement, ConfigPlacement::Host);
+        assert_eq!(st.metadata.config_placement, ConfigPlacement::Host);
         assert!(st.warnings.is_empty());
         assert!(intent_p0.is_file());
 

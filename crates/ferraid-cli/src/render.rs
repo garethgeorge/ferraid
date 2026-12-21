@@ -642,7 +642,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     );
     let title_right = format!(
         "{scheme_label} {data_cnt}D+{parity_cnt}P · up {} · seqno {}",
-        human_duration_ms(info.uptime_secs.saturating_mul(1000)),
+        human_duration_ms(info.uptime_ms),
         st.config_seqno
     );
 
@@ -660,7 +660,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     );
 
     let dirty_bytes = st.dirty_regions.saturating_mul(st.region_size);
-    let intent_note = if st.intent_degraded {
+    let intent_note = if !st.intent_degraded_members.is_empty() {
         format!(
             " (intent: {} degraded on {})",
             style.badge_warn(),
@@ -1331,7 +1331,7 @@ pub fn format_status_styled(
                 info.recent_events.len()
             ))
         );
-        let now_ms = info.uptime_secs.saturating_mul(1000);
+        let now_ms = info.uptime_ms;
         for ev in &info.recent_events {
             let _ = writeln!(out, "{}", format_event_line(ev, Some(now_ms), style));
         }
@@ -1814,7 +1814,6 @@ mod tests {
             };
         }
         let mut info = status_info_from_array(status);
-        info.uptime_secs = 42;
         info.uptime_ms = 42_000;
         info.vdevs = vec![sample_mounted_vdev("d0", "tank", 4 << 30, "/mnt/d0")];
         info
@@ -1987,7 +1986,6 @@ mod tests {
         use ferraid_proto::status::PoolWarning;
 
         let mut st = base_status();
-        st.config_placement = ConfigPlacement::Host;
         st.metadata.config_placement = ConfigPlacement::Host;
         st.members[0].slot = 2;
         st.members[1].slot = 0;
@@ -1997,7 +1995,6 @@ mod tests {
             disk: "parity-0".into(),
             detail: "EIO".into(),
         });
-        st.intent_degraded = true;
         st.intent_degraded_members = vec!["parity-0".into()];
 
         let (text, outcome) = format_status_styled(

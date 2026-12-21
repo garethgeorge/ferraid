@@ -86,10 +86,8 @@ impl CoreSnapshot {
                 granule_size,
                 region_size,
                 parity_cover,
-                config_placement: meta.config_placement,
                 metadata,
                 read_only,
-                intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -356,7 +354,6 @@ impl CoordState {
             .filter(|&(j, _)| self.core.parity_intent_degraded(j))
             .map(|(_, m)| m.label())
             .collect();
-        let intent_degraded = !intent_degraded_members.is_empty();
         let metadata = self.metadata_status();
 
         let mut warnings = Vec::new();
@@ -399,10 +396,8 @@ impl CoordState {
                 granule_size: self.core.layout().granule_size(),
                 region_size: self.core.layout().region_size(),
                 parity_cover: self.boot.parity_cover,
-                config_placement: doc.config_placement,
                 metadata,
                 read_only: self.boot.read_only,
-                intent_degraded,
                 intent_degraded_members,
                 warnings,
             },
@@ -629,7 +624,7 @@ impl PeekHandle {
 mod tests {
     use super::*;
     use ferraid_core::array::OpKind;
-    use ferraid_core::meta::{ConfigPlacement, Guid};
+    use ferraid_core::meta::Guid;
 
     fn dummy_snapshot(seqno: u64) -> CoreSnapshot {
         CoreSnapshot {
@@ -649,10 +644,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
-                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
                 read_only: false,
-                intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },

@@ -1051,7 +1051,6 @@ mod tests {
     use super::*;
     use ferraid_core::array::{ArrayStats, RecoveryReport};
     use ferraid_core::disk::DiskMetrics;
-    use ferraid_core::meta::ConfigPlacement;
     use ferraid_proto::status::{
         ArrayState, ArrayStatus, MemberStatus, MetadataStatus, OpProgress, WindowedRate,
     };
@@ -1146,10 +1145,8 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
-                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus::default(),
                 read_only,
-                intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },

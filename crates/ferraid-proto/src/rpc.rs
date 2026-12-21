@@ -437,7 +437,6 @@ mod tests {
             version: "0.1.0".into(),
             pid: 4120,
             boot_id: 1734087325001,
-            uptime_secs: 42,
             uptime_ms: 42_000,
             status: ArrayStatus {
                 array_name: "tank".into(),
@@ -452,7 +451,6 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
-                config_placement: ConfigPlacement::All,
                 metadata: MetadataStatus {
                     config_placement: ConfigPlacement::All,
                     disk_copies: 2,
@@ -460,12 +458,12 @@ mod tests {
                     intent_dir: None,
                 },
                 read_only: false,
-                intent_degraded: false,
                 intent_degraded_members: Vec::new(),
                 warnings: Vec::new(),
             },
             disk_os: Vec::new(),
             vdevs: vec![VdevStatus {
+                dref: ferraid_core::disk_ref::DiskRef::Data(0),
                 label: "data-0".into(),
                 dev_id: 0,
                 bdev_path: "/dev/ublkb0".into(),
