@@ -67,7 +67,11 @@ pub enum FaultAction {
     /// `write_at` returns `Ok`, but the write lands at `target_off` (aligned
     /// down to `atomic_unit` and wrapped into `[0, len_bytes - len]`) instead
     /// of `off`, recording corruption on the landing range in the ledger and
-    /// leaving `off` stale.
+    /// leaving `off` stale. If the wrapped target equals `off`, it is shifted
+    /// deterministically by one `atomic_unit` (modulo the valid slot count) so
+    /// it never silently lands on the intended offset. On a single-slot window
+    /// (`len == win_len`), the misdirected write lands off-window (leaving
+    /// `off` stale).
     MisdirectedWrite { target_off: u64 },
 }
 
@@ -630,9 +634,25 @@ impl BlockDev for SimDev {
         let win_len = self.window_len(&st);
         let dest_off = if let Some(FaultAction::MisdirectedWrite { target_off }) = fault {
             let len = buf.len() as u64;
+            if len == 0 {
+                return Ok(());
+            }
             let max_off = win_len - len;
             let num_slots = (max_off / au) + 1;
-            let landed = self.base + (((target_off / au) % num_slots) * au);
+            if num_slots <= 1 {
+                // Single-slot window (e.g. a 1-block device or full-window write):
+                // no distinct in-bounds offset exists, so the misdirected write
+                // lands off-window — leaving `off` stale instead of silently
+                // writing to the intended offset.
+                return Ok(());
+            }
+            let intended_slot = off / au;
+            let mut slot = (target_off / au) % num_slots;
+            if slot == intended_slot {
+                slot = (slot + 1) % num_slots;
+            }
+            let landed = self.base + (slot * au);
+            debug_assert_ne!(landed, self.base + off);
             st.ledger.push(CorruptionRecord { off: landed, len });
             landed
         } else {
@@ -1231,6 +1251,102 @@ mod tests {
             }
         );
         assert_eq!(dev.fault_fires().misdirected_write, 2);
+    }
+
+    // F12: MisdirectedWrite must never silently wrap back onto the intended
+    // offset `off` (whether target_off == off directly, via modulo wrap, at the
+    // final slot, inside a slice, or on a 1-block device).
+    #[test]
+    fn misdirected_write_never_lands_on_intended_offset() {
+        let dev = SimDev::new(4096, substream(160, "dev"));
+        for s in 0..8u64 {
+            block_on(dev.write_at(s * 512, &buf_of((s + 1) as u8, 512))).unwrap();
+        }
+        block_on(dev.flush()).unwrap();
+
+        // 1. Direct collision: target_off == intended off (1024).
+        dev.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 1024 },
+        );
+        block_on(dev.write_at(1024, &buf_of(0xAA, 512))).unwrap();
+        block_on(dev.flush()).unwrap();
+        let rec0 = dev.ledger()[0];
+        assert_ne!(
+            rec0.off, 1024,
+            "direct collision must shift away from intended offset"
+        );
+        assert_eq!(rec0.off, 1536);
+        let snap = dev.durable_snapshot();
+        assert!(
+            sector_is(&snap, 2, 3),
+            "intended off=1024 must remain stale"
+        );
+        assert!(
+            sector_is(&snap, 3, 0xAA),
+            "shifted target off=1536 overwritten"
+        );
+
+        // 2. Modular wrap collision: 1024 + 4096 = 5120 wraps to slot 2 == intended off.
+        dev.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 5120 },
+        );
+        block_on(dev.write_at(1024, &buf_of(0xBB, 512))).unwrap();
+        block_on(dev.flush()).unwrap();
+        let rec1 = dev.ledger()[1];
+        assert_ne!(
+            rec1.off, 1024,
+            "wrapped collision must shift away from intended offset"
+        );
+        assert_eq!(rec1.off, 1536);
+        let snap = dev.durable_snapshot();
+        assert!(sector_is(&snap, 2, 3), "intended off=1024 still stale");
+        assert!(sector_is(&snap, 3, 0xBB));
+
+        // 3. Last valid slot collision (off = 3584, target_off = 3584) wraps to 0.
+        dev.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 3584 },
+        );
+        block_on(dev.write_at(3584, &buf_of(0xCC, 512))).unwrap();
+        block_on(dev.flush()).unwrap();
+        let rec2 = dev.ledger()[2];
+        assert_ne!(rec2.off, 3584);
+        assert_eq!(rec2.off, 0);
+        let snap = dev.durable_snapshot();
+        assert!(sector_is(&snap, 7, 8), "last slot must remain stale");
+        assert!(sector_is(&snap, 0, 0xCC), "wrapped shift landed at 0");
+
+        // 4. Sliced device collision stays strictly within slice bounds and != base + off.
+        let slice = dev.slice(1024, 2048).unwrap();
+        slice.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 512 },
+        );
+        block_on(slice.write_at(512, &buf_of(0xDD, 512))).unwrap();
+        block_on(slice.flush()).unwrap();
+        let rec3 = dev.ledger()[3];
+        assert_ne!(rec3.off, 1024 + 512);
+        assert!(rec3.off >= 1024 && rec3.off + 512 <= 3072);
+        assert_eq!(rec3.off, 2048);
+
+        // 5. Single-block device (win_len == atomic_unit == len): no distinct
+        //    in-bounds slot exists, so write lands off-window leaving off=0 stale.
+        let tiny = SimDev::new(512, substream(161, "tiny"));
+        block_on(tiny.write_at(0, &buf_of(0x55, 512))).unwrap();
+        block_on(tiny.flush()).unwrap();
+        tiny.push_fault(
+            OpKind::Write,
+            FaultAction::MisdirectedWrite { target_off: 0 },
+        );
+        block_on(tiny.write_at(0, &buf_of(0xEE, 512))).unwrap();
+        block_on(tiny.flush()).unwrap();
+        assert!(
+            sector_is(&tiny.durable_snapshot(), 0, 0x55),
+            "1-block device misdirected write must leave off=0 stale"
+        );
+        assert_eq!(tiny.fault_fires().misdirected_write, 1);
     }
 
     // power_cut_reordered drops older un-flushed ack_seqs while persisting newer

@@ -1096,10 +1096,11 @@ pub fn fuzz_parity_one(seed: u64, rounds: usize) -> Result<ParityFuzzSummary, Fa
             fuzz_parity_bytes_inner(&input, Some(&mut summary));
         }));
         if res.is_err() {
-            return Err(Failure {
+            return Err(Failure::parity(
                 seed,
-                context: format!("parity fuzz panicked at round {round}"),
-            });
+                None,
+                format!("parity fuzz panicked at round {round}"),
+            ));
         }
     }
 

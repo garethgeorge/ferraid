@@ -574,9 +574,12 @@ fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
 }
 
 fn run_guarded<F: FnOnce()>(seed: u64, parser: &str, round: usize, f: F) -> Result<(), Failure> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_| Failure {
-        seed,
-        context: format!("parser '{parser}' panicked at round {round}"),
+    catch_unwind(AssertUnwindSafe(f)).map_err(|_| {
+        Failure::parsers(
+            seed,
+            None,
+            format!("parser '{parser}' panicked at round {round}"),
+        )
     })
 }
 

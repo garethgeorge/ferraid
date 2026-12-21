@@ -1,28 +1,48 @@
 //! `SimExecutor`: a single-threaded, deterministic task executor.
 //!
-//! Unlike a real async runtime, `SimExecutor` runs exactly one poll per
-//! [`SimExecutor::step`] and chooses which runnable task to poll using a
-//! *seeded* RNG. That random pick is what actively explores task interleavings:
-//! the same master seed replays the identical schedule, and different seeds
-//! surface different orderings of concurrent device operations.
+//! Each [`SimExecutor::step`] picks a runnable task using a *seeded* RNG so
+//! the same master seed replays the identical schedule and different seeds
+//! explore different interleavings of concurrent device operations.
 //!
-//! Wakers are deliberately simple: each task carries an `Arc<AtomicBool>`
-//! ready-flag that its waker sets. The executor clears the flag before polling,
-//! so a task that re-wakes itself during the poll (e.g. via [`yield_now`])
-//! stays runnable. Everything is single-threaded; the atomics are only there to
-//! satisfy the `Waker` `Send + Sync` bound.
+//! By default (`reentrant = true`), cross-task `Waker::wake` / `wake_by_ref`
+//! calls randomly poll the awakened task *inline* (re-entrantly, bounded to
+//! [`MAX_INLINE_REENTRANT_DEPTH`] nested levels) using the same seeded RNG.
+//! This mirrors real synchronous/inline waker paths and immediately catches
+//! `RefCell` borrows erroneously held across `waker.wake()` (`P0-4` / `F3`).
+//! Already-borrowed self-wakes (such as [`yield_now`]) and active-stack cycles
+//! cleanly fall back to the deferred ready flag, and every inline poll is
+//! counted against the `step` counter and [`SimExecutor::run_until`] budget.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::seed;
+
+/// Maximum nested inline re-entrant wake depth per outer [`SimExecutor::step`].
+pub const MAX_INLINE_REENTRANT_DEPTH: usize = 4;
+
+/// Probability that an eligible cross-task wake polls the target task inline.
+const INLINE_WAKE_PROBABILITY: f64 = 0.5;
+
+/// Monotonic instance ID so a waker only ever triggers inline waking on the
+/// exact [`SimExecutor`] that created it (never influences RNG or ordering).
+static NEXT_EXEC_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Currently stepping executor on this thread, enabling safe (zero-`unsafe`)
+    /// `Send + Sync` [`FlagWaker`]s to perform inline re-entrant polls on the
+    /// single-threaded executor.
+    static ACTIVE_EXEC: RefCell<Option<Rc<RefCell<ExecState>>>> = const { RefCell::new(None) };
+}
 
 /// Opaque identifier for a spawned task. Assigned in spawn order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,42 +71,190 @@ pub enum RunOutcome {
     BudgetExceeded,
 }
 
-/// Waker payload: flips a task's ready-flag on wake.
-struct FlagWaker {
-    ready: Arc<AtomicBool>,
-}
-
-impl Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.ready.store(true, Ordering::Release);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ready.store(true, Ordering::Release);
-    }
-}
-
-struct Task {
-    future: Pin<Box<dyn Future<Output = ()>>>,
+struct TaskInner {
+    future: Option<Pin<Box<dyn Future<Output = ()>>>>,
     ready: Arc<AtomicBool>,
     waker: Waker,
 }
 
-/// Deterministic single-threaded executor. See the module docs.
-pub struct SimExecutor {
-    tasks: BTreeMap<TaskId, Task>,
+struct ExecState {
+    exec_id: u64,
+    tasks: BTreeMap<TaskId, Rc<RefCell<TaskInner>>>,
     next_id: u64,
     rng: ChaCha8Rng,
     step: u64,
+    reentrant: bool,
+    reentrant_depth: usize,
+    reentrant_polls: u64,
+    step_limit: Option<u64>,
+}
+
+/// RAII guard binding `ACTIVE_EXEC` for the duration of one `step()` and
+/// restoring the prior slot even across panics.
+struct ActiveExecGuard {
+    prev: Option<Rc<RefCell<ExecState>>>,
+}
+
+impl ActiveExecGuard {
+    fn enter(state: Rc<RefCell<ExecState>>) -> Self {
+        let prev = ACTIVE_EXEC.with(|cell| cell.borrow_mut().replace(state));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXEC.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// RAII guard decrementing `reentrant_depth` on return or unwind.
+struct DepthGuard(Rc<RefCell<ExecState>>);
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        self.0.borrow_mut().reentrant_depth -= 1;
+    }
+}
+
+/// RAII guard capping total steps (outer + inline) during `run_until`.
+struct StepLimitGuard {
+    state: Rc<RefCell<ExecState>>,
+    prev: Option<u64>,
+}
+
+impl StepLimitGuard {
+    fn enter(state: Rc<RefCell<ExecState>>, limit: u64) -> Self {
+        let prev = {
+            let mut st = state.borrow_mut();
+            let prev = st.step_limit;
+            st.step_limit = Some(prev.map_or(limit, |p| p.min(limit)));
+            prev
+        };
+        Self { state, prev }
+    }
+}
+
+impl Drop for StepLimitGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().step_limit = self.prev;
+    }
+}
+
+/// Poll `task_rc` once, returning `true` if the task completed.
+///
+/// Drops both the task's `RefCell` borrow and the executor's `RefCell` borrow
+/// before dropping a completed future (whose `Drop` may itself wake peers).
+fn poll_task(
+    exec_state: &Rc<RefCell<ExecState>>,
+    id: TaskId,
+    task_rc: &Rc<RefCell<TaskInner>>,
+) -> bool {
+    let completed_fut = {
+        let Ok(mut task) = task_rc.try_borrow_mut() else {
+            return false;
+        };
+        // Clear before polling so a self-wake during the poll re-arms the task.
+        task.ready.store(false, Ordering::Release);
+        let waker = task.waker.clone();
+        let Some(fut) = task.future.as_mut() else {
+            return true;
+        };
+        let mut cx = Context::from_waker(&waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(()) => task.future.take(),
+            Poll::Pending => return false,
+        }
+    };
+
+    {
+        let mut st = exec_state.borrow_mut();
+        st.tasks.remove(&id);
+    }
+    drop(completed_fut);
+    true
+}
+
+/// Waker payload: flips a task's ready-flag on wake and, when inline
+/// re-entrant waking is active on the current thread, randomly polls an
+/// unborrowed target task synchronously within the recursion and step bounds.
+struct FlagWaker {
+    ready: Arc<AtomicBool>,
+    exec_id: u64,
+    task_id: TaskId,
+}
+
+impl FlagWaker {
+    fn wake_inner(&self) {
+        self.ready.store(true, Ordering::Release);
+
+        let maybe_poll = ACTIVE_EXEC.with(|cell| {
+            let active = cell.borrow().clone()?;
+            let mut st = active.try_borrow_mut().ok()?;
+            if st.exec_id != self.exec_id
+                || !st.reentrant
+                || st.reentrant_depth >= MAX_INLINE_REENTRANT_DEPTH
+                || st.step_limit.is_some_and(|limit| st.step >= limit)
+            {
+                return None;
+            }
+            let target_rc = st.tasks.get(&self.task_id)?.clone();
+            // Skip tasks already borrowed on this call stack (e.g. `yield_now()`
+            // self-wakes or A -> B -> A cycles) and already-completed tasks
+            // BEFORE consuming scheduler RNG or step budget.
+            {
+                let guard = target_rc.try_borrow_mut().ok()?;
+                guard.future.as_ref()?;
+            }
+            if !st.rng.random_bool(INLINE_WAKE_PROBABILITY) {
+                return None;
+            }
+            st.step += 1;
+            st.reentrant_depth += 1;
+            st.reentrant_polls += 1;
+            drop(st);
+            Some((active, target_rc))
+        });
+
+        if let Some((active, target_rc)) = maybe_poll {
+            let _depth = DepthGuard(Rc::clone(&active));
+            poll_task(&active, self.task_id, &target_rc);
+        }
+    }
+}
+
+impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_inner();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_inner();
+    }
+}
+
+/// Deterministic single-threaded executor. See the module docs.
+pub struct SimExecutor {
+    state: Rc<RefCell<ExecState>>,
 }
 
 impl SimExecutor {
-    /// Build an executor whose scheduler draws from `rng`.
+    /// Build an executor whose scheduler draws from `rng` with bounded inline
+    /// re-entrant waking enabled by default (`F3`).
     pub fn new(rng: ChaCha8Rng) -> Self {
         Self {
-            tasks: BTreeMap::new(),
-            next_id: 0,
-            rng,
-            step: 0,
+            state: Rc::new(RefCell::new(ExecState {
+                exec_id: NEXT_EXEC_ID.fetch_add(1, Ordering::Relaxed),
+                tasks: BTreeMap::new(),
+                next_id: 0,
+                rng,
+                step: 0,
+                reentrant: true,
+                reentrant_depth: 0,
+                reentrant_polls: 0,
+                step_limit: None,
+            })),
         }
     }
 
@@ -95,75 +263,98 @@ impl SimExecutor {
         Self::new(seed::substream(master, "executor.scheduler"))
     }
 
+    /// Enable or disable bounded inline re-entrant waking (default: `true`).
+    pub fn set_reentrant(&mut self, enabled: bool) {
+        self.state.borrow_mut().reentrant = enabled;
+    }
+
+    /// Whether bounded inline re-entrant waking is currently enabled.
+    pub fn is_reentrant(&self) -> bool {
+        self.state.borrow().reentrant
+    }
+
+    /// Total number of inline re-entrant polls performed by this executor so far.
+    pub fn reentrant_poll_count(&self) -> u64 {
+        self.state.borrow().reentrant_polls
+    }
+
     /// Spawn a future. It becomes immediately runnable and is polled for the
     /// first time on a later [`step`](Self::step).
     pub fn spawn(&mut self, fut: impl Future<Output = ()> + 'static) -> TaskId {
-        let id = TaskId(self.next_id);
-        self.next_id += 1;
+        let mut st = self.state.borrow_mut();
+        let id = TaskId(st.next_id);
+        st.next_id += 1;
         let ready = Arc::new(AtomicBool::new(true));
         let waker = Waker::from(Arc::new(FlagWaker {
             ready: ready.clone(),
+            exec_id: st.exec_id,
+            task_id: id,
         }));
-        self.tasks.insert(
+        st.tasks.insert(
             id,
-            Task {
-                future: Box::pin(fut),
+            Rc::new(RefCell::new(TaskInner {
+                future: Some(Box::pin(fut)),
                 ready,
                 waker,
-            },
+            })),
         );
         id
     }
 
-    /// Poll exactly one runnable task, chosen via the scheduler RNG. Returns
+    /// Poll one runnable task, chosen via the scheduler RNG (plus any bounded
+    /// inline re-entrant polls triggered by cross-task wakes). Returns
     /// [`StepOutcome::Idle`] without advancing the counter when nothing is
     /// runnable.
     pub fn step(&mut self) -> StepOutcome {
-        // Deterministic candidate order (BTreeMap yields sorted TaskIds).
-        let runnable: Vec<TaskId> = self
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.ready.load(Ordering::Acquire))
-            .map(|(id, _)| *id)
-            .collect();
-        if runnable.is_empty() {
-            return StepOutcome::Idle;
-        }
-        let id = runnable[self.rng.random_range(0..runnable.len())];
-        self.step += 1;
-
-        let task = self.tasks.get_mut(&id).expect("picked task exists");
-        // Clear before polling so a self-wake during the poll re-arms the task.
-        task.ready.store(false, Ordering::Release);
-        let mut cx = Context::from_waker(&task.waker);
-        match task.future.as_mut().poll(&mut cx) {
-            Poll::Ready(()) => {
-                self.tasks.remove(&id);
-                StepOutcome::Completed(id)
+        let (id, task_rc) = {
+            let mut st = self.state.borrow_mut();
+            // Deterministic candidate order (BTreeMap yields sorted TaskIds).
+            let runnable: Vec<TaskId> = st
+                .tasks
+                .iter()
+                .filter(|(_, t)| t.borrow().ready.load(Ordering::Acquire))
+                .map(|(id, _)| *id)
+                .collect();
+            if runnable.is_empty() {
+                return StepOutcome::Idle;
             }
-            Poll::Pending => StepOutcome::Polled(id),
+            let id = runnable[st.rng.random_range(0..runnable.len())];
+            st.step += 1;
+            let task_rc = Rc::clone(st.tasks.get(&id).expect("picked task exists"));
+            (id, task_rc)
+        };
+
+        let _active = ActiveExecGuard::enter(Rc::clone(&self.state));
+        if poll_task(&self.state, id, &task_rc) {
+            StepOutcome::Completed(id)
+        } else {
+            StepOutcome::Polled(id)
         }
     }
 
-    /// Step until no task is runnable. Returns the number of steps taken.
+    /// Step until no task is runnable. Returns the total number of polls taken
+    /// (including any inline re-entrant polls).
     pub fn run_until_stalled(&mut self) -> u64 {
-        let start = self.step;
+        let start = self.step_count();
         while !matches!(self.step(), StepOutcome::Idle) {}
-        self.step - start
+        self.step_count() - start
     }
 
-    /// Step until `pred` returns true, at most `budget` steps.
+    /// Step until `pred` returns true, at most `budget` total polls (counting
+    /// both outer `step()` polls and inline re-entrant polls).
     ///
     /// `pred` is checked before each step and once more if the executor
     /// stalls. Distinguishes predicate satisfaction, stall (ran out of
     /// runnable work), and budget exhaustion.
     pub fn run_until(&mut self, mut pred: impl FnMut() -> bool, budget: u64) -> RunOutcome {
-        let mut taken = 0u64;
+        let start_step = self.step_count();
+        let limit = start_step.saturating_add(budget);
+        let _limit_guard = StepLimitGuard::enter(Rc::clone(&self.state), limit);
         loop {
             if pred() {
                 return RunOutcome::PredicateMet;
             }
-            if taken >= budget {
+            if self.step_count() - start_step >= budget {
                 return RunOutcome::BudgetExceeded;
             }
             if matches!(self.step(), StepOutcome::Idle) {
@@ -173,24 +364,27 @@ impl SimExecutor {
                     RunOutcome::Stalled
                 };
             }
-            taken += 1;
         }
     }
 
     /// True once every task has completed (or been cleared).
     pub fn is_idle(&self) -> bool {
-        self.tasks.is_empty()
+        self.state.borrow().tasks.is_empty()
     }
 
     /// Number of polls performed so far (the logical "step" clock).
     pub fn step_count(&self) -> u64 {
-        self.step
+        self.state.borrow().step
     }
 
     /// Crash semantics: drop every task future without completing it. Models a
     /// process kill where in-flight operations simply vanish.
     pub fn clear_tasks(&mut self) {
-        self.tasks.clear();
+        let dropped: Vec<Rc<RefCell<TaskInner>>> = {
+            let mut st = self.state.borrow_mut();
+            std::mem::take(&mut st.tasks).into_values().collect()
+        };
+        drop(dropped);
     }
 }
 
@@ -223,8 +417,9 @@ impl Future for YieldNow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::cell::Cell;
+    use std::future::poll_fn;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Record the order in which 10 competing tasks are polled for `seed`.
     fn poll_order(seed: u64) -> Vec<u64> {
@@ -306,5 +501,303 @@ mod tests {
         assert!(!ex.is_idle());
         ex.clear_tasks();
         assert!(ex.is_idle());
+    }
+
+    /// Ping-pong cross-task wake trace exercising randomized inline re-entrant waking.
+    fn ping_pong_trace(seed: u64, reentrant: bool) -> (Vec<&'static str>, u64, u64) {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let turn = Rc::new(Cell::new(0u32));
+        let waiter_a: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let waiter_b: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+
+        let mut ex = SimExecutor::from_seed(seed);
+        assert!(ex.is_reentrant(), "re-entrant waking must be on by default");
+        ex.set_reentrant(reentrant);
+
+        // Task A runs on even turns and wakes Task B after advancing the turn.
+        {
+            let trace = Rc::clone(&trace);
+            let turn = Rc::clone(&turn);
+            let wa = Rc::clone(&waiter_a);
+            let wb = Rc::clone(&waiter_b);
+            ex.spawn(async move {
+                for expected in (0..24u32).step_by(2) {
+                    poll_fn(|cx| {
+                        if turn.get() == expected {
+                            Poll::Ready(())
+                        } else {
+                            *wa.borrow_mut() = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    trace.borrow_mut().push("A");
+                    turn.set(expected + 1);
+                    let w = wb.borrow_mut().take();
+                    if let Some(w) = w {
+                        w.wake();
+                    }
+                }
+            });
+        }
+
+        // Task B runs on odd turns and wakes Task A after advancing the turn.
+        {
+            let trace = Rc::clone(&trace);
+            let turn = Rc::clone(&turn);
+            let wa = Rc::clone(&waiter_a);
+            let wb = Rc::clone(&waiter_b);
+            ex.spawn(async move {
+                for expected in (1..24u32).step_by(2) {
+                    poll_fn(|cx| {
+                        if turn.get() == expected {
+                            Poll::Ready(())
+                        } else {
+                            *wb.borrow_mut() = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    trace.borrow_mut().push("B");
+                    turn.set(expected + 1);
+                    let w = wa.borrow_mut().take();
+                    if let Some(w) = w {
+                        w.wake();
+                    }
+                }
+            });
+        }
+
+        ex.run_until_stalled();
+        assert!(ex.is_idle());
+        (
+            Rc::try_unwrap(trace).unwrap().into_inner(),
+            ex.reentrant_poll_count(),
+            ex.step_count(),
+        )
+    }
+
+    #[test]
+    fn reentrant_waking_fires_and_is_seed_deterministic() {
+        let (trace_a, reent_a, steps_a) = ping_pong_trace(0xF3_0001, true);
+        let (trace_b, reent_b, steps_b) = ping_pong_trace(0xF3_0001, true);
+        assert_eq!(trace_a.len(), 24);
+        assert_eq!(trace_a, trace_b);
+        assert_eq!(reent_a, reent_b);
+        assert_eq!(steps_a, steps_b);
+        assert!(
+            reent_a > 0,
+            "inline re-entrant waking must fire during cross-task wakes"
+        );
+
+        let (_, reent_off, _) = ping_pong_trace(0xF3_0001, false);
+        assert_eq!(
+            reent_off, 0,
+            "disabling re-entrant waking must suppress inline polls"
+        );
+    }
+
+    #[test]
+    fn reentrant_waker_catches_refcell_borrow_held_across_wake() {
+        // Models the P0-4 bug class: Task A holds a RefCell::borrow_mut() across
+        // `waker.wake()` while waking Task B, which borrows the same RefCell on
+        // poll. Inline re-entrant waking must catch this immediately with a
+        // BorrowMutError panic.
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let shared: Rc<RefCell<(u32, Option<Waker>)>> = Rc::new(RefCell::new((0, None)));
+            let mut ex = SimExecutor::from_seed(0xBAD_0001);
+
+            // Task B: parks on `shared`, then mutably borrows `shared` on resume.
+            {
+                let shared = Rc::clone(&shared);
+                ex.spawn(async move {
+                    for round in 1..=64u32 {
+                        poll_fn(|cx| {
+                            let mut st = shared.borrow_mut();
+                            if st.0 >= round {
+                                Poll::Ready(())
+                            } else {
+                                st.1 = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                });
+            }
+
+            // Task A: BUGGILY holds `borrow_mut()` across `w.wake()`.
+            {
+                let shared = Rc::clone(&shared);
+                ex.spawn(async move {
+                    for round in 1..=64u32 {
+                        yield_now().await;
+                        let mut st = shared.borrow_mut();
+                        st.0 = round;
+                        if let Some(w) = st.1.take() {
+                            // BUG: `st` (RefMut) is still held across wake()!
+                            w.wake();
+                        }
+                    }
+                });
+            }
+
+            ex.run_until_stalled();
+        }));
+
+        assert!(
+            caught.is_err(),
+            "SimExecutor's default inline re-entrant waker must panic on a RefCell borrow held across wake()"
+        );
+
+        // Thread-local ACTIVE_EXEC must have unwound cleanly so subsequent
+        // executors on this thread continue to work normally.
+        let mut ex = SimExecutor::from_seed(123);
+        ex.spawn(async {
+            yield_now().await;
+        });
+        ex.run_until_stalled();
+        assert!(ex.is_idle());
+    }
+
+    #[test]
+    fn reentrant_recursion_depth_is_bounded() {
+        // Chain of 10 tasks where T_k wakes T_{k+1} inside poll().
+        // Track live nested poll frames: 1 outer poll + at most
+        // MAX_INLINE_REENTRANT_DEPTH inline frames.
+        const CHAIN: usize = 10;
+        let mut overall_max_frames = 0usize;
+        for seed in 0..32u64 {
+            let cur_frames = Rc::new(Cell::new(0usize));
+            let max_frames = Rc::new(Cell::new(0usize));
+            let ready_flags: Vec<Rc<Cell<bool>>> =
+                (0..CHAIN).map(|_| Rc::new(Cell::new(false))).collect();
+            let wakers: Vec<Rc<RefCell<Option<Waker>>>> =
+                (0..CHAIN).map(|_| Rc::new(RefCell::new(None))).collect();
+
+            let mut ex = SimExecutor::from_seed(0xD397_0000 + seed);
+            for k in 0..CHAIN {
+                let cur = Rc::clone(&cur_frames);
+                let max = Rc::clone(&max_frames);
+                let my_ready = Rc::clone(&ready_flags[k]);
+                let my_waker = Rc::clone(&wakers[k]);
+                let next_ready = ready_flags.get(k + 1).cloned();
+                let next_waker = wakers.get(k + 1).cloned();
+                ex.spawn(async move {
+                    poll_fn(|cx| {
+                        let d = cur.get() + 1;
+                        cur.set(d);
+                        if d > max.get() {
+                            max.set(d);
+                        }
+                        let out = if k == 0 || my_ready.get() {
+                            if let Some(nr) = &next_ready {
+                                nr.set(true);
+                            }
+                            if let Some(nw) = &next_waker {
+                                let w = nw.borrow_mut().take();
+                                if let Some(w) = w {
+                                    w.wake();
+                                }
+                            }
+                            Poll::Ready(())
+                        } else {
+                            *my_waker.borrow_mut() = Some(cx.waker().clone());
+                            Poll::Pending
+                        };
+                        cur.set(d - 1);
+                        out
+                    })
+                    .await;
+                });
+            }
+            // Let downstream tasks park first by spawning a kick-off trigger?
+            // With randomized scheduling, across 32 seeds many chains park
+            // before T0 fires; also check the depth ceiling unconditionally.
+            ex.run_until_stalled();
+            assert!(ex.is_idle());
+            let mf = max_frames.get();
+            assert!(
+                mf <= 1 + MAX_INLINE_REENTRANT_DEPTH,
+                "seed {seed}: observed {mf} nested poll frames, exceeding 1 + {MAX_INLINE_REENTRANT_DEPTH}"
+            );
+            overall_max_frames = overall_max_frames.max(mf);
+        }
+        assert!(
+            overall_max_frames >= 2,
+            "expected nested inline re-entrant polls across chain seeds, max frames was {overall_max_frames}"
+        );
+    }
+
+    #[test]
+    fn step_budget_counts_inline_reentrant_polls_exactly() {
+        let mut saw_reentrant = false;
+        for seed in 0..8u64 {
+            let turn = Rc::new(Cell::new(0u64));
+            let wa: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+            let wb: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+            let mut ex = SimExecutor::from_seed(0xB0D9_0000 + seed);
+
+            {
+                let turn = Rc::clone(&turn);
+                let wa = Rc::clone(&wa);
+                let wb = Rc::clone(&wb);
+                ex.spawn(async move {
+                    loop {
+                        poll_fn(|cx| {
+                            if turn.get().is_multiple_of(2) {
+                                Poll::Ready(())
+                            } else {
+                                *wa.borrow_mut() = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        turn.set(turn.get() + 1);
+                        let w = wb.borrow_mut().take();
+                        if let Some(w) = w {
+                            w.wake();
+                        }
+                    }
+                });
+            }
+            {
+                let turn = Rc::clone(&turn);
+                let wa = Rc::clone(&wa);
+                let wb = Rc::clone(&wb);
+                ex.spawn(async move {
+                    loop {
+                        poll_fn(|cx| {
+                            if !turn.get().is_multiple_of(2) {
+                                Poll::Ready(())
+                            } else {
+                                *wb.borrow_mut() = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        turn.set(turn.get() + 1);
+                        let w = wa.borrow_mut().take();
+                        if let Some(w) = w {
+                            w.wake();
+                        }
+                    }
+                });
+            }
+
+            assert_eq!(ex.run_until(|| false, 17), RunOutcome::BudgetExceeded);
+            assert_eq!(
+                ex.step_count(),
+                17,
+                "step budget must count inline re-entrant polls without overshoot"
+            );
+            if ex.reentrant_poll_count() > 0 {
+                saw_reentrant = true;
+            }
+        }
+        assert!(
+            saw_reentrant,
+            "expected at least one inline re-entrant poll during budgeted ping-pong"
+        );
     }
 }

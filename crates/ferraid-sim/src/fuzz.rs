@@ -74,8 +74,63 @@ use crate::exec::yield_now;
 use crate::testkit::{self, RigParams, SimRig};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
+/// Unified fuzzing profile tier (`F1`).
+///
+/// Every tier enables the full adversarial surface (`adversarial`, `chaos`,
+/// `shapes`, `external_intent`, `epoch_fencing`, `reentrant_wakers`) by
+/// default; tiers vary only depth (`phases`, `lanes_per_epoch`) and iteration
+/// budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzProfile {
+    /// Fast smoke profile for host tests and quick local checks.
+    Smoke,
+    /// Default thorough profile (`just fuzz-all`, canaries, CI).
+    #[default]
+    Standard,
+    /// Deep soak profile (`just fuzz-deep`).
+    Deep,
+}
+
+impl FuzzProfile {
+    pub const ALL: [Self; 3] = [Self::Smoke, Self::Standard, Self::Deep];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smoke => "smoke",
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "smoke" => Some(Self::Smoke),
+            "standard" => Some(Self::Standard),
+            "deep" => Some(Self::Deep),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FuzzProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for FuzzProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("unknown fuzz profile '{s}' (expected smoke|standard|deep)"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FuzzConfig {
+    /// Profile tier used to construct this config (emitted in [`Failure`] repro output).
+    pub profile: Option<FuzzProfile>,
     pub phases: u32,
     pub lanes_per_epoch: u32,
     /// Crash phases sample larger step cuts and more of them.
@@ -89,71 +144,168 @@ pub struct FuzzConfig {
     /// bitmaps, `P=3`, extreme ragged skew `>=8..16x`, sub-region tiny disks),
     /// mixed `atomic_unit ∈ {512, 4096}`, and offline `topology_phase`.
     pub shapes: bool,
+    /// Exercise `IntentLocation::External` (both `DegradeIntent` and
+    /// `FailClosed`) and `DiskTarget::Intent` fault injection (`F10`).
+    pub external_intent: bool,
+    /// Exercise stale-parity replug / epoch-fencing scenarios (`F10`).
+    pub epoch_fencing: bool,
+    /// Enable randomized bounded inline re-entrant waking on `SimExecutor` (`F3`).
+    pub reentrant_wakers: bool,
+}
+
+impl Default for FuzzConfig {
+    fn default() -> Self {
+        Self::from_profile(FuzzProfile::Standard)
+    }
 }
 
 impl FuzzConfig {
+    /// Build a [`FuzzConfig`] from a unified [`FuzzProfile`] tier (`F1`).
+    ///
+    /// All profiles (including the default [`FuzzProfile::Standard`]) enable
+    /// `adversarial`, `chaos`, `shapes`, `external_intent`, `epoch_fencing`,
+    /// and `reentrant_wakers`.
+    pub fn from_profile(profile: FuzzProfile) -> Self {
+        let (phases, lanes_per_epoch) = match profile {
+            FuzzProfile::Smoke => (6, 12),
+            FuzzProfile::Standard => (12, 20),
+            FuzzProfile::Deep => (18, 28),
+        };
+        Self {
+            profile: Some(profile),
+            phases,
+            lanes_per_epoch,
+            adversarial: true,
+            chaos: true,
+            shapes: true,
+            external_intent: true,
+            epoch_fencing: true,
+            reentrant_wakers: true,
+        }
+    }
+
     pub fn small() -> Self {
         Self {
+            profile: None,
             phases: 4,
             lanes_per_epoch: 10,
             adversarial: false,
             chaos: false,
             shapes: false,
+            external_intent: false,
+            epoch_fencing: false,
+            reentrant_wakers: true,
         }
     }
+
     pub fn default_cfg() -> Self {
-        Self {
-            phases: 8,
-            lanes_per_epoch: 16,
-            adversarial: false,
-            chaos: false,
-            shapes: false,
-        }
+        Self::from_profile(FuzzProfile::Standard)
     }
+
     pub fn adversarial() -> Self {
         Self {
+            profile: None,
             phases: 14,
             lanes_per_epoch: 24,
             adversarial: true,
             chaos: false,
             shapes: false,
+            external_intent: false,
+            epoch_fencing: false,
+            reentrant_wakers: true,
         }
     }
+
     pub fn shapes() -> Self {
         Self {
+            profile: None,
             phases: 8,
             lanes_per_epoch: 16,
             adversarial: true,
             chaos: false,
             shapes: true,
+            external_intent: false,
+            epoch_fencing: false,
+            reentrant_wakers: true,
         }
     }
+
     pub fn chaos() -> Self {
-        Self {
-            phases: 12,
-            lanes_per_epoch: 20,
-            adversarial: true,
-            chaos: true,
-            shapes: true,
-        }
+        Self::from_profile(FuzzProfile::Standard)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    pub suite: &'static str,
+    pub profile: Option<FuzzProfile>,
     pub seed: u64,
     pub context: String,
+}
+
+impl Failure {
+    pub fn new(
+        suite: &'static str,
+        profile: Option<FuzzProfile>,
+        seed: u64,
+        context: impl Into<String>,
+    ) -> Self {
+        Self {
+            suite,
+            profile,
+            seed,
+            context: context.into(),
+        }
+    }
+
+    pub fn array(seed: u64, profile: Option<FuzzProfile>, context: impl Into<String>) -> Self {
+        Self::new("array", profile, seed, context)
+    }
+
+    pub fn config_2pc(seed: u64, profile: Option<FuzzProfile>, context: impl Into<String>) -> Self {
+        Self::new("config-2pc", profile, seed, context)
+    }
+
+    pub fn parsers(seed: u64, profile: Option<FuzzProfile>, context: impl Into<String>) -> Self {
+        Self::new("parsers", profile, seed, context)
+    }
+
+    pub fn parity(seed: u64, profile: Option<FuzzProfile>, context: impl Into<String>) -> Self {
+        Self::new("parity", profile, seed, context)
+    }
+
+    pub fn with_profile(mut self, profile: Option<FuzzProfile>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Copy-pasteable `ferraid-fuzz` CLI invocation reproducing this failure.
+    pub fn repro_command(&self) -> String {
+        match self.profile {
+            Some(p) => format!(
+                "ferraid-fuzz --suite {} --profile {} --seed {:#x} --iters 1",
+                self.suite, p, self.seed
+            ),
+            None => format!(
+                "ferraid-fuzz --suite {} --seed {:#x} --iters 1",
+                self.suite, self.seed
+            ),
+        }
+    }
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "fuzz failure (repro: ferraid-fuzz --seed {:#x} --iters 1): {}",
-            self.seed, self.context
+            "fuzz failure (repro: {}): {}",
+            self.repro_command(),
+            self.context
         )
     }
 }
+
+impl std::error::Error for Failure {}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FuzzSummary {
@@ -271,6 +423,8 @@ pub struct FuzzSummary {
     pub cancel_rebuild_runs: u32,
     /// Multi-crash `cursor_granule` checkpointed rebuild resumes (`replace_disk_at_cursor`).
     pub multi_crash_checkpoint_resumes: u32,
+    /// Inline re-entrant task polls executed by `SimExecutor` during the run (`F3`).
+    pub reentrant_polls: u64,
 }
 
 impl std::ops::AddAssign for FuzzSummary {
@@ -327,6 +481,7 @@ impl std::ops::AddAssign for FuzzSummary {
         self.cancel_scrub_runs += rhs.cancel_scrub_runs;
         self.cancel_rebuild_runs += rhs.cancel_rebuild_runs;
         self.multi_crash_checkpoint_resumes += rhs.multi_crash_checkpoint_resumes;
+        self.reentrant_polls += rhs.reentrant_polls;
     }
 }
 
@@ -845,7 +1000,9 @@ struct Harness {
 macro_rules! ensure {
     ($h:expr, $cond:expr, $($arg:tt)*) => {
         if !$cond {
-            return Err(Failure { seed: $h.seed, context: format!($($arg)*) });
+            return Err(Failure {
+            suite: "array",
+            profile: None, seed: $h.seed, context: format!($($arg)*) });
         }
     };
 }
@@ -866,6 +1023,8 @@ impl Harness {
         what: &str,
     ) -> Result<T, Failure> {
         testkit::try_drive(&mut self.exe, fut).map_err(|out| Failure {
+            suite: "array",
+            profile: None,
             seed: self.seed,
             context: format!("{what}: executor stalled/budget ({out:?})"),
         })
@@ -882,6 +1041,8 @@ impl Harness {
             what,
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: self.seed,
             context: format!("{what}: {context}"),
         })
@@ -901,6 +1062,8 @@ impl Harness {
             None,
         )
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed: self.seed,
             context: format!("{what}: write hole — {e}"),
         })
@@ -995,8 +1158,13 @@ fn committed(events: &[Ev], lanes: &[Lane]) -> Vec<usize> {
 }
 
 pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
+    fuzz_one_inner(seed, cfg).map_err(|f| f.with_profile(cfg.profile))
+}
+
+fn fuzz_one_inner(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
     let geo = pick_geometry(seed, cfg);
     let mut exe = SimExecutor::from_seed(seed);
+    exe.set_reentrant(cfg.reentrant_wakers);
 
     let rig = {
         let g = geo.clone();
@@ -1009,7 +1177,12 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         let taken = slot.borrow_mut().take();
         taken
             .expect("rig future completed")
-            .map_err(|context| Failure { seed, context })?
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?
     };
 
     let shadow = geo
@@ -1071,8 +1244,14 @@ pub fn fuzz_one(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "final settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("final audit")?;
+    h.summary.reentrant_polls = h.exe.reentrant_poll_count();
     Ok(h.summary)
 }
 
@@ -1128,7 +1307,12 @@ fn probe_granule_locks(
                 },
                 what,
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
             h.shadow[v][off as usize..off as usize + len].copy_from_slice(&pay);
         } else if let Some(v) = exclude_vdev
             && h.geo.data_lens[v] > off
@@ -1149,7 +1333,12 @@ fn probe_granule_locks(
                     },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             ensure!(
                 h,
                 got == expected,
@@ -1239,6 +1428,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         );
         if !matches!(out, RunOutcome::PredicateMet) {
             return Err(Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context: format!("workload+scrub phase: executor stalled/budget ({out:?})"),
             });
@@ -1246,10 +1437,14 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         let werr = wres.borrow_mut().take().unwrap();
         let repaired = sres.borrow_mut().take().unwrap();
         werr.map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
         let repaired = repaired.map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -1266,6 +1461,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
             "workload+scrub settle",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -1351,6 +1548,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1359,6 +1558,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1367,6 +1568,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                         .take()
                         .unwrap()
                         .map_err(|context| Failure {
+                            suite: "array",
+                            profile: None,
                             seed: h.seed,
                             context,
                         })?;
@@ -1453,6 +1656,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1461,6 +1666,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1469,6 +1676,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1553,6 +1762,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1561,6 +1772,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1569,6 +1782,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -1594,6 +1809,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
             "workload+verify/cancel settle",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -1614,6 +1831,8 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         "workload phase",
     )?;
     res.map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -1895,14 +2114,24 @@ fn crash_workload(
             async move { reopen_rig(&g, data, parity, intents).await },
             "crash reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     // Oracle: committed lanes exact (unless demoted); all lanes legal
     // per-sector; adopt.
@@ -1935,7 +2164,12 @@ fn crash_workload(
             },
             "post-recovery reads",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     for (k, l) in lanes.iter().enumerate() {
         let got = &read_back[k];
@@ -1970,7 +2204,12 @@ fn crash_workload(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "post-crash settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("post-recovery audit")
 }
 
@@ -2074,6 +2313,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
         "pre-corrupt settle",
     )?
     .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -2133,6 +2374,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                     "corrupt verify partial before cancel",
                 )?
                 .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context,
                 })?;
@@ -2173,6 +2416,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                 "corrupt read-only verify",
             )?
             .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context,
             })?;
@@ -2302,6 +2547,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -2310,6 +2557,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                     .take()
                     .unwrap()
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -2318,6 +2567,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                         .take()
                         .unwrap()
                         .map_err(|context| Failure {
+                            suite: "array",
+                            profile: None,
                             seed: h.seed,
                             context,
                         })?;
@@ -2335,6 +2586,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
                     "post-corrupt-verify-race settle",
                 )?
                 .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context,
                 })?;
@@ -2369,6 +2622,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
             "scrub",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -2422,6 +2677,8 @@ fn cancel_rebuild_with_writers(
                 .core
                 .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed,
                     context: format!("cancel-rebuild replace: {e}"),
                 })?;
@@ -2440,11 +2697,18 @@ fn cancel_rebuild_with_writers(
                     async move { g.create_intent(&sp_int, pcover, true).await },
                     "cancel-rebuild spare intent",
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             h.rig
                 .core
                 .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed,
                     context: format!("cancel-rebuild replace: {e}"),
                 })?;
@@ -2598,17 +2862,32 @@ fn cancel_rebuild_with_writers(
         .borrow_mut()
         .take()
         .unwrap()
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     wres1
         .borrow_mut()
         .take()
         .unwrap()
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     let cursor = cres
         .borrow_mut()
         .take()
         .unwrap()
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     ensure!(
         h,
@@ -2637,7 +2916,12 @@ fn cancel_rebuild_with_writers(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "post-cancel_rebuild settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.verify_shadow("post-cancel_rebuild shadow")?;
     h.summary.cancelled_jobs += 1;
     h.summary.cancel_rebuild_runs += 1;
@@ -2679,7 +2963,12 @@ fn live_flushed_write_surviving(
         },
         what,
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.shadow[v][off as usize..off as usize + pay.len()].copy_from_slice(&pay);
     Ok(())
 }
@@ -2710,7 +2999,12 @@ fn reopen_recover_resume_at_cursor(
                     async move { reopen_rig(&g, data, parity, intents).await },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             h.rig = rig;
             h.rig.core.mark_absent(target);
             let core = h.rig.core.clone();
@@ -2719,7 +3013,12 @@ fn reopen_recover_resume_at_cursor(
                     async move { core.recover().await.map_err(|e| e.to_string()) },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             ensure!(
                 h,
                 rec.unrecoverable_granules == 0,
@@ -2733,6 +3032,8 @@ fn reopen_recover_resume_at_cursor(
             let win_len = h.geo.data_lens[i as usize];
             if check_oob {
                 let bad_win = spare.slice(0, win_len).map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed,
                     context: format!("{what} oob slice: {e}"),
                 })?;
@@ -2748,6 +3049,8 @@ fn reopen_recover_resume_at_cursor(
                 );
             }
             let win = spare.slice(0, win_len).map_err(|e| Failure {
+                suite: "array",
+                profile: None,
                 seed,
                 context: format!("{what} resume slice: {e}"),
             })?;
@@ -2755,6 +3058,8 @@ fn reopen_recover_resume_at_cursor(
                 .core
                 .replace_disk_at_cursor(target, win, None, cursor)
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed,
                     context: format!("{what} replace_disk_at_cursor({cursor}): {e}"),
                 })?;
@@ -2766,7 +3071,12 @@ fn reopen_recover_resume_at_cursor(
                     async move { reopen_rig_degraded(&g, data, parity, intents, &fp).await },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             h.rig = rig;
             let core = h.rig.core.clone();
             let rec = h
@@ -2774,7 +3084,12 @@ fn reopen_recover_resume_at_cursor(
                     async move { core.recover().await.map_err(|e| e.to_string()) },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             ensure!(
                 h,
                 rec.unrecoverable_granules == 0,
@@ -2806,11 +3121,18 @@ fn reopen_recover_resume_at_cursor(
                     async move { g2.create_intent(&sp_int, pcover, true).await },
                     what,
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
             h.rig
                 .core
                 .replace_disk_at_cursor(target, spare.clone(), Some(ilog), cursor)
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed,
                     context: format!("{what} parity replace_disk_at_cursor({cursor}): {e}"),
                 })?;
@@ -2869,7 +3191,12 @@ fn multi_crash_checkpoint_rebuild(
                 async move { core.rebuild_step(step1).await.map_err(|e| e.to_string()) },
                 "ckpt rebuild leg1",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         ensure!(
             h,
             rep1.progress.cursor == step1 && rep1.progress.cursor > 0 && !rep1.progress.done,
@@ -2887,7 +3214,12 @@ fn multi_crash_checkpoint_rebuild(
             async move { sp.flush().await.map_err(|e| e.to_string()) },
             "ckpt rebuild leg1 spare flush",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     ensure!(
         h,
@@ -2903,7 +3235,12 @@ fn multi_crash_checkpoint_rebuild(
                 async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
                 "ckpt rebuild leg1 unflushed step",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         ensure!(
             h,
             !extra.progress.done,
@@ -2926,7 +3263,12 @@ fn multi_crash_checkpoint_rebuild(
                 async move { core.rebuild_step(step2).await.map_err(|e| e.to_string()) },
                 "ckpt rebuild leg2",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         ensure!(
             h,
             rep2.progress.cursor == cursor_1 + step2
@@ -2946,7 +3288,12 @@ fn multi_crash_checkpoint_rebuild(
             async move { sp.flush().await.map_err(|e| e.to_string()) },
             "ckpt rebuild leg2 spare flush",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     ensure!(
         h,
@@ -2961,7 +3308,12 @@ fn multi_crash_checkpoint_rebuild(
                 async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
                 "ckpt rebuild leg2 unflushed step",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         ensure!(
             h,
             !extra2.progress.done,
@@ -3046,11 +3398,21 @@ fn multi_crash_checkpoint_rebuild(
         wres.borrow_mut()
             .take()
             .unwrap()
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         rres.borrow_mut()
             .take()
             .unwrap()
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         h.shadow[rv][roff as usize..roff as usize + rpay.len()].copy_from_slice(&rpay);
     } else {
         let core = h.rig.core.clone();
@@ -3065,7 +3427,12 @@ fn multi_crash_checkpoint_rebuild(
             },
             "ckpt rebuild leg3",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
 
     let writes_after = disk_dev_writes(&h.rig.core, target);
@@ -3088,7 +3455,12 @@ fn multi_crash_checkpoint_rebuild(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "ckpt rebuild final settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.verify_shadow("ckpt rebuild final read-back")?;
     h.audit_durable("ckpt rebuild final audit")?;
     h.summary.multi_crash_checkpoint_resumes += 1;
@@ -3108,6 +3480,8 @@ fn fail_rebuild_phase(
         "pre-fail settle",
     )?
     .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -3174,6 +3548,8 @@ fn fail_rebuild_phase(
                 .core
                 .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context: format!("replace: {e}"),
                 })?;
@@ -3193,6 +3569,8 @@ fn fail_rebuild_phase(
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context,
                 })?;
@@ -3200,6 +3578,8 @@ fn fail_rebuild_phase(
                 .core
                 .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context: format!("replace: {e}"),
                 })?;
@@ -3231,6 +3611,8 @@ fn fail_rebuild_phase(
                 "parity rebuild first step",
             )?
             .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context,
             })?;
@@ -3249,6 +3631,8 @@ fn fail_rebuild_phase(
                         "mid-parity-rebuild clear_idle",
                     )?
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -3274,20 +3658,35 @@ fn fail_rebuild_phase(
                         async move { reopen_rig(&g, data, parity, intents).await },
                         "mid-rebuild reopen",
                     )?
-                    .map_err(|context| Failure { seed, context })?;
+                    .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
+                        seed,
+                        context,
+                    })?;
                 h.rig = rig;
                 let core = h.rig.core.clone();
                 h.drive(
                     async move { core.recover().await.map_err(|e| e.to_string()) },
                     "mid-rebuild recover",
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
                 let core = h.rig.core.clone();
                 h.drive(
                     async move { core.settle().await.map_err(|e| e.to_string()) },
                     "mid-rebuild post-recover settle",
                 )?
-                .map_err(|context| Failure { seed, context })?;
+                .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
+                    seed,
+                    context,
+                })?;
                 return h.audit_durable("mid-parity-rebuild crash recovery audit");
             }
             let ckpt_prob = if cfg.adversarial { 0.70 } else { 0.35 };
@@ -3325,6 +3724,8 @@ fn fail_rebuild_phase(
             "rebuild",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -3336,6 +3737,8 @@ fn fail_rebuild_phase(
         "post-rebuild settle",
     )?
     .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -3448,6 +3851,8 @@ fn replace_and_rebuild_victim(
                 .core
                 .replace_disk(target, spare.clone(), None)
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context: format!("replace ({spare_label}): {e}"),
                 })?;
@@ -3466,6 +3871,8 @@ fn replace_and_rebuild_victim(
                     "spare intent",
                 )?
                 .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context,
                 })?;
@@ -3473,6 +3880,8 @@ fn replace_and_rebuild_victim(
                 .core
                 .replace_disk(target, spare.clone(), Some(log))
                 .map_err(|e| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context: format!("replace ({spare_label}): {e}"),
                 })?;
@@ -3489,6 +3898,8 @@ fn replace_and_rebuild_victim(
                 "rebuild first step",
             )?
             .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context,
             })?;
@@ -3504,6 +3915,8 @@ fn replace_and_rebuild_victim(
                     "mid-rebuild clear_idle",
                 )?
                 .map_err(|context| Failure {
+                    suite: "array",
+                    profile: None,
                     seed: h.seed,
                     context,
                 })?;
@@ -3529,7 +3942,12 @@ fn replace_and_rebuild_victim(
             },
             "rebuild to completion",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     Ok(())
 }
@@ -3551,10 +3969,14 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
     let g = h.geo.clone();
     let rig = testkit::try_drive(&mut exe, async move { build_rig(scratch_seed, &g).await })
         .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("beyond-tolerance build stalled ({out:?})"),
         })?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -3581,10 +4003,14 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
             Ok::<_, String>(())
         })
         .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("beyond-tolerance writes stalled ({out:?})"),
         })?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -3616,10 +4042,14 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
             core.recover().await.map_err(|e| e.to_string())
         })
         .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("beyond-tolerance recover stalled ({out:?})"),
         })?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?
@@ -3657,10 +4087,14 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
             Ok::<_, String>(())
         })
         .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("beyond-tolerance reads stalled ({out:?})"),
         })?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -3698,6 +4132,8 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         "pre-degraded settle",
     )?
     .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -3942,6 +4378,8 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
             "degraded unreadable-data survivor flush",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -3966,6 +4404,8 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
                 "degraded extra dirty flush",
             )?
             .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context,
             })?;
@@ -3982,6 +4422,8 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
     h.summary.degraded_reads_raced += *degraded_reads.borrow();
     if let Some(context) = read_err.borrow_mut().take() {
         return Err(Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         });
@@ -4033,7 +4475,12 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
             async move { reopen_rig(&g, data, parity, intents).await },
             "degraded-crash reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     for v in &victims {
         if v.absent {
@@ -4056,7 +4503,12 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
             async move { core.recover().await.map_err(|e| e.to_string()) },
             "degraded-crash recover",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     ensure!(
         h,
         rec_report.unrecoverable_granules == 0,
@@ -4106,7 +4558,12 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
                 },
                 "degraded post-recovery reads",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         for (k, l) in lanes.iter().enumerate() {
             let got = &read_back[k];
             let baseline =
@@ -4145,7 +4602,12 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "degraded post-crash settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     // Raw survivor parity audit (applicable whenever no data disk was
     // intentionally stand-in-corrupted for Absent).
@@ -4165,6 +4627,8 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
             Some(&live),
         )
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("degraded post-recovery audit (survivors): write hole — {e}"),
         })?;
@@ -4209,7 +4673,12 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "degraded-crash post-rebuild settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("degraded-crash post-rebuild audit")?;
 
     // Periodically verify `> P` missing unrecoverable-granule accounting on a
@@ -4249,6 +4718,8 @@ fn chaos_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         "pre-chaos settle",
     )?
     .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
         seed: h.seed,
         context,
     })?;
@@ -4391,14 +4862,24 @@ fn chaos_fault_storm_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "chaos storm reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "chaos storm recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let committed_set = committed(&events, &lanes);
     if !committed_set.is_empty() {
@@ -4422,7 +4903,12 @@ fn chaos_fault_storm_scenario(
             },
             "chaos storm post-recovery reads",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     for (k, l) in lanes.iter().enumerate() {
         let got = &read_back[k];
@@ -4455,7 +4941,12 @@ fn chaos_fault_storm_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "chaos storm settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("chaos storm post-recovery audit")
 }
 
@@ -4488,6 +4979,8 @@ fn chaos_mid_rebuild_parity_scenario(
             "chaos parity spare intent",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -4495,6 +4988,8 @@ fn chaos_mid_rebuild_parity_scenario(
         .core
         .replace_disk(target, spare.clone(), Some(log))
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("chaos parity replace: {e}"),
         })?;
@@ -4587,14 +5082,24 @@ fn chaos_mid_rebuild_parity_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "chaos mid-rebuild reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "chaos mid-rebuild recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let committed_set = committed(&events, &lanes);
     if !committed_set.is_empty() {
@@ -4618,7 +5123,12 @@ fn chaos_mid_rebuild_parity_scenario(
             },
             "chaos mid-rebuild reads",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     for (k, l) in lanes.iter().enumerate() {
         let got = &read_back[k];
@@ -4649,7 +5159,12 @@ fn chaos_mid_rebuild_parity_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "chaos mid-rebuild settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("chaos mid-rebuild parity audit")
 }
 
@@ -4694,6 +5209,8 @@ fn chaos_cascaded_rebuild_scenario(
                     .core
                     .replace_disk(target, spare1.clone(), None)
                     .map_err(|e| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context: format!("chaos replace1: {e}"),
                     })?;
@@ -4712,6 +5229,8 @@ fn chaos_cascaded_rebuild_scenario(
                         "chaos spare1 intent",
                     )?
                     .map_err(|context| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context,
                     })?;
@@ -4719,6 +5238,8 @@ fn chaos_cascaded_rebuild_scenario(
                     .core
                     .replace_disk(target, spare1.clone(), Some(log))
                     .map_err(|e| Failure {
+                        suite: "array",
+                        profile: None,
                         seed: h.seed,
                         context: format!("chaos replace1: {e}"),
                     })?;
@@ -4734,6 +5255,8 @@ fn chaos_cascaded_rebuild_scenario(
                 "chaos self-fail step1",
             )?
             .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
                 seed: h.seed,
                 context,
             })?;
@@ -4771,6 +5294,8 @@ fn chaos_cascaded_rebuild_scenario(
             "chaos self-fail settle",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -4814,6 +5339,8 @@ fn chaos_cascaded_rebuild_scenario(
             "chaos b1 intent",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -4821,6 +5348,8 @@ fn chaos_cascaded_rebuild_scenario(
         .core
         .replace_disk(v1, spare1.clone(), Some(log))
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context: format!("chaos b1 replace: {e}"),
         })?;
@@ -4835,6 +5364,8 @@ fn chaos_cascaded_rebuild_scenario(
             "chaos b1 step",
         )?
         .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
             seed: h.seed,
             context,
         })?;
@@ -4914,7 +5445,12 @@ fn chaos_cascaded_rebuild_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "chaos cascade reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     h.rig.core.fail_disk_for_recovery(v2);
     let core = h.rig.core.clone();
@@ -4922,7 +5458,12 @@ fn chaos_cascaded_rebuild_scenario(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "chaos cascade recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let committed_set = committed(&events, &lanes);
     if !committed_set.is_empty() {
@@ -4946,7 +5487,12 @@ fn chaos_cascaded_rebuild_scenario(
             },
             "chaos cascade reads",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     for (k, l) in lanes.iter().enumerate() {
         let got = &read_back[k];
         let baseline = &shadow_baseline[l.vdev][l.off as usize..l.off as usize + l.payload.len()];
@@ -4979,7 +5525,12 @@ fn chaos_cascaded_rebuild_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "chaos cascade settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("chaos cascade final audit")
 }
 
@@ -5070,14 +5621,24 @@ fn chaos_reordered_cache_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "reordered-cache reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "reordered-cache recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let committed_set = committed(&events, &lanes);
     if !committed_set.is_empty() {
@@ -5101,7 +5662,12 @@ fn chaos_reordered_cache_scenario(
             },
             "reordered-cache post-recovery reads",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     for (k, l) in lanes.iter().enumerate() {
         let got = &read_back[k];
@@ -5134,7 +5700,12 @@ fn chaos_reordered_cache_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "reordered-cache settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("reordered-cache post-recovery audit")
 }
 
@@ -5181,7 +5752,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "phantom/misdirected prime write",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     h.shadow[v][off as usize..off as usize + len as usize].copy_from_slice(&prime_pay);
 
@@ -5223,7 +5799,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "parity phantom/misdirected write+settle",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     h.shadow[v][off as usize..off as usize + len as usize].copy_from_slice(&pay2);
 
@@ -5258,7 +5839,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "parity phantom/misdirected scrub",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     ensure!(
         h,
         report.repaired_parity >= 1,
@@ -5300,7 +5886,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "data phantom write+settle",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     let d_fired = h.rig.data[dv].fault_fires().phantom_write - d_before.phantom_write;
     h.rig.data[dv].clear_faults();
@@ -5322,7 +5913,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "data phantom scrub",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     ensure!(
         h,
         report.repaired_parity >= 1,
@@ -5346,7 +5942,12 @@ fn chaos_phantom_misdirected_scenario(
             },
             "data phantom post-scrub lock-leak probe",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     h.shadow[dv][d_off as usize..d_off as usize + d_len as usize].copy_from_slice(&d_pay);
     h.audit_durable("data phantom post-probe audit")?;
@@ -5511,7 +6112,12 @@ fn verify_and_adopt_legal(
             },
             what,
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     for (v, img) in images {
         let au = h.rig.data[v].atomic_unit() as usize;
@@ -5655,14 +6261,24 @@ fn chaos_straggler_markov_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "straggler-markov stage1 reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "straggler-markov stage1 recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let all_vdevs: Vec<usize> = (0..h.geo.data_lens.len()).collect();
     verify_and_adopt_legal(h, &all_vdevs, &legal, "straggler-markov stage1 oracle")?;
@@ -5671,7 +6287,12 @@ fn chaos_straggler_markov_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "straggler-markov stage1 settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("straggler-markov stage1 audit")?;
 
     // --- Stage 2: degraded straggler + Markov storm + overlapping wide lanes
@@ -5784,7 +6405,12 @@ fn chaos_straggler_markov_scenario(
     ci_counters2.fold_into(&mut h.summary);
     h.summary.degraded_reads_raced += *degraded_reads.borrow();
     if let Some(context) = read_err.borrow_mut().take() {
-        return Err(Failure { seed, context });
+        return Err(Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        });
     }
     for (d, before) in h.rig.data.iter().chain(&h.rig.parity).zip(before_fires2) {
         let after = d.fault_fires();
@@ -5807,7 +6433,12 @@ fn chaos_straggler_markov_scenario(
             async move { reopen_rig(&g, data, parity, intents).await },
             "straggler-markov stage2 reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     h.rig.core.fail_disk_for_recovery(victim_ref);
     let core = h.rig.core.clone();
@@ -5815,7 +6446,12 @@ fn chaos_straggler_markov_scenario(
         async move { core.recover().await.map_err(|e| e.to_string()) },
         "straggler-markov stage2 recover",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let survivors: Vec<usize> = (0..h.geo.data_lens.len())
         .filter(|&v| v != d_victim)
@@ -5829,7 +6465,12 @@ fn chaos_straggler_markov_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "straggler-markov stage2 settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("straggler-markov stage2 audit")?;
 
     h.summary.extreme_straggler_runs += 1;
@@ -5870,6 +6511,8 @@ fn chaos_chained_cascade_scenario(
         .core
         .replace_disk(d0, s1.clone(), None)
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed,
             context: format!("cascade replace s1: {e}"),
         })?;
@@ -5881,7 +6524,12 @@ fn chaos_chained_cascade_scenario(
             async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
             "cascade s1 partial rebuild",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
 
     // 3. fail(p0) mid-rebuild (when P >= 2), plus a flushed surviving write so
     //    degraded-start recovery has genuine dirty work.
@@ -5907,7 +6555,12 @@ fn chaos_chained_cascade_scenario(
             },
             "cascade surviving write+flush",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
         h.shadow[d_live][..len].copy_from_slice(&pay);
     }
 
@@ -5929,7 +6582,12 @@ fn chaos_chained_cascade_scenario(
             async move { reopen_rig_degraded(&g, data, parity, intents, &fp).await },
             "cascade degraded reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     h.rig.core.mark_absent(d0);
 
@@ -5939,7 +6597,12 @@ fn chaos_chained_cascade_scenario(
             async move { core.recover().await.map_err(|e| e.to_string()) },
             "cascade degraded recover",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     ensure!(
         h,
         rec.unrecoverable_granules == 0,
@@ -5957,6 +6620,8 @@ fn chaos_chained_cascade_scenario(
         .core
         .replace_disk(d0, s2.clone(), None)
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed,
             context: format!("cascade replace s2: {e}"),
         })?;
@@ -5968,7 +6633,12 @@ fn chaos_chained_cascade_scenario(
             async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
             "cascade s2 partial rebuild",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig.data[d0_idx].kill();
     h.rig.core.fail_disk(d0);
     if !step2.progress.done {
@@ -6012,7 +6682,12 @@ fn chaos_chained_cascade_scenario(
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "cascade final settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     let core = h.rig.core.clone();
     let scrub = h
@@ -6027,7 +6702,12 @@ fn chaos_chained_cascade_scenario(
             },
             "cascade final scrub",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     ensure!(
         h,
         scrub.repaired_parity == 0,
@@ -6056,7 +6736,12 @@ fn topology_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
         async move { core.settle().await.map_err(|e| e.to_string()) },
         "pre-topology settle",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("pre-topology audit")?;
 
     let n_data = h.geo.data_lens.len();
@@ -6164,7 +6849,12 @@ fn topo_add_data_disk(
             async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo add_data reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
@@ -6174,7 +6864,12 @@ fn topo_add_data_disk(
         },
         "topo add_data resync",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     // Write into the newly added data disk (past old_pcover if pcover grew!).
     let w_align = h.rig.core.vdev_io_align(new_idx).unwrap_or(512) as u64;
@@ -6199,7 +6894,12 @@ fn topo_add_data_disk(
             },
             "topo add_data probe write",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     h.shadow[new_idx][w_off as usize..w_off as usize + w_len].copy_from_slice(&pay);
     h.verify_shadow("topo add_data shadow")?;
@@ -6227,7 +6927,12 @@ fn topo_remove_data_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(), F
             async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo remove_data reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
@@ -6237,7 +6942,12 @@ fn topo_remove_data_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(), F
         },
         "topo remove_data resync",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
 
     h.verify_shadow("topo remove_data shadow")?;
     h.audit_durable("topo remove_data audit")?;
@@ -6274,7 +6984,12 @@ fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(),
                 async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
                 "topo remove_parity reopen",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         h.rig = rig;
         let core = h.rig.core.clone();
         h.drive(
@@ -6284,7 +6999,12 @@ fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(),
             },
             "topo remove_parity resync",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
         h.audit_durable("topo remove_parity audit")?;
 
         // Post-removal degraded-read shadow check: fail one data disk so
@@ -6305,7 +7025,12 @@ fn topo_remove_parity_disk(h: &mut Harness, trng: &mut ChaCha8Rng) -> Result<(),
                 async move { reopen_rig(&g, data, parity, intents).await },
                 "topo remove_parity clean reopen",
             )?
-            .map_err(|context| Failure { seed, context })?;
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed,
+                context,
+            })?;
         h.rig = rig;
     }
 
@@ -6350,7 +7075,12 @@ fn topo_add_parity_disk(
             async move { reopen_rig_all_dirty(&g, data, parity, intents).await },
             "topo add_parity reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     let core = h.rig.core.clone();
     h.drive(
@@ -6360,7 +7090,12 @@ fn topo_add_parity_disk(
         },
         "topo add_parity resync",
     )?
-    .map_err(|context| Failure { seed, context })?;
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed,
+        context,
+    })?;
     h.audit_durable("topo add_parity audit")?;
 
     // Fail Data(0) plus all OLD parity disks so reconstruction MUST rely on
@@ -6382,7 +7117,12 @@ fn topo_add_parity_disk(
             async move { reopen_rig(&g, data, parity, intents).await },
             "topo add_parity clean reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
 
     h.summary.topo_add_parity += 1;
@@ -6410,6 +7150,8 @@ fn topo_replace_with_larger_spare(
     );
     // Clamp the spare's member slice strictly to the original usable length.
     let member = spare.slice(0, orig_len).map_err(|e| Failure {
+        suite: "array",
+        profile: None,
         seed,
         context: format!("topo larger spare slice: {e}"),
     })?;
@@ -6417,6 +7159,8 @@ fn topo_replace_with_larger_spare(
         .core
         .replace_disk(target, member, None)
         .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
             seed,
             context: format!("topo larger spare replace: {e}"),
         })?;
@@ -6435,7 +7179,12 @@ fn topo_replace_with_larger_spare(
             },
             "topo larger spare rebuild",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
 
     // Write right up to the clamped tail boundary (`orig_len - align`) and
@@ -6457,7 +7206,12 @@ fn topo_replace_with_larger_spare(
             },
             "topo larger spare tail write",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     }
     h.shadow[i][tail_off as usize..orig_len as usize].copy_from_slice(&pay);
 
@@ -6487,10 +7241,94 @@ fn topo_replace_with_larger_spare(
             async move { reopen_rig(&g, data, parity, intents).await },
             "topo larger spare reopen",
         )?
-        .map_err(|context| Failure { seed, context })?;
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        })?;
     h.rig = rig;
     h.verify_shadow("topo larger spare post-reopen shadow")?;
     h.audit_durable("topo larger spare post-reopen audit")?;
     h.summary.topo_larger_spare += 1;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_profile_parse_display_and_default() {
+        assert_eq!(FuzzProfile::default(), FuzzProfile::Standard);
+        for profile in FuzzProfile::ALL {
+            let s = profile.as_str();
+            assert_eq!(profile.to_string(), s);
+            assert_eq!(FuzzProfile::parse(s), Some(profile));
+            assert_eq!(s.parse::<FuzzProfile>().unwrap(), profile);
+        }
+        assert_eq!(FuzzProfile::parse("unknown"), None);
+        assert!("chaos".parse::<FuzzProfile>().is_err());
+    }
+
+    #[test]
+    fn fuzz_config_profiles_enable_full_adversarial_surface() {
+        let def = FuzzConfig::default();
+        let std_cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
+        assert_eq!(def.profile, Some(FuzzProfile::Standard));
+        assert_eq!(def.phases, std_cfg.phases);
+        assert_eq!(def.lanes_per_epoch, std_cfg.lanes_per_epoch);
+
+        for profile in FuzzProfile::ALL {
+            let cfg = FuzzConfig::from_profile(profile);
+            assert_eq!(cfg.profile, Some(profile));
+            assert!(cfg.adversarial, "{profile} must enable adversarial");
+            assert!(cfg.chaos, "{profile} must enable chaos");
+            assert!(cfg.shapes, "{profile} must enable shapes");
+            assert!(cfg.external_intent, "{profile} must enable external_intent");
+            assert!(cfg.epoch_fencing, "{profile} must enable epoch_fencing");
+            assert!(
+                cfg.reentrant_wakers,
+                "{profile} must enable reentrant_wakers"
+            );
+        }
+
+        let smoke = FuzzConfig::from_profile(FuzzProfile::Smoke);
+        let deep = FuzzConfig::from_profile(FuzzProfile::Deep);
+        assert!(smoke.phases < std_cfg.phases && std_cfg.phases < deep.phases);
+        assert!(
+            smoke.lanes_per_epoch < std_cfg.lanes_per_epoch
+                && std_cfg.lanes_per_epoch < deep.lanes_per_epoch
+        );
+
+        // default_cfg() maps cleanly to Standard.
+        let legacy_def = FuzzConfig::default_cfg();
+        assert_eq!(legacy_def.profile, Some(FuzzProfile::Standard));
+        assert!(legacy_def.chaos && legacy_def.shapes && legacy_def.reentrant_wakers);
+    }
+
+    #[test]
+    fn failure_display_emits_suite_and_profile_repro_flags() {
+        let with_profile = Failure::array(0x1234, Some(FuzzProfile::Standard), "boom");
+        assert_eq!(
+            with_profile.repro_command(),
+            "ferraid-fuzz --suite array --profile standard --seed 0x1234 --iters 1"
+        );
+        assert_eq!(
+            with_profile.to_string(),
+            "fuzz failure (repro: ferraid-fuzz --suite array --profile standard --seed 0x1234 --iters 1): boom"
+        );
+
+        let deep = Failure::config_2pc(0xCAFE, Some(FuzzProfile::Deep), "split brain");
+        assert_eq!(
+            deep.to_string(),
+            "fuzz failure (repro: ferraid-fuzz --suite config-2pc --profile deep --seed 0xcafe --iters 1): split brain"
+        );
+
+        let no_profile = Failure::parsers(0x99, None, "panic");
+        assert_eq!(
+            no_profile.to_string(),
+            "fuzz failure (repro: ferraid-fuzz --suite parsers --seed 0x99 --iters 1): panic"
+        );
+    }
 }

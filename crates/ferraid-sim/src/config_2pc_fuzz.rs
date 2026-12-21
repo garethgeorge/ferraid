@@ -195,17 +195,23 @@ fn verify_converged_state(
     let seq = mirror.seqno();
     if seq < committed_seqno {
         return Err(Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!("{context}: seqno regressed {seq} < {committed_seqno}"),
         });
     }
     let expected_name = target.model.get(&seq).ok_or_else(|| Failure {
+        suite: "config-2pc",
+        profile: None,
         seed,
         context: format!("{context}: seqno {seq} missing from model"),
     })?;
     let current = mirror.current();
     if &current.array_name != expected_name {
         return Err(Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!(
                 "{context}: seqno {seq} name mismatch: got {:?}, expected {:?}",
@@ -215,6 +221,8 @@ fn verify_converged_state(
     }
     if current.lineage.len() > MAX_LINEAGE_ENTRIES {
         return Err(Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!(
                 "{context}: lineage length {} exceeds max {MAX_LINEAGE_ENTRIES}",
@@ -232,6 +240,8 @@ fn verify_converged_state(
             async move { read_both_slots(&d, Some(&guid)).await }
         })
         .map_err(|e| Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!("{context}: {origin:?} {idx} read_both_slots err: {e}"),
         })?;
@@ -240,6 +250,8 @@ fn verify_converged_state(
                 && doc.phase == CommitPhase::Tentative
             {
                 return Err(Failure {
+                    suite: "config-2pc",
+                    profile: None,
                     seed,
                     context: format!(
                         "{context}: {origin:?} {idx} slot {slot_idx} still has Tentative seqno {}",
@@ -254,15 +266,21 @@ fn verify_converged_state(
             async move { read_best(&d, Some(&guid)).await }
         })
         .map_err(|e| Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!("{context}: {origin:?} {idx} read_best err: {e}"),
         })?
         .ok_or_else(|| Failure {
+            suite: "config-2pc",
+            profile: None,
             seed,
             context: format!("{context}: {origin:?} {idx} missing config slot"),
         })?;
         if best.phase != CommitPhase::Committed || best.seqno != seq || best.meta != current {
             return Err(Failure {
+                suite: "config-2pc",
+                profile: None,
                 seed,
                 context: format!(
                     "{context}: {origin:?} {idx} slot mismatch (phase={:?}, seq={}, expected={seq})",
@@ -320,6 +338,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
         ),
     )
     .map_err(|e| Failure {
+        suite: "config-2pc",
+        profile: None,
         seed,
         context: format!("initial format failed: {e}"),
     })?;
@@ -348,11 +368,15 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                 });
                 mirror = m_out;
                 let s = res.map_err(|e| Failure {
+                    suite: "config-2pc",
+                    profile: None,
                     seed,
                     context: format!("round {round} clean update failed: {e}"),
                 })?;
                 if s <= committed_seqno {
                     return Err(Failure {
+                        suite: "config-2pc",
+                        profile: None,
                         seed,
                         context: format!(
                             "round {round} seqno did not advance: {s} <= {committed_seqno}"
@@ -433,6 +457,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     Err((Some(rep), _)) if rep == expected_victim => {}
                     other => {
                         return Err(Failure {
+                            suite: "config-2pc",
+                            profile: None,
                             seed,
                             context: format!(
                                 "round {round} expected failed replica {expected_victim:?}, got {other:?}"
@@ -480,6 +506,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                             m.update(|doc| doc.array_name = rn).await
                         })
                         .map_err(|e| Failure {
+                            suite: "config-2pc",
+                            profile: None,
                             seed,
                             context: format!("round {round} post-prune retry update failed: {e}"),
                         })?;
@@ -507,6 +535,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     async move { ConfigMirror::read_agree(replicas, Some(&array_guid)).await }
                 })
                 .map_err(|e| Failure {
+                    suite: "config-2pc",
+                    profile: None,
                     seed,
                     context: format!("round {round} post-fault read_agree failed: {e}"),
                 })?;
@@ -521,6 +551,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     (m, rep)
                 });
                 let report = report.map_err(|e| Failure {
+                    suite: "config-2pc",
+                    profile: None,
                     seed,
                     context: format!("round {round} post-fault roll_forward failed: {e}"),
                 })?;
@@ -529,6 +561,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
                     let replica_idx = disks.len() + rh;
                     if !report.repropagated.contains(&replica_idx) {
                         return Err(Failure {
+                            suite: "config-2pc",
+                            profile: None,
                             seed,
                             context: format!(
                                 "round {round} host {rh} (replica {replica_idx}) read-errored during read_agree but was not repropagated: {:?}",
@@ -615,6 +649,8 @@ pub fn fuzz_config_2pc_one(seed: u64) -> Result<Config2pcSummary, Failure> {
 
                 let (reassembled, _) = assemble_all(&mut ex, &disks, &disk_ids, &hosts, array_guid)
                     .map_err(|e| Failure {
+                        suite: "config-2pc",
+                        profile: None,
                         seed,
                         context: format!("round {round} post-cut assemble failed: {e}"),
                     })?;

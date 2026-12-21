@@ -20,5 +20,8 @@ pub mod testkit;
 pub use dev::{
     CorruptionRecord, DEFAULT_ATOMIC_UNIT, FaultAction, FaultFires, OpKind, SimDev, SimDevSnapshot,
 };
-pub use exec::{RunOutcome, SimExecutor, StepOutcome, TaskId, YieldNow, yield_now};
+pub use exec::{
+    MAX_INLINE_REENTRANT_DEPTH, RunOutcome, SimExecutor, StepOutcome, TaskId, YieldNow, yield_now,
+};
+pub use fuzz::FuzzProfile;
 pub use seed::substream;

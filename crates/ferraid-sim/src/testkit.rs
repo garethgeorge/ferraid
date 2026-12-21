@@ -27,7 +27,10 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, ParityMemberInit};
+use ferraid_core::array::{
+    ArrayCore, ArrayError, DataMemberInit, ExternalIntentErrorPolicy, IntentLocation,
+    ParityMemberInit,
+};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
@@ -77,16 +80,17 @@ pub fn intent_dev_len(pcover: u64, region: u64) -> u64 {
     ferraid_core::intent::device_len_required(rc)
 }
 
-/// Format a fresh intent log on standalone `dev`; `all_dirty` marks every
-/// region (the spare-replacement / recreate-after-damage path).
-pub async fn create_intent(
+/// Format a fresh intent log on standalone `dev` with an explicit `region_count`;
+/// `all_dirty` marks every region (the spare-replacement / recreate-after-damage
+/// path).
+pub async fn create_intent_with_regions(
     dev: &SimDev,
     region: u64,
-    pcover: u64,
+    region_count: u64,
     uuid: [u8; 16],
     all_dirty: bool,
 ) -> Result<IntentLog<SimDev>, String> {
-    let rc = pcover.div_ceil(region).max(1);
+    let rc = region_count.max(1);
     let mut parity_uuid = uuid;
     parity_uuid[15] ^= 0x5A;
     if parity_uuid == [0u8; 16] {
@@ -106,6 +110,36 @@ pub async fn create_intent(
     Ok(log)
 }
 
+/// Format a fresh intent log on standalone `dev`; `all_dirty` marks every
+/// region (the spare-replacement / recreate-after-damage path).
+pub async fn create_intent(
+    dev: &SimDev,
+    region: u64,
+    pcover: u64,
+    uuid: [u8; 16],
+    all_dirty: bool,
+) -> Result<IntentLog<SimDev>, String> {
+    let rc = pcover.div_ceil(region).max(1);
+    create_intent_with_regions(dev, region, rc, uuid, all_dirty).await
+}
+
+/// Reopen one parity disk's standalone intent log with an explicit `region_count`
+/// fallback, recreating all-dirty when no valid A/B header exists.
+pub async fn open_or_recreate_intent_with_regions(
+    dev: &SimDev,
+    region: u64,
+    region_count: u64,
+    uuid: [u8; 16],
+) -> Result<IntentLog<SimDev>, String> {
+    match IntentLog::open(dev.clone()).await {
+        Ok(log) => Ok(log),
+        Err(IntentError::NoValidHeader) => {
+            create_intent_with_regions(dev, region, region_count, uuid, true).await
+        }
+        Err(e) => Err(format!("intent open: {e}")),
+    }
+}
+
 /// Reopen one parity disk's standalone intent log, mirroring the daemon: a log
 /// with no valid header (torn beyond both A/B slots) is recreated ALL-DIRTY —
 /// full recovery for that disk, the safe direction.
@@ -115,11 +149,8 @@ pub async fn open_or_recreate_intent(
     pcover: u64,
     uuid: [u8; 16],
 ) -> Result<IntentLog<SimDev>, String> {
-    match IntentLog::open(dev.clone()).await {
-        Ok(log) => Ok(log),
-        Err(IntentError::NoValidHeader) => create_intent(dev, region, pcover, uuid, true).await,
-        Err(e) => Err(format!("intent open: {e}")),
-    }
+    let rc = pcover.div_ceil(region).max(1);
+    open_or_recreate_intent_with_regions(dev, region, rc, uuid).await
 }
 
 /// An `ArrayCore` plus handles to the underlying SimDevs (the durable images
@@ -271,6 +302,348 @@ pub fn open_sim_core(
     ArrayCore::new(layout, io_align, d_inits, p_inits)
 }
 
+/// Intent-log placement + fatal-error policy for a simulated parity member
+/// (`F10` / `F11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SimIntentMode {
+    /// Dedicated GPT intent partition on the parity disk (`IntentLocation::OnDisk`).
+    #[default]
+    OnDisk,
+    /// Off-array host intent file (`IntentLocation::External`) with the chosen
+    /// fatal-error policy.
+    External(ExternalIntentErrorPolicy),
+}
+
+/// How a healthy parity member's intent log should be initialized on assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentInitMode {
+    /// Format a fresh clean intent log (`all_dirty = false`).
+    CreateClean,
+    /// Format a fresh all-dirty intent log (`all_dirty = true`).
+    CreateAllDirty,
+    /// Open an existing intent log, recreating all-dirty on `NoValidHeader`.
+    OpenOrRecreate,
+}
+
+/// Declarative boot descriptor for one simulated data slot (`F11`).
+///
+/// Maps directly onto [`DataMemberInit<SimDev>`] without fake stand-in
+/// [`SimDev`]s: `Absent` and `Failed` carry only geometry (`len_bytes`,
+/// `io_align`) and hold zero backing device handle.
+#[derive(Clone, Debug)]
+pub enum DataSlotSpec {
+    /// Present, healthy data device (optionally clamped to `usable_len` via
+    /// `SimDev::slice(0, usable_len)` for ragged or larger-spare cases).
+    Healthy {
+        dev: SimDev,
+        usable_len: Option<u64>,
+    },
+    /// Present data disk already marked `Failed` in config whose handle is
+    /// retained solely so `recover()` can read its frozen bytes.
+    FailedForRecovery {
+        dev: SimDev,
+        usable_len: Option<u64>,
+    },
+    /// Permanently failed data disk with no open device handle.
+    Failed { len_bytes: u64, io_align: u32 },
+    /// Vanished/absent data disk with no open device handle.
+    Absent { len_bytes: u64, io_align: u32 },
+}
+
+impl DataSlotSpec {
+    pub fn healthy(dev: SimDev) -> Self {
+        Self::Healthy {
+            dev,
+            usable_len: None,
+        }
+    }
+
+    pub fn healthy_clamped(dev: SimDev, usable_len: u64) -> Self {
+        Self::Healthy {
+            dev,
+            usable_len: Some(usable_len),
+        }
+    }
+
+    pub fn failed_for_recovery(dev: SimDev) -> Self {
+        Self::FailedForRecovery {
+            dev,
+            usable_len: None,
+        }
+    }
+
+    pub fn failed_for_recovery_clamped(dev: SimDev, usable_len: u64) -> Self {
+        Self::FailedForRecovery {
+            dev,
+            usable_len: Some(usable_len),
+        }
+    }
+
+    pub fn failed(len_bytes: u64, io_align: u32) -> Self {
+        Self::Failed {
+            len_bytes,
+            io_align,
+        }
+    }
+
+    pub fn absent(len_bytes: u64, io_align: u32) -> Self {
+        Self::Absent {
+            len_bytes,
+            io_align,
+        }
+    }
+
+    /// Convert into a typed [`DataMemberInit<SimDev>`] for `slot`.
+    pub fn into_init(self, slot: DataSlot) -> Result<DataMemberInit<SimDev>, String> {
+        let clamp = |dev: SimDev, usable_len: Option<u64>| -> Result<SimDev, String> {
+            match usable_len {
+                Some(len) if len != dev.len_bytes() => {
+                    dev.slice(0, len).map_err(|e| format!("data slice: {e}"))
+                }
+                _ => Ok(dev),
+            }
+        };
+        match self {
+            Self::Healthy { dev, usable_len } => Ok(DataMemberInit::Healthy {
+                slot,
+                dev: clamp(dev, usable_len)?,
+            }),
+            Self::FailedForRecovery { dev, usable_len } => Ok(DataMemberInit::FailedForRecovery {
+                slot,
+                dev: clamp(dev, usable_len)?,
+            }),
+            Self::Failed {
+                len_bytes,
+                io_align,
+            } => Ok(DataMemberInit::Failed {
+                slot,
+                len_bytes,
+                io_align,
+            }),
+            Self::Absent {
+                len_bytes,
+                io_align,
+            } => Ok(DataMemberInit::Absent {
+                slot,
+                len_bytes,
+                io_align,
+            }),
+        }
+    }
+}
+
+/// Declarative boot descriptor for one simulated parity slot (`F11`).
+///
+/// Maps directly onto [`ParityMemberInit<SimDev>`] with zero stand-in handles
+/// for `Failed` / `Absent` parity slots, and records [`SimIntentMode`] so
+/// [`assemble_sim_core`] configures on-disk vs external intent policy cleanly.
+#[derive(Clone, Debug)]
+pub enum ParitySlotSpec {
+    Healthy {
+        dev: SimDev,
+        intent_dev: SimDev,
+        intent_init: IntentInitMode,
+        intent_mode: SimIntentMode,
+        intent_regions: Option<u64>,
+    },
+    Failed {
+        len_bytes: u64,
+        io_align: u32,
+    },
+    Absent {
+        len_bytes: u64,
+        io_align: u32,
+    },
+}
+
+impl ParitySlotSpec {
+    pub fn healthy(dev: SimDev, intent_dev: SimDev, intent_init: IntentInitMode) -> Self {
+        Self::Healthy {
+            dev,
+            intent_dev,
+            intent_init,
+            intent_mode: SimIntentMode::OnDisk,
+            intent_regions: None,
+        }
+    }
+
+    pub fn healthy_with_mode(
+        dev: SimDev,
+        intent_dev: SimDev,
+        intent_init: IntentInitMode,
+        intent_mode: SimIntentMode,
+    ) -> Self {
+        Self::Healthy {
+            dev,
+            intent_dev,
+            intent_init,
+            intent_mode,
+            intent_regions: None,
+        }
+    }
+
+    pub fn with_intent_mode(mut self, mode: SimIntentMode) -> Self {
+        if let Self::Healthy { intent_mode, .. } = &mut self {
+            *intent_mode = mode;
+        }
+        self
+    }
+
+    pub fn with_intent_regions(mut self, regions: Option<u64>) -> Self {
+        if let Self::Healthy { intent_regions, .. } = &mut self {
+            *intent_regions = regions;
+        }
+        self
+    }
+
+    pub fn failed(len_bytes: u64, io_align: u32) -> Self {
+        Self::Failed {
+            len_bytes,
+            io_align,
+        }
+    }
+
+    pub fn absent(len_bytes: u64, io_align: u32) -> Self {
+        Self::Absent {
+            len_bytes,
+            io_align,
+        }
+    }
+}
+
+/// Convert contiguous [`DataSlotSpec`]s (`0..n`) into [`DataMemberInit<SimDev>`]s.
+pub fn data_inits_from_specs(
+    specs: Vec<DataSlotSpec>,
+) -> Result<Vec<DataMemberInit<SimDev>>, String> {
+    specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let slot = DataSlot::new(i as u8).map_err(|e| format!("data slot {i}: {e}"))?;
+            spec.into_init(slot)
+        })
+        .collect()
+}
+
+/// Convert contiguous [`ParitySlotSpec`]s (`0..p`) into [`ParityMemberInit<SimDev>`]s
+/// plus their configured [`SimIntentMode`]s.
+pub async fn parity_inits_from_specs(
+    specs: Vec<ParitySlotSpec>,
+    pcover: u64,
+    params: RigParams,
+) -> Result<(Vec<ParityMemberInit<SimDev>>, Vec<Option<SimIntentMode>>), String> {
+    let min_rc = pcover.div_ceil(params.region).max(1);
+    let mut inits = Vec::with_capacity(specs.len());
+    let mut modes = Vec::with_capacity(specs.len());
+    for (j, spec) in specs.into_iter().enumerate() {
+        let kind = ParityKind::try_from(j as u8).map_err(|e| format!("parity kind {j}: {e}"))?;
+        match spec {
+            ParitySlotSpec::Healthy {
+                dev,
+                intent_dev,
+                intent_init,
+                intent_mode,
+                intent_regions,
+            } => {
+                let rc = intent_regions.map_or(min_rc, |ov| ov.max(min_rc));
+                let intent = match intent_init {
+                    IntentInitMode::CreateClean => {
+                        create_intent_with_regions(
+                            &intent_dev,
+                            params.region,
+                            rc,
+                            params.uuid,
+                            false,
+                        )
+                        .await?
+                    }
+                    IntentInitMode::CreateAllDirty => {
+                        create_intent_with_regions(
+                            &intent_dev,
+                            params.region,
+                            rc,
+                            params.uuid,
+                            true,
+                        )
+                        .await?
+                    }
+                    IntentInitMode::OpenOrRecreate => {
+                        open_or_recreate_intent_with_regions(
+                            &intent_dev,
+                            params.region,
+                            rc,
+                            params.uuid,
+                        )
+                        .await?
+                    }
+                };
+                inits.push(ParityMemberInit::Healthy { kind, dev, intent });
+                modes.push(Some(intent_mode));
+            }
+            ParitySlotSpec::Failed {
+                len_bytes,
+                io_align,
+            } => {
+                inits.push(ParityMemberInit::Failed {
+                    kind,
+                    len_bytes,
+                    io_align,
+                });
+                modes.push(None);
+            }
+            ParitySlotSpec::Absent {
+                len_bytes,
+                io_align,
+            } => {
+                inits.push(ParityMemberInit::Absent {
+                    kind,
+                    len_bytes,
+                    io_align,
+                });
+                modes.push(None);
+            }
+        }
+    }
+    Ok((inits, modes))
+}
+
+/// Assemble an [`ArrayCore<SimDev>`] from declarative per-member descriptors
+/// (`DataSlotSpec` / `ParitySlotSpec`) with zero fake stand-in devices for
+/// `Absent` / `Failed` members (`F11`).
+///
+/// `io_align_override` defaults to `max_io_align(&d_inits, &p_inits)` (which
+/// preserves `parity_cover` even when a 4Kn disk is `Absent`). Any healthy
+/// parity member configured with [`SimIntentMode::External`] has its location
+/// and policy applied immediately on the assembled core.
+pub async fn assemble_sim_core(
+    params: RigParams,
+    data_specs: Vec<DataSlotSpec>,
+    parity_specs: Vec<ParitySlotSpec>,
+    io_align_override: Option<u32>,
+) -> Result<Rc<ArrayCore<SimDev>>, String> {
+    let n_data = data_specs.len() as u32;
+    let n_parity = parity_specs.len() as u32;
+    let layout = ArrayLayout::new(params.granule, params.region, n_data, n_parity)
+        .map_err(|e| format!("layout: {e}"))?;
+    let d_inits = data_inits_from_specs(data_specs)?;
+    let max_data_len = d_inits
+        .iter()
+        .map(DataMemberInit::len_bytes)
+        .max()
+        .unwrap_or(0);
+    let pc = granules(max_data_len, params.granule) * params.granule;
+    let (p_inits, p_modes) = parity_inits_from_specs(parity_specs, pc, params).await?;
+    let io_align = io_align_override.unwrap_or_else(|| max_io_align(&d_inits, &p_inits));
+    let core =
+        ArrayCore::new(layout, io_align, d_inits, p_inits).map_err(|e| format!("assemble: {e}"))?;
+    for (j, mode) in p_modes.into_iter().enumerate() {
+        if let Some(SimIntentMode::External(policy)) = mode {
+            core.set_parity_intent_location(j, IntentLocation::External, policy);
+        }
+    }
+    Ok(core)
+}
+
 /// Power-cut every device (data, parity, and standalone intent logs).
 pub fn power_cut_all(rig: &SimRig) {
     for d in rig
@@ -339,43 +712,45 @@ pub async fn verify_all(
     Ok(())
 }
 
-/// Parity codeword audit on durable snapshots over `[0, parity_cover)` —
-/// where `parity_cover = align_up(max_data_len, max_io_align)` and the final
-/// partial granule is clamped to `(parity_cover - gstart).min(granule)`.
-/// Everything above `parity_cover` (including the tail metadata window) is not
-/// parity. When `live` is `Some`, only those parity indices are checked (a
-/// failed member's bytes prove nothing). Returns `Err(context)` on the first
-/// inconsistency.
+/// Parity codeword audit comparing raw expected data byte images (e.g. durable
+/// snapshots OR a harness shadow when one or more data disks are `Absent` and
+/// have no physical device) against surviving parity durable snapshots over
+/// `[0, parity_cover)`.
 ///
-/// Pure over durable images: no executor, no RNG. Safe to call at any time.
-pub fn check_parity(
-    data: &[SimDev],
+/// Pure over snapshots/slices: no executor, no RNG. Safe to call at any time.
+pub fn check_parity_against_images(
+    data_images: &[&[u8]],
     parity: &[SimDev],
-    data_lens: &[u64],
+    io_align: u32,
     n_parity: u32,
     granule: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
-    let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
-    let psnaps: Vec<Vec<u8>> = parity.iter().map(|p| p.durable_snapshot()).collect();
     let gsize = granule as usize;
-    let io_align = data
+    let align = (io_align as u64).max(2);
+    let max_data = data_images
         .iter()
-        .chain(parity.iter())
-        .map(|d| d.io_align() as u64)
+        .map(|s| s.len() as u64)
         .max()
-        .unwrap_or(ferraid_core::blockdev::BLOCK_ALIGN as u64)
-        .max(2);
-    let max_data = data_lens.iter().copied().max().unwrap_or(0);
-    let pc = ferraid_core::layout::align_up(max_data, io_align) as usize;
+        .unwrap_or(0);
+    let pc = ferraid_core::layout::align_up(max_data, align) as usize;
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
     let indices: &[usize] = live.unwrap_or(&all);
-    let code = ParityCode::new(data_lens.len(), n_parity).unwrap();
+    let psnaps: Vec<Option<Vec<u8>>> = (0..n_parity)
+        .map(|j| {
+            if indices.contains(&j) {
+                Some(parity[j].durable_snapshot())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let code = ParityCode::new(data_images.len(), n_parity).unwrap();
     for gpos in 0..pc.div_ceil(gsize) {
         let gs = gpos * gsize;
         let span = (pc - gs).min(gsize);
-        let shards: Vec<Vec<u8>> = dsnaps
+        let shards: Vec<Vec<u8>> = data_images
             .iter()
             .map(|s| {
                 let mut v = vec![0u8; span];
@@ -401,12 +776,45 @@ pub fn check_parity(
             .collect();
         code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
-            if pout[j].as_slice() != &psnaps[j][gs..gs + span] {
+            let psnap = psnaps[j].as_ref().expect("live parity snapshot present");
+            if pout[j].as_slice() != &psnap[gs..gs + span] {
                 return Err(format!("parity {j} inconsistent at granule {gpos}"));
             }
         }
     }
     Ok(())
+}
+
+/// Parity codeword audit on durable snapshots over `[0, parity_cover)` —
+/// where `parity_cover = align_up(max_data_len, max_io_align)` and the final
+/// partial granule is clamped to `(parity_cover - gstart).min(granule)`.
+/// Everything above `parity_cover` (including the tail metadata window) is not
+/// parity. When `live` is `Some`, only those parity indices are checked (a
+/// failed member's bytes prove nothing). Returns `Err(context)` on the first
+/// inconsistency.
+///
+/// Pure over durable images: no executor, no RNG. Safe to call at any time.
+pub fn check_parity(
+    data: &[SimDev],
+    parity: &[SimDev],
+    data_lens: &[u64],
+    n_parity: u32,
+    granule: u64,
+    live: Option<&[usize]>,
+) -> Result<(), String> {
+    let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
+    let slices: Vec<&[u8]> = dsnaps
+        .iter()
+        .zip(data_lens)
+        .map(|(s, &len)| &s[..s.len().min(len as usize)])
+        .collect();
+    let io_align = data
+        .iter()
+        .chain(parity.iter())
+        .map(|d| d.io_align())
+        .max()
+        .unwrap_or(ferraid_core::blockdev::BLOCK_ALIGN as u32);
+    check_parity_against_images(&slices, parity, io_align, n_parity, granule, live)
 }
 
 /// `'static`-friendly interior-mutable test wrapper over [`ConfigMirror`] for
@@ -498,5 +906,179 @@ impl SimMirror {
         ferraid_core::config_store::ConfigStoreError,
     > {
         self.with_mut(async move |m| m.roll_forward().await).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::array::DiskHealth;
+    use ferraid_core::disk_ref::DiskRef;
+
+    #[test]
+    fn assemble_sim_core_supports_absent_ragged_external_intent_and_shadow_audit() {
+        const GRANULE: u64 = 16 * 1024;
+        const REGION: u64 = 64 * 1024;
+        let params = RigParams::new(GRANULE, REGION, [0x77; 16]);
+        let mut ex = SimExecutor::from_seed(0xF11_0001);
+
+        // Ragged sizes with mixed 4Kn + 512e atomic units:
+        // - data[0]: 20 KiB @ 4096 B (will later boot Absent with zero stand-in SimDev!)
+        // - data[1]: 40 KiB @ 512 B (backed by an oversized 64 KiB SimDev clamped to 40 KiB)
+        let d0 = SimDev::with_atomic_unit(20 * 1024, 4096, substream(1, "d0"));
+        let d1_raw = SimDev::with_atomic_unit(64 * 1024, 512, substream(1, "d1"));
+        let pc = pcover(&[20 * 1024, 40 * 1024], GRANULE);
+        let p0 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 512, substream(1, "p0"));
+        let p1 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 4096, substream(1, "p1"));
+        let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(1, "i0"));
+        let i1 = SimDev::new(intent_dev_len(pc, REGION), substream(1, "i1"));
+
+        // Boot 1: all healthy, p0 uses External(DegradeIntent), p1 uses OnDisk.
+        let core = {
+            let (d0, d1_raw, p0, p1, i0, i1) = (
+                d0.clone(),
+                d1_raw.clone(),
+                p0.clone(),
+                p1.clone(),
+                i0.clone(),
+                i1.clone(),
+            );
+            drive(&mut ex, async move {
+                assemble_sim_core(
+                    params,
+                    vec![
+                        DataSlotSpec::healthy(d0),
+                        DataSlotSpec::healthy_clamped(d1_raw, 40 * 1024),
+                    ],
+                    vec![
+                        ParitySlotSpec::healthy_with_mode(
+                            p0,
+                            i0,
+                            IntentInitMode::CreateClean,
+                            SimIntentMode::External(ExternalIntentErrorPolicy::DegradeIntent),
+                        ),
+                        ParitySlotSpec::healthy(p1, i1, IntentInitMode::CreateClean),
+                    ],
+                    None,
+                )
+                .await
+            })
+            .expect("boot 1 assemble")
+        };
+
+        assert_eq!(core.vdev_io_align(0), Some(4096));
+        assert_eq!(core.vdev_io_align(1), Some(4096));
+        assert!(!core.parity_intent_degraded(0));
+        assert!(!core.parity_intent_degraded(1));
+
+        // Write known data to both ragged disks and settle.
+        let mut shadow0 = vec![0u8; 20 * 1024];
+        let mut shadow1 = vec![0u8; 40 * 1024];
+        shadow0[0..4096].fill(0xA1);
+        shadow0[16 * 1024..20 * 1024].fill(0xA2);
+        shadow1[0..4096].fill(0xB1);
+        shadow1[36 * 1024..40 * 1024].fill(0xB2);
+
+        {
+            let c = core.clone();
+            drive(&mut ex, async move {
+                let mut b0a = AlignedBuf::new(4096);
+                b0a.as_mut_slice().fill(0xA1);
+                c.write(0, 0, &b0a).await.unwrap();
+                let mut b0b = AlignedBuf::new(4096);
+                b0b.as_mut_slice().fill(0xA2);
+                c.write(0, 16 * 1024, &b0b).await.unwrap();
+
+                let mut b1a = AlignedBuf::new(4096);
+                b1a.as_mut_slice().fill(0xB1);
+                c.write(1, 0, &b1a).await.unwrap();
+                let mut b1b = AlignedBuf::new(4096);
+                b1b.as_mut_slice().fill(0xB2);
+                c.write(1, 36 * 1024, &b1b).await.unwrap();
+
+                c.settle().await.unwrap();
+            });
+        }
+
+        // Verify SimIntentMode::External(DegradeIntent) was wired onto parity 0:
+        // a fatal intent write error degrades intent without failing parity 0.
+        i0.push_fault(
+            crate::OpKind::Write,
+            crate::FaultAction::ErrIo { transient: false },
+        );
+        shadow1[4096..8192].fill(0xB3);
+        {
+            let c = core.clone();
+            drive(&mut ex, async move {
+                let mut b1c = AlignedBuf::new(4096);
+                b1c.as_mut_slice().fill(0xB3);
+                c.write(1, 4096, &b1c).await.unwrap();
+                c.settle().await.unwrap();
+            });
+        }
+        assert!(
+            core.parity_intent_degraded(0),
+            "External(DegradeIntent) parity 0 must latch intent_degraded on fatal intent EIO"
+        );
+        let h1 = core.health();
+        assert!(
+            h1.contains(&(DiskRef::Parity(0), DiskHealth::Healthy)),
+            "External(DegradeIntent) must keep parity 0 Healthy: {h1:?}"
+        );
+        drop(core);
+
+        // Boot 2: data[0] is Absent (no stand-in SimDev!), parity[1] is Failed
+        // (no stand-in SimDev!). Pool io_align stays 4096 via Absent metadata.
+        let core2 = {
+            let (d1_raw, p0, i0) = (d1_raw.clone(), p0.clone(), i0.clone());
+            drive(&mut ex, async move {
+                assemble_sim_core(
+                    params,
+                    vec![
+                        DataSlotSpec::absent(20 * 1024, 4096),
+                        DataSlotSpec::healthy_clamped(d1_raw, 40 * 1024),
+                    ],
+                    vec![
+                        ParitySlotSpec::healthy_with_mode(
+                            p0,
+                            i0,
+                            IntentInitMode::OpenOrRecreate,
+                            SimIntentMode::External(ExternalIntentErrorPolicy::FailClosed),
+                        ),
+                        ParitySlotSpec::failed(parity_dev_len(pc, REGION), 4096),
+                    ],
+                    None,
+                )
+                .await
+            })
+            .expect("boot 2 degraded assemble")
+        };
+
+        let h2 = core2.health();
+        assert!(h2.contains(&(DiskRef::Data(0), DiskHealth::Absent)));
+        assert!(h2.contains(&(DiskRef::Parity(1), DiskHealth::Failed)));
+        assert_eq!(core2.vdev_io_align(1), Some(4096));
+
+        // Degraded read reconstructs absent data[0] exactly without any stand-in SimDev.
+        {
+            let c = core2.clone();
+            drive(&mut ex, async move {
+                let mut back = AlignedBuf::new(4096);
+                c.read(0, 16 * 1024, &mut back).await.unwrap();
+                assert!(back.as_slice().iter().all(|&b| b == 0xA2));
+            });
+        }
+
+        // Shadow-based surviving parity audit works unconditionally even when
+        // data[0] is Absent and parity[1] is Failed.
+        check_parity_against_images(
+            &[shadow0.as_slice(), shadow1.as_slice()],
+            &[p0, p1],
+            4096,
+            2,
+            GRANULE,
+            Some(&[0]),
+        )
+        .expect("shadow-based survivor parity audit must pass");
     }
 }
