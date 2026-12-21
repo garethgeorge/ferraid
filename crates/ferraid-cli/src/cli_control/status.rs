@@ -29,7 +29,7 @@ use crate::sampler::TelemetrySampler;
 use super::fetch_status;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct WatchSample {
+pub(super) struct WatchSample {
     #[serde(flatten)]
     pub(crate) info: StatusInfo,
     pub(crate) array_totals: ArrayLiveTotals,

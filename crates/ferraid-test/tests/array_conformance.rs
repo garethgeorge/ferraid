@@ -38,7 +38,7 @@ use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::harness::{
-    DaemonChild, DaemonOpts, dev_id_from_path, read_marker_flushed, wait_devices_gone,
+    DaemonChild, DaemonOpts, dev_id_from_path, read_marker_flushed, rpc_status, wait_devices_gone,
     wait_for_ping, wait_rebuild_done, write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
@@ -686,24 +686,22 @@ fn array_replace_foreign_anchor_rejected() {
 fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        match ipc::request(sock, &RpcRequest::Status).context("status during rebuild")? {
-            RpcResponse::Status(info) => match info.status.op(OpKind::Rebuild) {
-                Some(rb) if rb.progress().cursor > 0 => return Ok(()),
-                Some(_) => {} // accepted, no granule rebuilt yet — keep polling
-                None => {
-                    if info
-                        .status
-                        .last_job(OpKind::Rebuild)
-                        .is_some_and(|r| r.ok())
-                    {
+        let info = rpc_status(sock).context("status during rebuild")?;
+        match info.status.op(OpKind::Rebuild) {
+            Some(rb) if rb.progress().cursor > 0 => return Ok(()),
+            Some(_) => {} // accepted, no granule rebuilt yet — keep polling
+            None => {
+                if let Some(last) = info.status.last_job(OpKind::Rebuild) {
+                    if last.ok() {
                         anyhow::bail!(
                             "rebuild completed before mid-flight kill window was observed"
                         );
                     }
+                    anyhow::bail!(
+                        "rebuild ended before mid-flight kill window was observed: {last:?}"
+                    );
                 }
-            },
-            RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
-            other => anyhow::bail!("unexpected status reply: {other:?}"),
+            }
         }
         anyhow::ensure!(
             Instant::now() < deadline,

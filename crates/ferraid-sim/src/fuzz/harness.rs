@@ -25,7 +25,7 @@ macro_rules! ensure {
         }
     };
 }
-pub(crate) use ensure;
+pub(super) use ensure;
 
 impl Harness {
     pub(super) fn fail(&self, context: impl Into<String>) -> Failure {

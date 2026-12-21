@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use ferraid_control::control::ipc::EventsReply;
 pub(crate) use ferraid_control::test_support::{sample_member_status, short_tempdir};
 use ferraid_core::array::ArrayStats;
+use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_datapath::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
@@ -180,7 +181,6 @@ pub(crate) fn sample_status_with_metrics(
     info.status.config_seqno = 3;
     info.status.state = state;
     info.status.dirty_regions = dirty_regions;
-    use ferraid_core::disk::DiskMetrics;
     info.status.stats = ArrayStats {
         guest_reads: guest_read_bytes / 4096,
         guest_writes: guest_write_bytes / 4096,

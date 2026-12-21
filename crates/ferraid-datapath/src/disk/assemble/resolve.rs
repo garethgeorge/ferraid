@@ -549,6 +549,15 @@ fn open_pool_locked(
         }
     };
 
+    let rw_target_part_uuid = (mode == OpenMode::Offline && !read_only)
+        .then(|| {
+            opts.rw_member_spec
+                .as_deref()
+                .and_then(|s| meta.resolve_member_spec(s).ok())
+                .map(|t| t.part_uuid)
+        })
+        .flatten();
+
     let mut present: BTreeMap<Guid, ResolvedCoords> = BTreeMap::new();
     for m in meta
         .members_of(MemberRole::Data)
@@ -662,12 +671,7 @@ fn open_pool_locked(
                 m,
                 &selected.disks,
                 if mode == OpenMode::Offline {
-                    if !read_only
-                        && opts.rw_member_spec.as_deref().is_some_and(|spec| {
-                            meta.resolve_member_spec(spec)
-                                .is_ok_and(|t| t.part_uuid == m.part_uuid)
-                        })
-                    {
+                    if rw_target_part_uuid == Some(m.part_uuid) {
                         AccessMode::ReadWrite
                     } else {
                         AccessMode::ReadOnly

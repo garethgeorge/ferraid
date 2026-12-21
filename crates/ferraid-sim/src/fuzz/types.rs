@@ -162,8 +162,12 @@ crate::define_fuzz_summary! {
         pub fail_rebuilds: u32 => "fail/rebuilds",
         pub workloads: u32 => "workloads",
         pub faults: u32 => "fault phases",
+        /// Degraded-window crash phases run (member failed, IO continuing on the
+        /// survivors, then a power cut; re-failed before recovery on reopen).
         pub degraded_crashes: u32 => "degraded crashes",
+        /// Combined chaos phases run.
         pub chaos_phases: u32 => "chaos phases",
+        /// Offline dynamic topology mutation phases run.
         pub topology_phases: u32 => "topology phases",
         @section "liveness" {
             /// Times a transient-EIO fault actually fired on the victim disk.

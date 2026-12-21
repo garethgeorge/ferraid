@@ -154,13 +154,19 @@ pub fn wipe_member_slices_locked(
         return Ok(wiped);
     }
 
-    if scope.allow_unowned_pool_headers
-        && probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
-            .is_some_and(|(_, g)| g == Some(scope.array_guid))
+    if probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
+        .is_some_and(|(_, g)| g == Some(scope.array_guid))
     {
-        smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
-            .with_context(|| format!("zero raw container metadata on {key}"))?;
-        wiped = true;
+        if scope.allow_unowned_pool_headers {
+            smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
+                .with_context(|| format!("zero raw container metadata on {key}"))?;
+            wiped = true;
+        } else {
+            log::warn!(
+                "skipping raw container metadata on {key} for pool {}: unowned-header wipe disallowed by WipeScope",
+                scope.array_guid
+            );
+        }
     }
 
     Ok(wiped)

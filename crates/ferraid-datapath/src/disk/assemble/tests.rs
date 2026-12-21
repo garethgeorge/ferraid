@@ -1,6 +1,6 @@
 use super::backing_store::{BackingStore, is_kernel_ebusy, is_lock_contention};
 use super::phase1::check_phase_drift;
-use super::resume::collect_resume_candidates_with_claimed;
+use super::resume::{ClaimedDeviceSet, collect_resume_candidates_with_claimed};
 use super::*;
 use crate::disk::device::{AccessMode, BackingOpenError, DeviceKey, device_key_for};
 use crate::disk::gpt::{

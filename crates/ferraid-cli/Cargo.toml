@@ -22,6 +22,7 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 env_logger = { workspace = true }
+log = { workspace = true }
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 

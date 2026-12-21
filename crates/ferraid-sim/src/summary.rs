@@ -89,7 +89,6 @@ macro_rules! define_fuzz_summary {
 
         impl $name {
             /// Format all summary counters with labels into `f`.
-            #[allow(unused_assignments)]
             pub fn fmt_summary(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 let mut first = true;
                 $(

@@ -28,7 +28,7 @@ fn is_non_payload_resume_gpt_type(gpt_type_guid: Option<&str>) -> bool {
 /// sysfs parent-disk / child-partition closure — claimed by active payload,
 /// metadata, or dedicated intent handles.
 #[derive(Debug, Default)]
-pub(crate) struct ClaimedDeviceSet {
+pub(super) struct ClaimedDeviceSet {
     keys: BTreeSet<DeviceKey>,
     block_devs: BTreeSet<(u32, u32)>,
     inodes: BTreeSet<(u64, u64)>,

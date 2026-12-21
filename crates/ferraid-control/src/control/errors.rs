@@ -81,16 +81,6 @@ impl ExitClass {
     pub const fn code(self) -> u8 {
         self as u8
     }
-
-    /// Map a numeric exit code into its canonical [`ExitClass`].
-    pub const fn from_code(code: u8) -> Self {
-        match code {
-            0 => Self::Ok,
-            2 => Self::Attention,
-            3 => Self::Conflict,
-            _ => Self::Error,
-        }
-    }
 }
 
 /// Machine-readable error envelope derived strictly from typed downcasting.

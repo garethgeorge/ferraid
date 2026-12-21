@@ -11,14 +11,8 @@ mod tests;
 
 #[cfg(any(feature = "tui", test))]
 pub(crate) use events::EventCursor;
-#[allow(unused_imports)]
-pub(crate) use events::EventCursorStep;
 pub use events::cmd_events;
-#[allow(unused_imports)]
-pub(crate) use jobs::classify_completed_job;
 pub use jobs::{cmd_job_control, cmd_scrub};
-#[allow(unused_imports)]
-pub(crate) use status::WatchSample;
 pub use status::{cmd_pool_list, cmd_status, cmd_top};
 
 use std::path::{Path, PathBuf};

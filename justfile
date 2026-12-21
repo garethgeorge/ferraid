@@ -44,7 +44,7 @@ conformance-faults *args:
     ./nix/run-conformance.sh dm_ {{args}}
 
 ci: fmt
-    cargo build --workspace && cargo test --workspace && cargo clippy --workspace -- -D warnings
+    cargo build --workspace && cargo check -p ferraid-control && cargo check -p ferraid-cli --bin ferraid && cargo test --workspace && cargo clippy --workspace -- -D warnings
 
 # Parity oracle tests (single fearless_simd implementation + Intel ISA-L C oracle)
 

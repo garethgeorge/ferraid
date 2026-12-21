@@ -104,7 +104,7 @@ crate.
   `WireResponse`, `RpcErrorCode`), status snapshots (`JobTerminalState`,
   required `VdevStatus.dref`), and `DiskRef`-keyed telemetry (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
-  array targets (keeps `ublk/ramdisk.rs` untouched), `io_uring` `UringDev` /
+  array targets (keeps `ublk/ramdisk.rs` async lifecycle untouched; `handle_io` bounds-hardened), `io_uring` `UringDev` /
   `MeteredUringDev`, `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,rebuild_state,identity_bind,preflight,device,host_config,config_inspect}`
   (with `PoolLockGuard` in `disk::pool_lock`), and
   `coordinator/{boot,guest_io,jobs,mailbox,peek,replace,admin_ops,config}`.

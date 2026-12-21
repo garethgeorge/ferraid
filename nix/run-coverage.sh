@@ -28,6 +28,7 @@ if [ "${1:-}" = "--host-only" ]; then
   shift
   add_workspace=1
   add_summary=1
+  add_ignore=1
   for arg in "$@"; do
     case "$arg" in
       --)
@@ -36,8 +37,15 @@ if [ "${1:-}" = "--host-only" ]; then
       -p|-p[!-]*|--package|--package=*|--workspace|--all)
         add_workspace=0
         ;;
-      --html|--open|--text|--no-report|--summary-only)
+      --html|--open|--text|--summary-only)
         add_summary=0
+        ;;
+      --no-report)
+        add_summary=0
+        add_ignore=0
+        ;;
+      --ignore-filename-regex|--ignore-filename-regex=*)
+        add_ignore=0
         ;;
     esac
   done
@@ -45,6 +53,7 @@ if [ "${1:-}" = "--host-only" ]; then
   cmd=(cargo llvm-cov)
   [ "$add_workspace" -eq 1 ] && cmd+=(--workspace)
   [ "$add_summary" -eq 1 ] && cmd+=(--summary-only)
+  [ "$add_ignore" -eq 1 ] && cmd+=("--ignore-filename-regex=/(tests|test_support)\\.rs$")
   cmd+=("$@")
 
   printf -v host_cmd '%q ' "${cmd[@]}"

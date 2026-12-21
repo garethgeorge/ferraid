@@ -85,12 +85,19 @@ impl PollerGroup {
         const POLL_SLICE: Duration = Duration::from_millis(5);
         let deadline = Instant::now() + SHUTDOWN_DEADLINE;
         for handle in self.handles.drain(..) {
+            let name = handle.thread().name().unwrap_or("<unnamed>").to_owned();
             while !handle.is_finished() && Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 std::thread::sleep(POLL_SLICE.min(remaining));
             }
             if handle.is_finished() {
-                let _ = handle.join();
+                if handle.join().is_err() {
+                    log::warn!("poller thread '{name}' panicked during shutdown");
+                }
+            } else {
+                log::warn!(
+                    "detaching poller thread '{name}' still running past {SHUTDOWN_DEADLINE:?} shutdown deadline"
+                );
             }
         }
     }

@@ -32,8 +32,6 @@ use crate::disk::device::{AnyExclusiveBacking, BackingOpenError, DeviceKey};
 use crate::disk::select::PoolLocality;
 
 pub use resolve::{assemble_for_daemon, open_offline_pool};
-#[allow(unused_imports)]
-pub(crate) use resume::ClaimedDeviceSet;
 
 /// Typed error returned by pool assembly ([`assemble_for_daemon`] and
 /// [`open_offline_pool`]), preserving lower-crate source errors

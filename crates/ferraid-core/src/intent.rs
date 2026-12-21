@@ -514,6 +514,8 @@ struct PersistJobGuard<'a> {
 
 impl Drop for PersistJobGuard<'_> {
     fn drop(&mut self) {
+        // Use `try_borrow_mut` so unwinding while `self.pool` is already
+        // borrowed drops the buffers cleanly instead of double-panicking.
         if let Ok(mut pool) = self.pool.try_borrow_mut() {
             for (_, buf) in self.jobs.drain(..) {
                 pool.put(buf);
@@ -667,11 +669,6 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
                 invalid_pairs += 1;
                 bitmap_pairs.push(AbPair::new(page_a, page_b, 1, 0));
                 bits[start..end].fill(0xFF);
-                let region_end = ((k + 1) * REGIONS_PER_PAGE).min(region_count);
-                let rem = (region_end % 8) as u32;
-                if rem != 0 && end > start {
-                    bits[end - 1] &= (1u8 << rem) - 1;
-                }
             }
         }
     }

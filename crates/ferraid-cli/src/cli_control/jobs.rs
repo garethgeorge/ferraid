@@ -24,7 +24,7 @@ use super::{fetch_status_watch, poll_interval};
 ///   unrecoverable recovery granules occurred; otherwise `Ok` (0).
 /// - `Cancelled` | `Interrupted`: `Attention` (2).
 /// - `Failed { .. }`: `Error` (1).
-pub(crate) fn classify_completed_job(job: &CompletedJob) -> ExitClass {
+pub(super) fn classify_completed_job(job: &CompletedJob) -> ExitClass {
     match &job.terminal {
         JobTerminalState::Failed { .. } => ExitClass::Error,
         JobTerminalState::Cancelled | JobTerminalState::Interrupted => ExitClass::Attention,

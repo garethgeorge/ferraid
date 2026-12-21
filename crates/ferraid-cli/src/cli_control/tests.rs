@@ -1,7 +1,8 @@
 use super::events::cmd_events_follow_with_polls;
+use super::jobs::classify_completed_job;
 use super::status::{
-    build_pool_summary, cmd_top_with_io, ensure_scan_disks_root_with_flag, run_watch_plain_with_io,
-    run_watch_plain_with_polls,
+    WatchSample, build_pool_summary, cmd_top_with_io, ensure_scan_disks_root_with_flag,
+    run_watch_plain_with_io, run_watch_plain_with_polls,
 };
 use super::*;
 use crate::render::{ColorMode, PoolHealthBadge};

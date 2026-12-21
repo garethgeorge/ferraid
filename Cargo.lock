@@ -744,6 +744,7 @@ dependencies = [
  "ferraid-core",
  "ferraid-datapath",
  "ferraid-proto",
+ "log",
  "ratatui",
  "serde",
  "serde_json",
