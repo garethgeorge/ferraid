@@ -32,52 +32,64 @@ impl Default for RamdiskConfig {
 // I/O handling
 // ---------------------------------------------------------------------------
 
-fn handle_io(q: &UblkQueue, tag: u16, io_buf: &mut [u8], storage: &mut [u8]) -> i32 {
-    let iod = q.get_iod(tag);
-    let Some(off) = iod
-        .start_sector
+fn checked_io_range(
+    start_sector: u64,
+    nr_sectors: u32,
+    storage_len: usize,
+) -> Option<(usize, usize, usize, i32)> {
+    let off = start_sector
         .checked_mul(512)
-        .and_then(|v| usize::try_from(v).ok())
-    else {
-        return -libc::EINVAL;
-    };
-    let Some(bytes) = u64::from(iod.nr_sectors)
+        .and_then(|v| usize::try_from(v).ok())?;
+    let bytes = u64::from(nr_sectors)
         .checked_mul(512)
-        .and_then(|v| usize::try_from(v).ok())
-    else {
-        return -libc::EINVAL;
-    };
-    let Ok(res_len) = i32::try_from(bytes) else {
-        return -libc::EINVAL;
-    };
-    let op = iod.op_flags & 0xff;
+        .and_then(|v| usize::try_from(v).ok())?;
+    let res_len = i32::try_from(bytes).ok()?;
+    let end = off.checked_add(bytes)?;
+    if end > storage_len {
+        return None;
+    }
+    Some((off, bytes, end, res_len))
+}
 
+fn handle_io_op(
+    op: u32,
+    start_sector: u64,
+    nr_sectors: u32,
+    io_buf: &mut [u8],
+    storage: &mut [u8],
+) -> i32 {
     match op {
+        libublk::sys::UBLK_IO_OP_FLUSH => 0,
         libublk::sys::UBLK_IO_OP_READ => {
-            let Some(end) = off.checked_add(bytes) else {
+            let Some((off, bytes, end, res_len)) =
+                checked_io_range(start_sector, nr_sectors, storage.len())
+            else {
                 return -libc::EINVAL;
             };
-            if end > storage.len() || bytes > io_buf.len() {
+            if bytes > io_buf.len() {
                 return -libc::EINVAL;
             }
             io_buf[..bytes].copy_from_slice(&storage[off..end]);
             res_len
         }
         libublk::sys::UBLK_IO_OP_WRITE => {
-            let Some(end) = off.checked_add(bytes) else {
+            let Some((off, bytes, end, res_len)) =
+                checked_io_range(start_sector, nr_sectors, storage.len())
+            else {
                 return -libc::EINVAL;
             };
-            if end > storage.len() || bytes > io_buf.len() {
+            if bytes > io_buf.len() {
                 return -libc::EINVAL;
             }
             storage[off..end].copy_from_slice(&io_buf[..bytes]);
             res_len
         }
-        libublk::sys::UBLK_IO_OP_FLUSH => 0,
         libublk::sys::UBLK_IO_OP_DISCARD => {
-            if off.checked_add(bytes).is_none_or(|end| end > storage.len()) {
+            let Some((_off, _bytes, _end, res_len)) =
+                checked_io_range(start_sector, nr_sectors, storage.len())
+            else {
                 return -libc::EINVAL;
-            }
+            };
             res_len
         }
         _ => {
@@ -85,6 +97,17 @@ fn handle_io(q: &UblkQueue, tag: u16, io_buf: &mut [u8], storage: &mut [u8]) -> 
             -libc::EINVAL
         }
     }
+}
+
+fn handle_io(q: &UblkQueue, tag: u16, io_buf: &mut [u8], storage: &mut [u8]) -> i32 {
+    let iod = q.get_iod(tag);
+    handle_io_op(
+        iod.op_flags & 0xff,
+        iod.start_sector,
+        iod.nr_sectors,
+        io_buf,
+        storage,
+    )
 }
 
 async fn rd_io_task(
@@ -239,6 +262,82 @@ impl Drop for RamdiskDevice {
     fn drop(&mut self) {
         if let Err(e) = self.do_shutdown() {
             log::error!("error during ramdisk drop: {}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_with_sentinel_start_sector_succeeds() {
+        let mut storage = vec![0u8; 4096];
+        let mut io_buf = vec![0u8; 512];
+        assert_eq!(
+            handle_io_op(
+                libublk::sys::UBLK_IO_OP_FLUSH,
+                u64::MAX,
+                0,
+                &mut io_buf,
+                &mut storage,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn read_write_roundtrip_and_bounds_checks() {
+        let mut storage = vec![0u8; 4096];
+        let mut write_buf = vec![0xA5u8; 1024];
+        let mut read_buf = vec![0u8; 1024];
+
+        assert_eq!(
+            handle_io_op(
+                libublk::sys::UBLK_IO_OP_WRITE,
+                2,
+                2,
+                &mut write_buf,
+                &mut storage,
+            ),
+            1024
+        );
+        assert_eq!(
+            handle_io_op(
+                libublk::sys::UBLK_IO_OP_READ,
+                2,
+                2,
+                &mut read_buf,
+                &mut storage,
+            ),
+            1024
+        );
+        assert_eq!(read_buf, write_buf);
+
+        for op in [
+            libublk::sys::UBLK_IO_OP_READ,
+            libublk::sys::UBLK_IO_OP_WRITE,
+            libublk::sys::UBLK_IO_OP_DISCARD,
+        ] {
+            assert_eq!(
+                handle_io_op(op, u64::MAX, 1, &mut read_buf, &mut storage),
+                -libc::EINVAL
+            );
+            assert_eq!(
+                handle_io_op(op, 7, 2, &mut read_buf, &mut storage),
+                -libc::EINVAL
+            );
+        }
+
+        let mut small_buf = vec![0u8; 512];
+        for op in [
+            libublk::sys::UBLK_IO_OP_READ,
+            libublk::sys::UBLK_IO_OP_WRITE,
+        ] {
+            assert_eq!(
+                handle_io_op(op, 0, 2, &mut small_buf, &mut storage),
+                -libc::EINVAL
+            );
         }
     }
 }
