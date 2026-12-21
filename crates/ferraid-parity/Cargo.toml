@@ -8,5 +8,6 @@ license.workspace = true
 fearless_simd = { workspace = true }
 
 [dev-dependencies]
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 proptest = { workspace = true }
 rand = { workspace = true }

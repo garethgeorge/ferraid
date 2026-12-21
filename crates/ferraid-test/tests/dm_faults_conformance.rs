@@ -145,16 +145,14 @@ fn dm_flakey_transient_eio() {
         handle.stop().expect("clean stop after initial sync");
     }
 
-    // Swap in the flakey table (3 s up / 2 s down) while nothing holds the dev.
-    // Table: "0 <sectors> flakey <dev> <offset> <up_secs> <down_secs>".
+    // Start over the benign linear table so discovery never races a flakey
+    // down-window, then swap in the flakey table (3 s up / 2 s down) live
+    // before starting the EIO storm.
+    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start array");
     let flakey_table = format!("0 {sectors} flakey {} 0 3 2", loopdev.path().display());
     flakey
         .reload(&flakey_table)
-        .expect("swap linear table for flakey");
-
-    // Start directly over the freshly-loaded flakey table (which begins in its
-    // 3 s up-window); do not mask startup bugs behind retries.
-    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start array");
+        .expect("swap linear table for flakey live");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     assert_eq!(vdevs.len(), 2, "expected 2 vdevs");
     let dev1 = DiskRef::Data(1);

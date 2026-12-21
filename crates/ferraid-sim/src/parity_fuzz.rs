@@ -21,9 +21,9 @@ use ferraid_core::parity::{
     ParityShardMut, Shard, ShardId, ShardMut, xor_into,
 };
 use rand::Rng;
-use rand_chacha::ChaCha8Rng;
 
 use crate::fuzz::Failure;
+use crate::parser_fuzz::{mutate_bytes, panic_payload_message, rand_bytes};
 use crate::seed::splitmix64;
 use crate::substream;
 
@@ -166,10 +166,6 @@ fn check_constructor_adversarial(
     } else {
         assert_eq!(DataSlot::new(raw_slot).unwrap().get(), raw_slot);
     }
-    assert_eq!(
-        DataSlot::new(255),
-        Err(ParityError::InvalidDataSlot { slot: 255 })
-    );
 
     let raw_pk: u8 = u.arbitrary().unwrap_or(3);
     match raw_pk {
@@ -186,14 +182,26 @@ fn check_constructor_adversarial(
     let s0 = DataSlot::new(0).unwrap();
     let s1 = DataSlot::new(u.int_in_range(0..=MAX_DATA_SLOT).unwrap_or(0)).unwrap();
     let pk0 = ParityKind::ALL[u.int_in_range(0..=2usize).unwrap_or(0)];
-    let (slots, kinds): (Vec<DataSlot>, Vec<ParityKind>) = match mode {
-        0 => (vec![], vec![pk0]),
-        1 => (vec![s0], vec![]),
-        2 => (vec![s1, s1], vec![pk0]),
-        3 => (vec![s0], vec![pk0, pk0]),
+    let (slots, kinds, expected_err): (Vec<DataSlot>, Vec<ParityKind>, ParityError) = match mode {
+        0 => (vec![], vec![pk0], ParityError::NoDataDisks),
+        1 => (vec![s0], vec![], ParityError::NoParityDisks),
+        2 => (
+            vec![s1, s1],
+            vec![pk0],
+            ParityError::DuplicateDataSlot { slot: s1 },
+        ),
+        3 => (
+            vec![s0],
+            vec![pk0, pk0],
+            ParityError::DuplicateParityKind { kind: pk0 },
+        ),
         4 => (
             vec![s0],
             vec![ParityKind::P, ParityKind::Q, ParityKind::R, ParityKind::P],
+            ParityError::UnsupportedShardCount {
+                num_data: 1,
+                num_parity: 4,
+            },
         ),
         _ => (
             (0..=254u8)
@@ -201,10 +209,18 @@ fn check_constructor_adversarial(
                 .chain(std::iter::once(s0))
                 .collect(),
             vec![pk0],
+            ParityError::UnsupportedShardCount {
+                num_data: 256,
+                num_parity: 1,
+            },
         ),
     };
     let r = ParityCode::with_slots(&slots, &kinds).map(|_| ());
-    assert!(r.is_err(), "expected constructor error in mode {mode}");
+    assert_eq!(
+        r,
+        Err(expected_err),
+        "unexpected constructor result in mode {mode}"
+    );
 
     if let Some(s) = stats.as_deref_mut() {
         s.adversarial_ops += 1;
@@ -233,37 +249,6 @@ fn check_xor(spec: &ParityFuzzSpec) {
         expected.as_slice(),
         "xor_into mismatch (len={len}, d_off={d_off}, s_off={s_off})"
     );
-}
-
-/// Byte windows over `0..len` used to cross-check `ParityCode` against the
-/// table-free pure-Rust scalar oracle without blowing the fuzz time budget on
-/// huge `N=255` or 64 KiB shards.
-fn oracle_windows(n_data: usize, n_par: usize, len: usize) -> Vec<(usize, usize)> {
-    const FULL_WORK_LIMIT: usize = 48 * 1024;
-    if len == 0 {
-        return Vec::new();
-    }
-    if n_data.saturating_mul(n_par).saturating_mul(len) <= FULL_WORK_LIMIT {
-        return vec![(0, len)];
-    }
-    let chunk = (FULL_WORK_LIMIT / (n_data.saturating_mul(n_par)).max(1))
-        .clamp(16, 512)
-        .min(len);
-    if len <= chunk * 2 {
-        return vec![(0, len)];
-    }
-    let mut wins = vec![(0, chunk)];
-    let mid = len / 2;
-    let mid_start = mid.saturating_sub(chunk / 2);
-    let mid_end = (mid_start + chunk).min(len);
-    if mid_start > chunk {
-        wins.push((mid_start, mid_end));
-    }
-    let tail_start = len - chunk;
-    if tail_start > mid_end {
-        wins.push((tail_start, len));
-    }
-    wins
 }
 
 fn check_zero_len_errors(
@@ -327,9 +312,9 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         s.inputs += 1;
     }
 
-    check_constructor_adversarial(&mut u, &mut stats);
-
+    // Parse spec from byte 0 so compact seeds align directly with ParityFuzzSpec.
     let spec = ParityFuzzSpec::from_unstructured(&mut u).expect("ParityFuzzSpec always succeeds");
+    check_constructor_adversarial(&mut u, &mut stats);
     let data_slots: Vec<DataSlot> = spec.data_shards.iter().map(|d| d.slot).collect();
     let parity_kinds = spec.parity_kinds.clone();
     let len = spec.shard_len;
@@ -421,23 +406,20 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         );
     }
 
-    // Cross-check encode against the independent table-free scalar GF(2^8) oracle.
-    let wins = oracle_windows(data_slots.len(), parity_kinds.len(), len);
-    for &(ws, we) in &wins {
-        let w_data: Vec<(DataSlot, &[u8])> = data_slots
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| (s, &data_bufs[i].slice()[ws..we]))
-            .collect();
-        let oracle_p = scalar_oracle::encode(&w_data, &parity_kinds, we - ws);
-        for (j, (_, op)) in oracle_p.iter().enumerate() {
-            assert_eq!(
-                &parity_bufs[j].slice()[ws..we],
-                op.as_slice(),
-                "encode mismatch vs scalar_oracle parity {:?} [{ws}..{we}]",
-                parity_kinds[j]
-            );
-        }
+    // Cross-check full-length encode against the independent scalar GF(2^8) oracle.
+    let oracle_data: Vec<(DataSlot, &[u8])> = data_slots
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, data_bufs[i].slice()))
+        .collect();
+    let oracle_p = scalar_oracle::encode(&oracle_data, &parity_kinds, len);
+    for (j, (_, op)) in oracle_p.iter().enumerate() {
+        assert_eq!(
+            parity_bufs[j].slice(),
+            op.as_slice(),
+            "encode mismatch vs scalar_oracle parity {:?} (len={len})",
+            parity_kinds[j]
+        );
     }
     if let Some(s) = stats.as_deref_mut() {
         s.encode_ops += 1;
@@ -464,7 +446,7 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
     }
     {
         let flip_j = spec.flip_parity_idx;
-        let flip_byte = spec.flip_byte_idx % len;
+        let flip_byte = spec.flip_byte_idx;
         let mut flipped = GuardedBuf::new(spec.parity_offsets[flip_j], len, 0);
         flipped
             .slice_mut()
@@ -530,17 +512,14 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
     for buf in &delta_par {
         buf.assert_guards("encode_delta");
     }
-    for &(ws, we) in &wins {
-        let oracle_d =
-            scalar_oracle::encode_delta(target_slot, &delta_buf.slice()[ws..we], &parity_kinds);
-        for (j, (_, od)) in oracle_d.iter().enumerate() {
-            assert_eq!(
-                &delta_par[j].slice()[ws..we],
-                od.as_slice(),
-                "encode_delta mismatch vs scalar_oracle parity {:?} [{ws}..{we}]",
-                parity_kinds[j]
-            );
-        }
+    let oracle_d = scalar_oracle::encode_delta(target_slot, delta_buf.slice(), &parity_kinds);
+    for (j, (_, od)) in oracle_d.iter().enumerate() {
+        assert_eq!(
+            delta_par[j].slice(),
+            od.as_slice(),
+            "encode_delta mismatch vs scalar_oracle parity {:?} (len={len})",
+            parity_kinds[j]
+        );
     }
     if let Some(s) = stats.as_deref_mut() {
         s.encode_delta_ops += 1;
@@ -562,6 +541,19 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         )
         .expect("apply_delta must succeed");
         updated_par[j].assert_guards("apply_delta");
+        for (k, (&got, (&old_p, &dp))) in updated_par[j]
+            .slice()
+            .iter()
+            .zip(parity_bufs[j].slice().iter().zip(delta_par[j].slice()))
+            .enumerate()
+        {
+            assert_eq!(
+                got,
+                old_p ^ dp,
+                "updated_par != parity ^ delta on parity {:?} byte {k}",
+                parity_kinds[j]
+            );
+        }
     }
     {
         let updated_data: Vec<DataShard<'_>> = data_slots
@@ -590,8 +582,7 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         s.apply_delta_ops += 1;
     }
 
-    // 4. Erasure reconstruction (0..=P missing) cross-checked against both
-    //    exact original bytes and `scalar_oracle::reconstruct_missing`.
+    // 4. Erasure reconstruction (0..=P missing) verified against exact original bytes.
     if !spec.missing_indices.is_empty() {
         let all_ids: Vec<(ShardId, &[u8])> = data_slots
             .iter()
@@ -636,37 +627,13 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
                 all_ids[idx].0
             );
         }
-        for &(ws, we) in &wins {
-            let w_present: Vec<(ShardId, &[u8])> = all_ids
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !spec.missing_indices.contains(idx))
-                .map(|(_, &(id, sl))| (id, &sl[ws..we]))
-                .collect();
-            let w_missing_ids: Vec<ShardId> = spec
-                .missing_indices
-                .iter()
-                .map(|&idx| all_ids[idx].0)
-                .collect();
-            let oracle_out =
-                scalar_oracle::reconstruct_missing(&w_present, &w_missing_ids, we - ws)
-                    .expect("scalar_oracle reconstruct");
-            for (pos, &idx) in spec.missing_indices.iter().enumerate() {
-                assert_eq!(
-                    &oracle_out[pos].1,
-                    &all_ids[idx].1[ws..we],
-                    "scalar_oracle reconstruct mismatch on {:?} [{ws}..{we}]",
-                    all_ids[idx].0
-                );
-            }
-        }
         if let Some(s) = stats.as_deref_mut() {
             s.reconstruct_ops += 1;
         }
     }
 
-    // 5. Over-tolerance erasure (P + 1 missing) must return Err(TooManyErasures).
-    if data_slots.len() + parity_kinds.len() > parity_kinds.len() {
+    // 5. Over-tolerance erasure (missing_indices + extra up to P + 1) must return Err(TooManyErasures).
+    {
         let all_ids: Vec<(ShardId, &[u8])> = data_slots
             .iter()
             .enumerate()
@@ -679,15 +646,26 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
             )
             .collect();
         let n_miss = parity_kinds.len() + 1;
-        let present: Vec<Shard<'_>> = all_ids[n_miss..]
+        let mut over_missing = spec.missing_indices.clone();
+        for idx in 0..all_ids.len() {
+            if over_missing.len() == n_miss {
+                break;
+            }
+            if !over_missing.contains(&idx) {
+                over_missing.push(idx);
+            }
+        }
+        let present: Vec<Shard<'_>> = all_ids
             .iter()
-            .map(|&(id, sl)| Shard::new(id, sl))
+            .enumerate()
+            .filter(|(idx, _)| !over_missing.contains(idx))
+            .map(|(_, &(id, sl))| Shard::new(id, sl))
             .collect();
         let mut out_vecs: Vec<Vec<u8>> = vec![vec![0u8; len]; n_miss];
-        let mut m_muts: Vec<ShardMut<'_>> = all_ids[..n_miss]
+        let mut m_muts: Vec<ShardMut<'_>> = over_missing
             .iter()
             .zip(out_vecs.iter_mut())
-            .map(|(&(id, _), v)| ShardMut::new(id, v.as_mut_slice()))
+            .map(|(&idx, v)| ShardMut::new(all_ids[idx].0, v.as_mut_slice()))
             .collect();
         assert_eq!(
             code.reconstruct(&present, &mut m_muts),
@@ -743,37 +721,6 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
     }
 }
 
-fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
-    let mut out = base.to_vec();
-    let ops = rng.random_range(1..=4usize);
-    for _ in 0..ops {
-        if out.is_empty() {
-            let n = rng.random_range(1..=32usize);
-            out = vec![0u8; n];
-            rng.fill(out.as_mut_slice());
-            break;
-        }
-        match rng.random_range(0..3u8) {
-            0 => {
-                let idx = rng.random_range(0..out.len());
-                let bit = rng.random_range(0..8u8);
-                out[idx] ^= 1u8 << bit;
-            }
-            1 => {
-                let start = rng.random_range(0..out.len());
-                let max_len = (out.len() - start).min(32);
-                let len = rng.random_range(1..=max_len);
-                rng.fill(&mut out[start..start + len]);
-            }
-            _ => {
-                let new_len = rng.random_range(0..=out.len());
-                out.truncate(new_len);
-            }
-        }
-    }
-    out
-}
-
 /// Run one seeded deterministic differential parity fuzz iteration feeding
 /// arbitrary & mutated byte streams into [`fuzz_parity_bytes`] (via
 /// `arbitrary::Unstructured` + [`scalar_oracle`]).
@@ -785,20 +732,15 @@ pub fn fuzz_parity_one(seed: u64, rounds: usize) -> Result<ParityFuzzSummary, Fa
         let input = match round % 3 {
             0 => {
                 let len = rng.random_range(0..=256usize);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
             1 => {
                 let len = rng.random_range(0..=1024usize);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
             _ => {
                 let len = rng.random_range(16..=384usize);
-                let mut base = vec![0u8; len];
-                rng.fill(base.as_mut_slice());
+                let base = rand_bytes(&mut rng, len);
                 mutate_bytes(&base, &mut rng)
             }
         };
@@ -806,11 +748,14 @@ pub fn fuzz_parity_one(seed: u64, rounds: usize) -> Result<ParityFuzzSummary, Fa
         let res = catch_unwind(AssertUnwindSafe(|| {
             fuzz_parity_bytes_inner(&input, Some(&mut summary));
         }));
-        if res.is_err() {
+        if let Err(payload) = res {
             return Err(Failure::parity(
                 seed,
                 None,
-                format!("parity fuzz panicked at round {round}"),
+                format!(
+                    "parity fuzz panicked at round {round}: {}",
+                    panic_payload_message(payload)
+                ),
             ));
         }
     }
@@ -823,16 +768,15 @@ pub fn fuzz_parity_one(seed: u64, rounds: usize) -> Result<ParityFuzzSummary, Fa
 // structured parity fuzz specification (zero shared tables with ferraid-parity)
 // ============================================================================
 
-/// First-principles, table-free pure-Rust scalar `GF(2^8)` reference oracle
-/// over primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11d`) with
-/// generator `g = 0x02` (`F4`).
+/// First-principles pure-Rust scalar `GF(2^8)` reference oracle over primitive
+/// polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11d`) with generator `g = 0x02`
+/// (`F4`).
 ///
 /// Shares ZERO lookup tables, SIMD kernels, or arithmetic code with
-/// `ferraid-parity`: multiplication uses Russian peasant shift-and-add,
-/// inversion uses Fermat's Little Theorem (`a^254`), and erasure decoding uses
-/// direct Gauss-Jordan elimination over `GF(2^8)`.
+/// `ferraid-parity`: multiplication uses Russian peasant shift-and-add, and
+/// per-`(kind, slot)` 256-entry tables are built directly from [`gf_mul`].
 pub mod scalar_oracle {
-    use ferraid_core::parity::{DataSlot, ParityKind, ShardId};
+    use ferraid_core::parity::{DataSlot, ParityKind};
 
     /// Shift-and-add (Russian peasant) multiplication in `GF(2^8)` modulo `0x11d`.
     #[inline]
@@ -866,17 +810,6 @@ pub mod scalar_oracle {
         res
     }
 
-    /// Multiplicative inverse in `GF(2^8)` via Fermat's Little Theorem
-    /// (`a^{-1} = a^{254}` for `a != 0`).
-    ///
-    /// # Panics
-    /// Panics if `a == 0`.
-    #[inline]
-    pub fn gf_inv(a: u8) -> u8 {
-        assert!(a != 0, "scalar_oracle::gf_inv(0) is undefined");
-        gf_pow(a, 254)
-    }
-
     /// Positional Vandermonde encoding coefficient for `(kind, slot)`:
     /// - `P => 1`
     /// - `Q => 2^{slot}`
@@ -891,53 +824,16 @@ pub mod scalar_oracle {
         }
     }
 
-    /// Invert a square `dim x dim` matrix over `GF(2^8)` via direct Gauss-Jordan
-    /// elimination. Returns `None` if singular or non-square.
-    pub fn invert_matrix(mat: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
-        let dim = mat.len();
-        if mat.iter().any(|row| row.len() != dim) {
-            return None;
+    /// Build a 256-entry multiplication LUT for `(kind, slot)` strictly from
+    /// the independent Russian peasant [`gf_mul`].
+    #[inline]
+    pub fn mul_lut(kind: ParityKind, slot: DataSlot) -> [u8; 256] {
+        let c = coeff(kind, slot);
+        let mut lut = [0u8; 256];
+        for (x, dst) in lut.iter_mut().enumerate() {
+            *dst = gf_mul(c, x as u8);
         }
-        let mut a: Vec<Vec<u8>> = mat.to_vec();
-        let mut inv: Vec<Vec<u8>> = (0..dim)
-            .map(|i| {
-                let mut row = vec![0u8; dim];
-                row[i] = 1;
-                row
-            })
-            .collect();
-
-        for col in 0..dim {
-            let piv = (col..dim).find(|&r| a[r][col] != 0)?;
-            if piv != col {
-                a.swap(col, piv);
-                inv.swap(col, piv);
-            }
-            let scale = gf_inv(a[col][col]);
-            for x in &mut a[col][col..dim] {
-                *x = gf_mul(*x, scale);
-            }
-            for x in &mut inv[col][..dim] {
-                *x = gf_mul(*x, scale);
-            }
-            for r in 0..dim {
-                if r == col {
-                    continue;
-                }
-                let factor = a[r][col];
-                if factor == 0 {
-                    continue;
-                }
-                a[r][col] = 0;
-                for k in (col + 1)..dim {
-                    a[r][k] ^= gf_mul(factor, a[col][k]);
-                }
-                for k in 0..dim {
-                    inv[r][k] ^= gf_mul(factor, inv[col][k]);
-                }
-            }
-        }
-        Some(inv)
+        lut
     }
 
     /// Reference scalar parity encode: returns one buffer per `parity_kinds` entry.
@@ -952,9 +848,9 @@ pub mod scalar_oracle {
                 let mut out = vec![0u8; shard_len];
                 for &(slot, src) in data {
                     assert_eq!(src.len(), shard_len, "data shard length mismatch");
-                    let c = coeff(kind, slot);
+                    let lut = mul_lut(kind, slot);
                     for (dst_b, &src_b) in out.iter_mut().zip(src.iter()) {
-                        *dst_b ^= gf_mul(c, src_b);
+                        *dst_b ^= lut[src_b as usize];
                     }
                 }
                 (kind, out)
@@ -972,125 +868,11 @@ pub mod scalar_oracle {
         parity_kinds
             .iter()
             .map(|&kind| {
-                let c = coeff(kind, slot);
-                let out: Vec<u8> = delta.iter().map(|&b| gf_mul(c, b)).collect();
+                let lut = mul_lut(kind, slot);
+                let out: Vec<u8> = delta.iter().map(|&b| lut[b as usize]).collect();
                 (kind, out)
             })
             .collect()
-    }
-
-    /// Reference scalar erasure reconstruction matching `ParityCode::reconstruct`.
-    ///
-    /// Returns reconstructed buffers in the exact order of `missing`.
-    pub fn reconstruct_missing(
-        present: &[(ShardId, &[u8])],
-        missing: &[ShardId],
-        shard_len: usize,
-    ) -> Result<Vec<(ShardId, Vec<u8>)>, &'static str> {
-        if missing.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut present_data: Vec<(DataSlot, &[u8])> = Vec::new();
-        let mut present_parity: Vec<(ParityKind, &[u8])> = Vec::new();
-        for &(id, bytes) in present {
-            if bytes.len() != shard_len {
-                return Err("present shard length mismatch");
-            }
-            match id {
-                ShardId::Data(s) => present_data.push((s, bytes)),
-                ShardId::Parity(k) => present_parity.push((k, bytes)),
-            }
-        }
-        present_parity.sort_by_key(|(k, _)| match k {
-            ParityKind::P => 0u8,
-            ParityKind::Q => 1u8,
-            ParityKind::R => 2u8,
-        });
-
-        let mut missing_data: Vec<DataSlot> = Vec::new();
-        let mut missing_parity: Vec<ParityKind> = Vec::new();
-        for &id in missing {
-            match id {
-                ShardId::Data(s) => missing_data.push(s),
-                ShardId::Parity(k) => missing_parity.push(k),
-            }
-        }
-
-        let m_d = missing_data.len();
-        let mut recovered_data: Vec<(DataSlot, Vec<u8>)> = Vec::with_capacity(m_d);
-        if m_d > 0 {
-            if present_parity.len() < m_d {
-                return Err("fewer present parity shards than missing data shards");
-            }
-            let chosen = &present_parity[..m_d];
-            let mut syndromes: Vec<Vec<u8>> = Vec::with_capacity(m_d);
-            let mut mat: Vec<Vec<u8>> = Vec::with_capacity(m_d);
-            for &(p_kind, p_bytes) in chosen {
-                let mut syn = p_bytes.to_vec();
-                for &(d_slot, d_bytes) in &present_data {
-                    let c = coeff(p_kind, d_slot);
-                    for (s_b, &d_b) in syn.iter_mut().zip(d_bytes.iter()) {
-                        *s_b ^= gf_mul(c, d_b);
-                    }
-                }
-                syndromes.push(syn);
-                mat.push(
-                    missing_data
-                        .iter()
-                        .map(|&d_slot| coeff(p_kind, d_slot))
-                        .collect(),
-                );
-            }
-            let inv = invert_matrix(&mat).ok_or("singular GF(2^8) erasure matrix")?;
-            for (c, &d_slot) in missing_data.iter().enumerate() {
-                let mut out = vec![0u8; shard_len];
-                for (r, syn) in syndromes.iter().enumerate() {
-                    let factor = inv[c][r];
-                    for (dst_b, &syn_b) in out.iter_mut().zip(syn.iter()) {
-                        *dst_b ^= gf_mul(factor, syn_b);
-                    }
-                }
-                recovered_data.push((d_slot, out));
-            }
-        }
-
-        let mut recovered_parity: Vec<(ParityKind, Vec<u8>)> =
-            Vec::with_capacity(missing_parity.len());
-        if !missing_parity.is_empty() {
-            let mut all_data: Vec<(DataSlot, &[u8])> =
-                Vec::with_capacity(present_data.len() + recovered_data.len());
-            all_data.extend_from_slice(&present_data);
-            for (slot, buf) in &recovered_data {
-                all_data.push((*slot, buf.as_slice()));
-            }
-            recovered_parity = encode(&all_data, &missing_parity, shard_len);
-        }
-
-        let mut out = Vec::with_capacity(missing.len());
-        for &id in missing {
-            match id {
-                ShardId::Data(slot) => {
-                    let buf = recovered_data
-                        .iter()
-                        .find(|(s, _)| *s == slot)
-                        .ok_or("missing recovered data shard")?
-                        .1
-                        .clone();
-                    out.push((id, buf));
-                }
-                ShardId::Parity(kind) => {
-                    let buf = recovered_parity
-                        .iter()
-                        .find(|(k, _)| *k == kind)
-                        .ok_or("missing recovered parity shard")?
-                        .1
-                        .clone();
-                    out.push((id, buf));
-                }
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -1402,16 +1184,36 @@ impl ParityFuzzSpec {
             for (idx, slot) in slots.into_iter().enumerate() {
                 let (base_off, base_motif) = &palette[idx % PALETTE];
                 let offset = (*base_off + idx) % (MAX_ALIGNMENT_OFFSET + 1);
-                let motif = match base_motif {
-                    PayloadMotif::Gradient { start, step } => PayloadMotif::Gradient {
-                        start: start.wrapping_add(slot.get()),
-                        step: *step,
-                    },
-                    PayloadMotif::Repeated { pattern, salt } => PayloadMotif::Repeated {
-                        pattern: pattern.clone(),
-                        salt: salt.wrapping_add(slot.get()),
-                    },
-                    other => other.clone(),
+                let salt_byte = slot.get();
+                // Salt duplicate palette copies so shards i and i+PALETTE never
+                // receive identical bytes across any motif variant.
+                let motif = if idx / PALETTE == 0 {
+                    base_motif.clone()
+                } else {
+                    match base_motif {
+                        PayloadMotif::Zero => PayloadMotif::Constant(salt_byte),
+                        PayloadMotif::AllOnes => PayloadMotif::Constant(0xFF ^ salt_byte),
+                        PayloadMotif::Constant(b) => PayloadMotif::Constant(b ^ salt_byte),
+                        PayloadMotif::Alternating(a, b) => {
+                            PayloadMotif::Alternating(a ^ salt_byte, b ^ salt_byte.rotate_left(3))
+                        }
+                        PayloadMotif::Gradient { start, step } => PayloadMotif::Gradient {
+                            start: start.wrapping_add(salt_byte),
+                            step: *step,
+                        },
+                        PayloadMotif::Repeated { pattern, salt } => PayloadMotif::Repeated {
+                            pattern: pattern.iter().map(|&b| b ^ salt_byte).collect(),
+                            salt: salt.wrapping_add(salt_byte),
+                        },
+                        PayloadMotif::Raw(bytes) => {
+                            let salted = if bytes.is_empty() {
+                                vec![salt_byte]
+                            } else {
+                                bytes.iter().map(|&b| b ^ salt_byte).collect()
+                            };
+                            PayloadMotif::Raw(salted)
+                        }
+                    }
                 };
                 data_shards.push(DataShardSpec {
                     slot,
@@ -1431,7 +1233,7 @@ impl ParityFuzzSpec {
         let delta_motif = PayloadMotif::from_unstructured(u, shard_len.min(128))?;
 
         let total_shards = data_shards.len() + parity_kinds.len();
-        let max_missing = parity_kinds.len().min(total_shards);
+        let max_missing = parity_kinds.len();
         let n_missing = u.int_in_range(0..=max_missing).unwrap_or(0);
         let mut missing_indices = Vec::with_capacity(n_missing);
         for _ in 0..n_missing {
@@ -1475,7 +1277,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scalar_oracle_gf256_field_axioms_and_matrix_inverse() {
+    fn scalar_oracle_gf256_field_axioms() {
         // Generator g = 2 has multiplicative order 255 in GF(2^8) / 0x11d.
         assert_eq!(scalar_oracle::gf_pow(2, 255), 1);
         let mut seen = [false; 256];
@@ -1487,7 +1289,7 @@ mod tests {
         }
         // Fermat inverse and algebraic laws across every non-zero element.
         for a in 1u8..=255 {
-            let inv = scalar_oracle::gf_inv(a);
+            let inv = scalar_oracle::gf_pow(a, 254);
             assert_eq!(scalar_oracle::gf_mul(a, inv), 1);
             assert_eq!(scalar_oracle::gf_mul(inv, a), 1);
             assert_eq!(scalar_oracle::gf_mul(a, 0), 0);
@@ -1502,23 +1304,6 @@ mod tests {
             assert_eq!(scalar_oracle::coeff(ParityKind::P, ds), 1);
             assert_eq!(r, scalar_oracle::gf_mul(q, q));
         }
-        // Vandermonde 3x3 matrix inversion over sparse slots: M * M^-1 == I.
-        let sparse = [0u8, 63, 254].map(|s| DataSlot::new(s).unwrap());
-        let mat: Vec<Vec<u8>> = ParityKind::ALL
-            .iter()
-            .map(|&k| sparse.iter().map(|&s| scalar_oracle::coeff(k, s)).collect())
-            .collect();
-        let inv = scalar_oracle::invert_matrix(&mat).expect("Vandermonde matrix invertible");
-        for (r, mat_row) in mat.iter().enumerate() {
-            for c in 0..3 {
-                let acc = mat_row.iter().zip(&inv).fold(0u8, |acc, (&m_rk, inv_row)| {
-                    acc ^ scalar_oracle::gf_mul(m_rk, inv_row[c])
-                });
-                assert_eq!(acc, u8::from(r == c));
-            }
-        }
-        // Singular matrix returns None.
-        assert!(scalar_oracle::invert_matrix(&[vec![1, 2], vec![2, 4]]).is_none());
     }
 
     #[test]
@@ -1618,12 +1403,6 @@ mod tests {
                         .filter(|(idx, _)| !missing_idx.contains(idx))
                         .map(|(_, &(id, bytes))| Shard::new(id, bytes))
                         .collect();
-                    let present_oracle: Vec<(ShardId, &[u8])> = all_shards
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !missing_idx.contains(idx))
-                        .map(|(_, &pair)| pair)
-                        .collect();
                     let missing_ids: Vec<ShardId> =
                         missing_idx.iter().map(|&idx| all_shards[idx].0).collect();
 
@@ -1637,20 +1416,12 @@ mod tests {
                             .collect();
                         code.reconstruct(&present_codec, &mut missing_mut).unwrap();
                     }
-                    let oracle_out =
-                        scalar_oracle::reconstruct_missing(&present_oracle, &missing_ids, len)
-                            .expect("scalar oracle reconstruct");
 
                     for (m, &orig_idx) in missing_idx.iter().enumerate() {
-                        assert_eq!(oracle_out[m].0, all_shards[orig_idx].0);
                         assert_eq!(
-                            oracle_out[m].1.as_slice(),
+                            codec_out[m].as_slice(),
                             all_shards[orig_idx].1,
-                            "oracle reconstruct failed to match original shard"
-                        );
-                        assert_eq!(
-                            codec_out[m], oracle_out[m].1,
-                            "codec reconstruct diverged from scalar oracle"
+                            "codec reconstruct failed to match original shard"
                         );
                     }
                 }

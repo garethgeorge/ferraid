@@ -10,8 +10,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
-    let unesc = unescape_mountinfo(&text);
-    let _ = unescape_mountinfo(&unesc);
+    let _ = unescape_mountinfo(&text);
 
     let mut u = Unstructured::new(data);
     let major: u32 = u.int_in_range(0..=259u32).unwrap_or(8);
@@ -39,7 +38,11 @@ fuzz_target!(|data: &[u8]| {
             }
         })
         .collect();
-    let mp_field = if mp_esc.is_empty() { "/mnt" } else { &mp_esc };
+    let (mp_field, expected_mp) = if mp_esc.is_empty() {
+        ("/mnt", "/mnt".to_string())
+    } else {
+        (mp_esc.as_str(), String::from_utf8_lossy(mp_raw).into_owned())
+    };
     let ro = if u.arbitrary().unwrap_or(false) {
         "ro"
     } else {
@@ -48,6 +51,8 @@ fuzz_target!(|data: &[u8]| {
     let line = format!("42 1 {major}:{minor} / {mp_field} {ro},relatime shared:1 - ext4 /dev/sda rw\n");
     let found = parse_mountinfo_for_dev(&line, major, minor);
     assert_eq!(found.len(), 1);
+    assert_eq!(found[0].mountpoint, expected_mp);
     assert_eq!(found[0].read_only, ro == "ro");
     assert_eq!(found[0].fstype, "ext4");
+    assert_eq!(found[0].source, "/dev/sda");
 });

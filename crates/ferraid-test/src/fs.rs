@@ -93,26 +93,32 @@ impl Drop for MountGuard {
     }
 }
 
-/// Mount a block device at the given mount point. Returns a MountGuard
-/// that will unmount on drop.
-pub fn mount(device: &Path, mount_point: &Path) -> Result<MountGuard> {
-    log::info!("Mounting {} at {}", device.display(), mount_point.display());
-
+fn run_mount(args: &[&std::ffi::OsStr], mount_point: &Path, label: &str) -> Result<MountGuard> {
     let output = Command::new("mount")
-        .arg(device)
-        .arg(mount_point)
+        .args(args)
         .output()
-        .context("failed to run mount")?;
+        .with_context(|| format!("failed to run mount ({label})"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("mount failed: {}", stderr);
+        anyhow::bail!("{label} failed: {}", stderr);
     }
 
     Ok(MountGuard {
         mount_point: mount_point.to_path_buf(),
         unmounted: false,
     })
+}
+
+/// Mount a block device at the given mount point. Returns a MountGuard
+/// that will unmount on drop.
+pub fn mount(device: &Path, mount_point: &Path) -> Result<MountGuard> {
+    log::info!("Mounting {} at {}", device.display(), mount_point.display());
+    run_mount(
+        &[device.as_os_str(), mount_point.as_os_str()],
+        mount_point,
+        "mount",
+    )
 }
 
 /// Mount a filesystem *image file* read-only via a loop device.
@@ -133,25 +139,17 @@ pub fn mount_loop_ro_slice(
         sizelimit,
         mount_point.display()
     );
-
     let opts = format!("loop,ro,norecovery,offset={offset},sizelimit={sizelimit}");
-    let output = Command::new("mount")
-        .arg("-o")
-        .arg(&opts)
-        .arg(image)
-        .arg(mount_point)
-        .output()
-        .context("failed to run mount -o loop,ro,offset=...,sizelimit=...")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("loop slice mount failed: {}", stderr);
-    }
-
-    Ok(MountGuard {
-        mount_point: mount_point.to_path_buf(),
-        unmounted: false,
-    })
+    run_mount(
+        &[
+            "-o".as_ref(),
+            opts.as_ref(),
+            image.as_os_str(),
+            mount_point.as_os_str(),
+        ],
+        mount_point,
+        "loop slice mount",
+    )
 }
 
 /// Mount a block device read-only with `norecovery` so cleanly-unmounted XFS
@@ -162,44 +160,24 @@ pub fn mount_ro_norecovery(device: &Path, mount_point: &Path) -> Result<MountGua
         device.display(),
         mount_point.display()
     );
-
-    let output = Command::new("mount")
-        .arg("-o")
-        .arg("ro,norecovery")
-        .arg(device)
-        .arg(mount_point)
-        .output()
-        .context("failed to run mount -o ro,norecovery")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("mount -o ro,norecovery failed: {}", stderr);
-    }
-
-    Ok(MountGuard {
-        mount_point: mount_point.to_path_buf(),
-        unmounted: false,
-    })
+    run_mount(
+        &[
+            "-o".as_ref(),
+            "ro,norecovery".as_ref(),
+            device.as_os_str(),
+            mount_point.as_os_str(),
+        ],
+        mount_point,
+        "mount -o ro,norecovery",
+    )
 }
 
 /// Bind-mount `source` at `target`. Returns a [`MountGuard`] that unmounts on drop.
 pub fn bind_mount(source: &Path, target: &Path) -> Result<MountGuard> {
     log::info!("Bind-mounting {} at {}", source.display(), target.display());
-
-    let output = Command::new("mount")
-        .arg("--bind")
-        .arg(source)
-        .arg(target)
-        .output()
-        .context("failed to run mount --bind")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("mount --bind failed: {}", stderr);
-    }
-
-    Ok(MountGuard {
-        mount_point: target.to_path_buf(),
-        unmounted: false,
-    })
+    run_mount(
+        &["--bind".as_ref(), source.as_os_str(), target.as_os_str()],
+        target,
+        "mount --bind",
+    )
 }

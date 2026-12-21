@@ -1,11 +1,11 @@
 //! Continuous fuzz runner: iterate seeds through `array` (`fuzz_one`),
 //! `config-2pc` (`fuzz_config_2pc_one`), `parsers` (`fuzz_parsers_one`),
-//! `parity` (`fuzz_parity_one`), or `all`, stopping on the first failure with
-//! a reproducible seed. Wall-clock and OS entropy live HERE (the bin), never
-//! inside the deterministic library modules.
+//! `parity` (`fuzz_parity_one`), `sim-bytes` (`fuzz_sim_bytes_one`), or `all`,
+//! stopping on the first failure with a reproducible seed. Wall-clock and OS
+//! entropy live HERE (the bin), never inside the deterministic library modules.
 //!
 //! Usage:
-//!   ferraid-fuzz [--suite array|config-2pc|parsers|parity|all] [--seed 0xHEX]
+//!   ferraid-fuzz [--suite array|config-2pc|parsers|parity|sim-bytes|all] [--seed 0xHEX]
 //!                [--iters N] [--duration SECS]
 //!                [--profile smoke|standard|deep]
 
@@ -17,10 +17,12 @@ use ferraid_sim::config_2pc_fuzz::{Config2pcSummary, fuzz_config_2pc_one};
 use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzProfile, FuzzSummary, fuzz_one};
 use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
 use ferraid_sim::parser_fuzz::{ParserFuzzSummary, fuzz_parsers_one};
+use ferraid_sim::sim_fuzz::fuzz_sim_bytes_one;
 
 const DEFAULT_ITERS: u64 = 200;
 const PARSER_ROUNDS_PER_ITER: usize = 16;
 const PARITY_ROUNDS_PER_ITER: usize = 16;
+const SIM_BYTES_ROUNDS_PER_ITER: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Suite {
@@ -28,6 +30,7 @@ enum Suite {
     Config2pc,
     Parsers,
     Parity,
+    SimBytes,
     All,
 }
 
@@ -38,9 +41,12 @@ impl Suite {
             "config-2pc" => Suite::Config2pc,
             "parsers" => Suite::Parsers,
             "parity" => Suite::Parity,
+            "sim-bytes" => Suite::SimBytes,
             "all" => Suite::All,
             other => {
-                eprintln!("unknown suite '{other}' (expected array|config-2pc|parsers|parity|all)");
+                eprintln!(
+                    "unknown suite '{other}' (expected array|config-2pc|parsers|parity|sim-bytes|all)"
+                );
                 std::process::exit(2);
             }
         }
@@ -61,6 +67,10 @@ impl Suite {
     fn includes_parity(self) -> bool {
         matches!(self, Suite::Parity | Suite::All)
     }
+
+    fn includes_sim_bytes(self) -> bool {
+        matches!(self, Suite::SimBytes | Suite::All)
+    }
 }
 
 fn print_usage() {
@@ -72,7 +82,7 @@ USAGE:
     ferraid-fuzz [OPTIONS]
 
 OPTIONS:
-    --suite <SUITE>      Fuzz suite: array (default), config-2pc, parsers, parity, all
+    --suite <SUITE>      Fuzz suite: array (default), config-2pc, parsers, parity, sim-bytes, all
     --seed <0xHEX>       Pin starting master seed (hexadecimal)
     --iters <N>          Iterations to run (default: {DEFAULT_ITERS}; 0 = run until Ctrl-C or failure)
     --duration <SECS>    Run continuously until SECS seconds elapse
@@ -169,7 +179,7 @@ fn main() {
     let started = Instant::now();
     let progress_every: u64 = match suite {
         Suite::Parsers | Suite::Parity => 250,
-        Suite::Config2pc => 100,
+        Suite::Config2pc | Suite::SimBytes => 100,
         Suite::Array | Suite::All => 25,
     };
 
@@ -177,6 +187,7 @@ fn main() {
     let mut c2pc_agg = Config2pcSummary::default();
     let mut parser_agg = ParserFuzzSummary::default();
     let mut parity_agg = ParityFuzzSummary::default();
+    let mut sim_bytes_inputs: u64 = 0;
 
     let mut i: u64 = 0;
     loop {
@@ -214,6 +225,12 @@ fn main() {
         if suite.includes_parity() {
             match fuzz_parity_one(s, PARITY_ROUNDS_PER_ITER) {
                 Ok(sum) => parity_agg += sum,
+                Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
+            }
+        }
+        if suite.includes_sim_bytes() {
+            match fuzz_sim_bytes_one(s, SIM_BYTES_ROUNDS_PER_ITER) {
+                Ok(n) => sim_bytes_inputs += n,
                 Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
             }
         }
@@ -362,5 +379,9 @@ fn main() {
             parity_agg.over_tolerance_ops,
             parity_agg.adversarial_ops
         );
+    }
+
+    if suite.includes_sim_bytes() {
+        println!("sim-bytes PASS: {i} seeds in {elapsed:.1}s — inputs {sim_bytes_inputs}");
     }
 }

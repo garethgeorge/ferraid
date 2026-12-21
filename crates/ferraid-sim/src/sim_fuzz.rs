@@ -7,7 +7,11 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::{Context, Waker};
 
 use arbitrary::Unstructured;
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy};
@@ -24,10 +28,13 @@ use ferraid_core::sync::async_mutex::AsyncMutex;
 use ferraid_core::sync::range_lock::RangeLockTable;
 
 use crate::exec::yield_now;
+use crate::fuzz::Failure;
+use crate::parser_fuzz::{panic_payload_message, rand_bytes};
 use crate::testkit::{
     self, DataSlotSpec, IntentInitMode, ParitySlotSpec, RigParams, SimIntentMode, drive,
 };
 use crate::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use rand::Rng;
 
 const CFG_DEV_BYTES: u64 = 2 * (PAGE_SIZE as u64);
 
@@ -132,8 +139,9 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
             .collect()
     };
 
+    let reentrant: bool = u.arbitrary().unwrap_or(true);
     let mut ex = SimExecutor::from_seed(seed);
-    ex.set_reentrant(true);
+    ex.set_reentrant(reentrant);
     let mut mirror = drive(&mut ex, ConfigMirror::format(tagged(), init_meta))
         .expect("initial 2pc format succeeds");
     let mut model: BTreeMap<u64, PoolName> = BTreeMap::new();
@@ -141,6 +149,32 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
     let mut committed_seq = 1u64;
     let mut saved_hosts = hosts.iter().map(SimDev::snapshot).collect::<Vec<_>>();
     let mut edit = 1u64;
+
+    let check_converged = |ex: &mut SimExecutor,
+                           model: &BTreeMap<u64, PoolName>,
+                           committed_seq: u64|
+     -> ConfigMirror<SimDev> {
+        let reps = tagged();
+        let (m_out, _) = drive(ex, async move {
+            ConfigMirror::assemble(reps, Some(&pool_guid)).await
+        })
+        .expect("assemble succeeds");
+        let seq = m_out.seqno();
+        assert!(
+            seq >= committed_seq,
+            "seqno regressed {seq} < {committed_seq}"
+        );
+        let want = model.get(&seq).expect("converged seqno recorded in model");
+        assert_eq!(&m_out.current().array_name, want);
+        for (d, _) in tagged() {
+            let best = drive(ex, async move { read_best(&d, Some(&pool_guid)).await })
+                .expect("read_best ok")
+                .expect("slot present");
+            assert_eq!(best.phase, CommitPhase::Committed);
+            assert_eq!(best.seqno, seq);
+        }
+        m_out
+    };
 
     let ops = u.int_in_range(1..=12usize).unwrap_or(4);
     for step in 0..ops {
@@ -268,33 +302,14 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
             }
             // Converged-state consistency check across every replica.
             _ => {
-                let reps = tagged();
-                let (m_out, _) = drive(&mut ex, async move {
-                    ConfigMirror::assemble(reps, Some(&pool_guid)).await
-                })
-                .expect("assemble succeeds");
-                mirror = m_out;
-                let seq = mirror.seqno();
-                assert!(
-                    seq >= committed_seq,
-                    "seqno regressed {seq} < {committed_seq}"
-                );
-                if let Some(want) = model.get(&seq) {
-                    assert_eq!(&mirror.current().array_name, want);
-                }
-                for (d, _) in tagged() {
-                    let best = drive(
-                        &mut ex,
-                        async move { read_best(&d, Some(&pool_guid)).await },
-                    )
-                    .expect("read_best ok")
-                    .expect("slot present");
-                    assert_eq!(best.phase, CommitPhase::Committed);
-                    assert_eq!(best.seqno, seq);
-                }
+                mirror = check_converged(&mut ex, &model, committed_seq);
             }
         }
     }
+
+    // Always verify final converged state across every replica.
+    let _ = mirror;
+    let _ = check_converged(&mut ex, &model, committed_seq);
 }
 
 /// `Unstructured`-driven fuzzer for `RangeLockTable` and `AsyncMutex` running
@@ -313,8 +328,9 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
     let mutex_held = Rc::new(RefCell::new(false));
     let completed = Rc::new(RefCell::new(0usize));
 
+    let reentrant: bool = u.arbitrary().unwrap_or(true);
     let mut ex = SimExecutor::from_seed(seed);
-    ex.set_reentrant(true);
+    ex.set_reentrant(reentrant);
 
     for _ in 0..n_tasks {
         let mode = u.int_in_range(0..=3u8).unwrap_or(0);
@@ -336,8 +352,9 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
             match mode {
                 0..=1 => {
                     if drop_early {
-                        let fut = table.lock(start..end);
-                        drop(fut);
+                        // Poll once (registering a waiter if contended) then drop to test cancel-safety.
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let _ = pin!(table.lock(start..end)).as_mut().poll(&mut cx);
                     }
                     let _guard = table.lock(start..end).await;
                     {
@@ -362,8 +379,9 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                 }
                 2 => {
                     if drop_early {
-                        let fut = mutex.lock();
-                        drop(fut);
+                        // Poll once (registering a waiter if contended) then drop to test cancel-safety.
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let _ = pin!(mutex.lock()).as_mut().poll(&mut cx);
                     }
                     let _guard = mutex.lock().await;
                     assert!(
@@ -470,11 +488,12 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 }
             })
             .collect();
-        testkit::assemble_sim_core(params, d_specs, p_specs, None)
+        testkit::assemble_sim_core(params, d_specs, p_specs)
     };
 
+    let reentrant: bool = u.arbitrary().unwrap_or(true);
     let mut ex = SimExecutor::from_seed(seed);
-    ex.set_reentrant(true);
+    ex.set_reentrant(reentrant);
     let mut core = drive(
         &mut ex,
         build_core(
@@ -495,7 +514,7 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
 
     let ops = u.int_in_range(1..=16usize).unwrap_or(6);
     for _ in 0..ops {
-        let op = u.int_in_range(0..=8u8).unwrap_or(0);
+        let op = u.int_in_range(0..=10u8).unwrap_or(0);
         match op {
             // Write aligned chunk to a healthy data vdev.
             0..=2 => {
@@ -521,7 +540,10 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                     buf.as_mut_slice().copy_from_slice(&p);
                     c.write(v, off, &buf).await
                 });
-                if res.is_ok() {
+                if absent_data.is_empty() && failed_parity.is_empty() {
+                    res.expect("healthy write succeeds");
+                    shadow[v][off as usize..off as usize + len].copy_from_slice(&payload);
+                } else if res.is_ok() {
                     shadow[v][off as usize..off as usize + len].copy_from_slice(&payload);
                 }
             }
@@ -542,6 +564,9 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 });
                 if absent_data.contains(&v) && absent_data.len() + failed_parity.len() > n_par {
                     assert!(got.is_err(), "beyond-tolerance absent read succeeded");
+                } else if absent_data.len() + failed_parity.len() <= n_par {
+                    let bytes = got.expect("within-tolerance read succeeds");
+                    assert_eq!(bytes, &shadow[v][off as usize..off as usize + len]);
                 } else if let Ok(bytes) = got {
                     assert_eq!(bytes, &shadow[v][off as usize..off as usize + len]);
                 }
@@ -550,13 +575,17 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
             4 => {
                 let v = u.int_in_range(0..=(n_data - 1)).unwrap_or(0);
                 let c = core.clone();
-                let _ = drive(&mut ex, async move { c.flush(v).await });
+                let res = drive(&mut ex, async move { c.flush(v).await });
+                if absent_data.is_empty() && failed_parity.is_empty() {
+                    res.expect("healthy flush succeeds");
+                }
             }
             // Settle + verify shadow + parity audit when healthy.
             5 => {
                 let c = core.clone();
-                let _ = drive(&mut ex, async move { c.settle().await });
+                let res = drive(&mut ex, async move { c.settle().await });
                 if absent_data.is_empty() && failed_parity.is_empty() {
+                    res.expect("healthy settle succeeds");
                     let lens = vec![DISK_LEN; n_data];
                     let sh = shadow.clone();
                     let c = core.clone();
@@ -581,12 +610,18 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 tick = tick.saturating_add(u.int_in_range(0..=100u64).unwrap_or(0));
                 let dwell = u.int_in_range(0..=50u64).unwrap_or(0);
                 let c = core.clone();
-                let _ = drive(&mut ex, async move { c.clear_idle(tick, dwell).await });
+                let res = drive(&mut ex, async move { c.clear_idle(tick, dwell).await });
+                if absent_data.is_empty() && failed_parity.is_empty() {
+                    res.expect("healthy clear_idle succeeds");
+                }
             }
             // Power cut + reopen + recover (keeping within-tolerance degraded state).
             7 => {
                 let c = core.clone();
-                let _ = drive(&mut ex, async move { c.flush_all().await });
+                let flush_res = drive(&mut ex, async move { c.flush_all().await });
+                if absent_data.is_empty() && failed_parity.is_empty() {
+                    flush_res.expect("healthy flush_all succeeds");
+                }
                 for d in data_devs.iter().chain(&par_devs).chain(&intent_devs) {
                     d.power_cut();
                 }
@@ -609,24 +644,42 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 }
             }
             // Scrub / verify (when all healthy).
-            _ => {
+            8 => {
                 if absent_data.is_empty()
                     && failed_parity.is_empty()
                     && core.health().iter().all(|(_, h)| *h == DiskHealth::Healthy)
                 {
                     let c = core.clone();
-                    if u.arbitrary().unwrap_or(true) {
-                        let _ = drive(&mut ex, async move { c.verify_step(4).await });
+                    if u.arbitrary().unwrap_or(false) {
+                        let rep = drive(&mut ex, async move { c.verify_step(4).await })
+                            .expect("healthy verify_step succeeds");
+                        assert_eq!(rep.mismatched_granules, 0, "healthy verify saw mismatches");
                         let _ = core.cancel_verify();
                     } else {
-                        let _ = drive(&mut ex, async move { c.scrub_step(4).await });
+                        let rep = drive(&mut ex, async move { c.scrub_step(4).await })
+                            .expect("healthy scrub_step succeeds");
+                        assert_eq!(rep.repaired_parity, 0, "healthy scrub repaired parity");
                         let _ = core.cancel_scrub();
                     }
-                } else if u.arbitrary().unwrap_or(false) {
-                    // Optionally fail/absent a member while keeping >= 1 healthy parity.
-                    if failed_parity.is_empty() && n_par >= 2 {
-                        core.mark_absent(DiskRef::Parity(0));
-                        failed_parity.push(0);
+                }
+            }
+            // Mark a data disk absent (staying within parity tolerance).
+            9 => {
+                if absent_data.len() + failed_parity.len() < n_par {
+                    let v = u.int_in_range(0..=(n_data - 1)).unwrap_or(0);
+                    if !absent_data.contains(&v) {
+                        core.mark_absent(DiskRef::Data(v as u32));
+                        absent_data.push(v);
+                    }
+                }
+            }
+            // Mark a parity disk absent/failed (staying within parity tolerance).
+            _ => {
+                if absent_data.len() + failed_parity.len() < n_par {
+                    let j = u.int_in_range(0..=(n_par - 1)).unwrap_or(0);
+                    if !failed_parity.contains(&j) {
+                        core.mark_absent(DiskRef::Parity(j as u32));
+                        failed_parity.push(j);
                     }
                 }
             }
@@ -648,7 +701,40 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
         )
         .expect("final parity audit");
     }
-    let _ = &mut absent_data;
+}
+
+/// Run one seeded deterministic host fuzz iteration feeding arbitrary byte
+/// streams into [`fuzz_config_2pc_bytes`], [`fuzz_sync_reentrant_bytes`], and
+/// [`fuzz_array_core_bytes`].
+pub fn fuzz_sim_bytes_one(seed: u64, rounds: usize) -> Result<u64, Failure> {
+    let mut rng = substream(seed, "sim-bytes");
+    let mut inputs = 0u64;
+    for round in 0..rounds {
+        let len = rng.random_range(0..=256usize);
+        let input = rand_bytes(&mut rng, len);
+        for (name, f) in [
+            ("config_2pc_bytes", fuzz_config_2pc_bytes as fn(&[u8])),
+            (
+                "sync_reentrant_bytes",
+                fuzz_sync_reentrant_bytes as fn(&[u8]),
+            ),
+            ("array_core_bytes", fuzz_array_core_bytes as fn(&[u8])),
+        ] {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(&input))) {
+                return Err(Failure::new(
+                    "sim-bytes",
+                    None,
+                    seed,
+                    format!(
+                        "{name} panicked at round {round}: {}",
+                        panic_payload_message(payload)
+                    ),
+                ));
+            }
+            inputs += 1;
+        }
+    }
+    Ok(inputs)
 }
 
 #[cfg(test)]

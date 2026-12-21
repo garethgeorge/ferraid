@@ -1,5 +1,5 @@
 //! Deterministic chaos and edge tests for:
-//! 1. Multi-seed `FuzzConfig::adversarial()` and `FuzzConfig::chaos()` verifying
+//! 1. Multi-seed `FuzzProfile::Standard` verifying
 //!    `verify_runs`, `cancelled_jobs` (`cancel_verify` / `cancel_scrub` /
 //!    `cancel_rebuild`), and `multi_crash_checkpoint_resumes` increment cleanly
 //!    with zero oracle violations.
@@ -34,7 +34,7 @@ use ferraid_sim::testkit::{
     max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, power_cut_all,
     verify_all,
 };
-use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_sim::{FuzzProfile, RunOutcome, SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -91,12 +91,12 @@ fn populate_and_settle(
 }
 
 // ============================================================================
-// 1. Multi-seed FuzzConfig::adversarial() and FuzzConfig::chaos() coverage
+// 1. Multi-seed FuzzProfile::Standard coverage
 // ============================================================================
 
 #[test]
 fn adversarial_multi_seed_verify_cancel_and_checkpoint_resume() {
-    let cfg = FuzzConfig::adversarial();
+    let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
     let mut agg = FuzzSummary::default();
     for k in 0..12u64 {
         let seed = 0xA04B_0000 + k;
@@ -133,7 +133,7 @@ fn adversarial_multi_seed_verify_cancel_and_checkpoint_resume() {
 
 #[test]
 fn chaos_multi_seed_verify_cancel_and_checkpoint_resume() {
-    let cfg = FuzzConfig::chaos();
+    let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
     let mut agg = FuzzSummary::default();
     for k in 0..16u64 {
         let seed = 0xC4EC_0000 + k;

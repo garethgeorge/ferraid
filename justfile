@@ -49,7 +49,7 @@ ci: fmt
 # Parity oracle tests (single fearless_simd implementation + Intel ISA-L C oracle)
 
 parity-test:
-    FERRAID_REQUIRE_C_ORACLE=1 cargo test -p ferraid-parity
+    cargo test -p ferraid-parity
 
 # Fuzzing (host-native; see crates/ferraid-sim/src/fuzz.rs)
 

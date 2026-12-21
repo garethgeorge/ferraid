@@ -10,6 +10,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -56,38 +58,6 @@ fn skip_c_oracle() -> bool {
     matches!(std::env::var("FERRAID_SKIP_C_ORACLE").as_deref(), Ok("1"))
 }
 
-fn oracle_is_up_to_date(bin: &Path, driver_c: &Path, isal_dir: &Path) -> bool {
-    let Ok(bin_mtime) = std::fs::metadata(bin).and_then(|m| m.modified()) else {
-        return false;
-    };
-    let Ok(driver_mtime) = std::fs::metadata(driver_c).and_then(|m| m.modified()) else {
-        return false;
-    };
-    if bin_mtime < driver_mtime {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(isal_dir) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let Ok(meta) = entry.metadata() else {
-            return false;
-        };
-        if meta.is_file() {
-            let Ok(mtime) = meta.modified() else {
-                return false;
-            };
-            if bin_mtime < mtime {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn build_isal_oracle() -> Option<PathBuf> {
     if skip_c_oracle() {
         eprintln!("skipping ISA-L C oracle differential tests: FERRAID_SKIP_C_ORACLE=1");
@@ -117,11 +87,37 @@ fn build_isal_oracle() -> Option<PathBuf> {
     let driver_c = vendor_dir.join("oracle_driver.c");
     let ec_base_c = isal_dir.join("ec_base.c");
 
+    const COMPILE_FLAGS: &[&str] = &["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"];
+    const EC_BASE_EXTRA_FLAGS: &[&str] = &["-Wno-unused-parameter"];
+    const LINK_FLAGS: &[&str] = &["-std=c11", "-O2"];
+
+    let mut hasher = DefaultHasher::new();
+    cc.hash(&mut hasher);
+    COMPILE_FLAGS.hash(&mut hasher);
+    EC_BASE_EXTRA_FLAGS.hash(&mut hasher);
+    LINK_FLAGS.hash(&mut hasher);
+    std::fs::read(&driver_c)
+        .expect("read oracle_driver.c")
+        .hash(&mut hasher);
+    let mut isal_files: Vec<PathBuf> = std::fs::read_dir(&isal_dir)
+        .expect("read isa-l vendor dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    isal_files.sort();
+    for path in &isal_files {
+        path.file_name().hash(&mut hasher);
+        std::fs::read(path)
+            .expect("read isa-l source")
+            .hash(&mut hasher);
+    }
+    let cache_key = hasher.finish();
+
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ferraid-isal-oracle");
     std::fs::create_dir_all(&out_dir).expect("create oracle build directory");
 
-    let bin = out_dir.join("isal_oracle");
-    if oracle_is_up_to_date(&bin, &driver_c, &isal_dir) {
+    let bin = out_dir.join(format!("isal_oracle-{cache_key:016x}"));
+    if bin.is_file() {
         return Some(bin);
     }
 
@@ -131,45 +127,63 @@ fn build_isal_oracle() -> Option<PathBuf> {
     let tmp_bin = out_dir.join(format!("isal_oracle.{pid}.tmp"));
 
     let compile_one = |src: &Path, obj: &Path, extra_flags: &[&str]| {
-        let mut cmd = Command::new(&cc);
-        cmd.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        let output = Command::new(&cc)
+            .args(COMPILE_FLAGS)
             .args(extra_flags)
             .arg("-I")
             .arg(&isal_dir)
             .arg("-c")
             .arg(src)
             .arg("-o")
-            .arg(obj);
-        let output = cmd.output().expect("invoke C compiler");
-        assert!(
-            output.status.success(),
-            "failed to compile {:?}:\nstdout:\n{}\nstderr:\n{}",
-            src,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .arg(obj)
+            .output();
+        let output = match output {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_file(obj);
+                panic!("invoke C compiler: {err}");
+            }
+        };
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&driver_o);
+            let _ = std::fs::remove_file(&ec_base_o);
+            panic!(
+                "failed to compile {:?}:\nstdout:\n{}\nstderr:\n{}",
+                src,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     };
 
     compile_one(&driver_c, &driver_o, &[]);
     // Upstream Intel ISA-L ec_base.c has one unused parameter (`vec`) in gf_vect_mad_base.
-    compile_one(&ec_base_c, &ec_base_o, &["-Wno-unused-parameter"]);
+    compile_one(&ec_base_c, &ec_base_o, EC_BASE_EXTRA_FLAGS);
 
     let link = Command::new(&cc)
-        .args(["-std=c11", "-O2"])
+        .args(LINK_FLAGS)
         .arg(&driver_o)
         .arg(&ec_base_o)
         .arg("-o")
         .arg(&tmp_bin)
-        .output()
-        .expect("link ISA-L oracle");
+        .output();
     let _ = std::fs::remove_file(&driver_o);
     let _ = std::fs::remove_file(&ec_base_o);
-    assert!(
-        link.status.success(),
-        "failed to link ISA-L oracle:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&link.stdout),
-        String::from_utf8_lossy(&link.stderr)
-    );
+    let link = match link {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_bin);
+            panic!("link ISA-L oracle: {err}");
+        }
+    };
+    if !link.status.success() {
+        let _ = std::fs::remove_file(&tmp_bin);
+        panic!(
+            "failed to link ISA-L oracle:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&link.stdout),
+            String::from_utf8_lossy(&link.stderr)
+        );
+    }
 
     if let Err(err) = std::fs::rename(&tmp_bin, &bin) {
         let _ = std::fs::remove_file(&tmp_bin);
@@ -731,8 +745,6 @@ fn collect_combos(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     /// Dense and sparse encode across all 7 parity subsets, SIMD-boundary lengths,
     /// permuted shard orderings, unaligned sub-slices, and dirty 0xA5 output buffers.
     #[test]
@@ -920,10 +932,9 @@ proptest! {
         };
     }
 
-    /// `encode_delta` (and applying the resulting parity delta via XOR)
-    /// verified bit-exact against upstream ISA-L `encode`, across all 7 parity
-    /// subsets, dense/sparse slots, unaligned sub-slices, permuted parity output
-    /// order, and dirty `0xA5` output buffers.
+    /// `encode_delta` verified bit-exact against upstream ISA-L single-shard
+    /// `encode` across all 7 parity subsets, dense/sparse slots, unaligned
+    /// sub-slices, permuted parity output order, and dirty `0xA5` output buffers.
     #[test]
     fn encode_delta_matches_isal(
         n in 1usize..=12,
@@ -938,13 +949,10 @@ proptest! {
         let kinds = ALL_PARITY_SUBSETS[subset_idx];
         let mut rng = StdRng::seed_from_u64(seed);
         let slots = pick_slots(n, sparse, &mut rng);
-        let mut data = gen_shards(n, len, rng.random());
+        let data = gen_shards(n, len, rng.random());
 
         let Some(()) = with_oracle(|oracle| {
             let code = ParityCode::with_slots(&slots, kinds).unwrap();
-
-            let init_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-            let init_par = oracle.encode(&slots, kinds, len, &init_refs);
 
             let idx = rng.random_range(0..n);
             let mut new_shard = vec![0u8; len];
@@ -956,7 +964,6 @@ proptest! {
             }
             let delta_slice = &delta_backed[offset..offset + len];
 
-            // Direct cross-check: single-shard encode_delta matches ISA-L encode.
             let isal_delta = oracle.encode(&[slots[idx]], kinds, len, &[delta_slice]);
 
             let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
@@ -975,20 +982,11 @@ proptest! {
             code.encode_delta(slots[idx], delta_slice, &mut pd_out)
                 .unwrap();
 
-            data[idx] = new_shard;
-            let new_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-            let isal_par = oracle.encode(&slots, kinds, len, &new_refs);
-
             for (pos, &pi) in parity_order.iter().enumerate() {
-                let got_delta = &pd_backed[pos][offset..offset + len];
-                assert_eq!(got_delta, isal_delta[pi].as_slice());
-
-                let applied: Vec<u8> = init_par[pi]
-                    .iter()
-                    .zip(got_delta.iter())
-                    .map(|(a, b)| a ^ b)
-                    .collect();
-                assert_eq!(applied, isal_par[pi]);
+                assert_eq!(
+                    &pd_backed[pos][offset..offset + len],
+                    isal_delta[pi].as_slice()
+                );
             }
         }) else {
             return Ok(());

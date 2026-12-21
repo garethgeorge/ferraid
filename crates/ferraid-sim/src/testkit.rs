@@ -319,8 +319,6 @@ pub enum SimIntentMode {
 pub enum IntentInitMode {
     /// Format a fresh clean intent log (`all_dirty = false`).
     CreateClean,
-    /// Format a fresh all-dirty intent log (`all_dirty = true`).
-    CreateAllDirty,
     /// Open an existing intent log, recreating all-dirty on `NoValidHeader`.
     OpenOrRecreate,
 }
@@ -369,20 +367,6 @@ impl DataSlotSpec {
         Self::FailedForRecovery {
             dev,
             usable_len: None,
-        }
-    }
-
-    pub fn failed_for_recovery_clamped(dev: SimDev, usable_len: u64) -> Self {
-        Self::FailedForRecovery {
-            dev,
-            usable_len: Some(usable_len),
-        }
-    }
-
-    pub fn failed(len_bytes: u64, io_align: u32) -> Self {
-        Self::Failed {
-            len_bytes,
-            io_align,
         }
     }
 
@@ -482,13 +466,6 @@ impl ParitySlotSpec {
         }
     }
 
-    pub fn with_intent_mode(mut self, mode: SimIntentMode) -> Self {
-        if let Self::Healthy { intent_mode, .. } = &mut self {
-            *intent_mode = mode;
-        }
-        self
-    }
-
     pub fn with_intent_regions(mut self, regions: Option<u64>) -> Self {
         if let Self::Healthy { intent_regions, .. } = &mut self {
             *intent_regions = regions;
@@ -502,19 +479,10 @@ impl ParitySlotSpec {
             io_align,
         }
     }
-
-    pub fn absent(len_bytes: u64, io_align: u32) -> Self {
-        Self::Absent {
-            len_bytes,
-            io_align,
-        }
-    }
 }
 
 /// Convert contiguous [`DataSlotSpec`]s (`0..n`) into [`DataMemberInit<SimDev>`]s.
-pub fn data_inits_from_specs(
-    specs: Vec<DataSlotSpec>,
-) -> Result<Vec<DataMemberInit<SimDev>>, String> {
+fn data_inits_from_specs(specs: Vec<DataSlotSpec>) -> Result<Vec<DataMemberInit<SimDev>>, String> {
     specs
         .into_iter()
         .enumerate()
@@ -527,7 +495,7 @@ pub fn data_inits_from_specs(
 
 /// Convert contiguous [`ParitySlotSpec`]s (`0..p`) into [`ParityMemberInit<SimDev>`]s
 /// plus their configured [`SimIntentMode`]s.
-pub async fn parity_inits_from_specs(
+async fn parity_inits_from_specs(
     specs: Vec<ParitySlotSpec>,
     pcover: u64,
     params: RigParams,
@@ -554,16 +522,6 @@ pub async fn parity_inits_from_specs(
                             rc,
                             params.uuid,
                             false,
-                        )
-                        .await?
-                    }
-                    IntentInitMode::CreateAllDirty => {
-                        create_intent_with_regions(
-                            &intent_dev,
-                            params.region,
-                            rc,
-                            params.uuid,
-                            true,
                         )
                         .await?
                     }
@@ -611,7 +569,7 @@ pub async fn parity_inits_from_specs(
 /// (`DataSlotSpec` / `ParitySlotSpec`) with zero fake stand-in devices for
 /// `Absent` / `Failed` members (`F11`).
 ///
-/// `io_align_override` defaults to `max_io_align(&d_inits, &p_inits)` (which
+/// `io_align` is derived via `max_io_align(&d_inits, &p_inits)` (which
 /// preserves `parity_cover` even when a 4Kn disk is `Absent`). Any healthy
 /// parity member configured with [`SimIntentMode::External`] has its location
 /// and policy applied immediately on the assembled core.
@@ -619,7 +577,6 @@ pub async fn assemble_sim_core(
     params: RigParams,
     data_specs: Vec<DataSlotSpec>,
     parity_specs: Vec<ParitySlotSpec>,
-    io_align_override: Option<u32>,
 ) -> Result<Rc<ArrayCore<SimDev>>, String> {
     let n_data = data_specs.len() as u32;
     let n_parity = parity_specs.len() as u32;
@@ -633,7 +590,7 @@ pub async fn assemble_sim_core(
         .unwrap_or(0);
     let pc = granules(max_data_len, params.granule) * params.granule;
     let (p_inits, p_modes) = parity_inits_from_specs(parity_specs, pc, params).await?;
-    let io_align = io_align_override.unwrap_or_else(|| max_io_align(&d_inits, &p_inits));
+    let io_align = max_io_align(&d_inits, &p_inits);
     let core =
         ArrayCore::new(layout, io_align, d_inits, p_inits).map_err(|e| format!("assemble: {e}"))?;
     for (j, mode) in p_modes.into_iter().enumerate() {
@@ -959,7 +916,6 @@ mod tests {
                         ),
                         ParitySlotSpec::healthy(p1, i1, IntentInitMode::CreateClean),
                     ],
-                    None,
                 )
                 .await
             })
@@ -1047,7 +1003,6 @@ mod tests {
                         ),
                         ParitySlotSpec::failed(parity_dev_len(pc, REGION), 4096),
                     ],
-                    None,
                 )
                 .await
             })

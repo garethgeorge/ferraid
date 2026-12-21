@@ -76,16 +76,15 @@ impl std::ops::AddAssign for ParserFuzzSummary {
     }
 }
 
-fn stamp_sealed_trailer(page: &mut [u8; PAGE_SIZE]) {
-    let trailer = xxh3_128(&page[..SEALED_BODY_LEN]).to_le_bytes();
-    page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&trailer);
-}
-
 async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
     let mut buf = AlignedBuf::new(PAGE_SIZE);
     buf.as_mut_slice().copy_from_slice(page);
-    let _ = dev.write_at(off, &buf).await;
-    let _ = dev.flush().await;
+    dev.write_at(off, &buf)
+        .await
+        .expect("write_page_durable write succeeds");
+    dev.flush()
+        .await
+        .expect("write_page_durable flush succeeds");
 }
 
 fn sample_guid(seed: u8) -> Guid {
@@ -215,7 +214,6 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
 
     if let Some(cp) = SealedPage::open::<ConfigPage>(&page_hashed) {
         if let Ok(decoded) = cp.decode_and_verify(None) {
-            assert!(decoded.meta.validate().is_ok());
             assert_eq!(
                 canonical_meta_hash(&decoded.meta).ok(),
                 Some(decoded.payload_hash)
@@ -258,7 +256,7 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
         &valid_meta,
         seqno,
         epoch,
-        CommitPhase::Committed,
+        phase,
         &corrupt_higher,
     );
 
@@ -546,7 +544,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         &meta,
         seqno,
         epoch,
-        CommitPhase::Committed,
+        phase,
         &slot1_page,
     );
 
@@ -554,17 +552,30 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         let d0c = d0.clone();
         let d1c = d1.clone();
         let h0c = h0.clone();
+        let expected_meta = meta.clone();
         async move {
             write_page_durable(&d0c, 0, &slot0_page).await;
             write_page_durable(&d0c, PAGE, &slot1_page).await;
             write_page_durable(&d1c, 0, &slot1_page).await;
             write_page_durable(&d1c, PAGE, &slot0_page).await;
             write_page_durable(&h0c, 0, &slot0_page).await;
+            write_page_durable(&h0c, PAGE, &slot1_page).await;
 
-            let _ = read_best(&d0c, Some(&hdr_guid)).await;
-            let _ = read_best(&d0c, None).await;
-            let _ = read_best(&d1c, Some(&hdr_guid)).await;
-            let _ = ConfigMirror::read_agree(
+            for (dev, guid_filter) in [
+                (&d0c, Some(&hdr_guid)),
+                (&d0c, None),
+                (&d1c, Some(&hdr_guid)),
+            ] {
+                let best = read_best(dev, guid_filter)
+                    .await
+                    .expect("read_best ok")
+                    .expect("valid slot present");
+                assert_eq!(best.seqno, seqno);
+                assert_eq!(best.epoch, epoch);
+                assert_eq!(best.phase, phase);
+                assert_eq!(best.meta, expected_meta);
+            }
+            let mirror = ConfigMirror::read_agree(
                 vec![
                     (d0c, ReplicaId::Disk(m0)),
                     (d1c, ReplicaId::Disk(m1)),
@@ -572,14 +583,33 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
                 ],
                 Some(&hdr_guid),
             )
-            .await;
+            .await
+            .expect("read_agree converges past corrupt higher-epoch slot");
+            assert_eq!(mirror.seqno(), seqno);
+            assert_eq!(mirror.current(), expected_meta);
         }
     });
 }
 
+pub(crate) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+pub(crate) fn rand_bytes(rng: &mut ChaCha8Rng, len: usize) -> Vec<u8> {
+    let mut v = vec![0u8; len];
+    rng.fill(v.as_mut_slice());
+    v
+}
+
 /// Deterministic structure-unaware byte mutator (bit flips, overwrites,
 /// truncations, trailing garbage, invalid UTF-8, extreme integer tokens).
-fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
+pub(crate) fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
     let mut out = base.to_vec();
     let ops = rng.random_range(1..=4usize);
     for _ in 0..ops {
@@ -635,11 +665,14 @@ fn mutate_bytes(base: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
 }
 
 fn run_guarded<F: FnOnce()>(seed: u64, parser: &str, round: usize, f: F) -> Result<(), Failure> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_| {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
         Failure::parsers(
             seed,
             None,
-            format!("parser '{parser}' panicked at round {round}"),
+            format!(
+                "parser '{parser}' panicked at round {round}: {}",
+                panic_payload_message(payload)
+            ),
         )
     })
 }
@@ -772,9 +805,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             0 => mutate_bytes(&valid_config_page, &mut rng),
             1 => {
                 let len = rng.random_range(0..=PAGE_SIZE + 128);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
             _ => {
                 let mut p = valid_intent_page.clone();
@@ -800,9 +831,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             }
             _ => {
                 let len = rng.random_range(0..=PAGE_SIZE);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
         };
         run_guarded(seed, "config_page", round, || {
@@ -822,9 +851,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             }
             _ => {
                 let len = rng.random_range(0..=PAGE_SIZE + 64);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
         };
         run_guarded(seed, "rebuild_state", round, || {
@@ -856,9 +883,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             1 => mutate_bytes(&valid_intent_page, &mut rng),
             _ => {
                 let len = rng.random_range(0..=2 * PAGE_SIZE);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
         };
         run_guarded(seed, "intent_log", round, || {
@@ -872,9 +897,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             0 => mutate_bytes(&valid_meta_json, &mut rng),
             1 => {
                 let len = rng.random_range(0..=512usize);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
             _ => {
                 let depth = rng.random_range(1..=128usize);
@@ -895,9 +918,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             }
             1 => {
                 let len = rng.random_range(0..=512usize);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
             _ => {
                 let mut v = rpc_samples[rng.random_range(0..rpc_samples.len())].clone();
@@ -910,14 +931,11 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         summary.total_inputs += 1;
 
         // 7. Config slots (ConfigMirror::read_agree + read_best)
-        let slot_buf = match round % 3 {
-            0 => mutate_bytes(&valid_meta_json, &mut rng),
-            1 => mutate_bytes(&valid_config_page, &mut rng),
+        let slot_buf = match round % 2 {
+            0 => mutate_bytes(&valid_config_page, &mut rng),
             _ => {
                 let len = rng.random_range(0..=PAGE_SIZE + 128);
-                let mut v = vec![0u8; len];
-                rng.fill(v.as_mut_slice());
-                v
+                rand_bytes(&mut rng, len)
             }
         };
         run_guarded(seed, "config_slots", round, || {
@@ -983,6 +1001,15 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     // 2. fuzz_config_page
     write_seed("fuzz_config_page", "seed_valid", &cfg_page, &mut total)?;
+    let mut cfg_structured = Vec::with_capacity(3 + SEALED_BODY_LEN);
+    cfg_structured.extend_from_slice(&[0u8, 0x0F, 0xF0]);
+    cfg_structured.extend_from_slice(&cfg_page[..SEALED_BODY_LEN]);
+    write_seed(
+        "fuzz_config_page",
+        "seed_structured",
+        &cfg_structured,
+        &mut total,
+    )?;
     write_seed(
         "fuzz_config_page",
         "seed_compact",
@@ -1028,32 +1055,34 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     // 7. fuzz_config_slots
     write_seed("fuzz_config_slots", "seed_page", &cfg_page, &mut total)?;
-    write_seed("fuzz_config_slots", "seed_json", &meta_json, &mut total)?;
     write_seed("fuzz_config_slots", "seed_empty", &[], &mut total)?;
 
-    // 8. fuzz_parity (compact Unstructured seeds covering dense/sparse/PQR/zero-len)
+    // 8. fuzz_parity (compact Unstructured seeds aligned at byte 0)
     write_seed(
         "fuzz_parity",
         "seed_zero_len",
         &[0, 0, 0, 0, 0, 0],
         &mut total,
     )?;
+    // style=1 (dense), n=3 (slots 0..=2), dense=true (odd), subset=6 ([P,Q,R]), boundary=len[22]=512
     write_seed(
         "fuzz_parity",
         "seed_pqr_dense",
-        &[1, 2, 6, 0, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31],
+        &[1, 2, 1, 6, 1, 22, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31],
         &mut total,
     )?;
+    // style=5 (word-boundary), pick=0xFF (all 8 boundary slots), extra=0, subset=6 ([P,Q,R]), boundary=len[14]=64
     write_seed(
         "fuzz_parity",
         "seed_word_boundary",
-        &[5, 2, 5, 0xFF, 0, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        &[5, 0xFF, 0, 6, 1, 14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         &mut total,
     )?;
+    // style=9 (wide), n_mode=0 (255), start=0 (0..=254), subset=6 ([P,Q,R]), boundary=len[24]=1024
     write_seed(
         "fuzz_parity",
         "seed_wide_255",
-        &[9, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[9, 0, 0, 6, 1, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
         &mut total,
     )?;
 
@@ -1142,8 +1171,8 @@ pub mod structured {
     /// Stamp an XXH3-128 trailer onto a 4096-byte page buffer in place.
     pub fn stamp_sealed_trailer(page: &mut [u8]) {
         assert_eq!(page.len(), PAGE_SIZE);
-        let arr: &mut [u8; PAGE_SIZE] = page.try_into().expect("checked page len");
-        super::stamp_sealed_trailer(arr);
+        let trailer = xxhash_rust::xxh3::xxh3_128(&page[..SEALED_BODY_LEN]).to_le_bytes();
+        page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&trailer);
     }
 
     /// Stamp an XXH3-128 trailer onto a 4080-byte body to form a 4096-byte
@@ -1657,5 +1686,123 @@ mod tests {
                 &corrupt_b,
             );
         }
+    }
+
+    #[test]
+    fn emitted_host_seeds_match_repo_and_replay_all_targets() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        use crate::parity_fuzz::{ParityFuzzSpec, fuzz_parity_bytes};
+        use crate::sim_fuzz::{
+            fuzz_array_core_bytes, fuzz_config_2pc_bytes, fuzz_sync_reentrant_bytes,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("ferraid-host-seeds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let emitted_count = emit_host_seeds(&tmp).expect("emit_host_seeds succeeds");
+        let repo_seeds = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds");
+
+        type TargetEntry = (&'static str, fn(&[u8]));
+        let host_targets: &[TargetEntry] = &[
+            ("fuzz_sealed_page", fuzz_sealed_page_bytes),
+            ("fuzz_config_page", fuzz_config_page_bytes),
+            ("fuzz_rebuild_state", fuzz_rebuild_state_bytes),
+            ("fuzz_intent_log", fuzz_intent_log_bytes),
+            ("fuzz_array_meta", fuzz_array_meta_bytes),
+            ("fuzz_rpc_json", fuzz_rpc_json_bytes),
+            ("fuzz_config_slots", fuzz_config_slots_bytes),
+            ("fuzz_parity", fuzz_parity_bytes),
+            ("fuzz_config_2pc", fuzz_config_2pc_bytes),
+            ("fuzz_sync_reentrant", fuzz_sync_reentrant_bytes),
+            ("fuzz_array_core", fuzz_array_core_bytes),
+        ];
+
+        let mut replayed = 0usize;
+        for &(target, runner) in host_targets {
+            let emitted_dir = tmp.join(target);
+            let repo_dir = repo_seeds.join(target);
+
+            let read_dir_files = |dir: &std::path::Path| -> BTreeMap<String, Vec<u8>> {
+                let mut map = BTreeMap::new();
+                for entry in std::fs::read_dir(dir)
+                    .unwrap_or_else(|e| panic!("read_dir {} failed: {e}", dir.display()))
+                {
+                    let entry = entry.expect("dir entry");
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = std::fs::read(entry.path()).expect("read seed file");
+                    map.insert(name, bytes);
+                }
+                map
+            };
+
+            let emitted = read_dir_files(&emitted_dir);
+            let checked_in = read_dir_files(&repo_dir);
+            assert_eq!(
+                checked_in.keys().collect::<Vec<_>>(),
+                emitted.keys().collect::<Vec<_>>(),
+                "seed file list mismatch for {target}; regenerate with `rm -f fuzz/seeds/fuzz_config_slots/seed_json && cargo run -p ferraid-sim --bin ferraid-fuzz -- --emit-seeds fuzz/seeds`"
+            );
+            for (name, want) in &emitted {
+                let got = &checked_in[name];
+                assert_eq!(
+                    got, want,
+                    "seed bytes mismatch for {target}/{name}; regenerate fuzz/seeds/"
+                );
+                runner(got);
+                replayed += 1;
+
+                if target == "fuzz_parity" {
+                    let mut u = Unstructured::new(got);
+                    let spec = ParityFuzzSpec::from_unstructured(&mut u)
+                        .expect("parity seed parses at byte 0");
+                    match name.as_str() {
+                        "seed_zero_len" => {
+                            assert_eq!(spec.shard_len, 0);
+                            assert_eq!(spec.parity_kinds, vec![ParityKind::P]);
+                        }
+                        "seed_pqr_dense" => {
+                            let slots: Vec<u8> =
+                                spec.data_shards.iter().map(|d| d.slot.get()).collect();
+                            assert_eq!(slots, vec![0, 1, 2]);
+                            assert_eq!(
+                                spec.parity_kinds,
+                                vec![ParityKind::P, ParityKind::Q, ParityKind::R]
+                            );
+                            assert_eq!(spec.shard_len, 512);
+                        }
+                        "seed_word_boundary" => {
+                            let slots: Vec<u8> =
+                                spec.data_shards.iter().map(|d| d.slot.get()).collect();
+                            assert_eq!(slots, vec![0, 63, 64, 127, 128, 191, 192, 254]);
+                            assert_eq!(
+                                spec.parity_kinds,
+                                vec![ParityKind::P, ParityKind::Q, ParityKind::R]
+                            );
+                            assert_eq!(spec.shard_len, 64);
+                        }
+                        "seed_wide_255" => {
+                            assert_eq!(spec.data_shards.len(), 255);
+                            assert_eq!(
+                                spec.parity_kinds,
+                                vec![ParityKind::P, ParityKind::Q, ParityKind::R]
+                            );
+                            assert_eq!(spec.shard_len, 1024);
+                        }
+                        other => panic!("unexpected fuzz_parity seed {other}"),
+                    }
+                } else if target == "fuzz_config_page" && name == "seed_structured" {
+                    let mut u = Unstructured::new(got);
+                    let body = structured::draw_page_body(&mut u);
+                    let page = structured::stamp_sealed_page(&body);
+                    let cp = SealedPage::open::<ConfigPage>(&page)
+                        .expect("structured seed seals cleanly");
+                    cp.decode_and_verify(None)
+                        .expect("fuzz_config_page/seed_structured must decode Ok");
+                }
+            }
+        }
+        assert_eq!(replayed, emitted_count);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

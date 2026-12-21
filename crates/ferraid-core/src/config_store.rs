@@ -265,7 +265,6 @@ async fn write_page_and_flush<D: BlockDev>(
 /// Record the most actionable Phase-2 error across replicas: prefer a fatal
 /// disk error (so callers like `ConfigManager` drop the dead disk immediately),
 /// then a fatal host error, otherwise preserve the first error encountered.
-#[cfg_attr(feature = "canary-2pc-skip-prepare", allow(dead_code))]
 fn record_phase2_error(
     slot: &mut Option<(Option<FailedReplica>, ConfigStoreError)>,
     replica: Option<FailedReplica>,
@@ -1404,9 +1403,6 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 let epoch = match self.alloc_epoch() {
                     Ok(e) => e,
                     Err(e) => {
-                        if cfg!(feature = "canary-2pc-skip-prepare") {
-                            return Err((None, e));
-                        }
                         record_phase2_error(&mut phase2_err, None, e);
                         break;
                     }
@@ -1427,9 +1423,6 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                         self.replicas[i].ab = Some(AbPair::new(0, 1, target_slot, epoch));
                     }
                     Err((failed, e)) => {
-                        #[cfg(feature = "canary-2pc-skip-prepare")]
-                        return Err((failed, e));
-                        #[cfg(not(feature = "canary-2pc-skip-prepare"))]
                         record_phase2_error(&mut phase2_err, failed, e);
                     }
                 }

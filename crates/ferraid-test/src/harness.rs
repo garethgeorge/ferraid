@@ -123,11 +123,9 @@ impl LoopDev {
         );
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
         ensure!(!raw.is_empty(), "losetup returned empty device path");
-        if partscan {
-            let _ = Command::new("udevadm")
-                .args(["settle", "--timeout=5"])
-                .status();
-        }
+        let _ = Command::new("udevadm")
+            .args(["settle", "--timeout=5"])
+            .status();
         Ok(Self {
             path: PathBuf::from(raw),
         })
@@ -289,6 +287,9 @@ impl DmDevice {
                 }
             }
         }
+        let _ = Command::new("dmsetup")
+            .args(["resume", self.name.as_str()])
+            .status();
         Err(last.unwrap().context("dm reload failed after retries"))
     }
 
@@ -654,7 +655,11 @@ impl DaemonChild {
     pub fn wait_exit(mut self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.child.try_wait().context("try_wait daemon")?.is_some() {
+            if let Some(status) = self.child.try_wait().context("try_wait daemon")? {
+                ensure!(
+                    status.success(),
+                    "daemon exited with non-zero status during clean stop: {status}"
+                );
                 return Ok(());
             }
             if Instant::now() >= deadline {

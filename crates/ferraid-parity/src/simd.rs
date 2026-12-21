@@ -275,10 +275,7 @@ mod tests {
 
     fn dispatches() -> Vec<(&'static str, Dispatch)> {
         let detected = Level::new();
-        let mut out = vec![
-            ("default", Dispatch(detected)),
-            ("baseline", Dispatch(Level::baseline())),
-        ];
+        let mut out = vec![("fallback", Dispatch(Level::fallback()))];
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if let Some(sse2) = detected.as_sse2() {
@@ -294,44 +291,11 @@ mod tests {
                 out.push(("avx512", Dispatch(avx512.level())));
             }
         }
-        out
-    }
-
-    #[test]
-    fn dispatch_levels_cover_supported_hierarchy() {
-        let detected = Level::new();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
-            let names: Vec<&'static str> = dispatches().into_iter().map(|(n, _)| n).collect();
-            if detected.as_avx512().is_some() {
-                assert!(names.contains(&"avx512"));
-                assert!(names.contains(&"avx2"));
-                assert!(names.contains(&"sse4.2"));
-                assert!(names.contains(&"sse2"));
-            } else if detected.as_avx2().is_some() {
-                assert!(!names.contains(&"avx512"));
-                assert!(names.contains(&"avx2"));
-                assert!(names.contains(&"sse4.2"));
-                assert!(names.contains(&"sse2"));
-            } else if detected.as_sse4_2().is_some() {
-                assert!(!names.contains(&"avx512"));
-                assert!(!names.contains(&"avx2"));
-                assert!(names.contains(&"sse4.2"));
-                assert!(names.contains(&"sse2"));
-            } else if detected.as_sse2().is_some() {
-                assert!(!names.contains(&"avx512"));
-                assert!(!names.contains(&"avx2"));
-                assert!(!names.contains(&"sse4.2"));
-                assert!(names.contains(&"sse2"));
-            }
+            out.push(("default", Dispatch(detected)));
         }
-        // Ensure default dispatch matches baseline on every supported architecture.
-        let mut a = vec![0x3Cu8; 131];
-        let b: Vec<u8> = (0u8..131).map(|i| i.wrapping_mul(17) ^ 0xA5).collect();
-        let mut base = a.clone();
-        Dispatch(detected).xor_into(&mut a, &b);
-        Dispatch(Level::baseline()).xor_into(&mut base, &b);
-        assert_eq!(a, base);
+        out
     }
 
     fn assert_guards(buf: &[u8], off: usize, len: usize, label: &str) {

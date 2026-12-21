@@ -143,6 +143,31 @@ impl Drop for StepLimitGuard {
     }
 }
 
+/// RAII guard that removes a task from `ExecState::tasks` and drops its future
+/// if `Future::poll` unwinds, preventing a panicked future from ever being
+/// re-polled after `catch_unwind` (`F-7`).
+struct RemoveOnPanic<'a> {
+    exec_state: &'a Rc<RefCell<ExecState>>,
+    id: TaskId,
+    task_rc: &'a Rc<RefCell<TaskInner>>,
+    armed: bool,
+}
+
+impl Drop for RemoveOnPanic<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.exec_state.borrow_mut().tasks.remove(&self.id);
+        let dropped_fut = self
+            .task_rc
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut t| t.future.take());
+        drop(dropped_fut);
+    }
+}
+
 /// Poll `task_rc` once, returning `true` if the task completed.
 ///
 /// Drops both the task's `RefCell` borrow and the executor's `RefCell` borrow
@@ -152,22 +177,34 @@ fn poll_task(
     id: TaskId,
     task_rc: &Rc<RefCell<TaskInner>>,
 ) -> bool {
+    let mut panic_guard = RemoveOnPanic {
+        exec_state,
+        id,
+        task_rc,
+        armed: true,
+    };
     let completed_fut = {
         let Ok(mut task) = task_rc.try_borrow_mut() else {
+            panic_guard.armed = false;
             return false;
         };
         // Clear before polling so a self-wake during the poll re-arms the task.
         task.ready.store(false, Ordering::Release);
         let waker = task.waker.clone();
-        let Some(fut) = task.future.as_mut() else {
-            return true;
-        };
+        let fut = task
+            .future
+            .as_mut()
+            .expect("scheduled task must hold an active future");
         let mut cx = Context::from_waker(&waker);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(()) => task.future.take(),
-            Poll::Pending => return false,
+            Poll::Pending => {
+                panic_guard.armed = false;
+                return false;
+            }
         }
     };
+    panic_guard.armed = false;
 
     {
         let mut st = exec_state.borrow_mut();
@@ -189,6 +226,9 @@ struct FlagWaker {
 impl FlagWaker {
     fn wake_inner(&self) {
         self.ready.store(true, Ordering::Release);
+        if std::thread::panicking() {
+            return;
+        }
 
         let maybe_poll = ACTIVE_EXEC.with(|cell| {
             let active = cell.borrow().clone()?;
@@ -799,5 +839,117 @@ mod tests {
             saw_reentrant,
             "expected at least one inline re-entrant poll during budgeted ping-pong"
         );
+    }
+
+    #[test]
+    fn waking_peer_from_destructor_during_unwind_does_not_abort() {
+        struct WakeOnDrop(Option<Waker>);
+        impl Drop for WakeOnDrop {
+            fn drop(&mut self) {
+                if let Some(w) = self.0.take() {
+                    w.wake();
+                }
+            }
+        }
+
+        // Across 16 seeds, an unguarded inline wake (p = 0.5) would fire during
+        // unwind with probability 1 - 2^-16 and double-panic abort the process.
+        for seed in 0..16u64 {
+            let parked = Rc::new(Cell::new(false));
+            let in_unwind = Rc::new(Cell::new(false));
+            let peer_resumed = Rc::new(Cell::new(false));
+            let peer_waker: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+            let mut ex = SimExecutor::from_seed(0xF6_0000 + seed);
+
+            // Peer task: parks once; panics if polled while outer task is unwinding.
+            {
+                let parked = Rc::clone(&parked);
+                let in_unwind = Rc::clone(&in_unwind);
+                let peer_resumed = Rc::clone(&peer_resumed);
+                let peer_waker = Rc::clone(&peer_waker);
+                ex.spawn(async move {
+                    poll_fn(|cx| {
+                        if !parked.get() {
+                            parked.set(true);
+                            *peer_waker.borrow_mut() = Some(cx.waker().clone());
+                            Poll::Pending
+                        } else {
+                            assert!(
+                                !in_unwind.get(),
+                                "peer must not be polled inline while unwinding"
+                            );
+                            peer_resumed.set(true);
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                });
+            }
+
+            // Outer task: waits until peer is parked, arms WakeOnDrop, then panics.
+            {
+                let parked = Rc::clone(&parked);
+                let in_unwind = Rc::clone(&in_unwind);
+                let peer_waker = Rc::clone(&peer_waker);
+                ex.spawn(async move {
+                    while !parked.get() {
+                        yield_now().await;
+                    }
+                    let _guard = WakeOnDrop(peer_waker.borrow_mut().take());
+                    in_unwind.set(true);
+                    panic!("deliberate unwind with WakeOnDrop armed");
+                });
+            }
+
+            let caught = catch_unwind(AssertUnwindSafe(|| ex.run_until_stalled()));
+            assert!(caught.is_err(), "outer task panic must unwind cleanly");
+            in_unwind.set(false);
+            // The wake issued in WakeOnDrop still armed the peer's ready flag.
+            ex.run_until_stalled();
+            assert!(
+                peer_resumed.get(),
+                "peer woken during unwind must still run on subsequent step"
+            );
+            assert!(ex.is_idle());
+        }
+    }
+
+    #[test]
+    fn panicked_task_is_removed_and_not_repolled_after_catch_unwind() {
+        let polls = Rc::new(Cell::new(0u32));
+        let survivor_ran = Rc::new(Cell::new(false));
+        let mut ex = SimExecutor::from_seed(0xF7_0001);
+
+        {
+            let polls = Rc::clone(&polls);
+            ex.spawn(async move {
+                poll_fn(|cx| -> Poll<()> {
+                    polls.set(polls.get() + 1);
+                    // Self-wake right before panicking so a stale task left in
+                    // `tasks` would remain runnable and be re-polled.
+                    cx.waker().wake_by_ref();
+                    panic!("deliberate task panic")
+                })
+                .await;
+            });
+        }
+        {
+            let survivor_ran = Rc::clone(&survivor_ran);
+            ex.spawn(async move {
+                yield_now().await;
+                survivor_ran.set(true);
+            });
+        }
+
+        let caught = catch_unwind(AssertUnwindSafe(|| ex.run_until_stalled()));
+        assert!(caught.is_err());
+        assert_eq!(polls.get(), 1);
+
+        // Resuming the executor after catch_unwind must complete the survivor
+        // and never re-poll the panicked task.
+        ex.run_until_stalled();
+        assert_eq!(polls.get(), 1, "panicked task must never be re-polled");
+        assert!(survivor_ran.get(), "healthy survivor task must complete");
+        assert!(ex.is_idle());
     }
 }

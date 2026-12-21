@@ -37,7 +37,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -48,8 +48,8 @@ use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::harness::{
-    DaemonChild, cleanup_quiesced_in_run_dir, pipe_child_output, read_marker_flushed,
-    stop_via_events, wait_devices_gone, wait_for_ping, write_marker,
+    DaemonChild, read_marker_flushed, stop_via_events, wait_devices_gone, wait_for_ping,
+    write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
 
@@ -57,7 +57,7 @@ use ferraid_test::workload::{self, WorkloadConfig};
 const POOL: &str = "rig";
 
 // ===========================================================================
-// Shared plumbing (binary lookup + RecoveringDaemon helper)
+// Shared plumbing (binary lookup)
 // ===========================================================================
 
 /// Locate the built `ferraid` binary, or build it into an isolated target dir
@@ -118,92 +118,6 @@ fn ferraid_binary() -> Result<PathBuf> {
         bin.display()
     );
     Ok(bin)
-}
-
-fn spawn_start(
-    binary: &Path,
-    devices: &[PathBuf],
-    run_dir: &Path,
-    var_dir: &Path,
-) -> Result<Child> {
-    let host_config_dir = var_dir.join("pools");
-    let mut cmd = Command::new(binary);
-    cmd.arg("up")
-        .arg(POOL)
-        .arg("--foreground")
-        .arg("--run-dir")
-        .arg(run_dir)
-        .arg("--host-config-dir")
-        .arg(&host_config_dir);
-    for d in devices {
-        cmd.arg("--device").arg(d);
-    }
-    cmd.env("FERRAID_VAR_DIR", var_dir)
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn {} up --foreground", binary.display()))
-}
-
-/// A `ferraid up --foreground` child parked while recovery is still running.
-struct RecoveringDaemon {
-    child: Child,
-    run_dir: PathBuf,
-    socket_path: PathBuf,
-}
-
-impl RecoveringDaemon {
-    fn spawn(
-        binary: &Path,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        var_dir: &Path,
-        socket: &Path,
-    ) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, run_dir, var_dir)?;
-        let _ = pipe_child_output(&mut child); // drain pipes; we watch via RPC
-        Ok(Self {
-            child,
-            run_dir: run_dir.to_path_buf(),
-            socket_path: socket.to_path_buf(),
-        })
-    }
-
-    fn kill9(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self
-                .child
-                .try_wait()
-                .context("try_wait recovering daemon")?
-            {
-                Some(_) => return Ok(()),
-                None => {
-                    anyhow::ensure!(
-                        Instant::now() < deadline,
-                        "daemon did not exit after stop-during-recovery"
-                    );
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for RecoveringDaemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
 }
 
 fn rpc_status(sock: &Path) -> Result<StatusInfo> {
@@ -644,8 +558,20 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 2: kill -9 MID-recovery, then restart to completion ---------
     {
-        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &run_dir, &var_dir, &socket)
-            .expect("start #2");
+        let mut rec = DaemonChild::spawn(
+            &binary,
+            POOL,
+            &devices,
+            &run_dir,
+            &var_dir.join("pools"),
+            Some(&var_dir),
+            Some(socket.clone()),
+            0,
+            false,
+            false,
+            Duration::from_secs(60),
+        )
+        .expect("start #2");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync in flight");
         log::info!("kill -9 mid parity resync");
@@ -705,15 +631,26 @@ fn dm_kill9_during_initial_recovery() {
     num_vdevs += 1;
 
     {
-        let mut rec = RecoveringDaemon::spawn(&binary, &devices, &run_dir, &var_dir, &socket)
-            .expect("start #4");
+        let rec = DaemonChild::spawn(
+            &binary,
+            POOL,
+            &devices,
+            &run_dir,
+            &var_dir.join("pools"),
+            Some(&var_dir),
+            Some(socket.clone()),
+            0,
+            false,
+            false,
+            Duration::from_secs(60),
+        )
+        .expect("start #4");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
         log::info!("stop mid parity resync");
         stop_via_events(&socket, 60_000).expect("stop rpc");
         rec.wait_exit(Duration::from_secs(60))
             .expect("daemon aborts recovery and exits cleanly");
-        drop(rec);
     }
 
     // The next start redoes the aborted resync to completion.

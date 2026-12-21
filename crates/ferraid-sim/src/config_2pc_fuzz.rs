@@ -7,7 +7,7 @@
 //! Determinism: strictly `ChaCha8Rng` via [`crate::substream`]; zero wall
 //! clock, zero OS entropy, zero `SmallRng`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferraid_core::config_store::{
     AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
@@ -208,7 +208,6 @@ struct VerifyTarget<'a> {
     disks: &'a [SimDev],
     disk_ids: &'a [MetaPartUuid],
     hosts: &'a [SimDev],
-    model: &'a BTreeMap<u64, PoolName>,
 }
 
 fn verify_converged_state(
@@ -217,6 +216,8 @@ fn verify_converged_state(
     ex: &mut SimExecutor,
     mirror: &ConfigMirror<SimDev>,
     committed_seqno: u64,
+    committed_model: &BTreeMap<u64, PoolName>,
+    known_names: &BTreeSet<PoolName>,
 ) -> Result<(), Failure> {
     let seed = target.seed;
     let profile = Some(target.profile);
@@ -228,15 +229,20 @@ fn verify_converged_state(
             format!("{context}: seqno regressed {seq} < {committed_seqno}"),
         ));
     }
-    let expected_name = target.model.get(&seq).ok_or_else(|| {
-        Failure::config_2pc(
+    let current = mirror.current();
+    if !known_names.contains(&current.array_name) {
+        return Err(Failure::config_2pc(
             seed,
             profile,
-            format!("{context}: seqno {seq} missing from model"),
-        )
-    })?;
-    let current = mirror.current();
-    if &current.array_name != expected_name {
+            format!(
+                "{context}: seqno {seq} converged to unknown name {:?}",
+                current.array_name
+            ),
+        ));
+    }
+    if let Some(expected_name) = committed_model.get(&seq)
+        && &current.array_name != expected_name
+    {
         return Err(Failure::config_2pc(
             seed,
             profile,
@@ -600,7 +606,6 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
     let array_guid = init_meta.array_guid;
 
     let mut ex = SimExecutor::from_seed(seed);
-    ex.set_reentrant(true);
     let mut mirror = drive(
         &mut ex,
         ConfigMirror::format(
@@ -610,8 +615,18 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
     )
     .map_err(|e| fail(format!("initial format failed: {e}")))?;
 
-    let mut model: BTreeMap<u64, PoolName> = BTreeMap::new();
-    model.insert(1, init_meta.array_name.clone());
+    let target = VerifyTarget {
+        seed,
+        profile,
+        array_guid,
+        disks: &disks,
+        disk_ids: &disk_ids,
+        hosts: &hosts,
+    };
+    let mut committed_model: BTreeMap<u64, PoolName> = BTreeMap::new();
+    committed_model.insert(1, init_meta.array_name.clone());
+    let mut known_names: BTreeSet<PoolName> = BTreeSet::new();
+    known_names.insert(init_meta.array_name.clone());
     let mut committed_seqno = 1u64;
     let mut saved_os_snaps: Vec<SimDevSnapshot> = hosts.iter().map(|h| h.snapshot()).collect();
     let mut edit_id = 1u64;
@@ -644,21 +659,16 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                     )));
                 }
                 committed_seqno = s;
-                model.insert(s, name);
+                committed_model.insert(s, name.clone());
+                known_names.insert(name);
                 verify_converged_state(
-                    &VerifyTarget {
-                        seed,
-                        profile,
-                        array_guid,
-                        disks: &disks,
-                        disk_ids: &disk_ids,
-                        hosts: &hosts,
-                        model: &model,
-                    },
+                    &target,
                     &format!("round {round} post-commit"),
                     &mut ex,
                     &mirror,
                     committed_seqno,
+                    &committed_model,
+                    &known_names,
                 )?;
                 if !hosts.is_empty() && rng.random_bool(0.35) {
                     saved_os_snaps = hosts.iter().map(|h| h.snapshot()).collect();
@@ -689,21 +699,16 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                     )));
                 }
                 committed_seqno = s;
-                model.insert(s, name);
+                committed_model.insert(s, name.clone());
+                known_names.insert(name);
                 verify_converged_state(
-                    &VerifyTarget {
-                        seed,
-                        profile,
-                        array_guid,
-                        disks: &disks,
-                        disk_ids: &disk_ids,
-                        hosts: &hosts,
-                        model: &model,
-                    },
+                    &target,
                     &format!("round {round} post-member-mutation"),
                     &mut ex,
                     &mirror,
                     committed_seqno,
+                    &committed_model,
+                    &known_names,
                 )?;
             }
             // Faulted Phase-1 or Phase-2 disk/host error + optional peer drop/chained fault + recovery.
@@ -712,8 +717,7 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                 edit_id += 1;
                 let name = PoolName::new(format!("fault-s{seed}-r{round}-e{edit_id}"))
                     .expect("valid pool name");
-                let alloc_seq = mirror.next_seqno();
-                model.insert(alloc_seq, name.clone());
+                known_names.insert(name.clone());
 
                 let transient = rng.random_bool(0.6);
                 let hit_host = disks.is_empty() || (n_hosts > 0 && rng.random_bool(0.45));
@@ -807,7 +811,7 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                     }
                     if dropped_any {
                         // Track physical indices corresponding to surviving replicas.
-                        let mut active_phys: Vec<usize> =
+                        let active_phys: Vec<usize> =
                             (0..all_reps_len).filter(|&p| p != failed_idx).collect();
                         edit_id += 1;
                         let retry_name =
@@ -824,18 +828,19 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                                 &hosts[target_phys - disks.len()]
                             };
                             d2.push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-                            let alloc2 = surviving.next_seqno();
-                            model.insert(alloc2, retry_name.clone());
+                            known_names.insert(retry_name);
                             let (m_after, r2) = drive(&mut ex, async move {
                                 let mut m = surviving;
                                 let r = m.update_reporting_failed(|doc| doc.array_name = rn).await;
                                 (m, r)
                             });
                             clear_all_faults(&disks, &hosts);
+                            if !matches!(r2, Err((Some(rep), _)) if rep.index == 1) {
+                                return Err(fail(format!(
+                                    "round {round} chained fault expected failed replica index 1, got {r2:?}"
+                                )));
+                            }
                             committed_seqno = committed_seqno.max(m_after.seqno());
-                            let _ = r2;
-                            active_phys.remove(1);
-                            let _ = active_phys;
                         } else {
                             let s2 = drive(&mut ex, async move {
                                 let mut m = surviving;
@@ -845,7 +850,8 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                                 fail(format!("round {round} post-prune retry update failed: {e}"))
                             })?;
                             committed_seqno = s2;
-                            model.insert(s2, retry_name);
+                            committed_model.insert(s2, retry_name.clone());
+                            known_names.insert(retry_name);
                         }
                     }
                 }
@@ -894,20 +900,17 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                 }
 
                 verify_converged_state(
-                    &VerifyTarget {
-                        seed,
-                        profile,
-                        array_guid,
-                        disks: &disks,
-                        disk_ids: &disk_ids,
-                        hosts: &hosts,
-                        model: &model,
-                    },
+                    &target,
                     &format!("round {round} post-fault"),
                     &mut ex,
                     &reassembled,
                     committed_seqno,
+                    &committed_model,
+                    &known_names,
                 )?;
+                committed_model
+                    .entry(reassembled.seqno())
+                    .or_insert_with(|| reassembled.current().array_name);
                 // PassThrough assertion: a second clean assemble immediately
                 // after convergence must do zero repairs.
                 summary.pass_through_checks += 1;
@@ -947,35 +950,49 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                         edit_id += 1;
                         let name_a = PoolName::new(format!("vr-a-s{seed}-r{round}-e{edit_id}"))
                             .expect("valid pool name");
-                        let seq_a = mirror.next_seqno();
-                        model.insert(seq_a, name_a.clone());
+                        known_names.insert(name_a.clone());
                         all_reps[2]
                             .0
                             .push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-                        let na = name_a.clone();
-                        let (mut surv, _) = drive(&mut ex, async move {
+                        let (mut surv, r_a) = drive(&mut ex, async move {
                             let mut m = mirror;
-                            let r = m.update_reporting_failed(|doc| doc.array_name = na).await;
+                            let r = m
+                                .update_reporting_failed(|doc| doc.array_name = name_a)
+                                .await;
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
+                        if !matches!(r_a, Err((Some(rep), _)) if rep.index == 2 && rep.id == all_reps[2].1)
+                        {
+                            return Err(fail(format!(
+                                "round {round} vanish-rejoin reuse-seqno step 1 expected failed replica {:?} at index 2, got {r_a:?}",
+                                all_reps[2].1
+                            )));
+                        }
                         surv.retain_replicas(|i| i != 2);
 
                         edit_id += 1;
                         let name_b = PoolName::new(format!("vr-b-s{seed}-r{round}-e{edit_id}"))
                             .expect("valid pool name");
-                        let seq_b = surv.next_seqno();
-                        model.insert(seq_b, name_b.clone());
+                        known_names.insert(name_b.clone());
                         all_reps[1]
                             .0
                             .push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-                        let nb = name_b.clone();
-                        let _ = drive(&mut ex, async move {
+                        let (_, r_b) = drive(&mut ex, async move {
                             let mut m = surv;
-                            let r = m.update_reporting_failed(|doc| doc.array_name = nb).await;
+                            let r = m
+                                .update_reporting_failed(|doc| doc.array_name = name_b)
+                                .await;
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
+                        if !matches!(r_b, Err((Some(rep), _)) if rep.index == 1 && rep.id == all_reps[1].1)
+                        {
+                            return Err(fail(format!(
+                                "round {round} vanish-rejoin reuse-seqno step 3 expected failed replica {:?} at index 1, got {r_b:?}",
+                                all_reps[1].1
+                            )));
+                        }
 
                         let (reassembled, _) = assemble_all(
                             &mut ex, &disks, &disk_ids, &hosts, array_guid,
@@ -986,21 +1003,18 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                             ))
                         })?;
                         verify_converged_state(
-                            &VerifyTarget {
-                                seed,
-                                profile,
-                                array_guid,
-                                disks: &disks,
-                                disk_ids: &disk_ids,
-                                hosts: &hosts,
-                                model: &model,
-                            },
+                            &target,
                             &format!("round {round} post-vanish-rejoin-reuse"),
                             &mut ex,
                             &reassembled,
                             committed_seqno,
+                            &committed_model,
+                            &known_names,
                         )?;
                         committed_seqno = reassembled.seqno();
+                        committed_model
+                            .entry(committed_seqno)
+                            .or_insert_with(|| reassembled.current().array_name);
                         mirror = reassembled;
                     } else {
                         // Pattern A (`canary-2pc-skip-prepare`):
@@ -1009,13 +1023,15 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                         // `Tentative` on a replica, keeping `next_seqno >
                         // seqno + 1` intentionally triggers Row 10
                         // `LineageDiverged` when replica 0 vanishes).
-                        // 1. Write branch-A hitting replica 0, faulting replica 1.
-                        //    Real 2PC leaves Tentative(S+1, branch-A) on replica 0;
-                        //    canary leaves Committed(S+1, branch-A) on replica 0!
+                        // 1. Write branch-A hitting replica 0, faulting all
+                        //    `all_reps[1..]`. Real 2PC leaves
+                        //    Tentative(S+1, branch-A) on replica 0; canary
+                        //    leaves Committed(S+1, branch-A) on replica 0!
                         // 2. Replica 0 vanishes! Survivors assemble (seeing S)
                         //    and commit branch-B at S+1.
                         // 3. Replica 0 returns! Real 2PC Row 3 converges to
-                        //    Committed(S+1, branch-B); canary returns Diverged!
+                        //    Committed(S+1, branch-B); canary returns Diverged
+                        //    whenever `K >= 2` disks or host-only!
                         let (mirror_clean, _) = assemble_all(
                             &mut ex, &disks, &disk_ids, &hosts, array_guid,
                         )
@@ -1024,20 +1040,28 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                                 "round {round} vanish-rejoin pre-assemble failed: {e}"
                             ))
                         })?;
-                        let _ = mirror;
                         edit_id += 1;
                         let name_a = PoolName::new(format!("sp-a-s{seed}-r{round}-e{edit_id}"))
                             .expect("valid pool name");
-                        all_reps[1]
-                            .0
-                            .push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-                        let na = name_a.clone();
-                        let _ = drive(&mut ex, async move {
+                        known_names.insert(name_a.clone());
+                        for (d, _) in all_reps.iter().skip(1) {
+                            d.push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
+                        }
+                        let (_, r_a) = drive(&mut ex, async move {
                             let mut m = mirror_clean;
-                            let r = m.update_reporting_failed(|doc| doc.array_name = na).await;
+                            let r = m
+                                .update_reporting_failed(|doc| doc.array_name = name_a)
+                                .await;
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
+                        if !matches!(r_a, Err((Some(rep), _)) if rep.index == 1 && rep.id == all_reps[1].1)
+                        {
+                            return Err(fail(format!(
+                                "round {round} vanish-rejoin step 1 expected failed replica {:?} at index 1, got {r_a:?}",
+                                all_reps[1].1
+                            )));
+                        }
 
                         let surv_reps: Vec<(SimDev, ReplicaId)> =
                             all_reps.iter().skip(1).cloned().collect();
@@ -1053,16 +1077,15 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                         edit_id += 1;
                         let name_b = PoolName::new(format!("sp-b-s{seed}-r{round}-e{edit_id}"))
                             .expect("valid pool name");
-                        let nb = name_b.clone();
+                        known_names.insert(name_b.clone());
                         let s_b = drive(&mut ex, async move {
-                            surv.update(|doc| doc.array_name = nb).await
+                            surv.update(|doc| doc.array_name = name_b).await
                         })
                         .map_err(|e| {
                             fail(format!(
                                 "round {round} vanish-rejoin survivors commit failed: {e}"
                             ))
                         })?;
-                        model.insert(s_b, name_b);
                         committed_seqno = committed_seqno.max(s_b);
 
                         let (reassembled, _) = assemble_all(
@@ -1074,21 +1097,18 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                             ))
                         })?;
                         verify_converged_state(
-                            &VerifyTarget {
-                                seed,
-                                profile,
-                                array_guid,
-                                disks: &disks,
-                                disk_ids: &disk_ids,
-                                hosts: &hosts,
-                                model: &model,
-                            },
+                            &target,
                             &format!("round {round} post-vanish-rejoin"),
                             &mut ex,
                             &reassembled,
                             committed_seqno,
+                            &committed_model,
+                            &known_names,
                         )?;
                         committed_seqno = reassembled.seqno();
+                        committed_model
+                            .entry(committed_seqno)
+                            .or_insert_with(|| reassembled.current().array_name);
                         mirror = reassembled;
                     }
                 }
@@ -1099,14 +1119,12 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                 edit_id += 1;
                 let name = PoolName::new(format!("cut-s{seed}-r{round}-e{edit_id}"))
                     .expect("valid pool name");
-                let alloc_seq = mirror.next_seqno();
-                model.insert(alloc_seq, name.clone());
+                known_names.insert(name.clone());
 
                 {
-                    let n = name.clone();
                     let mut m = mirror;
                     ex.spawn(async move {
-                        let _ = m.update(|doc| doc.array_name = n).await;
+                        let _ = m.update(|doc| doc.array_name = name).await;
                     });
                 }
                 let steps = if is_host_only {
@@ -1155,21 +1173,18 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                 let (reassembled, _) = assemble_all(&mut ex, &disks, &disk_ids, &hosts, array_guid)
                     .map_err(|e| fail(format!("round {round} post-cut assemble failed: {e}")))?;
                 verify_converged_state(
-                    &VerifyTarget {
-                        seed,
-                        profile,
-                        array_guid,
-                        disks: &disks,
-                        disk_ids: &disk_ids,
-                        hosts: &hosts,
-                        model: &model,
-                    },
+                    &target,
                     &format!("round {round} post-cut"),
                     &mut ex,
                     &reassembled,
                     committed_seqno,
+                    &committed_model,
+                    &known_names,
                 )?;
                 committed_seqno = reassembled.seqno();
+                committed_model
+                    .entry(committed_seqno)
+                    .or_insert_with(|| reassembled.current().array_name);
                 mirror = reassembled;
             }
         }
@@ -1186,11 +1201,17 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
 }
 
 /// Assert that the default 2PC config fuzzer ([`FuzzProfile::Standard`])
-/// catches the named canary bug within `max_seeds` deterministic seeds.
-pub fn assert_2pc_fuzzer_catches_canary(name: &str, max_seeds: u64) {
+/// catches the named canary bug within `max_seeds` deterministic seeds, with
+/// failure context containing `expect_substr`.
+pub fn assert_2pc_fuzzer_catches_canary(name: &str, max_seeds: u64, expect_substr: &str) {
     for k in 0..max_seeds {
         let seed = 0xCA4A_0000 + k;
         if let Err(f) = fuzz_config_2pc_one(seed, FuzzProfile::Standard) {
+            assert!(
+                f.context.contains(expect_substr),
+                "canary '{name}' failed on seed {seed:#x} (iter {k}) with unexpected context \
+                 (expected substring {expect_substr:?}): {f}"
+            );
             eprintln!("canary '{name}' caught on seed {seed:#x} (iter {k}): {f}");
             return;
         }

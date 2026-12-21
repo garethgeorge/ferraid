@@ -220,6 +220,19 @@ fn fuzz_standard_profile_liveness_and_shapes() {
 }
 
 #[test]
+fn clean_canary_seed_range_passes_without_canary_features() {
+    use ferraid_sim::config_2pc_fuzz::fuzz_config_2pc_one;
+
+    let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
+    for k in 0..16u64 {
+        let seed = 0xCA4A_0000 + k;
+        fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("clean canary seed failed (array): {f}"));
+        fuzz_config_2pc_one(seed, FuzzProfile::Standard)
+            .unwrap_or_else(|f| panic!("clean canary seed failed (config-2pc): {f}"));
+    }
+}
+
+#[test]
 fn canary_tests_use_default_fuzzer_only() {
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut canary_files = Vec::new();
