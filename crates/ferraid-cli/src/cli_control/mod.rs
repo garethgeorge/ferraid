@@ -1,0 +1,274 @@
+//! Control-plane RPC clients: `status` (single-pool, `--all`),
+//! `top`, `events` (snapshot + `--follow`), `scrub` / `--verify-only`,
+//! cooperative job control (`cancel`/`pause`/`resume`), and online
+//! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`).
+
+mod events;
+mod jobs;
+mod status;
+#[cfg(test)]
+mod tests;
+
+#[cfg(any(feature = "tui", test))]
+pub(crate) use events::EventCursor;
+#[allow(unused_imports)]
+pub(crate) use events::EventCursorStep;
+pub use events::cmd_events;
+#[allow(unused_imports)]
+pub(crate) use jobs::classify_completed_job;
+pub use jobs::{cmd_job_control, cmd_scrub};
+#[allow(unused_imports)]
+pub(crate) use status::WatchSample;
+pub use status::{cmd_pool_list, cmd_status, cmd_top};
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use ferraid_control::control::ipc::{self, IpcClient};
+#[cfg(test)]
+use ferraid_control::control::pool_service::discover_all_pools;
+use ferraid_control::control::pool_service::{
+    CliExitError, DownOutcome, MountedVdevsRefusal, down_pool, resolve_live_pool,
+};
+use ferraid_datapath::disk::pool_lock::resolve_run_dir;
+use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, PlanAction, StatusInfo};
+
+use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan};
+use crate::output::CommandOutcome;
+use crate::render::{self, RenderStyle, stdout_is_tty};
+
+use self::jobs::finish_online_rebuild;
+
+const VANISH_GRACE: Duration = Duration::from_secs(5);
+
+pub(super) fn fetch_status(admin_sock: &Path, mon_sock: &Path) -> Result<(StatusInfo, PathBuf)> {
+    let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
+    let chosen = client.path().to_path_buf();
+    let info = client.status()?;
+    Ok((info, chosen))
+}
+
+pub(super) fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> {
+    let deadline = Instant::now() + VANISH_GRACE;
+    loop {
+        match IpcClient::read_only(admin_sock, mon_sock).status() {
+            Ok(info) => return Ok(info),
+            Err(e) if e.is_disconnected() || matches!(e, ipc::RpcClientError::Timeout) => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "operation outcome unknown: the daemon stopped answering ({e}); \
+                         the operation may still be running -- re-check with `ferraid status`"
+                    );
+                }
+                eprintln!("daemon not responding, retrying...");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub(super) fn poll_interval() -> Duration {
+    if stdout_is_tty() {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
+/// `admin.sock`. Returns `Ok(None)` when executed, or `Ok(Some(outcome))` on
+/// `--dry-run` (so `main.rs` emits the plan wrapped in `CliJsonEnvelope`).
+pub fn execute_online_plan(
+    socket: &Path,
+    action: PlanAction,
+    confirm: ConfirmFlags,
+    args: PlanConfirmArgs,
+) -> Result<Option<CommandOutcome>> {
+    let client = IpcClient::new(socket);
+    let plan = client.preview_plan(action.clone())?;
+
+    if let PlanConfirmOutcome::DryRun(outcome) = confirm_action_plan(&plan, &confirm, args)? {
+        return Ok(Some(outcome));
+    }
+
+    client.execute(action, plan.target_fingerprint, plan.config_seqno, confirm)?;
+    Ok(None)
+}
+
+pub fn cmd_disk_fail(
+    pool: &str,
+    disk: &str,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+) -> Result<CommandOutcome> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    if let Some(dry_run) = execute_online_plan(
+        &target.admin_sock,
+        PlanAction::DiskFail {
+            disk: disk.to_string(),
+        },
+        ConfirmFlags::default(),
+        plan_args,
+    )? {
+        return Ok(dry_run);
+    }
+    let human = format!(
+        "disk {disk} marked failed in pool '{}'\n  \
+         the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy\n",
+        target.pool_name
+    );
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": target.pool_name,
+            "array_guid": target.pool_guid.to_hex(),
+            "disk": disk,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_disk_replace(
+    pool: &str,
+    old: &str,
+    new_dev: &Path,
+    no_wait: bool,
+    force: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+) -> Result<CommandOutcome> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    let confirm = ConfirmFlags {
+        force,
+        ..Default::default()
+    };
+    if let Some(dry_run) = execute_online_plan(
+        &target.admin_sock,
+        PlanAction::DiskReplace {
+            disk: old.to_string(),
+            new_dev: new_dev.display().to_string(),
+        },
+        confirm,
+        plan_args,
+    )? {
+        return Ok(dry_run);
+    }
+    finish_online_rebuild(&target, old, Some(new_dev), no_wait, plan_args)
+}
+
+pub fn cmd_disk_reattach(
+    pool: &str,
+    disk: &str,
+    no_wait: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+) -> Result<CommandOutcome> {
+    let run_dir = resolve_run_dir(run_dir);
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    if let Some(dry_run) = execute_online_plan(
+        &target.admin_sock,
+        PlanAction::DiskReattach {
+            disk: disk.to_string(),
+        },
+        ConfirmFlags::default(),
+        plan_args,
+    )? {
+        return Ok(dry_run);
+    }
+    finish_online_rebuild(&target, disk, None, no_wait, plan_args)
+}
+
+/// `ferraid down <pool> [--force] [--timeout SECS]`: mount-aware phased stop,
+/// plus `--force` cleanup of orphaned quiesced `ublk.json` devices after a
+/// crash loop when no worker is running.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_down(
+    pool: &str,
+    force: bool,
+    timeout_secs: u64,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    by_ferraid_dir: Option<&Path>,
+    json: bool,
+    style: RenderStyle,
+) -> Result<CommandOutcome> {
+    let outcome = down_pool(
+        pool,
+        force,
+        timeout_secs,
+        run_dir,
+        host_config_dirs,
+        by_ferraid_dir,
+        |phase, detail| {
+            if !json {
+                println!("  [{phase}] {detail}");
+            }
+        },
+    )?;
+
+    match outcome {
+        DownOutcome::ForceCleanedQuiesced {
+            pool_name,
+            deleted_quiesced_vdevs,
+        } => CommandOutcome::ok(
+            format!(
+                "pool '{pool_name}': force-cleaned {deleted_quiesced_vdevs} orphaned quiesced ublk device(s)"
+            ),
+            &serde_json::json!({
+                "pool": pool_name,
+                "deleted_quiesced_vdevs": deleted_quiesced_vdevs,
+            }),
+        ),
+        DownOutcome::Stopped { pool_name } => CommandOutcome::ok(
+            format!("pool '{pool_name}' stopped"),
+            &serde_json::json!({ "pool": pool_name }),
+        ),
+        DownOutcome::MountedVdevs(MountedVdevsRefusal { pool_name, vdevs }) => {
+            let message = if json {
+                format!("pool '{pool_name}' has mounted volumes")
+            } else {
+                render::format_mounted_vdevs_refusal(&pool_name, &vdevs, style)
+                    .trim_end()
+                    .to_string()
+            };
+            Err(
+                CliExitError::conflict(message, Some(ConflictReason::MountedVdevs { vdevs }))
+                    .into(),
+            )
+        }
+    }
+}
+
+/// Helper kept for tests: render all discovered offline pools into a string.
+#[cfg(test)]
+pub(crate) fn render_status_offline_for_test(
+    scan_dir: Option<std::path::PathBuf>,
+    run_dir: Option<std::path::PathBuf>,
+    host_config_dirs: &[PathBuf],
+) -> Result<String> {
+    let rdir = resolve_run_dir(run_dir.as_deref());
+    let pools = discover_all_pools(&rdir, host_config_dirs, scan_dir.as_deref(), true)?;
+    let mut out = String::new();
+    for kp in pools {
+        if let Some(ref meta) = kp.meta {
+            out.push_str(&render::format_offline_pool(&render::OfflinePoolView {
+                array_guid: kp.pool_guid,
+                meta,
+                seqno: kp.config_seqno,
+                locality: kp.locality,
+                daemon: if kp.is_live { "running" } else { "not running" },
+                config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
+                member_paths: &kp.member_paths,
+                style: RenderStyle::PLAIN,
+            }));
+        }
+    }
+    Ok(out)
+}

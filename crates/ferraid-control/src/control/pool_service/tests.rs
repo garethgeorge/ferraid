@@ -1,0 +1,1180 @@
+use super::lifecycle::{PoolIpcHandler, collect_vdev_mounts};
+use super::signal::{SignalHandlerGuard, drain_signal_wake_fd, on_signal};
+use super::watchdog::watchdog_probe_interval_from;
+use super::*;
+use crate::admin::pool_admin;
+use crate::admin::pool_create::{self, CreateOptions, DataInitMode};
+use crate::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
+use crate::test_support::{
+    make_disk, sample_array_status, sample_member_status, short_tempdir, tempdir,
+    write_test_runtime_meta,
+};
+use ferraid_core::file_dev::FileDev;
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, MemberState};
+use ferraid_datapath::coordinator::{self, BootWaitEvent, PeekHandle, StartOptions};
+use ferraid_datapath::disk::host_config::host_config_paths_for_pool;
+use ferraid_datapath::disk::mountinfo;
+use ferraid_datapath::disk::pool_lock::PoolLockedError;
+use ferraid_datapath::disk::pool_lock::{
+    PoolLockGuard, RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, pool_lock_path,
+    ublk_json_path, write_runtime_meta,
+};
+use ferraid_datapath::disk::pool_lock::{
+    UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
+};
+use ferraid_datapath::disk::select::PoolLocality;
+use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
+use ferraid_proto::rpc::{PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StopPhaseKind};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+/// Serializes any test that installs process-global `SIGINT`/`SIGTERM` handlers.
+static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn known(name: &str, guid_byte: u8, live: bool) -> KnownPool {
+    let g = Guid([guid_byte; 16]);
+    KnownPool {
+        pool_guid: g,
+        pool_name: name.into(),
+        is_live: live,
+        runtime_meta: None,
+        admin_sock: PathBuf::from(format!("/run/ferraid/pools/{}/admin.sock", g.to_hex())),
+        mon_sock: PathBuf::from(format!("/run/ferraid/pools/{}/mon.sock", g.to_hex())),
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 0,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    }
+}
+
+#[test]
+fn target_resolution_exact_prefix_ambiguous_and_auto_single() {
+    let g1 = Guid([0xab; 16]);
+    let mut g2_bytes = [0xab; 16];
+    g2_bytes[15] = 0xcd;
+    let g2 = Guid(g2_bytes);
+
+    let p1 = KnownPool {
+        pool_guid: g1,
+        pool_name: "tank".into(),
+        ..known("tank", 0xab, true)
+    };
+    let p2 = KnownPool {
+        pool_guid: g2,
+        pool_name: "backup".into(),
+        ..known("backup", 0xcd, false)
+    };
+
+    // Single-pool auto-selection allowed only when allow_auto_single == true.
+    let single = vec![p1.clone()];
+    assert_eq!(
+        match_pool_in_list(&single, None, true).unwrap().pool_name,
+        "tank"
+    );
+    assert!(match_pool_in_list(&single, None, false).is_err());
+
+    // Exact name & unique prefix match.
+    let pair = vec![p1.clone(), p2.clone()];
+    assert_eq!(
+        match_pool_in_list(&pair, Some("backup"), false)
+            .unwrap()
+            .pool_guid,
+        g2
+    );
+    // Shared prefix "abababab" is ambiguous and lists both candidates.
+    let err = match_pool_in_list(&pair, Some("abababab"), false).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("ambiguous"), "got: {msg}");
+    assert!(msg.contains("tank") && msg.contains("backup"), "got: {msg}");
+
+    // Full unique GUID resolves cleanly.
+    assert_eq!(
+        match_pool_in_list(&pair, Some(&g2.to_hex()), false)
+            .unwrap()
+            .pool_name,
+        "backup"
+    );
+
+    // Auto-select refused when >1 pool exists.
+    assert!(match_pool_in_list(&pair, None, true).is_err());
+}
+
+#[test]
+fn udev_link_reads_ublk_and_meta_without_disk_io() {
+    let dir = tempdir();
+    let guid = Guid([0x42; 16]);
+    write_test_runtime_meta(dir.path(), guid, "tank", 9999);
+    let table = UblkRecoveryTable {
+        schema_version: UBLK_TABLE_SCHEMA_VERSION,
+        pool_guid: guid.to_hex(),
+        recovery_reissue: true,
+        devices: vec![
+            UblkDeviceEntry {
+                member_guid: Guid([0x01; 16]).to_hex(),
+                label: "data-0".into(),
+                dev_id: 3,
+                size_bytes: 1 << 30,
+            },
+            UblkDeviceEntry {
+                member_guid: Guid([0x02; 16]).to_hex(),
+                label: "data-1".into(),
+                dev_id: 7,
+                size_bytes: 1 << 30,
+            },
+        ],
+    };
+    write_ublk_table(&ublk_json_path(dir.path(), guid), &table).unwrap();
+
+    assert_eq!(
+        udev_link_lookup("ublkb3", dir.path()).unwrap(),
+        Some(("tank".into(), "data-0".into()))
+    );
+    assert_eq!(
+        udev_link_lookup("/dev/ublkb7", dir.path()).unwrap(),
+        Some(("tank".into(), "data-1".into()))
+    );
+    assert_eq!(udev_link_lookup("ublkb99", dir.path()).unwrap(), None);
+    assert_eq!(udev_link_lookup("sda1", dir.path()).unwrap(), None);
+}
+
+#[test]
+fn classify_exit_codes_for_locks_foreign_and_conflicts() {
+    use ferraid_datapath::disk::assemble::AssembleError;
+    use ferraid_datapath::disk::device::BackingOpenError;
+
+    let locked_err: anyhow::Error = PoolLockedError {
+        path: PathBuf::from("/tmp/pool.lock"),
+        holder_pid: Some(42),
+    }
+    .into();
+    assert_eq!(classify_error_exit(&locked_err), ExitClass::Conflict.code());
+
+    let foreign_err: anyhow::Error = CliExitError::conflict(
+        "foreign pool",
+        Some(ConflictReason::ForeignPoolNotImported {
+            pool_guid: Guid([0x11; 16]),
+        }),
+    )
+    .into();
+    assert_eq!(
+        classify_error_exit(&foreign_err),
+        ExitClass::Conflict.code()
+    );
+
+    let plain_err = anyhow::anyhow!("pool 'missing' not found");
+    assert_eq!(classify_error_exit(&plain_err), ExitClass::Error.code());
+
+    let flock_err: anyhow::Error = BackingOpenError::FlockContention {
+        path: PathBuf::from("/dev/loop0"),
+    }
+    .into();
+    assert_eq!(classify_error_exit(&flock_err), ExitClass::Conflict.code());
+
+    let kernel_held_err: anyhow::Error =
+        AssembleError::LockContention(BackingOpenError::KernelExclusiveBusy {
+            path: PathBuf::from("/dev/sda"),
+        })
+        .into();
+    assert_eq!(
+        classify_error_exit(&kernel_held_err),
+        ExitClass::Conflict.code()
+    );
+
+    let assemble_foreign_err: anyhow::Error = AssembleError::ForeignPool {
+        pool_name: "nomad".into(),
+        pool_guid: Guid([0x11; 16]),
+        detail: "pool 'nomad' is foreign".into(),
+    }
+    .into();
+    assert_eq!(
+        classify_error_exit(&assemble_foreign_err),
+        ExitClass::Conflict.code()
+    );
+}
+
+#[test]
+fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let orig_host = dir.path().join("orig_host");
+    let local_host = dir.path().join("local_host");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&orig_host).unwrap();
+    std::fs::create_dir_all(&local_host).unwrap();
+
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 20 << 20);
+    }
+    let rep = pool_create::format_pool_with_options(
+        "guardpool",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![orig_host.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Foreign pool (not registered in `local_host`) refused with exit 3.
+    let mut foreign_cfg = PoolServiceConfig::for_pool("guardpool");
+    foreign_cfg.run_dir = Some(run_dir.clone());
+    foreign_cfg.host_config_dirs = vec![local_host];
+    foreign_cfg.devices = vec![d0.clone(), p0.clone()];
+    let err = PoolService::run(foreign_cfg).unwrap_err();
+    assert_eq!(
+        classify_error_exit(&err),
+        ExitClass::Conflict.code(),
+        "err: {err:#}"
+    );
+
+    // 2. Local pool whose `pool.lock` is held refused with exit 3 BEFORE opening disks.
+    let lock_path = pool_lock_path(&run_dir, rep.array_guid);
+    let _held = PoolLockGuard::acquire(&lock_path).unwrap();
+    let mut locked_cfg = PoolServiceConfig::for_pool("guardpool");
+    locked_cfg.run_dir = Some(run_dir.clone());
+    locked_cfg.host_config_dirs = vec![orig_host];
+    locked_cfg.devices = vec![d0, p0];
+    let err2 = PoolService::run(locked_cfg).unwrap_err();
+    assert_eq!(
+        classify_error_exit(&err2),
+        ExitClass::Conflict.code(),
+        "err: {err2:#}"
+    );
+}
+
+#[test]
+fn offline_rename_recover_and_wipe_end_to_end() {
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let host_dir = dir.path().join("var");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 20 << 20);
+    }
+    let created = pool_create::format_pool_with_options(
+        "alpha",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let devs = vec![d0.clone(), p0.clone()];
+    let rr = pool_admin::rename_pool_offline(
+        "alpha",
+        "beta",
+        &devs,
+        std::slice::from_ref(&host_dir),
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(rr.old_name, "alpha");
+    assert_eq!(rr.new_name, "beta");
+
+    let rec = pool_admin::recover_pool_offline(
+        "beta",
+        &devs,
+        std::slice::from_ref(&host_dir),
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert!(rec.new_seqno > rec.prev_seqno);
+
+    // Wrong --confirm-pool must refuse wipe.
+    assert!(
+        pool_admin::wipe_devices_for_pool(
+            std::slice::from_ref(&p0),
+            "wrongpool",
+            std::slice::from_ref(&host_dir),
+            Some(&run_dir)
+        )
+        .is_err()
+    );
+
+    // Matching GUID prefix wipes parity GPT cleanly.
+    let prefix = &created.array_guid.to_hex()[..8];
+    let wiped = pool_admin::wipe_devices_for_pool(
+        std::slice::from_ref(&p0),
+        prefix,
+        std::slice::from_ref(&host_dir),
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(wiped.wiped_devices.len(), 1);
+}
+
+#[test]
+fn online_rpc_rejects_offline_action_and_executes_disk_fail() {
+    let dir = tempdir();
+    let host_dir = dir.path().join("var");
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 20 << 20);
+    }
+    let created = pool_create::format_pool_with_options(
+        "renpool",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut opts = StartOptions::for_pool("renpool");
+    opts.host_config_dirs = vec![host_dir];
+    let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+    boot.waiter.wait().unwrap();
+    assert_eq!(created.array_guid, boot.meta.array_guid.as_guid());
+
+    let handler = PoolIpcHandler {
+        coord: boot.handle.clone(),
+        peek: boot.peek.clone(),
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    };
+
+    // 0. Status and Events route cleanly through PeekHandle; Observer blocks mutations.
+    match handler.handle(SocketRole::Observer, RpcRequest::Status) {
+        HandlerAction::Reply(RpcResponse::Status(info)) => {
+            assert_eq!(info.boot_id, boot.boot_id);
+            assert_eq!(info.status.array_name, "renpool");
+        }
+        _ => panic!("expected Status reply"),
+    }
+    assert!(matches!(
+        handler.handle(
+            SocketRole::Observer,
+            RpcRequest::Stop {
+                force: false,
+                timeout_ms: 5_000,
+            }
+        ),
+        HandlerAction::Reply(RpcResponse::Error {
+            code: RpcErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    match handler.handle(
+        SocketRole::Observer,
+        RpcRequest::Events {
+            since_seq: None,
+            limit: None,
+            wait_ms: None,
+        },
+    ) {
+        HandlerAction::Reply(RpcResponse::Events { boot_id, .. }) => {
+            assert_eq!(boot_id, boot.boot_id);
+        }
+        _ => panic!("expected immediate Events reply"),
+    }
+    match handler.handle(
+        SocketRole::Admin,
+        RpcRequest::Events {
+            since_seq: Some(0),
+            limit: None,
+            wait_ms: Some(1_000),
+        },
+    ) {
+        HandlerAction::WaitEvents {
+            since_seq,
+            limit,
+            wait,
+            ..
+        } => {
+            assert_eq!(since_seq, Some(0));
+            assert_eq!(limit, None);
+            assert_eq!(wait, Duration::from_secs(1));
+        }
+        _ => panic!("expected WaitEvents for wait_ms > 0 with since_seq"),
+    }
+
+    // 1. PreviewPlan and Execute strictly reject offline-only actions.
+    let rename_action = PlanAction::PoolRename {
+        pool: "renpool".into(),
+        new_name: "beta".into(),
+    };
+    match handler.handle(
+        SocketRole::Admin,
+        RpcRequest::PreviewPlan {
+            action: rename_action.clone(),
+        },
+    ) {
+        HandlerAction::Reply(RpcResponse::Error { code, message }) => {
+            assert_eq!(code, RpcErrorCode::InvalidRequest);
+            assert!(
+                message.contains("offline actions cannot"),
+                "unexpected message: {message}"
+            );
+        }
+        _ => panic!("expected InvalidRequest for PreviewPlan PoolRename"),
+    }
+    match handler.handle(
+        SocketRole::Admin,
+        RpcRequest::Execute {
+            action: rename_action,
+            expected_fingerprint: "0".repeat(64),
+            expected_seqno: boot.seqno,
+            confirm: ConfirmFlags::default(),
+        },
+    ) {
+        HandlerAction::Reply(RpcResponse::Error { code, message }) => {
+            assert_eq!(code, RpcErrorCode::InvalidRequest);
+            assert!(
+                message.contains("offline actions cannot"),
+                "unexpected message: {message}"
+            );
+        }
+        _ => panic!("expected InvalidRequest for Execute PoolRename"),
+    }
+
+    // 2. Online PreviewPlan -> Execute DiskFail continues to succeed cleanly.
+    let fail_action = PlanAction::DiskFail {
+        disk: "data-0".into(),
+    };
+    let plan = match handler.handle(
+        SocketRole::Admin,
+        RpcRequest::PreviewPlan {
+            action: fail_action.clone(),
+        },
+    ) {
+        HandlerAction::Reply(RpcResponse::Plan(p)) => p,
+        _ => panic!("expected Plan reply for DiskFail"),
+    };
+    assert!(matches!(
+        handler.handle(
+            SocketRole::Admin,
+            RpcRequest::Execute {
+                action: fail_action,
+                expected_fingerprint: plan.target_fingerprint,
+                expected_seqno: plan.config_seqno,
+                confirm: ConfirmFlags::default(),
+            },
+        ),
+        HandlerAction::Reply(RpcResponse::Ok)
+    ));
+    let st = boot.handle.status().unwrap();
+    assert_eq!(st.state, ferraid_proto::status::ArrayState::Degraded);
+
+    boot.handle.settle().unwrap();
+    boot.handle.shutdown();
+    boot.join.join().unwrap().unwrap();
+}
+
+#[test]
+fn watchdog_probe_interval_requires_systemd_watchdog_env() {
+    let sock = Some(OsStr::new("/run/systemd/notify"));
+    // Missing NOTIFY_SOCKET -> disabled.
+    assert_eq!(
+        watchdog_probe_interval_from(None, Some("30000000"), None, 100),
+        None
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(Some(OsStr::new("")), Some("30000000"), None, 100),
+        None
+    );
+    // Missing / zero / invalid WATCHDOG_USEC -> disabled.
+    assert_eq!(watchdog_probe_interval_from(sock, None, None, 100), None);
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("0"), None, 100),
+        None
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("notanumber"), None, 100),
+        None
+    );
+    // Mismatched or invalid WATCHDOG_PID -> disabled.
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("30000000"), Some("999"), 100),
+        None
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("30000000"), Some("abc"), 100),
+        None
+    );
+    // Valid env -> WATCHDOG_USEC / 3 clamped to 100ms..=10s.
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("30000000"), None, 100),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("9000000"), Some("100"), 100),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("120000000"), Some("100"), 100),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("900000"), Some("100"), 100),
+        Some(Duration::from_millis(300))
+    );
+}
+
+fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+        PoolGuid, PoolName,
+    };
+    use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::Host,
+        array_guid: PoolGuid::try_from(guid).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
+        members: vec![
+            MemberMeta::new_data(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid(
+                    [guid.0[0].wrapping_add(1); 16],
+                ))
+                .unwrap(),
+                ferraid_core::parity::DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                1 << 20,
+                None,
+            ),
+            MemberMeta::new_parity(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid(
+                    [guid.0[0].wrapping_add(2); 16],
+                ))
+                .unwrap(),
+                ferraid_core::parity::ParityKind::P,
+                MemberState::Ok,
+                1 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let host_paths = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid);
+    let mut replicas = Vec::with_capacity(host_paths.len());
+    for (host_idx, p) in host_paths.into_iter().enumerate() {
+        create_or_ensure_config_img(&p).unwrap();
+        let dev = FileDev::open_locked(&p).unwrap();
+        replicas.push((dev, ReplicaId::Host(host_idx)));
+    }
+    smol::block_on(ConfigMirror::<FileDev>::format(replicas, meta)).unwrap();
+}
+
+#[test]
+fn cmd_up_with_outcome_refuses_foreign_pool_before_systemctl() {
+    let dir = tempdir();
+    let scan_dir = dir.path().join("scan");
+    let orig_host = dir.path().join("orig_host");
+    let local_host = dir.path().join("local_host");
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    std::fs::create_dir_all(&orig_host).unwrap();
+    std::fs::create_dir_all(&local_host).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let d0 = scan_dir.join("d0.img");
+    let p0 = scan_dir.join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 20 << 20);
+    }
+    let created = pool_create::format_pool_with_options(
+        "foreignup",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![orig_host],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut cfg = PoolServiceConfig::for_pool("foreignup");
+    cfg.run_dir = Some(run_dir);
+    cfg.host_config_dirs = vec![local_host];
+    cfg.scan_dir = Some(scan_dir);
+
+    let err = cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+    let cli_err = err
+        .downcast_ref::<CliExitError>()
+        .expect("expected CliExitError");
+    assert_eq!(cli_err.code, ExitClass::Conflict);
+    assert_eq!(
+        cli_err.conflict,
+        Some(ConflictReason::ForeignPoolNotImported {
+            pool_guid: created.array_guid,
+        })
+    );
+}
+
+#[test]
+fn cmd_up_with_outcome_refuses_already_live_pool_before_systemctl() {
+    let run_dir_guard = short_tempdir();
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    let scan_dir = dir.path().join("scan");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&scan_dir).unwrap();
+
+    let guid = Guid([0x61; 16]);
+    seed_external_host_pool(&host_dir, "liveup", guid);
+
+    let admin_sock = admin_sock_path(run_dir_guard.path(), guid);
+    let mon_sock = mon_sock_path(run_dir_guard.path(), guid);
+    assert!(
+        admin_sock.as_os_str().len() < 107,
+        "socket path too long: {}",
+        admin_sock.display()
+    );
+    let pid = std::process::id();
+    write_test_runtime_meta(run_dir_guard.path(), guid, "liveup", pid);
+
+    let server = ipc::serve_fn(&mon_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+    let _ = &admin_sock;
+
+    let mut cfg = PoolServiceConfig::for_pool("liveup");
+    cfg.run_dir = Some(run_dir_guard.path().to_path_buf());
+    cfg.host_config_dirs = vec![host_dir];
+    cfg.scan_dir = Some(scan_dir);
+
+    let err = cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+    let cli_err = err
+        .downcast_ref::<CliExitError>()
+        .expect("expected CliExitError");
+    assert_eq!(cli_err.code, ExitClass::Conflict);
+    assert_eq!(
+        cli_err.conflict,
+        Some(ConflictReason::PoolLocked {
+            holder_pid: Some(pid),
+        })
+    );
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn build_status_info_populates_telemetry_guest_hists_and_recent_events() {
+    use ferraid_core::meta::MemberRole;
+    use ferraid_datapath::coordinator::{AttachedVdevBinding, CoreSnapshot};
+    use ferraid_datapath::io::metered_dev::{AtomicDiskTelemetry, AtomicIoClassHist};
+    use ferraid_proto::status::{EventKind, Severity};
+    use ferraid_proto::telemetry::IoClass;
+
+    let started_at = Instant::now() - Duration::from_millis(250);
+    let d_telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+    d_telem.record_read_us(IoClass::Data, 150);
+    d_telem.record_write_us(IoClass::Data, 300);
+
+    let p_telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+    p_telem.record_write_us(IoClass::Parity, 400);
+    p_telem.record_write_us(IoClass::Intent, 90);
+    p_telem.record_error(Instant::now());
+
+    let guest_telem = Arc::new(AtomicIoClassHist::new());
+    guest_telem.read.record_us(110);
+    guest_telem.write.record_us(220);
+    guest_telem.flush.record_us(50);
+
+    let mut status = sample_array_status("peekpool", Guid([0x77; 16]));
+    status.config_seqno = 4;
+    status.parity_cover = 1 << 20;
+    status.members = vec![
+        sample_member_status(0x01, MemberRole::Data, 0, "/dev/null", 1 << 20),
+        sample_member_status(0x02, MemberRole::Parity, 0, "/dev/null", 1 << 20),
+    ];
+
+    let snap = CoreSnapshot {
+        snapshot_version: 3,
+        boot_id: 987_654,
+        started_at,
+        status,
+        disk_telemetry: vec![d_telem, p_telem],
+        vdevs: vec![AttachedVdevBinding {
+            dref: ferraid_core::disk_ref::DiskRef::Data(0),
+            label: "data-0".into(),
+            dev_id: 0,
+            bdev_path: "/dev/null".into(),
+            symlink_path: None,
+            size_bytes: 1 << 20,
+            guest_telemetry: guest_telem,
+        }],
+        user_recovery_unavailable: false,
+    };
+    let peek = PeekHandle::new(snap);
+    for g in 1..=15u64 {
+        peek.emit_event(
+            Severity::Info,
+            EventKind::StopPhase {
+                phase: StopPhaseKind::DrainingUblk,
+                detail: format!("phase-{g}"),
+            },
+        );
+    }
+
+    let info = build_status_info(&peek);
+    assert_eq!(info.boot_id, 987_654);
+    assert!(info.uptime_ms >= 200);
+    assert_eq!(info.disk_os.len(), 2);
+    assert_eq!(info.disk_os[0].lat.class(IoClass::Data).read.count, 1);
+    assert_eq!(info.disk_os[0].lat.class(IoClass::Data).write.count, 1);
+    assert_eq!(info.disk_os[0].last_error_age_ms, None);
+    assert_eq!(info.disk_os[1].lat.class(IoClass::Parity).write.count, 1);
+    assert_eq!(info.disk_os[1].lat.class(IoClass::Intent).write.count, 1);
+    assert!(info.disk_os[1].last_error_age_ms.is_some());
+
+    assert_eq!(info.vdevs.len(), 1);
+    assert!(info.vdevs[0].mounts.is_empty());
+    assert_eq!(info.vdevs[0].guest_read_lat.count, 1);
+    assert_eq!(info.vdevs[0].guest_write_lat.count, 1);
+    assert_eq!(info.vdevs[0].guest_lat.count, 3);
+
+    assert_eq!(info.recent_events.len(), 10);
+    assert_eq!(info.recent_events[0].seq, 6);
+    assert_eq!(info.recent_events[9].seq, 15);
+}
+
+#[test]
+fn down_force_refuses_orphan_cleanup_when_pool_lock_held() {
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let guid = Guid([0x82; 16]);
+    seed_external_host_pool(&host_dir, "booting", guid);
+
+    // Seed runtime `meta.json` and `ublk.json`, with NO sockets bound (simulating
+    // a worker currently in early boot/recovery while holding `pool.lock`).
+    let pid = std::process::id();
+    write_test_runtime_meta(&run_dir, guid, "booting", pid);
+    let ublk_path = ublk_json_path(&run_dir, guid);
+    write_ublk_table(
+        &ublk_path,
+        &UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: guid.to_hex(),
+            recovery_reissue: true,
+            devices: vec![UblkDeviceEntry {
+                member_guid: Guid([0x83; 16]).to_hex(),
+                label: "data-0".into(),
+                dev_id: 99,
+                size_bytes: 1 << 20,
+            }],
+        },
+    )
+    .unwrap();
+    let meta_path = meta_json_path(&run_dir, guid);
+    assert!(ublk_path.exists());
+    assert!(meta_path.exists());
+
+    // Hold `pool.lock` -> `down_pool(..., force: true)` MUST return Conflict(PoolLocked)
+    // and leave runtime files completely untouched.
+    let lock_path = pool_lock_path(&run_dir, guid);
+    let _lock = PoolLockGuard::acquire(&lock_path).unwrap();
+
+    let err = down_pool(
+        "booting",
+        true,
+        5,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    let locked = err
+        .downcast_ref::<PoolLockedError>()
+        .unwrap_or_else(|| panic!("expected PoolLockedError, got: {err:#}"));
+    assert_eq!(locked.holder_pid, Some(pid));
+    assert!(
+        ublk_path.exists(),
+        "ublk.json must remain untouched while pool.lock is held"
+    );
+    assert!(
+        meta_path.exists(),
+        "meta.json must remain untouched while pool.lock is held"
+    );
+}
+
+#[test]
+fn signal_handler_guard_sequential_install_and_wakes_boot_waiter() {
+    use ferraid_datapath::coordinator::test_boot_waiter_pair;
+
+    fn current_sigaction(sig: libc::c_int) -> libc::sigaction {
+        let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) },
+            0
+        );
+        cur
+    }
+
+    // glibc attaches internal `SA_RESTORER` (0x0400_0000) to `sa_flags` on
+    // every `sigaction(2)` call; mask it when comparing logical flags.
+    const SA_RESTORER: libc::c_int = 0x0400_0000;
+    let logical_flags = |sa: &libc::sigaction| sa.sa_flags & !SA_RESTORER;
+
+    let _serial = SIGNAL_TEST_LOCK.lock().unwrap();
+    let prior_int = current_sigaction(libc::SIGINT);
+    let prior_term = current_sigaction(libc::SIGTERM);
+    let expected_handler = on_signal as *const () as libc::sighandler_t;
+
+    // 1. Sequential install/drop cycles share the permanent eventfd (never closed)
+    //    and cleanly install + restore exact prior signal dispositions on each drop.
+    let first_fd = {
+        let g1 = SignalHandlerGuard::install().unwrap();
+        let fd = g1.wake_fd();
+        assert!(fd >= 0);
+        assert_eq!(
+            current_sigaction(libc::SIGINT).sa_sigaction,
+            expected_handler
+        );
+        assert_eq!(
+            current_sigaction(libc::SIGTERM).sa_sigaction,
+            expected_handler
+        );
+        drop(g1);
+        let after_int = current_sigaction(libc::SIGINT);
+        let after_term = current_sigaction(libc::SIGTERM);
+        assert_eq!(after_int.sa_sigaction, prior_int.sa_sigaction);
+        assert_eq!(logical_flags(&after_int), logical_flags(&prior_int));
+        assert_eq!(after_term.sa_sigaction, prior_term.sa_sigaction);
+        assert_eq!(logical_flags(&after_term), logical_flags(&prior_term));
+        fd
+    };
+    {
+        let g2 = SignalHandlerGuard::install().unwrap();
+        assert_eq!(
+            g2.wake_fd(),
+            first_fd,
+            "SIGNAL_WAKE_FD must be process-permanent and reused across guard lifetimes"
+        );
+        assert_eq!(
+            current_sigaction(libc::SIGINT).sa_sigaction,
+            expected_handler
+        );
+        assert_eq!(
+            current_sigaction(libc::SIGTERM).sa_sigaction,
+            expected_handler
+        );
+        drop(g2);
+        assert_eq!(
+            current_sigaction(libc::SIGINT).sa_sigaction,
+            prior_int.sa_sigaction
+        );
+        assert_eq!(
+            current_sigaction(libc::SIGTERM).sa_sigaction,
+            prior_term.sa_sigaction
+        );
+    }
+
+    // 2. Delivering SIGTERM while blocked in `BootWaiter::wait_timeout_or_wake`
+    //    wakes immediately (< 2s vs 30s timeout) and sets `signalled()`.
+    let guard = SignalHandlerGuard::install().unwrap();
+    let wake_fd = guard.wake_fd();
+    let (_ready_tx, waiter) = test_boot_waiter_pair().unwrap();
+
+    let signal_thread = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(40));
+        // Safety: `SignalHandlerGuard` is installed for `SIGTERM`; count=1
+        // triggers `on_signal` -> `wake_signal_loop()` without `_exit`.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+    });
+
+    let t0 = Instant::now();
+    let ev = waiter.wait_timeout_or_wake(Duration::from_secs(30), wake_fd);
+    let elapsed = t0.elapsed();
+    signal_thread.join().unwrap();
+
+    assert!(
+        matches!(ev, BootWaitEvent::Woken),
+        "expected BootWaitEvent::Woken on SIGTERM, got non-Woken"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SIGTERM must wake recovery wait promptly, took {elapsed:?}"
+    );
+    assert!(signalled());
+
+    drop(guard);
+    assert_eq!(
+        current_sigaction(libc::SIGINT).sa_sigaction,
+        prior_int.sa_sigaction
+    );
+    assert_eq!(
+        current_sigaction(libc::SIGTERM).sa_sigaction,
+        prior_term.sa_sigaction
+    );
+    drain_signal_wake_fd(first_fd);
+    reset_signal_counter();
+}
+
+#[test]
+fn resolve_live_pool_auto_picks_sole_live_with_stopped_peers() {
+    let live = known("tank", 0xaa, true);
+    let stopped_a = known("backup", 0xbb, false);
+    let stopped_b = known("archive", 0xcc, false);
+
+    // 1 live + 2 stopped -> auto-pick succeeds and picks the sole live pool.
+    let mixed = vec![stopped_a.clone(), live.clone(), stopped_b.clone()];
+    let picked = resolve_live_pool_from(&mixed, None, true).unwrap();
+    assert_eq!(picked.pool_guid, live.pool_guid);
+    assert_eq!(picked.pool_name, "tank");
+
+    // 2 live + 1 stopped -> refuses auto-pick as ambiguous over live pools.
+    let live2 = known("fast", 0xdd, true);
+    let two_live = vec![live.clone(), stopped_a.clone(), live2];
+    let err = resolve_live_pool_from(&two_live, None, true).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("tank") && msg.contains("fast") && !msg.contains("backup"),
+        "ambiguity error should list only live pools, got: {msg}"
+    );
+
+    // 0 live + 1 stopped -> clear "not running" error.
+    let only_stopped = vec![stopped_a];
+    let err = resolve_live_pool_from(&only_stopped, None, true).unwrap_err();
+    assert!(format!("{err:#}").contains("not running"), "got: {err:#}");
+
+    // End-to-end with real run_dir + host_dir (1 live + 1 stopped).
+    let run_dir_guard = short_tempdir();
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let g_live = Guid([0x91; 16]);
+    let g_stop = Guid([0x92; 16]);
+    seed_external_host_pool(&host_dir, "livepool", g_live);
+    seed_external_host_pool(&host_dir, "stoppool", g_stop);
+    write_test_runtime_meta(run_dir_guard.path(), g_live, "livepool", std::process::id());
+    let mon_sock = mon_sock_path(run_dir_guard.path(), g_live);
+    let srv = ipc::serve_fn(&mon_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    let auto = resolve_live_pool(
+        None,
+        true,
+        run_dir_guard.path(),
+        std::slice::from_ref(&host_dir),
+    )
+    .unwrap();
+    assert_eq!(auto.pool_guid, g_live);
+    assert_eq!(auto.pool_name, "livepool");
+    srv.shutdown().unwrap();
+}
+
+#[test]
+fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, MemberMeta, PoolName};
+    use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
+
+    let run_dir_guard = short_tempdir();
+    let dir = tempdir();
+    let host_dir_a = dir.path().join("host_a");
+    let host_dir_b = dir.path().join("host_b");
+    std::fs::create_dir_all(&host_dir_a).unwrap();
+    std::fs::create_dir_all(&host_dir_b).unwrap();
+
+    let guid = Guid([0x95; 16]);
+    let make_meta = |name: &str| ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::Host,
+        array_guid: PoolGuid::try_from(guid).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
+        members: vec![
+            MemberMeta::new_data(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x96; 16])).unwrap(),
+                ferraid_core::parity::DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                1 << 20,
+                None,
+            ),
+            MemberMeta::new_parity(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x97; 16])).unwrap(),
+                ferraid_core::parity::ParityKind::P,
+                MemberState::Ok,
+                1 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+
+    // Write seqno 1 (epoch 1) to host_a, and commit seqno 2 (epoch 2) to host_b.
+    let path_a = host_config_paths_for_pool(std::slice::from_ref(&host_dir_a), guid)[0].clone();
+    create_or_ensure_config_img(&path_a).unwrap();
+    let dev_a = FileDev::open_locked(&path_a).unwrap();
+    smol::block_on(ConfigMirror::<FileDev>::format(
+        vec![(dev_a, ReplicaId::Host(0))],
+        make_meta("oldname"),
+    ))
+    .unwrap();
+
+    let path_b = host_config_paths_for_pool(std::slice::from_ref(&host_dir_b), guid)[0].clone();
+    create_or_ensure_config_img(&path_b).unwrap();
+    let dev_b = FileDev::open_locked(&path_b).unwrap();
+    let mut mirror_b = smol::block_on(ConfigMirror::<FileDev>::format(
+        vec![(dev_b, ReplicaId::Host(0))],
+        make_meta("oldname"),
+    ))
+    .unwrap();
+    smol::block_on(mirror_b.update(|m| {
+        m.array_name = PoolName::new("newname").unwrap();
+    }))
+    .unwrap();
+    drop(mirror_b);
+
+    // Also seed a live runtime dir plus a second stale runtime dir with the same GUID.
+    write_test_runtime_meta(run_dir_guard.path(), guid, "newname", std::process::id());
+    let mon_sock = mon_sock_path(run_dir_guard.path(), guid);
+    let srv = ipc::serve_fn(&mon_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+    let stale_dir = run_dir_guard.path().join("pools").join("zzzz_stale_dup");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    write_runtime_meta(
+        &stale_dir.join("meta.json"),
+        &RuntimeMeta {
+            pool_guid: guid.to_hex(),
+            pool_name: "stale_dup".into(),
+            pid: 999_999,
+            boot_id: 1,
+            protocol_version: PROTOCOL_VERSION,
+            started_at_unix: 1,
+        },
+    )
+    .unwrap();
+
+    let discovered = discover_local_pools(run_dir_guard.path(), &[host_dir_a, host_dir_b]);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].pool_guid, guid);
+    assert_eq!(discovered[0].pool_name, "newname");
+    assert_eq!(discovered[0].config_seqno, 2);
+    assert!(discovered[0].config_epoch >= 2);
+    assert!(
+        discovered[0].is_live,
+        "stale duplicate runtime entry must NOT clobber is_live=true"
+    );
+    assert_eq!(discovered[0].mon_sock, mon_sock);
+    srv.shutdown().unwrap();
+}
+
+#[test]
+fn serve_acquires_pool_lock_as_step_one_before_host_or_disk_io() {
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let missing_host = dir.path().join("nonexistent_host_dir");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let guid = Guid([0x99; 16]);
+    let pool_guid = PoolGuid::try_from(guid).unwrap();
+    let lock_path = pool_lock_path(&run_dir, guid);
+    let _lock = PoolLockGuard::acquire(&lock_path).unwrap();
+
+    // Even with NO host configs and NO devices, `serve_with_progress` MUST fail
+    // immediately on `PoolLockGuard` (exit 3) as Step 1.
+    let mut cfg = PoolServiceConfig::for_pool(guid.to_hex());
+    cfg.run_dir = Some(run_dir);
+    cfg.host_config_dirs = vec![missing_host];
+    let err = PoolService::serve_with_progress(pool_guid, cfg, Duration::from_secs(1), |_| {})
+        .unwrap_err();
+    let c = classify_error(&err);
+    assert_eq!(c.exit_class, ExitClass::Conflict);
+    assert!(matches!(
+        c.error.conflict,
+        Some(ConflictReason::PoolLocked { .. })
+    ));
+}
+
+#[test]
+fn collect_vdev_mounts_single_pass_maps_multiple_devices() {
+    // Empty paths short-circuit cleanly without reading mountinfo.
+    let empty = collect_vdev_mounts(&["", "/nonexistent/dev/node"], Path::new("/nonexistent"));
+    assert_eq!(empty.len(), 2);
+    assert!(empty[0].is_empty());
+    assert!(empty[1].is_empty());
+
+    // Single-pass parse against a synthetic mountinfo fixture using `/dev/null`
+    // (guaranteed real char device on Linux with known major:minor).
+    let (maj, min) = mountinfo::stat_rdev(Path::new("/dev/null")).unwrap();
+    let dir = tempdir();
+    let mi = dir.path().join("mountinfo");
+    std::fs::write(
+        &mi,
+        format!(
+            "101 22 {maj}:{min} / /mnt/vol0 rw,noatime - xfs /dev/ublkb0 rw\n\
+             102 22 {maj}:{min} /sub /mnt/vol0_bind ro - xfs /dev/ublkb0 ro\n"
+        ),
+    )
+    .unwrap();
+
+    let got = collect_vdev_mounts(&["/dev/null", "", "/dev/null"], &mi);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].len(), 2);
+    assert_eq!(got[0][0].mountpoint, "/mnt/vol0");
+    assert!(!got[0][0].read_only);
+    assert_eq!(got[0][1].mountpoint, "/mnt/vol0_bind");
+    assert!(got[0][1].read_only);
+    assert!(got[1].is_empty());
+    assert_eq!(got[2].len(), 2);
+}

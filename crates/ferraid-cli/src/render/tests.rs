@@ -1,0 +1,785 @@
+use std::path::Path;
+
+use super::*;
+use crate::test_support::{sample_array_status, sample_mounted_vdev, status_info_from_array};
+use ferraid_core::array::ArrayStats;
+use ferraid_core::array::{OpKind, OpUnit, Progress};
+use ferraid_core::disk::DiskMetrics;
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta};
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberState};
+use ferraid_datapath::disk::select::PoolLocality;
+use ferraid_proto::rpc::{
+    ActionPlan, ArrayEvent, EventKind, FailureReason, PlanImpact, Severity, StatusInfo,
+};
+use ferraid_proto::rpc::{ArrayLiveTotals, ConfirmFlags, VdevMount};
+use ferraid_proto::status::{
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress,
+};
+use std::collections::BTreeMap;
+
+#[test]
+fn units_render() {
+    assert_eq!(human_bytes(512), "512 B");
+    assert_eq!(human_bytes(1536), "1.5 KiB");
+    assert_eq!(human_count(999), "999");
+    assert_eq!(human_count(1_200), "1.2K");
+    assert_eq!(human_count(56_000_000), "56.0M");
+    assert_eq!(human_duration_ms(4_200), "4.2s");
+    assert_eq!(human_duration_ms(3_660_000), "1h01m");
+}
+
+#[test]
+fn bar_is_fixed_width() {
+    assert_eq!(bar(0).len(), 24);
+    assert_eq!(bar(100).len(), 24);
+    assert!(bar(50).starts_with("[###########"));
+    assert!(!bar(50).contains('\x1b'));
+}
+
+#[test]
+fn style_resolution_honors_no_color_plain_and_non_tty() {
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Auto, false, true, false),
+        RenderStyle::FANCY
+    );
+    // NO_COLOR disables ANSI & Unicode.
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Auto, false, true, true),
+        RenderStyle::PLAIN
+    );
+    // Non-TTY disables ANSI & Unicode under Auto.
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Auto, false, false, false),
+        RenderStyle::PLAIN
+    );
+    // --plain always forces PLAIN even with --color=always.
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Always, true, true, false),
+        RenderStyle::PLAIN
+    );
+    // --color=always enables ANSI even on non-TTY when not --plain.
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Always, false, false, true),
+        RenderStyle::FANCY
+    );
+    // --color=never disables ANSI.
+    assert_eq!(
+        RenderStyle::resolve_with(ColorMode::Never, false, true, false),
+        RenderStyle::PLAIN
+    );
+}
+
+fn base_status() -> ArrayStatus {
+    let mut st = sample_array_status("tank", Guid([0x8f; 16]));
+    st.config_seqno = 17;
+    st.region_size = 1 << 30;
+    st.parity_cover = 4 << 30;
+    st.members[0].dev_path = "/dev/sda1".into();
+    st.members[0].size_bytes = 4 << 30;
+    st.members[1].dev_path = "/dev/sdb1".into();
+    st.members[1].size_bytes = 4 << 30;
+    st
+}
+
+fn wrap_info(mut status: ArrayStatus) -> StatusInfo {
+    if status.stats == ArrayStats::default() {
+        status.stats = ArrayStats {
+            guest_reads: 1_200,
+            guest_writes: 600,
+            guest_read_bytes: 26 << 20,
+            guest_write_bytes: 100 << 20,
+            dev_reads: 3_400,
+            dev_writes: 1_800,
+            dev_read_bytes: 230 << 20,
+            dev_write_bytes: 580 << 20,
+            intent_writes: 180,
+            intent_bytes: 1 << 20,
+            ..Default::default()
+        };
+    }
+    if status.members.len() >= 2 && status.members[0].metrics == DiskMetrics::default() {
+        status.members[0].metrics = DiskMetrics {
+            guest_reads: 1_200,
+            guest_writes: 600,
+            guest_read_bytes: 26 << 20,
+            guest_write_bytes: 100 << 20,
+            dev_reads: 1_200,
+            dev_writes: 600,
+            dev_read_bytes: 26 << 20,
+            dev_write_bytes: 100 << 20,
+            ..Default::default()
+        };
+        status.members[1].metrics = DiskMetrics {
+            dev_reads: 2_200,
+            dev_writes: 1_200,
+            dev_read_bytes: 204 << 20,
+            dev_write_bytes: 480 << 20,
+            intent_writes: 180,
+            intent_bytes: 1 << 20,
+            ..Default::default()
+        };
+    }
+    let mut info = status_info_from_array(status);
+    info.uptime_ms = 42_000;
+    info.vdevs = vec![sample_mounted_vdev("d0", "tank", 4 << 30, "/mnt/d0")];
+    info
+}
+
+#[test]
+fn plain_vs_fancy_status_snapshots_and_exit_codes() {
+    let info = wrap_info(base_status());
+    let sock = Path::new("/run/ferraid/pools/8f8f/mon.sock");
+
+    let (plain, out_plain) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+    assert_eq!(out_plain, StatusOutcome::Healthy);
+    assert_eq!(out_plain.code(), 0);
+    assert!(
+        !plain.contains('\x1b'),
+        "plain must have zero ANSI escapes:\n{plain}"
+    );
+    assert!(
+        !plain.contains('╭'),
+        "plain must have zero Unicode box glyphs:\n{plain}"
+    );
+    assert!(
+        plain.contains("[OK]"),
+        "plain must use ASCII badge:\n{plain}"
+    );
+    assert!(plain.contains("ARRAY IO (cumulative)"), "got:\n{plain}");
+    assert!(plain.contains("amp: 5.81x"), "got:\n{plain}");
+    assert!(plain.contains("IO(R/W)"), "got:\n{plain}");
+    assert!(plain.contains("BYTES(R/W)"), "got:\n{plain}");
+    assert!(plain.contains("1.2K / 600"), "got:\n{plain}");
+    assert!(plain.contains("26.0 MiB / 100.0 MiB"), "got:\n{plain}");
+    assert!(
+        plain.contains("/dev/disk/by-ferraid/tank/d0"),
+        "got:\n{plain}"
+    );
+
+    let (fancy, out_fancy) = format_status_styled(&info, sock, RenderStyle::FANCY);
+    assert_eq!(out_fancy, StatusOutcome::Healthy);
+    assert!(
+        fancy.contains('\x1b'),
+        "fancy must contain ANSI escapes:\n{fancy}"
+    );
+    assert!(
+        fancy.contains("╭─"),
+        "fancy must render rounded box:\n{fancy}"
+    );
+    assert!(
+        fancy.contains('●'),
+        "fancy must use semantic dot badge:\n{fancy}"
+    );
+    assert_eq!(
+        visible_len(&strip_ansi(&fancy)),
+        strip_ansi(&fancy).chars().count()
+    );
+}
+
+#[test]
+fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
+    use ferraid_proto::status::PoolWarning;
+
+    let ok = base_status();
+    assert_eq!(status_outcome(&ok).code(), 0);
+
+    let mut with_warn = base_status();
+    with_warn
+        .warnings
+        .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
+    assert_eq!(status_outcome(&with_warn).code(), 2);
+
+    let mut with_mirror_deg = base_status();
+    with_mirror_deg
+        .warnings
+        .push(PoolWarning::ConfigMirrorDegraded {
+            detail: "/mnt/usb/config.img: timed out".into(),
+        });
+    let (mirror_txt, mirror_out) = format_status_styled(
+        &wrap_info(with_mirror_deg),
+        Path::new("/run/ferraid/s"),
+        RenderStyle::PLAIN,
+    );
+    assert_eq!(mirror_out.code(), 2);
+    assert!(
+        mirror_txt.contains("config mirror degraded: /mnt/usb/config.img: timed out"),
+        "got:\n{mirror_txt}"
+    );
+
+    let mut with_idle_err = base_status();
+    with_idle_err.recent_jobs.push(CompletedJob {
+        outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+        terminal: JobTerminalState::Failed {
+            message: "transient write error".into(),
+        },
+        duration_ms: 12,
+        finished_at_unix_ms: 0,
+    });
+    assert_eq!(status_outcome(&with_idle_err).code(), 2);
+
+    let mut with_unrec = base_status();
+    with_unrec.recent_jobs.push(CompletedJob {
+        outcome: JobOutcome::Recovery {
+            report: ferraid_core::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 1,
+                    total: 1,
+                    done: true,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 3,
+                was_clean: false,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 5,
+        finished_at_unix_ms: 0,
+    });
+    assert_eq!(status_outcome(&with_unrec).code(), 2);
+
+    // A succeeded rebuild supersedes an earlier cancelled rebuild in `recent_jobs`,
+    // so the pool does NOT stay stuck at exit 2.
+    let mut recovered_rebuild = base_status();
+    recovered_rebuild.recent_jobs = vec![
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "d1".into(),
+                dev_path: "/dev/sdf".into(),
+                report: ferraid_core::array::RebuildReport {
+                    target: DiskRef::Data(1),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    read_errors: 0,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 50,
+            finished_at_unix_ms: 200,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "d1".into(),
+                dev_path: "/dev/sde".into(),
+                report: ferraid_core::array::RebuildReport {
+                    target: DiskRef::Data(1),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 3,
+                        total: 10,
+                        done: false,
+                    },
+                    read_errors: 0,
+                },
+            },
+            terminal: JobTerminalState::Cancelled,
+            duration_ms: 20,
+            finished_at_unix_ms: 100,
+        },
+    ];
+    assert_eq!(status_outcome(&recovered_rebuild).code(), 0);
+}
+
+#[test]
+fn status_renders_slot_parity_roles_and_warnings() {
+    use ferraid_proto::status::PoolWarning;
+
+    let mut st = base_status();
+    st.metadata.config_placement = ConfigPlacement::Host;
+    st.members[0].slot = 2;
+    st.members[1].slot = 0;
+    st.warnings
+        .push(PoolWarning::SingleConfigCopy { parity_count: 2 });
+    st.warnings.push(PoolWarning::IntentDegraded {
+        disk: "parity-0".into(),
+        detail: "EIO".into(),
+    });
+    st.intent_degraded_members = vec!["parity-0".into()];
+
+    let (text, outcome) = format_status_styled(
+        &wrap_info(st),
+        Path::new("/run/ferraid/s"),
+        RenderStyle::PLAIN,
+    );
+    assert_eq!(outcome.code(), 2);
+    assert!(text.contains("SLOT"), "expected SLOT column:\n{text}");
+    assert!(text.contains("parity-P"), "expected parity-P role:\n{text}");
+    assert!(text.contains("WARNINGS (exit code 2)"), "got:\n{text}");
+}
+
+#[test]
+fn action_plan_and_mounted_refusal_render_cleanly() {
+    let plan = ActionPlan {
+        summary: "add 1 data disk to stopped pool 'backup'".into(),
+        config_seqno: 9,
+        target_fingerprint: "7a9f2c11aabbccddeeff001122334455".into(),
+        impacts: vec![
+            PlanImpact::FullParityResync { bytes: 4 << 30 },
+            PlanImpact::SingleConfigCopyWarning { parity_count: 2 },
+        ],
+        required_confirmations: ConfirmFlags {
+            adopt: true,
+            force: false,
+            confirm_pool: None,
+        },
+    };
+    let txt = format_action_plan(&plan, RenderStyle::PLAIN);
+    assert!(txt.contains("PLAN  add 1 data disk"));
+    assert!(txt.contains("seqno 9, fp 7a9f2c11aabb..."));
+    assert!(txt.contains("FullParityResync"));
+    assert!(txt.contains("host-only pool with P=2"));
+    assert!(txt.contains("--keep-existing-data"));
+
+    let ref_txt = format_mounted_vdevs_refusal(
+        "tank",
+        &[(
+            "d0".into(),
+            vec![VdevMount {
+                mountpoint: "/mnt/d0".into(),
+                fstype: "xfs".into(),
+                read_only: false,
+                source: "/dev/ublkb0".into(),
+            }],
+        )],
+        RenderStyle::PLAIN,
+    );
+    assert!(ref_txt.contains("has mounted volumes (exit 3)"));
+    assert!(ref_txt.contains("/mnt/d0"));
+    assert!(ref_txt.contains("--force"));
+}
+
+#[test]
+fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
+    use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
+        array_name: PoolName::new("nomad").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
+        members: vec![
+            MemberMeta::new_data(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
+                ferraid_core::parity::DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                1 << 20,
+                Some(ferraid_core::meta::MetaPartUuid::try_from(Guid([11; 16])).unwrap()),
+            ),
+            MemberMeta::new_parity(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([2; 16])).unwrap(),
+                ferraid_core::parity::ParityKind::P,
+                MemberState::Ok,
+                1 << 20,
+                3,
+                Some(ferraid_core::meta::MetaPartUuid::try_from(Guid([22; 16])).unwrap()),
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let mut paths = BTreeMap::new();
+    paths.insert(Guid([2; 16]), "/dev/sdb2".to_string());
+
+    let text = format_offline_pool(&OfflinePoolView {
+        array_guid: meta.array_guid.as_guid(),
+        meta: &meta,
+        seqno: 7,
+        locality: PoolLocality::Foreign,
+        daemon: "not running",
+        config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
+        member_paths: &paths,
+        style: RenderStyle::PLAIN,
+    });
+    assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
+    assert!(text.contains("pool nomad (guid aaaaaaaaaaaa..., config seqno 7)"));
+    assert!(text.contains("ferraid pool import nomad"));
+    assert!(text.contains("parity-0 [parity] ok epoch=3"));
+
+    let fancy = format_offline_pool(&OfflinePoolView {
+        array_guid: meta.array_guid.as_guid(),
+        meta: &meta,
+        seqno: 7,
+        locality: PoolLocality::Foreign,
+        daemon: "not running",
+        config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
+        member_paths: &paths,
+        style: RenderStyle::FANCY,
+    });
+    assert!(fancy.contains('\x1b'), "fancy must emit ANSI escapes");
+    assert_eq!(strip_ansi(&fancy), text);
+}
+
+#[test]
+fn format_status_renders_cumulative_metrics_and_histograms() {
+    use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot, IoClass};
+
+    let mut info = wrap_info(base_status());
+    let mut d0_hist = DevIoClassHist::default();
+    d0_hist.record_read_us(IoClass::Data, 2_000);
+    let mut p0_hist = DevIoClassHist::default();
+    p0_hist.record_write_us(IoClass::Parity, 4_000);
+    info.disk_os = vec![
+        DiskOsSnapshot {
+            lat: d0_hist,
+            last_error_age_ms: None,
+        },
+        DiskOsSnapshot {
+            lat: p0_hist,
+            last_error_age_ms: None,
+        },
+    ];
+    info.vdevs[0].guest_lat.record_us(6_000);
+
+    let d0_comb = d0_hist.dev_combined_hist();
+    let p0_comb = p0_hist.dev_combined_hist();
+    let array_dev_comb = d0_comb.merge(&p0_comb);
+    let expected_d0 = format!(
+        "{} / {}",
+        opt_us_to_ms(d0_comb.p50_us(), RenderStyle::PLAIN),
+        opt_us_to_ms(d0_comb.p99_us(), RenderStyle::PLAIN)
+    );
+    let expected_p0 = format!(
+        "{} / {}",
+        opt_us_to_ms(p0_comb.p50_us(), RenderStyle::PLAIN),
+        opt_us_to_ms(p0_comb.p99_us(), RenderStyle::PLAIN)
+    );
+    let expected_array_dev = format!(
+        "{} / {} ms   amp: 5.81x",
+        opt_us_to_ms(array_dev_comb.p50_us(), RenderStyle::PLAIN),
+        opt_us_to_ms(array_dev_comb.p99_us(), RenderStyle::PLAIN)
+    );
+    let expected_guest = format!(
+        "{} / {} ms",
+        opt_us_to_ms(info.vdevs[0].guest_lat.p50_us(), RenderStyle::PLAIN),
+        opt_us_to_ms(info.vdevs[0].guest_lat.p99_us(), RenderStyle::PLAIN)
+    );
+
+    let (text, outcome) =
+        format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    assert_eq!(outcome, StatusOutcome::Healthy);
+    assert!(d0_comb.p50_us().is_some() && p0_comb.p50_us().is_some());
+    assert!(info.vdevs[0].guest_lat.p50_us().is_some());
+    assert!(
+        text.contains("ARRAY IO (cumulative)"),
+        "expected cumulative ARRAY IO header:\n{text}"
+    );
+    assert!(
+        text.contains(&expected_array_dev),
+        "expected array cumulative dev latency + amp ({expected_array_dev}):\n{text}"
+    );
+    assert!(
+        text.contains(&expected_d0),
+        "expected d0 cumulative latency ({expected_d0}):\n{text}"
+    );
+    assert!(
+        text.contains(&expected_p0),
+        "expected p0 cumulative latency ({expected_p0}):\n{text}"
+    );
+    assert!(
+        text.contains(&expected_guest),
+        "expected guest cumulative latency ({expected_guest}):\n{text}"
+    );
+}
+
+#[test]
+fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
+    use ferraid_core::array::ScrubReport;
+    use ferraid_proto::status::{LiveJobSnapshot, WindowedRate};
+
+    // 1. Empty idle sample on a healthy pool.
+    let empty_totals = ArrayLiveTotals::default();
+    let empty_line =
+        format_watch_plain_line(1_700_000_000, ArrayState::Healthy, 0, &empty_totals, &[]);
+    assert_eq!(
+        empty_line,
+        "ts=1700000000 state=healthy guest_rw_mib_s=0.0/0.0 phys_rw_mib_s=0.0/0.0 amp=- guest_p99_ms=- disk_p99_ms=- dirty=0 job=idle eta=-"
+    );
+    assert!(!empty_line.contains('\x1b'));
+
+    // 2. Active I/O on a healthy pool with active scrub + ETA.
+    let active_totals = ArrayLiveTotals {
+        guest_read_iops: 320,
+        guest_write_iops: 140,
+        guest_read_bps: 26 << 20,
+        guest_write_bps: 12 << 20,
+        dev_read_iops: 400,
+        dev_write_iops: 280,
+        dev_read_bps: 52 << 20,
+        dev_write_bps: 24 << 20,
+        intent_writes_per_sec: 16,
+        intent_bps: 64 << 10,
+        write_amp_x100: Some(200),
+        guest_p50_us: Some(600),
+        guest_p99_us: Some(2_500),
+        dev_p50_us: Some(400),
+        dev_p99_us: Some(1_200),
+    };
+    let scrub_ops = vec![OpProgress {
+        snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+            progress: Progress {
+                kind: OpKind::Scrub,
+                unit: OpUnit::Granules,
+                cursor: 5,
+                total: 10,
+                done: false,
+            },
+            clean: 5,
+            repaired_parity: 0,
+            repairs: Default::default(),
+            aborted: false,
+        }),
+        elapsed_ms: 4_000,
+        rate: WindowedRate {
+            bytes_per_sec: 8 << 20,
+            eta_ms: Some(4_200),
+        },
+        paused: false,
+        cancellable: true,
+    }];
+    let healthy_line = format_watch_plain_line(
+        1_700_000_005,
+        ArrayState::Healthy,
+        7,
+        &active_totals,
+        &scrub_ops,
+    );
+    assert_eq!(
+        healthy_line,
+        "ts=1700000005 state=healthy guest_rw_mib_s=26.0/12.0 phys_rw_mib_s=52.0/24.0 amp=2.00x guest_p99_ms=2.5 disk_p99_ms=1.2 dirty=7 job=scrub:50% eta=4.2s"
+    );
+
+    // 3. Degraded array with rebuild op lacking ETA yet.
+    let degraded_ops = vec![OpProgress {
+        snapshot: LiveJobSnapshot::Rebuild(ferraid_core::array::RebuildReport {
+            target: DiskRef::Data(0),
+            progress: Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Granules,
+                cursor: 3,
+                total: 10,
+                done: false,
+            },
+            read_errors: 0,
+        }),
+        elapsed_ms: 1_000,
+        rate: WindowedRate {
+            bytes_per_sec: 0,
+            eta_ms: None,
+        },
+        paused: false,
+        cancellable: true,
+    }];
+    let degraded_line = format_watch_plain_line(
+        1_700_000_010,
+        ArrayState::Degraded,
+        12,
+        &active_totals,
+        &degraded_ops,
+    );
+    assert_eq!(
+        degraded_line,
+        "ts=1700000010 state=degraded guest_rw_mib_s=26.0/12.0 phys_rw_mib_s=52.0/24.0 amp=2.00x guest_p99_ms=2.5 disk_p99_ms=1.2 dirty=12 job=rebuild:30% eta=-"
+    );
+}
+
+#[test]
+fn human_count_and_human_bytes_boundary_promotion() {
+    assert_eq!(human_count(0), "0");
+    assert_eq!(human_count(999), "999");
+    assert_eq!(human_count(1_000), "1.0K");
+    assert_eq!(human_count(999_949), "999.9K");
+    assert_eq!(human_count(999_950), "1.0M");
+    assert_eq!(human_count(999_999), "1.0M");
+    assert_eq!(human_count(1_000_000), "1.0M");
+    assert_eq!(human_count(999_999_999), "1.0G");
+
+    assert_eq!(human_bytes(0), "0 B");
+    assert_eq!(human_bytes(1_023), "1023 B");
+    assert_eq!(human_bytes(1_024), "1.0 KiB");
+    assert_eq!(human_bytes(1_048_575), "1.0 MiB");
+    assert_eq!(human_bytes(1_048_576), "1.0 MiB");
+    assert_eq!(human_bytes(1_073_741_823), "1.0 GiB");
+    assert_eq!(human_bytes(1_073_741_824), "1.0 GiB");
+}
+
+#[test]
+fn event_age_preserves_sub_second_precision() {
+    let ev = ArrayEvent {
+        seq: 1,
+        boot_id: 9,
+        timestamp_unix_ms: 1_700_000_001_000,
+        uptime_ms: 1_580,
+        severity: Severity::Info,
+        kind: EventKind::JobStarted { op: OpKind::Scrub },
+    };
+    let line = format_event_line(&ev, Some(2_000), RenderStyle::PLAIN);
+    assert!(line.contains("420ms ago"), "expected 420ms ago in:\n{line}");
+    assert!(line.is_ascii(), "plain event line must be ASCII:\n{line}");
+
+    let older = format_event_line(&ev, Some(3_580), RenderStyle::PLAIN);
+    assert!(older.contains("2.0s ago"), "expected 2.0s ago in:\n{older}");
+}
+
+#[test]
+fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
+    let mut st = base_status();
+    st.warnings
+        .push(ferraid_proto::status::PoolWarning::UserRecoveryUnavailable);
+    st.recent_jobs.push(CompletedJob {
+        outcome: JobOutcome::Verify {
+            report: ferraid_core::array::VerifyReport {
+                progress: Progress {
+                    kind: OpKind::Verify,
+                    unit: OpUnit::Granules,
+                    cursor: 5,
+                    total: 10,
+                    done: false,
+                },
+                clean_granules: 5,
+                mismatched_granules: 0,
+                mismatches: Default::default(),
+                aborted: true,
+            },
+        },
+        terminal: ferraid_proto::status::JobTerminalState::Cancelled,
+        duration_ms: 1_200,
+        finished_at_unix_ms: 0,
+    });
+    st.recent_jobs.push(CompletedJob {
+        outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+        terminal: ferraid_proto::status::JobTerminalState::Interrupted,
+        duration_ms: 250,
+        finished_at_unix_ms: 0,
+    });
+
+    let info = wrap_info(st);
+    let sock = Path::new("/run/ferraid/pools/8f8f/mon.sock");
+    let (plain, _) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+    let (fancy, _) = format_status_styled(&info, sock, RenderStyle::FANCY);
+    assert!(plain.is_ascii(), "plain status must be ASCII:\n{plain}");
+    assert!(
+        plain.contains("verified: [WARN] cancelled (1.2s)"),
+        "aborted verify must not print ok:\n{plain}"
+    );
+    assert!(
+        plain.contains("idle-clear: [WARN] interrupted (250ms)"),
+        "interrupted idle-clear must not print ok:\n{plain}"
+    );
+    assert!(
+        plain.contains("[WARN] healthy (warnings)"),
+        "plain box header must match fancy state_badge/state_text:\n{plain}"
+    );
+    assert!(
+        strip_ansi(&fancy).contains("healthy (warnings)"),
+        "fancy box header must match:\n{}",
+        strip_ansi(&fancy)
+    );
+}
+
+#[test]
+fn plain_status_is_strictly_ascii_with_full_content() {
+    let mut st = base_status();
+    st.read_only = true;
+    st.members[0].metrics.last_error = Some(ferraid_core::disk::metrics::CoreDiskError {
+        op: ferraid_core::disk::metrics::IoOpKind::Read,
+        offset: 4096,
+        errno: Some(5),
+        class: ferraid_core::disk::metrics::DevErrorClass::Transient,
+    });
+    st.members[0].metrics.read_errors = 1;
+    st.warnings
+        .push(ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count: 1 });
+    st.intent_degraded_members = vec!["parity-0".into()];
+    st.ops = vec![OpProgress {
+        snapshot: ferraid_proto::status::LiveJobSnapshot::Scrub(ferraid_core::array::ScrubReport {
+            progress: Progress {
+                kind: OpKind::Scrub,
+                unit: OpUnit::Granules,
+                cursor: 2,
+                total: 10,
+                done: false,
+            },
+            clean: 2,
+            repaired_parity: 0,
+            repairs: Default::default(),
+            aborted: false,
+        }),
+        elapsed_ms: 1_500,
+        rate: ferraid_proto::telemetry::WindowedRate {
+            bytes_per_sec: 4 << 20,
+            eta_ms: Some(5_000),
+        },
+        paused: false,
+        cancellable: true,
+    }];
+    st.recent_jobs = vec![CompletedJob {
+        outcome: JobOutcome::Scrub {
+            report: ferraid_core::array::ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor: 10,
+                    total: 10,
+                    done: true,
+                },
+                clean: 9,
+                repaired_parity: 1,
+                repairs: ferraid_core::array::BoundedSample {
+                    items: vec![3],
+                    dropped: 2,
+                },
+                aborted: false,
+            },
+        },
+        terminal: ferraid_proto::status::JobTerminalState::Succeeded,
+        duration_ms: 3_400,
+        finished_at_unix_ms: 0,
+    }];
+    let mut info = wrap_info(st);
+    info.uptime_ms = 2_420;
+    info.recent_events = vec![ArrayEvent {
+        seq: 1,
+        boot_id: 1,
+        timestamp_unix_ms: 1_700_000_002_000,
+        uptime_ms: 2_000,
+        severity: Severity::Warn,
+        kind: EventKind::DiskFailed {
+            disk: "data-0".into(),
+            reason: FailureReason::IoError,
+            error: Some("EIO on /dev/disk/by-id/very-long-device-path".into()),
+        },
+    }];
+
+    let (plain, _) = format_status_styled(
+        &info,
+        Path::new("/run/ferraid/pools/8f8f8f8f8f8f8f8f/mon.sock"),
+        RenderStyle::PLAIN,
+    );
+    let non_ascii: Vec<(usize, char)> = plain
+        .char_indices()
+        .filter(|(_, c)| !c.is_ascii())
+        .collect();
+    assert!(
+        non_ascii.is_empty(),
+        "plain status must be strictly ASCII, found {non_ascii:?}:\n{plain}"
+    );
+    assert!(
+        plain.contains("last error read @ 4.0 KiB"),
+        "expected Display IoOpKind without Debug leak:\n{plain}"
+    );
+    assert!(
+        plain.contains("420ms ago"),
+        "expected sub-second age:\n{plain}"
+    );
+}

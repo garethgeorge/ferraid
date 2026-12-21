@@ -308,7 +308,7 @@ src_dirs=(
 echo "=== Combined Coverage Report (Host + Nested-VM) ==="
 "$LLVM_COV" report "${obj_args[@]}" \
   -instr-profile="$COV_DATA/combined.profdata" \
-  --ignore-filename-regex='coordinator/tests\.rs$' \
+  --ignore-filename-regex='/(tests|test_support)\.rs$' \
   "${src_dirs[@]}"
 
 if [ -n "$HTML_DIR" ]; then
@@ -318,7 +318,7 @@ if [ -n "$HTML_DIR" ]; then
     -instr-profile="$COV_DATA/combined.profdata" \
     -format=html \
     -output-dir="$HTML_DIR" \
-    --ignore-filename-regex='coordinator/tests\.rs$' \
+    --ignore-filename-regex='/(tests|test_support)\.rs$' \
     "${src_dirs[@]}"
 fi
 EOF
