@@ -8,7 +8,7 @@
 //! OTHER half of the rebuild asymmetry from [`super::DataDiskManager`] — do not
 //! unify them.
 //!
-//! # Structural handle-drop invariant (`P1-2`, `P2-C11`)
+//! # Structural handle-drop invariant
 //!
 //! Backing device (`dev`) and write-intent log (`intent`) handles live ONLY
 //! inside [`ParitySlotState::Healthy`] and [`ParitySlotState::Rebuilding`].
@@ -227,7 +227,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     /// Construct an already-failed parity slot with NO backing device or intent
-    /// log handle (`P2-C11`). Starts in [`DiskHealth::Failed`] with
+    /// log handle. Starts in [`DiskHealth::Failed`] with
     /// `metrics.failed == 1`.
     pub fn new_failed(id: DiskRef, kind: ParityKind, len: u64, io_align: u32) -> Self {
         Self {

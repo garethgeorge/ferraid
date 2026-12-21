@@ -8,7 +8,7 @@
 //!    checks out reusable buffers `B` for the duration of a step and returns
 //!    them to the slot on drop (including early `?` return or future drop) —
 //!    ONLY if the slot still holds the same [`SweepGen`].
-//! 2. **Cancel + restart ABA safety (`P2-C3`):** Every run installed into the
+//! 2. **Cancel + restart ABA safety:** Every run installed into the
 //!    slot receives a strictly monotonic [`SweepGen`], and every async step
 //!    holds the embedded [`AsyncMutex`] (`step_lock`) so concurrent steps on
 //!    the same slot serialize cleanly. Synchronous [`SweepSlot::cancel`] clears

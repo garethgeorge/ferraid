@@ -1,19 +1,26 @@
 //! OFFLINE pool administration across [`ConfigPlacement::{All, Parity, Host}`]:
 //!
-//! - `open_pool` / `open_pool_in` — open a stopped pool offline across GPT
-//!   Partition 2 replicas and host `config.img` replicas.
-//! - `add_data_disks` / `add_data_disks_with_options` — grow a stopped pool
-//!   with new data disks (formatting Partition 1 + optional Partition 2 per
-//!   `ConfigPlacement`, or `--keep-existing-data` GPT adoption).
-//! - `remove_disk` / `remove_disk_with_options` / `remove_disk_with_wipe` —
-//!   drop a parity member or a failed member, optionally wiping Ferraid
-//!   metadata on removed disks and cleaning up stale host intent logs.
-//! - `import_pool` — foreign pool import: materializes local `config.img`
-//!   replicas across equal host config directories from surviving Partition 2
-//!   replicas and bumps all parity epochs by default unless
-//!   `--trust-existing-parity` is given.
-//! - `rebind_disks` — explicitly rebind GPT `part_uuid` for stopped members
-//!   without Partition 2 config metadata (`has_config == false`).
+//! - `open_pool_in` (`#[cfg(any(test, feature = "test-utils"))]`) — open a
+//!   stopped pool offline across GPT Partition 2 replicas and host `config.img`
+//!   replicas.
+//! - `add_data_disks_with_cas` (plus `test-utils` `add_data_disks_with_options`)
+//!   — grow a stopped pool with new data disks (formatting Partition 1 +
+//!   optional Partition 2 per `ConfigPlacement`, or `--keep-existing-data` GPT
+//!   adoption).
+//! - `remove_disk_with_cas` (plus `test-utils` `remove_disk_with_options` /
+//!   `remove_disk_with_wipe`) — drop a parity member or a failed member,
+//!   optionally wiping Ferraid metadata on removed disks and cleaning up stale
+//!   host intent logs.
+//! - `import_pool_with_cas` (plus `test-utils` `import_pool`) — foreign pool
+//!   import: materializes local `config.img` replicas across equal host config
+//!   directories from surviving Partition 2 replicas and bumps all parity
+//!   epochs by default unless `--trust-existing-parity` is given.
+//! - `rebind_disks_with_cas` (plus `test-utils` `rebind_disks_with_devices` /
+//!   test-only `rebind_disks`) — explicitly rebind GPT `part_uuid` for stopped
+//!   members without Partition 2 config metadata (`has_config == false`).
+//! - `rename_pool_offline_with_cas` / `recover_pool_offline_with_cas` /
+//!   `wipe_devices_for_pool_with_cas` (plus `test-utils` wrappers) — offline
+//!   pool rename, recovery, and device wipe.
 //!
 //! All offline verbs run only while no daemon serves the pool (synchronous
 //! [`FileDev`] IO driven with `smol::block_on`) and strictly preserve the

@@ -1328,7 +1328,7 @@ mod tests {
     fn generate_boot_id_returns_distinct_nonzero_random_values() {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..32 {
-            let id = generate_boot_id().expect("read /dev/urandom for boot_id");
+            let id = generate_boot_id().expect("getrandom / fill_random_bytes for boot_id");
             assert_ne!(id, 0, "boot_id must never be zero");
             assert!(seen.insert(id), "random 64-bit boot_ids must not collide");
         }

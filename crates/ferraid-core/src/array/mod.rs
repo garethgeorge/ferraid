@@ -399,7 +399,7 @@ impl<D: BlockDev> DataMemberInit<D> {
 ///
 /// Invalid boot combinations — such as an absent parity disk supplying an
 /// intent log, or a failed parity disk taking a device handle only to drop it
-/// — are unrepresentable at compile time (`P2-C11`).
+/// — are unrepresentable at compile time.
 // Cold-path boot descriptor (at most `MAX_PARITY == 3` items, consumed once by `ArrayCore::new`).
 #[allow(clippy::large_enum_variant)]
 pub enum ParityMemberInit<D: BlockDev> {
@@ -521,7 +521,7 @@ pub struct ArrayCore<D: BlockDev> {
     layout: ArrayLayout,
     /// Persisted pool-level I/O alignment (`ArrayMeta::io_align`). Governs
     /// `parity_cover = align_up(max data len, io_align)` across degraded boots
-    /// and hot replacements (`P2-C1`).
+    /// and hot replacements.
     io_align: u32,
     data: Vec<DataDiskManager<D>>,
     /// Each parity disk owns its own algebraic state and write-intent log.
@@ -561,7 +561,7 @@ impl<D: BlockDev> ArrayCore<D> {
     ///
     /// `parity_cover` is derived strictly as `align_up(max_data_len, io_align)`,
     /// making it invariant across degraded boots where higher-alignment disks
-    /// (e.g. 4Kn) are temporarily absent (`P2-C1`).
+    /// (e.g. 4Kn) are temporarily absent.
     pub fn new(
         layout: ArrayLayout,
         io_align: u32,
@@ -3068,7 +3068,7 @@ mod tests {
 
     #[test]
     fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_granule() {
-        // P2-C1 regression test:
+        // Regression test:
         // Pool has persisted io_align = 4096, 64 KiB granules, 64 KiB regions.
         // - Data(0): 512 B logical sector, ragged length = 64 KiB + 512 B (NOT 4 KiB aligned!)
         // - Data(1): 4096 B (4Kn), length = 64 KiB + 4096 B

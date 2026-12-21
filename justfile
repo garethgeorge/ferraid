@@ -51,7 +51,7 @@ ci: fmt
 parity-test:
     cargo test -p ferraid-parity
 
-# Fuzzing (host-native; see crates/ferraid-sim/src/fuzz.rs)
+# Fuzzing (host-native; see crates/ferraid-sim/src/fuzz/mod.rs)
 
 fuzz *args:
     cargo run --release -p ferraid-sim --bin ferraid-fuzz -- {{args}}

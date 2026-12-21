@@ -1,5 +1,5 @@
-//! Pure client-side state machine for the interactive `ferraid top` /
-//! `ferraid status -w` TUI dashboard.
+//! Pure client-side state machine for the interactive `ferraid top` TUI
+//! dashboard.
 //!
 //! Strictly pure (zero TTY / terminal IO) so every keybinding, rolling ring,
 //! drill-down toggle, reconnect continuity transition, and read-only hotkey

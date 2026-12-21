@@ -1,5 +1,5 @@
-//! Pure `ratatui` widget rendering for the interactive `ferraid top` /
-//! `ferraid status -w` dashboard.
+//! Pure `ratatui` widget rendering for the interactive `ferraid top`
+//! dashboard.
 //!
 //! Exposes [`render_dashboard`] directly against `(area: Rect, buf: &mut Buffer)`
 //! so `ratatui::backend::TestBackend` unit tests can inspect every widget
