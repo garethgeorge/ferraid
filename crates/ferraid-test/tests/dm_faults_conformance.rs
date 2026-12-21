@@ -758,3 +758,206 @@ fn storm_raw_writes(
     }
     Ok(StormOutcome { ok, eio, failed })
 }
+
+/// Sudden power-loss cutoff test using `dm-flakey` `drop_writes` across mounted
+/// XFS (400 MiB) and ext4 (64 MiB) vdevs: baseline fsynced files must survive
+/// intact, `xfs_repair -n` and `e2fsck -fn` must exit 0 after journal replay,
+/// and `scrub --verify-only` must report 0 mismatches.
+#[test]
+#[ignore]
+fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
+    use anyhow::{bail, ensure};
+    use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+    use ferraid_proto::status::JobOutcome;
+    use ferraid_test::fs::{
+        FsType, e2fsck_check, force_unmount, mkfs, mount, mount_ro_norecovery, xfs_repair_check,
+    };
+    use ferraid_test::harness::{
+        DaemonChild, DaemonOpts, cli_with_var_dir, create_short_run_dir, dev_id_from_path,
+        dm_flakey_drop_writes_table, ferraid_binary, file_sha256, os, wait_devices_gone,
+        wait_for_ping,
+    };
+    use std::fs::File;
+
+    ensure!(
+        dm_target_available("flakey"),
+        "dm-flakey target unavailable in this kernel"
+    );
+
+    let scratch = tempfile::tempdir()?;
+    let var_dir = scratch.path().join("var");
+    let host_dir = var_dir.join("pools");
+    let run_dir = create_short_run_dir()?;
+    std::fs::create_dir_all(&host_dir)?;
+    let binary = ferraid_binary()?;
+
+    let d0_img = scratch.path().join("d0.img");
+    let d1_img = scratch.path().join("d1.img");
+    let p0_img = scratch.path().join("p0.img");
+    create_sized_file(&d0_img, 410 << 20)?;
+    create_sized_file(&d1_img, 74 << 20)?;
+    create_sized_file(&p0_img, 410 << 20)?;
+
+    // Drop order: loops -> DMs -> daemon -> mounts.
+    let l_d0 = LoopDev::attach_raw(&d0_img)?;
+    let l_d1 = LoopDev::attach_raw(&d1_img)?;
+    let l_p0 = LoopDev::attach_raw(&p0_img)?;
+    let s_d0 = blockdev_getsz(l_d0.path())?;
+    let s_d1 = blockdev_getsz(l_d1.path())?;
+    let s_p0 = blockdev_getsz(l_p0.path())?;
+
+    let dm_d0 = DmDevice::linear(&unique_name("dw_d0"), l_d0.path(), s_d0)?;
+    let dm_d1 = DmDevice::linear(&unique_name("dw_d1"), l_d1.path(), s_d1)?;
+    let dm_p0 = DmDevice::linear(&unique_name("dw_p0"), l_p0.path(), s_p0)?;
+
+    let lin_d0 = format!("0 {s_d0} linear {} 0", l_d0.path().display());
+    let lin_d1 = format!("0 {s_d1} linear {} 0", l_d1.path().display());
+    let lin_p0 = format!("0 {s_p0} linear {} 0", l_p0.path().display());
+
+    let devices = vec![dm_d0.path(), dm_d1.path(), dm_p0.path()];
+    cli_with_var_dir(
+        &binary,
+        &var_dir,
+        &[
+            os("pool"),
+            os("create"),
+            os("droppool"),
+            os("--yes"),
+            os("--data"),
+            devices[0].as_os_str(),
+            os("--data"),
+            devices[1].as_os_str(),
+            os("--parity"),
+            devices[2].as_os_str(),
+            os("--run-dir"),
+            run_dir.path().as_os_str(),
+        ],
+    )?;
+
+    let mp_xfs = tempfile::tempdir()?;
+    let mp_ext4 = tempfile::tempdir()?;
+
+    let spawn_daemon = || -> Result<DaemonChild> {
+        DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            ..DaemonOpts::new(&binary, "droppool", &devices, run_dir.path(), &host_dir, 2)
+        })
+    };
+
+    let (sha_xfs, sha_ext4, dev_ids) = {
+        let mut daemon = spawn_daemon()?;
+        let v0 = PathBuf::from(&daemon.vdev_paths[0]);
+        let v1 = PathBuf::from(&daemon.vdev_paths[1]);
+        mkfs(&v0, FsType::Xfs)?;
+        mkfs(&v1, FsType::Ext4)?;
+
+        let m_xfs = mount(&v0, mp_xfs.path())?;
+        let m_ext4 = mount(&v1, mp_ext4.path())?;
+        let base_xfs = mp_xfs.path().join("base_xfs.bin");
+        let base_ext4 = mp_ext4.path().join("base_ext4.bin");
+        let payload_xfs = vec![0xA5u8; 512 * 1024];
+        let payload_ext4 = vec![0x5Au8; 512 * 1024];
+        {
+            let mut fx = File::create(&base_xfs)?;
+            fx.write_all(&payload_xfs)?;
+            fx.sync_all()?;
+            let mut fe = File::create(&base_ext4)?;
+            fe.write_all(&payload_ext4)?;
+            fe.sync_all()?;
+        }
+        let sx = file_sha256(&base_xfs)?;
+        let se = file_sha256(&base_ext4)?;
+
+        // Flip all 3 backing DMs to silent drop_writes.
+        dm_d0.reload(&dm_flakey_drop_writes_table(l_d0.path(), s_d0))?;
+        dm_d1.reload(&dm_flakey_drop_writes_table(l_d1.path(), s_d1))?;
+        dm_p0.reload(&dm_flakey_drop_writes_table(l_p0.path(), s_p0))?;
+
+        // Issue post-cutoff writes (reported OK while silently discarded).
+        if let Ok(mut fx) = File::create(mp_xfs.path().join("dropped_xfs.bin")) {
+            let _ = fx.write_all(&vec![0xDEu8; 256 * 1024]);
+            let _ = fx.sync_all();
+        }
+        if let Ok(mut fe) = File::create(mp_ext4.path().join("dropped_ext4.bin")) {
+            let _ = fe.write_all(&vec![0xADu8; 256 * 1024]);
+            let _ = fe.sync_all();
+        }
+
+        let ids: Vec<i32> = daemon
+            .vdev_paths
+            .iter()
+            .filter_map(dev_id_from_path)
+            .collect();
+        std::mem::forget(m_xfs);
+        std::mem::forget(m_ext4);
+        daemon.kill9();
+        force_unmount(mp_xfs.path());
+        force_unmount(mp_ext4.path());
+        (sx, se, ids)
+    };
+    wait_devices_gone(&dev_ids, Duration::from_secs(15));
+
+    // Heal all 3 DMs back to linear before restart.
+    dm_d0.reload(&lin_d0)?;
+    dm_d1.reload(&lin_d1)?;
+    dm_p0.reload(&lin_p0)?;
+
+    let daemon = spawn_daemon()?;
+    let sock = daemon.socket_path.clone().unwrap();
+    wait_for_ping(&sock, Duration::from_secs(30))?;
+    let v0 = PathBuf::from(&daemon.vdev_paths[0]);
+    let v1 = PathBuf::from(&daemon.vdev_paths[1]);
+
+    // Mount & cleanly unmount once to replay XFS/ext4 journals before fsck -n.
+    {
+        let mx = mount(&v0, mp_xfs.path())?;
+        let me = mount(&v1, mp_ext4.path())?;
+        mx.unmount()?;
+        me.unmount()?;
+    }
+
+    xfs_repair_check(&v0)?;
+    e2fsck_check(&v1)?;
+
+    // Verify pre-drop fsynced files intact (RO).
+    {
+        let mx = mount_ro_norecovery(&v0, mp_xfs.path())?;
+        let me = ferraid_test::harness::run_cmd_stdout(
+            std::process::Command::new("mount")
+                .args(["-o", "ro"])
+                .arg(&v1)
+                .arg(mp_ext4.path()),
+        );
+        ensure!(me.is_ok(), "mount ext4 ro failed: {me:?}");
+        assert_eq!(file_sha256(&mp_xfs.path().join("base_xfs.bin"))?, sha_xfs);
+        assert_eq!(
+            file_sha256(&mp_ext4.path().join("base_ext4.bin"))?,
+            sha_ext4
+        );
+        force_unmount(mp_ext4.path());
+        mx.unmount()?;
+    }
+
+    // Read-only verify must report 0 mismatched granules.
+    match ferraid_control::control::ipc::request(&sock, &RpcRequest::Scrub { verify_only: true })? {
+        RpcResponse::Accepted { .. } => {}
+        other => bail!("unexpected verify reply: {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let st = ferraid_test::harness::rpc_status(&sock)?;
+        if st.status.op(ferraid_core::array::OpKind::Verify).is_none()
+            && let Some(job) = st.status.last_job(ferraid_core::array::OpKind::Verify)
+        {
+            if let JobOutcome::Verify { report } = &job.outcome {
+                assert_eq!(report.mismatched_granules, 0, "verify found mismatches");
+            }
+            break;
+        }
+        ensure!(Instant::now() < deadline, "verify timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    daemon.stop()?;
+    Ok(())
+}

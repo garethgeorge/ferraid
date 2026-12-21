@@ -7,7 +7,6 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,7 +356,7 @@ impl PoolLockGuard {
 }
 
 fn try_flock_ex_nb(file: &File) -> io::Result<()> {
-    ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
+    ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file)
 }
 
 // ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------

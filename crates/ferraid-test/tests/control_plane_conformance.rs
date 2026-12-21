@@ -1561,6 +1561,309 @@ fn conformance_systemd_unit() -> Result<()> {
     Ok(())
 }
 
+/// Systemd `WatchdogSec=5s` kill/restart when the worker is `SIGSTOP`ped
+/// (wedged coordinator stops answering `CoordHandle::heartbeat`), preserving
+/// an active XFS mount via `UBLK_F_USER_RECOVERY`.
+#[test]
+#[ignore]
+fn conformance_systemd_watchdog_wedged_restart() -> Result<()> {
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "conformance_systemd_watchdog_wedged_restart requires systemd as PID 1"
+    );
+
+    let fx = Doc2PoolFixture::create("wdtest", 2, 1, 400 << 20)?;
+    let guid = fx.find_pool_guid()?;
+
+    let template_name = "ferraid-wd-conformance@.service";
+    let unit_file = PathBuf::from("/run/systemd/system").join(template_name);
+    let unit_body = format!(
+        "[Unit]\n\
+         Description=Ferraid watchdog conformance pool %i\n\
+         StartLimitIntervalSec=60\n\
+         StartLimitBurst=5\n\
+         \n\
+         [Service]\n\
+         Type=notify\n\
+         NotifyAccess=main\n\
+         Environment=FERRAID_RUN_DIR={run_dir}\n\
+         Environment=FERRAID_VAR_DIR={var_dir}\n\
+         ExecStart={bin} serve %i --run-dir {run_dir}\n\
+         Restart=on-failure\n\
+         RestartSec=1s\n\
+         WatchdogSec=5s\n\
+         TimeoutStartSec=120s\n\
+         TimeoutStopSec=3s\n\
+         KillMode=process\n",
+        run_dir = fx.run_dir.display(),
+        var_dir = fx.var_dir.display(),
+        bin = fx.ferraid_bin.display(),
+    );
+    fs::write(&unit_file, unit_body)?;
+    let unit_instance = format!("ferraid-wd-conformance@{guid}.service");
+    let _guard = SystemdUnitGuard {
+        unit_instance: unit_instance.clone(),
+        unit_file,
+    };
+
+    run_cmd_ok(Command::new("systemctl").arg("daemon-reload"))?;
+    run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
+
+    let main_pid_1: u32 = run_cmd_ok(Command::new("systemctl").args([
+        "show",
+        "-p",
+        "MainPID",
+        "--value",
+        &unit_instance,
+    ]))?
+    .parse()
+    .context("parse MainPID #1")?;
+    let st1 = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    let dev_ids: Vec<i32> = st1.vdevs.iter().map(|v| v.dev_id).collect();
+
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    ferraid_test::fs::mkfs(&symlink_d0, ferraid_test::fs::FsType::Xfs)?;
+    let mp = tempfile::tempdir()?;
+    let mnt = ferraid_test::fs::mount(&symlink_d0, mp.path())?;
+    let marker_path = mp.path().join("watchdog.bin");
+    let marker_bytes = vec![0x7Au8; 64 * 1024];
+    {
+        let mut f = fs::File::create(&marker_path)?;
+        f.write_all(&marker_bytes)?;
+        f.sync_all()?;
+    }
+
+    // Freeze the worker completely; TimeoutStopSec=3s guarantees SIGKILL follows
+    // WatchdogSec=5s SIGABRT instead of stalling for 60s.
+    unsafe {
+        libc::kill(main_pid_1 as libc::pid_t, libc::SIGSTOP);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let main_pid_2 = loop {
+        let active = run_cmd_ok(Command::new("systemctl").args([
+            "show",
+            "-p",
+            "ActiveState",
+            "--value",
+            &unit_instance,
+        ]))?;
+        let pid: u32 = run_cmd_ok(Command::new("systemctl").args([
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            &unit_instance,
+        ]))?
+        .parse()
+        .unwrap_or(0);
+        let restarts: u32 = run_cmd_ok(Command::new("systemctl").args([
+            "show",
+            "-p",
+            "NRestarts",
+            "--value",
+            &unit_instance,
+        ]))?
+        .parse()
+        .unwrap_or(0);
+        if active == "active" && pid > 0 && pid != main_pid_1 && restarts >= 1 {
+            break pid;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "systemd watchdog did not restart {unit_instance} (state={active}, pid={pid}, restarts={restarts})"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+
+    let st2 = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    ensure!(st2.pid == main_pid_2 && st2.boot_id != st1.boot_id);
+    assert_eq!(fs::read(&marker_path)?, marker_bytes);
+    mnt.unmount()?;
+    run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
+    ferraid_test::harness::wait_devices_gone(&dev_ids, Duration::from_secs(15));
+    Ok(())
+}
+
+/// Stopping a `ferraid serve` systemd unit mid-recovery (`systemctl start --no-block`
+/// followed by `systemctl stop` while `ArrayState::Recovering`) exits cleanly
+/// with zero leaked `/dev/ublkb*` and lets the next start complete recovery.
+#[test]
+#[ignore]
+fn conformance_stop_during_boot_recovery() -> Result<()> {
+    use ferraid_datapath::disk::pool_lock::{admin_sock_path, meta_json_path};
+    use ferraid_proto::status::ArrayState;
+    use ferraid_test::harness::{
+        DmDevice, blockdev_getsz, dm_target_available, read_dev, unique_name, wait_devices_gone,
+        write_marker,
+    };
+
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "conformance_stop_during_boot_recovery requires systemd as PID 1"
+    );
+    ensure!(
+        dm_target_available("delay"),
+        "dm-delay target unavailable in this kernel"
+    );
+
+    let binary = find_ferraid_binary()?;
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-stopboot-")
+        .tempdir_in(ferraid_test::scratch_base())?;
+    let run_dir_guard = create_short_run_dir()?;
+    let run_dir = run_dir_guard.path().to_path_buf();
+    let var_dir = scratch.path().join("var");
+    let host_dir = var_dir.join("pools");
+    fs::create_dir_all(&host_dir)?;
+
+    let d0_img = scratch.path().join("d0.img");
+    let p0_img = scratch.path().join("p0.img");
+    create_sized_file(&d0_img, 64 << 20)?;
+    create_sized_file(&p0_img, 64 << 20)?;
+    let l_d0 = LoopDev::attach_raw(&d0_img)?;
+    let l_p0 = LoopDev::attach_raw(&p0_img)?;
+    let p0_sectors = blockdev_getsz(l_p0.path())?;
+    let dm_p0 = DmDevice::linear(&unique_name("stopboot_p0"), l_p0.path(), p0_sectors)?;
+    let lin_p0 = format!("0 {p0_sectors} linear {} 0", l_p0.path().display());
+    let delay_p0 = format!(
+        "0 {p0_sectors} delay {} 0 0 {} 0 15",
+        l_p0.path().display(),
+        l_p0.path().display()
+    );
+
+    let mut create_cmd = Command::new(&binary);
+    create_cmd
+        .env("FERRAID_RUN_DIR", &run_dir)
+        .env("FERRAID_VAR_DIR", &var_dir)
+        .args([
+            "pool",
+            "create",
+            "stopboot",
+            "--yes",
+            "--granule-size",
+            "4096",
+            "--region-size",
+            "65536",
+            "--data",
+            l_d0.path().to_str().unwrap(),
+            "--parity",
+            dm_p0.path().to_str().unwrap(),
+            "--host-config-dir",
+            host_dir.to_str().unwrap(),
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+        ]);
+    run_cmd_ok(&mut create_cmd)?;
+
+    let guid_hex = fs::read_dir(&host_dir)?
+        .flatten()
+        .find_map(|e| e.file_name().into_string().ok())
+        .context("find stopboot pool guid")?;
+    let guid = ferraid_core::meta::Guid::parse(&guid_hex).context("parse guid")?;
+
+    let unit_file = PathBuf::from("/run/systemd/system/ferraid-stopboot-conformance@.service");
+    let unit_body = format!(
+        "[Unit]\n\
+         Description=Ferraid stop-during-boot conformance %i\n\
+         [Service]\n\
+         Type=notify\n\
+         NotifyAccess=main\n\
+         Environment=FERRAID_RUN_DIR={run_dir}\n\
+         Environment=FERRAID_VAR_DIR={var_dir}\n\
+         ExecStart={bin} serve %i --run-dir {run_dir} --device {d0} --device {p0}\n\
+         TimeoutStartSec=120s\n\
+         TimeoutStopSec=30s\n\
+         KillMode=process\n",
+        run_dir = run_dir.display(),
+        var_dir = var_dir.display(),
+        bin = binary.display(),
+        d0 = l_d0.path().display(),
+        p0 = dm_p0.path().display(),
+    );
+    fs::write(&unit_file, unit_body)?;
+    let unit_instance = format!("ferraid-stopboot-conformance@{guid_hex}.service");
+    let _guard = SystemdUnitGuard {
+        unit_instance: unit_instance.clone(),
+        unit_file,
+    };
+    run_cmd_ok(Command::new("systemctl").arg("daemon-reload"))?;
+
+    // First boot: dirty multiple regions, SIGKILL worker so recovery is required.
+    run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
+    let pid1: u32 = run_cmd_ok(Command::new("systemctl").args([
+        "show",
+        "-p",
+        "MainPID",
+        "--value",
+        &unit_instance,
+    ]))?
+    .parse()?;
+    let vdev0 = PathBuf::from("/dev/disk/by-ferraid/stopboot/data-0");
+    let mark = vec![0x33u8; 4096];
+    for r in 0..8u64 {
+        write_marker(&vdev0, r * 65536, &mark)?;
+    }
+    let st_pre = match uds_rpc_sync(&admin_sock_path(&run_dir, guid), RpcRequest::Status)?.resp {
+        RpcResponse::Status(s) => s,
+        other => bail!("unexpected Status: {other:?}"),
+    };
+    let dev_ids: Vec<i32> = st_pre.vdevs.iter().map(|v| v.dev_id).collect();
+    unsafe {
+        libc::kill(pid1 as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = Command::new("systemctl")
+        .args(["stop", &unit_instance])
+        .status();
+    cleanup_quiesced_in_run_dir(&run_dir);
+    wait_devices_gone(&dev_ids, Duration::from_secs(15));
+
+    // Pace parity writes during recovery so `ArrayState::Recovering` is observable.
+    dm_p0.reload(&delay_p0)?;
+    run_cmd_ok(Command::new("systemctl").args(["start", "--no-block", &unit_instance]))?;
+
+    let admin_sock = admin_sock_path(&run_dir, guid);
+    let rec_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(reply) = uds_rpc_sync(&admin_sock, RpcRequest::Status)
+            && let RpcResponse::Status(s) = reply.resp
+            && (s.status.state == ArrayState::Recovering || s.status.op(OpKind::Recovery).is_some())
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < rec_deadline,
+            "did not observe ArrayState::Recovering"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Stop cleanly mid-recovery; verify clean exit + unlinked sockets/meta + no leaked ublkb.
+    run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
+    ensure!(
+        !admin_sock.exists(),
+        "admin.sock leaked after stop-during-boot"
+    );
+    ensure!(
+        !meta_json_path(&run_dir, guid).exists(),
+        "meta.json leaked after stop-during-boot"
+    );
+    wait_devices_gone(&dev_ids, Duration::from_secs(10));
+
+    // Heal DM and verify full restart finishes recovery and preserves markers.
+    dm_p0.reload(&lin_p0)?;
+    run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
+    let st_post = match uds_rpc_sync(&admin_sock, RpcRequest::Status)?.resp {
+        RpcResponse::Status(s) => s,
+        other => bail!("unexpected post-recovery Status: {other:?}"),
+    };
+    ensure!(st_post.status.last_job(OpKind::Recovery).is_some());
+    assert_eq!(read_dev(&vdev0, 0, 4096)?, mark);
+    ferraid_test::harness::scrub_assert_zero(&admin_sock, "stop-during-boot recovery")?;
+    run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
+    Ok(())
+}
+
 fn wait_loop_part(loop_path: &Path, part_num: u32) -> Result<PathBuf> {
     wait_part_node(loop_path, part_num, false)
 }

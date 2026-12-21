@@ -42,6 +42,11 @@ vm_cmd=$'set -euo pipefail\n'
 vm_cmd+=$'mkdir -p /run/ferraid-bin\n'
 vm_cmd+="$(printf 'cp -f %q /run/ferraid-bin/ferraid && chmod 0755 /run/ferraid-bin/ferraid' "$REPO_DIR/target/debug/ferraid")"$'\n'
 vm_cmd+=$'export FERRAID_BIN=/run/ferraid-bin/ferraid\n'
+for var in FERRAID_SOAK_SECS FERRAID_SOAK_OPS FERRAID_SOAK_SEED FERRAID_SOAK_OPS_FILTER; do
+  if [ -n "${!var:-}" ]; then
+    vm_cmd+="$(printf 'export %s=%q' "$var" "${!var}")"$'\n'
+  fi
+done
 vm_cmd+=$'rc=0\n'
 for exe in "${exes[@]}"; do
   vm_cmd+="$(printf '%q ' "$exe" --ignored --test-threads=1 "$@") || rc=1"$'\n'

@@ -721,9 +721,19 @@ const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
 fn array_kill9_mid_parity_rebuild_recovers() {
     env_logger::try_init().ok();
 
-    let rig = ArrayRig::create_mb(&[64, 1024], 1).expect("create rig");
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
+    let l_sp1 = harness::LoopDev::attach_raw(&spare1).expect("attach delayed spare loop");
+    let sp1_sectors = harness::blockdev_getsz(l_sp1.path()).expect("getsz spare1");
+    let dm_sp1 = harness::DmDevice::delay(
+        &harness::unique_name("rb_par_delay"),
+        l_sp1.path(),
+        sp1_sectors,
+        0,
+        5,
+    )
+    .expect("create dm-delay spare1");
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
@@ -763,7 +773,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
             sock,
             PlanAction::DiskReplace {
                 disk: "parity-0".into(),
-                new_dev: spare1.to_string_lossy().into_owned(),
+                new_dev: dm_sp1.path().to_string_lossy().into_owned(),
             },
         )
         .expect("replace p0 accepted");
@@ -836,9 +846,11 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     // All members healthy now; a scrub must complete (freshly-rebuilt parity
     // is consistent with the data).
     let scrub = handle.scrub().expect("scrub after re-replace");
-    assert!(
-        scrub.scrub_report().unwrap().progress.total > 0,
-        "scrub covered no granules"
+    let rep = scrub.scrub_report().unwrap();
+    assert!(rep.progress.total > 0, "scrub covered no granules");
+    assert_eq!(
+        rep.repaired_parity, 0,
+        "re-replaced parity must scrub clean"
     );
 
     // The durable marker on d0 survived the crash, recovery, and re-replace.
@@ -899,9 +911,19 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 fn array_kill9_mid_data_rebuild_traps_restart() {
     env_logger::try_init().ok();
 
-    let rig = ArrayRig::create_mb(&[64, 1024], 1).expect("create rig");
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare = rig.make_spare(1).expect("data spare for d1");
+    let l_sp = harness::LoopDev::attach_raw(&spare).expect("attach delayed data spare loop");
+    let sp_sectors = harness::blockdev_getsz(l_sp.path()).expect("getsz data spare");
+    let dm_sp = harness::DmDevice::delay(
+        &harness::unique_name("rb_data_delay"),
+        l_sp.path(),
+        sp_sectors,
+        0,
+        5,
+    )
+    .expect("create dm-delay data spare");
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
     let devices = rig.device_paths();
@@ -932,7 +954,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
             sock,
             PlanAction::DiskReplace {
                 disk: "data-1".into(),
-                new_dev: spare.to_string_lossy().into_owned(),
+                new_dev: dm_sp.path().to_string_lossy().into_owned(),
             },
         )
         .expect("replace d1 accepted");
@@ -989,6 +1011,183 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         msg.contains("is marked failed") && msg.contains("--allow-degraded"),
         "the trap must name the failed-data-disk refusal, got: {msg}"
     );
+}
+
+/// Deterministic mid-rebuild `Pause` -> `Resume` -> `Cancel` -> fresh rebuild
+/// using a 64 MiB array and a `dm-delay`-paced spare.
+#[test]
+#[ignore]
+fn array_mid_rebuild_pause_resume_and_cancel() {
+    use ferraid_proto::rpc::JobAction;
+    use ferraid_proto::status::JobTerminalState;
+
+    env_logger::try_init().ok();
+    let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
+    let binary = ferraid_binary().expect("locate/build ferraid binary");
+    let spare1 = spare_like(&rig.parity_paths[0], "prc_sp1.img").expect("spare1");
+    let spare2 = spare_like(&rig.parity_paths[0], "prc_sp2.img").expect("spare2");
+
+    let l_sp = harness::LoopDev::attach_raw(&spare1).expect("attach spare1 loop");
+    let sectors = harness::blockdev_getsz(l_sp.path()).expect("getsz spare1");
+    let dm_sp = harness::DmDevice::delay(
+        &harness::unique_name("rb_prc_delay"),
+        l_sp.path(),
+        sectors,
+        0,
+        6,
+    )
+    .expect("create dm-delay spare1");
+
+    let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
+    let devices = rig.device_paths();
+    let host_config_dir = var_dir.join("pools");
+    let daemon = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(rig.control_socket().to_path_buf()),
+        require_online: false,
+        require_socket: false,
+        timeout: Duration::from_secs(60),
+        ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+    })
+    .expect("spawn daemon");
+    let sock = rig.control_socket();
+    wait_for_ping(sock, Duration::from_secs(30)).expect("ping");
+
+    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+
+    admin_plan_exec(
+        sock,
+        PlanAction::DiskFail {
+            disk: "parity-0".into(),
+        },
+    )
+    .expect("fail parity-0");
+    admin_plan_exec(
+        sock,
+        PlanAction::DiskReplace {
+            disk: "parity-0".into(),
+            new_dev: dm_sp.path().to_string_lossy().into_owned(),
+        },
+    )
+    .expect("replace parity-0 onto delayed spare");
+
+    wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("rebuild in flight");
+
+    // 1. Pause -> verify paused=true, cursor freezes, rebuild.state clean_pause=true.
+    match ipc::request(
+        sock,
+        &RpcRequest::JobControl {
+            op: OpKind::Rebuild,
+            action: JobAction::Pause,
+        },
+    )
+    .expect("pause rpc")
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        other => panic!("unexpected pause reply: {other:?}"),
+    }
+    let pause_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = rpc_status(sock).expect("status while pausing");
+        if let Some(op) = st.status.op(OpKind::Rebuild)
+            && op.paused
+        {
+            break;
+        }
+        assert!(Instant::now() < pause_deadline, "rebuild did not pause");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Allow any single in-flight batch active when Pause landed to settle before
+    // asserting the paused cursor stays frozen.
+    std::thread::sleep(Duration::from_millis(200));
+    let paused_cursor = rpc_status(sock)
+        .expect("status paused baseline")
+        .status
+        .op(OpKind::Rebuild)
+        .map(|op| op.progress().cursor)
+        .expect("rebuild still active while paused");
+    std::thread::sleep(Duration::from_millis(300));
+    let st_frozen = rpc_status(sock).expect("status frozen");
+    if let Some(op) = st_frozen.status.op(OpKind::Rebuild) {
+        assert_eq!(op.progress().cursor, paused_cursor, "paused cursor moved");
+    }
+    let rs = read_rebuild_state(&rstate_path)
+        .expect("read rebuild.state")
+        .expect("rebuild.state exists while paused");
+    assert!(
+        rs.clean_pause,
+        "paused rebuild.state must set clean_pause=true"
+    );
+
+    // 2. Resume -> verify cursor advances.
+    match ipc::request(
+        sock,
+        &RpcRequest::JobControl {
+            op: OpKind::Rebuild,
+            action: JobAction::Resume,
+        },
+    )
+    .expect("resume rpc")
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        other => panic!("unexpected resume reply: {other:?}"),
+    }
+    let adv_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = rpc_status(sock).expect("status after resume");
+        match st.status.op(OpKind::Rebuild) {
+            Some(op) if !op.paused && op.progress().cursor > paused_cursor => break,
+            None => break,
+            _ => {}
+        }
+        assert!(
+            Instant::now() < adv_deadline,
+            "resumed rebuild did not advance"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 3. Cancel -> JobTerminalState::Cancelled, rebuild.state removed, member Failed.
+    match ipc::request(
+        sock,
+        &RpcRequest::JobControl {
+            op: OpKind::Rebuild,
+            action: JobAction::Cancel,
+        },
+    )
+    .expect("cancel rpc")
+    {
+        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
+        other => panic!("unexpected cancel reply: {other:?}"),
+    }
+    let cancelled =
+        harness::wait_rpc_rebuild_done(sock, Duration::from_secs(30)).expect("cancelled job");
+    assert_eq!(cancelled.terminal, JobTerminalState::Cancelled);
+    assert!(!rstate_path.exists(), "cancel must unlink rebuild.state");
+    let st_after_cancel = rpc_status(sock).expect("status after cancel");
+    let p0_health = st_after_cancel
+        .status
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .map(|m| m.health);
+    assert_eq!(p0_health, Some(DiskHealth::Failed));
+
+    // 4. Complete replacement rebuild onto fresh un-delayed spare2 + scrub clean.
+    admin_plan_exec(
+        sock,
+        PlanAction::DiskReplace {
+            disk: "parity-0".into(),
+            new_dev: spare2.to_string_lossy().into_owned(),
+        },
+    )
+    .expect("replace onto spare2");
+    let done =
+        harness::wait_rpc_rebuild_done(sock, Duration::from_secs(120)).expect("spare2 rebuild");
+    assert_eq!(done.terminal, JobTerminalState::Succeeded);
+    harness::scrub_assert_zero(sock, "after spare2 rebuild").expect("scrub after spare2 rebuild");
+    daemon.stop().expect("clean stop");
 }
 
 // ===========================================================================

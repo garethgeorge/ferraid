@@ -461,6 +461,28 @@ pub fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration)
     }
 }
 
+/// Poll daemon RPC status until no `Rebuild` op is active and
+/// `last_job(OpKind::Rebuild)` is populated, returning that [`CompletedJob`].
+pub fn wait_rpc_rebuild_done(
+    sock: &Path,
+    timeout: Duration,
+) -> Result<ferraid_proto::status::CompletedJob> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let st = rpc_status(sock).context("status during RPC rebuild")?;
+        if st.status.op(OpKind::Rebuild).is_none()
+            && let Some(last) = st.status.last_job(OpKind::Rebuild)
+        {
+            return Ok(last.clone());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "RPC rebuild did not finish within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// RAII loopback block device (`losetup --find --show [--partscan]`), detached
 /// with retries on drop so panics never leak loop nodes.
 pub struct LoopDev {
@@ -469,10 +491,21 @@ pub struct LoopDev {
 
 impl LoopDev {
     pub fn attach(backing: &Path, partscan: bool) -> Result<Self> {
+        Self::attach_with_sector_size(backing, partscan, None)
+    }
+
+    pub fn attach_with_sector_size(
+        backing: &Path,
+        partscan: bool,
+        sector_size: Option<u32>,
+    ) -> Result<Self> {
         let mut cmd = Command::new("losetup");
         cmd.arg("--find").arg("--show");
         if partscan {
             cmd.arg("--partscan");
+        }
+        if let Some(bs) = sector_size {
+            cmd.arg("--sector-size").arg(bs.to_string());
         }
         cmd.arg(backing);
         let out = cmd
@@ -501,6 +534,10 @@ impl LoopDev {
 
     pub fn attach_raw(backing: &Path) -> Result<Self> {
         Self::attach(backing, false)
+    }
+
+    pub fn attach_4k(backing: &Path, partscan: bool) -> Result<Self> {
+        Self::attach_with_sector_size(backing, partscan, Some(4096))
     }
 
     pub fn path(&self) -> &Path {
@@ -563,6 +600,15 @@ pub fn blockdev_getsz(dev: &Path) -> Result<u64> {
         .with_context(|| format!("parse sector count {s:?}"))
 }
 
+/// Device-mapper `dm-flakey` table string that immediately drops all writes
+/// while reporting success (simulating sudden power-loss cutoff).
+pub fn dm_flakey_drop_writes_table(backing: &Path, sectors: u64) -> String {
+    format!(
+        "0 {sectors} flakey {} 0 0 1 1 drop_writes",
+        backing.display()
+    )
+}
+
 /// RAII device-mapper device: `dmsetup create` on construct, `dmsetup remove
 /// --retry` on drop (retried, since udev may hold it momentarily).
 pub struct DmDevice {
@@ -601,6 +647,31 @@ impl DmDevice {
 
     pub fn path(&self) -> PathBuf {
         PathBuf::from(format!("/dev/mapper/{}", self.name))
+    }
+
+    pub fn linear(name: &str, backing: &Path, sectors: u64) -> Result<Self> {
+        Self::create(name, &format!("0 {sectors} linear {} 0", backing.display()))
+    }
+
+    pub fn delay(
+        name: &str,
+        backing: &Path,
+        sectors: u64,
+        read_ms: u32,
+        write_ms: u32,
+    ) -> Result<Self> {
+        ensure!(
+            dm_target_available("delay"),
+            "dm-delay target is not available in this kernel"
+        );
+        Self::create(
+            name,
+            &format!(
+                "0 {sectors} delay {} 0 {read_ms} {} 0 {write_ms}",
+                backing.display(),
+                backing.display()
+            ),
+        )
     }
 
     /// Replace the device's table (suspend -> reload -> resume). Works both

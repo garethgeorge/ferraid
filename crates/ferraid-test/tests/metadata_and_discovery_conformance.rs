@@ -106,8 +106,7 @@ fn sfdisk_json(target: &Path) -> Result<serde_json::Value> {
 }
 
 fn xfs_repair_check(dev: &Path) -> Result<()> {
-    let _ = run_cmd_stdout(Command::new("xfs_repair").arg("-n").arg(dev))?;
-    Ok(())
+    test_fs::xfs_repair_check(dev)
 }
 
 fn sha256_path(path: &Path) -> Result<[u8; 32]> {
@@ -1023,12 +1022,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         mnt.unmount().expect("unmount direct RO ejected");
     }
 
-    let devices = vec![
-        d_p1_dev.clone(),
-        d_p2_dev.clone(),
-        p_p1_dev.clone(),
-        p_p2_dev.clone(),
-    ];
+    let devices = vec![loop_d.path().to_path_buf(), loop_p.path().to_path_buf()];
 
     // 3. Phase A: Read-only ublk boot -> verify initial XFS -> raw P1 SHA-256 unchanged!
     {
@@ -1361,10 +1355,13 @@ fn doc1_foreign_import_roundtrip() {
     let loop_d1 = LoopDev::attach_partscan(&d1_img).unwrap();
     let loop_p0 = LoopDev::attach_partscan(&p0_img).unwrap();
     let d0_p1 = loop_d0.wait_part(1).unwrap();
+    let _ = d0_p1;
     let d0_p2 = loop_d0.wait_part(2).unwrap();
     let d1_p1 = loop_d1.wait_part(1).unwrap();
+    let _ = d1_p1;
     let d1_p2 = loop_d1.wait_part(2).unwrap();
     let p0_p1 = loop_p0.wait_part(1).unwrap();
+    let _ = p0_p1;
     let p0_p2 = loop_p0.wait_part(2).unwrap();
 
     let p0_p1_part = p0_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
@@ -1408,12 +1405,9 @@ fn doc1_foreign_import_roundtrip() {
     .unwrap();
 
     let devices = vec![
-        d0_p1.clone(),
-        d0_p2.clone(),
-        d1_p1.clone(),
-        d1_p2.clone(),
-        p0_p1.clone(),
-        p0_p2.clone(),
+        loop_d0.path().to_path_buf(),
+        loop_d1.path().to_path_buf(),
+        loop_p0.path().to_path_buf(),
     ];
     let m0 = marker(0x41);
     let m1 = marker(0x42);
@@ -1619,8 +1613,10 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
     let loop_d0 = LoopDev::attach_partscan(&d0_img).unwrap();
     let loop_p0 = LoopDev::attach_partscan(&p0_img).unwrap();
     let d0_p1 = loop_d0.wait_part(1).unwrap();
+    let _ = d0_p1;
     let d0_p2 = loop_d0.wait_part(2).unwrap();
     let p0_p1 = loop_p0.wait_part(1).unwrap();
+    let _ = p0_p1;
     let p0_p2 = loop_p0.wait_part(2).unwrap();
 
     let p0_p1_part = p0_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
@@ -1649,8 +1645,8 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
     )
     .unwrap();
 
-    let all_devs = vec![d0_p1.clone(), d0_p2.clone(), p0_p1.clone(), p0_p2.clone()];
-    let degraded_devs = vec![d0_p1.clone(), d0_p2.clone()];
+    let all_devs = vec![loop_d0.path().to_path_buf(), loop_p0.path().to_path_buf()];
+    let degraded_devs = vec![loop_d0.path().to_path_buf()];
     let cfg_path = pools_dir
         .join(array_guid.to_hex())
         .join(CONFIG_IMG_FILENAME);
@@ -2092,4 +2088,204 @@ fn doc1_external_secondary_mirror_recovery() {
         );
         handle.stop().expect("clean stop #4");
     }
+}
+
+/// Clean 2-mode disk contract: kernel partition leaves on shared multi-partition
+/// disks must be payload-only (`--config-placement host` + external host
+/// `intent_*.img`); `--config-placement all` on a partition leaf is rejected.
+/// Covers auto-discovery (`/dev/disk/by-partuuid/`), live markers, replace onto
+/// a fresh partition-leaf spare, rebuild to 100%, scrub clean, and offline
+/// `disk wipe` on a partition leaf.
+#[test]
+#[ignore]
+fn partition_leaf_host_config_full_lifecycle() {
+    use ferraid_proto::rpc::PlanAction;
+    use ferraid_test::harness::{
+        admin_plan_exec, cli_with_var_dir, ferraid_binary, os, scrub_assert_zero,
+        wait_rpc_rebuild_done,
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let var_dir = scratch.path().join("var");
+    let host_dir = var_dir.join("pools");
+    let run_dir = ferraid_test::harness::create_short_run_dir().unwrap();
+    fs::create_dir_all(&host_dir).unwrap();
+
+    // Helper: create a shared disk with dummy P1 (4 MiB) + payload P2 leaf (64 MiB).
+    let make_shared_disk =
+        |name: &str, pay_type: [u8; 16]| -> Result<(LoopDev, PathBuf, PathBuf)> {
+            let img = scratch.path().join(name);
+            create_sized_file(&img, 76 << 20)?;
+            let lbs = 512u64;
+            let parts = [
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: generate_gpt_uuid()?,
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (5 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "dummy-p1".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: pay_type,
+                    part_uuid: generate_gpt_uuid()?,
+                    first_lba: (8 << 20) / lbs,
+                    last_lba: (72 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "payload-p2".into(),
+                },
+            ];
+            {
+                let f = OpenOptions::new().read(true).write(true).open(&img)?;
+                write_gpt_layout(&f, 76 << 20, lbs, generate_gpt_uuid()?, &parts)?;
+                f.sync_all()?;
+            }
+            let ld = LoopDev::attach_partscan(&img)?;
+            let p1 = ld.wait_part(1)?;
+            let p2 = ld.wait_part(2)?;
+            Ok((ld, p1, p2))
+        };
+
+    let (_ld0, _d0_p1, d0_p2) =
+        make_shared_disk("shared_d0.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
+    let (_ld1, _d1_p1, d1_p2) =
+        make_shared_disk("shared_d1.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
+    let (_lp0, _p0_p1, p0_p2) =
+        make_shared_disk("shared_p0.img", FERRAID_PARITY_TYPE_GUID_BYTES).unwrap();
+    let (_lsp, _sp_p1, sp_p2) =
+        make_shared_disk("shared_sp.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
+
+    let binary = ferraid_binary().unwrap();
+
+    // 1. Wave B invariant: `--config-placement all` on a partition leaf MUST fail.
+    let bad = Command::new(&binary)
+        .env("FERRAID_VAR_DIR", &var_dir)
+        .args([
+            "pool",
+            "create",
+            "badpart",
+            "--yes",
+            "--config-placement",
+            "all",
+            "--data",
+            d0_p2.to_str().unwrap(),
+            "--parity",
+            p0_p2.to_str().unwrap(),
+            "--host-config-dir",
+            host_dir.to_str().unwrap(),
+            "--run-dir",
+            run_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "expected --config-placement all on partition leaf to be rejected"
+    );
+
+    // 2. Format cleanly with `--config-placement host` on payload P2 leaves only.
+    cli_with_var_dir(
+        &binary,
+        &var_dir,
+        &[
+            os("pool"),
+            os("create"),
+            os("partpool"),
+            os("--yes"),
+            os("--config-placement"),
+            os("host"),
+            os("--data"),
+            d0_p2.as_os_str(),
+            os("--data"),
+            d1_p2.as_os_str(),
+            os("--parity"),
+            p0_p2.as_os_str(),
+            os("--run-dir"),
+            run_dir.path().as_os_str(),
+        ],
+    )
+    .unwrap();
+
+    // 3. Boot via auto-discovery (empty devices -> /dev/disk/by-partuuid/<uuid>).
+    let _ = Command::new("udevadm")
+        .args(["settle", "--timeout=5"])
+        .status();
+    let daemon = ferraid_test::harness::DaemonChild::spawn(ferraid_test::harness::DaemonOpts {
+        var_dir: Some(&var_dir),
+        ..ferraid_test::harness::DaemonOpts::new(
+            &binary,
+            "partpool",
+            &[],
+            run_dir.path(),
+            &host_dir,
+            2,
+        )
+    })
+    .unwrap();
+    let sock = daemon.socket_path.clone().unwrap();
+
+    let m0 = marker(0x71);
+    let m1 = marker(0x72);
+    write_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, &m0).unwrap();
+    write_marker(Path::new(&daemon.vdev_paths[1]), MARK_OFF, &m1).unwrap();
+
+    // 4. Fail data-1 and replace onto fresh partition-leaf spare (`PartitionNode` path).
+    admin_plan_exec(
+        &sock,
+        PlanAction::DiskFail {
+            disk: "data-1".into(),
+        },
+    )
+    .unwrap();
+    admin_plan_exec(
+        &sock,
+        PlanAction::DiskReplace {
+            disk: "data-1".into(),
+            new_dev: sp_p2.display().to_string(),
+        },
+    )
+    .unwrap();
+    let rb = wait_rpc_rebuild_done(&sock, std::time::Duration::from_secs(120)).unwrap();
+    assert_eq!(
+        rb.terminal,
+        ferraid_proto::status::JobTerminalState::Succeeded
+    );
+
+    assert_eq!(
+        read_dev(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN).unwrap(),
+        m0
+    );
+    assert_eq!(
+        read_dev(Path::new(&daemon.vdev_paths[1]), MARK_OFF, MARK_LEN).unwrap(),
+        m1
+    );
+    scrub_assert_zero(&sock, "partition leaf rebuild").unwrap();
+
+    daemon.stop().unwrap();
+
+    // 5. Payload-only partition leaves carry zero config/intent header, so
+    //    unforced `disk wipe` cleanly refuses per the Wave B 2-mode contract.
+    let (wipe_code, _, wipe_out) = ferraid_test::harness::cli_run(
+        &binary,
+        &[
+            os("--host-config-dir"),
+            host_dir.as_os_str(),
+            os("disk"),
+            os("wipe"),
+            os("--confirm-pool"),
+            os("partpool"),
+            os("--yes"),
+            p0_p2.as_os_str(),
+            os("--run-dir"),
+            run_dir.path().as_os_str(),
+        ],
+    )
+    .unwrap();
+    assert_ne!(wipe_code, Some(0), "wipe on headerless leaf must refuse");
+    assert!(
+        wipe_out.contains("carries no authenticated ferraid config or intent header"),
+        "unexpected wipe output:\n{wipe_out}"
+    );
 }

@@ -20,6 +20,7 @@ const DEFAULT_IO_ALIGN: u32 = 512;
 
 const UDEV_FLOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const UDEV_FLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const UDEV_SYNTH_LOCK_EX_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn flock_retry_eintr(fd: RawFd, operation: c_int) -> io::Result<()> {
     unsafe extern "C" {
@@ -41,25 +42,36 @@ fn flock_retry_eintr(fd: RawFd, operation: c_int) -> io::Result<()> {
 }
 
 /// Acquire a non-blocking exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`)
-/// on `fd`, tolerating transient shared locks (`LOCK_SH`) held by
-/// `systemd-udevd` per Linux's block-device locking protocol
-/// (`systemd.io/BLOCK_DEVICE_LOCKING`).
+/// on `file`, tolerating transient udev locks per Linux's block-device locking
+/// protocol (`systemd.io/BLOCK_DEVICE_LOCKING`):
 ///
-/// - If another `ferraid` process holds `LOCK_EX`, probing `LOCK_SH | LOCK_NB`
-///   also fails with `WouldBlock`, so this returns `WouldBlock` immediately
-///   with zero delay (preserving strict exclusivity / exit-3 semantics).
-/// - If `LOCK_SH | LOCK_NB` succeeds, only shared holder(s) (such as
-///   `systemd-udevd` after a recent `close(O_RDWR)` or `dmsetup remove`) are
-///   present: we release the probe (`LOCK_UN`), sleep 20 ms, and retry up to
-///   2 s before returning `WouldBlock`.
-pub fn flock_exclusive_nonblocking_udev_tolerant(fd: RawFd) -> io::Result<()> {
+/// - `udev-worker` shared locks (`LOCK_SH`): if `LOCK_SH | LOCK_NB` succeeds,
+///   only shared holder(s) are present; we release the probe (`LOCK_UN`), sleep
+///   20 ms, and retry up to 2 s before returning `WouldBlock`.
+/// - systemd 257+ `(udev-synth)` exclusive locks (`LOCK_EX` on `S_IFBLK` block
+///   devices only): upon `IN_CLOSE_WRITE`, `(udev-synth)` briefly holds
+///   `LOCK_EX` while synthesizing the `change` uevent, so block devices retry
+///   `LOCK_EX | LOCK_NB` for up to 1 s before returning `WouldBlock`.
+/// - Regular files (`pool.lock`, `config.img`, `.img`) return `WouldBlock`
+///   immediately (0 ms delay) when another holder holds `LOCK_EX`.
+pub fn flock_exclusive_nonblocking_udev_tolerant(file: &File) -> io::Result<()> {
+    let is_block = file
+        .metadata()
+        .map(|m| m.file_type().is_block_device())
+        .unwrap_or(false);
+    let ex_retry_timeout = is_block.then_some(UDEV_SYNTH_LOCK_EX_TIMEOUT);
+    flock_exclusive_inner(file.as_raw_fd(), ex_retry_timeout)
+}
+
+fn flock_exclusive_inner(fd: RawFd, ex_retry_timeout: Option<Duration>) -> io::Result<()> {
     // LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8 on both Linux and macOS/BSD.
     const LOCK_SH: c_int = 1;
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
     const LOCK_UN: c_int = 8;
 
-    let mut deadline: Option<Instant> = None;
+    let mut sh_deadline: Option<Instant> = None;
+    let mut ex_deadline: Option<Instant> = None;
     loop {
         match flock_retry_eintr(fd, LOCK_EX | LOCK_NB) {
             Ok(()) => return Ok(()),
@@ -68,7 +80,7 @@ pub fn flock_exclusive_nonblocking_udev_tolerant(fd: RawFd) -> io::Result<()> {
                     Ok(()) => {
                         let _ = flock_retry_eintr(fd, LOCK_UN);
                         let now = Instant::now();
-                        let dl = *deadline.get_or_insert_with(|| now + UDEV_FLOCK_TIMEOUT);
+                        let dl = *sh_deadline.get_or_insert_with(|| now + UDEV_FLOCK_TIMEOUT);
                         if now >= dl {
                             return Err(e);
                         }
@@ -77,8 +89,18 @@ pub fn flock_exclusive_nonblocking_udev_tolerant(fd: RawFd) -> io::Result<()> {
                         std::thread::sleep(sleep_for);
                     }
                     Err(sh_err) if sh_err.kind() == io::ErrorKind::WouldBlock => {
-                        // Another process holds LOCK_EX -> fail immediately (0 ms delay).
-                        return Err(e);
+                        let Some(timeout) = ex_retry_timeout else {
+                            // Regular files (or no EX retry): fail immediately (0 ms delay).
+                            return Err(e);
+                        };
+                        let now = Instant::now();
+                        let dl = *ex_deadline.get_or_insert_with(|| now + timeout);
+                        if now >= dl {
+                            return Err(e);
+                        }
+                        let sleep_for =
+                            UDEV_FLOCK_RETRY_INTERVAL.min(dl.saturating_duration_since(now));
+                        std::thread::sleep(sleep_for);
                     }
                     Err(sh_err) => return Err(sh_err),
                 }
@@ -144,7 +166,7 @@ impl FileDev {
     /// another process (e.g. a live `ferraid` daemon or offline admin command)
     /// already holds an exclusive lock on the same backing file/device.
     pub fn try_lock_exclusive(&self) -> io::Result<()> {
-        flock_exclusive_nonblocking_udev_tolerant(self.inner.as_raw_fd())
+        flock_exclusive_nonblocking_udev_tolerant(&self.inner)
     }
 
     /// Open `path` read-write and immediately acquire a non-blocking exclusive
@@ -433,7 +455,7 @@ mod tests {
             .truncate(false)
             .open(&path)
             .unwrap();
-        flock_exclusive_nonblocking_udev_tolerant(holder.as_raw_fd()).unwrap();
+        flock_exclusive_nonblocking_udev_tolerant(&holder).unwrap();
 
         let contender = OpenOptions::new()
             .read(true)
@@ -441,7 +463,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let t0 = Instant::now();
-        let err = flock_exclusive_nonblocking_udev_tolerant(contender.as_raw_fd()).unwrap_err();
+        let err = flock_exclusive_nonblocking_udev_tolerant(&contender).unwrap_err();
         let elapsed = t0.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(
@@ -482,7 +504,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let t0 = Instant::now();
-        flock_exclusive_nonblocking_udev_tolerant(contender.as_raw_fd()).unwrap();
+        flock_exclusive_nonblocking_udev_tolerant(&contender).unwrap();
         let elapsed = t0.elapsed();
         releaser.join().unwrap();
 
@@ -493,8 +515,82 @@ mod tests {
 
         // Confirm we now actually hold LOCK_EX (a third open fd must immediately see WouldBlock).
         let probe = OpenOptions::new().read(true).open(&path).unwrap();
-        let err = flock_exclusive_nonblocking_udev_tolerant(probe.as_raw_fd()).unwrap_err();
+        let err = flock_exclusive_nonblocking_udev_tolerant(&probe).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn flock_exclusive_inner_waits_for_brief_lock_ex_when_enabled() {
+        const LOCK_EX: c_int = 2;
+        const LOCK_NB: c_int = 4;
+        const LOCK_UN: c_int = 8;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock_ex_retry.bin");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        flock_retry_eintr(holder.as_raw_fd(), LOCK_EX | LOCK_NB).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            let _ = tx.send(());
+            std::thread::sleep(Duration::from_millis(80));
+            flock_retry_eintr(holder.as_raw_fd(), LOCK_UN).unwrap();
+            drop(holder);
+        });
+        rx.recv().unwrap();
+
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let t0 = Instant::now();
+        flock_exclusive_inner(contender.as_raw_fd(), Some(Duration::from_secs(1))).unwrap();
+        let elapsed = t0.elapsed();
+        releaser.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_secs(1),
+            "expected acquisition shortly after ~80 ms LOCK_EX release, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn flock_exclusive_inner_times_out_on_persistent_lock_ex() {
+        const LOCK_EX: c_int = 2;
+        const LOCK_NB: c_int = 4;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock_ex_timeout.bin");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        flock_retry_eintr(holder.as_raw_fd(), LOCK_EX | LOCK_NB).unwrap();
+
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let t0 = Instant::now();
+        let err = flock_exclusive_inner(contender.as_raw_fd(), Some(Duration::from_millis(80)))
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(500),
+            "expected WouldBlock after ~80 ms LOCK_EX timeout, waited {elapsed:?}"
+        );
     }
 
     #[test]

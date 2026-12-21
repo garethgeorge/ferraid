@@ -33,6 +33,7 @@ let
           "dm_mod"
           "dm_flakey"
           "dm_dust"
+          "dm_delay"
         ];
 
         # Keep boot quiet so test output on ttyS0 is clean

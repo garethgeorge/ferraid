@@ -10,7 +10,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -928,9 +927,7 @@ pub(crate) fn verified_kernel_partition(
 /// Acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on an already
 /// opened `File` (udev-tolerant retry).
 pub(crate) fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
-    if let Err(err) =
-        ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
-    {
+    if let Err(err) = ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file) {
         if err.kind() == io::ErrorKind::WouldBlock {
             return Err(BackingOpenError::FlockContention {
                 path: path.to_path_buf(),

@@ -181,3 +181,62 @@ pub fn bind_mount(source: &Path, target: &Path) -> Result<MountGuard> {
         "mount --bind",
     )
 }
+
+/// Verify an unmounted XFS device with `xfs_repair -n`.
+pub fn xfs_repair_check(dev: &Path) -> Result<()> {
+    let out = Command::new("xfs_repair")
+        .arg("-n")
+        .arg(dev)
+        .output()
+        .with_context(|| format!("failed to run xfs_repair -n {}", dev.display()))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "xfs_repair -n {} failed (code {:?}):\nstdout: {}\nstderr: {}",
+        dev.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    Ok(())
+}
+
+/// Verify an unmounted ext4 device with `e2fsck -fn`.
+pub fn e2fsck_check(dev: &Path) -> Result<()> {
+    let out = Command::new("e2fsck")
+        .args(["-fn"])
+        .arg(dev)
+        .output()
+        .with_context(|| format!("failed to run e2fsck -fn {}", dev.display()))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "e2fsck -fn {} failed (code {:?}):\nstdout: {}\nstderr: {}",
+        dev.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    Ok(())
+}
+
+/// Best-effort force unmount (`umount`, falling back to `umount -l` with retries)
+/// for filesystems left behind by a `SIGKILL`'d daemon.
+pub fn force_unmount(dir: &Path) {
+    for _ in 0..8 {
+        if Command::new("umount")
+            .arg(dir)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        if Command::new("umount")
+            .arg("-l")
+            .arg(dir)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

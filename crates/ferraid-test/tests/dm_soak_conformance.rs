@@ -931,6 +931,41 @@ struct Driver<'a> {
     spare_counter: u32,
     d3_counter: u32,
     op_counts: BTreeMap<&'static str, u64>,
+    baseline_ublkb_count: usize,
+    pool_guid: Option<ferraid_core::meta::Guid>,
+    pid_baselines: BTreeMap<u32, (u64, usize)>,
+}
+
+fn count_ublkb_devices() -> usize {
+    std::fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ublkb"))
+        .count()
+}
+
+fn read_proc_vm_rss_kb(pid: u32) -> Result<u64, String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("read /proc/{pid}/status: {e}"))?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| format!("malformed VmRSS line: {line}"))?
+                .parse::<u64>()
+                .map_err(|e| format!("parse VmRSS: {e}"))?;
+            return Ok(kb);
+        }
+    }
+    Err(format!("VmRSS not found in /proc/{pid}/status"))
+}
+
+fn read_proc_fd_count(pid: u32) -> Result<usize, String> {
+    Ok(std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .map_err(|e| format!("read /proc/{pid}/fd: {e}"))?
+        .count())
 }
 
 impl Driver<'_> {
@@ -988,8 +1023,96 @@ impl Driver<'_> {
             m.daemon_up = true;
         }
         self.daemon = Some(d);
+        if self.pool_guid.is_none()
+            && let Ok(st) = ferraid_test::harness::rpc_status(&self.socket)
+        {
+            self.pool_guid = Some(st.status.array_guid);
+        }
         self.tr(format!("daemon online: {online}"));
         Ok(online)
+    }
+
+    fn check_live_resources(&mut self) -> Result<(), String> {
+        let Some(ref d) = self.daemon else {
+            return Ok(());
+        };
+        let pid = d.child.id();
+        let n_data = self.data_member_count();
+        let rss_kb = read_proc_vm_rss_kb(pid)?;
+        let fd_count = read_proc_fd_count(pid)?;
+        let fd_norm = fd_count.saturating_sub(n_data * 4);
+        let (base_rss, base_fd) = *self.pid_baselines.entry(pid).or_insert((rss_kb, fd_norm));
+        if rss_kb > base_rss + 64 * 1024 {
+            return Err(format!(
+                "VmRSS leak on pid {pid}: {rss_kb} kB > baseline {base_rss} + 65536 kB"
+            ));
+        }
+        if fd_norm > base_fd + 24 {
+            return Err(format!(
+                "FD leak on pid {pid}: norm {fd_norm} (raw {fd_count}, n_data={n_data}) > baseline {base_fd} + 24"
+            ));
+        }
+        let ublkb_now = count_ublkb_devices();
+        let ublkb_expect = self.baseline_ublkb_count + n_data;
+        if ublkb_now != ublkb_expect {
+            return Err(format!(
+                "/dev/ublkb* count mismatch: got {ublkb_now}, expected {ublkb_expect}"
+            ));
+        }
+        let sym_dir = PathBuf::from(format!("/dev/disk/by-ferraid/{POOL}"));
+        for (i, vpath) in d.vdev_paths.iter().enumerate() {
+            let link = sym_dir.join(format!("data-{i}"));
+            let target = std::fs::canonicalize(&link)
+                .map_err(|e| format!("missing symlink {}: {e}", link.display()))?;
+            let expected =
+                std::fs::canonicalize(vpath).map_err(|e| format!("canonicalize {vpath}: {e}"))?;
+            if target != expected {
+                return Err(format!(
+                    "symlink {} points to {}, expected {}",
+                    link.display(),
+                    target.display(),
+                    expected.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_clean_stop_resources(&self, dev_ids: &[i32]) -> Result<(), String> {
+        use ferraid_datapath::disk::pool_lock::{
+            PoolLockGuard, admin_sock_path, meta_json_path, mon_sock_path, pool_lock_path,
+            ublk_json_path,
+        };
+        wait_devices_gone(dev_ids, Duration::from_secs(15));
+        let sym_dir = PathBuf::from(format!("/dev/disk/by-ferraid/{POOL}"));
+        if sym_dir.exists() {
+            let leftover: Vec<_> = std::fs::read_dir(&sym_dir)
+                .map_err(|e| format!("read {}: {e}", sym_dir.display()))?
+                .flatten()
+                .collect();
+            if !leftover.is_empty() {
+                return Err(format!("stale symlinks after clean stop: {leftover:?}"));
+            }
+        }
+        if let Some(guid) = self.pool_guid {
+            for p in [
+                meta_json_path(&self.run_dir, guid),
+                ublk_json_path(&self.run_dir, guid),
+                admin_sock_path(&self.run_dir, guid),
+                mon_sock_path(&self.run_dir, guid),
+            ] {
+                if p.exists() {
+                    return Err(format!(
+                        "stale runtime file after clean stop: {}",
+                        p.display()
+                    ));
+                }
+            }
+            let lock = PoolLockGuard::acquire(&pool_lock_path(&self.run_dir, guid))
+                .map_err(|e| format!("leaked pool.lock flock after clean stop: {e:#}"))?;
+            drop(lock);
+        }
+        Ok(())
     }
 
     /// Park all IO workers (their park path fsyncs first, advancing floors).
@@ -1486,7 +1609,7 @@ impl Driver<'_> {
         };
         d.wait_exit(Duration::from_secs(60))
             .map_err(|e| format!("{e:#}"))?;
-        wait_devices_gone(&dev_ids, Duration::from_secs(15));
+        self.check_clean_stop_resources(&dev_ids)?;
         {
             let mut m = self.sh.model.lock().unwrap();
             m.daemon_up = false;
@@ -1524,8 +1647,10 @@ impl Driver<'_> {
                 .daemon
                 .take()
                 .ok_or_else(|| "add: no daemon".to_string())?;
+            let dev_ids: Vec<i32> = d.vdev_paths.iter().filter_map(dev_id_from_path).collect();
             d.wait_exit(Duration::from_secs(60))
                 .map_err(|e| format!("{e:#}"))?;
+            self.check_clean_stop_resources(&dev_ids)?;
             {
                 let mut m = self.sh.model.lock().unwrap();
                 m.daemon_up = false;
@@ -1586,8 +1711,10 @@ impl Driver<'_> {
                 .daemon
                 .take()
                 .ok_or_else(|| "remove: no daemon".to_string())?;
+            let dev_ids: Vec<i32> = d.vdev_paths.iter().filter_map(dev_id_from_path).collect();
             d.wait_exit(Duration::from_secs(60))
                 .map_err(|e| format!("{e:#}"))?;
+            self.check_clean_stop_resources(&dev_ids)?;
             {
                 let mut m = self.sh.model.lock().unwrap();
                 m.daemon_up = false;
@@ -1667,6 +1794,7 @@ impl Driver<'_> {
         let mut ops_done = 0u64;
         while walk_start.elapsed().as_secs() < secs && ops_done < max_ops {
             self.sh.check_failure()?;
+            self.check_live_resources()?;
             let mut pick = self.rng.random_range(0..total_weight);
             let mut op = deck[0].0;
             for &(name, w) in &deck {
@@ -1695,6 +1823,7 @@ impl Driver<'_> {
                 t.elapsed().as_secs_f64()
             ));
             self.sh.check_failure()?;
+            self.check_live_resources()?;
             // Dwell: let the background IO hammer between ops.
             let dwell = self.rng.random_range(400..1800u64);
             std::thread::sleep(Duration::from_millis(dwell));
@@ -1710,8 +1839,10 @@ impl Driver<'_> {
         self.verify_all_lanes(false, "final")?;
         rpc_stop_clean(&self.socket)?;
         if let Some(d) = self.daemon.take() {
+            let dev_ids: Vec<i32> = d.vdev_paths.iter().filter_map(dev_id_from_path).collect();
             d.wait_exit(Duration::from_secs(60))
                 .map_err(|e| format!("{e:#}"))?;
+            self.check_clean_stop_resources(&dev_ids)?;
         }
 
         let counts: Vec<String> = self
@@ -1875,6 +2006,9 @@ fn dm_soak_random_walk() {
             spare_counter: 0,
             d3_counter: 0,
             op_counts: BTreeMap::new(),
+            baseline_ublkb_count: count_ublkb_devices(),
+            pool_guid: None,
+            pid_baselines: BTreeMap::new(),
         };
 
         let _guard = ShutdownGuard(&shared);
