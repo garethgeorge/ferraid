@@ -41,7 +41,7 @@ use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, FsKind, Guid,
-    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+    MemberMeta, MemberRole, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_datapath::coordinator::StartOptions;
@@ -448,11 +448,12 @@ fn format_gpt_on_p2(
     for (i, d) in data_specs.iter().enumerate() {
         let d2_fdev = FileDev::open(&d.p2_dev_path, true)
             .with_context(|| format!("open data P2 {}", d.p2_dev_path.display()))?;
-        let d_meta_uuid =
-            PartUuid::try_new(d.meta_part_uuid).context("data meta_part_uuid must be non-zero")?;
+        let d_meta_uuid = ferraid_core::meta::MetaPartUuid::try_new(d.meta_part_uuid)
+            .context("data meta_part_uuid must be non-zero")?;
         replicas.push((d2_fdev, ReplicaId::Disk(d_meta_uuid)));
         members.push(MemberMeta::new_data(
-            PartUuid::try_new(d.part_uuid).context("data part_uuid must be non-zero")?,
+            ferraid_core::meta::PayloadPartUuid::try_new(d.part_uuid)
+                .context("data part_uuid must be non-zero")?,
             DataSlot::new(i as u8).map_err(|e| anyhow::anyhow!("invalid data slot: {e}"))?,
             MemberState::Ok,
             d.p1_len,
@@ -474,11 +475,12 @@ fn format_gpt_on_p2(
             .with_context(|| format!("format host intent file {}", ipath.display()))?;
 
         parity_guids.push(p.part_uuid);
-        let p_meta_uuid = PartUuid::try_new(p.meta_part_uuid)
+        let p_meta_uuid = ferraid_core::meta::MetaPartUuid::try_new(p.meta_part_uuid)
             .context("parity meta_part_uuid must be non-zero")?;
         replicas.push((p2_fdev, ReplicaId::Disk(p_meta_uuid)));
         members.push(MemberMeta::new_parity(
-            PartUuid::try_new(p.part_uuid).context("parity part_uuid must be non-zero")?,
+            ferraid_core::meta::PayloadPartUuid::try_new(p.part_uuid)
+                .context("parity part_uuid must be non-zero")?,
             ParityKind::try_from(j as u8)
                 .map_err(|e| anyhow::anyhow!("invalid parity kind: {e}"))?,
             MemberState::Ok,
@@ -1685,18 +1687,15 @@ fn doc1_foreign_import_roundtrip() {
         let p0_p2_fdev = FileDev::open(&p0_p2, true).unwrap();
         let host_fdev = FileDev::open(&host_cfg, true).unwrap();
         let expect_guid = PoolGuid::try_new(array_guid).unwrap();
-        let d0_meta_uuid = PartUuid::try_new(
-            d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
-        )
-        .unwrap();
-        let d1_meta_uuid = PartUuid::try_new(
-            d1_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
-        )
-        .unwrap();
-        let p0_meta_uuid = PartUuid::try_new(
-            p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0].part_uuid_guid(),
-        )
-        .unwrap();
+        let d0_meta_uuid = d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+            .meta_part_uuid()
+            .unwrap();
+        let d1_meta_uuid = d1_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+            .meta_part_uuid()
+            .unwrap();
+        let p0_meta_uuid = p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+            .meta_part_uuid()
+            .unwrap();
         let (mut mirror, _rep) = block_on(ConfigMirror::assemble(
             vec![
                 (d0_p2_fdev, ReplicaId::Disk(d0_meta_uuid)),

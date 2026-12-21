@@ -32,7 +32,8 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{
-    ConfigPlacement, Guid, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PartUuid,
+    ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
+    MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, LiveJobSnapshot, Severity};
@@ -51,9 +52,7 @@ use crate::disk::member_format::{
     intent_params_with_epoch, open_parity_intent, placement_tail_policy, prepare_spare_disk,
 };
 use crate::disk::preflight::VerifiedTarget;
-use crate::disk::rebuild_state::{
-    member_part_uuid, rebuild_state_path, remove_rebuild_state, write_rebuild_state,
-};
+use crate::disk::rebuild_state::{rebuild_state_path, remove_rebuild_state, write_rebuild_state};
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringDev;
 
@@ -62,11 +61,11 @@ struct PreparedSpare {
     fanout_meta: Option<UringDev>,
     has_config: bool,
     meta_path: Option<PathBuf>,
-    new_intent_part_uuid: Guid,
+    new_intent_part_uuid: Option<IntentPartUuid>,
     intent_location: IntentLocation,
     new_intent_path: Option<PathBuf>,
-    new_part_uuid: PartUuid,
-    new_meta_part_uuid: Option<PartUuid>,
+    new_part_uuid: PayloadPartUuid,
+    new_meta_part_uuid: Option<MetaPartUuid>,
 }
 
 pub(crate) struct ReplaceParams {
@@ -76,9 +75,9 @@ pub(crate) struct ReplaceParams {
     pub(crate) self_replace: bool,
     pub(crate) start_granule: u64,
     pub(crate) recompute_regions: Vec<u64>,
-    pub(crate) expected_payload_uuid: Option<PartUuid>,
-    pub(crate) expected_meta_uuid: Option<PartUuid>,
-    pub(crate) target_intent_part_uuid: Guid,
+    pub(crate) expected_payload_uuid: Option<PayloadPartUuid>,
+    pub(crate) expected_meta_uuid: Option<MetaPartUuid>,
+    pub(crate) target_intent_part_uuid: Option<IntentPartUuid>,
     pub(crate) resuming: bool,
 }
 
@@ -94,9 +93,9 @@ pub(crate) struct ReplaceJob {
     self_replace: bool,
     start_granule: u64,
     recompute_regions: Vec<u64>,
-    expected_payload_uuid: Option<PartUuid>,
-    expected_meta_uuid: Option<PartUuid>,
-    target_intent_part_uuid: Guid,
+    expected_payload_uuid: Option<PayloadPartUuid>,
+    expected_meta_uuid: Option<MetaPartUuid>,
+    target_intent_part_uuid: Option<IntentPartUuid>,
     resuming: bool,
     config_placement: ConfigPlacement,
     array_name: String,
@@ -111,7 +110,7 @@ impl ReplaceJob {
         let spare_path = params.spare_path_buf.display().to_string();
         let (dref, old_guid, role) = params.resolved;
         let (doc, _) = state.config.current();
-        let old_member = PartUuid::try_new(old_guid)
+        let old_member = PayloadPartUuid::try_new(old_guid)
             .and_then(|p| doc.member(p))
             .cloned()
             .ok_or_else(|| {
@@ -193,19 +192,20 @@ impl ReplaceJob {
 
     fn build_rebuild_state(
         &self,
-        new_part_uuid: PartUuid,
-        new_meta_part_uuid: Option<PartUuid>,
-        new_intent_part_uuid: Guid,
+        new_part_uuid: PayloadPartUuid,
+        new_meta_part_uuid: Option<MetaPartUuid>,
+        new_intent_part_uuid: Option<IntentPartUuid>,
         cursor_granule: u64,
         clean_pause: bool,
     ) -> RebuildState {
         RebuildState {
-            array_guid: self.state.boot.array_guid,
+            array_guid: PoolGuid::try_new(self.state.boot.array_guid)
+                .expect("boot array_guid must be non-zero"),
             member_role: self.role,
             clean_pause,
-            old_part_uuid: member_part_uuid(&self.old_member),
-            new_part_uuid: new_part_uuid.as_guid(),
-            new_meta_part_uuid: new_meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid),
+            old_part_uuid: self.old_member.part_uuid,
+            new_part_uuid,
+            new_meta_part_uuid,
             new_intent_part_uuid,
             cursor_granule,
             parity_epoch: self.old_member.parity_epoch(),
@@ -260,27 +260,31 @@ impl ReplaceJob {
         &self,
         dev: &UringDev,
         member_iparams: &IntentParams,
-        spare_part_uuid: Guid,
-    ) -> Result<(IntentLog<Dev>, Guid, IntentLocation, Option<PathBuf>), String> {
+        spare_part_uuid: PayloadPartUuid,
+    ) -> Result<
+        (
+            IntentLog<Dev>,
+            Option<IntentPartUuid>,
+            IntentLocation,
+            Option<PathBuf>,
+        ),
+        String,
+    > {
         let desired_uuid = if self.resuming {
             self.target_intent_part_uuid
         } else if self.self_replace {
-            self.old_member
-                .intent_part_uuid()
-                .map_or(Guid::ZERO, PartUuid::as_guid)
+            self.old_member.intent_part_uuid()
         } else {
-            Guid::ZERO
+            None
         };
 
-        if !desired_uuid.is_zero() {
+        if let Some(desired_uuid) = desired_uuid {
             let spare_file = dev
                 .try_clone_file()
                 .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
             let spare_lbs = u64::from(dev.io_align()).max(512);
             let spare_len = dev.len_bytes();
             let array_guid = self.state.boot.array_guid;
-            let spare_part_typed = PartUuid::try_from(spare_part_uuid)
-                .map_err(|e| format!("invalid spare part_uuid {spare_part_uuid}: {e}"))?;
             let member_label = self.disk.clone();
             enum FoundPart {
                 SameSpareSlice {
@@ -311,7 +315,7 @@ impl ReplaceJob {
                                 off,
                                 len,
                                 array_guid,
-                                spare_part_typed,
+                                spare_part_uuid,
                                 &member_label,
                             )
                             .map_err(|e| format!("{e:#}"))?;
@@ -335,7 +339,7 @@ impl ReplaceJob {
                                 0,
                                 backing.len_bytes(),
                                 array_guid,
-                                spare_part_typed,
+                                spare_part_uuid,
                                 &member_label,
                             )
                             .map_err(|e| format!("{e:#}"))?;
@@ -385,7 +389,7 @@ impl ReplaceJob {
                         .await
                         .map_err(|e| format!("format parity intent partition: {e}"))?
                 };
-                return Ok((log, desired_uuid, loc, None));
+                return Ok((log, Some(desired_uuid), loc, None));
             }
         }
 
@@ -434,7 +438,7 @@ impl ReplaceJob {
                 .await
                 .map_err(|e| format!("format host parity intent log: {e}"))?
         };
-        Ok((log, Guid::ZERO, IntentLocation::External, Some(intent_path)))
+        Ok((log, None, IntentLocation::External, Some(intent_path)))
     }
 
     async fn prep_and_swap(
@@ -504,7 +508,7 @@ impl ReplaceJob {
                     has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path: None,
-                    new_intent_part_uuid: Guid::ZERO,
+                    new_intent_part_uuid: None,
                     intent_location: IntentLocation::External,
                     new_intent_path: None,
                     new_part_uuid: part_uuid,
@@ -531,7 +535,7 @@ impl ReplaceJob {
                     has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path,
-                    new_intent_part_uuid: Guid::ZERO,
+                    new_intent_part_uuid: None,
                     intent_location: IntentLocation::External,
                     new_intent_path: None,
                     new_part_uuid: part_uuid,
@@ -547,11 +551,7 @@ impl ReplaceJob {
             DiskRef::Parity(_) => {
                 let member_iparams = self.member_iparams(prepared.new_part_uuid.as_guid());
                 let (log, intent_uuid, intent_loc, intent_path) = self
-                    .prepare_parity_intent(
-                        &prepared.dev,
-                        &member_iparams,
-                        prepared.new_part_uuid.as_guid(),
-                    )
+                    .prepare_parity_intent(&prepared.dev, &member_iparams, prepared.new_part_uuid)
                     .await?;
                 prepared.new_intent_part_uuid = intent_uuid;
                 prepared.intent_location = intent_loc;
@@ -593,7 +593,11 @@ impl ReplaceJob {
             return Err(e.to_string());
         }
 
-        self.state.config.lock().await.remove_replica(self.old_guid);
+        self.state
+            .config
+            .lock()
+            .await
+            .remove_replica(self.old_member.part_uuid);
 
         if let DiskRef::Parity(j) = self.dref {
             self.state.core.set_parity_intent_location(
@@ -808,7 +812,7 @@ impl ReplaceJob {
                     new_meta_part_uuid,
                 ) {
                     (Some(meta_dev), _, Some(meta_pu)) => Ok((
-                        Some((new_part_uuid, meta_pu, meta_dev.clone())),
+                        Some((new_part_typed, meta_pu, meta_dev.clone())),
                         has_config.then_some(meta_pu),
                     )),
                     (Some(_), _, None) => {
@@ -828,7 +832,6 @@ impl ReplaceJob {
                         ))
                     }
                     Ok((extra_replica, new_meta_typed)) => {
-                        let new_intent_part = PartUuid::try_new(new_intent_part_uuid);
                         let commit = state
                             .commit_config_adding_replica(extra_replica, |m| {
                                 if let Some(mm) = m
@@ -845,7 +848,7 @@ impl ReplaceJob {
                                         ..
                                     } = mm.role_spec
                                     {
-                                        *intent_part_uuid = new_intent_part;
+                                        *intent_part_uuid = new_intent_part_uuid;
                                     }
                                 }
                             })
@@ -882,9 +885,7 @@ impl ReplaceJob {
                                 None
                             }
                             Err(e) => {
-                                if PartUuid::try_new(new_part_uuid)
-                                    .is_some_and(|p| state.config.current().0.member(p).is_some())
-                                {
+                                if state.config.current().0.member(new_part_typed).is_some() {
                                     state.replace_member_runtime(
                                         old_guid,
                                         new_part_uuid,

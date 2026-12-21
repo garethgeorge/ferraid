@@ -18,7 +18,9 @@ use ferraid_core::array::{
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
+use ferraid_core::meta::{
+    ArrayMeta, Guid, IntentPartUuid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
+};
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildResumeDecision, compute_resume_plan};
 use ferraid_proto::status::FailureReason;
@@ -38,9 +40,7 @@ use crate::disk::host_config::pool_intent_path;
 use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
-use crate::disk::rebuild_state::{
-    member_matches_part_uuid, read_rebuild_state, rebuild_state_path, remove_rebuild_state,
-};
+use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, remove_rebuild_state};
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
@@ -183,11 +183,11 @@ pub(super) struct MatchedResumeSpare {
     pub(super) dref: DiskRef,
     pub(super) role: MemberRole,
     pub(super) old_guid: Guid,
-    pub(super) expected_payload_uuid: PartUuid,
-    pub(super) expected_meta_uuid: Option<PartUuid>,
+    pub(super) expected_payload_uuid: PayloadPartUuid,
+    pub(super) expected_meta_uuid: Option<MetaPartUuid>,
     pub(super) cursor_granule: u64,
     pub(super) recompute_regions: Vec<u64>,
-    pub(super) new_intent_part_uuid: Guid,
+    pub(super) new_intent_part_uuid: Option<IntentPartUuid>,
     pub(super) self_replace: bool,
     pub(super) spare_path: PathBuf,
 }
@@ -223,19 +223,18 @@ fn drive_boot_mirror_op<T, F, Fut>(
     reactor: &UringReactor,
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
-    mut mirror: ConfigMirror<UringDev>,
-    mirror_tags: &mut Vec<MirrorReplicaTag>,
+    mut mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
     boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
     op_label: &str,
     break_on_seqno_advance: bool,
     mut run_op: F,
-) -> Result<(ConfigMirror<UringDev>, Option<T>)>
+) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, Option<T>)>
 where
     T: 'static,
-    F: FnMut(ConfigMirror<UringDev>) -> Fut,
+    F: FnMut(ConfigMirror<UringDev, MirrorReplicaTag>) -> Fut,
     Fut: std::future::Future<
             Output = (
-                ConfigMirror<UringDev>,
+                ConfigMirror<UringDev, MirrorReplicaTag>,
                 Result<T, (Option<FailedReplica>, ConfigStoreError)>,
             ),
         > + 'static,
@@ -249,15 +248,14 @@ where
             Ok(val) => return Ok((mirror, Some(val))),
             Err((
                 Some(FailedReplica {
-                    index,
-                    id: ReplicaId::Host(_),
+                    id: id @ ReplicaId::Host(_),
+                    ..
                 }),
                 ConfigStoreError::Dev(e),
             )) if mirror.total_replicas() > 1 => {
-                mirror.retain_replicas(|idx| idx != index);
-                let path = match mirror_tags.remove(index) {
-                    MirrorReplicaTag::Host(p) => p,
-                    MirrorReplicaTag::Disk(_) => PathBuf::from("<unknown-host-config>"),
+                let path = match mirror.remove_replica_by_id(id) {
+                    Some(MirrorReplicaTag::Host(p)) => p,
+                    _ => PathBuf::from("<unknown-host-config>"),
                 };
                 log::warn!(
                     "dropping unreachable/failed config host replica {} during {op_label} ({e}); \
@@ -305,7 +303,6 @@ pub(super) fn assemble_core(
     let mut meta = assembly.meta.clone();
     let mut seqno = assembly.seqno;
     let mut mirror = assembly.mirror;
-    let mut mirror_tags = assembly.mirror_tags;
     let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
 
     if !opts.read_only {
@@ -315,7 +312,6 @@ pub(super) fn assemble_core(
             channel,
             doorbell_buf,
             mirror,
-            &mut mirror_tags,
             &mut boot_degraded_hosts,
             "roll forward config",
             false,
@@ -331,7 +327,7 @@ pub(super) fn assemble_core(
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.
-    let absent_ok_parity: Vec<PartUuid> = if opts.allow_degraded {
+    let absent_ok_parity: Vec<PayloadPartUuid> = if opts.allow_degraded {
         assembly
             .parity
             .iter()
@@ -354,7 +350,6 @@ pub(super) fn assemble_core(
             channel,
             doorbell_buf,
             mirror,
-            &mut mirror_tags,
             &mut boot_degraded_hosts,
             "pre-write boot config commit failed",
             true,
@@ -813,7 +808,6 @@ pub(super) fn assemble_core(
     let dev_telemetry = Rc::new(RefCell::new(dev_telemetry));
     let config = Rc::new(ConfigManager::new(
         mirror,
-        mirror_tags,
         boot_degraded_hosts,
         meta.clone(),
         seqno,
@@ -877,7 +871,7 @@ fn resolve_resume_plan(
     let Some(rstate) = read_rebuild_state(&rstate_path)? else {
         return Ok(None);
     };
-    if rstate.array_guid != meta.array_guid.as_guid() {
+    if rstate.array_guid != meta.array_guid {
         log::warn!(
             "discarding rebuild checkpoint {} with mismatched array_guid",
             rstate_path.display()
@@ -887,7 +881,7 @@ fn resolve_resume_plan(
     }
     let Some((old_m, dref)) = meta
         .members_with_refs()
-        .find(|(m, _)| member_matches_part_uuid(m, rstate.old_part_uuid))
+        .find(|(m, _)| m.part_uuid == rstate.old_part_uuid)
     else {
         log::warn!(
             "discarding rebuild checkpoint {}: target member no longer exists in config",
@@ -939,18 +933,15 @@ fn resolve_resume_plan(
 
     if let Some(cand) = resume_candidates
         .iter()
-        .find(|c| c.part_uuid == Some(rstate.new_part_uuid))
+        .find(|c| c.part_uuid == Some(rstate.new_part_uuid.as_guid()))
     {
-        let expected_payload_uuid = PartUuid::try_from(rstate.new_part_uuid)
-            .map_err(|e| anyhow::anyhow!("rebuild.state has invalid new_part_uuid: {e}"))?;
-        let expected_meta_uuid = PartUuid::try_new(rstate.new_meta_part_uuid);
         return Ok(Some(MatchedResumeSpare {
             member_label: old_label,
             dref,
             role: old_m.role(),
             old_guid: old_m.part_uuid.as_guid(),
-            expected_payload_uuid,
-            expected_meta_uuid,
+            expected_payload_uuid: rstate.new_part_uuid,
+            expected_meta_uuid: rstate.new_meta_part_uuid,
             cursor_granule,
             recompute_regions,
             new_intent_part_uuid: rstate.new_intent_part_uuid,
@@ -976,8 +967,7 @@ fn resolve_resume_plan(
                 role: old_m.role(),
                 old_guid: old_m.part_uuid.as_guid(),
                 expected_payload_uuid: old_m.part_uuid,
-                expected_meta_uuid: PartUuid::try_new(rstate.new_meta_part_uuid)
-                    .or(old_m.meta_part_uuid),
+                expected_meta_uuid: rstate.new_meta_part_uuid.or(old_m.meta_part_uuid),
                 cursor_granule,
                 recompute_regions,
                 new_intent_part_uuid: rstate.new_intent_part_uuid,

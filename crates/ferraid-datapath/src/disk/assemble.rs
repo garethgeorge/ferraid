@@ -24,7 +24,8 @@ use ferraid_core::config_store::{
 };
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
-    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid,
+    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid, PayloadPartUuid,
+    PoolGuid,
 };
 
 use crate::disk::device::{
@@ -138,7 +139,7 @@ impl OpenPoolOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorReplicaTag {
     /// On-disk GPT Partition 2 replica belonging to member `part_uuid`.
-    Disk(Guid),
+    Disk(PayloadPartUuid),
     /// Host `config.img` replica at `path`.
     Host(PathBuf),
 }
@@ -182,8 +183,7 @@ pub struct PoolAssembly<D: BlockDev> {
     pub locality: PoolLocality,
     pub data: Vec<MemberDisk<D>>,
     pub parity: Vec<MemberDisk<D>>,
-    pub mirror: ConfigMirror<D>,
-    pub mirror_tags: Vec<MirrorReplicaTag>,
+    pub mirror: ConfigMirror<D, MirrorReplicaTag>,
     pub host_paths: Vec<PathBuf>,
     pub intent_log_dir: PathBuf,
     pub resume_candidates: Vec<ResumeCandidate>,
@@ -221,8 +221,7 @@ pub struct OfflinePool {
     pub seqno: u64,
     pub assemble_report: AssembleReport,
     pub locality: PoolLocality,
-    pub mirror: ConfigMirror<FileDev>,
-    pub mirror_tags: Vec<MirrorReplicaTag>,
+    pub mirror: ConfigMirror<FileDev, MirrorReplicaTag>,
     pub host_paths: Vec<PathBuf>,
     /// Present member disks keyed by member `part_uuid`.
     pub disks: BTreeMap<Guid, OfflineDisk>,
@@ -452,9 +451,7 @@ struct OpenedPool {
     meta: ArrayMeta,
     seqno: u64,
     locality: PoolLocality,
-    mirror: ConfigMirror<FileDev>,
-    mirror_coords: Vec<SliceCoord>,
-    mirror_tags: Vec<MirrorReplicaTag>,
+    mirror: ConfigMirror<FileDev, (SliceCoord, MirrorReplicaTag)>,
     host_paths: Vec<PathBuf>,
     present: BTreeMap<Guid, ResolvedCoords>,
     store: BackingStore,
@@ -522,7 +519,7 @@ fn try_open_partition_leaf_for_member(
     let Some(id) = lookup_kernel_partition_table_by_path(&canon) else {
         return Ok(None);
     };
-    if id.part_uuid != m.part_uuid {
+    if id.part_uuid != m.part_uuid.into() {
         return Ok(None);
     }
     let invalid_type = match m.role() {
@@ -544,7 +541,7 @@ fn try_open_partition_leaf_for_member(
     };
     let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
-    store.verify_claimed_slice(key, &canon, m.part_uuid, 0, dev_len, None, true)?;
+    store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
     let usable = m.usable_bytes;
     anyhow::ensure!(
         usable <= dev_len,
@@ -608,7 +605,7 @@ fn open_parity_intent_part(
     store.verify_claimed_slice(
         resolved.key,
         &resolved.path,
-        intent_uuid,
+        intent_uuid.into(),
         resolved.slice_off,
         slice_len,
         Some(FERRAID_INTENT_TYPE_GUID),
@@ -684,13 +681,13 @@ fn phase1_allowed_disk_meta_uuids(
     best_page: &DecodedConfigPage,
     disk_config_slices: &[ProbedConfigSlice],
     host_config_paths: &[PathBuf],
-) -> BTreeSet<Guid> {
-    let mut allowed: BTreeSet<Guid> = best_page
+) -> BTreeSet<MetaPartUuid> {
+    let mut allowed: BTreeSet<MetaPartUuid> = best_page
         .meta
         .members
         .iter()
         .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .filter_map(|m| m.meta_part_uuid)
         .collect();
 
     if best_page.phase == CommitPhase::Tentative
@@ -705,7 +702,7 @@ fn phase1_allowed_disk_meta_uuids(
                     if m.state == MemberState::Ok
                         && let Some(mpu) = m.meta_part_uuid
                     {
-                        allowed.insert(mpu.as_guid());
+                        allowed.insert(mpu);
                     }
                 }
             }
@@ -725,7 +722,7 @@ fn phase1_allowed_disk_meta_uuids(
                     if m.state == MemberState::Ok
                         && let Some(mpu) = m.meta_part_uuid
                     {
-                        allowed.insert(mpu.as_guid());
+                        allowed.insert(mpu);
                     }
                 }
             }
@@ -754,7 +751,7 @@ fn phase1_lockless_consensus(
     let mut ro_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
 
     for rep in disk_config_slices {
-        let meta_uuid = match rep.part_uuid.and_then(|u| PartUuid::try_from(u).ok()) {
+        let meta_uuid = match rep.part_uuid {
             Some(u) => u,
             None => {
                 let msg = format!(
@@ -768,7 +765,7 @@ fn phase1_lockless_consensus(
                 anyhow::bail!("{msg}");
             }
         };
-        if !allowed_meta_uuids.contains(&meta_uuid.as_guid()) {
+        if !allowed_meta_uuids.contains(&meta_uuid) {
             continue;
         }
         match ro_store.slice_file_dev(
@@ -883,16 +880,16 @@ fn open_pool_locked(
     )?;
 
     // ---- Phase 2: claim ONLY active replicas, active members, and active intents ----
-    let all_member_meta_uuids: BTreeSet<Guid> = p1_meta
+    let all_member_meta_uuids: BTreeSet<MetaPartUuid> = p1_meta
         .members
         .iter()
-        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .filter_map(|m| m.meta_part_uuid)
         .collect();
-    let ok_member_meta_uuids: BTreeSet<Guid> = p1_meta
+    let ok_member_meta_uuids: BTreeSet<MetaPartUuid> = p1_meta
         .members
         .iter()
         .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .filter_map(|m| m.meta_part_uuid)
         .collect();
 
     let mut active_disk_reps: Vec<&ProbedConfigSlice> = Vec::new();
@@ -961,7 +958,7 @@ fn open_pool_locked(
             && let Some(rep) = selected
                 .disk_config_slices
                 .iter()
-                .find(|r| r.part_uuid == Some(mpu.as_guid()))
+                .find(|r| r.part_uuid == Some(mpu))
         {
             rw_keys.insert(rep.key);
         }
@@ -973,13 +970,11 @@ fn open_pool_locked(
         AccessMode::ReadWrite
     };
     let mut store = BackingStore::new();
-    let mut mirror_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
-    let mut mirror_coords: Vec<SliceCoord> = Vec::new();
-    let mut replica_tags: Vec<MirrorReplicaTag> = Vec::new();
+    let mut mirror_inputs: Vec<(FileDev, ReplicaId, (SliceCoord, Option<PathBuf>))> = Vec::new();
     let mut opened_disk_reps: Vec<ProbedConfigSlice> = Vec::new();
 
     for rep in &active_disk_reps {
-        let Some(meta_uuid) = rep.part_uuid.and_then(|u| PartUuid::try_from(u).ok()) else {
+        let Some(meta_uuid) = rep.part_uuid else {
             continue;
         };
         match store.slice_file_dev(
@@ -994,19 +989,24 @@ fn open_pool_locked(
                 store.verify_claimed_slice(
                     rep.key,
                     &rep.path,
-                    meta_uuid,
+                    meta_uuid.into(),
                     rep.slice_off,
                     rep.slice_len,
                     Some(FERRAID_META_TYPE_GUID),
                     rep.is_whole_container(),
                 )?;
-                mirror_inputs.push((slice, ReplicaId::Disk(meta_uuid)));
-                mirror_coords.push(SliceCoord {
-                    key: rep.key,
-                    off: rep.slice_off,
-                    len: rep.slice_len,
-                });
-                replica_tags.push(MirrorReplicaTag::Disk(meta_uuid.as_guid()));
+                mirror_inputs.push((
+                    slice,
+                    ReplicaId::Disk(meta_uuid),
+                    (
+                        SliceCoord {
+                            key: rep.key,
+                            off: rep.slice_off,
+                            len: rep.slice_len,
+                        },
+                        None,
+                    ),
+                ));
                 opened_disk_reps.push((*rep).clone());
             }
             Err(e) if opts.allow_degraded && !is_lock_contention(&e) => {
@@ -1066,9 +1066,11 @@ fn open_pool_locked(
         }
         match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
             Ok((hdev, len)) => {
-                mirror_inputs.push((hdev, ReplicaId::Host(dir_ordinal)));
-                mirror_coords.push(SliceCoord { key, off: 0, len });
-                replica_tags.push(MirrorReplicaTag::Host(cfg_path.clone()));
+                mirror_inputs.push((
+                    hdev,
+                    ReplicaId::Host(dir_ordinal),
+                    (SliceCoord { key, off: 0, len }, Some(cfg_path.clone())),
+                ));
                 host_paths.push(cfg_path.clone());
             }
             Err(e) if is_lock_contention(&e) => return Err(e),
@@ -1087,7 +1089,7 @@ fn open_pool_locked(
     );
 
     let expected_pool_guid = PoolGuid::try_from(array_guid)?;
-    let mut mirror = smol::block_on(ConfigMirror::read_agree(
+    let mirror = smol::block_on(ConfigMirror::read_agree_tagged(
         mirror_inputs,
         Some(&expected_pool_guid),
     ))
@@ -1103,11 +1105,11 @@ fn open_pool_locked(
         );
     }
 
-    let by_meta_uuid: BTreeMap<Guid, &ProbedConfigSlice> = opened_disk_reps
+    let by_meta_uuid: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = opened_disk_reps
         .iter()
         .filter_map(|r| r.part_uuid.map(|pu| (pu, r)))
         .collect();
-    let all_disk_reps_by_meta: BTreeMap<Guid, &ProbedConfigSlice> = selected
+    let all_disk_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = selected
         .disk_config_slices
         .iter()
         .filter_map(|r| r.part_uuid.map(|pu| (pu, r)))
@@ -1139,10 +1141,10 @@ fn open_pool_locked(
     {
         let opened_rep = m
             .meta_part_uuid
-            .and_then(|mpu| by_meta_uuid.get(&mpu.as_guid()).copied());
+            .and_then(|mpu| by_meta_uuid.get(&mpu).copied());
         let any_rep = m
             .meta_part_uuid
-            .and_then(|mpu| all_disk_reps_by_meta.get(&mpu.as_guid()).copied());
+            .and_then(|mpu| all_disk_reps_by_meta.get(&mpu).copied());
         let meta_coord = opened_rep.map(|r| SliceCoord {
             key: r.key,
             off: r.slice_off,
@@ -1164,7 +1166,7 @@ fn open_pool_locked(
                     store.verify_claimed_slice(
                         disk.key,
                         &slice.path,
-                        m.part_uuid,
+                        m.part_uuid.into(),
                         slice.slice_off,
                         slice.slice_len,
                         None,
@@ -1317,36 +1319,26 @@ fn open_pool_locked(
     }
 
     // Narrow ConfigMirror to active `MemberState::Ok && has_config` disk P2
-    // replicas + all host `config.img` replicas.
-    let active_meta_uuids: BTreeMap<Guid, Guid> = meta
+    // replicas + all host `config.img` replicas, re-tagging disk replicas with
+    // their owning `PayloadPartUuid`.
+    let active_meta_uuids: BTreeMap<MetaPartUuid, PayloadPartUuid> = meta
         .members
         .iter()
         .filter_map(|m| {
             let mpu = m.meta_part_uuid?;
-            let pu = m.part_uuid.as_guid();
-            (m.state == MemberState::Ok && present.contains_key(&pu)).then_some((mpu.as_guid(), pu))
+            (m.state == MemberState::Ok && present.contains_key(&m.part_uuid.as_guid()))
+                .then_some((mpu, m.part_uuid))
         })
         .collect();
-    let disk_replica_count = opened_disk_reps.len();
-    let mut kept_tags = Vec::with_capacity(replica_tags.len());
-    let mut kept_coords = Vec::with_capacity(mirror_coords.len());
-    mirror.retain_replicas(|idx| {
-        if idx < disk_replica_count {
-            let owner = opened_disk_reps[idx]
-                .part_uuid
-                .and_then(|mpu| active_meta_uuids.get(&mpu).copied());
-            if let Some(member_pu) = owner {
-                kept_tags.push(MirrorReplicaTag::Disk(member_pu));
-                kept_coords.push(mirror_coords[idx]);
-                true
-            } else {
-                false
-            }
-        } else {
-            kept_tags.push(replica_tags[idx].clone());
-            kept_coords.push(mirror_coords[idx]);
-            true
-        }
+    let mirror = mirror.filter_map_tags(|id, (coord, host_path)| match id {
+        ReplicaId::Disk(mpu) => active_meta_uuids
+            .get(&mpu)
+            .copied()
+            .map(|member_pu| (coord, MirrorReplicaTag::Disk(member_pu))),
+        ReplicaId::Host(_) => Some((
+            coord,
+            MirrorReplicaTag::Host(host_path.expect("host replica carries path")),
+        )),
     });
     anyhow::ensure!(
         mirror.total_replicas() > 0,
@@ -1362,8 +1354,6 @@ fn open_pool_locked(
         seqno,
         locality,
         mirror,
-        mirror_coords: kept_coords,
-        mirror_tags: kept_tags,
         host_paths,
         present,
         store,
@@ -1435,9 +1425,12 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
     }
 
     let (mirror, assemble_report) = if opts.read_only {
-        (opened.mirror, zero_write_report(opened.seqno))
+        (
+            opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag)),
+            zero_write_report(opened.seqno),
+        )
     } else {
-        let mut m = opened.mirror;
+        let mut m = opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag));
         let rep = smol::block_on(m.roll_forward())
             .map_err(|e| anyhow::anyhow!("roll forward config: {e}"))?;
         (m, rep)
@@ -1449,7 +1442,6 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         assemble_report,
         locality: opened.locality,
         mirror,
-        mirror_tags: opened.mirror_tags,
         host_paths: opened.host_paths,
         disks,
         intent_log_dir: opened.intent_log_dir,
@@ -1497,13 +1489,14 @@ pub fn assemble_for_daemon(
         uring_devs.insert(key, UringDev::from_exclusive(backing, (**reactor).clone()));
     }
 
-    // Transform ConfigMirror<FileDev> -> ConfigMirror<UringDev> preserving cached A/B state.
-    let mut mirror_idx = 0usize;
-    let mirror = opened.mirror.try_map_devs(|_fdev| {
-        let coord = opened.mirror_coords[mirror_idx];
-        mirror_idx += 1;
-        slice_uring(&uring_devs, coord)
-    })?;
+    // Transform ConfigMirror<FileDev, (SliceCoord, MirrorReplicaTag)> ->
+    // ConfigMirror<UringDev, MirrorReplicaTag> preserving cached A/B state.
+    let mirror =
+        opened
+            .mirror
+            .try_map_replicas::<_, _, anyhow::Error, _>(|_fdev, _id, (coord, tag)| {
+                Ok((slice_uring(&uring_devs, coord)?, tag))
+            })?;
 
     let build_present_member =
         |m: &MemberMeta, rc: ResolvedCoords| -> Result<MemberDisk<UringDev>> {
@@ -1634,7 +1627,6 @@ pub fn assemble_for_daemon(
         data,
         parity,
         mirror,
-        mirror_tags: opened.mirror_tags,
         host_paths: opened.host_paths,
         intent_log_dir: opened.intent_log_dir,
         resume_candidates,
@@ -1735,7 +1727,7 @@ fn collect_resume_candidates_with_claimed(
                     out.push(ResumeCandidate {
                         spare_path: slice.path.clone(),
                         part_uuid: Some(pu),
-                        meta_part_uuid: disk_meta_uuid,
+                        meta_part_uuid: disk_meta_uuid.map(MetaPartUuid::as_guid),
                     });
                 }
             }
@@ -1850,11 +1842,11 @@ mod tests {
                 p2_slices.push(c);
             }
             members.push(MemberMeta::new_data(
-                PartUuid::try_from(pu).unwrap(),
+                PayloadPartUuid::try_from(pu).unwrap(),
                 DataSlot::new(i as u8).unwrap(),
                 MemberState::Ok,
                 (p1_len / 4096) * 4096,
-                PartUuid::try_new(mu),
+                MetaPartUuid::try_new(mu),
             ));
         }
 
@@ -1864,12 +1856,12 @@ mod tests {
             p2_slices.push(c);
         }
         members.push(MemberMeta::new_parity(
-            PartUuid::try_from(p_pu).unwrap(),
+            PayloadPartUuid::try_from(p_pu).unwrap(),
             ParityKind::P,
             MemberState::Ok,
             (p_len / 4096) * 4096,
             0,
-            PartUuid::try_new(p_mu),
+            MetaPartUuid::try_new(p_mu),
             None,
         ));
 
@@ -2090,7 +2082,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let p0_meta_pu = p0_layout.meta_part_uuid.unwrap();
-        let d0_meta_pu = PartUuid::try_from(d0_mu).unwrap();
+        let d0_meta_pu = MetaPartUuid::try_from(d0_mu).unwrap();
         let cfg_a = host_config_path(&host_a.join(pool_guid.to_hex()));
 
         let mut mirror = smol::block_on(ConfigMirror::read_agree(
@@ -2120,7 +2112,7 @@ mod tests {
                 .iter_mut()
                 .find(|mm| mm.part_uuid.as_guid() == stale_pus[0])
                 .unwrap();
-            dm.part_uuid = PartUuid::try_from(d0_pu).unwrap();
+            dm.part_uuid = PayloadPartUuid::try_from(d0_pu).unwrap();
             dm.meta_part_uuid = Some(d0_meta_pu);
             dm.usable_bytes = (d0_len / 4096) * 4096;
         }))
@@ -2653,7 +2645,7 @@ mod tests {
             .verify_claimed_slice(
                 key0,
                 &d0,
-                fmt.part_uuid,
+                fmt.part_uuid.into(),
                 fmt.payload_start,
                 fmt.payload_len,
                 None,
@@ -2664,7 +2656,7 @@ mod tests {
             .verify_claimed_slice(
                 key0,
                 &d0,
-                meta_pu,
+                meta_pu.into(),
                 meta_start,
                 meta_len,
                 Some(FERRAID_META_TYPE_GUID),
@@ -2678,7 +2670,7 @@ mod tests {
                 .verify_claimed_slice(
                     key0,
                     &d0,
-                    fmt.part_uuid,
+                    fmt.part_uuid.into(),
                     fmt.payload_start + 4096,
                     fmt.payload_len,
                     None,
@@ -2692,7 +2684,7 @@ mod tests {
                 .verify_claimed_slice(
                     key0,
                     &d0,
-                    fmt.part_uuid,
+                    fmt.part_uuid.into(),
                     fmt.payload_start,
                     fmt.payload_len - 4096,
                     None,
@@ -2706,7 +2698,7 @@ mod tests {
                 .verify_claimed_slice(
                     key0,
                     &d0,
-                    meta_pu,
+                    meta_pu.into(),
                     meta_start,
                     meta_len,
                     Some(FERRAID_INTENT_TYPE_GUID),

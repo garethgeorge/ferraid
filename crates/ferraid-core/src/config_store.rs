@@ -54,7 +54,7 @@ pub use crate::format::config_page::{
 };
 use crate::format::sealed::{PAGE_SIZE, SealedPage};
 use crate::meta::{
-    ArrayMeta, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetaError, PartUuid,
+    ArrayMeta, Hash128, LineageEntry, MAX_LINEAGE_ENTRIES, MemberState, MetaError, MetaPartUuid,
     PoolGuid,
 };
 
@@ -74,7 +74,7 @@ use crate::meta::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReplicaId {
     /// On-disk GPT metadata partition identified by its `meta_part_uuid`.
-    Disk(PartUuid),
+    Disk(MetaPartUuid),
     /// Host `config.img` replica identified by index.
     Host(usize),
 }
@@ -91,7 +91,7 @@ impl ReplicaId {
     }
 
     /// Returns the disk metadata partition UUID if this is [`Self::Disk`].
-    pub const fn disk_meta_uuid(self) -> Option<PartUuid> {
+    pub const fn disk_meta_uuid(self) -> Option<MetaPartUuid> {
         match self {
             Self::Disk(u) => Some(u),
             Self::Host(_) => None,
@@ -330,9 +330,9 @@ struct PageSpec<'a> {
 
 /// Seal, write, and flush one `ConfigPage` to `rep` at `slot`, tagging any I/O
 /// error with `FailedReplica { index, id }`.
-async fn write_replica_page<D: BlockDev>(
+async fn write_replica_page<D: BlockDev, T>(
     index: usize,
-    rep: &ConfigReplica<D>,
+    rep: &ConfigReplica<D, T>,
     slot: u8,
     epoch: u64,
     phase: CommitPhase,
@@ -403,18 +403,20 @@ enum ReplicaRepair {
 }
 
 /// One config replica managed by [`ConfigMirror`].
-struct ConfigReplica<D: BlockDev> {
+struct ConfigReplica<D: BlockDev, T = ()> {
     dev: D,
     id: ReplicaId,
+    tag: T,
     ab: Option<AbPair>,
     repair: ReplicaRepair,
 }
 
-impl<D: BlockDev> ConfigReplica<D> {
-    fn new(dev: D, id: ReplicaId) -> Self {
+impl<D: BlockDev, T> ConfigReplica<D, T> {
+    fn new(dev: D, id: ReplicaId, tag: T) -> Self {
         Self {
             dev,
             id,
+            tag,
             ab: None,
             repair: ReplicaRepair::Clean,
         }
@@ -491,7 +493,7 @@ fn pick_disk_then_host(
 
 /// Exact set of metadata partition UUIDs (`meta_part_uuid`) belonging to
 /// `MemberState::Ok` config-bearing members declared in `meta`.
-fn expected_disk_meta_uuids(meta: &ArrayMeta) -> BTreeSet<PartUuid> {
+fn expected_disk_meta_uuids(meta: &ArrayMeta) -> BTreeSet<MetaPartUuid> {
     meta.members
         .iter()
         .filter(|m| m.state == MemberState::Ok)
@@ -537,15 +539,15 @@ fn push_lineage(lineage: &mut Vec<LineageEntry>, seqno: u64, blob_hash: Hash128)
     }
 }
 
-/// The unified 2PC mirrored-config protocol over `Vec<ConfigReplica<D>>`.
+/// The unified 2PC mirrored-config protocol over `Vec<ConfigReplica<D, T>>`.
 ///
 /// Every method is an admin-path operation (never on the hot data IO path).
 /// Mutating async operations (`roll_forward*`, `update*`, `try_update*`) take
 /// `&mut self`, enforcing single-writer serialization at compile time so
 /// concurrent callers can never interleave Phase 1 / Phase 2 writes or drop
 /// edits.
-pub struct ConfigMirror<D: BlockDev> {
-    replicas: Vec<ConfigReplica<D>>,
+pub struct ConfigMirror<D: BlockDev, T = ()> {
+    replicas: Vec<ConfigReplica<D, T>>,
     pending: PendingRollForward,
     seqno: u64,
     committed_hash: Hash128,
@@ -556,7 +558,74 @@ pub struct ConfigMirror<D: BlockDev> {
     current: ArrayMeta,
 }
 
-impl<D: BlockDev> ConfigMirror<D> {
+impl<D: BlockDev> ConfigMirror<D, ()> {
+    /// Format-time: initialize both A/B slots (`Page 0` at `epoch = 1`, `Page 1`
+    /// at `epoch = 2`, `seqno = 1`, `Committed`, `parent_hash = ZERO`) and flush
+    /// on every replica (`Disk` replicas first, then `Host` replicas).
+    pub async fn format(
+        replicas: Vec<(D, ReplicaId)>,
+        initial: ArrayMeta,
+    ) -> Result<Self, ConfigStoreError> {
+        Self::format_tagged(
+            replicas.into_iter().map(|(d, id)| (d, id, ())).collect(),
+            initial,
+        )
+        .await
+    }
+
+    /// Phase 1 of assembly (strictly READ-ONLY): read both pages `[0, 1]` of
+    /// every replica and deterministically resolve 2PC phase & lineage agreement.
+    ///
+    /// Always disk-authoritative when disk replicas exist; host-consensus when
+    /// no disk replicas are present. Issues ZERO writes so callers can inspect
+    /// the agreed config and prune `Failed`/ejected replicas (via
+    /// [`Self::retain_replicas`]) before calling [`Self::roll_forward`].
+    ///
+    /// Each [`ReplicaId::Disk`] carries the replica's [`MetaPartUuid`] (NOT
+    /// the payload `part_uuid`). Uncommitted `Tentative(S+1)` is discarded back
+    /// to `Committed(S)` ONLY when every `MemberState::Ok` config-bearing
+    /// member's `meta_part_uuid` is present at `Committed(S)` (or, in host-only
+    /// pools with zero `Ok` config-bearing disks, when at least
+    /// `expected_host_replicas.max(distinct_hosts)` distinct host replicas hold
+    /// `Committed(S)`).
+    pub async fn read_agree(
+        replicas: Vec<(D, ReplicaId)>,
+        expect_guid: Option<&PoolGuid>,
+    ) -> Result<Self, ConfigStoreError> {
+        Self::read_agree_tagged(
+            replicas.into_iter().map(|(d, id)| (d, id, ())).collect(),
+            expect_guid,
+        )
+        .await
+    }
+
+    /// Assembly-time agreement: convenience wrapper over
+    /// [`Self::read_agree`] + [`Self::roll_forward`].
+    pub async fn assemble(
+        replicas: Vec<(D, ReplicaId)>,
+        expect_guid: Option<&PoolGuid>,
+    ) -> Result<(Self, AssembleReport), ConfigStoreError> {
+        Self::assemble_tagged(
+            replicas.into_iter().map(|(d, id)| (d, id, ())).collect(),
+            expect_guid,
+        )
+        .await
+    }
+
+    /// Append a replica to the mirror set without disturbing existing replicas'
+    /// cached `AbPair` states. Its live slot is probed lazily on the next write.
+    pub fn push_replica(&mut self, dev: D, id: ReplicaId) {
+        self.push_replica_tagged(dev, id, ());
+    }
+
+    /// Replace the mirror's active replica set (unknown slot caches are probed
+    /// lazily before their next write).
+    pub fn set_replicas(&mut self, replicas: Vec<(D, ReplicaId)>) {
+        self.set_replicas_tagged(replicas.into_iter().map(|(d, id)| (d, id, ())).collect());
+    }
+}
+
+impl<D: BlockDev, T> ConfigMirror<D, T> {
     fn alloc_epoch(&mut self) -> Result<u64, ConfigStoreError> {
         let next = self
             .next_epoch
@@ -566,11 +635,9 @@ impl<D: BlockDev> ConfigMirror<D> {
         Ok(next)
     }
 
-    /// Format-time: initialize both A/B slots (`Page 0` at `epoch = 1`, `Page 1`
-    /// at `epoch = 2`, `seqno = 1`, `Committed`, `parent_hash = ZERO`) and flush
-    /// on every replica (`Disk` replicas first, then `Host` replicas).
-    pub async fn format(
-        replicas: Vec<(D, ReplicaId)>,
+    /// Format-time with caller-attached per-replica metadata tags `T`.
+    pub async fn format_tagged(
+        replicas: Vec<(D, ReplicaId, T)>,
         initial: ArrayMeta,
     ) -> Result<Self, ConfigStoreError> {
         if replicas.is_empty() {
@@ -579,9 +646,9 @@ impl<D: BlockDev> ConfigMirror<D> {
         let payload = ConfigPayload::try_from_meta(&initial).map_err(ConfigStoreError::Invalid)?;
         let payload_hash = payload.hash();
 
-        let mut mirror_replicas: Vec<ConfigReplica<D>> = replicas
+        let mut mirror_replicas: Vec<ConfigReplica<D, T>> = replicas
             .into_iter()
-            .map(|(dev, id)| ConfigReplica::new(dev, id))
+            .map(|(dev, id, tag)| ConfigReplica::new(dev, id, tag))
             .collect();
 
         for want_disk in [true, false] {
@@ -617,32 +684,20 @@ impl<D: BlockDev> ConfigMirror<D> {
         })
     }
 
-    /// Phase 1 of assembly (strictly READ-ONLY): read both pages `[0, 1]` of
-    /// every replica and deterministically resolve 2PC phase & lineage agreement.
-    ///
-    /// Always disk-authoritative when disk replicas exist; host-consensus when
-    /// no disk replicas are present. Issues ZERO writes so callers can inspect
-    /// the agreed config and prune `Failed`/ejected replicas (via
-    /// [`Self::retain_replicas`]) before calling [`Self::roll_forward`].
-    ///
-    /// Each [`ReplicaId::Disk`] MUST carry the replica's `meta_part_uuid` (NOT
-    /// the payload `part_uuid`). Uncommitted `Tentative(S+1)` is discarded back
-    /// to `Committed(S)` ONLY when every `MemberState::Ok` config-bearing
-    /// member's `meta_part_uuid` is present at `Committed(S)` (or, in host-only
-    /// pools with zero `Ok` config-bearing disks, when at least
-    /// `expected_host_replicas.max(distinct_hosts)` distinct host replicas hold
-    /// `Committed(S)`).
-    pub async fn read_agree(
-        replicas: Vec<(D, ReplicaId)>,
+    /// Phase 1 of assembly (strictly READ-ONLY) carrying caller-attached
+    /// per-replica metadata tags `T` alongside each replica's cached `AbPair`
+    /// and repair state.
+    pub async fn read_agree_tagged(
+        replicas: Vec<(D, ReplicaId, T)>,
         expect_guid: Option<&PoolGuid>,
     ) -> Result<Self, ConfigStoreError> {
         if replicas.is_empty() {
             return Err(ConfigStoreError::NoValidConfig);
         }
 
-        let has_any_disk = replicas.iter().any(|(_, id)| id.is_disk());
-        let host_count = replicas.iter().filter(|(_, id)| id.is_host()).count();
-        let ids: Vec<ReplicaId> = replicas.iter().map(|(_, id)| *id).collect();
+        let has_any_disk = replicas.iter().any(|(_, id, _)| id.is_disk());
+        let host_count = replicas.iter().filter(|(_, id, _)| id.is_host()).count();
+        let ids: Vec<ReplicaId> = replicas.iter().map(|(_, id, _)| *id).collect();
 
         let mut raw_slots: Vec<[Option<DecodedConfigPage>; 2]> = Vec::with_capacity(replicas.len());
         let mut best_committed: Vec<Option<(DecodedConfigPage, u8)>> =
@@ -653,7 +708,7 @@ impl<D: BlockDev> ConfigMirror<D> {
         let mut max_epoch: u64 = 0;
         let mut max_observed_seqno: u64 = 0;
 
-        for (idx, (dev, id)) in replicas.iter().enumerate() {
+        for (idx, (dev, id, _)) in replicas.iter().enumerate() {
             let slots = match read_both_slots(dev, expect_guid).await {
                 Ok(s) => s,
                 Err(ConfigStoreError::Dev(e))
@@ -746,7 +801,7 @@ impl<D: BlockDev> ConfigMirror<D> {
 
                 let expected_disk_ids = expected_disk_meta_uuids(&best_comm.meta);
                 let all_members_of_s_present = if !expected_disk_ids.is_empty() {
-                    let present_disk_ids: BTreeSet<PartUuid> = best_committed
+                    let present_disk_ids: BTreeSet<MetaPartUuid> = best_committed
                         .iter()
                         .zip(&ids)
                         .filter_map(|(opt, id)| match (opt, id) {
@@ -821,10 +876,10 @@ impl<D: BlockDev> ConfigMirror<D> {
         }
 
         let adopted_seqno = adopted.seqno;
-        let mirror_replicas: Vec<ConfigReplica<D>> = replicas
+        let mirror_replicas: Vec<ConfigReplica<D, T>> = replicas
             .into_iter()
             .enumerate()
-            .map(|(idx, (dev, id))| {
+            .map(|(idx, (dev, id, tag))| {
                 let needs_commit = host_read_errored[idx]
                     || force_repropagate_host[idx]
                     || best_committed[idx]
@@ -855,6 +910,7 @@ impl<D: BlockDev> ConfigMirror<D> {
                 ConfigReplica {
                     dev,
                     id,
+                    tag,
                     ab,
                     repair,
                 }
@@ -873,19 +929,19 @@ impl<D: BlockDev> ConfigMirror<D> {
         })
     }
 
-    /// Assembly-time agreement: convenience wrapper over
-    /// [`Self::read_agree`] + [`Self::roll_forward`].
-    pub async fn assemble(
-        replicas: Vec<(D, ReplicaId)>,
+    /// Assembly-time agreement with tags: [`Self::read_agree_tagged`] +
+    /// [`Self::roll_forward`].
+    pub async fn assemble_tagged(
+        replicas: Vec<(D, ReplicaId, T)>,
         expect_guid: Option<&PoolGuid>,
     ) -> Result<(Self, AssembleReport), ConfigStoreError> {
-        let mut mirror = Self::read_agree(replicas, expect_guid).await?;
+        let mut mirror = Self::read_agree_tagged(replicas, expect_guid).await?;
         let report = mirror.roll_forward().await?;
         Ok((mirror, report))
     }
 
     /// Filter the mirror's replica list in place by index, preserving each
-    /// retained replica's cached `AbPair` and roll-forward flags.
+    /// retained replica's tag, cached `AbPair`, and roll-forward flags.
     pub fn retain_replicas(&mut self, mut keep: impl FnMut(usize) -> bool) {
         let mut idx = 0usize;
         self.replicas.retain(|_| {
@@ -896,32 +952,79 @@ impl<D: BlockDev> ConfigMirror<D> {
     }
 
     /// Filter the mirror's replica list in place by [`ReplicaId`], preserving
-    /// each retained replica's cached `AbPair` and roll-forward flags.
+    /// each retained replica's tag, cached `AbPair`, and roll-forward flags.
     pub fn retain_replicas_by_id(&mut self, mut keep: impl FnMut(ReplicaId) -> bool) {
         self.replicas.retain(|r| keep(r.id));
     }
 
-    /// Append a replica to the mirror set without disturbing existing replicas'
-    /// cached `AbPair` states. Its live slot is probed lazily on the next write.
-    pub fn push_replica(&mut self, dev: D, id: ReplicaId) {
-        self.replicas.push(ConfigReplica::new(dev, id));
+    /// Filter the mirror's replica list in place by `(ReplicaId, &T)`,
+    /// preserving each retained replica's tag, cached `AbPair`, and
+    /// roll-forward flags.
+    pub fn retain_replicas_with_tag(&mut self, mut keep: impl FnMut(ReplicaId, &T) -> bool) {
+        self.replicas.retain(|r| keep(r.id, &r.tag));
     }
 
-    /// Transform every replica's backing device handle (e.g. upgrading cold
-    /// `FileDev` handles to `UringDev` after read-only assembly) while
-    /// preserving replica order, [`ReplicaId`], cached `AbPair` state,
-    /// roll-forward flags, and [`ArrayMeta`] state.
-    pub fn try_map_devs<D2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2>, E>
+    /// Remove the first replica matching `drop_id` and return its tag if found,
+    /// preserving every remaining replica's cached `AbPair` and repair flags.
+    pub fn remove_replica_by_id(&mut self, drop_id: ReplicaId) -> Option<T> {
+        let pos = self.replicas.iter().position(|r| r.id == drop_id)?;
+        Some(self.replicas.remove(pos).tag)
+    }
+
+    /// Filter and transform per-replica tags `T -> T2`, preserving each
+    /// retained replica's device handle, [`ReplicaId`], cached `AbPair`, and
+    /// roll-forward flags.
+    pub fn filter_map_tags<T2>(
+        self,
+        mut f: impl FnMut(ReplicaId, T) -> Option<T2>,
+    ) -> ConfigMirror<D, T2> {
+        let mut replicas = Vec::with_capacity(self.replicas.len());
+        for rep in self.replicas {
+            if let Some(tag) = f(rep.id, rep.tag) {
+                replicas.push(ConfigReplica {
+                    dev: rep.dev,
+                    id: rep.id,
+                    tag,
+                    ab: rep.ab,
+                    repair: rep.repair,
+                });
+            }
+        }
+        ConfigMirror {
+            replicas,
+            pending: self.pending,
+            seqno: self.seqno,
+            committed_hash: self.committed_hash,
+            parent_hash: self.parent_hash,
+            next_seqno: self.next_seqno,
+            next_epoch: self.next_epoch,
+            current: self.current,
+        }
+    }
+
+    /// Append a tagged replica to the mirror set without disturbing existing
+    /// replicas' cached `AbPair` states. Its live slot is probed lazily on the
+    /// next write.
+    pub fn push_replica_tagged(&mut self, dev: D, id: ReplicaId, tag: T) {
+        self.replicas.push(ConfigReplica::new(dev, id, tag));
+    }
+
+    /// Transform every replica's backing device handle and tag (e.g. upgrading
+    /// cold `FileDev` handles to `UringDev` while stripping assembly-only
+    /// coordinates) while preserving replica order, [`ReplicaId`], cached
+    /// `AbPair` state, roll-forward flags, and [`ArrayMeta`] state.
+    pub fn try_map_replicas<D2, T2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2, T2>, E>
     where
         D2: BlockDev,
-        F: FnMut(D) -> Result<D2, E>,
+        F: FnMut(D, ReplicaId, T) -> Result<(D2, T2), E>,
     {
         let mut replicas = Vec::with_capacity(self.replicas.len());
         for rep in self.replicas {
-            let dev = f(rep.dev)?;
+            let (dev, tag) = f(rep.dev, rep.id, rep.tag)?;
             replicas.push(ConfigReplica {
                 dev,
                 id: rep.id,
+                tag,
                 ab: rep.ab,
                 repair: rep.repair,
             });
@@ -938,18 +1041,44 @@ impl<D: BlockDev> ConfigMirror<D> {
         })
     }
 
-    /// Replace the mirror's active replica set (unknown slot caches are probed
-    /// lazily before their next write).
-    pub fn set_replicas(&mut self, replicas: Vec<(D, ReplicaId)>) {
+    /// Transform every replica's backing device handle while preserving tags,
+    /// replica order, [`ReplicaId`], cached `AbPair` state, roll-forward flags,
+    /// and [`ArrayMeta`] state.
+    pub fn try_map_devs<D2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2, T>, E>
+    where
+        D2: BlockDev,
+        F: FnMut(D) -> Result<D2, E>,
+    {
+        self.try_map_replicas(|dev, _id, tag| Ok((f(dev)?, tag)))
+    }
+
+    /// Replace the mirror's active tagged replica set (unknown slot caches are
+    /// probed lazily before their next write).
+    pub fn set_replicas_tagged(&mut self, replicas: Vec<(D, ReplicaId, T)>) {
         self.replicas = replicas
             .into_iter()
-            .map(|(dev, id)| ConfigReplica::new(dev, id))
+            .map(|(dev, id, tag)| ConfigReplica::new(dev, id, tag))
             .collect();
     }
 
     /// Read-only view over all active replicas (`(&D, ReplicaId)`).
     pub fn replicas(&self) -> impl Iterator<Item = (&D, ReplicaId)> {
         self.replicas.iter().map(|r| (&r.dev, r.id))
+    }
+
+    /// Read-only view over all active replicas with their tags (`(&D, ReplicaId, &T)`).
+    pub fn replicas_with_tags(&self) -> impl Iterator<Item = (&D, ReplicaId, &T)> {
+        self.replicas.iter().map(|r| (&r.dev, r.id, &r.tag))
+    }
+
+    /// Read-only view over per-replica tags in replica order.
+    pub fn tags(&self) -> impl Iterator<Item = &T> {
+        self.replicas.iter().map(|r| &r.tag)
+    }
+
+    /// Look up the tag for the first replica matching `id`.
+    pub fn tag_for(&self, id: ReplicaId) -> Option<&T> {
+        self.replicas.iter().find(|r| r.id == id).map(|r| &r.tag)
     }
 
     /// Number of active `Disk` replicas in this mirror set.
@@ -1327,7 +1456,7 @@ mod tests {
     use super::*;
     use crate::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MAX_HOST_CONFIG_REPLICAS,
-        MemberMeta, MemberRoleSpec, PartUuid, PoolName,
+        MemberMeta, MemberRoleSpec, MetaPartUuid, PayloadPartUuid, PoolName,
     };
     use crate::parity::{DataSlot, ParityKind};
     use crate::test_support::{MemDev, block_on};
@@ -1336,12 +1465,16 @@ mod tests {
         PoolGuid::from_bytes([seed; 16]).unwrap()
     }
 
-    fn part_uuid(seed: u8) -> PartUuid {
-        PartUuid::from_bytes([seed; 16]).unwrap()
+    fn part_uuid(seed: u8) -> PayloadPartUuid {
+        PayloadPartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn meta_part_uuid(seed: u8) -> MetaPartUuid {
+        MetaPartUuid::from_bytes([seed; 16]).unwrap()
     }
 
     fn meta_id(seed: u8) -> ReplicaId {
-        ReplicaId::Disk(part_uuid(seed.wrapping_add(0x80)))
+        ReplicaId::Disk(meta_part_uuid(seed.wrapping_add(0x80)))
     }
 
     fn pool_name(s: &str) -> PoolName {
@@ -1354,7 +1487,7 @@ mod tests {
             DataSlot::new(slot).unwrap(),
             MemberState::Ok,
             1 << 20,
-            Some(part_uuid(seed.wrapping_add(0x80))),
+            Some(meta_part_uuid(seed.wrapping_add(0x80))),
         )
     }
 
@@ -1365,7 +1498,7 @@ mod tests {
             MemberState::Ok,
             1 << 20,
             0,
-            Some(part_uuid(seed.wrapping_add(0x80))),
+            Some(meta_part_uuid(seed.wrapping_add(0x80))),
             None,
         )
     }
@@ -2437,6 +2570,134 @@ mod tests {
             };
             assert_eq!(err, "boom");
             assert_eq!(seen, 2);
+        });
+    }
+
+    #[test]
+    fn tagged_mirror_ops_preserve_ab_cache_and_repair_state() {
+        block_on(async {
+            let m = meta();
+            let d0 = cfg_dev();
+            let d1 = cfg_dev();
+            let h0 = cfg_dev();
+            let h1 = cfg_dev();
+
+            let mut formatted = ConfigMirror::format_tagged(
+                vec![
+                    (d0.clone(), meta_id(1), "d0"),
+                    (d1.clone(), meta_id(2), "d1"),
+                    (h0.clone(), ReplicaId::Host(0), "h0"),
+                    (h1.clone(), ReplicaId::Host(1), "h1"),
+                ],
+                m.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                formatted
+                    .update(|doc| doc.array_name = pool_name("tagged-v2"))
+                    .await
+                    .unwrap(),
+                2
+            );
+            // Corrupt h1 so read_agree_tagged marks it Commit while others keep cached AbPairs.
+            h1.data.borrow_mut().fill(0);
+
+            let mirror = ConfigMirror::read_agree_tagged(
+                vec![
+                    (d0.clone(), meta_id(1), 10usize),
+                    (d1.clone(), meta_id(2), 20usize),
+                    (h0.clone(), ReplicaId::Host(0), 30usize),
+                    (h1.clone(), ReplicaId::Host(1), 40usize),
+                ],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(mirror.tag_for(meta_id(1)), Some(&10));
+            assert_eq!(mirror.tag_for(ReplicaId::Host(1)), Some(&40));
+            assert_eq!(mirror.tag_for(meta_id(99)), None);
+            let orig_d1 = (
+                mirror.replicas[1].ab.map(|p| (p.live_slot(), p.epoch())),
+                mirror.replicas[1].repair,
+            );
+            let orig_h1 = (
+                mirror.replicas[3].ab.map(|p| (p.live_slot(), p.epoch())),
+                mirror.replicas[3].repair,
+            );
+            assert!(orig_d1.0.is_some());
+            assert!(matches!(orig_h1.1, ReplicaRepair::Commit { .. }));
+
+            // filter_map_tags drops d0 and transforms retained tags while preserving AbPair & repair.
+            let mut filtered = mirror.filter_map_tags(|id, tag| {
+                if id == meta_id(1) {
+                    None
+                } else {
+                    Some(format!("tag-{tag}"))
+                }
+            });
+            let tags: Vec<&str> = filtered.tags().map(String::as_str).collect();
+            assert_eq!(tags, vec!["tag-20", "tag-30", "tag-40"]);
+            assert_eq!(
+                (
+                    filtered.replicas[0].ab.map(|p| (p.live_slot(), p.epoch())),
+                    filtered.replicas[0].repair,
+                ),
+                orig_d1
+            );
+            assert_eq!(
+                (
+                    filtered.replicas[2].ab.map(|p| (p.live_slot(), p.epoch())),
+                    filtered.replicas[2].repair,
+                ),
+                orig_h1
+            );
+
+            // remove_replica_by_id returns the dropped tag and keeps remaining state intact.
+            assert_eq!(
+                filtered.remove_replica_by_id(ReplicaId::Host(0)),
+                Some("tag-30".to_string())
+            );
+            assert_eq!(filtered.remove_replica_by_id(ReplicaId::Host(99)), None);
+            assert_eq!(
+                filtered.tags().map(String::as_str).collect::<Vec<_>>(),
+                vec!["tag-20", "tag-40"]
+            );
+
+            // try_map_replicas maps device & tag while preserving AbPair & repair.
+            let mut mapped = filtered
+                .try_map_replicas(|dev, _id, tag| -> Result<(MemDev, usize), &'static str> {
+                    Ok((dev, tag.len()))
+                })
+                .unwrap();
+            assert_eq!(mapped.tags().copied().collect::<Vec<_>>(), vec![6, 6]);
+            assert_eq!(
+                (
+                    mapped.replicas[0].ab.map(|p| (p.live_slot(), p.epoch())),
+                    mapped.replicas[0].repair,
+                ),
+                orig_d1
+            );
+            assert_eq!(
+                (
+                    mapped.replicas[1].ab.map(|p| (p.live_slot(), p.epoch())),
+                    mapped.replicas[1].repair,
+                ),
+                orig_h1
+            );
+
+            // retain_replicas_with_tag keeps only matching replicas and preserves state.
+            mapped.retain_replicas_with_tag(|id, &len| id == meta_id(2) && len == 6);
+            assert_eq!(mapped.total_replicas(), 1);
+            assert_eq!(mapped.replicas[0].id, meta_id(2));
+            assert_eq!(
+                (
+                    mapped.replicas[0].ab.map(|p| (p.live_slot(), p.epoch())),
+                    mapped.replicas[0].repair,
+                ),
+                orig_d1
+            );
         });
     }
 }

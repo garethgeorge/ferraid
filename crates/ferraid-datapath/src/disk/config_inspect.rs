@@ -205,7 +205,7 @@ pub fn resolve_config_replica_locations(
                         ConfigReplicaKind::GptMetaPartition
                     },
                     disk_guid: rep.disk_guid,
-                    part_uuid: rep.part_uuid,
+                    part_uuid: rep.part_uuid.map(|u| u.as_guid()),
                     slice_offset: (!whole).then_some(rep.slice_off),
                     slice_len: (!whole).then_some(rep.slice_len),
                 });
@@ -265,7 +265,7 @@ mod tests {
     use ferraid_core::format::config_page::SlotInspectStatus;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
-        MemberState, PartUuid, PoolGuid, PoolName,
+        MemberState, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
 
@@ -292,14 +292,14 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(guid(10)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(10)).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     16 << 20,
                     None,
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(guid(20)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(20)).unwrap(),
                     ParityKind::P,
                     MemberState::Ok,
                     16 << 20,
@@ -509,7 +509,7 @@ mod tests {
         let meta_part = tbl
             .find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)
             .unwrap();
-        let meta_pu = meta_part.part_uuid_typed().unwrap();
+        let meta_pu = meta_part.meta_part_uuid().unwrap();
         let slice = FileDev::from_file(f)
             .unwrap()
             .slice(meta_part.start_bytes(lbs), meta_part.len_bytes(lbs))

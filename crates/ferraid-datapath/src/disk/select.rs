@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use ferraid_core::config_store::DecodedConfigPage;
-use ferraid_core::meta::{ArrayMeta, Guid, PartUuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::host_config::{
     host_config_paths_for_pool, normalized_hex_prefix, scan_host_configs_in_dirs,
@@ -278,10 +278,10 @@ pub fn select_pool(
     };
 
     let best_meta = best_page.meta.clone();
-    let expected_meta_uuids: BTreeSet<Guid> = best_meta
+    let expected_meta_uuids: BTreeSet<MetaPartUuid> = best_meta
         .members
         .iter()
-        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .filter_map(|m| m.meta_part_uuid)
         .collect();
     let disk_config_slices: Vec<ProbedConfigSlice> = disks
         .iter()
@@ -404,19 +404,19 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(guid(1)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(1)).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     16 << 20,
-                    Some(PartUuid::try_from(guid(2)).unwrap()),
+                    Some(MetaPartUuid::try_from(guid(2)).unwrap()),
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(guid(3)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(3)).unwrap(),
                     ParityKind::P,
                     MemberState::Ok,
                     16 << 20,
                     0,
-                    Some(PartUuid::try_from(guid(4)).unwrap()),
+                    Some(MetaPartUuid::try_from(guid(4)).unwrap()),
                     None,
                 ),
             ],

@@ -1452,7 +1452,7 @@ mod tests {
             after_dry[0]
                 .1
                 .meta
-                .member(ferraid_core::meta::PartUuid::try_from(d0_guid).unwrap())
+                .member(ferraid_core::meta::PayloadPartUuid::try_from(d0_guid).unwrap())
                 .unwrap()
                 .part_uuid
                 .as_guid(),
@@ -1489,7 +1489,7 @@ mod tests {
             after_human[0]
                 .1
                 .meta
-                .member(ferraid_core::meta::PartUuid::try_from(d0_new_p1).unwrap())
+                .member(ferraid_core::meta::PayloadPartUuid::try_from(d0_new_p1).unwrap())
                 .is_some()
         );
         let lp = pool_admin::open_pool_in(

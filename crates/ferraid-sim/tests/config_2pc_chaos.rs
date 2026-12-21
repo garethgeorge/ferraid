@@ -29,7 +29,7 @@ use ferraid_core::format::config_page::{
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
-    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive};
@@ -57,8 +57,14 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
-    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::PayloadPartUuid {
+    ferraid_core::meta::PayloadPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero payload part uuid")
+}
+
+fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::MetaPartUuid {
+    ferraid_core::meta::MetaPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero meta part uuid")
 }
 
 fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
@@ -75,22 +81,22 @@ fn doc_with_placement(
     for i in 0..n_data {
         let has_config = matches!(placement, ConfigPlacement::All);
         members.push(MemberMeta::new_data(
-            make_part_uuid(0xD0, i as u8, seed),
+            make_payload_uuid(0xD0, i as u8, seed),
             DataSlot::new(i as u8).expect("valid data slot"),
             MemberState::Ok,
             USABLE_LEN,
-            has_config.then(|| make_part_uuid(0xF0, i as u8, seed)),
+            has_config.then(|| make_meta_uuid(0xF0, i as u8, seed)),
         ));
     }
     for j in 0..n_parity {
         let has_config = matches!(placement, ConfigPlacement::All | ConfigPlacement::Parity);
         members.push(MemberMeta::new_parity(
-            make_part_uuid(0xE0, j as u8, seed),
+            make_payload_uuid(0xE0, j as u8, seed),
             ParityKind::try_from(j as u8).expect("valid parity kind"),
             MemberState::Ok,
             USABLE_LEN,
             0,
-            has_config.then(|| make_part_uuid(0xF1, j as u8, seed)),
+            has_config.then(|| make_meta_uuid(0xF1, j as u8, seed)),
             None,
         ));
     }
@@ -135,14 +141,17 @@ fn make_host_dev(seed: u64, tag: &str) -> SimDev {
     SimDev::new(CONFIG_BYTES, substream(seed, tag))
 }
 
-fn disk_meta_ids(meta: &ArrayMeta) -> Vec<PartUuid> {
+fn disk_meta_ids(meta: &ArrayMeta) -> Vec<ferraid_core::meta::MetaPartUuid> {
     meta.members
         .iter()
         .filter_map(|m| m.meta_part_uuid)
         .collect()
 }
 
-fn disk_only(devs: &[SimDev], ids: &[PartUuid]) -> Vec<(SimDev, ReplicaId)> {
+fn disk_only(
+    devs: &[SimDev],
+    ids: &[ferraid_core::meta::MetaPartUuid],
+) -> Vec<(SimDev, ReplicaId)> {
     assert_eq!(devs.len(), ids.len());
     devs.iter()
         .zip(ids.iter())
@@ -154,7 +163,11 @@ fn host_only(host: &SimDev) -> Vec<(SimDev, ReplicaId)> {
     vec![(host.clone(), ReplicaId::Host(0))]
 }
 
-fn disk_and_host(disks: &[SimDev], ids: &[PartUuid], host: &SimDev) -> Vec<(SimDev, ReplicaId)> {
+fn disk_and_host(
+    disks: &[SimDev],
+    ids: &[ferraid_core::meta::MetaPartUuid],
+    host: &SimDev,
+) -> Vec<(SimDev, ReplicaId)> {
     let mut out = disk_only(disks, ids);
     out.push((host.clone(), ReplicaId::Host(0)));
     out
@@ -178,7 +191,7 @@ fn strip_lineage(mut m: ArrayMeta) -> ArrayMeta {
 fn assemble_host(
     ex: &mut SimExecutor,
     disks: &[SimDev],
-    ids: &[PartUuid],
+    ids: &[ferraid_core::meta::MetaPartUuid],
     host: &SimDev,
     expect_guid: PoolGuid,
 ) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
@@ -191,7 +204,7 @@ fn assemble_host(
 fn read_agree_host(
     ex: &mut SimExecutor,
     disks: &[SimDev],
-    ids: &[PartUuid],
+    ids: &[ferraid_core::meta::MetaPartUuid],
     host: &SimDev,
     expect_guid: PoolGuid,
 ) -> Result<ConfigMirror<SimDev>, ConfigStoreError> {
@@ -204,7 +217,7 @@ fn read_agree_host(
 fn read_agree_disks(
     ex: &mut SimExecutor,
     disks: &[SimDev],
-    ids: &[PartUuid],
+    ids: &[ferraid_core::meta::MetaPartUuid],
     expect_guid: PoolGuid,
 ) -> Result<ConfigMirror<SimDev>, ConfigStoreError> {
     let replicas = disk_only(disks, ids);

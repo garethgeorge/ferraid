@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PartUuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_proto::status::{
     ArrayState, EventKind, FailureReason, JobOutcome, MetadataStatus, Severity,
 };
@@ -260,7 +260,10 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
         Some(&self.0.doorbell)
     }
 
-    fn unhealthy_disk_guids(&mut self, doc: &ArrayMeta) -> BTreeSet<Guid> {
+    fn unhealthy_disk_guids(
+        &mut self,
+        doc: &ArrayMeta,
+    ) -> BTreeSet<ferraid_core::meta::PayloadPartUuid> {
         let health = self.0.core.health();
         doc.members_with_refs()
             .filter(|(_, dref)| {
@@ -269,7 +272,7 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
                     .find(|&&(d, _)| d == *dref)
                     .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
             })
-            .map(|(m, _)| m.part_uuid.as_guid())
+            .map(|(m, _)| m.part_uuid)
             .collect()
     }
 
@@ -284,10 +287,10 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
             .record_config_io_timing(doc, active_guids, elapsed_us, failed_guid);
     }
 
-    fn on_disk_fatal(&mut self, doc: &ArrayMeta, dead_guid: Guid) {
+    fn on_disk_fatal(&mut self, doc: &ArrayMeta, dead_guid: ferraid_core::meta::PayloadPartUuid) {
         if let Some((_, dref)) = doc
             .members_with_refs()
-            .find(|(m, _)| m.part_uuid.as_guid() == dead_guid)
+            .find(|(m, _)| m.part_uuid == dead_guid)
         {
             self.0.core.fail_disk(dref);
         }
@@ -314,7 +317,11 @@ impl CoordState {
 
     pub(super) async fn commit_config_adding_replica(
         &self,
-        extra: Option<(Guid, PartUuid, UringDev)>,
+        extra: Option<(
+            ferraid_core::meta::PayloadPartUuid,
+            ferraid_core::meta::MetaPartUuid,
+            UringDev,
+        )>,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
         let mut guard = self.config.lock().await;

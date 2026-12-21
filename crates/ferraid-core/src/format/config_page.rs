@@ -32,9 +32,9 @@ use crate::format::sealed::{
     is_all_zero,
 };
 use crate::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, LineageEntry,
-    MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRoleSpec, MemberState,
-    MetaError, PartUuid, PoolGuid, PoolName,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, IntentPartUuid,
+    LineageEntry, MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRoleSpec,
+    MemberState, MetaError, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use crate::parity::{DataSlot, ParityKind};
 
@@ -542,9 +542,9 @@ impl ConfigPage {
             if flags & !ALL_MEMBER_FLAGS != 0 {
                 return Err(ConfigDecodeError::UnknownMemberFlags(flags));
             }
-            let part_uuid =
-                PartUuid::from_bytes(wm.part_uuid).map_err(ConfigDecodeError::InvalidMeta)?;
-            let meta_part_uuid = PartUuid::try_from_bytes(wm.meta_part_uuid);
+            let part_uuid = PayloadPartUuid::from_bytes(wm.part_uuid)
+                .map_err(ConfigDecodeError::InvalidMeta)?;
+            let meta_part_uuid = MetaPartUuid::try_from_bytes(wm.meta_part_uuid);
             let state = if (flags & MEMBER_FLAG_IS_FAILED) != 0 {
                 MemberState::Failed
             } else {
@@ -556,7 +556,7 @@ impl ConfigPage {
                     .ok_or(ConfigDecodeError::InvalidMemberSlot(wm.slot))?;
                 used_parity_slots[kind as usize] = true;
                 let pe = &self.payload.parity_extra[kind as usize];
-                let intent_part_uuid = PartUuid::try_from_bytes(pe.intent_part_uuid);
+                let intent_part_uuid = IntentPartUuid::try_from_bytes(pe.intent_part_uuid);
                 MemberRoleSpec::Parity {
                     kind,
                     parity_epoch: pe.parity_epoch.get(),
@@ -693,8 +693,16 @@ mod tests {
         PoolGuid::from_bytes([seed; 16]).unwrap()
     }
 
-    fn part_uuid(seed: u8) -> PartUuid {
-        PartUuid::from_bytes([seed; 16]).unwrap()
+    fn part_uuid(seed: u8) -> PayloadPartUuid {
+        PayloadPartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn meta_part_uuid(seed: u8) -> MetaPartUuid {
+        MetaPartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn intent_part_uuid(seed: u8) -> IntentPartUuid {
+        IntentPartUuid::from_bytes([seed; 16]).unwrap()
     }
 
     fn pool_name(s: &str) -> PoolName {
@@ -724,7 +732,7 @@ mod tests {
                     DataSlot::new(5).unwrap(),
                     MemberState::Failed,
                     4 << 20,
-                    Some(part_uuid(0x92)),
+                    Some(meta_part_uuid(0x92)),
                 ),
                 MemberMeta::new_parity(
                     part_uuid(0x21),
@@ -732,8 +740,8 @@ mod tests {
                     MemberState::Ok,
                     4 << 20,
                     3,
-                    Some(part_uuid(0xA1)),
-                    Some(part_uuid(0xB1)),
+                    Some(meta_part_uuid(0xA1)),
+                    Some(intent_part_uuid(0xB1)),
                 ),
                 MemberMeta::new_parity(
                     part_uuid(0x22),
@@ -741,7 +749,7 @@ mod tests {
                     MemberState::Ok,
                     4 << 20,
                     7,
-                    Some(part_uuid(0xA2)),
+                    Some(meta_part_uuid(0xA2)),
                     None,
                 ),
             ],
@@ -814,7 +822,10 @@ mod tests {
             assert_eq!(dec.meta, meta);
             assert!(!dec.meta.members[0].has_config());
             assert_eq!(dec.meta.members[0].meta_part_uuid, None);
-            assert_eq!(dec.meta.members[1].meta_part_uuid, Some(part_uuid(0x92)));
+            assert_eq!(
+                dec.meta.members[1].meta_part_uuid,
+                Some(meta_part_uuid(0x92))
+            );
             assert_eq!(dec.meta.io_align, 512);
             assert_eq!(dec.meta.expected_host_replicas, 3);
         }
@@ -846,7 +857,7 @@ mod tests {
                 DataSlot::new(i * 3).unwrap(),
                 MemberState::Ok,
                 1 << 20,
-                Some(part_uuid(i + 100)),
+                Some(meta_part_uuid(i + 100)),
             ));
         }
         for (j, kind) in ParityKind::ALL.into_iter().enumerate() {
@@ -857,8 +868,8 @@ mod tests {
                 MemberState::Ok,
                 1 << 20,
                 j as u64 + 1,
-                Some(part_uuid(220 + j)),
-                Some(part_uuid(240 + j)),
+                Some(meta_part_uuid(220 + j)),
+                Some(intent_part_uuid(240 + j)),
             ));
         }
         let meta = ArrayMeta {

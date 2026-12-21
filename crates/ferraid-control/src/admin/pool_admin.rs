@@ -30,8 +30,8 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid,
-    PoolName,
+    ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid,
+    PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT};
 
@@ -58,7 +58,7 @@ use ferraid_datapath::disk::preflight::{
 };
 use ferraid_datapath::disk::probe::ProbeOptions;
 use ferraid_datapath::disk::rebuild_state::{
-    member_matches_part_uuid, read_rebuild_state, rebuild_state_path, remove_rebuild_state,
+    read_rebuild_state, rebuild_state_path, remove_rebuild_state,
 };
 use ferraid_datapath::disk::select::{
     PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool,
@@ -72,10 +72,9 @@ pub struct LocatedPool {
     /// Its committed seqno.
     pub seqno: u64,
     /// Unified monomorphized config mirror (`ReplicaId::Disk(meta_part_uuid)`
-    /// Partition 2 slices followed by `ReplicaId::Host(idx)` `config.img` replicas).
-    pub mirror: ConfigMirror<FileDev>,
-    /// Tags aligned 1:1 with `mirror.replicas()`.
-    pub mirror_tags: Vec<MirrorReplicaTag>,
+    /// Partition 2 slices followed by `ReplicaId::Host(idx)` `config.img` replicas),
+    /// tagged 1:1 with [`MirrorReplicaTag`].
+    pub mirror: ConfigMirror<FileDev, MirrorReplicaTag>,
     /// Located member disks by member GPT payload UUID (`part_uuid`).
     pub disks: BTreeMap<Guid, OfflineDisk>,
     /// Whether this pool has a local `config.img` in any configured host config dir.
@@ -137,7 +136,6 @@ fn open_pool_internal(
         meta: off.meta,
         seqno: off.seqno,
         mirror: off.mirror,
-        mirror_tags: off.mirror_tags,
         disks: off.disks,
         locality: off.locality,
         host_config_dirs: resolve_host_config_dirs(host_config_dirs),
@@ -251,40 +249,30 @@ fn open_pool_locked_with_rw_spec(
 
 fn sync_and_commit_offline_update(
     lp: &mut LocatedPool,
-    exclude: Option<Guid>,
-    extra: Vec<(Guid, PartUuid, FileDev)>,
+    exclude: Option<PayloadPartUuid>,
+    extra: Vec<(PayloadPartUuid, MetaPartUuid, FileDev)>,
     context: &str,
     edit: impl FnOnce(&mut ArrayMeta),
 ) -> Result<(u64, usize)> {
-    let extra_guids: BTreeSet<Guid> = extra.iter().map(|(g, _, _)| *g).collect();
-    let keep_mask: Vec<bool> = lp
-        .mirror_tags
-        .iter()
-        .map(|tag| match tag {
-            MirrorReplicaTag::Host(_) => true,
-            MirrorReplicaTag::Disk(g) => {
-                Some(*g) != exclude
-                    && !extra_guids.contains(g)
-                    && PartUuid::try_from(*g).ok().is_some_and(|pg| {
-                        lp.meta
-                            .member(pg)
-                            .is_some_and(|m| m.state == MemberState::Ok && m.has_config())
-                    })
-            }
-        })
-        .collect();
-    lp.mirror
-        .retain_replicas(|idx| keep_mask.get(idx).copied().unwrap_or(false));
-    let mut k = 0usize;
-    lp.mirror_tags.retain(|_| {
-        let keep = keep_mask.get(k).copied().unwrap_or(false);
-        k += 1;
-        keep
+    let extra_pus: BTreeSet<PayloadPartUuid> = extra.iter().map(|(g, _, _)| *g).collect();
+    lp.mirror.retain_replicas_with_tag(|_id, tag| match tag {
+        MirrorReplicaTag::Host(_) => true,
+        MirrorReplicaTag::Disk(g) => {
+            Some(*g) != exclude
+                && !extra_pus.contains(g)
+                && lp
+                    .meta
+                    .member(*g)
+                    .is_some_and(|m| m.state == MemberState::Ok && m.has_config())
+        }
     });
 
-    for (guid, meta_pu, dev) in extra {
-        lp.mirror.push_replica(dev, ReplicaId::Disk(meta_pu));
-        lp.mirror_tags.push(MirrorReplicaTag::Disk(guid));
+    for (part_uuid, meta_pu, dev) in extra {
+        lp.mirror.push_replica_tagged(
+            dev,
+            ReplicaId::Disk(meta_pu),
+            MirrorReplicaTag::Disk(part_uuid),
+        );
     }
 
     let replica_count = lp.mirror.total_replicas();
@@ -595,7 +583,7 @@ pub fn add_data_disks_with_options(
 
     let mut new_members = Vec::with_capacity(new_data.len());
     let mut added = Vec::with_capacity(new_data.len());
-    let mut extra_mirror_disks: Vec<(Guid, PartUuid, FileDev)> = Vec::new();
+    let mut extra_mirror_disks: Vec<(PayloadPartUuid, MetaPartUuid, FileDev)> = Vec::new();
     let mut held_locks: Vec<AnyExclusiveBacking> = Vec::new();
     let mut wrote_block_gpt = false;
 
@@ -612,7 +600,7 @@ pub fn add_data_disks_with_options(
                 if let Some(meta_slice) = fmt.meta_slice {
                     let meta_pu = meta_part_uuid
                         .context("formatted meta partition slice missing meta_part_uuid")?;
-                    extra_mirror_disks.push((part_uuid.as_guid(), meta_pu, meta_slice));
+                    extra_mirror_disks.push((part_uuid, meta_pu, meta_slice));
                 }
                 added.push((label, part_uuid.as_guid(), path.clone()));
                 new_members.push(MemberMeta::new_data(
@@ -825,10 +813,10 @@ fn remove_disk_inner_with_wiper(
                 continue;
             }
             if let Some(mpu) = m.meta_part_uuid {
-                keep_part_uuids.insert(mpu);
+                keep_part_uuids.insert(mpu.into());
             }
             if let Some(ipu) = m.intent_part_uuid() {
-                keep_part_uuids.insert(ipu);
+                keep_part_uuids.insert(ipu.into());
             }
             if let Some(od) = lp.disks.get(&m.part_uuid.as_guid()) {
                 for k in [od.payload_key, od.meta_key, od.intent_key]
@@ -903,7 +891,7 @@ fn remove_disk_inner_with_wiper(
     let config_placement = lp.meta.config_placement;
     let (seqno, _) = sync_and_commit_offline_update(
         lp,
-        Some(target.part_uuid.as_guid()),
+        Some(target.part_uuid),
         Vec::new(),
         "commit config update",
         |m| {
@@ -919,7 +907,7 @@ fn remove_disk_inner_with_wiper(
         .unwrap_or_else(|| lp.intent_log_dir.clone());
     let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
     if let Ok(Some(rstate)) = read_rebuild_state(&rstate_path)
-        && member_matches_part_uuid(&target, rstate.old_part_uuid)
+        && target.part_uuid == rstate.old_part_uuid
     {
         let _ = remove_rebuild_state(&rstate_path);
     }
@@ -942,10 +930,10 @@ fn remove_disk_inner_with_wiper(
     // BEFORE dropping `locked` (`pool.lock` + device `flock`s).
     let mut target_part_uuids = BTreeSet::new();
     if let Some(mpu) = target.meta_part_uuid {
-        target_part_uuids.insert(mpu);
+        target_part_uuids.insert(mpu.into());
     }
     if let Some(ipu) = target.intent_part_uuid() {
-        target_part_uuids.insert(ipu);
+        target_part_uuids.insert(ipu.into());
     }
     let mut wiped_paths: Vec<PathBuf> = Vec::new();
     let mut wipe_errors: Vec<(PathBuf, String)> = Vec::new();
@@ -1089,25 +1077,13 @@ pub fn import_pool(
     reps.sort_by_key(|r| r.key);
     let mut locked_devs: BTreeMap<DeviceKey, FileDev> = BTreeMap::new();
     let mut replica_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
-    let mut replica_meta_uuids: Vec<Option<Guid>> = Vec::new();
-
     for rep in &reps {
-        let meta_pu = rep
-            .part_uuid
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "metadata partition {} is missing PARTUUID",
-                    rep.path.display()
-                )
-            })
-            .and_then(|u| {
-                PartUuid::try_from(u).with_context(|| {
-                    format!(
-                        "metadata partition {} has zero PARTUUID",
-                        rep.path.display()
-                    )
-                })
-            })?;
+        let meta_pu = rep.part_uuid.ok_or_else(|| {
+            anyhow::anyhow!(
+                "metadata partition {} is missing valid non-zero PARTUUID",
+                rep.path.display()
+            )
+        })?;
         let fdev = if let Some(d) = locked_devs.get(&rep.key) {
             d.clone()
         } else {
@@ -1126,7 +1102,6 @@ pub fn import_pool(
             .slice(rep.slice_off, rep.slice_len)
             .map_err(|e| anyhow::anyhow!("metadata slice on {}: {e}", rep.path.display()))?;
         replica_inputs.push((slice, ReplicaId::Disk(meta_pu)));
-        replica_meta_uuids.push(Some(meta_pu.as_guid()));
     }
 
     // RAII staging guard declared BEFORE open fds so any error before `try_update`
@@ -1137,7 +1112,6 @@ pub fn import_pool(
     for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
         let hdev = staging.stage_config_img(cfg_path)?;
         replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
-        replica_meta_uuids.push(None);
     }
 
     let pool_guid = PoolGuid::try_from(array_guid).context("pool GUID must be non-zero")?;
@@ -1145,15 +1119,15 @@ pub fn import_pool(
         .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
 
     let agreed = mirror.current();
-    let active_meta_uuids: BTreeSet<Guid> = agreed
+    let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
         .members
         .iter()
         .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid.map(PartUuid::as_guid))
+        .filter_map(|m| m.meta_part_uuid)
         .collect();
-    mirror.retain_replicas(|idx| match replica_meta_uuids.get(idx).copied().flatten() {
-        Some(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
-        None => true,
+    mirror.retain_replicas_by_id(|id| match id {
+        ReplicaId::Disk(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
+        ReplicaId::Host(_) => true,
     });
 
     // Pre-stage and lock `assume_clean` host intent files BEFORE `try_update` so an
@@ -1312,8 +1286,8 @@ pub fn rebind_disks_with_devices(
         );
 
         updates.push((
-            member.part_uuid,
-            probed.part_uuid,
+            member.part_uuid.into(),
+            probed.part_uuid.into(),
             member.label(),
             new_path.clone(),
         ));
@@ -1321,12 +1295,10 @@ pub fn rebind_disks_with_devices(
 
     let mut preview = lp.meta.clone();
     for (old_uuid, new_uuid, _, _) in &updates {
-        if let Some(mm) = preview
-            .members
-            .iter_mut()
-            .find(|x| x.part_uuid == *old_uuid)
-        {
-            mm.part_uuid = *new_uuid;
+        let old_pu = PayloadPartUuid::from_guid(old_uuid.as_guid()).expect("member uuid non-zero");
+        let new_pu = PayloadPartUuid::from_guid(new_uuid.as_guid()).expect("probed uuid non-zero");
+        if let Some(mm) = preview.members.iter_mut().find(|x| x.part_uuid == old_pu) {
+            mm.part_uuid = new_pu;
         }
     }
     preview
@@ -1340,8 +1312,12 @@ pub fn rebind_disks_with_devices(
         "commit rebound member partition UUIDs",
         |m| {
             for (old_uuid, new_uuid, _, _) in &updates {
-                if let Some(mm) = m.members.iter_mut().find(|x| x.part_uuid == *old_uuid) {
-                    mm.part_uuid = *new_uuid;
+                let old_pu =
+                    PayloadPartUuid::from_guid(old_uuid.as_guid()).expect("member uuid non-zero");
+                let new_pu =
+                    PayloadPartUuid::from_guid(new_uuid.as_guid()).expect("probed uuid non-zero");
+                if let Some(mm) = m.members.iter_mut().find(|x| x.part_uuid == old_pu) {
+                    mm.part_uuid = new_pu;
                 }
             }
         },
@@ -1889,7 +1865,7 @@ mod tests {
                 .part_uuid;
             let (seq, _) = sync_and_commit_offline_update(
                 &mut lp,
-                Some(d1_guid.as_guid()),
+                Some(d1_guid),
                 Vec::new(),
                 "mark d1 failed",
                 |m| {
@@ -2574,7 +2550,7 @@ mod tests {
         use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN};
         use ferraid_core::parity::ParityKind;
         let mk = |role: MemberRole, slot: u8, seed: u8| {
-            let pu = PartUuid::try_from(Guid([seed; 16])).unwrap();
+            let pu = PayloadPartUuid::try_from(Guid([seed; 16])).unwrap();
             match role {
                 MemberRole::Data => MemberMeta::new_data(
                     pu,
@@ -2878,7 +2854,7 @@ mod tests {
             smol::block_on(ConfigMirror::format(
                 vec![(
                     fdev.slice(fm_off, part_len).unwrap(),
-                    ReplicaId::Disk(fm_pu),
+                    ReplicaId::Disk(MetaPartUuid::from_guid(fm_pu.as_guid()).unwrap()),
                 )],
                 foreign_meta,
             ))
@@ -2898,13 +2874,17 @@ mod tests {
                             intent_part_uuid, ..
                         } = &mut mm.role_spec
                     {
-                        *intent_part_uuid = Some(p0_pu);
+                        *intent_part_uuid = Some(
+                            ferraid_core::meta::IntentPartUuid::from_guid(p0_pu.as_guid()).unwrap(),
+                        );
                     } else if mm.part_uuid.as_guid() == p1_guid
                         && let ferraid_core::meta::MemberRoleSpec::Parity {
                             intent_part_uuid, ..
                         } = &mut mm.role_spec
                     {
-                        *intent_part_uuid = Some(p1_pu);
+                        *intent_part_uuid = Some(
+                            ferraid_core::meta::IntentPartUuid::from_guid(p1_pu.as_guid()).unwrap(),
+                        );
                     }
                 }
             })
@@ -3350,13 +3330,15 @@ mod tests {
 
         let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
         let rstate = ferraid_core::rebuild_state::RebuildState {
-            array_guid: created.array_guid,
+            array_guid: PoolGuid::try_new(created.array_guid).unwrap(),
             member_role: MemberRole::Parity,
             clean_pause: false,
-            old_part_uuid: p1_guid,
-            new_part_uuid: Guid([0x56; 16]),
-            new_meta_part_uuid: Guid([0x78; 16]),
-            new_intent_part_uuid: Guid([0x9a; 16]),
+            old_part_uuid: PayloadPartUuid::try_new(p1_guid).unwrap(),
+            new_part_uuid: PayloadPartUuid::from_bytes([0x56; 16]).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x78; 16]).unwrap()),
+            new_intent_part_uuid: Some(
+                ferraid_core::meta::IntentPartUuid::from_bytes([0x9a; 16]).unwrap(),
+            ),
             cursor_granule: 7,
             parity_epoch: 0,
         };

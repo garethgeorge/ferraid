@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ferraid_core::meta::{Guid, MemberMeta};
 use ferraid_core::rebuild_state::RebuildState;
 
 use crate::disk::fs_atomic::{
@@ -15,17 +14,6 @@ use crate::disk::fs_atomic::{
 pub const REBUILD_STATE_FILENAME: &str = "rebuild.state";
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
-
-/// Return the canonical partition UUID for a config member when
-/// recording/matching `rebuild.state`.
-pub fn member_part_uuid(m: &MemberMeta) -> Guid {
-    m.part_uuid.as_guid()
-}
-
-/// Check whether `m` matches a partition UUID stored in `rebuild.state`.
-pub fn member_matches_part_uuid(m: &MemberMeta, uuid: Guid) -> bool {
-    m.part_uuid.as_guid() == uuid
-}
 
 /// Path to a pool's off-array rebuild checkpoint file:
 /// `<intent_dir>/<pool_id>/rebuild.state`.
@@ -76,19 +64,19 @@ pub fn remove_rebuild_state(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::meta::MemberRole;
+    use ferraid_core::meta::{IntentPartUuid, MemberRole, MetaPartUuid, PayloadPartUuid, PoolGuid};
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn sample_state() -> RebuildState {
         RebuildState {
-            array_guid: Guid([0x12; 16]),
+            array_guid: PoolGuid::from_bytes([0x12; 16]).unwrap(),
             member_role: MemberRole::Parity,
             clean_pause: false,
-            old_part_uuid: Guid([0x34; 16]),
-            new_part_uuid: Guid([0x56; 16]),
-            new_meta_part_uuid: Guid([0x78; 16]),
-            new_intent_part_uuid: Guid([0x9a; 16]),
+            old_part_uuid: PayloadPartUuid::from_bytes([0x34; 16]).unwrap(),
+            new_part_uuid: PayloadPartUuid::from_bytes([0x56; 16]).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x78; 16]).unwrap()),
+            new_intent_part_uuid: Some(IntentPartUuid::from_bytes([0x9a; 16]).unwrap()),
             cursor_granule: 42,
             parity_epoch: 3,
         }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ferraid_core::config_store::{DecodedConfigPage, read_best};
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
-use ferraid_core::meta::{ArrayMeta, Guid};
+use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::device::{
     DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_table,
@@ -60,7 +60,7 @@ pub struct ProbedConfigSlice {
     pub slice_off: u64,
     pub slice_len: u64,
     pub dev_len_bytes: u64,
-    pub part_uuid: Option<Guid>,
+    pub part_uuid: Option<MetaPartUuid>,
     pub disk_guid: Option<String>,
     pub decoded: Option<DecodedConfigPage>,
 }
@@ -302,7 +302,7 @@ pub fn probe_one_path(
                 slice_off: 0,
                 slice_len: dev_len,
                 dev_len_bytes: dev_len,
-                part_uuid,
+                part_uuid: part_uuid.and_then(MetaPartUuid::try_new),
                 disk_guid: disk_guid.clone(),
                 decoded,
             });
@@ -374,7 +374,7 @@ pub fn probe_one_path(
                     slice_off: p_start,
                     slice_len: p_len,
                     dev_len_bytes: dev_len,
-                    part_uuid: Some(part.part_uuid_guid()),
+                    part_uuid: part.meta_part_uuid(),
                     disk_guid: Some(disk_guid_str.clone()),
                     decoded,
                 });
@@ -477,7 +477,9 @@ pub fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedPool> {
                 entry.seqno = decoded.seqno;
                 entry.epoch = decoded.epoch;
             }
-            entry.member_paths.push((cfg.path.clone(), cfg.part_uuid));
+            entry
+                .member_paths
+                .push((cfg.path.clone(), cfg.part_uuid.map(MetaPartUuid::as_guid)));
         }
     }
     pools
@@ -529,7 +531,7 @@ mod tests {
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
-        MemberState, PartUuid, PoolGuid, PoolName,
+        MemberState, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
     use std::fs::OpenOptions;
@@ -573,7 +575,7 @@ mod tests {
         smol::block_on(ConfigMirror::format(
             vec![(
                 p2_dev,
-                ReplicaId::Disk(PartUuid::try_from(meta_uuid).unwrap()),
+                ReplicaId::Disk(MetaPartUuid::try_from(meta_uuid).unwrap()),
             )],
             meta.clone(),
         ))
@@ -602,19 +604,19 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(d0_pu).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(d0_pu).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     16 << 20,
-                    Some(PartUuid::try_from(d0_mu).unwrap()),
+                    Some(MetaPartUuid::try_from(d0_mu).unwrap()),
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(p0_pu).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(p0_pu).unwrap(),
                     ParityKind::P,
                     MemberState::Ok,
                     16 << 20,
                     0,
-                    Some(PartUuid::try_from(p0_mu).unwrap()),
+                    Some(MetaPartUuid::try_from(p0_mu).unwrap()),
                     None,
                 ),
             ],

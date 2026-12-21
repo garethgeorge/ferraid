@@ -24,7 +24,7 @@ use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::meta::MemberRole;
 use ferraid_core::parity::ParityKind;
 use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_sim::exec::yield_now;
@@ -960,13 +960,13 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         assert_eq!(spare.volatile_sector_count(), 0);
         let state1 = RebuildState {
-            array_guid: Guid(UUID),
+            array_guid: ferraid_core::meta::PoolGuid::from_bytes(UUID).unwrap(),
             member_role: MemberRole::Data,
             clean_pause: false,
-            old_part_uuid: Guid([0x11; 16]),
-            new_part_uuid: Guid([0x22; 16]),
-            new_meta_part_uuid: Guid::ZERO,
-            new_intent_part_uuid: Guid::ZERO,
+            old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
+            new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
             cursor_granule: ckpt1,
             parity_epoch: 0,
         };

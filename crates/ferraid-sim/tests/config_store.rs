@@ -21,7 +21,7 @@ use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
 use ferraid_core::intent::{IntentHeaderPage, IntentParams};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
-    MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
+    MemberMeta, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive as run_to};
@@ -37,8 +37,12 @@ fn guid(seed: u8) -> Guid {
     Guid([seed; 16])
 }
 
-fn part_uuid(seed: u8) -> PartUuid {
-    PartUuid::try_new(guid(seed)).expect("non-zero part uuid")
+fn payload_uuid(seed: u8) -> ferraid_core::meta::PayloadPartUuid {
+    ferraid_core::meta::PayloadPartUuid::try_new(guid(seed)).expect("non-zero payload part uuid")
+}
+
+fn meta_uuid(seed: u8) -> ferraid_core::meta::MetaPartUuid {
+    ferraid_core::meta::MetaPartUuid::try_new(guid(seed)).expect("non-zero meta part uuid")
 }
 
 fn pool_guid(seed: u8) -> PoolGuid {
@@ -50,20 +54,20 @@ fn meta_with_members(n_disks: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_disks);
     for i in 0..n_disks - 1 {
         members.push(MemberMeta::new_data(
-            part_uuid((i as u8) + 1),
+            payload_uuid((i as u8) + 1),
             DataSlot::new(i as u8).expect("valid data slot"),
             MemberState::Ok,
             2 << 20,
-            Some(part_uuid((i as u8) + 0x41)),
+            Some(meta_uuid((i as u8) + 0x41)),
         ));
     }
     members.push(MemberMeta::new_parity(
-        part_uuid(n_disks as u8),
+        payload_uuid(n_disks as u8),
         ParityKind::P,
         MemberState::Ok,
         2 << 20,
         0,
-        Some(part_uuid((n_disks as u8) + 0x40)),
+        Some(meta_uuid((n_disks as u8) + 0x40)),
         None,
     ));
     ArrayMeta {
@@ -99,7 +103,7 @@ fn mirror_set_from(devs: &[SimDev], offset: usize) -> Vec<(SimDev, ReplicaId)> {
         .map(|(i, d)| {
             (
                 d.clone(),
-                ReplicaId::Disk(part_uuid(((offset + i) as u8) + 0x41)),
+                ReplicaId::Disk(meta_uuid(((offset + i) as u8) + 0x41)),
             )
         })
         .collect()
@@ -487,7 +491,7 @@ fn inspect_config_device_roundtrip_and_rejections() {
         let d = dev.clone();
         let m = meta.clone();
         run_to(&mut ex, async move {
-            ConfigMirror::format(vec![(d, ReplicaId::Disk(part_uuid(0x41)))], m).await
+            ConfigMirror::format(vec![(d, ReplicaId::Disk(meta_uuid(0x41)))], m).await
         })
         .expect("format");
     }

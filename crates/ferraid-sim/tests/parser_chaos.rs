@@ -34,7 +34,7 @@ use ferraid_core::intent::{
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
     MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole, MemberState,
-    PartUuid, PoolGuid, PoolName,
+    PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
@@ -60,10 +60,6 @@ fn sample_guid(seed: u8) -> Guid {
     Guid(b)
 }
 
-fn sample_part_uuid(seed: u8) -> PartUuid {
-    PartUuid::try_new(sample_guid(seed)).expect("non-zero part uuid")
-}
-
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
@@ -76,26 +72,26 @@ fn sample_meta() -> ArrayMeta {
         config_placement: ConfigPlacement::All,
         members: vec![
             MemberMeta::new_data(
-                sample_part_uuid(0x10),
+                ferraid_core::meta::PayloadPartUuid::try_new(sample_guid(0x10)).unwrap(),
                 DataSlot::new(0).expect("valid data slot"),
                 MemberState::Ok,
                 1 << 20,
-                Some(sample_part_uuid(0x11)),
+                Some(ferraid_core::meta::MetaPartUuid::try_new(sample_guid(0x11)).unwrap()),
             ),
             MemberMeta::new_data(
-                sample_part_uuid(0x20),
+                ferraid_core::meta::PayloadPartUuid::try_new(sample_guid(0x20)).unwrap(),
                 DataSlot::new(1).expect("valid data slot"),
                 MemberState::Ok,
                 1 << 20,
-                Some(sample_part_uuid(0x21)),
+                Some(ferraid_core::meta::MetaPartUuid::try_new(sample_guid(0x21)).unwrap()),
             ),
             MemberMeta::new_parity(
-                sample_part_uuid(0x30),
+                ferraid_core::meta::PayloadPartUuid::try_new(sample_guid(0x30)).unwrap(),
                 ParityKind::P,
                 MemberState::Ok,
                 1 << 20,
                 0,
-                Some(sample_part_uuid(0x31)),
+                Some(ferraid_core::meta::MetaPartUuid::try_new(sample_guid(0x31)).unwrap()),
                 None,
             ),
         ],
@@ -105,13 +101,15 @@ fn sample_meta() -> ArrayMeta {
 
 fn sample_rebuild_state() -> RebuildState {
     RebuildState {
-        array_guid: sample_guid(0xAA),
+        array_guid: ferraid_core::meta::PoolGuid::try_new(sample_guid(0xAA)).unwrap(),
         member_role: MemberRole::Data,
         clean_pause: false,
-        old_part_uuid: sample_guid(0x10),
-        new_part_uuid: sample_guid(0x40),
-        new_meta_part_uuid: sample_guid(0x41),
-        new_intent_part_uuid: Guid::ZERO,
+        old_part_uuid: ferraid_core::meta::PayloadPartUuid::try_new(sample_guid(0x10)).unwrap(),
+        new_part_uuid: ferraid_core::meta::PayloadPartUuid::try_new(sample_guid(0x40)).unwrap(),
+        new_meta_part_uuid: Some(
+            ferraid_core::meta::MetaPartUuid::try_new(sample_guid(0x41)).unwrap(),
+        ),
+        new_intent_part_uuid: None,
         cursor_granule: 128,
         parity_epoch: 7,
     }

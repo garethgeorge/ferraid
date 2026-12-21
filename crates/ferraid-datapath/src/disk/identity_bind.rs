@@ -330,7 +330,7 @@ pub fn bind_array_members(meta: &ArrayMeta, candidates: &[CandidateDevice]) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::meta::{MemberState, PartUuid};
+    use ferraid_core::meta::MemberState;
     use ferraid_core::parity::DataSlot;
 
     const DISK_LEN: u64 = 100 << 20;
@@ -345,7 +345,7 @@ mod tests {
 
     fn data_member(slot: u8, part_uuid: Guid) -> MemberMeta {
         MemberMeta::new_data(
-            PartUuid::try_from(part_uuid).unwrap(),
+            ferraid_core::meta::PayloadPartUuid::try_from(part_uuid).unwrap(),
             DataSlot::new(slot).unwrap(),
             MemberState::Ok,
             DISK_LEN,

@@ -28,7 +28,8 @@ use ferraid_core::intent::{
 };
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
-    MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+    IntentPartUuid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
@@ -104,8 +105,16 @@ fn sample_guid(seed: u8) -> Guid {
     Guid(b)
 }
 
-fn sample_part_uuid(seed: u8) -> PartUuid {
-    PartUuid::try_new(sample_guid(seed)).expect("non-zero part uuid")
+fn sample_payload_uuid(seed: u8) -> PayloadPartUuid {
+    PayloadPartUuid::try_new(sample_guid(seed)).expect("non-zero payload part uuid")
+}
+
+fn sample_meta_uuid(seed: u8) -> MetaPartUuid {
+    MetaPartUuid::try_new(sample_guid(seed)).expect("non-zero meta part uuid")
+}
+
+fn sample_intent_uuid(seed: u8) -> IntentPartUuid {
+    IntentPartUuid::try_new(sample_guid(seed)).expect("non-zero intent part uuid")
 }
 
 fn sample_meta() -> ArrayMeta {
@@ -120,27 +129,27 @@ fn sample_meta() -> ArrayMeta {
         expected_host_replicas: 0,
         members: vec![
             MemberMeta::new_data(
-                sample_part_uuid(0x10),
+                sample_payload_uuid(0x10),
                 DataSlot::new(0).expect("valid data slot"),
                 MemberState::Ok,
                 1 << 20,
-                Some(sample_part_uuid(0x50)),
+                Some(sample_meta_uuid(0x50)),
             ),
             MemberMeta::new_data(
-                sample_part_uuid(0x20),
+                sample_payload_uuid(0x20),
                 DataSlot::new(1).expect("valid data slot"),
                 MemberState::Ok,
                 1 << 20,
-                Some(sample_part_uuid(0x60)),
+                Some(sample_meta_uuid(0x60)),
             ),
             MemberMeta::new_parity(
-                sample_part_uuid(0x30),
+                sample_payload_uuid(0x30),
                 ParityKind::P,
                 MemberState::Ok,
                 1 << 20,
                 0,
-                Some(sample_part_uuid(0x70)),
-                Some(sample_part_uuid(0x80)),
+                Some(sample_meta_uuid(0x70)),
+                Some(sample_intent_uuid(0x80)),
             ),
         ],
         lineage: vec![],
@@ -469,10 +478,10 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
 
     let m0 = meta.members[0]
         .meta_part_uuid
-        .unwrap_or_else(|| sample_part_uuid(0x50));
+        .unwrap_or_else(|| sample_meta_uuid(0x50));
     let m1 = meta.members[1]
         .meta_part_uuid
-        .unwrap_or_else(|| sample_part_uuid(0x60));
+        .unwrap_or_else(|| sample_meta_uuid(0x60));
     let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, phase, Hash128::ZERO)
         .expect("baseline/validated meta encodes cleanly");
     let mut slot1_page = [0u8; PAGE_SIZE];
@@ -677,13 +686,13 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             .expect("encode sample config page")
             .to_vec();
     let valid_rebuild_page = RebuildState {
-        array_guid: meta.array_guid.as_guid(),
+        array_guid: meta.array_guid,
         member_role: MemberRole::Parity,
         clean_pause: true,
-        old_part_uuid: sample_guid(0x30),
-        new_part_uuid: sample_guid(0x31),
-        new_meta_part_uuid: sample_guid(0x71),
-        new_intent_part_uuid: sample_guid(0x81),
+        old_part_uuid: sample_payload_uuid(0x30),
+        new_part_uuid: sample_payload_uuid(0x31),
+        new_meta_part_uuid: Some(sample_meta_uuid(0x71)),
+        new_intent_part_uuid: Some(sample_intent_uuid(0x81)),
         cursor_granule: 42,
         parity_epoch: 3,
     }

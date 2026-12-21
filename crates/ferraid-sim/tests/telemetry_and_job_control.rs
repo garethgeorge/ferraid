@@ -35,7 +35,7 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::meta::MemberRole;
 use ferraid_core::parity::ParityKind;
 use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_proto::telemetry::{LatencyHist, compute_array_totals, compute_disk_rates};
@@ -992,13 +992,13 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
         let persisted_state = RebuildState {
-            array_guid: Guid(UUID),
+            array_guid: ferraid_core::meta::PoolGuid::from_bytes(UUID).unwrap(),
             member_role: MemberRole::Data,
             clean_pause: false,
-            old_part_uuid: Guid([0x11; 16]),
-            new_part_uuid: Guid([0x22; 16]),
-            new_meta_part_uuid: Guid::ZERO,
-            new_intent_part_uuid: Guid::ZERO,
+            old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
+            new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
             cursor_granule: checkpoint,
             parity_epoch: 0,
         };

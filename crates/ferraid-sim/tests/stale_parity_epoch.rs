@@ -42,7 +42,7 @@ use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
-    MemberRole, MemberRoleSpec, MemberState, MetaError, PartUuid, PoolGuid, PoolName,
+    MemberRole, MemberRoleSpec, MemberState, MetaError, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::{data_inits, drive, max_io_align, open_sim_core};
@@ -169,8 +169,19 @@ async fn verify_all_against_oracle(
 /// Self-contained symmetric array rig with 8 KiB Partition 2 config devs
 /// on EVERY member (data + parity), payload `SimDev`s, host 8 KiB `SimDev`, and
 /// a byte-for-byte data oracle.
-fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
-    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::PayloadPartUuid {
+    ferraid_core::meta::PayloadPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero payload part uuid")
+}
+
+fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::MetaPartUuid {
+    ferraid_core::meta::MetaPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero meta part uuid")
+}
+
+fn make_intent_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::IntentPartUuid {
+    ferraid_core::meta::IntentPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero intent part uuid")
 }
 
 fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
@@ -186,12 +197,12 @@ struct GptRig {
     region_count: u64,
     data_devs: Vec<SimDev>,
     data_metas: Vec<SimDev>,
-    data_meta_guids: Vec<PartUuid>,
+    data_meta_guids: Vec<ferraid_core::meta::MetaPartUuid>,
     parity_payloads: Vec<SimDev>,
     parity_metas: Vec<SimDev>,
-    parity_meta_guids: Vec<PartUuid>,
+    parity_meta_guids: Vec<ferraid_core::meta::MetaPartUuid>,
     parity_intents: Vec<SimDev>,
-    parity_guids: Vec<PartUuid>,
+    parity_guids: Vec<ferraid_core::meta::PayloadPartUuid>,
     host: SimDev,
     oracle: Vec<Vec<u8>>,
 }
@@ -244,8 +255,8 @@ impl GptRig {
         let mut data_guids = Vec::with_capacity(data_lens.len());
         let mut data_meta_guids = Vec::with_capacity(data_lens.len());
         for (i, &len) in data_lens.iter().enumerate() {
-            let dguid = make_part_uuid(0xD0, i as u8, seed);
-            let dmeta = make_part_uuid(0xF0, i as u8, seed);
+            let dguid = make_payload_uuid(0xD0, i as u8, seed);
+            let dmeta = make_meta_uuid(0xF0, i as u8, seed);
             data_guids.push(dguid);
             data_meta_guids.push(dmeta);
             members.push(MemberMeta::new_data(
@@ -259,8 +270,8 @@ impl GptRig {
         let mut parity_guids = Vec::with_capacity(n_parity);
         let mut parity_meta_guids = Vec::with_capacity(n_parity);
         for j in 0..n_parity {
-            let pguid = make_part_uuid(0xE0, j as u8, seed);
-            let pmeta = make_part_uuid(0xF8, j as u8, seed);
+            let pguid = make_payload_uuid(0xE0, j as u8, seed);
+            let pmeta = make_meta_uuid(0xF8, j as u8, seed);
             parity_guids.push(pguid);
             parity_meta_guids.push(pmeta);
             members.push(MemberMeta::new_parity(
@@ -270,7 +281,7 @@ impl GptRig {
                 parity_len,
                 0,
                 Some(pmeta),
-                Some(make_part_uuid(0xE8, j as u8, seed)),
+                Some(make_intent_uuid(0xE8, j as u8, seed)),
             ));
         }
 
@@ -1087,7 +1098,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     let surviving_indices: Vec<usize> = (0..n_parity)
         .filter(|j| !absent_indices.contains(j))
         .collect();
-    let absent_guids: Vec<PartUuid> = absent_indices
+    let absent_guids: Vec<ferraid_core::meta::PayloadPartUuid> = absent_indices
         .iter()
         .map(|&j| rig.parity_guids[j])
         .collect();

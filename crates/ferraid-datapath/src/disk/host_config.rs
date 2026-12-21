@@ -382,7 +382,7 @@ mod tests {
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
-        MemberState, PartUuid, PoolGuid, PoolName,
+        MemberState, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
     use std::os::unix::fs::PermissionsExt;
@@ -409,19 +409,21 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(guid(10)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(10)).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     16 << 20,
-                    d_has_cfg.then(|| PartUuid::try_from(guid(11)).unwrap()),
+                    d_has_cfg
+                        .then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(11)).unwrap()),
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(guid(20)).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(guid(20)).unwrap(),
                     ParityKind::P,
                     MemberState::Ok,
                     16 << 20,
                     0,
-                    p_has_cfg.then(|| PartUuid::try_from(guid(21)).unwrap()),
+                    p_has_cfg
+                        .then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(21)).unwrap()),
                     None,
                 ),
             ],

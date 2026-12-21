@@ -15,7 +15,7 @@ use crate::format::sealed::{
     FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage, SealedRecord,
     check_common_header, is_all_zero,
 };
-use crate::meta::{Guid, MemberRole};
+use crate::meta::{IntentPartUuid, MemberRole, MetaPartUuid, PayloadPartUuid, PoolGuid};
 
 const MEMBER_ROLE_DATA: u8 = 0;
 const MEMBER_ROLE_PARITY: u8 = 1;
@@ -46,13 +46,13 @@ const _: () = assert!(align_of::<RebuildStatePage>() == 1);
 /// Domain representation of a persisted off-array rebuild checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuildState {
-    pub array_guid: Guid,
+    pub array_guid: PoolGuid,
     pub member_role: MemberRole,
     pub clean_pause: bool,
-    pub old_part_uuid: Guid,
-    pub new_part_uuid: Guid,
-    pub new_meta_part_uuid: Guid,
-    pub new_intent_part_uuid: Guid,
+    pub old_part_uuid: PayloadPartUuid,
+    pub new_part_uuid: PayloadPartUuid,
+    pub new_meta_part_uuid: Option<MetaPartUuid>,
+    pub new_intent_part_uuid: Option<IntentPartUuid>,
     pub cursor_granule: u64,
     pub parity_epoch: u64,
 }
@@ -71,11 +71,13 @@ impl RebuildState {
             member_role,
             clean_pause: u8::from(self.clean_pause),
             reserved0: 0,
-            array_guid: self.array_guid.0,
-            old_part_uuid: self.old_part_uuid.0,
-            new_part_uuid: self.new_part_uuid.0,
-            new_meta_part_uuid: self.new_meta_part_uuid.0,
-            new_intent_part_uuid: self.new_intent_part_uuid.0,
+            array_guid: *self.array_guid.as_bytes(),
+            old_part_uuid: *self.old_part_uuid.as_bytes(),
+            new_part_uuid: *self.new_part_uuid.as_bytes(),
+            new_meta_part_uuid: self.new_meta_part_uuid.map_or([0u8; 16], |u| *u.as_bytes()),
+            new_intent_part_uuid: self
+                .new_intent_part_uuid
+                .map_or([0u8; 16], |u| *u.as_bytes()),
             cursor_granule: U64::new(self.cursor_granule),
             parity_epoch: U64::new(self.parity_epoch),
             reserved_tail: [0u8; 3968],
@@ -93,12 +95,14 @@ impl RebuildState {
             PageRole::RebuildState,
         ) || wire.reserved0 != 0
             || !is_all_zero(&wire.reserved_tail)
-            || is_all_zero(&wire.array_guid)
-            || is_all_zero(&wire.old_part_uuid)
-            || is_all_zero(&wire.new_part_uuid)
         {
             return None;
         }
+        let array_guid = PoolGuid::try_from_bytes(wire.array_guid)?;
+        let old_part_uuid = PayloadPartUuid::try_from_bytes(wire.old_part_uuid)?;
+        let new_part_uuid = PayloadPartUuid::try_from_bytes(wire.new_part_uuid)?;
+        let new_meta_part_uuid = MetaPartUuid::try_from_bytes(wire.new_meta_part_uuid);
+        let new_intent_part_uuid = IntentPartUuid::try_from_bytes(wire.new_intent_part_uuid);
         let member_role = match wire.member_role {
             MEMBER_ROLE_DATA => MemberRole::Data,
             MEMBER_ROLE_PARITY => MemberRole::Parity,
@@ -110,13 +114,13 @@ impl RebuildState {
             _ => return None,
         };
         Some(Self {
-            array_guid: Guid(wire.array_guid),
+            array_guid,
             member_role,
             clean_pause,
-            old_part_uuid: Guid(wire.old_part_uuid),
-            new_part_uuid: Guid(wire.new_part_uuid),
-            new_meta_part_uuid: Guid(wire.new_meta_part_uuid),
-            new_intent_part_uuid: Guid(wire.new_intent_part_uuid),
+            old_part_uuid,
+            new_part_uuid,
+            new_meta_part_uuid,
+            new_intent_part_uuid,
             cursor_granule: wire.cursor_granule.get(),
             parity_epoch: wire.parity_epoch.get(),
         })
@@ -213,13 +217,13 @@ mod tests {
 
     fn sample_state(member_role: MemberRole, clean_pause: bool) -> RebuildState {
         RebuildState {
-            array_guid: Guid([0x11; 16]),
+            array_guid: PoolGuid::from_bytes([0x11; 16]).unwrap(),
             member_role,
             clean_pause,
-            old_part_uuid: Guid([0x22; 16]),
-            new_part_uuid: Guid([0x33; 16]),
-            new_meta_part_uuid: Guid([0x44; 16]),
-            new_intent_part_uuid: Guid([0x55; 16]),
+            old_part_uuid: PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+            new_part_uuid: PayloadPartUuid::from_bytes([0x33; 16]).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x44; 16]).unwrap()),
+            new_intent_part_uuid: Some(IntentPartUuid::from_bytes([0x55; 16]).unwrap()),
             cursor_granule: 150,
             parity_epoch: 7,
         }
@@ -303,8 +307,8 @@ mod tests {
         opt_zero.new_intent_part_uuid = [0u8; 16];
         let dec = RebuildState::decode_page(&SealedPage::seal_to_bytes(&opt_zero))
             .expect("zero optional meta/intent UUIDs remain valid");
-        assert_eq!(dec.new_meta_part_uuid, Guid::ZERO);
-        assert_eq!(dec.new_intent_part_uuid, Guid::ZERO);
+        assert_eq!(dec.new_meta_part_uuid, None);
+        assert_eq!(dec.new_intent_part_uuid, None);
         assert_eq!(size_of::<RebuildStatePage>(), SEALED_BODY_LEN);
     }
 

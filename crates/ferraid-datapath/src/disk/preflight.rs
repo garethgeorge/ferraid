@@ -1018,7 +1018,7 @@ mod tests {
     use ferraid_core::intent::{IntentLog, IntentParams};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
-        MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+        MemberRole, MemberState, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
     use std::os::unix::fs::FileExt;
@@ -1035,19 +1035,19 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::from_bytes([0xD0; 16]).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::from_bytes([0xD0; 16]).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     1 << 20,
                     None,
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(part_uuid).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(part_uuid).unwrap(),
                     ParityKind::P,
                     MemberState::Ok,
                     1 << 20,
                     0,
-                    PartUuid::try_new(meta_part_uuid),
+                    ferraid_core::meta::MetaPartUuid::try_new(meta_part_uuid),
                     None,
                 ),
             ],
@@ -1151,7 +1151,7 @@ mod tests {
             let p2_dev = dev.slice(p2.start_bytes(lbs), p2.len_bytes(lbs)).unwrap();
             let ag = Guid([0xAA; 16]);
             let meta = sample_meta(ag, p1.part_uuid_guid(), p2.part_uuid_guid());
-            let meta_pu = PartUuid::try_from(p2.part_uuid_guid()).unwrap();
+            let meta_pu = p2.meta_part_uuid().unwrap();
             smol::block_on(ConfigMirror::format(
                 vec![(p2_dev, ReplicaId::Disk(meta_pu))],
                 meta,

@@ -26,8 +26,7 @@ use ferraid_core::config_store::{
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid,
-    MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PartUuid, PoolGuid,
-    PoolName,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberRole, MemberRoleSpec, MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive};
@@ -50,8 +49,14 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
-    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::PayloadPartUuid {
+    ferraid_core::meta::PayloadPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero payload part uuid")
+}
+
+fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> ferraid_core::meta::MetaPartUuid {
+    ferraid_core::meta::MetaPartUuid::try_new(make_guid(tag, idx, salt))
+        .expect("non-zero meta part uuid")
 }
 
 fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
@@ -62,21 +67,21 @@ fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         members.push(MemberMeta::new_data(
-            make_part_uuid(0xD0, i as u8, seed),
+            make_payload_uuid(0xD0, i as u8, seed),
             DataSlot::new(i as u8).expect("valid data slot"),
             MemberState::Ok,
             1 << 20,
-            Some(make_part_uuid(0xF0, i as u8, seed)),
+            Some(make_meta_uuid(0xF0, i as u8, seed)),
         ));
     }
     for j in 0..n_parity {
         members.push(MemberMeta::new_parity(
-            make_part_uuid(0xE0, j as u8, seed),
+            make_payload_uuid(0xE0, j as u8, seed),
             ParityKind::try_from(j as u8).expect("valid parity kind"),
             MemberState::Ok,
             1 << 20,
             0,
-            Some(make_part_uuid(0xF8, j as u8, seed)),
+            Some(make_meta_uuid(0xF8, j as u8, seed)),
             None,
         ));
     }
@@ -106,7 +111,7 @@ fn make_devs(seed: u64, n: usize) -> Vec<SimDev> {
         .collect()
 }
 
-fn disk_meta_uuid(meta: &ArrayMeta, idx: usize) -> PartUuid {
+fn disk_meta_uuid(meta: &ArrayMeta, idx: usize) -> ferraid_core::meta::MetaPartUuid {
     meta.members[idx]
         .meta_part_uuid
         .expect("disk meta_part_uuid")

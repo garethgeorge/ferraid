@@ -32,7 +32,7 @@ use ferraid_core::intent::{
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
-    MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
+    MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_core::rebuild_state::RebuildState;
@@ -916,8 +916,12 @@ fn coord_guid(seed: u64, tag: u8, idx: u8) -> Guid {
     Guid(b)
 }
 
-fn coord_part_uuid(seed: u64, tag: u8, idx: u8) -> PartUuid {
-    PartUuid::try_new(coord_guid(seed, tag, idx)).expect("non-zero part uuid")
+fn coord_payload_uuid(seed: u64, tag: u8, idx: u8) -> PayloadPartUuid {
+    PayloadPartUuid::try_new(coord_guid(seed, tag, idx)).expect("non-zero payload part uuid")
+}
+
+fn coord_meta_uuid(seed: u64, tag: u8, idx: u8) -> MetaPartUuid {
+    MetaPartUuid::try_new(coord_guid(seed, tag, idx)).expect("non-zero meta part uuid")
 }
 
 fn coord_pool_guid(seed: u64, tag: u8, idx: u8) -> PoolGuid {
@@ -932,17 +936,17 @@ struct CoordinatorConfig {
     mirror: RefCell<Option<ConfigMirror<SimDev>>>,
     cached_meta: RefCell<ArrayMeta>,
     cached_seqno: Cell<u64>,
-    fanout_guids: RefCell<Vec<PartUuid>>,
-    all_disks: RefCell<Vec<(PartUuid, PartUuid, SimDev, u64)>>,
+    fanout_guids: RefCell<Vec<PayloadPartUuid>>,
+    all_disks: RefCell<Vec<(PayloadPartUuid, MetaPartUuid, SimDev, u64)>>,
     commits: Cell<u64>,
 }
 
 impl CoordinatorConfig {
     fn new(
         mirror: ConfigMirror<SimDev>,
-        initial_disks: Vec<(PartUuid, PartUuid, SimDev, u64)>,
+        initial_disks: Vec<(PayloadPartUuid, MetaPartUuid, SimDev, u64)>,
     ) -> Rc<Self> {
-        let guids: Vec<PartUuid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
+        let guids: Vec<PayloadPartUuid> = initial_disks.iter().map(|(g, _, _, _)| *g).collect();
         let cached_meta = mirror.current();
         let cached_seqno = mirror.seqno();
         Rc::new(Self {
@@ -1029,8 +1033,8 @@ impl CoordinatorConfig {
     /// record it in `all_disks` for post-run audits.
     async fn add_peer_and_commit(
         &self,
-        new_guid: PartUuid,
-        new_meta_guid: PartUuid,
+        new_guid: PayloadPartUuid,
+        new_meta_guid: MetaPartUuid,
         new_dev: SimDev,
         new_usable: u64,
         edit: impl FnMut(&mut ArrayMeta),
@@ -1069,9 +1073,9 @@ impl CoordinatorConfig {
     async fn reconcile_failed_members(
         &self,
         core: &ArrayCore<SimDev>,
-        slot_guids: &RefCell<BTreeMap<DiskRef, PartUuid>>,
+        slot_guids: &RefCell<BTreeMap<DiskRef, PayloadPartUuid>>,
     ) -> Result<(), String> {
-        let failed_guids: Vec<PartUuid> = {
+        let failed_guids: Vec<PayloadPartUuid> = {
             let sg = slot_guids.borrow();
             let cur = self.current();
             core.health()
@@ -1135,11 +1139,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
         // Format initial ArrayMeta + ConfigMirror across all N + P Partition 2 slices.
         let mut members = Vec::with_capacity(n_data + N_PARITY as usize);
-        let mut slot_guids_map: BTreeMap<DiskRef, PartUuid> = BTreeMap::new();
-        let mut init_disk_entries: Vec<(PartUuid, PartUuid, SimDev, u64)> = Vec::new();
+        let mut slot_guids_map: BTreeMap<DiskRef, PayloadPartUuid> = BTreeMap::new();
+        let mut init_disk_entries: Vec<(PayloadPartUuid, MetaPartUuid, SimDev, u64)> = Vec::new();
         for i in 0..n_data {
-            let guid = coord_part_uuid(seed, 0xD0, i as u8);
-            let meta_guid = coord_part_uuid(seed, 0xA0, i as u8);
+            let guid = coord_payload_uuid(seed, 0xD0, i as u8);
+            let meta_guid = coord_meta_uuid(seed, 0xA0, i as u8);
             slot_guids_map.insert(DiskRef::Data(i as u32), guid);
             members.push(MemberMeta::new_data(
                 guid,
@@ -1151,8 +1155,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             init_disk_entries.push((guid, meta_guid, raw_data[i].clone(), data_usable_lens[i]));
         }
         for (j, p_dev) in raw_parity.iter().enumerate().take(N_PARITY as usize) {
-            let guid = coord_part_uuid(seed, 0xE0, j as u8);
-            let meta_guid = coord_part_uuid(seed, 0xB0, j as u8);
+            let guid = coord_payload_uuid(seed, 0xE0, j as u8);
+            let meta_guid = coord_meta_uuid(seed, 0xB0, j as u8);
             slot_guids_map.insert(DiskRef::Parity(j as u32), guid);
             members.push(MemberMeta::new_parity(
                 guid,
@@ -1218,7 +1222,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let live_parity: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_parity));
         let live_intents: Rc<RefCell<Vec<SimDev>>> = Rc::new(RefCell::new(raw_intents));
         let rebuild_state_page: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
-        let slot_guids: Rc<RefCell<BTreeMap<DiskRef, PartUuid>>> =
+        let slot_guids: Rc<RefCell<BTreeMap<DiskRef, PayloadPartUuid>>> =
             Rc::new(RefCell::new(slot_guids_map));
         let stop_flag = Rc::new(Cell::new(false));
         let lifecycle_done = Rc::new(Cell::new(false));
@@ -1375,13 +1379,14 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     DiskRef::Parity(_) => MemberRole::Parity,
                 };
                 let rs1 = RebuildState {
-                    array_guid: array_guid.as_guid(),
+                    array_guid,
                     member_role: target_role,
                     clean_pause: false,
-                    old_part_uuid: old_guid.as_guid(),
-                    new_part_uuid: spare1_guid,
-                    new_meta_part_uuid: spare1_guid,
-                    new_intent_part_uuid: Guid::ZERO,
+                    old_part_uuid: old_guid,
+                    new_part_uuid: ferraid_core::meta::PayloadPartUuid::try_new(spare1_guid)
+                        .expect("non-zero spare1 guid"),
+                    new_meta_part_uuid: None,
+                    new_intent_part_uuid: None,
                     cursor_granule: 0,
                     parity_epoch: 0,
                 };
@@ -1442,7 +1447,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     .expect("reconcile second failure");
 
                 // Replace `first_target` with spare #2 and drive rebuild to completion!
-                let spare2_guid = coord_part_uuid(seed, 0xF2, 2);
+                let spare2_guid = coord_payload_uuid(seed, 0xF2, 2);
                 let (spare2, spare2_usable) = match first_target {
                     DiskRef::Data(i) => (
                         SimDev::new(
@@ -1487,7 +1492,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 }
 
                 // Atomic completion commit: attach spare #2 to ConfigMirror fan-out & swap GUID!
-                let spare2_meta_guid = coord_part_uuid(seed, 0xC2, 2);
+                let spare2_meta_guid = coord_meta_uuid(seed, 0xC2, 2);
                 cfg_c
                     .add_peer_and_commit(
                         spare2_guid,
@@ -1510,7 +1515,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 sg.borrow_mut().insert(first_target, spare2_guid);
 
                 // Replace & rebuild `second_target` with spare #3 as well!
-                let spare3_guid = coord_part_uuid(seed, 0xF3, 3);
+                let spare3_guid = coord_payload_uuid(seed, 0xF3, 3);
                 let old2_guid = sg.borrow()[&second_target];
                 let (spare3, spare3_usable) = match second_target {
                     DiskRef::Data(i) => (
@@ -1554,7 +1559,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         break;
                     }
                 }
-                let spare3_meta_guid = coord_part_uuid(seed, 0xC3, 3);
+                let spare3_meta_guid = coord_meta_uuid(seed, 0xC3, 3);
                 cfg_c
                     .add_peer_and_commit(
                         spare3_guid,

@@ -15,7 +15,8 @@ use ferraid_core::config_store::{
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid,
-    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, PartUuid, PoolGuid, PoolName,
+    MAX_LINEAGE_ENTRIES, MemberMeta, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use rand::Rng;
@@ -64,8 +65,12 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-fn make_part_uuid(tag: u8, idx: u8, salt: u64) -> PartUuid {
-    PartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero part uuid")
+fn make_payload_uuid(tag: u8, idx: u8, salt: u64) -> PayloadPartUuid {
+    PayloadPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero payload part uuid")
+}
+
+fn make_meta_uuid(tag: u8, idx: u8, salt: u64) -> MetaPartUuid {
+    MetaPartUuid::try_new(make_guid(tag, idx, salt)).expect("non-zero meta part uuid")
 }
 
 fn make_pool_guid(tag: u8, idx: u8, salt: u64) -> PoolGuid {
@@ -77,21 +82,21 @@ fn make_doc(seed: u64, n_data: usize, n_parity: usize, placement: ConfigPlacemen
     let mut members = Vec::with_capacity(n_data + n_parity);
     for i in 0..n_data {
         members.push(MemberMeta::new_data(
-            make_part_uuid(0xD0, i as u8, seed),
+            make_payload_uuid(0xD0, i as u8, seed),
             DataSlot::new(i as u8).expect("valid data slot"),
             MemberState::Ok,
             USABLE_LEN,
-            has_config.then(|| make_part_uuid(0xF0, i as u8, seed)),
+            has_config.then(|| make_meta_uuid(0xF0, i as u8, seed)),
         ));
     }
     for j in 0..n_parity {
         members.push(MemberMeta::new_parity(
-            make_part_uuid(0xE0, j as u8, seed),
+            make_payload_uuid(0xE0, j as u8, seed),
             ParityKind::try_from(j as u8).expect("valid parity kind"),
             MemberState::Ok,
             USABLE_LEN,
             0,
-            has_config.then(|| make_part_uuid(0xF8, j as u8, seed)),
+            has_config.then(|| make_meta_uuid(0xF8, j as u8, seed)),
             None,
         ));
     }
@@ -131,7 +136,7 @@ fn make_config_devs(seed: u64, prefix: &str, count: usize) -> Vec<SimDev> {
         .collect()
 }
 
-fn disk_meta_ids(meta: &ArrayMeta) -> Vec<PartUuid> {
+fn disk_meta_ids(meta: &ArrayMeta) -> Vec<MetaPartUuid> {
     meta.members
         .iter()
         .filter_map(|m| m.meta_part_uuid)
@@ -140,7 +145,7 @@ fn disk_meta_ids(meta: &ArrayMeta) -> Vec<PartUuid> {
 
 fn tagged_replicas(
     disks: &[SimDev],
-    disk_ids: &[PartUuid],
+    disk_ids: &[MetaPartUuid],
     hosts: &[SimDev],
 ) -> Vec<(SimDev, ReplicaId)> {
     assert_eq!(disks.len(), disk_ids.len());
@@ -160,7 +165,7 @@ fn tagged_replicas(
 fn assemble_all(
     ex: &mut SimExecutor,
     disks: &[SimDev],
-    disk_ids: &[PartUuid],
+    disk_ids: &[MetaPartUuid],
     hosts: &[SimDev],
     expect_guid: PoolGuid,
 ) -> Result<(ConfigMirror<SimDev>, AssembleReport), ConfigStoreError> {
@@ -174,7 +179,7 @@ struct VerifyTarget<'a> {
     seed: u64,
     array_guid: PoolGuid,
     disks: &'a [SimDev],
-    disk_ids: &'a [PartUuid],
+    disk_ids: &'a [MetaPartUuid],
     hosts: &'a [SimDev],
     model: &'a BTreeMap<u64, PoolName>,
 }

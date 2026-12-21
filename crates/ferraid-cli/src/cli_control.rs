@@ -1725,8 +1725,8 @@ mod tests {
     #[test]
     fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
         use ferraid_core::meta::{
-            ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, Guid, MemberMeta, PartUuid,
-            PoolGuid, PoolName,
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, Guid, MemberMeta, PoolGuid,
+            PoolName,
         };
         use std::collections::BTreeMap;
 
@@ -1748,21 +1748,23 @@ mod tests {
                 expected_host_replicas: 0,
                 members: vec![
                     MemberMeta::new_data(
-                        PartUuid::try_from(Guid([1; 16])).unwrap(),
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
                         ferraid_core::parity::DataSlot::new(0).unwrap(),
                         d0_st,
                         1 << 20,
-                        (placement == ConfigPlacement::All)
-                            .then(|| PartUuid::try_from(Guid([11; 16])).unwrap()),
+                        (placement == ConfigPlacement::All).then(|| {
+                            ferraid_core::meta::MetaPartUuid::try_from(Guid([11; 16])).unwrap()
+                        }),
                     ),
                     MemberMeta::new_parity(
-                        PartUuid::try_from(Guid([2; 16])).unwrap(),
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([2; 16])).unwrap(),
                         ferraid_core::parity::ParityKind::P,
                         p0_st,
                         1 << 20,
                         0,
-                        (placement != ConfigPlacement::Host)
-                            .then(|| PartUuid::try_from(Guid([22; 16])).unwrap()),
+                        (placement != ConfigPlacement::Host).then(|| {
+                            ferraid_core::meta::MetaPartUuid::try_from(Guid([22; 16])).unwrap()
+                        }),
                         None,
                     ),
                 ],

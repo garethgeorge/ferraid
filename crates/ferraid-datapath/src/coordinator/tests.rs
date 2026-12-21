@@ -15,7 +15,7 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
-    MemberState, PartUuid, PoolGuid, PoolName,
+    MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::RebuildState;
@@ -36,9 +36,7 @@ use crate::disk::member_format::{
     commit_gpt_member, find_member_gpt_layout, format_host_intent_file, generate_guid,
     intent_params_with_epoch, open_parity_intent, placement_tail_policy, plan_gpt_member,
 };
-use crate::disk::rebuild_state::{
-    member_part_uuid, read_rebuild_state, rebuild_state_path, write_rebuild_state,
-};
+use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, write_rebuild_state};
 
 fn send_io(handle: &CoordHandle, vdev: usize, op: VdevOp) -> IoReply {
     let bridge = QueueBridge::new().unwrap();
@@ -723,7 +721,7 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
         let part_uuid = tbl
             .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
             .unwrap()
-            .part_uuid_typed()
+            .payload_part_uuid()
             .unwrap();
         match role {
             MemberRole::Data => MemberMeta::new_data(
@@ -1303,11 +1301,11 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     .unwrap();
     let fmt = commit_gpt_member(&resume_spare, &lock, &plan).unwrap();
     let sp1_start = fmt.payload_start;
-    let new_part_uuid = fmt.part_uuid.as_guid();
-    let new_meta_part_uuid = fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
+    let new_part_uuid = fmt.part_uuid;
+    let new_meta_part_uuid = fmt.meta_part_uuid;
     let iparams = intent_params_with_epoch(
         *fx.array_guid.as_bytes(),
-        new_part_uuid.0,
+        *new_part_uuid.as_bytes(),
         fx.region_size,
         fx.p1_len,
         0,
@@ -1344,13 +1342,13 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         write_rebuild_state(
             &rstate_path,
             &RebuildState {
-                array_guid: fx.array_guid,
+                array_guid: ferraid_core::meta::PoolGuid::try_new(fx.array_guid).unwrap(),
                 member_role: MemberRole::Parity,
                 clean_pause: true,
-                old_part_uuid: member_part_uuid(p0_m),
+                old_part_uuid: p0_m.part_uuid,
                 new_part_uuid,
                 new_meta_part_uuid,
-                new_intent_part_uuid: Guid::ZERO,
+                new_intent_part_uuid: None,
                 cursor_granule: 16,
                 parity_epoch: p0_m.parity_epoch(),
             },
@@ -1418,11 +1416,11 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     .unwrap();
     let ep_fmt = commit_gpt_member(&ep_spare, &lock, &ep_plan).unwrap();
     let ep_p1_start = ep_fmt.payload_start;
-    let ep_part_uuid = ep_fmt.part_uuid.as_guid();
-    let ep_meta_part_uuid = ep_fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
+    let ep_part_uuid = ep_fmt.part_uuid;
+    let ep_meta_part_uuid = ep_fmt.meta_part_uuid;
     let ep_iparams = intent_params_with_epoch(
         *fx_ep.array_guid.as_bytes(),
-        ep_part_uuid.0,
+        *ep_part_uuid.as_bytes(),
         fx_ep.region_size,
         fx_ep.p1_len,
         0,
@@ -1460,13 +1458,13 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         write_rebuild_state(
             &ep_rstate_path,
             &RebuildState {
-                array_guid: fx_ep.array_guid,
+                array_guid: ferraid_core::meta::PoolGuid::try_new(fx_ep.array_guid).unwrap(),
                 member_role: MemberRole::Parity,
                 clean_pause: true,
-                old_part_uuid: member_part_uuid(p0_m),
+                old_part_uuid: p0_m.part_uuid,
                 new_part_uuid: ep_part_uuid,
                 new_meta_part_uuid: ep_meta_part_uuid,
-                new_intent_part_uuid: Guid::ZERO,
+                new_intent_part_uuid: None,
                 cursor_granule: 16,
                 parity_epoch: p0_m.parity_epoch() + 99,
             },
@@ -1606,16 +1604,16 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &p0_iparams,
     ))
     .unwrap();
-    let p0_meta_pu = PartUuid::try_from(p0_p2.part_uuid_guid()).unwrap();
+    let p0_meta_pu = p0_p2.meta_part_uuid().unwrap();
     mirror_replicas.push((p0_p2_slice, ReplicaId::Disk(p0_meta_pu)));
     members.push(MemberMeta::new_parity(
-        PartUuid::try_from(p0_p1.part_uuid_guid()).unwrap(),
+        p0_p1.payload_part_uuid().unwrap(),
         ParityKind::P,
         MemberState::Ok,
         p0_p1.len_bytes(lbs),
         0,
         Some(p0_meta_pu),
-        Some(PartUuid::try_from(p0_p3.part_uuid_guid()).unwrap()),
+        Some(p0_p3.intent_part_uuid().unwrap()),
     ));
 
     // Format q0 with standard GPT P1+P2, and dedicated FERRAID_INTENT_TYPE_GUID on nvme_intent.img (External).
@@ -1683,7 +1681,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         q0_fmt.usable_bytes,
         0,
         q0_fmt.meta_part_uuid,
-        Some(nvme_p1.part_uuid_typed().unwrap()),
+        Some(nvme_p1.intent_part_uuid().unwrap()),
     ));
 
     let meta = ArrayMeta {
@@ -1738,12 +1736,17 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     )
     .unwrap();
     let sp_fmt = commit_gpt_member(&p0_spare, &sp_lock, &sp_plan).unwrap();
-    let sp_part_uuid = sp_fmt.part_uuid.as_guid();
-    let sp_meta_part_uuid = sp_fmt.meta_part_uuid.map_or(Guid::ZERO, PartUuid::as_guid);
+    let sp_part_uuid = sp_fmt.part_uuid;
+    let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
     drop(sp_fmt);
     drop(sp_lock);
-    let sp_iparams =
-        intent_params_with_epoch(*array_guid.as_bytes(), sp_part_uuid.0, region, usable, 0);
+    let sp_iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        *sp_part_uuid.as_bytes(),
+        region,
+        usable,
+        0,
+    );
     format_host_intent_file(
         &pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_part_uuid.to_hex()),
         &sp_iparams,
@@ -1759,13 +1762,13 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     write_rebuild_state(
         &rebuild_state_path(&pools_dir, &array_guid.to_hex()),
         &RebuildState {
-            array_guid,
+            array_guid: ferraid_core::meta::PoolGuid::try_new(array_guid).unwrap(),
             member_role: MemberRole::Parity,
             clean_pause: false,
-            old_part_uuid: member_part_uuid(p0_m),
+            old_part_uuid: p0_m.part_uuid,
             new_part_uuid: sp_part_uuid,
             new_meta_part_uuid: sp_meta_part_uuid,
-            new_intent_part_uuid: Guid::ZERO,
+            new_intent_part_uuid: None,
             cursor_granule: 16,
             parity_epoch: p0_m.parity_epoch(),
         },
@@ -2260,8 +2263,9 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     });
 
     let (_, d0_guid, _) = state.resolve("data-0").unwrap();
+    let d0_pu = ferraid_core::meta::PayloadPartUuid::try_new(d0_guid).unwrap();
     assert_eq!(state.config.disk_replica_count(), 3);
-    assert!(state.config.contains_disk_replica(d0_guid));
+    assert!(state.config.contains_disk_replica(d0_pu));
 
     // Simulate runtime failure before config reconciliation commits: `data-0`
     // is Failed in ArrayCore, while its GPT metadata replica is still tracked
@@ -2309,7 +2313,7 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
         "unforced replace onto foreign XFS spare must fail preflight"
     );
     assert!(
-        state.config.contains_disk_replica(d0_guid),
+        state.config.contains_disk_replica(d0_pu),
         "failed preflight must NOT prematurely remove old_guid's replica from ConfigManager"
     );
     assert_eq!(

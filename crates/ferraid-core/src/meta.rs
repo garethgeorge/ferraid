@@ -390,6 +390,48 @@ define_nonzero_guid! {
     de_msg = "partition uuid must be non-zero",
 }
 
+define_nonzero_guid! {
+    /// Non-zero 128-bit GPT payload partition `UniquePartitionGUID`
+    /// (authoritative pool member ID).
+    pub struct PayloadPartUuid,
+    zero_err = MetaError::ZeroPartUuid,
+    de_msg = "payload partition uuid must be non-zero",
+}
+
+define_nonzero_guid! {
+    /// Non-zero 128-bit GPT `FERRAID_META_TYPE_GUID` config replica partition
+    /// `UniquePartitionGUID`.
+    pub struct MetaPartUuid,
+    zero_err = MetaError::ZeroPartUuid,
+    de_msg = "metadata partition uuid must be non-zero",
+}
+
+define_nonzero_guid! {
+    /// Non-zero 128-bit GPT `FERRAID_INTENT_TYPE_GUID` dedicated parity intent
+    /// partition `UniquePartitionGUID`.
+    pub struct IntentPartUuid,
+    zero_err = MetaError::ZeroPartUuid,
+    de_msg = "intent partition uuid must be non-zero",
+}
+
+impl From<PayloadPartUuid> for PartUuid {
+    fn from(value: PayloadPartUuid) -> Self {
+        Self(value.0)
+    }
+}
+
+impl From<MetaPartUuid> for PartUuid {
+    fn from(value: MetaPartUuid) -> Self {
+        Self(value.0)
+    }
+}
+
+impl From<IntentPartUuid> for PartUuid {
+    fn from(value: IntentPartUuid) -> Self {
+        Self(value.0)
+    }
+}
+
 /// Validate a pool name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and reject
 /// `".."` (matching `pool_lock::validate_safe_name`).
 fn validate_pool_name(s: &str) -> Result<(), MetaError> {
@@ -577,7 +619,7 @@ pub enum MemberRoleSpec {
     Parity {
         kind: ParityKind,
         parity_epoch: u64,
-        intent_part_uuid: Option<PartUuid>,
+        intent_part_uuid: Option<IntentPartUuid>,
     },
 }
 
@@ -624,7 +666,7 @@ impl MemberRoleSpec {
 
     /// Dedicated GPT intent partition UUID (`None` for data members or parity
     /// members backed by a host intent file).
-    pub const fn intent_part_uuid(&self) -> Option<PartUuid> {
+    pub const fn intent_part_uuid(&self) -> Option<IntentPartUuid> {
         match self {
             Self::Data { .. } => None,
             Self::Parity {
@@ -654,7 +696,7 @@ enum MemberRoleSpecWire {
         #[serde(default)]
         parity_epoch: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        intent_part_uuid: Option<PartUuid>,
+        intent_part_uuid: Option<IntentPartUuid>,
     },
 }
 
@@ -774,7 +816,7 @@ pub struct LineageEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberMeta {
     /// GPT payload partition `UniquePartitionGUID` and authoritative member ID.
-    pub part_uuid: PartUuid,
+    pub part_uuid: PayloadPartUuid,
     /// Role-specific configuration (`Data { slot }` or
     /// `Parity { kind, parity_epoch, intent_part_uuid }`).
     #[serde(flatten)]
@@ -785,17 +827,17 @@ pub struct MemberMeta {
     /// Dedicated GPT config replica partition `PARTUUID` (`None` iff this
     /// member does not carry an on-disk config replica).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta_part_uuid: Option<PartUuid>,
+    pub meta_part_uuid: Option<MetaPartUuid>,
 }
 
 impl MemberMeta {
     /// Construct a data member record.
     pub const fn new_data(
-        part_uuid: PartUuid,
+        part_uuid: PayloadPartUuid,
         slot: DataSlot,
         state: MemberState,
         usable_bytes: u64,
-        meta_part_uuid: Option<PartUuid>,
+        meta_part_uuid: Option<MetaPartUuid>,
     ) -> Self {
         Self {
             part_uuid,
@@ -808,13 +850,13 @@ impl MemberMeta {
 
     /// Construct a parity member record.
     pub const fn new_parity(
-        part_uuid: PartUuid,
+        part_uuid: PayloadPartUuid,
         kind: ParityKind,
         state: MemberState,
         usable_bytes: u64,
         parity_epoch: u64,
-        meta_part_uuid: Option<PartUuid>,
-        intent_part_uuid: Option<PartUuid>,
+        meta_part_uuid: Option<MetaPartUuid>,
+        intent_part_uuid: Option<IntentPartUuid>,
     ) -> Self {
         Self {
             part_uuid,
@@ -856,7 +898,7 @@ impl MemberMeta {
 
     /// Dedicated GPT intent partition UUID (`None` for data members or parity
     /// members backed by a host intent file).
-    pub const fn intent_part_uuid(&self) -> Option<PartUuid> {
+    pub const fn intent_part_uuid(&self) -> Option<IntentPartUuid> {
         self.role_spec.intent_part_uuid()
     }
 
@@ -954,13 +996,13 @@ pub enum MetaError {
     /// member `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`).
     DuplicateGuid(Guid),
     /// A member's `usable_bytes` is zero or not 512-byte sector-aligned.
-    BadMemberUsable(PartUuid),
+    BadMemberUsable(PayloadPartUuid),
     /// Two members of the same role share a `GF(2^8)` slot.
-    DuplicateMemberSlot(PartUuid),
+    DuplicateMemberSlot(PayloadPartUuid),
     /// `lineage` exceeds [`MAX_LINEAGE_ENTRIES`] or has non-increasing seqnos.
     InvalidLineage,
     /// A parity member's `parity_epoch` reached `u64::MAX` and cannot advance.
-    ParityEpochOverflow(PartUuid),
+    ParityEpochOverflow(PayloadPartUuid),
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
     Layout(LayoutError),
 }
@@ -1168,7 +1210,7 @@ impl ArrayMeta {
     }
 
     /// Find a member by payload partition `part_uuid`.
-    pub fn member(&self, part_uuid: PartUuid) -> Option<&MemberMeta> {
+    pub fn member(&self, part_uuid: PayloadPartUuid) -> Option<&MemberMeta> {
         self.members.iter().find(|m| m.part_uuid == part_uuid)
     }
 
@@ -1222,8 +1264,8 @@ impl ArrayMeta {
     /// Returns the `part_uuid`s transitioned from `Ok -> Failed`.
     pub fn fence_absent_parity_for_rw_degraded(
         &mut self,
-        absent_parity_uuids: &[PartUuid],
-    ) -> Result<Vec<PartUuid>, MetaError> {
+        absent_parity_uuids: &[PayloadPartUuid],
+    ) -> Result<Vec<PayloadPartUuid>, MetaError> {
         #[cfg(not(feature = "canary-stale-parity-epoch"))]
         for m in &self.members {
             if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
@@ -1297,8 +1339,16 @@ mod tests {
         PoolGuid::from_bytes([seed; 16]).unwrap()
     }
 
-    fn part_uuid(seed: u8) -> PartUuid {
-        PartUuid::from_bytes([seed; 16]).unwrap()
+    fn part_uuid(seed: u8) -> PayloadPartUuid {
+        PayloadPartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn meta_part_uuid(seed: u8) -> MetaPartUuid {
+        MetaPartUuid::from_bytes([seed; 16]).unwrap()
+    }
+
+    fn intent_part_uuid(seed: u8) -> IntentPartUuid {
+        IntentPartUuid::from_bytes([seed; 16]).unwrap()
     }
 
     fn pool_name(s: &str) -> PoolName {
@@ -1311,7 +1361,7 @@ mod tests {
             DataSlot::new(slot).unwrap(),
             MemberState::Ok,
             1 << 20,
-            Some(part_uuid(seed.wrapping_add(0x80))),
+            Some(meta_part_uuid(seed.wrapping_add(0x80))),
         )
     }
 
@@ -1322,7 +1372,7 @@ mod tests {
             MemberState::Ok,
             1 << 20,
             0,
-            Some(part_uuid(seed.wrapping_add(0x80))),
+            Some(meta_part_uuid(seed.wrapping_add(0x80))),
             None,
         )
     }
@@ -1605,7 +1655,7 @@ mod tests {
         // Global UUID uniqueness across array_guid, part_uuid, meta_part_uuid, intent_part_uuid:
         // 1. member.part_uuid == array_guid
         let mut m = base();
-        m.members[0].part_uuid = PartUuid::from_guid(m.array_guid.as_guid()).unwrap();
+        m.members[0].part_uuid = PayloadPartUuid::from_guid(m.array_guid.as_guid()).unwrap();
         assert_eq!(
             m.validate(),
             Err(MetaError::DuplicateGuid(m.array_guid.as_guid()))
@@ -1613,7 +1663,8 @@ mod tests {
 
         // 2. member.meta_part_uuid == array_guid
         let mut m = base();
-        m.members[0].meta_part_uuid = Some(PartUuid::from_guid(m.array_guid.as_guid()).unwrap());
+        m.members[0].meta_part_uuid =
+            Some(MetaPartUuid::from_guid(m.array_guid.as_guid()).unwrap());
         assert_eq!(
             m.validate(),
             Err(MetaError::DuplicateGuid(m.array_guid.as_guid()))
@@ -1624,7 +1675,7 @@ mod tests {
         m.members[2].role_spec = MemberRoleSpec::Parity {
             kind: ParityKind::P,
             parity_epoch: 0,
-            intent_part_uuid: Some(PartUuid::from_guid(m.array_guid.as_guid()).unwrap()),
+            intent_part_uuid: Some(IntentPartUuid::from_guid(m.array_guid.as_guid()).unwrap()),
         };
         assert_eq!(
             m.validate(),
@@ -1641,7 +1692,8 @@ mod tests {
 
         // 5. m0.meta_part_uuid == m0.part_uuid (same member payload & meta collision)
         let mut m = base();
-        m.members[0].meta_part_uuid = Some(m.members[0].part_uuid);
+        m.members[0].meta_part_uuid =
+            Some(MetaPartUuid::from_guid(m.members[0].part_uuid.as_guid()).unwrap());
         assert_eq!(
             m.validate(),
             Err(MetaError::DuplicateGuid(m.members[0].part_uuid.as_guid()))
@@ -1649,7 +1701,8 @@ mod tests {
 
         // 6. m1.meta_part_uuid == m0.part_uuid (cross-member payload & meta collision)
         let mut m = base();
-        m.members[1].meta_part_uuid = Some(m.members[0].part_uuid);
+        m.members[1].meta_part_uuid =
+            Some(MetaPartUuid::from_guid(m.members[0].part_uuid.as_guid()).unwrap());
         assert_eq!(
             m.validate(),
             Err(MetaError::DuplicateGuid(m.members[0].part_uuid.as_guid()))
@@ -1669,8 +1722,8 @@ mod tests {
         //    a member's part_uuid, or a member's meta_part_uuid.
         let mut m = base();
         m.members.push(parity_member(4, ParityKind::Q));
-        let u1 = part_uuid(0x41);
-        let u2 = part_uuid(0x42);
+        let u1 = intent_part_uuid(0x41);
+        let u2 = intent_part_uuid(0x42);
         m.members[2].role_spec = MemberRoleSpec::Parity {
             kind: ParityKind::P,
             parity_epoch: 0,
@@ -1693,7 +1746,9 @@ mod tests {
         m.members[3].role_spec = MemberRoleSpec::Parity {
             kind: ParityKind::Q,
             parity_epoch: 0,
-            intent_part_uuid: Some(m.members[0].part_uuid),
+            intent_part_uuid: Some(
+                IntentPartUuid::from_guid(m.members[0].part_uuid.as_guid()).unwrap(),
+            ),
         };
         assert_eq!(
             m.validate(),
@@ -1703,7 +1758,9 @@ mod tests {
         m.members[3].role_spec = MemberRoleSpec::Parity {
             kind: ParityKind::Q,
             parity_epoch: 0,
-            intent_part_uuid: m.members[0].meta_part_uuid,
+            intent_part_uuid: m.members[0]
+                .meta_part_uuid
+                .map(|u| IntentPartUuid::from_guid(u.as_guid()).unwrap()),
         };
         assert_eq!(
             m.validate(),
@@ -1836,11 +1893,11 @@ mod tests {
         let mut alt_bytes = [0x11u8; 16];
         alt_bytes[15] = 0x99;
         let alt = MemberMeta::new_data(
-            PartUuid::from_bytes(alt_bytes).unwrap(),
+            PayloadPartUuid::from_bytes(alt_bytes).unwrap(),
             DataSlot::new(2).unwrap(),
             MemberState::Ok,
             1 << 20,
-            Some(part_uuid(0x99)),
+            Some(meta_part_uuid(0x99)),
         );
         m2.members.push(alt);
         assert!(m2.resolve_member_spec("11111111").is_err());
@@ -2058,5 +2115,49 @@ mod tests {
         );
         assert_eq!(meta.members[2].parity_epoch(), 3);
         assert_eq!(meta.members[3].parity_epoch(), u64::MAX);
+    }
+
+    #[test]
+    fn typed_part_uuid_one_way_widening_and_serde() {
+        let raw = Guid([0x55; 16]);
+        let payload = PayloadPartUuid::from_guid(raw).unwrap();
+        let meta = MetaPartUuid::from_guid(raw).unwrap();
+        let intent = IntentPartUuid::from_guid(raw).unwrap();
+
+        assert_eq!(PartUuid::from(payload).as_guid(), raw);
+        assert_eq!(PartUuid::from(meta).as_guid(), raw);
+        assert_eq!(PartUuid::from(intent).as_guid(), raw);
+        assert_eq!(Guid::from(payload), raw);
+        assert_eq!(Guid::from(meta), raw);
+        assert_eq!(Guid::from(intent), raw);
+
+        let raw_json = serde_json::to_string(&raw).unwrap();
+        assert_eq!(serde_json::to_string(&payload).unwrap(), raw_json);
+        assert_eq!(serde_json::to_string(&meta).unwrap(), raw_json);
+        assert_eq!(serde_json::to_string(&intent).unwrap(), raw_json);
+        assert_eq!(
+            serde_json::from_str::<PayloadPartUuid>(&raw_json).unwrap(),
+            payload
+        );
+        assert_eq!(
+            serde_json::from_str::<MetaPartUuid>(&raw_json).unwrap(),
+            meta
+        );
+        assert_eq!(
+            serde_json::from_str::<IntentPartUuid>(&raw_json).unwrap(),
+            intent
+        );
+        assert_eq!(
+            PayloadPartUuid::from_bytes([0u8; 16]),
+            Err(MetaError::ZeroPartUuid)
+        );
+        assert_eq!(
+            MetaPartUuid::from_bytes([0u8; 16]),
+            Err(MetaError::ZeroPartUuid)
+        );
+        assert_eq!(
+            IntentPartUuid::from_bytes([0u8; 16]),
+            Err(MetaError::ZeroPartUuid)
+        );
     }
 }

@@ -20,7 +20,9 @@ use anyhow::{Context, Result, ensure};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::layout::align_down;
-use ferraid_core::meta::{Guid, MemberRole, PartUuid};
+use ferraid_core::meta::{
+    Guid, IntentPartUuid, MemberRole, MetaPartUuid, PartUuid, PayloadPartUuid,
+};
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
@@ -283,6 +285,35 @@ impl GptPartition {
     /// UniquePartitionGUID converted to a validated non-zero [`PartUuid`].
     pub fn part_uuid_typed(&self) -> Option<PartUuid> {
         PartUuid::try_new(self.part_uuid_guid())
+    }
+
+    /// UniquePartitionGUID as [`PayloadPartUuid`] when this partition is not a
+    /// `FERRAID_META_TYPE_GUID` or `FERRAID_INTENT_TYPE_GUID` partition and is non-zero.
+    pub fn payload_part_uuid(&self) -> Option<PayloadPartUuid> {
+        if self.type_guid == FERRAID_META_TYPE_GUID_BYTES
+            || self.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
+        {
+            return None;
+        }
+        PayloadPartUuid::try_new(self.part_uuid_guid())
+    }
+
+    /// UniquePartitionGUID as [`MetaPartUuid`] only when `type_guid` matches
+    /// [`FERRAID_META_TYPE_GUID_BYTES`] and is non-zero.
+    pub fn meta_part_uuid(&self) -> Option<MetaPartUuid> {
+        if self.type_guid != FERRAID_META_TYPE_GUID_BYTES {
+            return None;
+        }
+        MetaPartUuid::try_new(self.part_uuid_guid())
+    }
+
+    /// UniquePartitionGUID as [`IntentPartUuid`] only when `type_guid` matches
+    /// [`FERRAID_INTENT_TYPE_GUID_BYTES`] and is non-zero.
+    pub fn intent_part_uuid(&self) -> Option<IntentPartUuid> {
+        if self.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES {
+            return None;
+        }
+        IntentPartUuid::try_new(self.part_uuid_guid())
     }
 }
 

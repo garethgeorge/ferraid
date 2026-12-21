@@ -2104,7 +2104,7 @@ mod tests {
 
     #[test]
     fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
-        use ferraid_core::meta::{DEFAULT_IO_ALIGN, PartUuid, PoolGuid, PoolName};
+        use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::All,
@@ -2116,19 +2116,19 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(Guid([1; 16])).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
                     ferraid_core::parity::DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     1 << 20,
-                    Some(PartUuid::try_from(Guid([11; 16])).unwrap()),
+                    Some(ferraid_core::meta::MetaPartUuid::try_from(Guid([11; 16])).unwrap()),
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(Guid([2; 16])).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid([2; 16])).unwrap(),
                     ferraid_core::parity::ParityKind::P,
                     MemberState::Ok,
                     1 << 20,
                     3,
-                    Some(PartUuid::try_from(Guid([22; 16])).unwrap()),
+                    Some(ferraid_core::meta::MetaPartUuid::try_from(Guid([22; 16])).unwrap()),
                     None,
                 ),
             ],

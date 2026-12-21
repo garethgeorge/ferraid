@@ -66,9 +66,7 @@ use ferraid_datapath::disk::pool_lock::{
     write_runtime_meta,
 };
 use ferraid_datapath::disk::probe::{probe_device_configs, probe_pools_in};
-use ferraid_datapath::disk::rebuild_state::{
-    member_matches_part_uuid, read_rebuild_state, rebuild_state_path,
-};
+use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
@@ -339,11 +337,11 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
             .ok()
             .flatten()
             .is_some_and(|st| {
-                st.array_guid == guid
+                st.array_guid.as_guid() == guid
                     && env.meta.members.iter().any(|m| {
                         m.state == MemberState::Failed
                             && m.role() == st.member_role
-                            && member_matches_part_uuid(m, st.old_part_uuid)
+                            && m.part_uuid == st.old_part_uuid
                     })
             });
         by_guid.insert(
@@ -2466,7 +2464,7 @@ mod tests {
         use ferraid_core::config_store::{ConfigMirror, ReplicaId};
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
-            PartUuid, PoolGuid, PoolName,
+            PoolGuid, PoolName,
         };
         use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
 
@@ -2481,14 +2479,20 @@ mod tests {
             expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
-                    PartUuid::try_from(Guid([guid.0[0].wrapping_add(1); 16])).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid(
+                        [guid.0[0].wrapping_add(1); 16],
+                    ))
+                    .unwrap(),
                     ferraid_core::parity::DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     1 << 20,
                     None,
                 ),
                 MemberMeta::new_parity(
-                    PartUuid::try_from(Guid([guid.0[0].wrapping_add(2); 16])).unwrap(),
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid(
+                        [guid.0[0].wrapping_add(2); 16],
+                    ))
+                    .unwrap(),
                     ferraid_core::parity::ParityKind::P,
                     MemberState::Ok,
                     1 << 20,

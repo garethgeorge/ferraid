@@ -15,7 +15,7 @@ use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
 use ferraid_core::intent::IntentHeaderPage;
-use ferraid_core::meta::{Guid, PartUuid};
+use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
 use crate::disk::device::{
     DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, lookup_kernel_partition_table,
@@ -88,7 +88,7 @@ pub enum SpareIntentResolution {
 /// classifying [`IntentLocation`].
 pub fn resolve_by_partuuid_link(
     member_label: &str,
-    intent_uuid: Guid,
+    intent_uuid: IntentPartUuid,
     owner: &ParityDiskAnchor,
 ) -> Result<Option<ResolvedIntentTarget>> {
     let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(intent_uuid.to_string());
@@ -120,7 +120,7 @@ pub fn resolve_by_partuuid_link(
                 id.gpt_type_guid
             );
         }
-        if id.part_uuid.as_guid() != intent_uuid {
+        if id.part_uuid.as_guid() != intent_uuid.as_guid() {
             bail!(
                 "parity member '{member_label}' intent partition {} has verified PARTUUID {}, expected {intent_uuid}",
                 canon.display(),
@@ -145,7 +145,7 @@ pub fn resolve_by_partuuid_link(
 /// disks first, falling back to `/dev/disk/by-partuuid/<uuid>`.
 pub fn resolve_from_probed_disks(
     member_label: &str,
-    intent_uuid: PartUuid,
+    intent_uuid: IntentPartUuid,
     owner: &ParityDiskAnchor,
     disks: &[ProbedDisk],
 ) -> Result<Option<ResolvedIntentTarget>> {
@@ -184,7 +184,7 @@ pub fn resolve_from_probed_disks(
         }
     }
 
-    resolve_by_partuuid_link(member_label, target_guid, owner)
+    resolve_by_partuuid_link(member_label, intent_uuid, owner)
 }
 
 /// Resolve a dedicated intent partition on an already-opened spare descriptor
@@ -192,7 +192,7 @@ pub fn resolve_from_probed_disks(
 /// falling back to `/dev/disk/by-partuuid/<uuid>`.
 pub fn resolve_on_held_spare_or_partuuid(
     member_label: &str,
-    intent_uuid: Guid,
+    intent_uuid: IntentPartUuid,
     spare_file: &File,
     spare_len: u64,
     spare_lbs: u64,
@@ -210,9 +210,8 @@ pub fn resolve_on_held_spare_or_partuuid(
         parent_dev_num: spare_parent,
     };
 
-    if let Some(intent_pu) = PartUuid::try_new(intent_uuid)
-        && let Some(tbl) = try_read_gpt_any_lbs(spare_file, spare_len, spare_lbs, spare_is_block)
-        && let Some(part) = tbl.find_by_part_uuid(intent_pu)
+    if let Some(tbl) = try_read_gpt_any_lbs(spare_file, spare_len, spare_lbs, spare_is_block)
+        && let Some(part) = tbl.find_by_part_uuid(intent_uuid)
     {
         if part.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES {
             bail!(
@@ -243,7 +242,7 @@ pub fn verify_intent_header_owner(
     base: u64,
     len: u64,
     expected_array_guid: Guid,
-    expected_parity_part_uuid: PartUuid,
+    expected_parity_part_uuid: PayloadPartUuid,
     member_label: &str,
 ) -> Result<()> {
     let slots = if len >= (PAGE_SIZE * 2) as u64 {
@@ -335,8 +334,8 @@ mod tests {
     fn verify_intent_header_owner_checks_array_and_parity_part_uuid() {
         let array_guid = Guid([0x11; 16]);
         let other_array = Guid([0x22; 16]);
-        let parity_pu = PartUuid::from_bytes([0xA1; 16]).unwrap();
-        let other_parity_pu = PartUuid::from_bytes([0xB2; 16]).unwrap();
+        let parity_pu = PayloadPartUuid::from_bytes([0xA1; 16]).unwrap();
+        let other_parity_pu = PayloadPartUuid::from_bytes([0xB2; 16]).unwrap();
 
         let iparams = intent_params_with_epoch(
             *array_guid.as_bytes(),

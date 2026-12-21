@@ -17,7 +17,7 @@ use std::sync::mpsc;
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, PartUuid};
+use ferraid_core::meta::{Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -214,7 +214,7 @@ impl CoordState {
                 return;
             }
         };
-        let member_name = PartUuid::try_new(guid)
+        let member_name = ferraid_core::meta::PayloadPartUuid::try_new(guid)
             .and_then(|p| {
                 let doc = self.config.current().0;
                 doc.member(p).map(|m| m.label())
@@ -400,7 +400,7 @@ impl CoordState {
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: None,
                     expected_meta_uuid: None,
-                    target_intent_part_uuid: Guid::ZERO,
+                    target_intent_part_uuid: None,
                     resuming: false,
                 },
             ) {
@@ -667,7 +667,7 @@ impl CoordState {
         let target_member = if let Some(spec) = online_action_target_disk(action) {
             match self.resolve(spec) {
                 Ok((_dref, guid, role)) => {
-                    let name = PartUuid::try_new(guid)
+                    let name = ferraid_core::meta::PayloadPartUuid::try_new(guid)
                         .and_then(|p| doc.member(p))
                         .map(|m| m.label())
                         .unwrap_or_else(|| spec.to_string());
