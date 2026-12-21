@@ -23,7 +23,7 @@ use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -104,7 +104,8 @@ fn lens_3() -> Vec<u64> {
 /// rebuild then completes with correct contents.
 #[test]
 fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
-    let master = 0xfa171;
+    let _seed = sim_test_seed("rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds");
+    let master = _seed.get();
     let lens = lens_3();
     let target = DiskRef::Data(1);
     let mut exe = SimExecutor::from_seed(master);
@@ -214,7 +215,8 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
 /// dirty bits clear, and the surviving parity disk stays codeword-consistent.
 #[test]
 fn recovery_survives_parity_disk_failure() {
-    let master = 0xfa172;
+    let _seed = sim_test_seed("recovery_survives_parity_disk_failure");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -306,7 +308,8 @@ fn recovery_survives_parity_disk_failure() {
 /// scrub with an error; the healthy-array gate then refuses further steps.
 #[test]
 fn scrub_fatal_error_fails_disk_and_aborts() {
-    let master = 0xfa173;
+    let _seed = sim_test_seed("scrub_fatal_error_fails_disk_and_aborts");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {

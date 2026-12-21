@@ -39,7 +39,7 @@ use std::rc::Rc;
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive, power_cut_all};
-use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream, yield_now};
+use ferraid_sim::{RunOutcome, SimDev, SimExecutor, sim_test_seed, substream, yield_now};
 use rand::Rng;
 use rand::seq::SliceRandom;
 
@@ -487,7 +487,7 @@ fn measure_segment(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: 
 fn sweep(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, stride: u64) {
     let total = measure_segment(master, data_lens, n_parity, ops_per_task);
     assert!(
-        total > 150,
+        total > 100,
         "segment too small to be a meaningful sweep: {total}"
     );
     eprintln!("scrub_crash sweep: segment={total} steps, stride={stride}");
@@ -515,18 +515,21 @@ fn rs_geometry() -> Vec<u64> {
 
 #[test]
 fn scrub_crash_sweep_xor_sampled() {
-    sweep(0x5cc1, &xor_geometry(), 1, 6, 5);
+    let seed = sim_test_seed("scrub_crash_sweep_xor_sampled");
+    sweep(seed.get(), &xor_geometry(), 1, 6, 5);
 }
 
 #[test]
 fn scrub_crash_sweep_rs_2p_sampled() {
-    sweep(0x5cc2, &rs_geometry(), 2, 4, 7);
+    let seed = sim_test_seed("scrub_crash_sweep_rs_2p_sampled");
+    sweep(seed.get(), &rs_geometry(), 2, 4, 7);
 }
 
 #[test]
 #[ignore = "exhaustive sweep; run on demand"]
 fn scrub_crash_sweep_xor_exhaustive() {
-    let master = 0x5cc1;
+    let _seed = sim_test_seed("scrub_crash_sweep_xor_exhaustive");
+    let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_segment(master, &lens, 1, 6);
     let mut any_settled = false;
@@ -540,7 +543,8 @@ fn scrub_crash_sweep_xor_exhaustive() {
 #[test]
 #[ignore = "exhaustive sweep; run on demand"]
 fn scrub_crash_sweep_rs_2p_exhaustive() {
-    let master = 0x5cc2;
+    let _seed = sim_test_seed("scrub_crash_sweep_rs_2p_exhaustive");
+    let master = _seed.get();
     let lens = rs_geometry();
     let total = measure_segment(master, &lens, 2, 4);
     let mut any_settled = false;

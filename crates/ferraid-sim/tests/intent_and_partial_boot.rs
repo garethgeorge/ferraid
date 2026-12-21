@@ -38,7 +38,7 @@ use ferraid_core::intent::{
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::{drive, open_sim_core};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE_64K: u64 = 64 * 1024;
@@ -240,7 +240,8 @@ fn reopen_exact_rig(
 
 #[test]
 fn partial_final_granule_p1_4k_sweep() {
-    let seed = 0xD0C1_0001u64;
+    let _seed = sim_test_seed("partial_final_granule_p1_4k_sweep");
+    let seed = _seed.get();
     let data_lens = [132 * 1024u64, 68 * 1024u64];
     let parity_len = 132 * 1024u64; // 2 * 64 KiB + 4 KiB (NOT 64 KiB aligned!)
     let mut ex = SimExecutor::from_seed(seed);
@@ -500,7 +501,8 @@ fn partial_final_granule_p1_4k_sweep() {
 
 #[test]
 fn partial_final_granule_p2_rs_4k_sweep() {
-    let seed = 0xD0C1_0002u64;
+    let _seed = sim_test_seed("partial_final_granule_p2_rs_4k_sweep");
+    let seed = _seed.get();
     let data_lens = [132 * 1024u64, 68 * 1024u64, 100 * 1024u64];
     let parity_len = 132 * 1024u64; // 2 × 132 KiB parity, final span = 4 KiB
     let mut ex = SimExecutor::from_seed(seed);
@@ -693,6 +695,7 @@ fn partial_final_granule_p2_rs_4k_sweep() {
 fn partial_final_granule_512b_non_4k_tail_sweep() {
     // Test BOTH P=1 XOR ([65_536 + 512]) and P=2 RS ([65_536 + 512, 512]) with
     // atomic_unit = 512 so final partial granule span is exact 512 bytes.
+    let _seed = sim_test_seed("partial_final_granule_512b_non_4k_tail_sweep");
     for (case_idx, (data_lens, n_parity)) in [
         (vec![65_536 + 512u64], 1u32),
         (vec![65_536 + 512u64, 512u64], 2u32),
@@ -700,7 +703,7 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
     .into_iter()
     .enumerate()
     {
-        let seed = 0xD0C1_0010u64 + case_idx as u64;
+        let seed = _seed.derived(case_idx as u64);
         let parity_len = 65_536 + 512u64;
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "payload-512");
@@ -882,7 +885,8 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
 
 #[test]
 fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
-    let seed = 0xD0C1_0020u64;
+    let _seed = sim_test_seed("intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let rc = 64u64;
     let dev = SimDev::new(device_len_required(rc), substream(seed, "intent-v2"));
@@ -988,7 +992,8 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
 
 #[test]
 fn external_intent_eio_degrade_intent_resilience() {
-    let seed = 0xD0C1_0030u64;
+    let _seed = sim_test_seed("external_intent_eio_degrade_intent_resilience");
+    let seed = _seed.get();
     let data_lens = [4 * REGION_64K, 4 * REGION_64K];
     let parity_len = 4 * REGION_64K;
     let mut ex = SimExecutor::from_seed(seed);
@@ -1168,7 +1173,8 @@ fn external_intent_eio_degrade_intent_resilience() {
 
 #[test]
 fn external_intent_eio_fail_closed_and_on_parity_contrast() {
-    let seed = 0xD0C1_0040u64;
+    let _seed = sim_test_seed("external_intent_eio_fail_closed_and_on_parity_contrast");
+    let seed = _seed.get();
     let data_lens = [4 * REGION_64K, 4 * REGION_64K];
     let parity_len = 4 * REGION_64K;
     let mut ex = SimExecutor::from_seed(seed);

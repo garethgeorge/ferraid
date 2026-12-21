@@ -18,7 +18,7 @@ use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{RigParams, SimRig, drive};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -44,7 +44,8 @@ async fn write_granule(core: &ArrayCore<SimDev>, vdev: usize, data: &[u8]) {
 #[test]
 fn absent_data_recover_reconstructs_from_survivors() {
     // 2 data + 1 parity (XOR): a single absent data disk is within tolerance.
-    let master = 0xab5e01;
+    let _seed = sim_test_seed("absent_data_recover_reconstructs_from_survivors");
+    let master = _seed.get();
     let lens = vec![128 * 1024, 128 * 1024];
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -123,7 +124,8 @@ fn absent_beyond_parity_is_unrecoverable_but_starts() {
     // 3 data + 1 parity: marking TWO data disks absent exceeds P=1. Recovery
     // must skip the unrecoverable granules and still complete so the array can
     // come online for the reachable data.
-    let master = 0xab5e02;
+    let _seed = sim_test_seed("absent_beyond_parity_is_unrecoverable_but_starts");
+    let master = _seed.get();
     let lens = vec![96 * 1024, 96 * 1024, 96 * 1024];
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -179,7 +181,8 @@ fn absent_beyond_parity_is_unrecoverable_but_starts() {
 /// instead of aborting boot.
 #[test]
 fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
-    let master = 0xab5e03;
+    let _seed = sim_test_seed("degraded_start_present_failed_data_with_bad_sector_reconstructs");
+    let master = _seed.get();
     let lens = vec![128 * 1024, 128 * 1024];
     let mut exe = SimExecutor::from_seed(master);
     let rig = {

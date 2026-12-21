@@ -30,7 +30,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -214,7 +214,9 @@ fn clear_write_trap(dev: &SimDev) {
 fn multi_seed_config_mirror_chaos() {
     const SEEDS: u64 = 128;
 
-    for seed in 0..SEEDS {
+    let _seed = sim_test_seed("multi_seed_config_mirror_chaos");
+    for case_idx in 0..SEEDS {
+        let seed = _seed.derived(case_idx);
         let mut rng = substream(seed, "config_chaos.driver");
         let n_disks: usize = rng.random_range(3..=7);
         let n_parity: usize = rng.random_range(1..=2.min(n_disks - 1));
@@ -564,8 +566,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
     //   Mode 0: cached `AbPair` in `ConfigMirror::update` after skipped seqno 2
     //   Mode 1: reset `AbPair` cache via `set_replicas` (lazy probe) after skipped seqno 2
     //   Mode 2: `roll_forward` onto a stale disk at seqno 1 (slot 1 live) from seqno 3
+    let _seed = sim_test_seed("skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot");
     for mode in 0..3u8 {
-        let seed = 0x51A0_0000 + mode as u64;
+        let seed = _seed.derived(mode as u64);
         let init_meta = make_initial_meta(seed, 2, 1);
         let array_guid = init_meta.array_guid;
 
@@ -798,7 +801,9 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
 
 #[test]
 fn zombie_ejected_disks_never_written_and_never_resurrect() {
-    for seed in 0..32u64 {
+    let _seed = sim_test_seed("zombie_ejected_disks_never_written_and_never_resurrect");
+    for case_idx in 0..32u64 {
+        let seed = _seed.derived(case_idx);
         let mut rng = substream(seed, "zombie_chaos");
         let n_disks: usize = rng.random_range(4..=7);
         let devs = make_devs(seed, n_disks);
@@ -976,7 +981,9 @@ fn zombie_ejected_disks_never_written_and_never_resurrect() {
 
 #[test]
 fn split_brain_partitions_detected_as_diverged() {
-    for seed in 0..24u64 {
+    let _seed = sim_test_seed("split_brain_partitions_detected_as_diverged");
+    for case_idx in 0..24u64 {
+        let seed = _seed.derived(case_idx);
         let mut rng = substream(seed, "split_brain");
         let n_disks: usize = rng.random_range(4..=7);
         let split = rng.random_range(1..n_disks);
@@ -1010,7 +1017,7 @@ fn split_brain_partitions_detected_as_diverged() {
         for k in 0..steps {
             let mut meta_a = a_rc.current();
             let mut meta_b = b_rc.current();
-            match (seed + k as u64) % 3 {
+            match (case_idx + k as u64) % 3 {
                 0 => {
                     meta_a.array_name =
                         PoolName::new(format!("brain-A-{seed}-{k}")).expect("valid pool name");
@@ -1060,7 +1067,7 @@ fn split_brain_partitions_detected_as_diverged() {
 
     // Contrast: two partitions that independently committed IDENTICAL content at
     // equal seqno (even with different SealedPage epochs) are NOT diverged!
-    let seed = 0x51A1_BEEF;
+    let seed = _seed.derived(0x100);
     let devs = make_devs(seed, 4);
     let init_meta = make_initial_meta(seed, 3, 1);
     let array_guid = init_meta.array_guid;
@@ -1112,7 +1119,8 @@ fn split_brain_partitions_detected_as_diverged() {
 
 #[test]
 fn exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward() {
-    let seed = 0xC0FF_EE42;
+    let _seed = sim_test_seed("exhaustive_power_cut_sweep_mid_update_and_mid_roll_forward");
+    let seed = _seed.get();
     let init_meta = make_initial_meta(seed, 3, 1);
     let array_guid = init_meta.array_guid;
 

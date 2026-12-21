@@ -12,7 +12,7 @@ use std::rc::Rc;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE};
 use ferraid_sim::testkit::drive as run_to;
-use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
 
 const REGION_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -42,7 +42,8 @@ fn open_dirty(master: u64, dev: &SimDev) -> Vec<u64> {
 /// identical, and the reopened log reports an unclean shutdown.
 #[test]
 fn mark_ranges_persist_across_reopen() {
-    let master = 0xF00D;
+    let _seed = sim_test_seed("mark_ranges_persist_across_reopen");
+    let master = _seed.get();
     let params = params_2pair();
     let dev = make_dev(master, &params);
 
@@ -90,7 +91,8 @@ fn mark_ranges_persist_across_reopen() {
 /// returned.
 #[test]
 fn completed_mark_is_durable_through_power_cut() {
-    let master = 0x00C0_FFEE;
+    let _seed = sim_test_seed("completed_mark_is_durable_through_power_cut");
+    let master = _seed.get();
     let params = params_1pair();
     let dev = make_dev(master, &params);
 
@@ -122,8 +124,9 @@ fn completed_mark_is_durable_through_power_cut() {
 #[test]
 fn concurrent_marks_of_same_region_are_all_durable() {
     let region = 7u64;
+    let _seed = sim_test_seed("concurrent_marks_of_same_region_are_all_durable");
     for seed in 0..64u64 {
-        let master = 0x5EED_0000 ^ seed;
+        let master = _seed.derived(seed);
         let params = params_1pair();
         let dev = make_dev(master, &params);
 
@@ -176,7 +179,8 @@ fn concurrent_marks_of_same_region_are_all_durable() {
 /// always succeeds via the A/B fallback, and no spurious regions appear.
 #[test]
 fn crash_mid_clear_is_never_corrupt() {
-    let master = 0x0C1EA5;
+    let _seed = sim_test_seed("crash_mid_clear_is_never_corrupt");
+    let master = _seed.get();
     let params = params_1pair();
     let region = 5u64;
 
@@ -237,7 +241,8 @@ fn crash_mid_clear_is_never_corrupt() {
 /// reopen -> clean with no dirty; then mark again, reopen -> flag is false.
 #[test]
 fn clean_shutdown_roundtrip() {
-    let master = 0x00C1_EA11;
+    let _seed = sim_test_seed("clean_shutdown_roundtrip");
+    let master = _seed.get();
     let params = params_1pair();
     let dev = make_dev(master, &params);
 
@@ -286,7 +291,8 @@ fn clean_shutdown_roundtrip() {
 /// RAM; a retry after the (one-shot) fault clears succeeds and persists.
 #[test]
 fn write_error_leaves_region_clean_then_retry_succeeds() {
-    let master = 0x0000_BEEF;
+    let _seed = sim_test_seed("write_error_leaves_region_clean_then_retry_succeeds");
+    let master = _seed.get();
     let params = params_1pair();
     let dev = make_dev(master, &params);
 
@@ -328,7 +334,8 @@ fn write_error_leaves_region_clean_then_retry_succeeds() {
 /// parity-data prefix stays untouched).
 #[test]
 fn windowed_tail_log_survives_underlying_power_cut() {
-    let master = 0x0071_7A11;
+    let _seed = sim_test_seed("windowed_tail_log_survives_underlying_power_cut");
+    let master = _seed.get();
     const REGION: u64 = 64 * 1024;
 
     let params = IntentParams::new([0xA5; 16], [0x5A; 16], REGION, 8);
@@ -397,10 +404,15 @@ fn same_seed_reproduces_durable_image() {
         dev.durable_snapshot()
     }
 
+    let seed = sim_test_seed("same_seed_reproduces_durable_image");
     assert_eq!(
-        run(0xD37E),
-        run(0xD37E),
+        run(seed.get()),
+        run(seed.get()),
         "same master seed is byte-identical"
     );
-    assert_ne!(run(0xD37E), run(0xD37F), "different seed diverges");
+    assert_ne!(
+        run(seed.get()),
+        run(seed.derived(1)),
+        "different seed diverges"
+    );
 }

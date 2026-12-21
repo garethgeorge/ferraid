@@ -44,7 +44,7 @@ use ferraid_proto::rpc::{
 };
 use ferraid_proto::status::{ArrayState, ArrayStatus, MemberStatus, MetadataStatus};
 use ferraid_sim::testkit::drive;
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -201,7 +201,8 @@ async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
 
 #[test]
 fn fuzz_sealed_page_parser() {
-    let mut rng = substream(0x5F90_0001, "parser_chaos.sealed");
+    let seed = sim_test_seed("fuzz_sealed_page_parser");
+    let mut rng = substream(seed.get(), "parser_chaos.sealed");
     let meta = sample_meta();
     let guid = meta.array_guid;
     let other_guid = PoolGuid::try_new(sample_guid(0xBB)).expect("non-zero pool guid");
@@ -395,8 +396,9 @@ fn fuzz_sealed_page_parser() {
 
 #[test]
 fn fuzz_rebuild_state_and_inspect_config_parser() {
-    let mut rng = substream(0xA4C0_0002, "parser_chaos.rebuild_inspect");
-    let mut ex = SimExecutor::from_seed(0xA4C0_0002);
+    let seed = sim_test_seed("fuzz_rebuild_state_and_inspect_config_parser");
+    let mut rng = substream(seed.get(), "parser_chaos.rebuild_inspect");
+    let mut ex = SimExecutor::from_seed(seed.get());
     let meta = sample_meta();
     let array_guid = meta.array_guid;
 
@@ -537,8 +539,9 @@ fn fuzz_rebuild_state_and_inspect_config_parser() {
 
 #[test]
 fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
-    let mut rng = substream(0x147E_0003, "parser_chaos.intent");
-    let mut ex = SimExecutor::from_seed(0x147E_0003);
+    let seed = sim_test_seed("fuzz_intent_log_open_hostile_valid_sealed_headers");
+    let mut rng = substream(seed.get(), "parser_chaos.intent");
+    let mut ex = SimExecutor::from_seed(seed.get());
     let uuid = sample_guid(0xCC).0;
 
     // 8-page simulated intent window (header A/B + up to 3 bitmap pairs = 96_960 regions max).
@@ -719,7 +722,8 @@ fn fuzz_intent_log_open_hostile_valid_sealed_headers() {
 
 #[test]
 fn fuzz_array_meta_json_and_validate() {
-    let mut rng = substream(0x4E7A_0004, "parser_chaos.meta");
+    let seed = sim_test_seed("fuzz_array_meta_json_and_validate");
+    let mut rng = substream(seed.get(), "parser_chaos.meta");
     let valid_meta = sample_meta();
     let valid_json = serde_json::to_vec(&valid_meta).unwrap();
     assert_eq!(
@@ -864,7 +868,8 @@ fn fuzz_array_meta_json_and_validate() {
 
 #[test]
 fn fuzz_rpc_json_deserialization() {
-    let mut rng = substream(0x89C0_0005, "parser_chaos.rpc");
+    let seed = sim_test_seed("fuzz_rpc_json_deserialization");
+    let mut rng = substream(seed.get(), "parser_chaos.rpc");
 
     let req_samples: Vec<Vec<u8>> = vec![
         RpcRequest::Ping,
@@ -1031,8 +1036,9 @@ fn fuzz_rpc_json_deserialization() {
 
 #[test]
 fn fuzz_config_store_slots_and_hostile_valid_checksum_blobs() {
-    let mut rng = substream(0xC06F_0006, "parser_chaos.config_store");
-    let mut ex = SimExecutor::from_seed(0xC06F_0006);
+    let seed = sim_test_seed("fuzz_config_store_slots_and_hostile_valid_checksum_blobs");
+    let mut rng = substream(seed.get(), "parser_chaos.config_store");
+    let mut ex = SimExecutor::from_seed(seed.get());
 
     let valid_meta = sample_meta();
     let array_guid = valid_meta.array_guid;
@@ -1301,8 +1307,10 @@ fn parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs() {
         fuzz_config_slots_bytes(input);
     }
 
+    let _seed = sim_test_seed("parser_fuzz_entrypoints_handle_empty_short_valid_and_seeded_inputs");
     let mut agg = ParserFuzzSummary::default();
-    for seed in 0..8u64 {
+    for i in 0..8u64 {
+        let seed = _seed.derived(i);
         let s = fuzz_parsers_one(seed, 16).unwrap_or_else(|f| panic!("{f}"));
         agg += s;
     }

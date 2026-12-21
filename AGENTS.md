@@ -116,7 +116,8 @@ crate.
   `cli_control/`, `cli_offline.rs`, `cli_daemon.rs`, `render/`,
   `inspect-config`, and `tui/` (`ratatui` `ferraid top`).
 - `ferraid-sim` — host-only deterministic simulator + fuzz harness (`SimDev`,
-  `SimExecutor`, `FuzzProfile`, `fuzz/`, `summary.rs` `define_fuzz_summary!`,
+  `SimExecutor`, `FuzzProfile`, `sim_test_seed` / `FERRAID_TEST_SEED` for
+  randomized reproducible tests, `fuzz/`, `summary.rs` `define_fuzz_summary!`,
   `sim_fuzz.rs`, `ferraid-fuzz` CLI, `emit_host_seeds`, oracle, canary tests),
   paired with the workspace-excluded 13-target `fuzz/` libFuzzer crate.
 - `ferraid-test` — VM conformance harness (`ArrayRig`, `DaemonChild`/

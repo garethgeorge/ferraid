@@ -33,7 +33,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -234,7 +234,8 @@ fn read_agree_disks(
 /// adopts S with zero writes in roll_forward().
 #[test]
 fn matrix_row_01_clean_steady_state() {
-    let seed = 0x2001_0001;
+    let _seed = sim_test_seed("matrix_row_01_clean_steady_state");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -306,7 +307,8 @@ fn matrix_row_01_clean_steady_state() {
 /// roll_forward() scrubs lingering Tentative slots cleanly.
 #[test]
 fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
-    let seed = 0x2001_0002;
+    let _seed = sim_test_seed("matrix_row_02_phase1_crash_all_members_present_discards_tentative");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -416,7 +418,9 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
 /// Committed(S+1, H_B) strictly outranks Tentative(<= S+1) -> zero false Diverged!
 #[test]
 fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
-    let seed = 0x2001_0003;
+    let _seed =
+        sim_test_seed("matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -502,7 +506,8 @@ fn matrix_row_03_phase1_vanish_survivors_commit_different_return_no_diverged() {
 /// and roll_forward() promotes {p1, host} into `1 - committed_slot`.
 #[test]
 fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
-    let seed = 0x2001_0004;
+    let _seed = sim_test_seed("matrix_row_04_phase2_crash_visible_committed_promotes_peers");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -609,7 +614,8 @@ fn matrix_row_04_phase2_crash_visible_committed_promotes_peers() {
 /// agrees when it later returns!
 #[test]
 fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
-    let seed = 0x2001_0005;
+    let _seed = sim_test_seed("matrix_row_05_phase2_vanished_committer_rolls_tentative_forward");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -677,7 +683,9 @@ fn matrix_row_05_phase2_vanished_committer_rolls_tentative_forward() {
 /// p1 rolls forward monotonically.
 #[test]
 fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
-    let seed = 0x2001_0006;
+    let _seed =
+        sim_test_seed("matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -731,7 +739,8 @@ fn matrix_row_06_phase1_vanished_peer_rolls_tentative_forward_monotonically() {
 /// overwrites stale HostReplica.
 #[test]
 fn matrix_row_07_stale_host_os_snapshot_rollback() {
-    let seed = 0x2001_0007;
+    let _seed = sim_test_seed("matrix_row_07_stale_host_os_snapshot_rollback");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -819,7 +828,8 @@ fn matrix_row_07_stale_host_os_snapshot_rollback() {
 /// colliding edit). MemberDisk always wins & overwrites HostReplica.
 #[test]
 fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
-    let seed = 0x2001_0008;
+    let _seed = sim_test_seed("matrix_row_08_equal_seqno_member_vs_divergent_host");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -888,7 +898,8 @@ fn matrix_row_08_equal_seqno_member_vs_divergent_host() {
 /// -> hard error `ConfigStoreError::Diverged { seqno }` with ZERO writes.
 #[test]
 fn matrix_row_09_split_brain_member_disks_diverged() {
-    let seed = 0x2001_0009;
+    let _seed = sim_test_seed("matrix_row_09_split_brain_member_disks_diverged");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -950,7 +961,8 @@ fn matrix_row_09_split_brain_member_disks_diverged() {
 /// - Valid stale MemberDisk outside `MAX_LINEAGE_ENTRIES` window -> rolls forward cleanly.
 #[test]
 fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
-    let seed = 0x2001_0010;
+    let _seed = sim_test_seed("matrix_row_10_cross_seqno_lineage_forks_and_window");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let meta = all_doc(seed, 1, 1);
     let disk_ids = disk_meta_ids(&meta);
@@ -1159,7 +1171,8 @@ fn matrix_row_10_cross_seqno_lineage_forks_and_window() {
 /// where HostReplica holds Tentative(S+1) + Committed(S)).
 #[test]
 fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
-    let seed = 0x2001_0011;
+    let _seed = sim_test_seed("matrix_row_11_p1_missing_parity_boot_from_host_store");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -1255,8 +1268,9 @@ fn matrix_row_11_p1_missing_parity_boot_from_host_store() {
 
 #[test]
 fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
+    let _seed = sim_test_seed("exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store");
     for n_parity in [1usize, 2, 3] {
-        let seed = 0x20C0_0000 + n_parity as u64;
+        let seed = _seed.derived(n_parity as u64);
         let n_disks = 1 + n_parity;
         let init_meta = all_doc(seed, 1, n_parity);
         let disk_ids = disk_meta_ids(&init_meta);
@@ -1451,7 +1465,8 @@ fn exhaustive_2pc_power_cut_sweeps_p1_p2_p3_with_host_store() {
 
 #[test]
 fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
-    let seed = 0x2003_0001;
+    let _seed = sim_test_seed("corrupt_host_replica_ignored_and_repaired_from_member_disks");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 2, "disk");
     let host = make_host_dev(seed, "host");
@@ -1563,7 +1578,9 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
 #[test]
 fn multi_seed_2pc_config_chaos_with_host_store() {
     let mut agg = ferraid_sim::config_2pc_fuzz::Config2pcSummary::default();
-    for seed in 0..64u64 {
+    let _seed = sim_test_seed("multi_seed_2pc_config_chaos_with_host_store");
+    for case_idx in 0..64u64 {
+        let seed = _seed.derived(case_idx);
         let summary = ferraid_sim::config_2pc_fuzz::fuzz_config_2pc_one(
             seed,
             ferraid_sim::FuzzProfile::Standard,
@@ -1613,7 +1630,8 @@ fn multi_seed_2pc_config_chaos_with_host_store() {
 
 #[test]
 fn zero_byte_diff_proof_all_parity_and_host_placements() {
-    let seed = 0x2E80_700C;
+    let _seed = sim_test_seed("zero_byte_diff_proof_all_parity_and_host_placements");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
 
     let fill_random = |dev: &SimDev, len: u64, label: &str, ex: &mut SimExecutor| {
@@ -1897,7 +1915,8 @@ fn zero_byte_diff_proof_all_parity_and_host_placements() {
 /// across disk config slices, host 8 KiB devices, and JSON round-tripped `ArrayMeta`.
 #[test]
 fn canonical_hash_identical_between_binary_slot_host_and_json_meta() {
-    let seed = 0xCA40_1CA1;
+    let _seed = sim_test_seed("canonical_hash_identical_between_binary_slot_host_and_json_meta");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let dev = SimDev::new(CONFIG_BYTES, substream(seed, "disk"));
     let host = make_host_dev(seed, "host");
@@ -1952,7 +1971,10 @@ fn canonical_hash_identical_between_binary_slot_host_and_json_meta() {
 ///   and preserve v2's edit.
 #[test]
 fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_diverged() {
-    let seed = 0x20F2_0001u64;
+    let _seed = sim_test_seed(
+        "phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_diverged",
+    );
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let p_devs = make_config_devs(seed, 3, "disk");
     let host = make_host_dev(seed, "host");
@@ -2133,9 +2155,12 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
 ///   succeed) -> reports fatal `index: 1` so coordinator drops the dead disk immediately.
 #[test]
 fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority() {
+    let _seed = sim_test_seed(
+        "phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority",
+    );
     // --- Subtest A: First disk `p0` fails Phase-2 write_at; `p1` + `host` commit ---
     {
-        let seed = 0x20F2_000A;
+        let seed = _seed.derived(0);
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_config_devs(seed, 2, "disk-a");
         let host = make_host_dev(seed, "host-a");
@@ -2215,7 +2240,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
     // --- Subtest B: `p0` fails Phase-2 `flush()` after `write_at`, `p1` fails Phase-2 `write_at` ---
     for power_cut_p0 in [false, true] {
-        let seed = 0x20F2_00B0 + u64::from(power_cut_p0);
+        let seed = _seed.derived(1 + u64::from(power_cut_p0));
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_config_devs(seed, 2, "disk-b");
         let meta = all_doc(seed, 1, 1);
@@ -2292,7 +2317,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
     // --- Subtest C: `host` fails in Phase 2 after member disks committed ---
     {
-        let seed = 0x20F2_000C;
+        let seed = _seed.derived(3);
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_config_devs(seed, 2, "disk-c");
         let host = make_host_dev(seed, "host-c");
@@ -2372,7 +2397,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
     // --- Subtest D: ALL replicas fail BEFORE writing Committed in Phase 2 ---
     {
-        let seed = 0x20F2_000D;
+        let seed = _seed.derived(4);
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_config_devs(seed, 2, "disk-d");
         let host = make_host_dev(seed, "host-d");
@@ -2443,7 +2468,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
 
     // --- Subtest E: Phase-2 transient error on p0 + fatal error on p1 prefers fatal index 1 ---
     {
-        let seed = 0x20F2_000E;
+        let seed = _seed.derived(5);
         let mut ex = SimExecutor::from_seed(seed);
         let p_devs = make_config_devs(seed, 3, "disk-e");
         let host = make_host_dev(seed, "host-e");

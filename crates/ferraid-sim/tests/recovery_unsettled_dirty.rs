@@ -24,7 +24,7 @@ use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{RigParams, SimRig, check_parity, drive, max_io_align, power_cut_all};
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -93,7 +93,9 @@ async fn open_with_absent_data(
 #[test]
 fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
     // 3 data + 1 parity, 2 regions (128 KiB per disk).
-    let master = 0x0001_0001;
+    let _seed =
+        sim_test_seed("beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return");
+    let master = _seed.get();
     let lens = vec![128 * 1024, 128 * 1024, 128 * 1024];
     let mut exe = SimExecutor::from_seed(master);
 
@@ -265,7 +267,10 @@ fn beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions(
     // With Data(0) and Data(1) absent (past P=1), region 0 is unrecoverable,
     // while region 1 is covered solely by healthy Data(2) (zero-extended for
     // Data(0) and Data(1)) and IS recoverable.
-    let master = 0x0001_0002;
+    let _seed = sim_test_seed(
+        "beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions",
+    );
+    let master = _seed.get();
     let lens = vec![64 * 1024, 64 * 1024, 128 * 1024];
     let mut exe = SimExecutor::from_seed(master);
 
@@ -372,7 +377,9 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
     // ONE disk (Data(2)) on Boot 2 brings missing count to 2 (within P=2),
     // triggering recovery that clears both parity logs and preserves exact
     // reconstructability of both still-absent disks.
-    let master = 0x0001_0003;
+    let _seed =
+        sim_test_seed("beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance");
+    let master = _seed.get();
     let lens = vec![64 * 1024; 4];
     let mut exe = SimExecutor::from_seed(master);
 
@@ -469,4 +476,83 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
             assert_eq!(r1.as_slice(), &p1[..]);
         });
     }
+}
+
+/// Regression (array fuzz seeds `0xffea6d7beb3cb165`, `0x9a84e0baae07a14a`,
+/// `0xd666aa6b99af7415`): when a data disk accepts an unflushed write and then
+/// fails fatally, `flush_all_writable()` skips it while flushing parity.
+/// Neither `clear_idle()` nor `settle()` may clear dirty bits or record
+/// `clean_shutdown = 1`, or a power cut opens a silent write hole.
+#[test]
+fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle() {
+    let _seed = sim_test_seed(
+        "unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle",
+    );
+    let master = _seed.get();
+    let lens = vec![64 * 1024; 2];
+    let mut exe = SimExecutor::from_seed(master);
+
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 1, params()).await.expect("rig")
+        })
+    };
+
+    let p_old = payload(master, 1, GRANULE as usize);
+    let p_new = payload(master, 2, GRANULE as usize);
+    {
+        let core = rig.core.clone();
+        let d0 = rig.data[0].clone();
+        let p_old = p_old.clone();
+        let p_new = p_new.clone();
+        drive(&mut exe, async move {
+            write_at(&core, 0, 0, &p_old).await;
+            core.settle().await.unwrap();
+
+            // Write new data + parity into volatile caches without flushing data 0.
+            write_at(&core, 0, 0, &p_new).await;
+            // Fail data 0 fatally before flush so `flush_all_writable()` skips it.
+            d0.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+            let mut tmp = AlignedBuf::new(GRANULE as usize);
+            let _ = core.read(0, 0, &mut tmp).await;
+            d0.clear_faults();
+
+            assert_eq!(core.clear_idle(10_000, 0).await.unwrap(), 0);
+            core.settle().await.unwrap();
+        });
+    }
+
+    // Dirty bit must remain set and clean_shutdown must remain false.
+    {
+        let idev = rig.intents[0].clone();
+        drive(&mut exe, async move {
+            let log = IntentLog::open(idev).await.unwrap();
+            assert!(
+                log.is_dirty(0),
+                "region 0 must stay dirty when failed data disk has unflushed writes"
+            );
+            assert!(
+                !log.was_clean_shutdown(),
+                "clean_shutdown must stay false when failed data disk has unflushed writes"
+            );
+        });
+    }
+
+    power_cut_all(&rig);
+    {
+        let data = rig.data.clone();
+        let parity = rig.parity.clone();
+        let intents = rig.intents.clone();
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            let core = open_with_absent_data(&data, &parity, &intents, &l, &[]).await;
+            let rep = core.recover().await.unwrap();
+            assert!(rep.progress.done);
+            assert!(!rep.was_clean);
+            assert_eq!(rep.unrecoverable_granules, 0);
+        });
+    }
+    check_parity(&rig.data, &rig.parity, &lens, 1, GRANULE, None)
+        .expect("durable parity must match all data disks after power cut + recovery");
 }

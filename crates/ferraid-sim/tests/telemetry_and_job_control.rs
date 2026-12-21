@@ -43,7 +43,7 @@ use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, data_inits, drive, intent_dev_len,
     max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, verify_all,
 };
-use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 4096;
@@ -107,8 +107,9 @@ fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
 
 #[test]
 fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
+    let _seed = sim_test_seed("exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify");
     for &(n_data, n_parity) in &[(2usize, 1u32), (3usize, 2u32)] {
-        let seed = 0xD201_0000 + (n_parity as u64);
+        let seed = _seed.derived(n_parity as u64);
         let data_lens = vec![32 * 1024; n_data]; // 8 granules, 2 regions
         let params = RigParams::new(GRANULE, REGION, UUID);
         let mut ex = SimExecutor::from_seed(seed);
@@ -366,7 +367,10 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
 
 #[test]
 fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata() {
-    let seed = 0xD202_0001u64;
+    let _seed = sim_test_seed(
+        "inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata",
+    );
+    let seed = _seed.get();
     let data_lens = [32 * 1024, 32 * 1024];
     let params = RigParams::new(GRANULE, REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
@@ -511,7 +515,10 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
 
 #[test]
 fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_parity() {
-    let seed = 0xD203_0001u64;
+    let _seed = sim_test_seed(
+        "external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_parity",
+    );
+    let seed = _seed.get();
     let disk_len = 4 * REGION;
     let rc = disk_len / REGION;
     let mut ex = SimExecutor::from_seed(seed);
@@ -616,9 +623,11 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
 
 #[test]
 fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
+    let _seed =
+        sim_test_seed("verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel");
     // Part A: Partial final granule (granule = 64 KiB, data_lens = [68 KiB, 32 KiB], parity_cover = 68 KiB).
     {
-        let seed = 0xD204_0001u64;
+        let seed = _seed.derived(0);
         const G64: u64 = 64 * 1024;
         const R64: u64 = 64 * 1024;
         let data_lens = [68 * 1024u64, 32 * 1024u64];
@@ -697,7 +706,7 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
 
     // Part B: Sample cap (> 16 mismatches), incremental stepping, cancel_verify, and degraded gate.
     {
-        let seed = 0xD204_0002u64;
+        let seed = _seed.derived(1);
         let total_granules = 24u64;
         let data_lens = [total_granules * GRANULE, total_granules * GRANULE];
         let params = RigParams::new(GRANULE, REGION, UUID);
@@ -772,7 +781,8 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
 
 #[test]
 fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
-    let seed = 0xD205_0001u64;
+    let _seed = sim_test_seed("cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly");
+    let seed = _seed.get();
     let data_lens = [32 * 1024, 32 * 1024]; // 8 granules
     let params = RigParams::new(GRANULE, REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
@@ -936,7 +946,8 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
 
 #[test]
 fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
-    let seed = 0xD206_0001u64;
+    let _seed = sim_test_seed("mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle");
+    let seed = _seed.get();
     // Ragged 3D + 2P RS array (data disks: 12, 10, 8 granules; parity_cover = 12 granules).
     let data_lens = [12 * GRANULE, 10 * GRANULE, 8 * GRANULE];
     let n_parity = 2u32;

@@ -26,4 +26,4 @@ pub use exec::{
     MAX_INLINE_REENTRANT_DEPTH, RunOutcome, SimExecutor, StepOutcome, TaskId, YieldNow, yield_now,
 };
 pub use fuzz::FuzzProfile;
-pub use seed::substream;
+pub use seed::{TestSeed, fresh_entropy_seed, sim_test_seed, substream};

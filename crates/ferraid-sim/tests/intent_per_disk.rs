@@ -22,7 +22,7 @@ use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive, intent_dev_len, power_cut_all};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -119,7 +119,8 @@ fn lens_2() -> Vec<u64> {
 /// recover with zero regions recovered); a later write re-dirties it.
 #[test]
 fn dwell_clear_semantics() {
-    let master = 0x001d_3a01;
+    let _seed = sim_test_seed("dwell_clear_semantics");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -214,7 +215,8 @@ fn dwell_clear_semantics() {
 /// older idle regions are, in the same `clear_idle` call.
 #[test]
 fn clear_idle_skips_regions_written_after_flush() {
-    let master = 0x001d_3a02;
+    let _seed = sim_test_seed("clear_idle_skips_regions_written_after_flush");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -271,7 +273,8 @@ fn clear_idle_skips_regions_written_after_flush() {
 /// log then rebuilding restores full redundancy.
 #[test]
 fn failed_parity_skipped_and_replaced() {
-    let master = 0x001d_3a03;
+    let _seed = sim_test_seed("failed_parity_skipped_and_replaced");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -413,7 +416,8 @@ fn failed_parity_skipped_and_replaced() {
 /// the dead disk and fail the write) and reads verify against the shadow.
 #[test]
 fn zero_writable_parity_writes_proceed() {
-    let master = 0x001d_3a04;
+    let _seed = sim_test_seed("zero_writable_parity_writes_proceed");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -464,7 +468,8 @@ fn zero_writable_parity_writes_proceed() {
 /// recovery recomputes it in full — the parity audit is green.
 #[test]
 fn crash_mid_rebuild_all_dirty_recovers() {
-    let master = 0x001d_3a05;
+    let _seed = sim_test_seed("crash_mid_rebuild_all_dirty_recovers");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -568,7 +573,8 @@ fn crash_mid_rebuild_all_dirty_recovers() {
 /// recovery_report() snapshot equal to each step's return while stepping.
 #[test]
 fn recover_step_equals_one_shot() {
-    let master = 0x57e9_0001u64;
+    let _seed = sim_test_seed("recover_step_equals_one_shot");
+    let master = _seed.get();
     let lens = vec![4 * REGION, 3 * REGION];
     let mut exe = SimExecutor::from_seed(master);
 
@@ -690,7 +696,8 @@ fn recover_step_equals_one_shot() {
 /// (which would open a permanent write hole across a power cut).
 #[test]
 fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
-    let master = 0x001d_3a10;
+    let _seed = sim_test_seed("clear_idle_after_transient_parity_write_error_preserves_dirty");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -811,7 +818,8 @@ fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
 /// the region's dirty bit over unflushed volatile data/parity.
 #[test]
 fn clear_idle_zero_dwell_concurrent_write_preserves_dirty() {
-    let master = 0x001d_3a11;
+    let _seed = sim_test_seed("clear_idle_zero_dwell_concurrent_write_preserves_dirty");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -915,8 +923,9 @@ fn clear_idle_zero_dwell_concurrent_write_preserves_dirty() {
 /// dirty intent bits or mark clean shutdown on a `Rebuilding` parity disk.
 #[test]
 fn clear_idle_and_settle_skip_rebuilding_parity() {
+    let _seed = sim_test_seed("clear_idle_and_settle_skip_rebuilding_parity");
     for (tag, use_settle) in [("clear_idle", false), ("settle", true)] {
-        let master = if use_settle { 0x001d_3a13 } else { 0x001d_3a12 };
+        let master = _seed.derived(u64::from(use_settle));
         let lens = lens_2();
         let mut exe = SimExecutor::from_seed(master);
         let rig = {
@@ -1025,7 +1034,8 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
 /// finish cleanly on parity[1], rather than aborting array recovery.
 #[test]
 fn recover_settle_degrades_on_fatal_parity_intent_error() {
-    let master = 0x001d_3a14;
+    let _seed = sim_test_seed("recover_settle_degrades_on_fatal_parity_intent_error");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {

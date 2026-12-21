@@ -46,7 +46,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use ferraid_sim::testkit::{data_inits, drive, max_io_align, open_sim_core};
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -478,7 +478,8 @@ impl GptRig {
 
 #[test]
 fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
-    let seed = 0x57AE_0001u64;
+    let _seed = sim_test_seed("p1_rw_degraded_boot_fences_stale_parity_and_rebuilds");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng: ChaCha8Rng = substream(seed, "workload");
     let data_lens = [64 * 1024u64, 48 * 1024u64];
@@ -730,7 +731,9 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
 
 #[test]
 fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
-    let seed = 0x57AE_0002u64;
+    let _seed =
+        sim_test_seed("p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync");
+    let seed = _seed.get();
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng: ChaCha8Rng = substream(seed, "ro-workload");
     let data_lens = [64 * 1024u64, 64 * 1024u64];
@@ -861,10 +864,11 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
 
 #[test]
 fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
+    let _seed = sim_test_seed("foreign_import_epoch_bump_invalidates_prior_clean_intent_headers");
     for (case_idx, (n_data, n_parity)) in
         [(2usize, 1usize), (3usize, 2usize)].into_iter().enumerate()
     {
-        let seed = 0x57AE_0100u64 + case_idx as u64;
+        let seed = _seed.derived(case_idx as u64);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng: ChaCha8Rng = substream(seed, "foreign-workload");
         let data_lens = vec![48 * 1024u64; n_data];
@@ -1330,10 +1334,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
 #[test]
 fn stale_parity_epoch_seed_matrix_p1_and_p2() {
+    let seed = sim_test_seed("stale_parity_epoch_seed_matrix_p1_and_p2");
     for k in 0..24u64 {
-        run_matrix_seed(0x57AE_1000 + k, 1);
+        run_matrix_seed(seed.derived(k), 1);
     }
     for k in 0..24u64 {
-        run_matrix_seed(0x57AE_2000 + k, 2);
+        run_matrix_seed(seed.derived(100 + k), 2);
     }
 }

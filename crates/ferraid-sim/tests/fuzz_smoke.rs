@@ -3,8 +3,8 @@
 //! counter must trip, and canary-target paths must trigger on >= 25% of seeds
 //! in `FuzzProfile::Standard`.
 
-use ferraid_sim::FuzzProfile;
 use ferraid_sim::fuzz::{FuzzConfig, FuzzSummary, fuzz_one};
+use ferraid_sim::{FuzzProfile, sim_test_seed};
 
 fn accumulate(agg: &mut FuzzSummary, sum: FuzzSummary) {
     *agg += sum;
@@ -14,14 +14,52 @@ fn accumulate(agg: &mut FuzzSummary, sum: FuzzSummary) {
 fn fuzz_smoke_profile_seeds_pass() {
     let cfg = FuzzConfig::from_profile(FuzzProfile::Smoke);
     let mut agg = FuzzSummary::default();
-    for k in 0..32u64 {
-        let seed = 0xF422_0000 + k;
+    let _seed = sim_test_seed("fuzz_smoke_profile_seeds_pass");
+    const MIN_SEEDS: u64 = 32;
+    const MAX_SEEDS: u64 = 128;
+    let all_hit = |a: &FuzzSummary| {
+        a.crashes > 0
+            && a.corruptions > 0
+            && a.fail_rebuilds > 0
+            && a.workloads > 0
+            && a.faults > 0
+            && a.chaos_phases > 0
+            && a.topology_phases > 0
+            && a.transient_eio_fires > 0
+            && a.fatal_eio_fires > 0
+            && a.drop_write_fires > 0
+            && a.delay_fires > 0
+            && a.phantom_write_fires > 0
+            && a.misdirected_write_fires > 0
+            && a.demote_committed > 0
+            && a.committed_nonempty > 0
+            && a.cut_in_flight > 0
+            && a.degraded_crashes > 0
+            && a.clear_idle_runs > 0
+            && a.clear_idle_cleared > 0
+            && a.clear_idle_zero_dwell > 0
+            && a.reentrant_polls > 0
+            && a.external_intent_faults > 0
+            && a.stale_parity_epoch_checks > 0
+            && a.multi_reboot_dirty_audits > 0
+            && a.flush_eio_faults > 0
+            && a.recover_fault_runs > 0
+            && a.unaligned_verify_runs > 0
+            && a.one_byte_corruptions > 0
+    };
+    let mut seeds_run = 0u64;
+    for k in 0..MAX_SEEDS {
+        let seed = _seed.derived(k);
         accumulate(
             &mut agg,
             fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("{f}")),
         );
+        seeds_run += 1;
+        if seeds_run >= MIN_SEEDS && all_hit(&agg) {
+            break;
+        }
     }
-    eprintln!("fuzz_smoke (Smoke) aggregate: {agg:?}");
+    eprintln!("fuzz_smoke (Smoke, {seeds_run} seeds) aggregate: {agg:?}");
 
     // Every phase kind ran.
     assert!(agg.crashes > 0, "no crash phases ran");
@@ -91,7 +129,26 @@ fn fuzz_smoke_profile_seeds_pass() {
 #[test]
 fn fuzz_standard_profile_liveness_and_shapes() {
     let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
-    const SEEDS: u64 = 24;
+    const MIN_SEEDS: u64 = 24;
+    const MAX_SEEDS: u64 = 64;
+    let all_agg_hit = |a: &FuzzSummary| {
+        a.shape_mixed_au > 0
+            && a.multi_victim_degraded_crashes > 0
+            && a.absent_degraded_crashes > 0
+            && a.failed_data_eio_recoveries > 0
+            && a.beyond_tolerance_recoveries > 0
+            && a.topology_phases > 0
+            && a.chaos_phases > 0
+            && a.phantom_misdirected_scrubs > 0
+            && a.markov_storms > 0
+            && a.reordered_cache_cuts > 0
+            && a.workload_scrubs > 0
+            && a.verify_corrupt_runs > 0
+            && a.cancelled_jobs > 0
+            && a.scrub_cancel_races > 0
+            && a.multi_parity_corruptions > 0
+            && a.reentrant_polls > 0
+    };
     let mut agg = FuzzSummary::default();
     let mut hit_external_intent = 0u64;
     let mut hit_stale_epoch = 0u64;
@@ -103,8 +160,10 @@ fn fuzz_standard_profile_liveness_and_shapes() {
     let mut hit_fault_phase = 0u64;
     let mut hit_corrupt_phase = 0u64;
 
-    for k in 0..SEEDS {
-        let seed = 0x57AD_0000 + k;
+    let _seed = sim_test_seed("fuzz_standard_profile_liveness_and_shapes");
+    let mut seeds_run = 0u64;
+    for k in 0..MAX_SEEDS {
+        let seed = _seed.derived(k);
         let sum = fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("{f}"));
         if sum.external_intent_faults > 0 {
             hit_external_intent += 1;
@@ -134,46 +193,50 @@ fn fuzz_standard_profile_liveness_and_shapes() {
             hit_corrupt_phase += 1;
         }
         accumulate(&mut agg, sum);
+        seeds_run += 1;
+        if seeds_run >= MIN_SEEDS && all_agg_hit(&agg) {
+            break;
+        }
     }
-    eprintln!("fuzz_standard aggregate ({SEEDS} seeds): {agg:?}");
+    eprintln!("fuzz_standard aggregate ({seeds_run} seeds): {agg:?}");
 
     // >= 25% per-seed trigger rate across canary-target paths in Standard.
-    let min_hits = SEEDS.div_ceil(4);
+    let min_hits = seeds_run.div_ceil(4);
     assert!(
         hit_external_intent >= min_hits,
-        "external_intent_faults hit {hit_external_intent}/{SEEDS} (< 25%)"
+        "external_intent_faults hit {hit_external_intent}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_stale_epoch >= min_hits,
-        "stale_parity_epoch_checks hit {hit_stale_epoch}/{SEEDS} (< 25%)"
+        "stale_parity_epoch_checks hit {hit_stale_epoch}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_multi_reboot_dirty >= min_hits,
-        "multi_reboot_dirty_audits hit {hit_multi_reboot_dirty}/{SEEDS} (< 25%)"
+        "multi_reboot_dirty_audits hit {hit_multi_reboot_dirty}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_clear_idle_cleared >= min_hits,
-        "clear_idle_cleared hit {hit_clear_idle_cleared}/{SEEDS} (< 25%)"
+        "clear_idle_cleared hit {hit_clear_idle_cleared}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_recover_fault >= min_hits,
-        "recover_fault_runs hit {hit_recover_fault}/{SEEDS} (< 25%)"
+        "recover_fault_runs hit {hit_recover_fault}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_unaligned_verify >= min_hits,
-        "unaligned_verify_runs hit {hit_unaligned_verify}/{SEEDS} (< 25%)"
+        "unaligned_verify_runs hit {hit_unaligned_verify}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_degraded_crash >= min_hits,
-        "degraded_crashes hit {hit_degraded_crash}/{SEEDS} (< 25%)"
+        "degraded_crashes hit {hit_degraded_crash}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_fault_phase >= min_hits,
-        "faults hit {hit_fault_phase}/{SEEDS} (< 25%)"
+        "faults hit {hit_fault_phase}/{seeds_run} (< 25%)"
     );
     assert!(
         hit_corrupt_phase >= min_hits,
-        "corruptions hit {hit_corrupt_phase}/{SEEDS} (< 25%)"
+        "corruptions hit {hit_corrupt_phase}/{seeds_run} (< 25%)"
     );
 
     // Aggregate shape, chaos, topology, and F10 coverage.
@@ -281,8 +344,9 @@ fn parity_fuzz_smoke() {
     use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
 
     let mut agg = ParityFuzzSummary::default();
+    let _seed = sim_test_seed("parity_fuzz_smoke");
     for k in 0..256u64 {
-        let seed = 0x9A81_7400 + k;
+        let seed = _seed.derived(k);
         agg += fuzz_parity_one(seed, 8).unwrap_or_else(|f| panic!("{f}"));
     }
     eprintln!("parity_fuzz_smoke aggregate: {agg:?}");
@@ -300,4 +364,16 @@ fn parity_fuzz_smoke() {
     assert!(agg.reconstruct_ops > 0);
     assert!(agg.over_tolerance_ops > 0);
     assert!(agg.adversarial_ops > 0);
+}
+
+#[test]
+fn unflushed_failed_data_write_hole_seeds_regression() {
+    let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
+    for seed in [
+        0xffea_6d7b_eb3c_b165,
+        0x9a84_e0ba_ae07_a14a,
+        0xd666_aa6b_99af_7415,
+    ] {
+        fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("regression seed {seed:#x} failed: {f}"));
+    }
 }

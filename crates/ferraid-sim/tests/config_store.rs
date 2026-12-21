@@ -25,7 +25,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive as run_to};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Unified 2-page A/B slot config device length (`8 KiB`).
@@ -127,7 +127,8 @@ fn best_of(ex: &mut SimExecutor, dev: &SimDev) -> Option<DecodedConfigPage> {
 /// 2 in slot 0 — writing 3 never touched 2).
 #[test]
 fn slot_roundtrip_and_best_pick() {
-    let master = 0xC0F1_6001;
+    let _seed = sim_test_seed("slot_roundtrip_and_best_pick");
+    let master = _seed.get();
     let devs = make_disks(master, 2);
     let mut ex = SimExecutor::from_seed(master);
 
@@ -191,7 +192,8 @@ fn slot_roundtrip_and_best_pick() {
 /// mixed/invalid, and afterwards every disk must read_best the adopted doc.
 #[test]
 fn torn_slot_write_falls_back() {
-    let master = 0x7042_5107;
+    let _seed = sim_test_seed("torn_slot_write_falls_back");
+    let master = _seed.get();
 
     // Measure how many steps a full update takes (one representative run).
     let total_steps = {
@@ -296,7 +298,8 @@ fn torn_slot_write_falls_back() {
 /// repropagates to disk 2.
 #[test]
 fn roll_forward_of_stale_disk() {
-    let master = 0x5741_1E01;
+    let _seed = sim_test_seed("roll_forward_of_stale_disk");
+    let master = _seed.get();
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);
@@ -354,7 +357,8 @@ fn roll_forward_of_stale_disk() {
 /// forward instead.
 #[test]
 fn stale_disk_never_overrides() {
-    let master = 0x57A1_E005;
+    let _seed = sim_test_seed("stale_disk_never_overrides");
+    let master = _seed.get();
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);
@@ -412,7 +416,8 @@ fn stale_disk_never_overrides() {
 /// split brain — assembly refuses with Diverged and never guesses.
 #[test]
 fn diverged_same_seqno_rejected() {
-    let master = 0xD1_5EA5E;
+    let _seed = sim_test_seed("diverged_same_seqno_rejected");
+    let master = _seed.get();
     let devs = make_disks(master, 2);
     let mut ex = SimExecutor::from_seed(master);
     let init = base_meta();
@@ -459,7 +464,8 @@ fn diverged_same_seqno_rejected() {
 /// Test 6: fresh blank disks hold no valid slot anywhere -> NoValidConfig.
 #[test]
 fn no_valid_config_errors() {
-    let master = 0xB1A2_2006;
+    let _seed = sim_test_seed("no_valid_config_errors");
+    let master = _seed.get();
     let devs = make_disks(master, 2);
     let mut ex = SimExecutor::from_seed(master);
 
@@ -481,7 +487,8 @@ fn no_valid_config_errors() {
 /// `Invalid` (never decodes as a `ConfigPage`).
 #[test]
 fn inspect_config_device_roundtrip_and_rejections() {
-    let master = 0xA2C4_0207;
+    let _seed = sim_test_seed("inspect_config_device_roundtrip_and_rejections");
+    let master = _seed.get();
     let mut ex = SimExecutor::from_seed(master);
     let dev = SimDev::new(DEV_LEN, substream(master, "inspect-dev"));
     let meta = base_meta();
@@ -564,7 +571,8 @@ fn inspect_config_device_roundtrip_and_rejections() {
 /// won forward, and a fresh update() then lands at adopted+1 on every disk.
 #[test]
 fn update_survives_crash_then_retry() {
-    let master = 0x2E71_2408;
+    let _seed = sim_test_seed("update_survives_crash_then_retry");
+    let master = _seed.get();
 
     for k in [1usize, 4, 8, 13] {
         let seed = master ^ ((k as u64) << 20);
@@ -642,7 +650,8 @@ fn update_survives_crash_then_retry() {
 /// assembled together.
 #[test]
 fn partial_update_failure_then_different_edit_no_diverged() {
-    let master = 0x2E71_2409;
+    let _seed = sim_test_seed("partial_update_failure_then_different_edit_no_diverged");
+    let master = _seed.get();
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);
@@ -761,7 +770,8 @@ fn partial_update_failure_then_different_edit_no_diverged() {
 /// otherwise a torn write on disk 1 destroys its sole valid config copy.
 #[test]
 fn skipped_seqno_preserves_ab_fallback() {
-    let master = 0x2E71_240A;
+    let _seed = sim_test_seed("skipped_seqno_preserves_ab_fallback");
+    let master = _seed.get();
 
     // Part 1: clean commit after skipped seqno preserves slot 1 (seqno 1) on disk 1.
     {
@@ -876,7 +886,8 @@ fn skipped_seqno_preserves_ab_fallback() {
 /// mutated.
 #[test]
 fn read_agree_skips_roll_forward_on_failed_disk() {
-    let master = 0x2E71_240B;
+    let _seed = sim_test_seed("read_agree_skips_roll_forward_on_failed_disk");
+    let master = _seed.get();
     let devs = make_disks(master, 3);
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);

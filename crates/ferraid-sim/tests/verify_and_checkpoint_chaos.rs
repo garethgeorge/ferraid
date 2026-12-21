@@ -34,7 +34,7 @@ use ferraid_sim::testkit::{
     max_io_align, open_or_recreate_intent, open_sim_core, parity_dev_len, pcover, power_cut_all,
     verify_all,
 };
-use ferraid_sim::{FuzzProfile, RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_sim::{FuzzProfile, RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -98,11 +98,26 @@ fn populate_and_settle(
 fn adversarial_multi_seed_verify_cancel_and_checkpoint_resume() {
     let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
     let mut agg = FuzzSummary::default();
-    for k in 0..12u64 {
-        let seed = 0xA04B_0000 + k;
+    let _seed = sim_test_seed("adversarial_multi_seed_verify_cancel_and_checkpoint_resume");
+    let all_hit = |a: &FuzzSummary| {
+        a.verify_runs > 0
+            && a.verify_corrupt_runs > 0
+            && a.cancelled_jobs > 0
+            && a.cancel_verify_runs > 0
+            && a.cancel_scrub_runs > 0
+            && a.cancel_rebuild_runs > 0
+            && a.multi_crash_checkpoint_resumes > 0
+    };
+    let mut seeds_run = 0u64;
+    for k in 0..48u64 {
+        let seed = _seed.derived(k);
         agg += fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("{f}"));
+        seeds_run += 1;
+        if seeds_run >= 12 && all_hit(&agg) {
+            break;
+        }
     }
-    eprintln!("adversarial verify/cancel/checkpoint aggregate: {agg:?}");
+    eprintln!("adversarial verify/cancel/checkpoint aggregate ({seeds_run} seeds): {agg:?}");
 
     assert!(agg.verify_runs > 0, "adversarial: verify_runs never fired");
     assert!(
@@ -135,11 +150,27 @@ fn adversarial_multi_seed_verify_cancel_and_checkpoint_resume() {
 fn chaos_multi_seed_verify_cancel_and_checkpoint_resume() {
     let cfg = FuzzConfig::from_profile(FuzzProfile::Standard);
     let mut agg = FuzzSummary::default();
-    for k in 0..16u64 {
-        let seed = 0xC4EC_0000 + k;
+    let _seed = sim_test_seed("chaos_multi_seed_verify_cancel_and_checkpoint_resume");
+    let all_hit = |a: &FuzzSummary| {
+        a.chaos_phases > 0
+            && a.verify_runs > 0
+            && a.verify_corrupt_runs > 0
+            && a.cancelled_jobs > 0
+            && a.cancel_verify_runs > 0
+            && a.cancel_scrub_runs > 0
+            && a.cancel_rebuild_runs > 0
+            && a.multi_crash_checkpoint_resumes > 0
+    };
+    let mut seeds_run = 0u64;
+    for k in 0..48u64 {
+        let seed = _seed.derived(k);
         agg += fuzz_one(seed, &cfg).unwrap_or_else(|f| panic!("{f}"));
+        seeds_run += 1;
+        if seeds_run >= 16 && all_hit(&agg) {
+            break;
+        }
     }
-    eprintln!("chaos verify/cancel/checkpoint aggregate: {agg:?}");
+    eprintln!("chaos verify/cancel/checkpoint aggregate ({seeds_run} seeds): {agg:?}");
 
     assert!(agg.chaos_phases > 0, "chaos: no chaos phases ran");
     assert!(agg.verify_runs > 0, "chaos: verify_runs never fired");
@@ -169,10 +200,12 @@ fn chaos_multi_seed_verify_cancel_and_checkpoint_resume() {
 
 #[test]
 fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
-    for (label, n_parity, seed) in [
-        ("xor-3d1p", 1u32, 0xE101_0001u64),
-        ("rs-3d2p", 2u32, 0xE101_0002u64),
-    ] {
+    let _seed = sim_test_seed("verify_step_races_concurrent_writers_clean_and_corrupt_read_only");
+    for (idx, (label, n_parity)) in [("xor-3d1p", 1u32), ("rs-3d2p", 2u32)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = _seed.derived(idx as u64);
         // Ragged geometry with a partial final granule on Data(0) (10.5 granules = 84 KiB).
         let data_lens = [10 * GRANULE + 4096, 8 * GRANULE, 6 * GRANULE + 2048];
         let total_granules = pcover(&data_lens, GRANULE).div_ceil(GRANULE);
@@ -568,7 +601,10 @@ fn assert_overlapping_writers_free_at_granule(
 
 #[test]
 fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_writers() {
-    let seed = 0xE202_0001u64;
+    let _seed = sim_test_seed(
+        "mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_writers",
+    );
+    let seed = _seed.get();
     let data_lens = [10 * GRANULE, 10 * GRANULE, 10 * GRANULE];
     let n_parity = 2u32;
     let pc = pcover(&data_lens, GRANULE);
@@ -861,9 +897,11 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
 
 #[test]
 fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
+    let _seed =
+        sim_test_seed("two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle");
     // --- Case A: Ragged mixed-AU 3D+2P array, Data(1) 2-crash checkpoint resume ---
     {
-        let seed = 0xE303_0001u64;
+        let seed = _seed.derived(0);
         // Mixed atomic units (512 on Data(0)/Parity(1), 4096 on Data(1)/Data(2)/Parity(0))
         // and ragged partial final granule on Data(1) (9.5 granules = 76 KiB -> 10 granules).
         let data_lens = [12 * GRANULE, 9 * GRANULE + 4096, 8 * GRANULE];
@@ -1163,7 +1201,8 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
     }
 
     // --- Case B: Parity(0) 2-crash checkpoint resume on BOTH P = 2 (RS) and P = 1 (XOR) ---
-    for (n_parity, seed) in [(2u32, 0xE303_0002u64), (1u32, 0xE303_0003u64)] {
+    for (idx, n_parity) in [2u32, 1u32].into_iter().enumerate() {
+        let seed = _seed.derived(1 + idx as u64);
         let data_lens = [10 * GRANULE + 2048, 7 * GRANULE, 6 * GRANULE];
         let pc = pcover(&data_lens, GRANULE);
         let total = pc.div_ceil(GRANULE); // 11 granules (partial final granule)

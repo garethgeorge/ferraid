@@ -19,7 +19,7 @@ use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -98,7 +98,8 @@ fn lens_3() -> Vec<u64> {
 
 #[test]
 fn degraded_reads_survive_p_failures() {
-    let master = 0xdead1;
+    let _seed = sim_test_seed("degraded_reads_survive_p_failures");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
 
@@ -172,7 +173,8 @@ fn degraded_reads_survive_p_failures() {
 
 #[test]
 fn beyond_tolerance_fails_cleanly() {
-    let master = 0xdead2;
+    let _seed = sim_test_seed("beyond_tolerance_fails_cleanly");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -293,7 +295,7 @@ fn rebuild_case(master: u64, target: DiskRef) {
                 // Interleave a live write on a healthy vdev.
                 let off = (k % 8) * GRANULE;
                 let mut buf = AlignedBuf::new(LANE as usize);
-                let pay = payload(0x11f3 ^ k, k, LANE as usize);
+                let pay = payload(master ^ k, k, LANE as usize);
                 buf.as_mut_slice().copy_from_slice(&pay);
                 core.write(healthy_vdev, off, &buf)
                     .await
@@ -380,12 +382,14 @@ fn rebuild_case(master: u64, target: DiskRef) {
 
 #[test]
 fn rebuild_restores_data_disk() {
-    rebuild_case(0x4eb1, DiskRef::Data(1));
+    let seed = sim_test_seed("rebuild_restores_data_disk");
+    rebuild_case(seed.get(), DiskRef::Data(1));
 }
 
 #[test]
 fn rebuild_restores_parity_disk() {
-    rebuild_case(0x4eb2, DiskRef::Parity(0));
+    let seed = sim_test_seed("rebuild_restores_parity_disk");
+    rebuild_case(seed.get(), DiskRef::Parity(0));
 }
 
 /// Regression (#8.3): calling `replace_disk` while a healthy read is suspended
@@ -394,7 +398,8 @@ fn rebuild_restores_parity_disk() {
 /// complete cleanly.
 #[test]
 fn replace_disk_with_inflight_read_no_panic() {
-    let master = 0x4eb3;
+    let _seed = sim_test_seed("replace_disk_with_inflight_read_no_panic");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -499,7 +504,8 @@ fn replace_disk_with_inflight_read_no_panic() {
 /// member back to `DiskHealth::Healthy`.
 #[test]
 fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
-    let master = 0x4eb4;
+    let _seed = sim_test_seed("fail_disk_mid_rebuild_aborts_and_never_promotes_healthy");
+    let master = _seed.get();
     let lens = lens_3();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {

@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_sim::testkit::{self, RigParams, SimRig};
-use ferraid_sim::{RunOutcome, SimExecutor, substream};
+use ferraid_sim::{RunOutcome, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -186,19 +186,22 @@ fn rs_geometry() -> Vec<u64> {
 
 #[test]
 fn random_workload_consistency_rs_3p2() {
-    run_workload(0xA11CE, rs_geometry(), 2);
+    let seed = sim_test_seed("random_workload_consistency_rs_3p2");
+    run_workload(seed.get(), rs_geometry(), 2);
 }
 
 #[test]
 fn random_workload_consistency_xor_2p1() {
-    run_workload(0xB0B, vec![256 * 1024, 248 * 1024], 1);
+    let seed = sim_test_seed("random_workload_consistency_xor_2p1");
+    run_workload(seed.get(), vec![256 * 1024, 248 * 1024], 1);
 }
 
 #[test]
 fn workload_is_deterministic() {
-    let a = run_workload(0xD37E12, rs_geometry(), 2);
-    let b = run_workload(0xD37E12, rs_geometry(), 2);
+    let seed = sim_test_seed("workload_is_deterministic");
+    let a = run_workload(seed.get(), rs_geometry(), 2);
+    let b = run_workload(seed.get(), rs_geometry(), 2);
     assert_eq!(a, b, "same seed must produce identical durable state");
-    let c = run_workload(0xD37E13, rs_geometry(), 2);
+    let c = run_workload(seed.derived(1), rs_geometry(), 2);
     assert_ne!(a, c, "different seed should diverge");
 }

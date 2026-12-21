@@ -9,9 +9,7 @@
 //!                [--iters N] [--duration SECS]
 //!                [--profile smoke|standard|deep]
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use ferraid_sim::config_2pc_fuzz::{Config2pcSummary, fuzz_config_2pc_one};
 use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzProfile, FuzzSummary, fuzz_one};
@@ -92,19 +90,7 @@ OPTIONS:
     );
 }
 
-use ferraid_sim::seed::splitmix64;
-
-fn fresh_entropy_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let nanos_lo = nanos as u64;
-    let nanos_hi = (nanos >> 64) as u64;
-    let pid = std::process::id() as u64;
-    let rs_hash = RandomState::new().build_hasher().finish();
-    splitmix64(nanos_lo ^ nanos_hi.rotate_left(17) ^ pid.rotate_left(31) ^ rs_hash)
-}
+use ferraid_sim::seed::fresh_entropy_seed;
 
 fn fail_and_exit(f: &Failure) -> ! {
     eprintln!("{f}");

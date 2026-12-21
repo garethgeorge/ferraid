@@ -21,7 +21,7 @@ use std::rc::Rc;
 use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_sim::testkit::{self, RigParams, SimRig, power_cut_all};
-use ferraid_sim::{RunOutcome, SimDev, SimExecutor, substream};
+use ferraid_sim::{RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand::seq::SliceRandom;
 
@@ -357,7 +357,8 @@ fn xor_geometry() -> Vec<u64> {
 
 #[test]
 fn crash_sweep_xor_sampled() {
-    let master = 0xc4a5;
+    let _seed = sim_test_seed("crash_sweep_xor_sampled");
+    let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
     // Floor re-baselined after blocksum removal: writes no longer do hash
@@ -376,7 +377,8 @@ fn crash_sweep_xor_sampled() {
 #[test]
 #[ignore = "exhaustive sweep; run on demand"]
 fn crash_sweep_xor_exhaustive() {
-    let master = 0xc4a5;
+    let _seed = sim_test_seed("crash_sweep_xor_exhaustive");
+    let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
     for k in 0..=total {
@@ -386,7 +388,8 @@ fn crash_sweep_xor_exhaustive() {
 
 #[test]
 fn crash_sweep_rs_3p2_sampled() {
-    let master = 0x35c4;
+    let _seed = sim_test_seed("crash_sweep_rs_3p2_sampled");
+    let master = _seed.get();
     let lens = vec![192 * 1024, 184 * 1024, 128 * 1024];
     let total = measure_run(master, &lens, 2, 8);
     let mut k = 0;
@@ -398,7 +401,8 @@ fn crash_sweep_rs_3p2_sampled() {
 
 #[test]
 fn crash_during_recovery_is_idempotent() {
-    let master = 0x1d3e;
+    let _seed = sim_test_seed("crash_during_recovery_is_idempotent");
+    let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
     // Crash mid-workload, then crash the recovery itself at varied depths.
@@ -414,7 +418,8 @@ fn crash_during_recovery_is_idempotent() {
 
 #[test]
 fn crash_after_settle_is_clean() {
-    let master = 0xc4a5;
+    let _seed = sim_test_seed("crash_after_settle_is_clean");
+    let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
     // Everything settled and durable: recovery must be a clean no-op and all

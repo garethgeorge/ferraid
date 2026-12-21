@@ -19,7 +19,7 @@ use ferraid_core::array::ArrayCore;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
-use ferraid_sim::{SimDev, SimExecutor, substream};
+use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
 const GRANULE: u64 = 16 * 1024;
@@ -84,7 +84,8 @@ fn lens_2() -> Vec<u64> {
 /// (true) data, and leaves the data disks byte-identical.
 #[test]
 fn scrub_repairs_parity_corruption() {
-    let master = 0x5c4b2;
+    let _seed = sim_test_seed("scrub_repairs_parity_corruption");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -161,7 +162,8 @@ fn scrub_repairs_parity_corruption() {
 /// restores the data bytes.
 #[test]
 fn scrub_adopts_data_corruption_into_parity() {
-    let master = 0x5c4b1;
+    let _seed = sim_test_seed("scrub_adopts_data_corruption_into_parity");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
@@ -220,7 +222,8 @@ fn scrub_adopts_data_corruption_into_parity() {
 /// durable state and the same report totals as one big pass.
 #[test]
 fn scrub_small_steps_equal_one_big_pass() {
-    let master = 0x5c4b5;
+    let _seed = sim_test_seed("scrub_small_steps_equal_one_big_pass");
+    let master = _seed.get();
     let lens = lens_2();
 
     let run = |step: u64| -> (ferraid_core::array::ScrubReport, Vec<Vec<u8>>) {
@@ -284,7 +287,8 @@ fn scrub_small_steps_equal_one_big_pass() {
 /// Scrub refuses non-healthy arrays (unchanged behavior).
 #[test]
 fn scrub_refuses_degraded_array() {
-    let master = 0x5c4b6;
+    let _seed = sim_test_seed("scrub_refuses_degraded_array");
+    let master = _seed.get();
     let lens = lens_2();
     let mut exe = SimExecutor::from_seed(master);
     let rig = {

@@ -41,7 +41,7 @@ use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, max_io_align,
     open_sim_core, parity_dev_len, parity_inits, pcover, verify_all,
 };
-use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, substream, yield_now};
+use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream, yield_now};
 use rand::Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -69,8 +69,9 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         &[32768, 65536, 40960, 49152, 57344, 24576],
     ];
 
+    let _seed = sim_test_seed("p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance");
     for (shape_idx, &data_lens) in shapes.iter().enumerate() {
-        let seed = 0x0003_0000 + shape_idx as u64;
+        let seed = _seed.derived(shape_idx as u64);
         let params = RigParams::new(GRANULE, REGION, [0x40 + shape_idx as u8; 16]);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "p3.workload");
@@ -307,7 +308,8 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     // Straddle bitmap page 0 (0..32_320) and bitmap page 1 (32_320..32_392)!
     const REGION_COUNT: u64 = REGIONS_PER_PAGE + 72; // 32_392 regions
     const FULL_LEN: u64 = REGION_COUNT * REGION; // ~131.9 MiB (sparse in SimDev!)
-    const SEED: u64 = 0x0012_BEEF;
+    let _seed = sim_test_seed("wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery");
+    let seed = _seed.get();
     const UUID: [u8; 16] = [0x12; 16];
 
     // Confirm this truly spans >= 2 bitmap page pairs (2 header + 4 bitmap = 6 pages).
@@ -332,19 +334,19 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     let pc = pcover(&data_lens, GRANULE);
     assert_eq!(pc, FULL_LEN);
 
-    let mut ex = SimExecutor::from_seed(SEED);
-    let mut rng = substream(SEED, "wide_n12.workload");
+    let mut ex = SimExecutor::from_seed(seed);
+    let mut rng = substream(seed, "wide_n12.workload");
 
     let data_devs: Vec<SimDev> = data_lens
         .iter()
         .enumerate()
-        .map(|(i, &len)| SimDev::new(len, substream(SEED, &format!("wdata{i}"))))
+        .map(|(i, &len)| SimDev::new(len, substream(seed, &format!("wdata{i}"))))
         .collect();
     let parity_devs: Vec<SimDev> = (0..N_PARITY)
-        .map(|j| SimDev::new(FULL_LEN, substream(SEED, &format!("wparity{j}"))))
+        .map(|j| SimDev::new(FULL_LEN, substream(seed, &format!("wparity{j}"))))
         .collect();
     let intent_devs: Vec<SimDev> = (0..N_PARITY)
-        .map(|j| SimDev::new(intent_len, substream(SEED, &format!("wintent{j}"))))
+        .map(|j| SimDev::new(intent_len, substream(seed, &format!("wintent{j}"))))
         .collect();
 
     let build_core = |ex: &mut SimExecutor,
@@ -676,6 +678,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
 
 #[test]
 fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
+    let _seed = sim_test_seed("mixed_512e_4kn_alignment_and_ragged_zero_extension");
     const GRANULE: u64 = 65536; // 64 KiB granule — disks below are NON-64KiB-aligned!
     const REGION: u64 = 65536;
     const UUID: [u8; 16] = [0x51; 16];
@@ -686,7 +689,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     // Data(2): 512e, ragged 2 * 65536 + 1536 = 132608 bytes (non-4KiB, non-64KiB!)
     // Parity(0): 512e
     {
-        let seed = 0x512E_0001;
+        let seed = _seed.derived(0);
         let data_lens = [4096 + 512, GRANULE + 12288, 2 * GRANULE + 1536];
         let pc = pcover(&data_lens, GRANULE);
         let mut ex = SimExecutor::from_seed(seed);
@@ -789,7 +792,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     // --- Subcase B: Mixed 512e + 4Kn PARITY + mixed 512e/4Kn DATA ---
     // Parity(0) is 512e, Parity(1) is 4Kn -> EVERY vdev MUST report `vdev_io_align == 4096`!
     {
-        let seed = 0x512E_0002;
+        let seed = _seed.derived(1);
         // All lengths are 4KiB multiples, NONE are 64KiB multiples!
         let data_lens = [5 * 4096, GRANULE + 3 * 4096, 2 * GRANULE + 4096];
         let pc = pcover(&data_lens, GRANULE);
@@ -1110,9 +1113,11 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
     const N_PARITY: u32 = 2;
     const SEEDS: u64 = 12;
 
-    for seed in 0..SEEDS {
+    let _seed = sim_test_seed("simulated_coordinator_lifecycle_races_on_executor");
+    for case_idx in 0..SEEDS {
+        let seed = _seed.derived(case_idx);
         let mut rng = substream(seed, "coord_race.setup");
-        let n_data: usize = if seed % 2 == 0 { 3 } else { 4 };
+        let n_data: usize = if case_idx % 2 == 0 { 3 } else { 4 };
         let data_usable_lens: Vec<u64> = (0..n_data)
             .map(|i| (8 + (i as u64) * 2) * GRANULE) // ragged: 32, 40, 48 (, 56) KiB
             .collect();
@@ -1335,7 +1340,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             ex.spawn(async move {
                 // Target either a Data disk (even seeds) or a Parity disk (odd seeds) first,
                 // then trigger a MID-REBUILD failure race!
-                let first_target = if seed % 2 == 0 {
+                let first_target = if case_idx % 2 == 0 {
                     DiskRef::Data(0)
                 } else {
                     DiskRef::Parity(0)
@@ -1585,12 +1590,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             });
         }
 
-        // Branch into 3 ending modes across the 12 seeds:
-        // - seed % 3 == 0: complete lifecycle, quiesce workers, clean `settle()`, audit all.
-        // - seed % 3 == 1: complete lifecycle, keep IO + clear_idle raging, abrupt power cut + recover.
-        // - seed % 3 == 2: abrupt MID-LIFECYCLE power cut (right during rebuild + config commits + IO!),
+        // Branch into 3 ending modes across the 12 cases:
+        // - case_idx % 3 == 0: complete lifecycle, quiesce workers, clean `settle()`, audit all.
+        // - case_idx % 3 == 1: complete lifecycle, keep IO + clear_idle raging, abrupt power cut + recover.
+        // - case_idx % 3 == 2: abrupt MID-LIFECYCLE power cut (right during rebuild + config commits + IO!),
         //   then full config-guided reboot (`read_agree` + `mark_absent` + `recover()` + rebuild to healthy).
-        if seed % 3 == 0 {
+        if case_idx % 3 == 0 {
             let done_probe = lifecycle_done.clone();
             let out = ex.run_until(move || done_probe.get(), 5_000_000);
             assert_eq!(out, ferraid_sim::RunOutcome::PredicateMet);
@@ -1637,7 +1642,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 )
                 .unwrap_or_else(|e| panic!("seed {seed}: post-settle verify error: {e}"));
             }
-        } else if seed % 3 == 1 {
+        } else if case_idx % 3 == 1 {
             // Run until lifecycle completes (while IO + clear_idle + reconcile are still raging!),
             // then run a few more chaotic interleaved steps and pull the plug abruptly!
             let done_probe = lifecycle_done.clone();
@@ -1933,12 +1938,13 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     const GRANULE: u64 = 4096;
     const REGION: u64 = 4096;
-    const SEED: u64 = 0xDEAD_0009;
+    let _seed = sim_test_seed("ragged_absent_short_disk_recovery_must_zero_extend_past_eof");
+    let seed = _seed.get();
     let params = RigParams::new(GRANULE, REGION, [0x99; 16]);
     const DATA_LENS: [u64; 2] = [4096, 8192]; // Data(0) = 1 granule, Data(1) = 2 granules
 
-    let mut ex = SimExecutor::from_seed(SEED);
-    let rig = drive(&mut ex, SimRig::build(SEED, &DATA_LENS, 1, params)).unwrap();
+    let mut ex = SimExecutor::from_seed(seed);
+    let rig = drive(&mut ex, SimRig::build(seed, &DATA_LENS, 1, params)).unwrap();
 
     // Fail Data(0) so it is out of service.
     rig.core.fail_disk(DiskRef::Data(0));
