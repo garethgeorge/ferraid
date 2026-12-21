@@ -7,6 +7,8 @@
 //! allocations, no wall-clock reads) so `ferraid-sim` exercises the exact same
 //! counters as production.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::blockdev::DevError;
@@ -21,6 +23,25 @@ pub enum IoOpKind {
     IntentRead,
     IntentWrite,
     IntentFlush,
+}
+
+impl IoOpKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Flush => "flush",
+            Self::IntentRead => "intent_read",
+            Self::IntentWrite => "intent_write",
+            Self::IntentFlush => "intent_flush",
+        }
+    }
+}
+
+impl fmt::Display for IoOpKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Classification of a [`DevError`] carried by [`CoreDiskError`].
@@ -242,5 +263,12 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&ce).unwrap()).unwrap();
             assert_eq!(roundtrip, ce);
         }
+
+        assert_eq!(IoOpKind::Read.to_string(), "read");
+        assert_eq!(IoOpKind::Write.to_string(), "write");
+        assert_eq!(IoOpKind::Flush.to_string(), "flush");
+        assert_eq!(IoOpKind::IntentRead.to_string(), "intent_read");
+        assert_eq!(IoOpKind::IntentWrite.to_string(), "intent_write");
+        assert_eq!(IoOpKind::IntentFlush.to_string(), "intent_flush");
     }
 }

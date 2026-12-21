@@ -1664,7 +1664,7 @@ mod tests {
     fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
         use ferraid_core::array::{OpUnit, Progress, VerifyReport};
         use ferraid_core::meta::Guid;
-        use ferraid_proto::status::{CompletedJob, JobOutcome};
+        use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
 
         let run_dir_guard = short_tempdir();
         let run_dir = run_dir_guard.path().to_path_buf();
@@ -1698,9 +1698,9 @@ mod tests {
                             aborted: false,
                         },
                     },
+                    terminal: JobTerminalState::Succeeded,
                     duration_ms: 42,
                     finished_at_unix_ms: 0,
-                    error: None,
                 }],
             )),
             _ => RpcResponse::Ok,

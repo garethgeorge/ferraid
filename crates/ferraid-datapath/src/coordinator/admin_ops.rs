@@ -22,7 +22,7 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    CompletedJob, EventKind, FailureReason, JobOutcome, LiveJobSnapshot, Severity,
+    CompletedJob, EventKind, FailureReason, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
 
 use super::CoordState;
@@ -35,7 +35,7 @@ use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::planner::{
-    OnlinePoolContext, PlanVerifyError, derive_online_plan, verify_stateless_plan,
+    OnlinePoolContext, PlanError, derive_online_plan, verify_stateless_plan,
 };
 use crate::disk::preflight::{PreflightOpts, TargetRole, VerifiedTarget, preflight_locked_backing};
 
@@ -127,30 +127,35 @@ fn resolve_sweep_outcome<R: std::fmt::Debug>(
     empty: impl FnOnce() -> R,
     mark_aborted: impl FnOnce(&mut R),
     to_outcome: impl FnOnce(R) -> JobOutcome,
-) -> (JobOutcome, Option<String>, bool) {
-    let (report, error, aborted) = match outcome {
+) -> (JobOutcome, JobTerminalState) {
+    let (report, terminal) = match outcome {
         StepJobOutcome::Done(report) => {
             log::info!("{label} complete: {report:?}");
-            (report, None, false)
+            (report, JobTerminalState::Succeeded)
         }
         StepJobOutcome::Cancelled(last) => {
             log::info!("{label} cancelled");
             let mut rep = last.unwrap_or_else(empty);
             mark_aborted(&mut rep);
-            (rep, None, true)
+            (rep, JobTerminalState::Cancelled)
         }
         StepJobOutcome::Interrupted(last) => {
             log::info!("{label} interrupted by shutdown");
             let mut rep = last.unwrap_or_else(empty);
             mark_aborted(&mut rep);
-            (rep, Some(format!("{label} interrupted by shutdown")), true)
+            (rep, JobTerminalState::Interrupted)
         }
         StepJobOutcome::Failed(last, e) => {
             log::error!("{label} failed: {e}");
-            (last.unwrap_or_else(empty), Some(e.to_string()), false)
+            (
+                last.unwrap_or_else(empty),
+                JobTerminalState::Failed {
+                    message: e.to_string(),
+                },
+            )
         }
     };
-    (to_outcome(report), error, aborted)
+    (to_outcome(report), terminal)
 }
 
 impl CoordState {
@@ -571,7 +576,7 @@ impl CoordState {
         let state = Rc::clone(self);
         self.spawn(async move {
             let label = op.name();
-            let (outcome, error, aborted) = match kind {
+            let (outcome, terminal) = match kind {
                 SweepKind::Scrub => {
                     let step_out = drive_step_job_with_hook(
                         &state.jobs.scrub,
@@ -614,11 +619,11 @@ impl CoordState {
             let job = kind.job(&state.jobs);
             let completed = CompletedJob {
                 outcome,
+                terminal,
                 duration_ms: job.elapsed_ms(),
                 finished_at_unix_ms: now_unix_ms(),
-                error,
             };
-            state.finish_job(job, completed, aborted);
+            state.finish_job(job, completed);
         });
     }
 
@@ -744,13 +749,14 @@ impl CoordState {
                         degraded_member_count: inputs.degraded_member_count,
                         target_member: inputs.target_member,
                     };
-                    let derived = derive_online_plan(&action_bg, &ctx)
-                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))?;
+                    let derived = derive_online_plan(&action_bg, &ctx).map_err(|e| {
+                        CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
+                    })?;
                     verify_stateless_plan(&derived.plan, &expected_fp_bg, expected_seqno, &confirm)
                         .map_err(|err| match err {
-                            PlanVerifyError::Stale(reason) => CoordRpcError::Conflict(reason),
-                            PlanVerifyError::MissingConfirmation(msg) => {
-                                CoordRpcError::err(RpcErrorCode::InvalidRequest, msg)
+                            PlanError::StalePlan(reason) => CoordRpcError::Conflict(reason),
+                            other => {
+                                CoordRpcError::err(RpcErrorCode::InvalidRequest, other.to_string())
                             }
                         })
                 })
@@ -1037,7 +1043,7 @@ pub(crate) fn preview_online_plan(
 
     derive_online_plan(action, &ctx)
         .map(|d| d.plan)
-        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e))
+        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string()))
 }
 
 #[cfg(test)]

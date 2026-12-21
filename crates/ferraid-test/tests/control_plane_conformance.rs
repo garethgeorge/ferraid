@@ -1051,7 +1051,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
         .last_job(OpKind::Recovery)
         .ok_or_else(|| anyhow!("expected recovery outcome after restart"))?;
     ensure!(
-        rec.error.is_none()
+        rec.ok()
             && rec
                 .recovery_report()
                 .is_some_and(|r| r.unrecoverable_granules == 0),
@@ -1090,7 +1090,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
         .last_job(OpKind::Verify)
         .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
     ensure!(
-        verify.error.is_none()
+        verify.ok()
             && verify
                 .verify_report()
                 .is_some_and(|r| r.mismatched_granules == 0),

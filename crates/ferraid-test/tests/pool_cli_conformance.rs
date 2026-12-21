@@ -411,7 +411,7 @@ fn pool_cli_end_to_end() {
             last.scrub_report().unwrap().progress.total,
             expected_granules
         );
-        assert!(last.error.is_none());
+        assert!(last.ok(), "expected succeeded scrub, got {last:?}");
 
         let out = cli_ok(
             &binary,

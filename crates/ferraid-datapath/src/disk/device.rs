@@ -80,6 +80,89 @@ impl AccessKind for ReadWrite {
     const MODE: AccessMode = AccessMode::ReadWrite;
 }
 
+/// Typed error returned by [`open_exclusive_backing`],
+/// [`open_exclusive_backing_any`], [`open_inspect_backing`], and
+/// [`flock_exclusive_fd`].
+#[derive(Debug, thiserror::Error)]
+pub enum BackingOpenError {
+    #[error(
+        "device {} is locked by another running ferraid process (flock contention)",
+        path.display()
+    )]
+    FlockContention { path: PathBuf },
+
+    #[error(
+        "block device {} is exclusively held by the kernel (O_EXCL EBUSY: active mount, swap, mdraid, or device-mapper)",
+        path.display()
+    )]
+    KernelExclusiveBusy { path: PathBuf },
+
+    #[error("permission denied opening {}", path.display())]
+    PermissionDenied {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("backing device {} not found", path.display())]
+    NotFound {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error(
+        "unsupported target type for {} (expected block device or regular file)",
+        path.display()
+    )]
+    NotBlockOrFile { path: PathBuf },
+
+    #[error("device {} {detail}; aborting", path.display())]
+    DeviceChanged { path: PathBuf, detail: String },
+
+    #[error("{op} {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        op: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl BackingOpenError {
+    /// True if opening failed due to `flock(LOCK_EX | LOCK_NB)` or kernel
+    /// `O_EXCL EBUSY` exclusive-holder contention.
+    pub fn is_lock_contention(&self) -> bool {
+        matches!(
+            self,
+            Self::FlockContention { .. } | Self::KernelExclusiveBusy { .. }
+        )
+    }
+
+    /// True if opening a block device failed with kernel `O_EXCL EBUSY`.
+    pub fn is_kernel_ebusy(&self) -> bool {
+        matches!(self, Self::KernelExclusiveBusy { .. })
+    }
+}
+
+fn map_open_io_err(path: &Path, op: &'static str, source: io::Error) -> BackingOpenError {
+    match source.kind() {
+        io::ErrorKind::NotFound => BackingOpenError::NotFound {
+            path: path.to_path_buf(),
+            source,
+        },
+        io::ErrorKind::PermissionDenied => BackingOpenError::PermissionDenied {
+            path: path.to_path_buf(),
+            source,
+        },
+        _ => BackingOpenError::Io {
+            path: path.to_path_buf(),
+            op,
+            source,
+        },
+    }
+}
+
 /// Validated identity and geometry of an opened backing store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackingIdentity {
@@ -129,10 +212,58 @@ impl BackingInner {
             )
         })
     }
+}
 
-    fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        read_aligned_at(&self.file, u64::from(self.identity.logical_bs), offset, dst)
-    }
+macro_rules! delegate_backing_accessors {
+    ($clone_kind:literal, $ref_fn:ident, $into_fn:ident) => {
+        pub fn as_file(&self) -> &File {
+            self.$ref_fn().as_file()
+        }
+
+        pub fn identity(&self) -> BackingIdentity {
+            self.$ref_fn().identity()
+        }
+
+        pub fn is_block(&self) -> bool {
+            self.$ref_fn().identity.is_block
+        }
+
+        pub fn is_partition(&self) -> bool {
+            self.$ref_fn().identity.is_partition
+        }
+
+        pub fn len_bytes(&self) -> u64 {
+            self.$ref_fn().identity.len_bytes
+        }
+
+        pub fn logical_bs(&self) -> u32 {
+            self.$ref_fn().identity.logical_bs
+        }
+
+        pub fn physical_bs(&self) -> u32 {
+            self.$ref_fn().identity.physical_bs
+        }
+
+        pub fn key(&self) -> DeviceKey {
+            self.$ref_fn().identity.key
+        }
+
+        pub fn dev_num(&self) -> (u32, u32) {
+            self.$ref_fn().identity.dev_num
+        }
+
+        pub fn into_file(self) -> File {
+            self.$into_fn().into_file()
+        }
+
+        pub fn into_file_dev(self) -> Result<FileDev> {
+            self.$into_fn().into_file_dev()
+        }
+
+        pub fn clone_file_dev(&self) -> Result<FileDev> {
+            self.$ref_fn().clone_file_dev($clone_kind)
+        }
+    };
 }
 
 /// Opaque compile-time capability-typed exclusive backing handle. Constructible
@@ -152,60 +283,18 @@ pub struct ExclusiveBacking<M: AccessKind> {
 }
 
 impl<M: AccessKind> ExclusiveBacking<M> {
-    pub fn as_file(&self) -> &File {
-        self.inner.as_file()
+    fn inner(&self) -> &BackingInner {
+        &self.inner
     }
+
+    fn into_inner(self) -> BackingInner {
+        self.inner
+    }
+
+    delegate_backing_accessors!("backing", inner, into_inner);
 
     pub fn access(&self) -> AccessMode {
         M::MODE
-    }
-
-    pub fn identity(&self) -> BackingIdentity {
-        self.inner.identity()
-    }
-
-    pub fn is_block(&self) -> bool {
-        self.inner.identity.is_block
-    }
-
-    pub fn is_partition(&self) -> bool {
-        self.inner.identity.is_partition
-    }
-
-    pub fn len_bytes(&self) -> u64 {
-        self.inner.identity.len_bytes
-    }
-
-    pub fn logical_bs(&self) -> u32 {
-        self.inner.identity.logical_bs
-    }
-
-    pub fn physical_bs(&self) -> u32 {
-        self.inner.identity.physical_bs
-    }
-
-    pub fn key(&self) -> DeviceKey {
-        self.inner.identity.key
-    }
-
-    pub fn dev_num(&self) -> (u32, u32) {
-        self.inner.identity.dev_num
-    }
-
-    pub fn into_file(self) -> File {
-        self.inner.into_file()
-    }
-
-    pub fn into_file_dev(self) -> Result<FileDev> {
-        self.inner.into_file_dev()
-    }
-
-    pub fn clone_file_dev(&self) -> Result<FileDev> {
-        self.inner.clone_file_dev("backing")
-    }
-
-    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.inner.read_aligned_at(offset, dst)
     }
 
     pub fn into_any(self) -> AnyExclusiveBacking {
@@ -243,9 +332,7 @@ impl AnyExclusiveBacking {
         }
     }
 
-    pub fn as_file(&self) -> &File {
-        self.inner().as_file()
-    }
+    delegate_backing_accessors!("backing", inner, into_inner);
 
     pub fn access(&self) -> AccessMode {
         match self {
@@ -254,75 +341,10 @@ impl AnyExclusiveBacking {
         }
     }
 
-    pub fn identity(&self) -> BackingIdentity {
-        self.inner().identity()
-    }
-
-    pub fn is_block(&self) -> bool {
-        self.inner().identity.is_block
-    }
-
-    pub fn is_partition(&self) -> bool {
-        self.inner().identity.is_partition
-    }
-
-    pub fn len_bytes(&self) -> u64 {
-        self.inner().identity.len_bytes
-    }
-
-    pub fn logical_bs(&self) -> u32 {
-        self.inner().identity.logical_bs
-    }
-
-    pub fn physical_bs(&self) -> u32 {
-        self.inner().identity.physical_bs
-    }
-
-    pub fn key(&self) -> DeviceKey {
-        self.inner().identity.key
-    }
-
-    pub fn dev_num(&self) -> (u32, u32) {
-        self.inner().identity.dev_num
-    }
-
-    pub fn into_file(self) -> File {
-        self.into_inner().into_file()
-    }
-
-    pub fn into_file_dev(self) -> Result<FileDev> {
-        self.into_inner().into_file_dev()
-    }
-
-    pub fn clone_file_dev(&self) -> Result<FileDev> {
-        self.inner().clone_file_dev("backing")
-    }
-
-    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.inner().read_aligned_at(offset, dst)
-    }
-
     pub fn as_rw(&self) -> Option<&ExclusiveBacking<ReadWrite>> {
         match self {
             Self::Rw(b) => Some(b),
             Self::Ro(_) => None,
-        }
-    }
-
-    pub fn as_ro(&self) -> Option<&ExclusiveBacking<ReadOnly>> {
-        match self {
-            Self::Ro(b) => Some(b),
-            Self::Rw(_) => None,
-        }
-    }
-
-    pub fn into_rw(self) -> Result<ExclusiveBacking<ReadWrite>> {
-        match self {
-            Self::Rw(b) => Ok(b),
-            Self::Ro(b) => bail!(
-                "backing {} was opened read-only; read-write capability required",
-                b.key()
-            ),
         }
     }
 }
@@ -338,57 +360,15 @@ pub struct InspectBacking {
 }
 
 impl InspectBacking {
-    pub fn as_file(&self) -> &File {
-        self.inner.as_file()
+    fn inner(&self) -> &BackingInner {
+        &self.inner
     }
 
-    pub fn identity(&self) -> BackingIdentity {
-        self.inner.identity()
+    fn into_inner(self) -> BackingInner {
+        self.inner
     }
 
-    pub fn is_block(&self) -> bool {
-        self.inner.identity.is_block
-    }
-
-    pub fn is_partition(&self) -> bool {
-        self.inner.identity.is_partition
-    }
-
-    pub fn len_bytes(&self) -> u64 {
-        self.inner.identity.len_bytes
-    }
-
-    pub fn logical_bs(&self) -> u32 {
-        self.inner.identity.logical_bs
-    }
-
-    pub fn physical_bs(&self) -> u32 {
-        self.inner.identity.physical_bs
-    }
-
-    pub fn key(&self) -> DeviceKey {
-        self.inner.identity.key
-    }
-
-    pub fn dev_num(&self) -> (u32, u32) {
-        self.inner.identity.dev_num
-    }
-
-    pub fn into_file(self) -> File {
-        self.inner.into_file()
-    }
-
-    pub fn into_file_dev(self) -> Result<FileDev> {
-        self.inner.into_file_dev()
-    }
-
-    pub fn clone_file_dev(&self) -> Result<FileDev> {
-        self.inner.clone_file_dev("inspect")
-    }
-
-    pub fn read_aligned_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.inner.read_aligned_at(offset, dst)
-    }
+    delegate_backing_accessors!("inspect", inner, into_inner);
 }
 
 /// Read `dst.len()` bytes starting at arbitrary byte `offset` using an
@@ -429,18 +409,18 @@ fn inspect_opened_identity(
 ) -> Result<BackingIdentity> {
     let md = file
         .metadata()
-        .with_context(|| format!("fstat {}", path.display()))?;
+        .map_err(|e| anyhow::Error::new(map_open_io_err(path, "fstat", e)))?;
     let (key, dev_num, actual_is_block) = device_key_for(&md).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unsupported target type for {} (expected block device or regular file)",
-            path.display()
-        )
+        anyhow::Error::new(BackingOpenError::NotBlockOrFile {
+            path: path.to_path_buf(),
+        })
     })?;
     if actual_is_block != expected_is_block {
-        bail!(
-            "device {} changed file type during {open_kind}; aborting",
-            path.display()
-        );
+        return Err(BackingOpenError::DeviceChanged {
+            path: path.to_path_buf(),
+            detail: format!("changed file type during {open_kind}"),
+        }
+        .into());
     }
     let geo = backing_geometry(file)?;
     let is_partition = actual_is_block && resolve_parent_dev_num(dev_num.0, dev_num.1).is_some();
@@ -457,14 +437,15 @@ fn inspect_opened_identity(
 }
 
 fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
-    let pre_md = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let pre_md =
+        fs::metadata(path).map_err(|e| anyhow::Error::new(map_open_io_err(path, "stat", e)))?;
     let ft = pre_md.file_type();
     let is_block = ft.is_block_device();
     if !is_block && !ft.is_file() {
-        bail!(
-            "unsupported target type for {} (expected block device or regular file)",
-            path.display()
-        );
+        return Err(BackingOpenError::NotBlockOrFile {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     let flags = libc::O_CLOEXEC
@@ -477,18 +458,18 @@ fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner>
     opts.read(true)
         .write(access == AccessMode::ReadWrite)
         .custom_flags(flags);
-    let file = opts.open(path).map_err(|e| {
+    let file = opts.open(path).map_err(|e| -> anyhow::Error {
         if is_block && e.raw_os_error() == Some(libc::EBUSY) {
-            anyhow::anyhow!(
-                "block device {} is exclusively held by the kernel (O_EXCL EBUSY: active mount, swap, mdraid, or device-mapper)",
-                path.display()
-            )
+            BackingOpenError::KernelExclusiveBusy {
+                path: path.to_path_buf(),
+            }
+            .into()
         } else {
-            let mode = match access {
-                AccessMode::ReadOnly => "read-only",
-                AccessMode::ReadWrite => "read-write",
+            let op = match access {
+                AccessMode::ReadOnly => "open read-only",
+                AccessMode::ReadWrite => "open read-write",
             };
-            anyhow::Error::from(e).context(format!("open {} {mode}", path.display()))
+            map_open_io_err(path, op, e).into()
         }
     })?;
 
@@ -530,14 +511,15 @@ pub fn open_exclusive_backing_any(path: &Path, access: AccessMode) -> Result<Any
 /// Block devices are opened with `O_RDONLY | O_CLOEXEC | O_DIRECT` (never
 /// `flock`, never `O_EXCL`). Regular files are opened with `O_RDONLY | O_CLOEXEC`.
 pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
-    let pre_md = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let pre_md =
+        fs::metadata(path).map_err(|e| anyhow::Error::new(map_open_io_err(path, "stat", e)))?;
     let ft = pre_md.file_type();
     let is_block = ft.is_block_device();
     if !is_block && !ft.is_file() {
-        bail!(
-            "unsupported target type for {} (expected block device or regular file)",
-            path.display()
-        );
+        return Err(BackingOpenError::NotBlockOrFile {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     let flags = libc::O_CLOEXEC | if is_block { libc::O_DIRECT } else { 0 };
@@ -545,7 +527,9 @@ pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
         .read(true)
         .custom_flags(flags)
         .open(path)
-        .with_context(|| format!("open {} read-only for inspection", path.display()))?;
+        .map_err(|e| {
+            anyhow::Error::new(map_open_io_err(path, "open read-only for inspection", e))
+        })?;
 
     let identity = inspect_opened_identity(&file, path, is_block, "inspection open")?;
     Ok(InspectBacking {
@@ -926,12 +910,17 @@ pub fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
         ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
     {
         if err.kind() == io::ErrorKind::WouldBlock {
-            bail!(
-                "device {} is locked by another running ferraid process (flock contention)",
-                path.display()
-            );
+            return Err(BackingOpenError::FlockContention {
+                path: path.to_path_buf(),
+            }
+            .into());
         }
-        return Err(err).with_context(|| format!("flock(LOCK_EX | LOCK_NB) {}", path.display()));
+        return Err(BackingOpenError::Io {
+            path: path.to_path_buf(),
+            op: "flock(LOCK_EX | LOCK_NB)",
+            source: err,
+        }
+        .into());
     }
     Ok(())
 }
@@ -968,19 +957,31 @@ mod tests {
         assert_eq!(rw.identity().logical_bs, 512);
         assert_eq!(rw.identity().physical_bs, 4096);
 
-        // Second exclusive open (RW or RO) fails with "flock contention".
+        // Second exclusive open (RW or RO) fails with typed BackingOpenError::FlockContention.
         let err_rw = open_exclusive_backing::<ReadWrite>(&path)
             .err()
             .expect("expected flock contention");
         assert!(
-            format!("{err_rw:#}").contains("flock contention"),
+            matches!(
+                err_rw.downcast_ref::<BackingOpenError>(),
+                Some(BackingOpenError::FlockContention { .. })
+            ),
             "unexpected error: {err_rw:#}"
+        );
+        assert!(
+            err_rw
+                .downcast_ref::<BackingOpenError>()
+                .unwrap()
+                .is_lock_contention()
         );
         let err_ro = open_exclusive_backing::<ReadOnly>(&path)
             .err()
             .expect("expected flock contention");
         assert!(
-            format!("{err_ro:#}").contains("flock contention"),
+            matches!(
+                err_ro.downcast_ref::<BackingOpenError>(),
+                Some(BackingOpenError::FlockContention { .. })
+            ),
             "unexpected error: {err_ro:#}"
         );
 
@@ -990,18 +991,30 @@ mod tests {
         drop(fdev);
         drop(rw);
 
-        // Reopen RO after release succeeds, and AnyExclusiveBacking::into_rw rejects RO.
+        // Reopen RO after release succeeds, and AnyExclusiveBacking::as_rw returns None for RO.
         let ro = open_exclusive_backing::<ReadOnly>(&path).unwrap();
         assert_eq!(ro.access(), AccessMode::ReadOnly);
         let any_ro: AnyExclusiveBacking = ro.into();
         assert!(any_ro.as_rw().is_none());
-        assert!(any_ro.as_ro().is_some());
         let fdev = any_ro.into_file_dev().unwrap();
         assert_eq!(fdev.len_bytes(), 16 * 1024);
         drop(fdev);
 
-        let any_ro2 = open_exclusive_backing_any(&path, AccessMode::ReadOnly).unwrap();
-        assert!(any_ro2.into_rw().is_err());
+        // Missing path and directory target produce typed BackingOpenError variants.
+        let missing = open_exclusive_backing::<ReadOnly>(&dir.path().join("missing.img"))
+            .err()
+            .expect("missing path must fail");
+        assert!(matches!(
+            missing.downcast_ref::<BackingOpenError>(),
+            Some(BackingOpenError::NotFound { .. })
+        ));
+        let not_file = open_inspect_backing(dir.path())
+            .err()
+            .expect("directory must fail");
+        assert!(matches!(
+            not_file.downcast_ref::<BackingOpenError>(),
+            Some(BackingOpenError::NotBlockOrFile { .. })
+        ));
     }
 
     #[test]
@@ -1027,7 +1040,7 @@ mod tests {
         assert_eq!(insp.identity().physical_bs, 4096);
 
         // Empty read is a no-op.
-        insp.read_aligned_at(123, &mut []).unwrap();
+        read_aligned_at(insp.as_file(), u64::from(insp.logical_bs()), 123, &mut []).unwrap();
 
         // Unaligned offset & length crossing a 4096-byte page boundary (both 512 and 4096 align).
         let off = 4096 - 137;
@@ -1035,7 +1048,7 @@ mod tests {
         read_aligned_at(insp.as_file(), 4096, off as u64, &mut dst).unwrap();
         assert_eq!(&dst[..], &pattern[off..off + 500]);
 
-        insp.read_aligned_at(513, &mut dst).unwrap();
+        read_aligned_at(insp.as_file(), u64::from(insp.logical_bs()), 513, &mut dst).unwrap();
         assert_eq!(&dst[..], &pattern[513..513 + 500]);
     }
 

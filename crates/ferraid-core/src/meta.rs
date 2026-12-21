@@ -753,6 +753,21 @@ pub enum MemberState {
     Failed,
 }
 
+impl MemberState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for MemberState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Policy preset governing where on-disk config partitions are placed on pool
 /// members (`--config-placement all|parity|host`).
 ///
@@ -2159,5 +2174,7 @@ mod tests {
             IntentPartUuid::from_bytes([0u8; 16]),
             Err(MetaError::ZeroPartUuid)
         );
+        assert_eq!(MemberState::Ok.to_string(), "ok");
+        assert_eq!(MemberState::Failed.to_string(), "failed");
     }
 }

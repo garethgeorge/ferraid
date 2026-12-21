@@ -15,7 +15,6 @@
 //!    ([`ConflictReason::StalePlan`] on drift), and validates every bit of
 //!    `required_confirmations`.
 
-use std::fmt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -259,7 +258,7 @@ fn collect_device_impacts(
 pub fn derive_online_plan(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
-) -> Result<DerivedPlan, String> {
+) -> Result<DerivedPlan, PlanError> {
     let mut impacts = Vec::new();
     let mut confirm = ConfirmFlags::default();
     let mut target_paths = Vec::new();
@@ -270,7 +269,7 @@ pub fn derive_online_plan(
             let (name, _role, rec_path) = ctx
                 .target_member
                 .as_ref()
-                .ok_or_else(|| format!("unknown member '{disk}'"))?;
+                .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             if let Some(p) = rec_path {
                 probed_devs.push(probe_device(p));
                 target_paths.push(p.clone());
@@ -287,7 +286,7 @@ pub fn derive_online_plan(
             let (name, _role, _rec_path) = ctx
                 .target_member
                 .as_ref()
-                .ok_or_else(|| format!("unknown member '{disk}'"))?;
+                .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             let path = PathBuf::from(new_dev);
             let probed = probe_device(&path);
             impacts.push(PlanImpact::DestroysData {
@@ -306,11 +305,11 @@ pub fn derive_online_plan(
             let (name, _role, rec_path) = ctx
                 .target_member
                 .as_ref()
-                .ok_or_else(|| format!("unknown member '{disk}'"))?;
+                .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             let path = rec_path.clone().ok_or_else(|| {
-                format!(
+                PlanError::InvalidAction(format!(
                     "member '{name}' has no recorded device path; use `disk replace` with an explicit device"
-                )
+                ))
             })?;
             probed_devs.push(probe_device(&path));
             target_paths.push(path.clone());
@@ -325,9 +324,9 @@ pub fn derive_online_plan(
             )
         }
         _ => {
-            return Err(
+            return Err(PlanError::InvalidAction(
                 "action is an offline operation and cannot be planned on admin.sock".into(),
-            );
+            ));
         }
     };
 
@@ -354,7 +353,7 @@ pub fn derive_offline_plan(
     config_seqno: u64,
     pool_guid: Option<Guid>,
     parity_cover_hint: u64,
-) -> Result<DerivedPlan, String> {
+) -> Result<DerivedPlan, PlanError> {
     let mut impacts = Vec::new();
     let mut confirm = ConfirmFlags::default();
     let mut target_paths = Vec::new();
@@ -362,7 +361,8 @@ pub fn derive_offline_plan(
 
     let summary = match action {
         PlanAction::PoolCreate(spec) => {
-            validate_safe_name(&spec.pool).map_err(|e| format!("{e:#}"))?;
+            validate_safe_name(&spec.pool)
+                .map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
             let mut max_data_len = 0u64;
             for d in &spec.data {
                 let p = PathBuf::from(d);
@@ -417,7 +417,7 @@ pub fn derive_offline_plan(
             format!("import foreign pool '{pool_or_guid}'")
         }
         PlanAction::PoolRename { pool, new_name } => {
-            validate_safe_name(new_name).map_err(|e| format!("{e:#}"))?;
+            validate_safe_name(new_name).map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
             format!("rename stopped pool '{pool}' -> '{new_name}'")
         }
         PlanAction::PoolRecover { pool } => format!("recover config mirror for pool '{pool}'"),
@@ -467,7 +467,11 @@ pub fn derive_offline_plan(
             target_paths.push(p);
             format!("rebind disk '{disk}' in pool '{pool}' to '{dev}'")
         }
-        _ => return Err("action is an online operation and must be planned on admin.sock".into()),
+        _ => {
+            return Err(PlanError::InvalidAction(
+                "action is an online operation and must be planned on admin.sock".into(),
+            ));
+        }
     };
 
     for p in extra_paths {
@@ -489,44 +493,62 @@ pub fn derive_offline_plan(
     })
 }
 
-/// Validation failure returned by [`verify_stateless_plan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanVerifyError {
+/// Typed error returned by planning, stateless compare-and-swap verification,
+/// and target pre-flight safety checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
     /// Live device state or `config_seqno` drifted since the preview.
-    Stale(ConflictReason),
+    #[error("{0}")]
+    StalePlan(ConflictReason),
+
     /// Caller's [`ConfirmFlags`] did not satisfy `required_confirmations`.
+    #[error("{0}")]
     MissingConfirmation(String),
+
+    /// Target member, pool name, or action mode is invalid.
+    #[error("{0}")]
+    InvalidAction(String),
+
+    /// Pre-flight safety refusal (mounted target, active kernel holder,
+    /// duplicate/parent-child target conflict, incompatible signature, or
+    /// non-blank target without `--force`).
+    #[error("{0}")]
+    PreFlightFailed(String),
+
+    /// Target device already carries Ferraid metadata belonging to an existing
+    /// or foreign pool/member and `--force` was not passed.
+    #[error("{detail}")]
+    ForeignMember { device: PathBuf, detail: String },
 }
 
-impl fmt::Display for PlanVerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl PlanError {
+    /// Structured conflict reason when this planning error maps to CLI exit
+    /// code `3` (`EXIT_CONFLICT`).
+    pub fn conflict_reason(&self) -> Option<&ConflictReason> {
         match self {
-            Self::Stale(ConflictReason::StalePlan { expected, current }) => write!(
-                f,
-                "device or pool state changed since planning (expected {expected}, current {current})"
-            ),
-            Self::Stale(other) => write!(f, "plan conflict: {other:?}"),
-            Self::MissingConfirmation(msg) => f.write_str(msg),
+            Self::StalePlan(reason) => Some(reason),
+            _ => None,
         }
     }
 }
 
-impl std::error::Error for PlanVerifyError {}
-
 /// Verify that caller-supplied `provided` [`ConfirmFlags`] satisfy every bit
 /// demanded by `required`.
-pub fn check_confirmations(required: &ConfirmFlags, provided: &ConfirmFlags) -> Result<(), String> {
+pub fn check_confirmations(
+    required: &ConfirmFlags,
+    provided: &ConfirmFlags,
+) -> Result<(), PlanError> {
     if required.adopt && !(provided.adopt || provided.force) {
-        return Err(
+        return Err(PlanError::MissingConfirmation(
             "confirmation required: pass --keep-existing-data to adopt populated data disk(s) (or --force to overwrite)"
                 .into(),
-        );
+        ));
     }
     if required.force && !provided.force {
-        return Err(
+        return Err(PlanError::MissingConfirmation(
             "confirmation required: pass --force to overwrite foreign signatures or perform one-way conversion"
                 .into(),
-        );
+        ));
     }
     if let Some(ref expected) = required.confirm_pool {
         let matched = provided
@@ -534,9 +556,9 @@ pub fn check_confirmations(required: &ConfirmFlags, provided: &ConfirmFlags) -> 
             .as_deref()
             .is_some_and(|got| got.eq_ignore_ascii_case(expected));
         if !matched {
-            return Err(format!(
+            return Err(PlanError::MissingConfirmation(format!(
                 "confirmation required: pass --confirm-pool {expected}"
-            ));
+            )));
         }
     }
     Ok(())
@@ -551,7 +573,7 @@ pub fn verify_stateless_plan(
     expected_fingerprint: &str,
     expected_seqno: u64,
     provided: &ConfirmFlags,
-) -> Result<(), PlanVerifyError> {
+) -> Result<(), PlanError> {
     if current.target_fingerprint != expected_fingerprint || current.config_seqno != expected_seqno
     {
         let (expected, current_val) = if current.target_fingerprint != expected_fingerprint {
@@ -565,13 +587,12 @@ pub fn verify_stateless_plan(
                 format!("seqno:{}", current.config_seqno),
             )
         };
-        return Err(PlanVerifyError::Stale(ConflictReason::StalePlan {
+        return Err(PlanError::StalePlan(ConflictReason::StalePlan {
             expected,
             current: current_val,
         }));
     }
     check_confirmations(&current.required_confirmations, provided)
-        .map_err(PlanVerifyError::MissingConfirmation)
 }
 
 fn hash_str(hasher: &mut Xxh3, s: &str) {
@@ -636,7 +657,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            PlanVerifyError::Stale(ConflictReason::StalePlan {
+            PlanError::StalePlan(ConflictReason::StalePlan {
                 expected: preview.target_fingerprint.clone(),
                 current: drifted.target_fingerprint.clone(),
             })
@@ -655,7 +676,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err_seq,
-            PlanVerifyError::Stale(ConflictReason::StalePlan { .. })
+            PlanError::StalePlan(ConflictReason::StalePlan { .. })
         ));
     }
 
@@ -696,7 +717,7 @@ mod tests {
             &ConfirmFlags::default(),
         )
         .unwrap_err();
-        assert!(matches!(err, PlanVerifyError::MissingConfirmation(_)));
+        assert!(matches!(err, PlanError::MissingConfirmation(_)));
 
         assert!(
             verify_stateless_plan(
@@ -767,7 +788,9 @@ mod tests {
             adopt: true,
             ..Default::default()
         };
-        let err_adopt = check_confirmations(&adopt_only, &ConfirmFlags::default()).unwrap_err();
+        let err_adopt = check_confirmations(&adopt_only, &ConfirmFlags::default())
+            .unwrap_err()
+            .to_string();
         assert!(err_adopt.contains("--keep-existing-data"));
         assert!(err_adopt.contains("--force"));
         assert!(

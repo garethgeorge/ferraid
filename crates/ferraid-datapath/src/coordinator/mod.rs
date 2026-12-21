@@ -40,7 +40,9 @@ mod tests;
 #[cfg(test)]
 pub(crate) use boot::drive_to_completion;
 use boot::{AssembledInfo, assemble_core};
-pub use boot::{BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevSpec};
+pub use boot::{
+    BootError, BootPhase, BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevSpec,
+};
 use config::ConfigManager;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
@@ -68,8 +70,8 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
     let thread_channel = Arc::clone(&channel);
 
     let (assembled_tx, assembled_rx) =
-        mpsc::channel::<Result<(AssembledInfo, PeekHandle), String>>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<RecoveryOutcome, String>>();
+        mpsc::channel::<Result<(AssembledInfo, PeekHandle), BootError>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<RecoveryOutcome, BootError>>();
 
     let join = std::thread::Builder::new()
         .name("ferraid-coord".into())
@@ -81,12 +83,21 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
                 assembled_tx.clone(),
                 ready_tx.clone(),
             );
-            if let Err(e) = &res {
-                let msg = format!("{e:#}");
-                let _ = assembled_tx.send(Err(msg.clone()));
-                let _ = ready_tx.send(Err(msg));
+            match res {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let shared = Arc::new(e);
+                    let _ = assembled_tx.send(Err(BootError::from_arc(
+                        BootPhase::Assemble,
+                        Arc::clone(&shared),
+                    )));
+                    let _ = ready_tx.send(Err(BootError::from_arc(
+                        BootPhase::Runtime,
+                        Arc::clone(&shared),
+                    )));
+                    Err(BootError::from_arc(BootPhase::Runtime, shared).into())
+                }
             }
-            res
         })
         .context("spawn coordinator thread")?;
 
@@ -105,8 +116,12 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
                 waiter: BootWaiter { rx: ready_rx },
             })
         }
-        Ok(Err(e)) => Err(anyhow::anyhow!("coordinator failed to start: {e}")),
-        Err(_) => Err(anyhow::anyhow!("coordinator died before ready")),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(BootError::new(
+            BootPhase::Assemble,
+            anyhow::anyhow!("coordinator died before ready"),
+        )
+        .into()),
     }
 }
 
@@ -554,7 +569,7 @@ impl CoordState {
                         JobOutcome::IdleClear { cleared_regions } => cleared_regions,
                         _ => 0,
                     };
-                    let error = completed.error.clone();
+                    let error = completed.error_message().map(str::to_string);
                     state.jobs.finish_idle_clear(completed);
                     if let Some(msg) = error {
                         state
@@ -579,8 +594,8 @@ fn run(
     devices: Vec<PathBuf>,
     opts: StartOptions,
     channel: Arc<DoorbellChannel<CoordMsg>>,
-    assembled_tx: mpsc::Sender<Result<(AssembledInfo, PeekHandle), String>>,
-    ready_tx: mpsc::Sender<Result<RecoveryOutcome, String>>,
+    assembled_tx: mpsc::Sender<Result<(AssembledInfo, PeekHandle), BootError>>,
+    ready_tx: mpsc::Sender<Result<RecoveryOutcome, BootError>>,
 ) -> Result<()> {
     // Declare `doorbell_buf` before `reactor` so `reactor` drops first on early
     // error teardown, keeping the armed eventfd read buffer valid until the ring

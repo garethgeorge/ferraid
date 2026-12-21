@@ -15,7 +15,7 @@ zerocopy = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 smol = { workspace = true }
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+criterion = { workspace = true }
 
 [[bench]]
 name = "hot_paths"

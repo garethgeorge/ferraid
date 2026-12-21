@@ -14,8 +14,9 @@ use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberSta
 use ferraid_proto::rpc::{
     ActionPlan, ArrayEvent, EventKind, FailureReason, PlanImpact, Severity, StatusInfo, VdevMount,
 };
+pub use ferraid_proto::status::StatusOutcome;
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, CompletedJob, JobOutcome, OpProgress, PoolWarning,
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, RateWindow};
 
@@ -489,56 +490,15 @@ impl ProgressReporter {
 
 // ---- Exit-code classification ----------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusOutcome {
-    Healthy,
-    NeedsAttention,
-}
-
-impl StatusOutcome {
-    pub fn code(self) -> u8 {
-        match self {
-            StatusOutcome::Healthy => 0,
-            StatusOutcome::NeedsAttention => 2,
-        }
-    }
-}
-
-/// Whether an [`ArrayStatus`] warrants exit code `2`:
-/// non-healthy state, any config-`failed` member, accumulated IO errors
-/// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
-/// any active [`PoolWarning`], or any attention-worthy most-recent completed
-/// job per `OpKind` (recorded error, verify mismatches, or unrecoverable
-/// recovery granules).
+/// Whether an [`ArrayStatus`] warrants exit code `2`.
 pub fn needs_attention(st: &ArrayStatus) -> bool {
-    st.state != ArrayState::Healthy
-        || st.intent_degraded
-        || !st.intent_degraded_members.is_empty()
-        || !st.warnings.is_empty()
-        || st.members.iter().any(|m| m.state == MemberState::Failed)
-        || st.stats.read_errors + st.stats.write_errors + st.stats.intent_errors > 0
-        || [
-            OpKind::Rebuild,
-            OpKind::Scrub,
-            OpKind::Verify,
-            OpKind::Recovery,
-            OpKind::IdleClear,
-        ]
-        .into_iter()
-        .any(|kind| {
-            st.last_job(kind)
-                .is_some_and(CompletedJob::is_attention_worthy)
-        })
+    st.needs_attention()
 }
 
 /// Shared exit-code classification honored identically in human and `--json`
 /// `status` modes.
 pub fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
-    if needs_attention(st) {
-        StatusOutcome::NeedsAttention
-    } else {
-        StatusOutcome::Healthy
-    }
+    st.outcome()
 }
 
 // ---- Event formatting ------------------------------------------------------
@@ -577,9 +537,9 @@ pub fn format_event_kind(kind: &EventKind) -> String {
         },
         EventKind::StopPhase { phase, detail } => {
             if detail.is_empty() {
-                format!("stop phase: {phase:?}")
+                format!("stop phase: {phase}")
             } else {
-                format!("stop phase {phase:?}: {detail}")
+                format!("stop phase {phase}: {detail}")
             }
         }
         EventKind::StopFailed { error } => format!("stop failed: {error}"),
@@ -718,10 +678,10 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     );
 
     let idle_str = match st.last_job(OpKind::IdleClear) {
-        Some(c) if c.error.is_some() => format!(
+        Some(c) if c.is_failed() => format!(
             "{} err ({})",
             style.badge_fail(),
-            c.error.as_deref().unwrap_or("")
+            c.error_message().unwrap_or("")
         ),
         Some(CompletedJob {
             outcome: JobOutcome::IdleClear { cleared_regions },
@@ -735,7 +695,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         _ => format!("{} ok", style.badge_ok()),
     };
     let verify_part = match st.last_job(OpKind::Verify) {
-        Some(v) if v.error.is_some() => format!("  verified: {} err", style.badge_fail()),
+        Some(v) if v.is_failed() => format!("  verified: {} err", style.badge_fail()),
         Some(CompletedJob {
             outcome: JobOutcome::Verify { report },
             ..
@@ -885,7 +845,7 @@ fn write_completed_job(
     style: RenderStyle,
 ) {
     let dur = human_duration_ms(job.duration_ms);
-    let badge = if job.error.is_some() {
+    let badge = if job.is_failed() {
         style.badge_fail()
     } else if job.is_attention_worthy() || job.is_aborted() {
         style.badge_warn()
@@ -894,7 +854,7 @@ fn write_completed_job(
     };
     match &job.outcome {
         JobOutcome::Recovery { report } => {
-            if let Some(e) = &job.error {
+            if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
                     "{prefix}{badge} recovery  FAILED after {dur} ({} of {} regions): {e}",
@@ -923,14 +883,14 @@ fn write_completed_job(
         }
         JobOutcome::Scrub { report } => {
             let p = report.progress;
-            if let Some(e) = &job.error {
+            if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
                     "{prefix}{badge} scrub     FAILED after {dur} ({} of {} granules checked): {e}",
                     p.cursor, p.total
                 );
             } else {
-                let aborted = if report.aborted { " (aborted)" } else { "" };
+                let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
                     "{prefix}{badge} scrub     {} granules checked, {} parity repaired{aborted}, in {dur}",
@@ -942,14 +902,14 @@ fn write_completed_job(
         }
         JobOutcome::Verify { report } => {
             let p = report.progress;
-            if let Some(e) = &job.error {
+            if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
                     "{prefix}{badge} verify    FAILED after {dur} ({} of {} granules checked): {e}",
                     p.cursor, p.total
                 );
             } else {
-                let aborted = if report.aborted { " (aborted)" } else { "" };
+                let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
                     "{prefix}{badge} verify    {} granules checked, {} clean, {} mismatches{aborted}, in {dur}",
@@ -966,29 +926,46 @@ fn write_completed_job(
         } => {
             let p = report.progress;
             let bytes = job.bytes_rebuilt(granule_size).unwrap_or(0);
-            if let Some(e) = &job.error {
-                let _ = writeln!(
-                    out,
-                    "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {} granules): {e}",
-                    p.cursor, p.total
-                );
-                let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
-            } else {
-                let errs = if report.read_errors > 0 {
-                    format!(" ({} read errors reconstructed around)", report.read_errors)
-                } else {
-                    String::new()
-                };
-                let _ = writeln!(
-                    out,
-                    "{prefix}{badge} rebuild   {disk} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
-                    human_bytes(bytes),
-                    human_rate(bytes, job.duration_ms)
-                );
+            match &job.terminal {
+                JobTerminalState::Failed { message } => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {} granules): {message}",
+                        p.cursor, p.total
+                    );
+                    let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
+                }
+                JobTerminalState::Cancelled => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- cancelled after {dur} ({} of {} granules)",
+                        p.cursor, p.total
+                    );
+                }
+                JobTerminalState::Interrupted => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- interrupted after {dur} ({} of {} granules)",
+                        p.cursor, p.total
+                    );
+                }
+                JobTerminalState::Succeeded => {
+                    let errs = if report.read_errors > 0 {
+                        format!(" ({} read errors reconstructed around)", report.read_errors)
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
+                        human_bytes(bytes),
+                        human_rate(bytes, job.duration_ms)
+                    );
+                }
             }
         }
         JobOutcome::IdleClear { .. } => {
-            if let Some(e) = &job.error {
+            if let Some(e) = job.error_message() {
                 let _ = writeln!(out, "{prefix}{badge} idle-clr  FAILED after {dur}: {e}");
             }
         }
@@ -1017,40 +994,7 @@ pub fn format_status_styled(
             style.amber(&format!("WARNINGS (exit code {})", outcome.code()))
         );
         for w in &st.warnings {
-            match w {
-                PoolWarning::SingleConfigCopy { parity_count } => {
-                    let _ = writeln!(
-                        out,
-                        "  {} single config copy: host-only config placement with P={parity_count} parity has only 1 config.img copy",
-                        style.badge_warn()
-                    );
-                    let _ = writeln!(
-                        out,
-                        "    hint: configure additional equal host config dirs via repeatable --host-config-dir <DIR>"
-                    );
-                }
-                PoolWarning::IntentDegraded { disk, detail } => {
-                    let _ = writeln!(
-                        out,
-                        "  {} intent degraded on {disk}: {detail}",
-                        style.badge_warn()
-                    );
-                }
-                PoolWarning::ConfigMirrorDegraded { detail } => {
-                    let _ = writeln!(
-                        out,
-                        "  {} config mirror degraded: {detail}",
-                        style.badge_warn()
-                    );
-                }
-                PoolWarning::UserRecoveryUnavailable => {
-                    let _ = writeln!(
-                        out,
-                        "  {} UBLK_F_USER_RECOVERY unavailable on this kernel; worker crashes will drop mounted vdevs",
-                        style.badge_warn()
-                    );
-                }
-            }
+            let _ = writeln!(out, "  {} {w}", style.badge_warn());
         }
     }
 
@@ -1367,7 +1311,7 @@ pub fn format_status_styled(
     let visible_recent: Vec<&CompletedJob> = st
         .recent_jobs
         .iter()
-        .filter(|j| !matches!(j.outcome, JobOutcome::IdleClear { .. }) || j.error.is_some())
+        .filter(|j| !matches!(j.outcome, JobOutcome::IdleClear { .. }) || !j.ok())
         .collect();
     if !visible_recent.is_empty() {
         let _ = writeln!(out);
@@ -1929,6 +1873,8 @@ mod tests {
 
     #[test]
     fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
+        use ferraid_proto::status::PoolWarning;
+
         let ok = base_status();
         assert_eq!(status_outcome(&ok).code(), 0);
 
@@ -1958,9 +1904,11 @@ mod tests {
         let mut with_idle_err = base_status();
         with_idle_err.recent_jobs.push(CompletedJob {
             outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+            terminal: JobTerminalState::Failed {
+                message: "transient write error".into(),
+            },
             duration_ms: 12,
             finished_at_unix_ms: 0,
-            error: Some("transient write error".into()),
         });
         assert_eq!(status_outcome(&with_idle_err).code(), 2);
 
@@ -1980,13 +1928,13 @@ mod tests {
                     was_clean: false,
                 },
             },
+            terminal: JobTerminalState::Succeeded,
             duration_ms: 5,
             finished_at_unix_ms: 0,
-            error: None,
         });
         assert_eq!(status_outcome(&with_unrec).code(), 2);
 
-        // A succeeded rebuild supersedes an earlier failed rebuild in `recent_jobs`,
+        // A succeeded rebuild supersedes an earlier cancelled rebuild in `recent_jobs`,
         // so the pool does NOT stay stuck at exit 2.
         let mut recovered_rebuild = base_status();
         recovered_rebuild.recent_jobs = vec![
@@ -2006,9 +1954,9 @@ mod tests {
                         read_errors: 0,
                     },
                 },
+                terminal: JobTerminalState::Succeeded,
                 duration_ms: 50,
                 finished_at_unix_ms: 200,
-                error: None,
             },
             CompletedJob {
                 outcome: JobOutcome::Rebuild {
@@ -2026,9 +1974,9 @@ mod tests {
                         read_errors: 0,
                     },
                 },
+                terminal: JobTerminalState::Cancelled,
                 duration_ms: 20,
                 finished_at_unix_ms: 100,
-                error: Some("rebuild cancelled".into()),
             },
         ];
         assert_eq!(status_outcome(&recovered_rebuild).code(), 0);
@@ -2036,6 +1984,8 @@ mod tests {
 
     #[test]
     fn status_renders_slot_parity_roles_and_warnings() {
+        use ferraid_proto::status::PoolWarning;
+
         let mut st = base_status();
         st.config_placement = ConfigPlacement::Host;
         st.metadata.config_placement = ConfigPlacement::Host;

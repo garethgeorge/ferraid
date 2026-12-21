@@ -679,7 +679,7 @@ pub fn poll_job_to_completion(
                         op_kind.name()
                     )
                 })?;
-                if let Some(e) = &last.error {
+                if let Some(e) = last.error_message() {
                     match &last.outcome {
                         JobOutcome::Rebuild { disk, .. } => {
                             anyhow::bail!("rebuild of {disk} failed: {e}");

@@ -1560,11 +1560,7 @@ impl PoolService {
                 }
             }
             for w in &snap.warnings {
-                if let ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count } = w {
-                    println!(
-                        "WARNING: SingleConfigCopy: host-only config placement with P={parity_count} parity has only 1 config.img copy (pass repeatable --host-config-dir <DIR>)"
-                    );
-                }
+                println!("WARNING: {w}");
             }
         }
 

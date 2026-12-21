@@ -20,7 +20,9 @@ use ferraid_core::meta::{
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
-use ferraid_proto::status::{CompletedJob, FailureReason, MetadataStatus, PoolWarning};
+use ferraid_proto::status::{
+    CompletedJob, FailureReason, JobTerminalState, MetadataStatus, PoolWarning,
+};
 
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::gpt::{
@@ -407,7 +409,11 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         .replace("data-1".into(), d1_spare.clone())
         .unwrap();
     let d1_rep = wait_rebuild_done(&boot2.handle);
-    assert_eq!(d1_rep.error, None, "d1 rebuild failed: {d1_rep:?}");
+    assert_eq!(
+        d1_rep.terminal,
+        JobTerminalState::Succeeded,
+        "d1 rebuild failed: {d1_rep:?}"
+    );
     assert_eq!(
         boot2.handle.status().unwrap().metadata,
         MetadataStatus {
@@ -446,7 +452,11 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         .replace("parity-0".into(), p0_spare.clone())
         .unwrap();
     let p0_rep = wait_rebuild_done(&boot2.handle);
-    assert_eq!(p0_rep.error, None, "p0 rebuild failed: {p0_rep:?}");
+    assert_eq!(
+        p0_rep.terminal,
+        JobTerminalState::Succeeded,
+        "p0 rebuild failed: {p0_rep:?}"
+    );
     stop_clean(boot2);
 
     let boot3 = spawn_with_options(vec![fx.d0.clone(), d1_spare, p0_spare], opts).unwrap();
@@ -646,7 +656,8 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     stale_return.handle.reattach("parity-0".into()).unwrap();
     let reattach_rep = wait_rebuild_done(&stale_return.handle);
     assert_eq!(
-        reattach_rep.error, None,
+        reattach_rep.terminal,
+        JobTerminalState::Succeeded,
         "reattach p0 failed: {reattach_rep:?}"
     );
     stop_clean(stale_return);
@@ -869,7 +880,11 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         .replace("parity-0".into(), p0_new.clone())
         .unwrap();
     let rep = wait_rebuild_done(&boot2.handle);
-    assert_eq!(rep.error, None, "Host-placement p0 replace failed: {rep:?}");
+    assert_eq!(
+        rep.terminal,
+        JobTerminalState::Succeeded,
+        "Host-placement p0 replace failed: {rep:?}"
+    );
     let cur_p0_guid = boot2
         .handle
         .status()
@@ -1074,9 +1089,9 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     );
     let reb = wait_rebuild_done(&boot.handle);
     assert!(
-        reb.error.is_none(),
-        "unexpected rebuild error: {:?}",
-        reb.error
+        reb.ok(),
+        "unexpected rebuild terminal state: {:?}",
+        reb.terminal
     );
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
     stop_clean(boot);
@@ -1110,7 +1125,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         .replace("parity-0".into(), p0_spare.clone())
         .unwrap();
     let rep = wait_rebuild_done(&boot.handle);
-    assert_eq!(rep.error, None);
+    assert_eq!(rep.terminal, JobTerminalState::Succeeded);
     let seq_after = boot.handle.status().unwrap().config_seqno;
     assert_eq!(
         seq_after,
@@ -1186,7 +1201,11 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     .unwrap();
     boot3.waiter.wait().unwrap();
     let resumed_rep = wait_rebuild_done(&boot3.handle);
-    assert_eq!(resumed_rep.error, None, "resumed rebuild failed");
+    assert_eq!(
+        resumed_rep.terminal,
+        JobTerminalState::Succeeded,
+        "resumed rebuild failed"
+    );
     assert!(
         !rstate_path.exists(),
         "rebuild.state must be removed after resumed rebuild completes"
@@ -1260,10 +1279,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         let _ = boot.handle.job_control(OpKind::Rebuild, JobAction::Resume);
         let _ = boot.handle.job_control(OpKind::Rebuild, JobAction::Cancel);
         let rep = wait_rebuild_done(&boot.handle);
-        assert!(
-            rep.error
-                .as_deref()
-                .is_some_and(|e| e.contains("cancelled")),
+        assert_eq!(
+            rep.terminal,
+            JobTerminalState::Cancelled,
             "expected cancelled rebuild summary, got {rep:?}"
         );
         assert!(!rstate_path.exists(), "Cancel must unlink rebuild.state");
@@ -1371,7 +1389,11 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     .unwrap();
     boot_res.waiter.wait().unwrap();
     let rep = wait_rebuild_done(&boot_res.handle);
-    assert_eq!(rep.error, None, "boot-resumed rebuild failed: {rep:?}");
+    assert_eq!(
+        rep.terminal,
+        JobTerminalState::Succeeded,
+        "boot-resumed rebuild failed: {rep:?}"
+    );
     assert_eq!(boot_res.handle.status().unwrap().state, ArrayState::Healthy);
     assert!(!rstate_path.exists());
 
@@ -1474,7 +1496,10 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let boot_ep_res =
         spawn_with_options(vec![fx_ep.d0.clone(), fx_ep.d1.clone(), ep_spare], ep_opts).unwrap();
     boot_ep_res.waiter.wait().unwrap();
-    assert_eq!(wait_rebuild_done(&boot_ep_res.handle).error, None);
+    assert_eq!(
+        wait_rebuild_done(&boot_ep_res.handle).terminal,
+        JobTerminalState::Succeeded
+    );
     boot_ep_res.handle.fail("data-0".into()).unwrap();
     let (r0, b0) = read_vdev(&boot_ep_res.handle, 0, 0, 8192);
     assert_eq!(r0, 8192);
@@ -1777,7 +1802,10 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
 
     let boot2 = spawn_with_options(vec![d0.clone(), d1.clone(), p0_spare, q0, nvme], opts).unwrap();
     boot2.waiter.wait().unwrap();
-    assert_eq!(wait_rebuild_done(&boot2.handle).error, None);
+    assert_eq!(
+        wait_rebuild_done(&boot2.handle).terminal,
+        JobTerminalState::Succeeded
+    );
     // Fail BOTH data-0 AND parity-1 so only parity-0 remains to reconstruct data-0 region 0!
     boot2.handle.fail("data-0".into()).unwrap();
     boot2.handle.fail("parity-1".into()).unwrap();
@@ -1889,7 +1917,11 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     boot.handle.reattach("data-0".into()).unwrap();
     assert_flock_held(&fx.d0, "reattaching d0 from open");
     let rep_d0 = wait_rebuild_done(&boot.handle);
-    assert_eq!(rep_d0.error, None, "d0 reattach failed: {rep_d0:?}");
+    assert_eq!(
+        rep_d0.terminal,
+        JobTerminalState::Succeeded,
+        "d0 reattach failed: {rep_d0:?}"
+    );
     assert_flock_held(&fx.d0, "reattached healthy d0");
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
 
@@ -1908,7 +1940,11 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     boot.handle.reattach("parity-0".into()).unwrap();
     assert_flock_held(&fx.p0, "reattaching p0 from open");
     let rep_p0 = wait_rebuild_done(&boot.handle);
-    assert_eq!(rep_p0.error, None, "p0 reattach failed: {rep_p0:?}");
+    assert_eq!(
+        rep_p0.terminal,
+        JobTerminalState::Succeeded,
+        "p0 reattach failed: {rep_p0:?}"
+    );
     assert_flock_held(&fx.p0, "reattached healthy p0");
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
 
@@ -1936,7 +1972,8 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     assert_flock_held(&fx.d0, "reattaching boot-failed d0 from open");
     let rep_boot_d0 = wait_rebuild_done(&boot2.handle);
     assert_eq!(
-        rep_boot_d0.error, None,
+        rep_boot_d0.terminal,
+        JobTerminalState::Succeeded,
         "boot-failed d0 reattach failed: {rep_boot_d0:?}"
     );
     assert_eq!(boot2.handle.status().unwrap().state, ArrayState::Healthy);
@@ -1996,11 +2033,9 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
             .job_control(OpKind::Rebuild, JobAction::Cancel)
             .unwrap();
         let cancelled = wait_rebuild_done(&boot.handle);
-        assert!(
-            cancelled
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("cancelled")),
+        assert_eq!(
+            cancelled.terminal,
+            JobTerminalState::Cancelled,
             "expected cancelled rebuild for {name}, got {cancelled:?}"
         );
         assert_flock_released(path, &format!("cancelled rebuild {name}"));
@@ -2019,7 +2054,8 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
         assert_flock_held(path, &format!("reattached {name} after cancel"));
         let done = wait_rebuild_done(&boot.handle);
         assert_eq!(
-            done.error, None,
+            done.terminal,
+            JobTerminalState::Succeeded,
             "reattach {name} after cancel failed: {done:?}"
         );
         assert_flock_held(path, &format!("healthy {name} after rebuild"));
@@ -2114,7 +2150,8 @@ fn p1_3_online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_
     );
     let rep_xfs = wait_rebuild_done(&boot.handle);
     assert_eq!(
-        rep_xfs.error, None,
+        rep_xfs.terminal,
+        JobTerminalState::Succeeded,
         "forced XFS spare rebuild failed: {rep_xfs:?}"
     );
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
@@ -2186,7 +2223,8 @@ fn p1_3_online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_
     );
     let rep_gpt = wait_rebuild_done(&boot.handle);
     assert_eq!(
-        rep_gpt.error, None,
+        rep_gpt.terminal,
+        JobTerminalState::Succeeded,
         "forced GPT spare rebuild failed: {rep_gpt:?}"
     );
     assert_eq!(boot.handle.status().unwrap().state, ArrayState::Healthy);
@@ -2324,4 +2362,91 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
 
     // Drain any armed doorbell before dropping `doorbell_buf` / `reactor`.
     reactor.cancel_and_drain();
+}
+
+#[test]
+fn spawn_with_options_preserves_typed_errors_across_boot_channels() {
+    use crate::disk::assemble::AssembleError;
+    use crate::disk::device::BackingOpenError;
+    use crate::disk::select::PoolSelectError;
+
+    let fx = create_gpt_fixture("boot_err_typed", "typedpool");
+
+    // 1. Foreign pool error preserves BootError(Assemble) -> AssembleError::ForeignPool.
+    let empty_host = fx._dir.path().join("empty_host");
+    let foreign_err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut o = StartOptions::for_pool("typedpool");
+        o.host_config_dirs = vec![empty_host];
+        o
+    }) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("foreign pool must fail")
+        }
+        Err(e) => e,
+    };
+    let boot_err = foreign_err
+        .downcast_ref::<BootError>()
+        .expect("spawn_with_options error must downcast to BootError");
+    assert_eq!(boot_err.phase, BootPhase::Assemble);
+    assert!(matches!(
+        boot_err.find_source::<AssembleError>(),
+        Some(AssembleError::ForeignPool { .. })
+    ));
+    assert!(
+        foreign_err.chain().any(|c| matches!(
+            c.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ForeignPool { .. })
+        )),
+        "err.chain() must traverse BootError -> AssembleError: {foreign_err:#}"
+    );
+
+    // 2. Active member flock contention preserves BootError -> AssembleError::LockContention -> BackingOpenError::FlockContention.
+    let _held = open_exclusive_backing::<ReadWrite>(&fx.d0).unwrap();
+    let busy_err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+        let mut o = StartOptions::for_pool("typedpool");
+        o.host_config_dirs = vec![fx.pools_dir.clone()];
+        o
+    }) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("locked member must fail")
+        }
+        Err(e) => e,
+    };
+    assert!(
+        busy_err.chain().any(|c| matches!(
+            c.downcast_ref::<AssembleError>(),
+            Some(AssembleError::LockContention(_))
+        )),
+        "err.chain() must contain AssembleError::LockContention: {busy_err:#}"
+    );
+    assert!(
+        busy_err.chain().any(|c| matches!(
+            c.downcast_ref::<BackingOpenError>(),
+            Some(BackingOpenError::FlockContention { .. })
+        )),
+        "err.chain() must contain BackingOpenError::FlockContention: {busy_err:#}"
+    );
+    drop(_held);
+
+    // 3. Unknown pool selector preserves BootError -> PoolSelectError::NotFound.
+    let missing_err = match spawn_with_options(vec![fx.d0.clone()], {
+        let mut o = StartOptions::for_pool("nonexistent-pool");
+        o.host_config_dirs = vec![fx.pools_dir.clone()];
+        o
+    }) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("missing pool must fail")
+        }
+        Err(e) => e,
+    };
+    assert!(
+        missing_err.chain().any(|c| matches!(
+            c.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::NotFound(_))
+        )),
+        "err.chain() must contain PoolSelectError::NotFound: {missing_err:#}"
+    );
 }

@@ -1319,7 +1319,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         handle.fail("parity-0").expect("fail parity-0");
         handle.reattach("parity-0").expect("reattach parity-0");
         let rep = handle.wait_rebuild().expect("rebuild parity-0");
-        assert_eq!(rep.error, None);
+        assert!(rep.ok(), "rebuild parity-0 failed: {rep:?}");
 
         handle
             .fail("data-0")
@@ -2055,7 +2055,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         // Reattach parity-0 -> rebuilds full parity at parity_epoch == 1.
         handle.reattach("parity-0").expect("reattach parity-0");
         let rep = handle.wait_rebuild().expect("wait parity-0 rebuild");
-        assert_eq!(rep.error, None);
+        assert!(rep.ok(), "parity-0 rebuild failed: {rep:?}");
 
         // Fail data-0 and prove degraded XFS read reconstructs BOTH wl_v1 and wl_post!
         handle.fail("data-0").expect("fail data-0");

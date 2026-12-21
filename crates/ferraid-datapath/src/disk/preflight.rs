@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
@@ -31,9 +31,9 @@ use ferraid_core::intent::IntentHeaderPage;
 use ferraid_core::meta::{FsKind, FsSignature, Guid};
 
 use crate::disk::device::{
-    AccessKind, DeviceKey, ExclusiveBacking, collect_related_block_devs_in, device_key_for,
-    open_exclusive_backing, rdev_major_minor, read_aligned_at, read_sysfs_holders_in,
-    resolve_parent_dev_num_in,
+    AccessKind, BackingOpenError, DeviceKey, ExclusiveBacking, collect_related_block_devs_in,
+    device_key_for, open_exclusive_backing, rdev_major_minor, read_aligned_at,
+    read_sysfs_holders_in, resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
@@ -42,6 +42,7 @@ use crate::disk::gpt::{
 use crate::disk::mountinfo::find_mounts_for_devs;
 #[cfg(test)]
 use crate::disk::mountinfo::parse_mountinfo_for_devs;
+use crate::disk::planner::PlanError;
 
 // ---- Read-only signature probing -----------------------------------------
 
@@ -529,12 +530,13 @@ pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Resu
     let mut seen: BTreeMap<DeviceKey, &Path> = BTreeMap::new();
     for dev in devices {
         if let Some(prev) = seen.insert(dev.id, dev.path.as_path()) {
-            bail!(
+            return Err(PlanError::PreFlightFailed(format!(
                 "duplicate device: '{}' and '{}' resolve to the same {}",
                 prev.display(),
                 dev.path.display(),
                 dev.id
-            );
+            ))
+            .into());
         }
     }
 
@@ -542,12 +544,13 @@ pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Resu
         if let Some((pmaj, pmin)) = dev.parent {
             let parent_id = DeviceKey::Block(pmaj, pmin);
             if let Some(parent_path) = seen.get(&parent_id) {
-                bail!(
+                return Err(PlanError::PreFlightFailed(format!(
                     "conflicting whole-disk and partition targets: '{}' ({}) is a partition of '{}' ({parent_id})",
                     dev.path.display(),
                     dev.id,
                     parent_path.display()
-                );
+                ))
+                .into());
             }
         }
     }
@@ -564,10 +567,7 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
     for path in paths {
         let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         let Some((id, (major, minor), is_block)) = device_key_for(&meta) else {
-            bail!(
-                "unsupported target type for {} (expected block device or regular file)",
-                path.display()
-            );
+            return Err(BackingOpenError::NotBlockOrFile { path: path.clone() }.into());
         };
         let parent = is_block
             .then(|| resolve_parent_dev_num_in(sysfs_root, major, minor))
@@ -587,11 +587,12 @@ fn check_holders_under(sysfs_root: &Path, related_devs: &BTreeSet<(u32, u32)>) -
     for &(maj, min) in related_devs {
         let names = read_sysfs_holders_in(sysfs_root, maj, min);
         if !names.is_empty() {
-            bail!(
+            return Err(PlanError::PreFlightFailed(format!(
                 "block device {maj}:{min} has active kernel holder(s): {} \
                  (dm-crypt/LVM/mdraid/zfs/ublk) — unconditional safety refusal",
                 names.join(", ")
-            );
+            ))
+            .into());
         }
     }
     Ok(())
@@ -608,7 +609,7 @@ fn check_mounts_and_holders_with_roots(
 
     let conflicts = find_mounts_for_devs(mountinfo_path, &related)?;
     if let Some(first) = conflicts.first() {
-        bail!(
+        return Err(PlanError::PreFlightFailed(format!(
             "target {} (related block node {}:{}) is currently mounted at '{}' (source '{}') \
              — unconditional safety refusal (cannot be overridden with --force)",
             path.display(),
@@ -616,7 +617,8 @@ fn check_mounts_and_holders_with_roots(
             first.dev.1,
             first.entry.mountpoint,
             first.entry.source
-        );
+        ))
+        .into());
     }
 
     check_holders_under(sysfs_root, &related).with_context(|| {
@@ -846,11 +848,13 @@ fn evaluate_policy(
     signatures: &[ForeignSignature],
     summary: &SignatureSummary,
 ) -> Result<PlannedAction> {
-    ensure!(
-        !(opts.adopt && opts.force),
-        "{}: --keep-existing-data and --force are mutually exclusive",
-        path.display()
-    );
+    if opts.adopt && opts.force {
+        return Err(PlanError::PreFlightFailed(format!(
+            "{}: --keep-existing-data and --force are mutually exclusive",
+            path.display()
+        ))
+        .into());
+    }
 
     let sig_summary = || {
         signatures
@@ -872,32 +876,38 @@ fn evaluate_policy(
                 if opts.force {
                     Ok(PlannedAction::CreateFreshGpt)
                 } else {
-                    bail!(
-                        "{} contains existing Ferraid member metadata ({}); \
-                         refusing without --force",
-                        path.display(),
-                        sig_summary()
-                    );
+                    Err(PlanError::ForeignMember {
+                        device: path.to_path_buf(),
+                        detail: format!(
+                            "{} contains existing Ferraid member metadata ({}); \
+                             refusing without --force",
+                            path.display(),
+                            sig_summary()
+                        ),
+                    }
+                    .into())
                 }
             } else if opts.adopt {
                 if !summary.is_adoptable_existing() {
-                    bail!(
+                    return Err(PlanError::PreFlightFailed(format!(
                         "{} contains signature(s) incompatible with --keep-existing-data ({}); \
                          refusing adoption (pass --force to wipe instead)",
                         path.display(),
                         sig_summary()
-                    );
+                    ))
+                    .into());
                 }
                 Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
                 Ok(PlannedAction::CreateFreshGpt)
             } else {
-                bail!(
+                Err(PlanError::PreFlightFailed(format!(
                     "{} is not blank (found: {}); pass --keep-existing-data for adoption \
                      or --force to wipe",
                     path.display(),
                     sig_summary()
-                );
+                ))
+                .into())
             }
         }
         TargetRole::Parity => {
@@ -907,39 +917,49 @@ fn evaluate_policy(
                 if opts.force {
                     Ok(PlannedAction::FormatTarget)
                 } else {
-                    bail!(
-                        "{} contains existing Ferraid member metadata ({}); \
-                         refusing parity target without --force",
-                        path.display(),
-                        sig_summary()
-                    );
+                    Err(PlanError::ForeignMember {
+                        device: path.to_path_buf(),
+                        detail: format!(
+                            "{} contains existing Ferraid member metadata ({}); \
+                             refusing parity target without --force",
+                            path.display(),
+                            sig_summary()
+                        ),
+                    }
+                    .into())
                 }
             } else if opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else {
-                bail!(
+                Err(PlanError::PreFlightFailed(format!(
                     "{} is not blank (found: {}); refusing parity target without --force",
                     path.display(),
                     sig_summary()
-                );
+                ))
+                .into())
             }
         }
         TargetRole::DataReplace => {
             if summary.is_blank || opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else if summary.has_ferraid {
-                bail!(
-                    "{} contains existing Ferraid member metadata ({}); \
-                     refusing replacement target without --force",
-                    path.display(),
-                    sig_summary()
-                );
+                Err(PlanError::ForeignMember {
+                    device: path.to_path_buf(),
+                    detail: format!(
+                        "{} contains existing Ferraid member metadata ({}); \
+                         refusing replacement target without --force",
+                        path.display(),
+                        sig_summary()
+                    ),
+                }
+                .into())
             } else {
-                bail!(
+                Err(PlanError::PreFlightFailed(format!(
                     "{} is not blank (found: {}); refusing replacement target without --force",
                     path.display(),
                     sig_summary()
-                );
+                ))
+                .into())
             }
         }
     }

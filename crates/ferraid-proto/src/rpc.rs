@@ -5,6 +5,8 @@
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
@@ -94,6 +96,28 @@ pub enum RpcErrorCode {
     Internal,
 }
 
+impl RpcErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::PermissionDenied => "permission_denied",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::NotFound => "not_found",
+            Self::AlreadyRunning => "already_running",
+            Self::Conflict => "conflict",
+            Self::InvalidState => "invalid_state",
+            Self::IoError => "io_error",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Cooperative background job control actions (`RpcRequest::JobControl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +125,22 @@ pub enum JobAction {
     Cancel,
     Pause,
     Resume,
+}
+
+impl JobAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+impl fmt::Display for JobAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Structured conflict reason returned with [`RpcResponse::Conflict`] (CLI exit
@@ -121,6 +161,38 @@ pub enum ConflictReason {
     ForeignPoolNotImported {
         pool_guid: Guid,
     },
+}
+
+impl fmt::Display for ConflictReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MountedVdevs { vdevs } => {
+                let mut parts = Vec::with_capacity(vdevs.len());
+                for (label, mounts) in vdevs {
+                    if mounts.is_empty() {
+                        parts.push(label.clone());
+                    } else {
+                        let mps: Vec<&str> = mounts.iter().map(|m| m.mountpoint.as_str()).collect();
+                        parts.push(format!("{label} ({})", mps.join(", ")));
+                    }
+                }
+                write!(f, "mounted vdevs: {}", parts.join("; "))
+            }
+            Self::PoolLocked {
+                holder_pid: Some(pid),
+            } => write!(f, "pool is locked by pid {pid}"),
+            Self::PoolLocked { holder_pid: None } => {
+                f.write_str("pool is locked by another process")
+            }
+            Self::StalePlan { expected, current } => write!(
+                f,
+                "stale plan: state changed since planning (expected {expected}, current {current})"
+            ),
+            Self::ForeignPoolNotImported { pool_guid } => {
+                write!(f, "foreign pool {pool_guid} is not imported on this host")
+            }
+        }
+    }
 }
 
 /// Specification for offline `PlanAction::PoolCreate`.
@@ -573,5 +645,55 @@ mod tests {
             assert_eq!(parsed.protocol_version, PROTOCOL_VERSION);
             assert_eq!(parsed.id, Some(i as u64));
         }
+    }
+
+    #[test]
+    fn rpc_display_impls_are_human_readable() {
+        assert_eq!(JobAction::Cancel.to_string(), "cancel");
+        assert_eq!(JobAction::Pause.to_string(), "pause");
+        assert_eq!(JobAction::Resume.to_string(), "resume");
+
+        assert_eq!(
+            RpcErrorCode::PermissionDenied.to_string(),
+            "permission_denied"
+        );
+        assert_eq!(RpcErrorCode::AlreadyRunning.to_string(), "already_running");
+
+        let mounted = ConflictReason::MountedVdevs {
+            vdevs: vec![(
+                "data-0".into(),
+                vec![VdevMount {
+                    mountpoint: "/mnt/d0".into(),
+                    fstype: "xfs".into(),
+                    read_only: false,
+                    source: "/dev/ublkb0".into(),
+                }],
+            )],
+        };
+        assert_eq!(mounted.to_string(), "mounted vdevs: data-0 (/mnt/d0)");
+        assert_eq!(
+            ConflictReason::PoolLocked {
+                holder_pid: Some(42)
+            }
+            .to_string(),
+            "pool is locked by pid 42"
+        );
+        assert_eq!(
+            ConflictReason::PoolLocked { holder_pid: None }.to_string(),
+            "pool is locked by another process"
+        );
+        assert_eq!(
+            ConflictReason::StalePlan {
+                expected: "aaa".into(),
+                current: "bbb".into()
+            }
+            .to_string(),
+            "stale plan: state changed since planning (expected aaa, current bbb)"
+        );
+        let guid = Guid([0x11; 16]);
+        assert_eq!(
+            ConflictReason::ForeignPoolNotImported { pool_guid: guid }.to_string(),
+            format!("foreign pool {guid} is not imported on this host")
+        );
     }
 }

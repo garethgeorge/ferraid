@@ -36,7 +36,9 @@ use ferraid_core::meta::{
     MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
 use ferraid_core::rebuild_state::RebuildState;
-use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, LiveJobSnapshot, Severity};
+use ferraid_proto::status::{
+    CompletedJob, EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
+};
 use ferraid_proto::telemetry::IoClass;
 
 use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
@@ -799,7 +801,7 @@ impl ReplaceJob {
         } = self;
         let dev_path = spare_path.clone();
         let spare_inode = prepared.dev.dev_inode();
-        let (report, error, aborted) = match outcome {
+        let (report, terminal) = match outcome {
             StepJobOutcome::Done(report) => {
                 let new_part_typed = prepared.new_part_uuid;
                 let new_part_uuid = new_part_typed.as_guid();
@@ -910,7 +912,11 @@ impl ReplaceJob {
                         }
                     }
                 };
-                (report, err, false)
+                let terminal = match err {
+                    None => JobTerminalState::Succeeded,
+                    Some(message) => JobTerminalState::Failed { message },
+                };
+                (report, terminal)
             }
             StepJobOutcome::Cancelled(last) => {
                 let ipath = prepared.new_intent_path.clone();
@@ -924,11 +930,7 @@ impl ReplaceJob {
                     })
                     .await;
                 log::info!("rebuild of {disk} cancelled; member remains failed");
-                (
-                    last.unwrap_or(fallback_report),
-                    Some("rebuild cancelled".into()),
-                    true,
-                )
+                (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
             StepJobOutcome::Interrupted(last) => {
                 let _ = start_granule;
@@ -938,8 +940,7 @@ impl ReplaceJob {
                 );
                 (
                     last.unwrap_or(fallback_report),
-                    Some("rebuild interrupted by shutdown".into()),
-                    true,
+                    JobTerminalState::Interrupted,
                 )
             }
             StepJobOutcome::Failed(last, e) => {
@@ -956,7 +957,12 @@ impl ReplaceJob {
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
-                (last.unwrap_or(fallback_report), Some(e.to_string()), false)
+                (
+                    last.unwrap_or(fallback_report),
+                    JobTerminalState::Failed {
+                        message: e.to_string(),
+                    },
+                )
             }
         };
         let completed = CompletedJob {
@@ -965,10 +971,10 @@ impl ReplaceJob {
                 dev_path,
                 report,
             },
+            terminal,
             duration_ms: state.jobs.rebuild.elapsed_ms(),
             finished_at_unix_ms: now_unix_ms(),
-            error,
         };
-        state.finish_job(&state.jobs.rebuild, completed, aborted);
+        state.finish_job(&state.jobs.rebuild, completed);
     }
 }

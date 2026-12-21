@@ -16,6 +16,8 @@
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::telemetry::{
@@ -66,6 +68,12 @@ impl ArrayState {
             }
         }
         state
+    }
+}
+
+impl fmt::Display for ArrayState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -143,6 +151,26 @@ pub enum PoolWarning {
     UserRecoveryUnavailable,
 }
 
+impl fmt::Display for PoolWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SingleConfigCopy { parity_count } => write!(
+                f,
+                "single config copy: host-only config placement with P={parity_count} parity has only 1 config.img copy (pass repeatable --host-config-dir <DIR>)"
+            ),
+            Self::IntentDegraded { disk, detail } => {
+                write!(f, "intent degraded on {disk}: {detail}")
+            }
+            Self::ConfigMirrorDegraded { detail } => {
+                write!(f, "config mirror degraded: {detail}")
+            }
+            Self::UserRecoveryUnavailable => f.write_str(
+                "UBLK_F_USER_RECOVERY unavailable on this kernel; worker crashes will drop mounted vdevs",
+            ),
+        }
+    }
+}
+
 /// Event severity level for [`ArrayEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +190,23 @@ pub enum FailureReason {
     ConfigFailed,
 }
 
+impl FailureReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IoError => "io_error",
+            Self::AdminFail => "admin_fail",
+            Self::AbsentOnBoot => "absent_on_boot",
+            Self::ConfigFailed => "config_failed",
+        }
+    }
+}
+
+impl fmt::Display for FailureReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Lifecycle phases emitted during mount-aware phased `Stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +216,30 @@ pub enum StopPhaseKind {
     SyncingMetadata,
     RemovingLinks,
     Complete,
+}
+
+impl StopPhaseKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DrainingUblk => "draining_ublk",
+            Self::SettlingParity => "settling_parity",
+            Self::SyncingMetadata => "syncing_metadata",
+            Self::RemovingLinks => "removing_links",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+impl fmt::Display for StopPhaseKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DrainingUblk => f.write_str("draining ublk"),
+            Self::SettlingParity => f.write_str("settling parity"),
+            Self::SyncingMetadata => f.write_str("syncing metadata"),
+            Self::RemovingLinks => f.write_str("removing links"),
+            Self::Complete => f.write_str("complete"),
+        }
+    }
 }
 
 /// Structured event payload stored in the coordinator's bounded ring buffer
@@ -403,6 +472,58 @@ pub enum JobOutcome {
     },
 }
 
+/// Typed terminal outcome of a completed background job, replacing free-form
+/// error string sniffing for cancelled/interrupted/failed classification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JobTerminalState {
+    Succeeded,
+    Cancelled,
+    Interrupted,
+    Failed { message: String },
+}
+
+impl JobTerminalState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    pub const fn is_aborted(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Interrupted)
+    }
+
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed { message } => Some(message.as_str()),
+            Self::Succeeded | Self::Cancelled | Self::Interrupted => None,
+        }
+    }
+}
+
+impl fmt::Display for JobTerminalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Succeeded => f.write_str("succeeded"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Interrupted => f.write_str("interrupted"),
+            Self::Failed { message } => write!(f, "failed: {message}"),
+        }
+    }
+}
+
 /// Outcome of one completed background operation recorded in
 /// [`ArrayStatus::recent_jobs`]. The coordinator records this BEFORE clearing
 /// the job's in-flight progress so a poller observing the op leave
@@ -410,11 +531,10 @@ pub enum JobOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedJob {
     pub outcome: JobOutcome,
+    pub terminal: JobTerminalState,
     pub duration_ms: u64,
     #[serde(default)]
     pub finished_at_unix_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 impl CompletedJob {
@@ -429,26 +549,33 @@ impl CompletedJob {
         }
     }
 
+    /// True iff the job ran to completion without cancellation, interruption,
+    /// or failure.
+    pub fn ok(&self) -> bool {
+        self.terminal.is_ok()
+    }
+
     /// True if the job was cooperatively cancelled or interrupted before completion.
     pub fn is_aborted(&self) -> bool {
-        match &self.outcome {
-            JobOutcome::Scrub { report } => report.aborted,
-            JobOutcome::Verify { report } => report.aborted,
-            JobOutcome::Rebuild { report, .. } => {
-                !report.progress.done
-                    && self
-                        .error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("cancelled") || e.contains("interrupted"))
-            }
-            JobOutcome::Recovery { .. } | JobOutcome::IdleClear { .. } => false,
-        }
+        self.terminal.is_aborted()
+    }
+
+    /// True if the job terminated with a hard failure.
+    pub fn is_failed(&self) -> bool {
+        self.terminal.is_failed()
+    }
+
+    /// Recorded failure message when [`Self::is_failed`] is true.
+    pub fn error_message(&self) -> Option<&str> {
+        self.terminal.error_message()
     }
 
     /// True if this completed job warrants operator attention (exit code 2):
-    /// recorded error, verify mismatches, or unrecoverable recovery granules.
+    /// hard failure, shutdown interruption, verify mismatches, or unrecoverable
+    /// recovery granules.
     pub fn is_attention_worthy(&self) -> bool {
-        self.error.is_some()
+        self.is_failed()
+            || matches!(self.terminal, JobTerminalState::Interrupted)
             || match &self.outcome {
                 JobOutcome::Verify { report } => report.mismatched_granules > 0,
                 JobOutcome::Recovery { report } => report.unrecoverable_granules > 0,
@@ -608,6 +735,24 @@ pub struct ArrayStatus {
     pub warnings: Vec<PoolWarning>,
 }
 
+/// High-level operator attention classification for [`ArrayStatus`], shared
+/// identically across human status rendering, `--json` output, and CLI exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusOutcome {
+    Healthy,
+    NeedsAttention,
+}
+
+impl StatusOutcome {
+    pub const fn code(self) -> u8 {
+        match self {
+            StatusOutcome::Healthy => 0,
+            StatusOutcome::NeedsAttention => 2,
+        }
+    }
+}
+
 impl ArrayStatus {
     /// The in-flight operation of `kind`, if one is running.
     pub fn op(&self, kind: OpKind) -> Option<&OpProgress> {
@@ -617,6 +762,43 @@ impl ArrayStatus {
     /// The most recently completed operation of `kind`, if any.
     pub fn last_job(&self, kind: OpKind) -> Option<&CompletedJob> {
         self.recent_jobs.iter().find(|j| j.kind() == kind)
+    }
+
+    /// Whether this [`ArrayStatus`] warrants operator attention (exit code `2`):
+    /// non-healthy state, any config-`failed` member, accumulated IO errors
+    /// (`read_errors + write_errors + intent_errors > 0`), `intent_degraded`,
+    /// any active [`PoolWarning`], or any attention-worthy most-recent completed
+    /// job per `OpKind` (recorded failure, shutdown interruption, verify
+    /// mismatches, or unrecoverable recovery granules).
+    pub fn needs_attention(&self) -> bool {
+        self.state != ArrayState::Healthy
+            || self.intent_degraded
+            || !self.intent_degraded_members.is_empty()
+            || !self.warnings.is_empty()
+            || self.members.iter().any(|m| m.state == MemberState::Failed)
+            || self.stats.read_errors + self.stats.write_errors + self.stats.intent_errors > 0
+            || [
+                OpKind::Rebuild,
+                OpKind::Scrub,
+                OpKind::Verify,
+                OpKind::Recovery,
+                OpKind::IdleClear,
+            ]
+            .into_iter()
+            .any(|kind| {
+                self.last_job(kind)
+                    .is_some_and(CompletedJob::is_attention_worthy)
+            })
+    }
+
+    /// Classify this status into [`StatusOutcome::Healthy`] (exit `0`) or
+    /// [`StatusOutcome::NeedsAttention`] (exit `2`).
+    pub fn outcome(&self) -> StatusOutcome {
+        if self.needs_attention() {
+            StatusOutcome::NeedsAttention
+        } else {
+            StatusOutcome::Healthy
+        }
     }
 }
 
@@ -691,7 +873,9 @@ mod tests {
         assert!(serialized.get("recent_jobs").is_none());
     }
 
-    fn mk_scrub(seq: u64, aborted: bool, error: Option<&str>) -> CompletedJob {
+    fn mk_scrub(seq: u64, terminal: JobTerminalState) -> CompletedJob {
+        let aborted = terminal.is_aborted();
+        let done = terminal.is_ok();
         CompletedJob {
             outcome: JobOutcome::Scrub {
                 report: ScrubReport {
@@ -700,7 +884,7 @@ mod tests {
                         unit: OpUnit::Granules,
                         cursor: seq,
                         total: 100,
-                        done: !aborted && error.is_none(),
+                        done,
                     },
                     clean: seq,
                     repaired_parity: 0,
@@ -708,9 +892,9 @@ mod tests {
                     aborted,
                 },
             },
+            terminal,
             duration_ms: seq,
             finished_at_unix_ms: 1_000 + seq,
-            error: error.map(str::to_string),
         }
     }
 
@@ -730,13 +914,14 @@ mod tests {
                     was_clean: false,
                 },
             },
+            terminal: JobTerminalState::Succeeded,
             duration_ms: 15,
             finished_at_unix_ms: 500,
-            error: None,
         }
     }
 
-    fn mk_rebuild(cursor: u64, done: bool, error: Option<&str>) -> CompletedJob {
+    fn mk_rebuild(cursor: u64, terminal: JobTerminalState) -> CompletedJob {
+        let done = terminal.is_ok();
         CompletedJob {
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
@@ -753,13 +938,15 @@ mod tests {
                     read_errors: 0,
                 },
             },
+            terminal,
             duration_ms: 200,
             finished_at_unix_ms: 700,
-            error: error.map(str::to_string),
         }
     }
 
-    fn mk_verify(mismatches: u64, aborted: bool) -> CompletedJob {
+    fn mk_verify(mismatches: u64, terminal: JobTerminalState) -> CompletedJob {
+        let aborted = terminal.is_aborted();
+        let done = terminal.is_ok();
         CompletedJob {
             outcome: JobOutcome::Verify {
                 report: VerifyReport {
@@ -768,7 +955,7 @@ mod tests {
                         unit: OpUnit::Granules,
                         cursor: 50,
                         total: 50,
-                        done: !aborted,
+                        done,
                     },
                     clean_granules: 50 - mismatches,
                     mismatched_granules: mismatches,
@@ -776,20 +963,20 @@ mod tests {
                     aborted,
                 },
             },
+            terminal,
             duration_ms: 80,
             finished_at_unix_ms: 800,
-            error: None,
         }
     }
 
-    fn mk_idle_clear(cleared: u64, error: Option<&str>) -> CompletedJob {
+    fn mk_idle_clear(cleared: u64, terminal: JobTerminalState) -> CompletedJob {
         CompletedJob {
             outcome: JobOutcome::IdleClear {
                 cleared_regions: cleared,
             },
+            terminal,
             duration_ms: 5,
             finished_at_unix_ms: 900 + cleared,
-            error: error.map(str::to_string),
         }
     }
 
@@ -798,23 +985,37 @@ mod tests {
         let jobs = vec![
             mk_recovery(0),
             mk_recovery(3),
-            mk_rebuild(25, true, None),
-            mk_rebuild(10, false, Some("rebuild cancelled")),
-            mk_scrub(100, true, None),
-            mk_verify(2, false),
-            mk_idle_clear(4, Some("io error")),
+            mk_rebuild(25, JobTerminalState::Succeeded),
+            mk_rebuild(10, JobTerminalState::Cancelled),
+            mk_rebuild(10, JobTerminalState::Interrupted),
+            mk_scrub(100, JobTerminalState::Cancelled),
+            mk_verify(2, JobTerminalState::Succeeded),
+            mk_idle_clear(
+                4,
+                JobTerminalState::Failed {
+                    message: "io error".into(),
+                },
+            ),
         ];
+        assert!(jobs[0].ok());
         assert!(!jobs[0].is_attention_worthy());
         assert!(jobs[1].is_attention_worthy());
         assert_eq!(jobs[2].bytes_rebuilt(4096), Some(25 * 4096));
+        assert!(jobs[2].ok());
         assert!(!jobs[2].is_aborted());
+        assert!(!jobs[2].is_failed());
         assert!(jobs[3].is_aborted());
-        assert!(jobs[3].is_attention_worthy());
+        assert!(!jobs[3].is_failed());
+        assert!(!jobs[3].is_attention_worthy());
         assert!(jobs[4].is_aborted());
-        assert!(!jobs[4].is_attention_worthy());
-        assert!(jobs[5].is_attention_worthy());
+        assert!(jobs[4].is_attention_worthy());
+        assert!(jobs[5].is_aborted());
+        assert!(!jobs[5].is_attention_worthy());
         assert!(jobs[6].is_attention_worthy());
-        assert_eq!(jobs[6].bytes_rebuilt(4096), None);
+        assert!(jobs[7].is_failed());
+        assert_eq!(jobs[7].error_message(), Some("io error"));
+        assert!(jobs[7].is_attention_worthy());
+        assert_eq!(jobs[7].bytes_rebuilt(4096), None);
 
         for job in &jobs {
             let json = serde_json::to_string(job).unwrap();
@@ -827,14 +1028,14 @@ mod tests {
     fn job_history_preserves_cap_every_op_kind_and_coalesces_idle_clear() {
         let mut h = JobHistory::default();
         h.push(mk_recovery(0));
-        h.push(mk_rebuild(100, true, None));
-        h.push(mk_verify(0, false));
+        h.push(mk_rebuild(100, JobTerminalState::Succeeded));
+        h.push(mk_verify(0, JobTerminalState::Succeeded));
         // Push 10 scrubs interleaved with repeated idle clears.
         for i in 1..=10u64 {
-            h.push(mk_idle_clear(i, None));
-            h.push(mk_scrub(i, false, None));
+            h.push(mk_idle_clear(i, JobTerminalState::Succeeded));
+            h.push(mk_scrub(i, JobTerminalState::Succeeded));
         }
-        h.push(mk_idle_clear(99, None));
+        h.push(mk_idle_clear(99, JobTerminalState::Succeeded));
 
         let entries = h.entries();
         // Exactly 1 IdleClear entry (the latest, coalesced at index 0).
@@ -989,5 +1190,76 @@ mod tests {
             serde_json::from_str::<Vec<PoolWarning>>(&wraw).unwrap(),
             warns
         );
+
+        // Exhaustive Display coverage for PoolWarning, StopPhaseKind, JobTerminalState.
+        assert!(warns[0].to_string().contains("P=2"));
+        assert_eq!(warns[1].to_string(), "intent degraded on parity-0: EIO");
+        assert_eq!(
+            warns[2].to_string(),
+            "config mirror degraded: /mnt/usb/config.img: timed out"
+        );
+        assert!(warns[3].to_string().contains("UBLK_F_USER_RECOVERY"));
+
+        assert_eq!(StopPhaseKind::DrainingUblk.to_string(), "draining ublk");
+        assert_eq!(StopPhaseKind::SettlingParity.to_string(), "settling parity");
+        assert_eq!(
+            StopPhaseKind::SyncingMetadata.to_string(),
+            "syncing metadata"
+        );
+        assert_eq!(StopPhaseKind::RemovingLinks.to_string(), "removing links");
+        assert_eq!(StopPhaseKind::Complete.to_string(), "complete");
+
+        assert_eq!(JobTerminalState::Succeeded.to_string(), "succeeded");
+        assert_eq!(JobTerminalState::Cancelled.to_string(), "cancelled");
+        assert_eq!(JobTerminalState::Interrupted.to_string(), "interrupted");
+        assert_eq!(
+            JobTerminalState::Failed {
+                message: "boom".into()
+            }
+            .to_string(),
+            "failed: boom"
+        );
+    }
+
+    #[test]
+    fn array_status_needs_attention_and_outcome() {
+        let mut st = ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid::ZERO,
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: Vec::new(),
+            ops: Vec::new(),
+            recent_jobs: Vec::new(),
+            granule_size: 4096,
+            region_size: 65536,
+            parity_cover: 65536,
+            config_placement: ConfigPlacement::All,
+            metadata: MetadataStatus::default(),
+            read_only: false,
+            intent_degraded: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(!st.needs_attention());
+        assert_eq!(st.outcome(), StatusOutcome::Healthy);
+        assert_eq!(st.outcome().code(), 0);
+
+        st.warnings.push(PoolWarning::UserRecoveryUnavailable);
+        assert!(st.needs_attention());
+        assert_eq!(st.outcome(), StatusOutcome::NeedsAttention);
+        assert_eq!(st.outcome().code(), 2);
+
+        st.warnings.clear();
+        st.recent_jobs.push(mk_idle_clear(
+            0,
+            JobTerminalState::Failed {
+                message: "disk dead".into(),
+            },
+        ));
+        assert!(st.needs_attention());
+        assert_eq!(st.outcome(), StatusOutcome::NeedsAttention);
     }
 }

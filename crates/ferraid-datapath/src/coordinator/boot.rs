@@ -152,25 +152,97 @@ pub struct RecoveryOutcome {
     pub was_clean: bool,
 }
 
+/// Coordinator lifecycle phase in which a [`BootError`] occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootPhase {
+    /// Early pool assembly / backing open / config consensus (before `assembled_tx`).
+    Assemble,
+    /// Boot-time dirty-region crash recovery (before `ready_tx`).
+    Recovery,
+    /// Coordinator thread exited or failed after assembly.
+    Runtime,
+}
+
+impl std::fmt::Display for BootPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Assemble => f.write_str("start"),
+            Self::Recovery => f.write_str("recovery"),
+            Self::Runtime => f.write_str("runtime"),
+        }
+    }
+}
+
+/// Cloneable coordinator startup/recovery error carrying an `Arc<anyhow::Error>`
+/// across `assembled_tx` / `ready_tx` channels so callers (`pool_service`, CLI)
+/// can inspect typed lower-crate errors (`BackingOpenError`, `PoolSelectError`,
+/// `AssembleError`, `ArrayError`, etc.) via `err.chain()` / `downcast_ref`
+/// without string matching.
+#[derive(Debug, Clone)]
+pub struct BootError {
+    pub phase: BootPhase,
+    pub source: Arc<anyhow::Error>,
+}
+
+impl BootError {
+    pub fn new(phase: BootPhase, err: impl Into<anyhow::Error>) -> Self {
+        Self {
+            phase,
+            source: Arc::new(err.into()),
+        }
+    }
+
+    pub fn from_arc(phase: BootPhase, source: Arc<anyhow::Error>) -> Self {
+        Self { phase, source }
+    }
+
+    /// Walk the underlying `anyhow::Error` chain for the first error of type `E`.
+    pub fn find_source<E: std::error::Error + Send + Sync + 'static>(&self) -> Option<&E> {
+        self.source.chain().find_map(|e| e.downcast_ref::<E>())
+    }
+}
+
+impl std::fmt::Display for BootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.phase {
+            BootPhase::Assemble => f.write_str("coordinator failed to start"),
+            BootPhase::Recovery => f.write_str("coordinator recovery failed"),
+            BootPhase::Runtime => f.write_str("coordinator failed"),
+        }
+    }
+}
+
+impl std::error::Error for BootError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref().as_ref())
+    }
+}
+
 pub struct BootWaiter {
-    pub(super) rx: mpsc::Receiver<Result<RecoveryOutcome, String>>,
+    pub(super) rx: mpsc::Receiver<Result<RecoveryOutcome, BootError>>,
 }
 
 impl BootWaiter {
     pub fn wait(&self) -> Result<RecoveryOutcome> {
         match self.rx.recv() {
-            Ok(res) => res.map_err(|e| anyhow::anyhow!("{e}")),
-            Err(_) => Err(anyhow::anyhow!("coordinator died during recovery")),
+            Ok(res) => res.map_err(anyhow::Error::from),
+            Err(_) => Err(BootError::new(
+                BootPhase::Recovery,
+                anyhow::anyhow!("coordinator died during recovery"),
+            )
+            .into()),
         }
     }
 
     pub fn wait_timeout(&self, timeout: std::time::Duration) -> Option<Result<RecoveryOutcome>> {
         match self.rx.recv_timeout(timeout) {
-            Ok(res) => Some(res.map_err(|e| anyhow::anyhow!("{e}"))),
+            Ok(res) => Some(res.map_err(anyhow::Error::from)),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Some(Err(anyhow::anyhow!("coordinator died during recovery")))
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(BootError::new(
+                BootPhase::Recovery,
+                anyhow::anyhow!("coordinator died during recovery"),
+            )
+            .into())),
         }
     }
 }

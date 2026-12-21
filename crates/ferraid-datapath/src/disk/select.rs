@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ferraid_core::config_store::DecodedConfigPage;
 use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
@@ -38,27 +38,26 @@ pub fn classify_pool_locality(array_guid: Guid, host_config_dirs: &[PathBuf]) ->
     }
 }
 
-/// Structured error returned by [`select_pool`] so callers can distinguish
-/// missing pools (e.g. raw corrupt `config.img` fallback) from ambiguity or
-/// mismatched devices.
-#[derive(Debug, Clone)]
+/// Structured error returned by [`select_pool`] and [`locate_pool_devices`] so
+/// callers can distinguish missing pools, ambiguity, mismatched devices,
+/// foreign pools, and corrupt metadata via `downcast_ref::<PoolSelectError>()`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PoolSelectError {
+    #[error("{0}")]
     NotFound(String),
+    #[error("{0}")]
     Ambiguous(String),
+    #[error("{0}")]
     PoolMismatch(String),
+    #[error("{detail}")]
+    ForeignPool {
+        pool_name: String,
+        pool_guid: Guid,
+        detail: String,
+    },
+    #[error("{0}")]
+    Corrupt(String),
 }
-
-impl std::fmt::Display for PoolSelectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(msg) | Self::Ambiguous(msg) | Self::PoolMismatch(msg) => {
-                f.write_str(msg)
-            }
-        }
-    }
-}
-
-impl std::error::Error for PoolSelectError {}
 
 /// Options governing [`select_pool`].
 #[derive(Debug, Clone)]
@@ -320,7 +319,7 @@ pub fn locate_pool_devices(
 ) -> Result<Vec<PathBuf>> {
     let selector = selector.trim();
     if selector.is_empty() {
-        bail!("pool selector must not be empty");
+        return Err(PoolSelectError::NotFound("pool selector must not be empty".into()).into());
     }
     if !devices.is_empty() {
         return Ok(devices.to_vec());
@@ -330,7 +329,10 @@ pub fn locate_pool_devices(
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| "/sys/block".to_string());
     if pools.is_empty() {
-        bail!("no pool named '{selector}' found (no ferraid members under {where_desc})");
+        return Err(PoolSelectError::NotFound(format!(
+            "no pool named '{selector}' found (no ferraid members under {where_desc})"
+        ))
+        .into());
     }
     let matches = select_by_pool_selector(
         pools
@@ -345,20 +347,24 @@ pub fn locate_pool_devices(
                 .iter()
                 .map(|(guid, p)| format!("{} ({}…)", p.meta.array_name, &guid.to_hex()[..12]))
                 .collect();
-            bail!(
+            return Err(PoolSelectError::NotFound(format!(
                 "no pool named '{selector}' found under {where_desc}; available pools: {}",
                 names.join(", ")
-            );
+            ))
+            .into());
         }
-        n => bail!(
-            "pool selector '{selector}' is ambiguous across {n} pools ({}); \
-             pass the member devices explicitly with --device",
-            matches
-                .iter()
-                .map(|(g, _)| format!("{}…", &g.to_hex()[..12]))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        n => {
+            return Err(PoolSelectError::Ambiguous(format!(
+                "pool selector '{selector}' is ambiguous across {n} pools ({}); \
+                 pass the member devices explicitly with --device",
+                matches
+                    .iter()
+                    .map(|(g, _)| format!("{}…", &g.to_hex()[..12]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .into());
+        }
     };
     let pool = pools.remove(&guid).expect("matched guid present");
     let paths: Vec<PathBuf> = pool.member_paths.into_iter().map(|(p, _)| p).collect();

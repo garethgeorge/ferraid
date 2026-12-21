@@ -25,11 +25,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ferraid_core::array::{ArrayError, OpKind, OpUnit, Progress, RecoveryReport};
 use ferraid_proto::rpc::{JobAction, RpcErrorCode};
 use ferraid_proto::status::{
-    CompletedJob, EventKind, JobHistory, JobOutcome, LiveJobSnapshot, OpProgress, Severity,
-    WindowedRate,
+    CompletedJob, EventKind, JobHistory, JobOutcome, JobTerminalState, LiveJobSnapshot, OpProgress,
+    Severity, WindowedRate,
 };
 
-use super::boot::{MatchedResumeSpare, RecoveryOutcome};
+use super::boot::{BootError, BootPhase, MatchedResumeSpare, RecoveryOutcome};
 use super::mailbox::CoordRpcError;
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
@@ -445,22 +445,27 @@ pub(crate) async fn run_recovery(
 /// its [`CompletedJob`].
 pub(crate) async fn run_idle_clear(core: &Core, now_ms: u64, dwell_ms: u64) -> CompletedJob {
     let started = Instant::now();
-    let (cleared_regions, error) = match core.clear_idle(now_ms, dwell_ms).await {
-        Ok(0) => (0, None),
+    let (cleared_regions, terminal) = match core.clear_idle(now_ms, dwell_ms).await {
+        Ok(0) => (0, JobTerminalState::Succeeded),
         Ok(n) => {
             log::debug!("cleared {n} idle intent region(s)");
-            (n, None)
+            (n, JobTerminalState::Succeeded)
         }
         Err(e) => {
             log::warn!("clear_idle failed: {e}");
-            (0, Some(e.to_string()))
+            (
+                0,
+                JobTerminalState::Failed {
+                    message: e.to_string(),
+                },
+            )
         }
     };
     CompletedJob {
         outcome: JobOutcome::IdleClear { cleared_regions },
+        terminal,
         duration_ms: started.elapsed().as_millis() as u64,
         finished_at_unix_ms: now_unix_ms(),
-        error,
     }
 }
 
@@ -526,13 +531,10 @@ impl CoordState {
     /// record `completed` into `self.jobs.history` BEFORE clearing active
     /// progress, sync array state, publish a fresh [`CoreSnapshot`], and emit
     /// `EventKind::JobFinished`.
-    pub(super) fn finish_job(&self, job: &BackgroundJob, completed: CompletedJob, aborted: bool) {
+    pub(super) fn finish_job(&self, job: &BackgroundJob, completed: CompletedJob) {
         let op = completed.kind();
-        let event_err = if aborted {
-            None
-        } else {
-            completed.error.clone()
-        };
+        let aborted = completed.is_aborted();
+        let event_err = completed.error_message().map(str::to_string);
         self.jobs.finish_job(job, completed);
         self.sync_array_state();
         self.publish_snapshot();
@@ -560,7 +562,7 @@ impl CoordState {
         read_only: bool,
         read_only_was_clean: bool,
         resume_rebuild: Option<MatchedResumeSpare>,
-        ready_tx: mpsc::Sender<Result<RecoveryOutcome, String>>,
+        ready_tx: mpsc::Sender<Result<RecoveryOutcome, BootError>>,
     ) {
         if read_only {
             let report = RecoveryReport {
@@ -579,9 +581,9 @@ impl CoordState {
                 &self.jobs.recovery,
                 CompletedJob {
                     outcome: JobOutcome::Recovery { report },
+                    terminal: JobTerminalState::Succeeded,
                     duration_ms: self.jobs.recovery.elapsed_ms(),
                     finished_at_unix_ms: now_unix_ms(),
-                    error: None,
                 },
             );
             self.sync_array_state();
@@ -622,11 +624,10 @@ impl CoordState {
                         &st.jobs.recovery,
                         CompletedJob {
                             outcome: JobOutcome::Recovery { report: r },
+                            terminal: JobTerminalState::Succeeded,
                             duration_ms: st.jobs.recovery.elapsed_ms(),
                             finished_at_unix_ms: now_unix_ms(),
-                            error: None,
                         },
-                        false,
                     );
                     if let Some(plan) = resume_rebuild {
                         st.start_resumed_rebuild(plan);
@@ -644,7 +645,10 @@ impl CoordState {
                             aborted: true,
                         },
                     );
-                    let _ = ready_tx.send(Err("shut down during recovery".into()));
+                    let _ = ready_tx.send(Err(BootError::new(
+                        BootPhase::Recovery,
+                        anyhow::anyhow!("shut down during recovery"),
+                    )));
                 }
                 Err(e) => {
                     let msg = format!("recovery failed: {e}");
@@ -654,11 +658,11 @@ impl CoordState {
                         Severity::Error,
                         EventKind::JobFinished {
                             op: OpKind::Recovery,
-                            error: Some(msg.clone()),
+                            error: Some(msg),
                             aborted: false,
                         },
                     );
-                    let _ = ready_tx.send(Err(msg));
+                    let _ = ready_tx.send(Err(BootError::new(BootPhase::Recovery, e)));
                 }
             }
         });
@@ -1038,9 +1042,9 @@ mod tests {
         assert!(!registry.try_begin_idle_clear());
         let idle_done = CompletedJob {
             outcome: JobOutcome::IdleClear { cleared_regions: 3 },
+            terminal: JobTerminalState::Succeeded,
             duration_ms: 5,
             finished_at_unix_ms: 0,
-            error: None,
         };
         registry.finish_idle_clear(idle_done.clone());
         assert!(registry.try_begin_idle_clear());
@@ -1109,9 +1113,9 @@ mod tests {
             outcome: JobOutcome::Scrub {
                 report: scrub_report(2, 2, true, &[]),
             },
+            terminal: JobTerminalState::Succeeded,
             duration_ms: 42,
             finished_at_unix_ms: 0,
-            error: None,
         };
         registry.finish_job(&registry.rebuild, completed.clone());
         assert!(!registry.rebuild.running());

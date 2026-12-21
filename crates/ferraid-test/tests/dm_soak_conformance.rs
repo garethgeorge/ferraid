@@ -1653,9 +1653,12 @@ impl Driver<'_> {
                 && i.status.op(OpKind::Rebuild).is_none()
         })?;
         if let Some(last) = info.status.last_job(OpKind::Rebuild)
-            && let Some(err) = &last.error
+            && !last.ok()
         {
-            return Err(format!("rebuild of {name} recorded a failure: {err}"));
+            return Err(format!(
+                "rebuild of {name} recorded non-success terminal state: {}",
+                last.terminal
+            ));
         }
         Ok(())
     }

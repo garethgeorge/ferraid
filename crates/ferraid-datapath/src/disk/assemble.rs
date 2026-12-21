@@ -16,20 +16,22 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigMirror, DecodedConfigPage, ReplicaId, read_best,
+    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId,
+    read_best,
 };
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
     ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid, PayloadPartUuid,
     PoolGuid,
 };
+use ferraid_proto::rpc::ConflictReason;
 
 use crate::disk::device::{
-    AccessMode, AnyExclusiveBacking, DEFAULT_PARTUUID_DIR, DeviceKey,
+    AccessMode, AnyExclusiveBacking, BackingOpenError, DEFAULT_PARTUUID_DIR, DeviceKey,
     collect_related_block_devs_in, device_key_for, is_block_partition,
     lookup_kernel_partition_for_dev, lookup_kernel_partition_table_by_path,
     open_exclusive_backing_any, open_inspect_backing, resolve_parent_dev_num,
@@ -52,14 +54,84 @@ use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlic
 use crate::disk::select::{PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
+/// Typed error returned by pool assembly ([`assemble_for_daemon`] and
+/// [`open_offline_pool`]), preserving lower-crate source errors
+/// (`BackingOpenError`, `ConfigStoreError`) in the error chain.
+#[derive(Debug, thiserror::Error)]
+pub enum AssembleError {
+    #[error("backing device locked")]
+    LockContention(#[source] BackingOpenError),
+
+    #[error("{detail}")]
+    ForeignPool {
+        pool_name: String,
+        pool_guid: Guid,
+        detail: String,
+    },
+
+    #[error(
+        "concurrent config drift detected during two-phase assembly for pool '{pool}' \
+         (phase 1 seqno={phase1_seqno}, phase 2 seqno={phase2_seqno}); retry assembly"
+    )]
+    ConfigDrift {
+        pool: String,
+        phase1_seqno: u64,
+        phase2_seqno: u64,
+    },
+
+    #[error("{detail}")]
+    DeviceDrift { path: PathBuf, detail: String },
+
+    #[error("{detail}")]
+    NoConfigReplicas { detail: String },
+
+    #[error("{op} for {pool_guid}")]
+    CorruptConfig {
+        pool_guid: Guid,
+        op: &'static str,
+        #[source]
+        source: ConfigStoreError,
+    },
+
+    #[error("member identity binding failed for pool '{pool}': {detail}")]
+    IdentityBindFailed { pool: String, detail: String },
+
+    #[error("{role} member {label} ({part_uuid}) is {reason}; re-run with --allow-degraded")]
+    DegradedRequiresFlag {
+        role: &'static str,
+        label: String,
+        part_uuid: PayloadPartUuid,
+        reason: &'static str,
+    },
+
+    #[error("{detail}")]
+    InvalidMemberBacking { detail: String },
+}
+
+impl AssembleError {
+    /// Structured conflict reason when this assembly failure maps to CLI exit
+    /// code `3` (`EXIT_CONFLICT`).
+    pub fn conflict_reason(&self) -> Option<ConflictReason> {
+        match self {
+            Self::LockContention(_) => Some(ConflictReason::PoolLocked { holder_pid: None }),
+            Self::ForeignPool { pool_guid, .. } => Some(ConflictReason::ForeignPoolNotImported {
+                pool_guid: *pool_guid,
+            }),
+            _ => None,
+        }
+    }
+}
+
 fn is_kernel_ebusy(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("exclusively held by the kernel (O_EXCL EBUSY")
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<BackingOpenError>())
+        .any(BackingOpenError::is_kernel_ebusy)
 }
 
 fn is_lock_contention(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    msg.contains("locked by another running ferraid process")
-        || msg.contains("exclusively held by the kernel (O_EXCL EBUSY")
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<BackingOpenError>())
+        .any(BackingOpenError::is_lock_contention)
 }
 
 /// Execution mode for `open_pool_locked`.
@@ -267,42 +339,67 @@ impl BackingStore {
     ) -> Result<(FileDev, u64)> {
         if let Some(b) = self.exclusive.get(&key) {
             if access == AccessMode::ReadWrite && b.access() == AccessMode::ReadOnly {
-                bail!(
-                    "device {} ({key}) was already opened exclusively read-only; cannot upgrade cached handle to read-write",
-                    path.display()
-                );
+                return Err(AssembleError::InvalidMemberBacking {
+                    detail: format!(
+                        "device {} ({key}) was already opened exclusively read-only; cannot upgrade cached handle to read-write",
+                        path.display()
+                    ),
+                }
+                .into());
             }
             return Ok((b.clone_file_dev()?, b.len_bytes()));
         }
         if let Some(f) = self.inspect.get(&key) {
             if exclusive {
-                bail!(
-                    "device {} was already opened non-exclusively; cannot upgrade to exclusive handle",
-                    path.display()
-                );
+                return Err(AssembleError::InvalidMemberBacking {
+                    detail: format!(
+                        "device {} was already opened non-exclusively; cannot upgrade to exclusive handle",
+                        path.display()
+                    ),
+                }
+                .into());
             }
             return Ok((f.clone(), f.len_bytes()));
         }
         if exclusive {
-            let b = open_exclusive_backing_any(path, access)?;
-            anyhow::ensure!(
-                b.key() == key,
-                "device identity changed while claiming {} (expected {key}, opened {}); retry assembly",
-                path.display(),
-                b.key()
-            );
+            let b = match open_exclusive_backing_any(path, access) {
+                Ok(b) => b,
+                Err(e) => match e.downcast::<BackingOpenError>() {
+                    Ok(boe) if boe.is_lock_contention() => {
+                        return Err(AssembleError::LockContention(boe).into());
+                    }
+                    Ok(boe) => return Err(boe.into()),
+                    Err(other) => return Err(other),
+                },
+            };
+            if b.key() != key {
+                return Err(AssembleError::DeviceDrift {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "device identity changed while claiming {} (expected {key}, opened {}); retry assembly",
+                        path.display(),
+                        b.key()
+                    ),
+                }
+                .into());
+            }
             let len = b.len_bytes();
             let fdev = b.clone_file_dev()?;
             self.exclusive.insert(key, b);
             Ok((fdev, len))
         } else {
             let b = open_inspect_backing(path)?;
-            anyhow::ensure!(
-                b.key() == key,
-                "device identity changed while inspecting {} (expected {key}, opened {}); retry assembly",
-                path.display(),
-                b.key()
-            );
+            if b.key() != key {
+                return Err(AssembleError::DeviceDrift {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "device identity changed while inspecting {} (expected {key}, opened {}); retry assembly",
+                        path.display(),
+                        b.key()
+                    ),
+                }
+                .into());
+            }
             let fdev = b.into_file_dev()?;
             let len = fdev.len_bytes();
             self.inspect.insert(key, fdev.clone());
@@ -366,71 +463,109 @@ impl BackingStore {
         if whole_container {
             if is_part {
                 let id = lookup_kernel_partition_for_dev(dev_num).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "claimed kernel partition {} ({expected_part_uuid}) lost verified parent GPT entry; retry assembly",
-                        path.display()
-                    )
+                    AssembleError::DeviceDrift {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "claimed kernel partition {} ({expected_part_uuid}) lost verified parent GPT entry; retry assembly",
+                            path.display()
+                        ),
+                    }
                 })?;
-                anyhow::ensure!(
-                    id.part_uuid == expected_part_uuid,
-                    "claimed kernel partition {} PARTUUID changed after probe (expected {expected_part_uuid}, got {}); retry assembly",
-                    path.display(),
-                    id.part_uuid
-                );
-                if let Some(ty) = expected_type_guid {
-                    anyhow::ensure!(
-                        guid_eq(&id.gpt_type_guid, ty),
-                        "claimed kernel partition {} GPT type changed after probe (expected {ty}, got {}); retry assembly",
-                        path.display(),
-                        id.gpt_type_guid
-                    );
+                if id.part_uuid != expected_part_uuid {
+                    return Err(AssembleError::DeviceDrift {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "claimed kernel partition {} PARTUUID changed after probe (expected {expected_part_uuid}, got {}); retry assembly",
+                            path.display(),
+                            id.part_uuid
+                        ),
+                    }
+                    .into());
                 }
-                anyhow::ensure!(
-                    expected_off == 0 && dev_len == expected_len,
-                    "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
-                    path.display()
-                );
-            } else {
-                anyhow::ensure!(
-                    expected_off
-                        .checked_add(expected_len)
-                        .is_some_and(|end| end <= dev_len),
-                    "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
-                    path.display(),
-                    expected_off.saturating_add(expected_len)
-                );
+                if let Some(ty) = expected_type_guid
+                    && !guid_eq(&id.gpt_type_guid, ty)
+                {
+                    return Err(AssembleError::DeviceDrift {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "claimed kernel partition {} GPT type changed after probe (expected {ty}, got {}); retry assembly",
+                            path.display(),
+                            id.gpt_type_guid
+                        ),
+                    }
+                    .into());
+                }
+                if expected_off != 0 || dev_len != expected_len {
+                    return Err(AssembleError::DeviceDrift {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
+                            path.display()
+                        ),
+                    }
+                    .into());
+                }
+            } else if !expected_off
+                .checked_add(expected_len)
+                .is_some_and(|end| end <= dev_len)
+            {
+                return Err(AssembleError::DeviceDrift {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
+                        path.display(),
+                        expected_off.saturating_add(expected_len)
+                    ),
+                }
+                .into());
             }
             return Ok(());
         }
 
-        let gpt = self.verified_gpt(key).ok_or_else(|| {
-            anyhow::anyhow!(
-                "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
-                path.display()
-            )
-        })?;
-        let part = gpt.find_by_part_uuid(expected_part_uuid).ok_or_else(|| {
-            anyhow::anyhow!(
-                "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
-                path.display()
-            )
-        })?;
+        let gpt = self
+            .verified_gpt(key)
+            .ok_or_else(|| AssembleError::DeviceDrift {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
+                    path.display()
+                ),
+            })?;
+        let part = gpt
+            .find_by_part_uuid(expected_part_uuid)
+            .ok_or_else(|| AssembleError::DeviceDrift {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
+                    path.display()
+                ),
+            })?;
         let actual_off = part.start_bytes(gpt.logical_bs);
         let actual_len = part.len_bytes(gpt.logical_bs);
-        anyhow::ensure!(
-            actual_off == expected_off && actual_len == expected_len,
-            "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
-             (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
-            path.display()
-        );
+        if actual_off != expected_off || actual_len != expected_len {
+            return Err(AssembleError::DeviceDrift {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
+                     (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
+                    path.display()
+                ),
+            }
+            .into());
+        }
         if let Some(ty) = expected_type_guid {
             let actual_ty = part.type_guid_str();
-            anyhow::ensure!(
-                guid_eq(&actual_ty, ty),
-                "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
-                 (expected {ty}, got {actual_ty}); retry assembly",
-                path.display()
-            );
+            if !guid_eq(&actual_ty, ty) {
+                return Err(AssembleError::DeviceDrift {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
+                         (expected {ty}, got {actual_ty}); retry assembly",
+                        path.display()
+                    ),
+                }
+                .into());
+            }
         }
         Ok(())
     }
@@ -543,13 +678,17 @@ fn try_open_partition_leaf_for_member(
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
     store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
     let usable = m.usable_bytes;
-    anyhow::ensure!(
-        usable <= dev_len,
-        "member '{}' ({}) partition leaf {} too small: need {usable} B, partition has {dev_len} B",
-        m.label(),
-        m.part_uuid,
-        canon.display()
-    );
+    if usable > dev_len {
+        return Err(AssembleError::InvalidMemberBacking {
+            detail: format!(
+                "member '{}' ({}) partition leaf {} too small: need {usable} B, partition has {dev_len} B",
+                m.label(),
+                m.part_uuid,
+                canon.display()
+            ),
+        }
+        .into());
+    }
     let (intent_part, intent_path) =
         if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
             let anchor = ParityDiskAnchor {
@@ -658,11 +797,12 @@ fn check_phase_drift(
     p2_meta: &ArrayMeta,
 ) -> Result<()> {
     if p2_seqno != p1_seqno || p2_meta != p1_meta {
-        bail!(
-            "concurrent config drift detected during two-phase assembly for pool '{}' \
-             (phase 1 seqno={p1_seqno}, phase 2 seqno={p2_seqno}); retry assembly",
-            p2_meta.array_name
-        );
+        return Err(AssembleError::ConfigDrift {
+            pool: p2_meta.array_name.to_string(),
+            phase1_seqno: p1_seqno,
+            phase2_seqno: p2_seqno,
+        }
+        .into());
     }
     Ok(())
 }
@@ -762,7 +902,7 @@ fn phase1_lockless_consensus(
                     log::warn!("degraded probe: skipping {msg}");
                     continue;
                 }
-                anyhow::bail!("{msg}");
+                return Err(AssembleError::InvalidMemberBacking { detail: msg }.into());
             }
         };
         if !allowed_meta_uuids.contains(&meta_uuid) {
@@ -817,16 +957,22 @@ fn phase1_lockless_consensus(
         }
     }
 
-    anyhow::ensure!(
-        !ro_inputs.is_empty(),
-        "no readable config replicas found for pool {array_guid}"
-    );
+    if ro_inputs.is_empty() {
+        return Err(AssembleError::NoConfigReplicas {
+            detail: format!("no readable config replicas found for pool {array_guid}"),
+        }
+        .into());
+    }
     let expected_pool_guid = PoolGuid::try_from(array_guid)?;
     let ro_mirror = smol::block_on(ConfigMirror::read_agree(
         ro_inputs,
         Some(&expected_pool_guid),
     ))
-    .map_err(|e| anyhow::anyhow!("assemble config for {array_guid}: {e}"))?;
+    .map_err(|source| AssembleError::CorruptConfig {
+        pool_guid: array_guid,
+        op: "assemble config",
+        source,
+    })?;
     Ok((ro_mirror.current(), ro_mirror.seqno()))
 }
 
@@ -862,12 +1008,17 @@ fn open_pool_locked(
             .map(|d| d.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        bail!(
-            "pool '{}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
-             run `ferraid pool import {}` to import it before starting",
-            selected.best_meta.array_name,
-            selected.best_meta.array_name
+        let pool_name = selected.best_meta.array_name.to_string();
+        let detail = format!(
+            "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
+             run `ferraid pool import {pool_name}` to import it before starting"
         );
+        return Err(AssembleError::ForeignPool {
+            pool_name,
+            pool_guid: array_guid,
+            detail,
+        }
+        .into());
     }
 
     // ---- Phase 1: strictly lockless RO read_agree (zero locks, zero host file creation) ----
@@ -1083,26 +1234,32 @@ fn open_pool_locked(
         }
     }
 
-    anyhow::ensure!(
-        !mirror_inputs.is_empty(),
-        "no readable active config replicas found for pool {array_guid}"
-    );
+    if mirror_inputs.is_empty() {
+        return Err(AssembleError::NoConfigReplicas {
+            detail: format!("no readable active config replicas found for pool {array_guid}"),
+        }
+        .into());
+    }
 
     let expected_pool_guid = PoolGuid::try_from(array_guid)?;
     let mirror = smol::block_on(ConfigMirror::read_agree_tagged(
         mirror_inputs,
         Some(&expected_pool_guid),
     ))
-    .map_err(|e| anyhow::anyhow!("assemble config for {array_guid}: {e}"))?;
+    .map_err(|source| AssembleError::CorruptConfig {
+        pool_guid: array_guid,
+        op: "assemble config",
+        source,
+    })?;
     let meta = mirror.current();
     check_phase_drift(p1_seqno, &p1_meta, mirror.seqno(), &meta)?;
 
     if !bind_res.is_ok() && !opts.allow_bind_errors {
-        bail!(
-            "member identity binding failed for pool '{}': {}",
-            meta.array_name,
-            format_bind_errors(&bind_res.errors)
-        );
+        return Err(AssembleError::IdentityBindFailed {
+            pool: meta.array_name.to_string(),
+            detail: format_bind_errors(&bind_res.errors),
+        }
+        .into());
     }
 
     let by_meta_uuid: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = opened_disk_reps
@@ -1217,14 +1374,18 @@ fn open_pool_locked(
                 };
 
             let usable = m.usable_bytes;
-            anyhow::ensure!(
-                usable <= slice.slice_len,
-                "member '{}' ({}) backing {} too small: need {usable} B, slice has {} B",
-                m.label(),
-                m.part_uuid,
-                slice.path.display(),
-                slice.slice_len
-            );
+            if usable > slice.slice_len {
+                return Err(AssembleError::InvalidMemberBacking {
+                    detail: format!(
+                        "member '{}' ({}) backing {} too small: need {usable} B, slice has {} B",
+                        m.label(),
+                        m.part_uuid,
+                        slice.path.display(),
+                        slice.slice_len
+                    ),
+                }
+                .into());
+            }
             let meta_coord = meta_coord.or_else(|| {
                 any_rep.and_then(|r| {
                     (r.key == disk.key).then_some(SliceCoord {
@@ -1340,11 +1501,15 @@ fn open_pool_locked(
             MirrorReplicaTag::Host(host_path.expect("host replica carries path")),
         )),
     });
-    anyhow::ensure!(
-        mirror.total_replicas() > 0,
-        "no active config replicas remain for pool '{}'",
-        meta.array_name
-    );
+    if mirror.total_replicas() == 0 {
+        return Err(AssembleError::NoConfigReplicas {
+            detail: format!(
+                "no active config replicas remain for pool '{}'",
+                meta.array_name
+            ),
+        }
+        .into());
+    }
 
     let seqno = mirror.seqno();
     let intent_log_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
@@ -1431,8 +1596,12 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         )
     } else {
         let mut m = opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag));
-        let rep = smol::block_on(m.roll_forward())
-            .map_err(|e| anyhow::anyhow!("roll forward config: {e}"))?;
+        let rep =
+            smol::block_on(m.roll_forward()).map_err(|source| AssembleError::CorruptConfig {
+                pool_guid: opened.meta.array_guid.as_guid(),
+                op: "roll forward config",
+                source,
+            })?;
         (m, rep)
     };
 
@@ -1555,16 +1724,24 @@ pub fn assemble_for_daemon(
                 );
                 data.push(absent_member(m, m.usable_bytes, m.state == MemberState::Ok));
             }
-            (MemberState::Failed, _) => bail!(
-                "data member {} ({}) is marked failed; re-run with --allow-degraded",
-                m.label(),
-                m.part_uuid
-            ),
-            (MemberState::Ok, None) => bail!(
-                "data member {} ({}) is missing; re-run with --allow-degraded",
-                m.label(),
-                m.part_uuid
-            ),
+            (MemberState::Failed, _) => {
+                return Err(AssembleError::DegradedRequiresFlag {
+                    role: "data",
+                    label: m.label(),
+                    part_uuid: m.part_uuid,
+                    reason: "marked failed",
+                }
+                .into());
+            }
+            (MemberState::Ok, None) => {
+                return Err(AssembleError::DegradedRequiresFlag {
+                    role: "data",
+                    label: m.label(),
+                    part_uuid: m.part_uuid,
+                    reason: "missing",
+                }
+                .into());
+            }
         }
     }
 
@@ -1605,11 +1782,15 @@ pub fn assemble_for_daemon(
                 );
                 parity.push(absent_member(m, parity_cover.max(m.usable_bytes), true));
             }
-            (MemberState::Ok, None) => bail!(
-                "parity member {} ({}) is missing; re-run with --allow-degraded",
-                m.label(),
-                m.part_uuid
-            ),
+            (MemberState::Ok, None) => {
+                return Err(AssembleError::DegradedRequiresFlag {
+                    role: "parity",
+                    label: m.label(),
+                    part_uuid: m.part_uuid,
+                    reason: "missing",
+                }
+                .into());
+            }
         }
     }
 
@@ -1999,7 +2180,20 @@ mod tests {
         let mut foreign_opts = OpenPoolOptions::for_pool("vault");
         foreign_opts.host_config_dirs = vec![host_empty];
         foreign_opts.allow_foreign = false;
-        assert!(open_offline_pool(&[d0.clone(), p0.clone()], &foreign_opts).is_err());
+        let foreign_err = open_offline_pool(&[d0.clone(), p0.clone()], &foreign_opts)
+            .err()
+            .expect("foreign pool must be rejected");
+        assert!(matches!(
+            foreign_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ForeignPool { pool_guid: g, .. }) if *g == pool_guid
+        ));
+        assert_eq!(
+            foreign_err
+                .downcast_ref::<AssembleError>()
+                .unwrap()
+                .conflict_reason(),
+            Some(ConflictReason::ForeignPoolNotImported { pool_guid })
+        );
 
         // Offline open with allow_degraded works and separates payload/meta cleanly.
         let mut opts = OpenPoolOptions::for_pool("vault");
@@ -2159,7 +2353,7 @@ mod tests {
 
         // ...and even when stale_d0 is unlocked, open_offline_pool MUST NOT lock it!
         drop(held_stale_lock);
-        let off2 = open_offline_pool(&[d0, p0, stale_d0.clone()], &opts).unwrap();
+        let off2 = open_offline_pool(&[d0.clone(), p0.clone(), stale_d0.clone()], &opts).unwrap();
         assert!(
             open_exclusive_backing::<ReadWrite>(&stale_d0).is_ok(),
             "stale/ejected spare must remain unlocked after open_offline_pool"
@@ -2170,10 +2364,29 @@ mod tests {
         let drift_err =
             check_phase_drift(active_seqno, &active_meta, active_seqno + 1, &active_meta)
                 .unwrap_err();
+        assert!(matches!(
+            drift_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ConfigDrift { .. })
+        ));
         assert!(
             format!("{drift_err:#}").contains("concurrent config drift"),
             "unexpected drift error: {drift_err:#}"
         );
+
+        // Active member flock contention surfaces typed AssembleError::LockContention
+        // with BackingOpenError::FlockContention preserved as source.
+        let _active_lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
+        let busy_err = open_offline_pool(&[d0, p0], &opts)
+            .err()
+            .expect("locked active member must fail with LockContention");
+        assert!(matches!(
+            busy_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::LockContention(
+                BackingOpenError::FlockContention { .. }
+            ))
+        ));
+        assert!(is_lock_contention(&busy_err));
+        assert!(!is_kernel_ebusy(&busy_err));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ferraid_core::config_store::DecodedConfigPage;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
@@ -22,9 +22,7 @@ use crate::render::config_placement_str;
 use ferraid_control::admin::{pool_admin, pool_create};
 use ferraid_control::control::pool_service::{CliExitError, EXIT_OK};
 use ferraid_datapath::disk::host_config::lookup_host_pool;
-use ferraid_datapath::disk::planner::{
-    PlanVerifyError, derive_offline_plan, verify_stateless_plan,
-};
+use ferraid_datapath::disk::planner::{PlanError, derive_offline_plan, verify_stateless_plan};
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_datapath::disk::select::locate_pool_devices;
 
@@ -50,16 +48,14 @@ fn plan_confirm_offline(
     };
 
     let (guid, seqno, pcover) = probe_hint();
-    let preview = derive_offline_plan(action, extra_paths, seqno, guid, pcover)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let preview = derive_offline_plan(action, extra_paths, seqno, guid, pcover)?;
 
     if !confirm_action_plan(&preview.plan, confirm, args)? {
         return Ok(false);
     }
 
     let (live_guid, live_seqno, live_pcover) = probe_hint();
-    let live = derive_offline_plan(action, extra_paths, live_seqno, live_guid, live_pcover)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let live = derive_offline_plan(action, extra_paths, live_seqno, live_guid, live_pcover)?;
     match verify_stateless_plan(
         &live.plan,
         &preview.plan.target_fingerprint,
@@ -67,10 +63,10 @@ fn plan_confirm_offline(
         confirm,
     ) {
         Ok(()) => Ok(true),
-        Err(PlanVerifyError::Stale(reason)) => {
-            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
+        Err(PlanError::StalePlan(reason)) => {
+            Err(CliExitError::conflict(format!("conflict: {reason}"), Some(reason)).into())
         }
-        Err(PlanVerifyError::MissingConfirmation(msg)) => bail!("{msg}"),
+        Err(other) => Err(other.into()),
     }
 }
 
@@ -832,7 +828,7 @@ mod tests {
                 8,
                 &ConfirmFlags::default(),
             ),
-            Err(PlanVerifyError::Stale(ConflictReason::StalePlan { .. }))
+            Err(PlanError::StalePlan(ConflictReason::StalePlan { .. }))
         ));
 
         // Invalid names still fail fast before planning.

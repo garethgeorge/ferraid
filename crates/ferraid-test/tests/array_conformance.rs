@@ -462,7 +462,7 @@ fn array_replace_while_rebuilding_rejected() {
         .last_job(OpKind::Rebuild)
         .expect("a completed rebuild must record an outcome");
     assert!(
-        last.error.is_none(),
+        last.ok(),
         "the completed rebuild's outcome must be a success, got {last:?}"
     );
     handle.stop().expect("clean stop");
@@ -530,7 +530,7 @@ fn array_reattach_failed_member() {
             .last_job(OpKind::Rebuild)
             .expect("a completed reattach must record an outcome");
         assert!(
-            last.error.is_none(),
+            last.ok(),
             "the reattach rebuild's outcome must be a success, got {last:?}"
         );
         assert!(
@@ -708,7 +708,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindo
                     if info
                         .status
                         .last_job(OpKind::Rebuild)
-                        .is_some_and(|r| r.error.is_none())
+                        .is_some_and(|r| r.ok())
                     {
                         return Ok(RebuildWindow::AlreadyDone);
                     }
@@ -921,7 +921,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         .expect("re-run replace accepted");
     let summary = handle.wait_rebuild().expect("re-run rebuild completes");
     assert!(
-        summary.error.is_none(),
+        summary.ok(),
         "the re-run rebuild must succeed, got {summary:?}"
     );
     // All members healthy now; a scrub must complete (freshly-rebuilt parity
@@ -1212,10 +1212,7 @@ fn array_missing_failed_parity_standin() {
         let summary = handle
             .wait_rebuild()
             .expect("rebuild of absent p1 completes");
-        assert!(
-            summary.error.is_none(),
-            "rebuild must succeed, got {summary:?}"
-        );
+        assert!(summary.ok(), "rebuild must succeed, got {summary:?}");
         let snap = handle.status().expect("status after replace");
         assert!(
             snap.members.iter().all(|m| m.health == DiskHealth::Healthy),

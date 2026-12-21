@@ -17,7 +17,7 @@ use ferraid_datapath::coordinator::{
     spawn_with_options,
 };
 use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
-use ferraid_proto::status::{CompletedJob, EventKind};
+use ferraid_proto::status::{CompletedJob, EventKind, JobTerminalState};
 use ferraid_proto::telemetry::IoClass;
 use tempfile::TempDir;
 
@@ -245,7 +245,7 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
     let op = boot.handle.scrub_or_verify(true).unwrap();
     assert_eq!(op, OpKind::Verify);
     let vs = wait_job_done(&boot.handle, OpKind::Verify);
-    assert_eq!(vs.error, None);
+    assert_eq!(vs.terminal, JobTerminalState::Succeeded);
     let vrep = vs.verify_report().unwrap();
     assert!(!vrep.aborted);
     assert_eq!(vrep.mismatched_granules, 0);
@@ -255,7 +255,7 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
     let sop = boot.handle.scrub_or_verify(false).unwrap();
     assert_eq!(sop, OpKind::Scrub);
     let ss = wait_job_done(&boot.handle, OpKind::Scrub);
-    assert_eq!(ss.error, None);
+    assert_eq!(ss.terminal, JobTerminalState::Succeeded);
     assert!(!ss.scrub_report().unwrap().aborted);
 
     let (evs, latest_seq, missed) = boot.peek.events(None, None);
