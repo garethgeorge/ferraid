@@ -512,6 +512,56 @@ fn encode_partition_entry(part: &GptPartition, dst: &mut [u8]) {
 
 // ---- Reader / Validator --------------------------------------------------
 
+/// Positioned exact-read abstraction for zero-syscall in-memory GPT parsing
+/// (e.g. libFuzzer `fuzz_gpt` over `&[u8]`) alongside real [`std::fs::File`]
+/// handles (`F7`).
+pub trait ReadAt {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+}
+
+impl ReadAt for File {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        FileExt::read_exact_at(self, buf, offset)
+    }
+}
+
+impl ReadAt for [u8] {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "GPT read offset overflows usize",
+            )
+        })?;
+        let end = start.checked_add(buf.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "GPT read range overflows usize",
+            )
+        })?;
+        if end > self.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected end of GPT slice",
+            ));
+        }
+        buf.copy_from_slice(&self[start..end]);
+        Ok(())
+    }
+}
+
+impl ReadAt for &[u8] {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        <[u8] as ReadAt>::read_exact_at(*self, buf, offset)
+    }
+}
+
+impl ReadAt for Vec<u8> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        <[u8] as ReadAt>::read_exact_at(self.as_slice(), buf, offset)
+    }
+}
+
 /// Single-pass GPT header presence and parsed table probe result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GptProbe {
@@ -523,8 +573,8 @@ pub struct GptProbe {
     pub table: Option<GptTable>,
 }
 
-fn read_gpt_header_sector(
-    file: &File,
+fn read_gpt_header_sector<R: ReadAt + ?Sized>(
+    reader: &R,
     dev_len: u64,
     logical_bs: u64,
     header_lba: u64,
@@ -541,7 +591,8 @@ fn read_gpt_header_sector(
     }
 
     let mut hdr = AlignedBuf::new(logical_bs as usize);
-    file.read_exact_at(hdr.as_mut_slice(), hdr_off)
+    reader
+        .read_exact_at(hdr.as_mut_slice(), hdr_off)
         .with_context(|| format!("read GPT header at LBA {header_lba}"))?;
 
     if hdr[0..8] != GPT_SIGNATURE {
@@ -550,8 +601,8 @@ fn read_gpt_header_sector(
     Ok(Some(hdr))
 }
 
-fn parse_gpt_from_header(
-    file: &File,
+fn parse_gpt_from_header<R: ReadAt + ?Sized>(
+    reader: &R,
     dev_len: u64,
     logical_bs: u64,
     header_lba: u64,
@@ -655,7 +706,8 @@ fn parse_gpt_from_header(
         return Ok(None);
     }
     let mut entries_raw = AlignedBuf::new(entries_aligned_len as usize);
-    file.read_exact_at(entries_raw.as_mut_slice(), entries_off)
+    reader
+        .read_exact_at(entries_raw.as_mut_slice(), entries_off)
         .with_context(|| format!("read GPT partition entries at LBA {entry_lba}"))?;
     let entries_buf = &entries_raw.as_slice()[..entries_bytes as usize];
 
@@ -719,6 +771,22 @@ fn parse_gpt_from_header(
 }
 
 /// Try to read and fully validate one GPT header + partition entry array at
+/// `header_lba` from any [`ReadAt`] source. Returns `Ok(None)` if no valid GPT
+/// is present at `header_lba`. Genuine reader IO errors are returned as `Err`.
+pub fn read_gpt_at_from<R: ReadAt + ?Sized>(
+    reader: &R,
+    dev_len: u64,
+    logical_bs: u64,
+    header_lba: u64,
+) -> Result<Option<GptTable>> {
+    validate_logical_bs(logical_bs)?;
+    let Some(hdr) = read_gpt_header_sector(reader, dev_len, logical_bs, header_lba)? else {
+        return Ok(None);
+    };
+    parse_gpt_from_header(reader, dev_len, logical_bs, header_lba, &hdr)
+}
+
+/// Try to read and fully validate one GPT header + partition entry array at
 /// `header_lba`. Returns `Ok(None)` if no valid GPT is present at `header_lba`
 /// (wrong magic, bad header CRC32, bad array CRC32, or malformed bounds).
 /// Genuine OS IO errors are returned as `Err`.
@@ -729,15 +797,11 @@ pub fn read_gpt_at(
     logical_bs: u64,
     header_lba: u64,
 ) -> Result<Option<GptTable>> {
-    validate_logical_bs(logical_bs)?;
-    let Some(hdr) = read_gpt_header_sector(file, dev_len, logical_bs, header_lba)? else {
-        return Ok(None);
-    };
-    parse_gpt_from_header(file, dev_len, logical_bs, header_lba, &hdr)
+    read_gpt_at_from(file, dev_len, logical_bs, header_lba)
 }
 
-fn read_or_probe_gpt(
-    file: &File,
+fn read_or_probe_gpt<R: ReadAt + ?Sized>(
+    reader: &R,
     dev_len: u64,
     logical_bs: u64,
     probe_backup_sig: bool,
@@ -751,12 +815,12 @@ fn read_or_probe_gpt(
         });
     }
 
-    let primary_hdr = read_gpt_header_sector(file, dev_len, logical_bs, 1)?;
+    let primary_hdr = read_gpt_header_sector(reader, dev_len, logical_bs, 1)?;
     let primary_sig = primary_hdr.is_some();
     let mut table = if total_lbas >= 6
         && let Some(ref hdr) = primary_hdr
     {
-        parse_gpt_from_header(file, dev_len, logical_bs, 1, hdr)?
+        parse_gpt_from_header(reader, dev_len, logical_bs, 1, hdr)?
     } else {
         None
     };
@@ -764,7 +828,7 @@ fn read_or_probe_gpt(
     let backup_lba = total_lbas - 1;
     let need_backup = backup_lba != 1 && (probe_backup_sig || (table.is_none() && total_lbas >= 6));
     let backup_hdr = if need_backup {
-        read_gpt_header_sector(file, dev_len, logical_bs, backup_lba)?
+        read_gpt_header_sector(reader, dev_len, logical_bs, backup_lba)?
     } else {
         None
     };
@@ -773,7 +837,7 @@ fn read_or_probe_gpt(
         && total_lbas >= 6
         && let Some(ref hdr) = backup_hdr
     {
-        table = parse_gpt_from_header(file, dev_len, logical_bs, backup_lba, hdr)?;
+        table = parse_gpt_from_header(reader, dev_len, logical_bs, backup_lba, hdr)?;
         if table.is_some() {
             log::warn!(
                 "primary GPT at LBA 1 missing or invalid; using valid backup GPT at LBA {backup_lba}"
@@ -788,6 +852,25 @@ fn read_or_probe_gpt(
     })
 }
 
+/// Read and validate the UEFI GPT from any [`ReadAt`] source (`File`, `&[u8]`,
+/// `[u8]`, `Vec<u8>`), validating signature (`"EFI PART"`), header CRC32, and
+/// partition-entry array CRC32.
+///
+/// Checks the Primary GPT at LBA 1 first; if missing or corrupt, cleanly falls
+/// back to the Backup GPT at `total_lbas - 1`. Returns `Ok(None)` if neither
+/// holds a valid GPT.
+pub fn read_gpt_from<R: ReadAt + ?Sized>(
+    reader: &R,
+    dev_len: u64,
+    logical_bs: u64,
+) -> Result<Option<GptTable>> {
+    validate_logical_bs(logical_bs)?;
+    if dev_len / logical_bs < 6 {
+        return Ok(None);
+    }
+    Ok(read_or_probe_gpt(reader, dev_len, logical_bs, false)?.table)
+}
+
 /// Read and validate the UEFI GPT from `file`, validating signature
 /// (`"EFI PART"`), header CRC32, and partition-entry array CRC32.
 ///
@@ -795,17 +878,17 @@ fn read_or_probe_gpt(
 /// back to the Backup GPT at `total_lbas - 1`. Returns `Ok(None)` if neither
 /// holds a valid GPT.
 pub fn read_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<Option<GptTable>> {
-    validate_logical_bs(logical_bs)?;
-    if dev_len / logical_bs < 6 {
-        return Ok(None);
-    }
-    Ok(read_or_probe_gpt(file, dev_len, logical_bs, false)?.table)
+    read_gpt_from(file, dev_len, logical_bs)
 }
 
-/// Single-pass GPT probe: checks Primary (LBA 1) and Backup (last LBA)
-/// `"EFI PART"` signatures and validates Primary (falling back to Backup)
-/// without re-reading either header sector.
-pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe> {
+/// Single-pass GPT probe over any [`ReadAt`] source: checks Primary (LBA 1) and
+/// Backup (last LBA) `"EFI PART"` signatures and validates Primary (falling back
+/// to Backup) without re-reading either header sector.
+pub fn probe_gpt_from<R: ReadAt + ?Sized>(
+    reader: &R,
+    dev_len: u64,
+    logical_bs: u64,
+) -> Result<GptProbe> {
     if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
         return Ok(GptProbe {
             primary_sig: false,
@@ -813,20 +896,36 @@ pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe>
             table: None,
         });
     }
-    read_or_probe_gpt(file, dev_len, logical_bs, true)
+    read_or_probe_gpt(reader, dev_len, logical_bs, true)
+}
+
+/// Single-pass GPT probe: checks Primary (LBA 1) and Backup (last LBA)
+/// `"EFI PART"` signatures and validates Primary (falling back to Backup)
+/// without re-reading either header sector.
+pub fn probe_gpt(file: &File, dev_len: u64, logical_bs: u64) -> Result<GptProbe> {
+    probe_gpt_from(file, dev_len, logical_bs)
 }
 
 // ---- Writer --------------------------------------------------------------
 
-/// Write a complete UEFI-compliant Protective MBR (LBA 0), Primary GPT
-/// (LBA 1..), and Backup GPT (last LBAs), then flush durably (`sync_data`).
-pub fn write_gpt_layout(
-    file: &File,
+struct EncodedGptLayout {
+    pmbr: AlignedBuf,
+    primary_hdr: AlignedBuf,
+    backup_hdr: AlignedBuf,
+    entries_buf: AlignedBuf,
+    backup_entries_off: u64,
+    backup_hdr_off: u64,
+    primary_entries_off: u64,
+    primary_hdr_off: u64,
+    table: GptTable,
+}
+
+fn encode_gpt_layout_parts(
     dev_len: u64,
     logical_bs: u64,
     disk_guid: [u8; 16],
     partitions: &[GptPartition],
-) -> Result<GptTable> {
+) -> Result<EncodedGptLayout> {
     let (total_lbas, array_lbas, first_usable_lba, last_usable_lba) =
         standard_gpt_bounds(dev_len, logical_bs)?;
 
@@ -930,19 +1029,6 @@ pub fn write_gpt_layout(
         entries_crc,
     ));
 
-    // Write Backup GPT, then Primary GPT, then Protective MBR, then sync_data.
-    file.write_all_at(entries_buf.as_slice(), backup_entries_lba * logical_bs)
-        .context("write backup GPT partition entry array")?;
-    file.write_all_at(backup_hdr.as_slice(), backup_hdr_lba * logical_bs)
-        .context("write backup GPT header")?;
-    file.write_all_at(entries_buf.as_slice(), 2 * logical_bs)
-        .context("write primary GPT partition entry array")?;
-    file.write_all_at(primary_hdr.as_slice(), logical_bs)
-        .context("write primary GPT header")?;
-    file.write_all_at(pmbr.as_slice(), 0)
-        .context("write protective MBR")?;
-    file.sync_data().context("sync GPT layout to disk")?;
-
     let mut out_parts: Vec<GptPartition> = partitions
         .iter()
         .cloned()
@@ -953,13 +1039,80 @@ pub fn write_gpt_layout(
         .collect();
     out_parts.sort_by_key(|p| p.part_num);
 
-    Ok(GptTable {
-        logical_bs,
-        disk_guid,
-        first_usable_lba,
-        last_usable_lba,
-        partitions: out_parts,
+    Ok(EncodedGptLayout {
+        pmbr,
+        primary_hdr,
+        backup_hdr,
+        entries_buf,
+        backup_entries_off: backup_entries_lba * logical_bs,
+        backup_hdr_off: backup_hdr_lba * logical_bs,
+        primary_entries_off: 2 * logical_bs,
+        primary_hdr_off: logical_bs,
+        table: GptTable {
+            logical_bs,
+            disk_guid,
+            first_usable_lba,
+            last_usable_lba,
+            partitions: out_parts,
+        },
     })
+}
+
+/// Write a complete UEFI-compliant Protective MBR (LBA 0), Primary GPT
+/// (LBA 1..), and Backup GPT (last LBAs) into an in-memory disk image buffer
+/// (zero syscalls — used by in-memory tests, `fuzz_gpt`, and seed emission).
+pub fn write_gpt_to_slice(
+    buf: &mut [u8],
+    logical_bs: u64,
+    disk_guid: [u8; 16],
+    partitions: &[GptPartition],
+) -> Result<GptTable> {
+    let encoded = encode_gpt_layout_parts(buf.len() as u64, logical_bs, disk_guid, partitions)?;
+    let write_at = |dst: &mut [u8], src: &[u8], off: u64| {
+        let start = off as usize;
+        dst[start..start + src.len()].copy_from_slice(src);
+    };
+    write_at(
+        buf,
+        encoded.entries_buf.as_slice(),
+        encoded.backup_entries_off,
+    );
+    write_at(buf, encoded.backup_hdr.as_slice(), encoded.backup_hdr_off);
+    write_at(
+        buf,
+        encoded.entries_buf.as_slice(),
+        encoded.primary_entries_off,
+    );
+    write_at(buf, encoded.primary_hdr.as_slice(), encoded.primary_hdr_off);
+    write_at(buf, encoded.pmbr.as_slice(), 0);
+    Ok(encoded.table)
+}
+
+/// Write a complete UEFI-compliant Protective MBR (LBA 0), Primary GPT
+/// (LBA 1..), and Backup GPT (last LBAs), then flush durably (`sync_data`).
+pub fn write_gpt_layout(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    disk_guid: [u8; 16],
+    partitions: &[GptPartition],
+) -> Result<GptTable> {
+    let encoded = encode_gpt_layout_parts(dev_len, logical_bs, disk_guid, partitions)?;
+
+    // Write Backup GPT, then Primary GPT, then Protective MBR, then sync_data.
+    file.write_all_at(encoded.entries_buf.as_slice(), encoded.backup_entries_off)
+        .context("write backup GPT partition entry array")?;
+    file.write_all_at(encoded.backup_hdr.as_slice(), encoded.backup_hdr_off)
+        .context("write backup GPT header")?;
+    file.write_all_at(encoded.entries_buf.as_slice(), encoded.primary_entries_off)
+        .context("write primary GPT partition entry array")?;
+    file.write_all_at(encoded.primary_hdr.as_slice(), encoded.primary_hdr_off)
+        .context("write primary GPT header")?;
+    file.write_all_at(encoded.pmbr.as_slice(), 0)
+        .context("write protective MBR")?;
+    file.sync_data().context("sync GPT layout to disk")?;
+
+    Ok(encoded.table)
 }
 
 // ---- Member GPT Layout Planners ------------------------------------------
@@ -1392,7 +1545,7 @@ mod tests {
 
             // Verify Protective MBR at LBA 0.
             let mut mbr = vec![0u8; lbs as usize];
-            tmp.as_file().read_exact_at(&mut mbr, 0).unwrap();
+            ReadAt::read_exact_at(tmp.as_file(), &mut mbr, 0).unwrap();
             assert_eq!(&mbr[510..512], &[0x55, 0xAA]);
             assert_eq!(mbr[450], 0xEE);
             assert_eq!(u32::from_le_bytes(mbr[454..458].try_into().unwrap()), 1);
@@ -1445,7 +1598,7 @@ mod tests {
 
         // Corrupt one byte in Primary GPT header (breaks header CRC32).
         let mut byte = [0u8; 1];
-        tmp.as_file().read_exact_at(&mut byte, lbs + 40).unwrap();
+        ReadAt::read_exact_at(tmp.as_file(), &mut byte, lbs + 40).unwrap();
         byte[0] ^= 0x01;
         tmp.as_file().write_all_at(&byte, lbs + 40).unwrap();
 
@@ -1641,12 +1794,13 @@ mod tests {
             // Partition 1 payload bytes must be 100% untouched.
             let mut got_head = vec![0u8; head_pattern.len()];
             let mut got_tail = vec![0u8; tail_pattern.len()];
-            tmp.as_file()
-                .read_exact_at(&mut got_head, p1_start)
-                .unwrap();
-            tmp.as_file()
-                .read_exact_at(&mut got_tail, p1_end - tail_pattern.len() as u64)
-                .unwrap();
+            ReadAt::read_exact_at(tmp.as_file(), &mut got_head, p1_start).unwrap();
+            ReadAt::read_exact_at(
+                tmp.as_file(),
+                &mut got_tail,
+                p1_end - tail_pattern.len() as u64,
+            )
+            .unwrap();
             assert_eq!(got_head, head_pattern);
             assert_eq!(got_tail, tail_pattern);
 
@@ -1841,7 +1995,7 @@ mod tests {
         mutate: impl FnOnce(&mut [u8]),
     ) {
         let mut hdr = vec![0u8; lbs as usize];
-        file.read_exact_at(&mut hdr, header_lba * lbs).unwrap();
+        ReadAt::read_exact_at(file, &mut hdr, header_lba * lbs).unwrap();
         mutate(&mut hdr);
         hdr[16..20].fill(0);
         let crc = crc32_ieee(&hdr[..GPT_HEADER_SIZE as usize]);
@@ -2272,6 +2426,98 @@ mod tests {
                     .is_none(),
                 "all-zero part_uuid must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn read_gpt_from_in_memory_slice_roundtrip_and_backup_fallback() {
+        for lbs in [512u64, 4096u64] {
+            let dev_len: u64 = 4 << 20; // 4 MiB in-memory disk image (zero syscalls)
+            let (first_usable, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
+            let disk_guid = [0x11u8; 16];
+            let part_data_uuid = [0x22u8; 16];
+            let part_meta_uuid = [0x33u8; 16];
+            let part_intent_uuid = [0x44u8; 16];
+
+            let p1_start = (GPT_ALIGN_1MIB / lbs).max(first_usable);
+            let p1_end = p1_start + (GPT_ALIGN_1MIB / lbs) - 1;
+            let p2_start = p1_end + 1;
+            let p2_end = p2_start + (64 * 1024 / lbs) - 1;
+            let p3_start = p2_end + 1;
+            let p3_end = (p3_start + (64 * 1024 / lbs) - 1).min(last_usable);
+
+            let parts = vec![
+                GptPartition {
+                    part_num: 1,
+                    type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+                    part_uuid: part_data_uuid,
+                    first_lba: p1_start,
+                    last_lba: p1_end,
+                    attributes: 0,
+                    name: "ferraid-parity-0".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: part_meta_uuid,
+                    first_lba: p2_start,
+                    last_lba: p2_end,
+                    attributes: 0,
+                    name: "ferraid-meta".into(),
+                },
+                GptPartition {
+                    part_num: 3,
+                    type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: part_intent_uuid,
+                    first_lba: p3_start,
+                    last_lba: p3_end,
+                    attributes: 0,
+                    name: "ferraid-intent".into(),
+                },
+            ];
+
+            let mut img = vec![0u8; dev_len as usize];
+            let written = write_gpt_to_slice(&mut img, lbs, disk_guid, &parts).unwrap();
+
+            // Works across `[u8]`, `&[u8]`, and `Vec<u8>` via `ReadAt`.
+            let slice: &[u8] = img.as_slice();
+            let parsed_slice = read_gpt_from(slice, dev_len, lbs).unwrap().unwrap();
+            let parsed_ref_slice = read_gpt_from(&slice, dev_len, lbs).unwrap().unwrap();
+            let parsed_vec = read_gpt_from(&img, dev_len, lbs).unwrap().unwrap();
+            assert_eq!(parsed_slice, written);
+            assert_eq!(parsed_ref_slice, written);
+            assert_eq!(parsed_vec, written);
+
+            let probe = probe_gpt_from(slice, dev_len, lbs).unwrap();
+            assert!(probe.primary_sig);
+            assert!(probe.backup_sig);
+            assert_eq!(probe.table.as_ref(), Some(&written));
+
+            // Corrupt primary header at LBA 1 -> cleanly falls back to backup GPT.
+            img[lbs as usize] ^= 0xFF;
+            let primary_only = read_gpt_at_from(img.as_slice(), dev_len, lbs, 1).unwrap();
+            assert!(primary_only.is_none());
+            let recovered = read_gpt_from(img.as_slice(), dev_len, lbs)
+                .unwrap()
+                .expect("backup GPT fallback from slice");
+            assert_eq!(recovered, written);
+            let probe_deg = probe_gpt_from(img.as_slice(), dev_len, lbs).unwrap();
+            assert!(!probe_deg.primary_sig);
+            assert!(probe_deg.backup_sig);
+            assert_eq!(probe_deg.table.as_ref(), Some(&written));
+
+            // Blank/tiny slice returns Ok(None) cleanly.
+            let tiny = vec![0u8; (lbs * 4) as usize];
+            assert!(
+                read_gpt_from(tiny.as_slice(), tiny.len() as u64, lbs)
+                    .unwrap()
+                    .is_none()
+            );
+            // Out-of-bounds read on `ReadAt` reports UnexpectedEof cleanly.
+            let mut tmp = [0u8; 16];
+            let err =
+                ReadAt::read_exact_at(tiny.as_slice(), &mut tmp, tiny.len() as u64).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
 }

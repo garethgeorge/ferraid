@@ -30,6 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 thiserror = "1"
+arbitrary = "1"
 clap = { version = "4", features = ["derive"] }
 libublk = "0.4"
 libc = "0.2"
