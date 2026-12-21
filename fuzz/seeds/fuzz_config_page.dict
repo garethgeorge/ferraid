@@ -1,0 +1,7 @@
+# libFuzzer dictionary for ConfigPage
+"FERRAID2"
+"array_guid"
+"array_name"
+"members"
+"lineage"
+"config_placement"

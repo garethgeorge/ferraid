@@ -97,9 +97,18 @@ fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-
 libfuzz target="fuzz_parity" *args:
     cargo fuzz run {{target}} -- {{args}}
 
-libfuzz-smoke runs="200":
-    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_parity; do \
-        cargo fuzz run "$t" -- -runs={{runs}} || exit 1; \
+libfuzz-smoke parser_runs="10000" sim_runs="2000":
+    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
+        mkdir -p "fuzz/corpus/$t"; \
+        args="-runs={{parser_runs}}"; \
+        if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \
+        cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- $args || exit 1; \
+    done
+    for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core; do \
+        mkdir -p "fuzz/corpus/$t"; \
+        args="-runs={{sim_runs}}"; \
+        if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \
+        cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- $args || exit 1; \
     done
 
 # Fast CI sanity fuzzing tier (smoke profile across all suites)
@@ -110,7 +119,7 @@ fuzz-smoke:
 fuzz-all:
     just fuzz --suite all --profile standard --iters 100
     just fuzz-parity 2000
-    just libfuzz-smoke 200
+    just libfuzz-smoke
 
 # Heavy soak fuzzing tier (deep profile across all suites)
 fuzz-deep:

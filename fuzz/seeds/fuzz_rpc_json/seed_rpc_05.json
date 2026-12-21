@@ -1,0 +1,1 @@
+{"protocol_version":1,"op":"execute","action":{"kind":"disk_fail","disk":"data-0"},"expected_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expected_seqno":1,"confirm":{"adopt":false,"force":false}}

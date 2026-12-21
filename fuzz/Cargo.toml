@@ -12,7 +12,9 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = "1"
 libfuzzer-sys = "0.4"
+ferraid-datapath = { path = "../crates/ferraid-datapath" }
 ferraid-sim = { path = "../crates/ferraid-sim" }
 
 [[bin]]
@@ -67,6 +69,41 @@ bench = false
 [[bin]]
 name = "fuzz_parity"
 path = "fuzz_targets/fuzz_parity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gpt"
+path = "fuzz_targets/fuzz_gpt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mountinfo"
+path = "fuzz_targets/fuzz_mountinfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_2pc"
+path = "fuzz_targets/fuzz_config_2pc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sync_reentrant"
+path = "fuzz_targets/fuzz_sync_reentrant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_array_core"
+path = "fuzz_targets/fuzz_array_core.rs"
 test = false
 doc = false
 bench = false

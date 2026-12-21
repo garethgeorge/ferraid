@@ -15,6 +15,7 @@ pub mod fuzz;
 pub mod parity_fuzz;
 pub mod parser_fuzz;
 pub mod seed;
+pub mod sim_fuzz;
 pub mod testkit;
 
 pub use dev::{

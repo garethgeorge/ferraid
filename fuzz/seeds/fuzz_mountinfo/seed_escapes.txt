@@ -1,0 +1,1 @@
+1 1 8:16 / /bad\134path\011tab\012nl - tmpfs tmpfs rw

@@ -1,0 +1,3 @@
+36 25 8:0 / /mnt/data\040pool rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro
+42 25 259:0 / /mnt/nvme ro,nosuid,nodev - xfs /dev/nvme0n1p1 rw
+55 25 0:25 / /mnt/btrfs rw,relatime - btrfs /dev/sda rw,ssd

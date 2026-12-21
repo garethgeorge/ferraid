@@ -77,6 +77,7 @@ OPTIONS:
     --iters <N>          Iterations to run (default: {DEFAULT_ITERS}; 0 = run until Ctrl-C or failure)
     --duration <SECS>    Run continuously until SECS seconds elapse
     --profile <PROFILE>  Fuzz profile tier: smoke, standard (default), deep
+    --emit-seeds <DIR>   Write compact deterministic host fuzz seeds into DIR/<target>/ and exit
     -h, --help           Print this help message and exit"
     );
 }
@@ -142,6 +143,13 @@ fn main() {
             "--suite" => {
                 let v = args.next().expect("--suite SUITE");
                 suite = Suite::parse(&v);
+            }
+            "--emit-seeds" => {
+                let dir = args.next().expect("--emit-seeds DIR");
+                let count = ferraid_sim::parser_fuzz::emit_host_seeds(std::path::Path::new(&dir))
+                    .expect("emit host fuzz seeds");
+                println!("emitted {count} host fuzz seed files into {dir}");
+                std::process::exit(0);
             }
             "--profile" => {
                 let v = args.next().expect("--profile NAME");

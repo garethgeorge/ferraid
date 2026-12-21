@@ -10,6 +10,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use arbitrary::Unstructured;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
@@ -80,16 +81,6 @@ fn stamp_sealed_trailer(page: &mut [u8; PAGE_SIZE]) {
     page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&trailer);
 }
 
-fn le_u64_padded(data: &[u8], off: usize, default: u64) -> u64 {
-    if off >= data.len() {
-        return default;
-    }
-    let mut buf = default.to_le_bytes();
-    let take = (data.len() - off).min(8);
-    buf[..take].copy_from_slice(&data[off..off + take]);
-    u64::from_le_bytes(buf)
-}
-
 async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
     let mut buf = AlignedBuf::new(PAGE_SIZE);
     buf.as_mut_slice().copy_from_slice(page);
@@ -156,8 +147,8 @@ fn sample_meta() -> ArrayMeta {
     }
 }
 
-/// Fuzz target 1: `SealedPage::open` on raw bytes AND 4096-byte pages stamped
-/// with valid XXH3-128 trailers across all four v2 page body types.
+/// Fuzz target 1: `SealedPage::open` on raw bytes AND `Unstructured`-drawn
+/// 4096-byte pages stamped with valid XXH3-128 trailers across all four page types.
 pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     // 1. Raw arbitrary-length slice across all 4 zerocopy page schemas.
     let _ = SealedPage::open::<ConfigPage>(data);
@@ -165,11 +156,10 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     let _ = SealedPage::open::<IntentBitmapPage>(data);
     let _ = SealedPage::open::<RebuildStatePage>(data);
 
-    // 2. 4096-byte page carrying raw `data` prefix with valid XXH3-128 trailer.
-    let mut page = [0u8; PAGE_SIZE];
-    let take = data.len().min(SEALED_BODY_LEN);
-    page[..take].copy_from_slice(&data[..take]);
-    stamp_sealed_trailer(&mut page);
+    // 2. `Unstructured`-drawn 4096-byte page carrying valid XXH3-128 trailer.
+    let mut u = Unstructured::new(data);
+    let body = structured::draw_page_body(&mut u);
+    let page = structured::stamp_sealed_page(&body);
 
     if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
         let _ = cp.decode_and_verify(None);
@@ -178,8 +168,14 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     }
     let _ = SealedPage::open::<IntentHeaderPage>(&page);
     let _ = SealedPage::open::<IntentBitmapPage>(&page);
-    if let Some(rsp) = SealedPage::open::<RebuildStatePage>(&page) {
-        let _ = RebuildState::try_from_wire(rsp);
+    if let Some(rsp) = SealedPage::open::<RebuildStatePage>(&page)
+        && let Some(decoded) = RebuildState::try_from_wire(rsp)
+    {
+        let reencoded = decoded.encode_page();
+        assert_eq!(
+            RebuildState::decode_page(&reencoded).as_ref(),
+            Some(&decoded)
+        );
     }
 
     // 3. Seal/open round-trip for IntentBitmapPage derived from `data`.
@@ -189,35 +185,33 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     assert_eq!(opened, &bm);
 }
 
-/// Fuzz target 2: `ConfigPage::decode_and_verify` and `inspect_config_device`
-/// on raw bytes, stamped pages with valid magic/version/role/XXH3-128, and
-/// stamped payload_hash.
+/// Fuzz target 2: `ConfigPage::decode_and_verify`, `inspect_config_device`,
+/// positive encode/decode/hash round-trip on `Unstructured`-drawn `ArrayMeta`,
+/// and `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
 pub fn fuzz_config_page_bytes(data: &[u8]) {
     // 1. Direct decode attempt on raw bytes.
     if let Some(cp) = SealedPage::open::<ConfigPage>(data) {
         let _ = cp.decode_and_verify(None);
     }
 
-    // 2. Build a 4096-byte page with valid SealedPage trailer + magic/version/role.
-    let mut page = [0u8; PAGE_SIZE];
-    let take = data.len().min(SEALED_BODY_LEN);
-    page[..take].copy_from_slice(&data[..take]);
-    page[0..8].copy_from_slice(&FORMAT_MAGIC);
-    page[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    page[12] = PageRole::Config as u8;
-    stamp_sealed_trailer(&mut page);
+    // 2. `Unstructured`-drawn page with valid magic/version/role/XXH3-128 trailer.
+    let mut u = Unstructured::new(data);
+    let mut body = structured::draw_page_body(&mut u);
+    body[0..8].copy_from_slice(&FORMAT_MAGIC);
+    body[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    body[12] = PageRole::Config as u8;
+    let page = structured::stamp_sealed_page(&body);
 
     if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
         let _ = cp.decode_and_verify(None);
     }
 
-    // 3. Also stamp a matching `payload_hash` and `payload_len` so strict
-    //    field/padding/ArrayMeta::validate() checks are deeply exercised.
-    let mut page_hashed = page;
-    let phash = xxh3_128(&page_hashed[96..SEALED_BODY_LEN]).to_le_bytes();
-    page_hashed[64..80].copy_from_slice(&phash);
-    page_hashed[80..82].copy_from_slice(&((SEALED_BODY_LEN - 96) as u16).to_le_bytes());
-    stamp_sealed_trailer(&mut page_hashed);
+    // 3. Stamp matching payload_hash & payload_len for deep field validation.
+    let mut body_hashed = body;
+    let phash = xxh3_128(&body_hashed[96..SEALED_BODY_LEN]).to_le_bytes();
+    body_hashed[64..80].copy_from_slice(&phash);
+    body_hashed[80..82].copy_from_slice(&((SEALED_BODY_LEN - 96) as u16).to_le_bytes());
+    let page_hashed = structured::stamp_sealed_page(&body_hashed);
 
     if let Some(cp) = SealedPage::open::<ConfigPage>(&page_hashed) {
         if let Ok(decoded) = cp.decode_and_verify(None) {
@@ -232,7 +226,43 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
         }
     }
 
-    // 4. Drive `inspect_config_device` on a 2-page SimDev.
+    // 4. Positive round-trip on a valid `Unstructured`-drawn `ArrayMeta` +
+    //    `P0-2`/`F-12b` corrupt higher-epoch A/B fallback invariant.
+    let valid_meta = structured::draw_valid_array_meta(&mut u);
+    let min_seq = structured::min_valid_page_seqno(&valid_meta);
+    let seqno = min_seq.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
+    let epoch = u.int_in_range(1..=1024u64).unwrap_or(1);
+    let phase = if u.arbitrary().unwrap_or(true) {
+        CommitPhase::Committed
+    } else {
+        CommitPhase::Tentative
+    };
+    let valid_page = ConfigPage::encode_page(&valid_meta, seqno, epoch, phase, Hash128::ZERO)
+        .expect("valid_meta encodes");
+    let decoded = SealedPage::open::<ConfigPage>(&valid_page)
+        .expect("sealed config page opens")
+        .decode_and_verify(Some(&valid_meta.array_guid))
+        .expect("valid config page verifies");
+    assert_eq!(decoded.meta, valid_meta);
+    assert_eq!(decoded.seqno, seqno);
+    assert_eq!(decoded.epoch, epoch);
+    assert_eq!(decoded.phase, phase);
+
+    let corrupt_higher = structured::draw_corrupt_higher_epoch_config_page(
+        &mut u,
+        &valid_meta,
+        seqno.saturating_add(1),
+        epoch.saturating_add(1),
+    );
+    structured::assert_config_ab_corrupt_higher_epoch_fallback(
+        &valid_meta,
+        seqno,
+        epoch,
+        CommitPhase::Committed,
+        &corrupt_higher,
+    );
+
+    // 5. Drive `inspect_config_device` on a 2-page SimDev.
     let mut ex = SimExecutor::from_seed(0xC06F_1001);
     let dev = SimDev::new(CONFIG_MIN_BYTES, substream(0x41, "inspect-fuzz"));
     drive(&mut ex, {
@@ -245,18 +275,17 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
     });
 }
 
-/// Fuzz target 3: `RebuildState::decode_page`, `try_from_wire`, and
-/// `compute_resume_plan` on raw and valid-sealed bytes.
+/// Fuzz target 3: `RebuildState::decode_page`, `try_from_wire`, positive
+/// `Unstructured` round-trip, and `compute_resume_plan`.
 pub fn fuzz_rebuild_state_bytes(data: &[u8]) {
     let _ = RebuildState::decode_page(data);
 
-    let mut page = [0u8; PAGE_SIZE];
-    let take = data.len().min(SEALED_BODY_LEN);
-    page[..take].copy_from_slice(&data[..take]);
-    page[0..8].copy_from_slice(&FORMAT_MAGIC);
-    page[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    page[12] = PageRole::RebuildState as u8;
-    stamp_sealed_trailer(&mut page);
+    let mut u = Unstructured::new(data);
+    let mut body = structured::draw_page_body(&mut u);
+    body[0..8].copy_from_slice(&FORMAT_MAGIC);
+    body[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    body[12] = PageRole::RebuildState as u8;
+    let page = structured::stamp_sealed_page(&body);
 
     if let Some(decoded) = RebuildState::decode_page(&page) {
         let reencoded = decoded.encode_page();
@@ -282,10 +311,24 @@ pub fn fuzz_rebuild_state_bytes(data: &[u8]) {
             0,
         );
     }
+
+    // Positive round-trip on valid `Unstructured`-drawn `RebuildState`.
+    let valid = structured::draw_valid_rebuild_state(&mut u);
+    let enc = valid.encode_page();
+    let roundtrip = RebuildState::decode_page(&enc).expect("valid rebuild state decodes");
+    assert_eq!(roundtrip, valid);
+    let _ = compute_resume_plan(
+        &roundtrip,
+        roundtrip.member_role,
+        true,
+        roundtrip.parity_epoch,
+        None,
+        0,
+    );
 }
 
-/// Fuzz target 4: `IntentLog::open` on a small `SimDev` populated with raw AND
-/// `SealedPage`-framed `IntentHeaderPage` + `IntentBitmapPage` pages derived from `data`.
+/// Fuzz target 4: `IntentLog::open` on raw + `Unstructured`-drawn pages AND
+/// `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
 pub fn fuzz_intent_log_bytes(data: &[u8]) {
     const WIN_PAGES: usize = 6;
     const WIN_LEN: u64 = (WIN_PAGES as u64) * PAGE;
@@ -319,69 +362,63 @@ pub fn fuzz_intent_log_bytes(data: &[u8]) {
         let _ = opened.dirty_regions();
     }
 
-    // 2. Valid-SealedPage header + bitmap pages derived from `data`.
-    let mut guid = DEFAULT_UUID;
-    if data.len() >= 16 {
-        guid.copy_from_slice(&data[0..16]);
-    }
-    let mut parity_uuid = guid;
-    parity_uuid[15] ^= 0x5A;
+    // 2. `Unstructured`-driven valid header + bitmap + corrupt higher-epoch A/B fallback (`P0-2`).
+    let mut u = Unstructured::new(data);
+    let guid = structured::draw_nonzero_guid(&mut u).0;
+    let parity_uuid = structured::draw_nonzero_guid(&mut u).0;
+    let epoch = u.int_in_range(1..=1000u64).unwrap_or(2);
+    let clean = u8::from(u.arbitrary().unwrap_or(true));
+    let region_count = u.int_in_range(1..=64u64).unwrap_or(16);
+    let region_size = 4096u64 << u.int_in_range(0..=4u32).unwrap_or(0);
+    let parity_epoch = u.int_in_range(0..=100u64).unwrap_or(0);
     let hdr = IntentHeaderPage {
         magic: FORMAT_MAGIC,
         format_version: FORMAT_VERSION.into(),
         role: PageRole::IntentHeader as u8,
-        clean_shutdown: data.get(16).copied().unwrap_or(1),
+        clean_shutdown: clean,
         reserved: 0u16.into(),
         array_guid: guid,
-        epoch: le_u64_padded(data, 17, 2).into(),
-        region_count: le_u64_padded(data, 25, 64).into(),
-        region_size: le_u64_padded(data, 33, 4096).into(),
-        parity_epoch: le_u64_padded(data, 41, 0).into(),
+        epoch: epoch.into(),
+        region_count: region_count.into(),
+        region_size: region_size.into(),
+        parity_epoch: parity_epoch.into(),
         parity_part_uuid: parity_uuid,
         reserved_tail: [0u8; 4000],
     };
-    let p0 = SealedPage::seal_to_bytes(&hdr);
+    let bm_take = u.int_in_range(0..=64usize.min(u.len())).unwrap_or(0);
+    let bm_bytes = u.bytes(bm_take).unwrap_or(&[]);
+    let bm = IntentBitmapPage::new(guid, epoch.saturating_add(1), bm_bytes);
 
-    // Slot B: raw `data` prefix stamped with a valid SealedPage XXH3-128 trailer.
-    let mut p1 = [0u8; PAGE_SIZE];
-    let take = data.len().min(SEALED_BODY_LEN);
-    p1[..take].copy_from_slice(&data[..take]);
-    stamp_sealed_trailer(&mut p1);
-
-    let bm_start = 49.min(data.len());
-    let bm_end = (bm_start + 4040).min(data.len());
-    let bm = IntentBitmapPage::new(guid, 3, &data[bm_start..bm_end]);
-    let p2 = SealedPage::seal_to_bytes(&bm);
-    let p3 = [0u8; PAGE_SIZE];
-
-    drive(&mut ex, {
-        let d = dev.clone();
-        async move {
-            write_page_durable(&d, 0, &p0).await;
-            write_page_durable(&d, PAGE, &p1).await;
-            write_page_durable(&d, 2 * PAGE, &p2).await;
-            write_page_durable(&d, 3 * PAGE, &p3).await;
-        }
-    });
-    if let Ok(opened) = drive(&mut ex, {
-        let d = dev.clone();
-        async move { IntentLog::open(d).await }
-    }) {
-        let st = opened.stats();
-        assert!(st.dirty_count <= opened.params().region_count());
-        let _ = opened.was_clean_shutdown();
-        let _ = opened.dirty_regions();
-    }
+    let corrupt_higher = structured::draw_corrupt_higher_epoch_intent_header(
+        &mut u,
+        &hdr,
+        epoch.saturating_add(1),
+        WIN_LEN,
+    );
+    structured::assert_intent_ab_corrupt_higher_epoch_fallback(&hdr, &corrupt_higher, &bm, WIN_LEN);
 }
 
 /// Fuzz target 5: `ArrayMeta` JSON deserialization + `validate()` +
-/// `ConfigPage::encode_page()` + `canonical_meta_hash()`.
+/// round-trip + `canonical_meta_hash()` + `ConfigPage::encode_page()`.
 pub fn fuzz_array_meta_bytes(data: &[u8]) {
     if let Ok(meta) = serde_json::from_slice::<ArrayMeta>(data) {
         if meta.validate().is_ok() {
             let _ = meta.to_layout();
-            let _ = canonical_meta_hash(&meta);
-            let _ = ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO);
+            let h1 = canonical_meta_hash(&meta).expect("validated meta hashes");
+            let json = serde_json::to_vec(&meta).expect("validated meta serializes");
+            let roundtrip: ArrayMeta =
+                serde_json::from_slice(&json).expect("serialized meta deserializes");
+            assert_eq!(roundtrip, meta);
+            assert_eq!(canonical_meta_hash(&roundtrip).ok(), Some(h1));
+            let min_seq = structured::min_valid_page_seqno(&meta);
+            let encoded =
+                ConfigPage::encode_page(&meta, min_seq, 1, CommitPhase::Committed, Hash128::ZERO)
+                    .expect("validated meta encodes");
+            let decoded = SealedPage::open::<ConfigPage>(&encoded)
+                .expect("encoded page opens")
+                .decode_and_verify(Some(&meta.array_guid))
+                .expect("encoded page verifies");
+            assert_eq!(decoded.meta, meta);
             for m in &meta.members {
                 let _ = m.usable_bytes;
                 let _ = m.label();
@@ -391,26 +428,42 @@ pub fn fuzz_array_meta_bytes(data: &[u8]) {
             let _ = meta.resolve_member_spec(s);
         }
     }
+    let mut u = Unstructured::new(data);
+    let generated = structured::draw_valid_array_meta(&mut u);
+    assert_eq!(generated.validate(), Ok(()));
+    let json = serde_json::to_vec(&generated).expect("generated meta serializes");
+    let rt: ArrayMeta = serde_json::from_slice(&json).expect("generated meta deserializes");
+    assert_eq!(rt, generated);
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = Guid::parse(s);
         let _ = Hash128::parse(s);
     }
 }
 
-/// Fuzz target 6: JSON deserialization of control-plane RPC wire envelopes
-/// (`WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `ArrayEvent`).
+/// Fuzz target 6: JSON deserialization + round-trip of control-plane RPC wire
+/// envelopes (`WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`,
+/// `RpcResponse`, `ArrayEvent`).
 pub fn fuzz_rpc_json_bytes(data: &[u8]) {
     let _ = serde_json::from_slice::<WireHeader>(data);
-    let _ = serde_json::from_slice::<WireRequest>(data);
+    if let Ok(v) = serde_json::from_slice::<WireRequest>(data) {
+        let re = serde_json::to_vec(&v).expect("WireRequest re-serializes");
+        let _: WireRequest = serde_json::from_slice(&re).expect("WireRequest round-trips");
+    }
     let _ = serde_json::from_slice::<WireResponse>(data);
-    let _ = serde_json::from_slice::<RpcRequest>(data);
+    if let Ok(v) = serde_json::from_slice::<RpcRequest>(data) {
+        let re = serde_json::to_vec(&v).expect("RpcRequest re-serializes");
+        let _: RpcRequest = serde_json::from_slice(&re).expect("RpcRequest round-trips");
+    }
     let _ = serde_json::from_slice::<RpcResponse>(data);
-    let _ = serde_json::from_slice::<ArrayEvent>(data);
+    if let Ok(v) = serde_json::from_slice::<ArrayEvent>(data) {
+        let re = serde_json::to_vec(&v).expect("ArrayEvent re-serializes");
+        let _: ArrayEvent = serde_json::from_slice(&re).expect("ArrayEvent round-trips");
+    }
 }
 
 /// Fuzz target 7: `read_best`, `read_both_slots`, and `ConfigMirror::read_agree`
-/// over 2 Disk + 1 Host 8 KiB `SimDev`s populated with raw AND `SealedPage`
-/// `ConfigPage` bytes derived from `data`.
+/// over 2 Disk + 1 Host 8 KiB `SimDev`s using `Unstructured`-drawn `ArrayMeta`
+/// + `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
 pub fn fuzz_config_slots_bytes(data: &[u8]) {
     let mut ex = SimExecutor::from_seed(0xC06F_0001);
     let baseline = sample_meta();
@@ -460,34 +513,42 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         }
     });
 
-    // 2. Valid-SealedPage `ConfigPage` bytes + stamped mutated slots derived from `data`.
-    let seqno = le_u64_padded(data, 0, 1).max(1);
-    let epoch = le_u64_padded(data, 8, 1).max(1);
-    let phase = if data.get(16).copied().unwrap_or(1) & 1 == 1 {
+    // 2. `Unstructured`-drawn valid `ArrayMeta` + corrupt higher-epoch A/B fallback (`P0-2`).
+    let mut u = Unstructured::new(data);
+    let meta = structured::draw_valid_array_meta(&mut u);
+    let min_seq = structured::min_valid_page_seqno(&meta);
+    let seqno = min_seq.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
+    let epoch = u.int_in_range(1..=1000u64).unwrap_or(1);
+    let phase = if u.arbitrary().unwrap_or(true) {
         CommitPhase::Committed
     } else {
         CommitPhase::Tentative
     };
-    let parsed_meta = serde_json::from_slice::<ArrayMeta>(data).ok();
-    let meta = parsed_meta
-        .as_ref()
-        .filter(|m| m.validate().is_ok())
-        .cloned()
-        .unwrap_or(baseline);
     let hdr_guid = meta.array_guid;
 
     let m0 = meta.members[0]
         .meta_part_uuid
         .unwrap_or_else(|| sample_meta_uuid(0x50));
-    let m1 = meta.members[1]
-        .meta_part_uuid
+    let m1 = meta
+        .members
+        .get(1)
+        .and_then(|m| m.meta_part_uuid)
         .unwrap_or_else(|| sample_meta_uuid(0x60));
     let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, phase, Hash128::ZERO)
-        .expect("baseline/validated meta encodes cleanly");
-    let mut slot1_page = [0u8; PAGE_SIZE];
-    let take = data.len().min(SEALED_BODY_LEN);
-    slot1_page[..take].copy_from_slice(&data[..take]);
-    stamp_sealed_trailer(&mut slot1_page);
+        .expect("validated meta encodes cleanly");
+    let slot1_page = structured::draw_corrupt_higher_epoch_config_page(
+        &mut u,
+        &meta,
+        seqno.saturating_add(1),
+        epoch.saturating_add(1),
+    );
+    structured::assert_config_ab_corrupt_higher_epoch_fallback(
+        &meta,
+        seqno,
+        epoch,
+        CommitPhase::Committed,
+        &slot1_page,
+    );
 
     drive(&mut ex, {
         let d0c = d0.clone();
@@ -867,6 +928,186 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
     }
 
     Ok(summary)
+}
+
+/// Emit compact, deterministic curated seed files for all 11 host-native
+/// libFuzzer targets (`fuzz_sealed_page`, `fuzz_config_page`,
+/// `fuzz_rebuild_state`, `fuzz_intent_log`, `fuzz_array_meta`, `fuzz_rpc_json`,
+/// `fuzz_config_slots`, `fuzz_parity`, `fuzz_config_2pc`,
+/// `fuzz_sync_reentrant`, `fuzz_array_core`) under `out_dir/<target>/`.
+pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    let write_seed = |target: &str, name: &str, bytes: &[u8], total: &mut usize| {
+        let dir = out_dir.join(target);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(name), bytes)?;
+        *total += 1;
+        Ok::<(), std::io::Error>(())
+    };
+
+    let meta = sample_meta();
+    let meta_json = serde_json::to_vec(&meta).expect("sample_meta serializes");
+    let cfg_page = ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+        .expect("sample_meta encodes");
+    let rs_page = RebuildState {
+        array_guid: meta.array_guid,
+        member_role: MemberRole::Data,
+        clean_pause: false,
+        old_part_uuid: meta.members[0].part_uuid,
+        new_part_uuid: sample_payload_uuid(0x77),
+        new_meta_part_uuid: Some(sample_meta_uuid(0x88)),
+        new_intent_part_uuid: None,
+        cursor_granule: 2,
+        parity_epoch: 0,
+    }
+    .encode_page();
+    let ih_params = IntentParams::new(
+        *meta.array_guid.as_bytes(),
+        *meta.members[1].part_uuid.as_bytes(),
+        16384,
+        16,
+    );
+    let ih_page = SealedPage::seal_to_bytes(&IntentHeaderPage::new(&ih_params, 1, true));
+    let bm_page = SealedPage::seal_to_bytes(&IntentBitmapPage::new(
+        *meta.array_guid.as_bytes(),
+        2,
+        &[0x01, 0x04, 0xFF],
+    ));
+
+    // 1. fuzz_sealed_page
+    write_seed("fuzz_sealed_page", "seed_config", &cfg_page, &mut total)?;
+    write_seed("fuzz_sealed_page", "seed_rebuild", &rs_page, &mut total)?;
+    write_seed("fuzz_sealed_page", "seed_intent_hdr", &ih_page, &mut total)?;
+    write_seed("fuzz_sealed_page", "seed_intent_bm", &bm_page, &mut total)?;
+    write_seed("fuzz_sealed_page", "seed_empty", &[], &mut total)?;
+
+    // 2. fuzz_config_page
+    write_seed("fuzz_config_page", "seed_valid", &cfg_page, &mut total)?;
+    write_seed(
+        "fuzz_config_page",
+        "seed_compact",
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &mut total,
+    )?;
+    write_seed("fuzz_config_page", "seed_empty", &[], &mut total)?;
+
+    // 3. fuzz_rebuild_state
+    write_seed("fuzz_rebuild_state", "seed_valid", &rs_page, &mut total)?;
+    write_seed(
+        "fuzz_rebuild_state",
+        "seed_compact",
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &mut total,
+    )?;
+    write_seed("fuzz_rebuild_state", "seed_empty", &[], &mut total)?;
+
+    // 4. fuzz_intent_log
+    write_seed("fuzz_intent_log", "seed_header", &ih_page, &mut total)?;
+    write_seed("fuzz_intent_log", "seed_bitmap", &bm_page, &mut total)?;
+    write_seed("fuzz_intent_log", "seed_empty", &[], &mut total)?;
+
+    // 5. fuzz_array_meta
+    write_seed("fuzz_array_meta", "seed_valid_json", &meta_json, &mut total)?;
+    write_seed("fuzz_array_meta", "seed_empty_obj", b"{}", &mut total)?;
+    write_seed(
+        "fuzz_array_meta",
+        "seed_uuid",
+        b"01020304-0506-0708-090a-0b0c0d0e0f10",
+        &mut total,
+    )?;
+
+    // 6. fuzz_rpc_json
+    for (i, payload) in sample_rpc_payloads().into_iter().enumerate() {
+        write_seed(
+            "fuzz_rpc_json",
+            &format!("seed_rpc_{i:02}.json"),
+            &payload,
+            &mut total,
+        )?;
+    }
+
+    // 7. fuzz_config_slots
+    write_seed("fuzz_config_slots", "seed_page", &cfg_page, &mut total)?;
+    write_seed("fuzz_config_slots", "seed_json", &meta_json, &mut total)?;
+    write_seed("fuzz_config_slots", "seed_empty", &[], &mut total)?;
+
+    // 8. fuzz_parity (compact Unstructured seeds covering dense/sparse/PQR/zero-len)
+    write_seed(
+        "fuzz_parity",
+        "seed_zero_len",
+        &[0, 0, 0, 0, 0, 0],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_parity",
+        "seed_pqr_dense",
+        &[1, 2, 6, 0, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_parity",
+        "seed_word_boundary",
+        &[5, 2, 5, 0xFF, 0, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_parity",
+        "seed_wide_255",
+        &[9, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &mut total,
+    )?;
+
+    // 9. fuzz_config_2pc
+    write_seed(
+        "fuzz_config_2pc",
+        "seed_all",
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 3, 5],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_config_2pc",
+        "seed_parity",
+        &[1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 2, 4, 5],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_config_2pc",
+        "seed_host",
+        &[2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1, 2, 3, 5, 5],
+        &mut total,
+    )?;
+
+    // 10. fuzz_sync_reentrant
+    write_seed(
+        "fuzz_sync_reentrant",
+        "seed_contend",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_sync_reentrant",
+        "seed_mixed",
+        &[
+            0xAA, 0x55, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 3, 4, 2, 1, 0, 2, 3, 1,
+        ],
+        &mut total,
+    )?;
+
+    // 11. fuzz_array_core
+    write_seed(
+        "fuzz_array_core",
+        "seed_ondisk",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 1, 2, 3, 5, 7, 8, 5, 0],
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_array_core",
+        "seed_external",
+        &[9, 8, 7, 6, 5, 4, 3, 2, 1, 1, 1, 0, 1, 3, 4, 6, 7, 5, 0],
+        &mut total,
+    )?;
+
+    Ok(total)
 }
 
 // ============================================================================

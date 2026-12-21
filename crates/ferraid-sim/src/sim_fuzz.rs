@@ -1,0 +1,671 @@
+//! `arbitrary::Unstructured`-driven simulation fuzz drivers for coverage-guided
+//! libFuzzer (`fuzz_config_2pc`, `fuzz_sync_reentrant`, `fuzz_array_core`) and
+//! direct host unit testing (`F7`).
+//!
+//! Determinism: strictly `ChaCha8Rng` via [`crate::substream`]; zero wall
+//! clock, zero OS entropy, zero `SmallRng`.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use arbitrary::Unstructured;
+use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy};
+use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::config_store::{CommitPhase, ConfigMirror, ReplicaId, read_best};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::meta::{
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
+    MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+};
+use ferraid_core::parity::{DataSlot, ParityKind};
+use ferraid_core::sync::async_mutex::AsyncMutex;
+use ferraid_core::sync::range_lock::RangeLockTable;
+
+use crate::exec::yield_now;
+use crate::testkit::{
+    self, DataSlotSpec, IntentInitMode, ParitySlotSpec, RigParams, SimIntentMode, drive,
+};
+use crate::{FaultAction, OpKind, SimDev, SimExecutor, substream};
+
+const CFG_DEV_BYTES: u64 = 2 * (PAGE_SIZE as u64);
+
+fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
+    let mut b = [0u8; 16];
+    b[0] = tag;
+    b[1] = idx;
+    b[2..10].copy_from_slice(&salt.to_le_bytes());
+    Guid(b)
+}
+
+/// `Unstructured`-driven short 2PC config-mirror op interpreter
+/// (`ConfigMirror::{format, update_reporting_failed, read_agree, roll_forward,
+/// retain_replicas}` + `SimDev` faults, power cuts, and snapshot rollback).
+pub fn fuzz_config_2pc_bytes(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let seed: u64 = u.arbitrary().unwrap_or(0x20C1_0001);
+    let placement = match u.int_in_range(0..=2u8).unwrap_or(0) {
+        0 => ConfigPlacement::All,
+        1 => ConfigPlacement::Parity,
+        _ => ConfigPlacement::Host,
+    };
+    let n_data = u.int_in_range(1..=2usize).unwrap_or(2);
+    let n_parity = u.int_in_range(1..=2usize).unwrap_or(1);
+    let n_hosts = match placement {
+        ConfigPlacement::Host => u.int_in_range(2..=3usize).unwrap_or(2),
+        ConfigPlacement::Parity => u.int_in_range(1..=2usize).unwrap_or(1),
+        ConfigPlacement::All => u.int_in_range(1..=2usize).unwrap_or(1),
+    };
+
+    let data_has_cfg = matches!(placement, ConfigPlacement::All);
+    let par_has_cfg = matches!(placement, ConfigPlacement::All | ConfigPlacement::Parity);
+    let mut members = Vec::with_capacity(n_data + n_parity);
+    let mut disk_ids = Vec::new();
+    for i in 0..n_data {
+        let meta_id = data_has_cfg
+            .then(|| MetaPartUuid::try_new(make_guid(0xF0, i as u8, seed)).expect("non-zero"));
+        if let Some(id) = meta_id {
+            disk_ids.push(id);
+        }
+        members.push(MemberMeta::new_data(
+            PayloadPartUuid::try_new(make_guid(0xD0, i as u8, seed)).expect("non-zero"),
+            DataSlot::new(i as u8).expect("valid slot"),
+            MemberState::Ok,
+            64 * 1024,
+            meta_id,
+        ));
+    }
+    for j in 0..n_parity {
+        let meta_id = par_has_cfg
+            .then(|| MetaPartUuid::try_new(make_guid(0xF8, j as u8, seed)).expect("non-zero"));
+        if let Some(id) = meta_id {
+            disk_ids.push(id);
+        }
+        members.push(MemberMeta::new_parity(
+            PayloadPartUuid::try_new(make_guid(0xE0, j as u8, seed)).expect("non-zero"),
+            ParityKind::try_from(j as u8).expect("valid parity"),
+            MemberState::Ok,
+            64 * 1024,
+            0,
+            meta_id,
+            None,
+        ));
+    }
+    let pool_guid = PoolGuid::try_new(make_guid(0xAA, 0, seed)).expect("non-zero");
+    let init_name = PoolName::new("fuzz-init").expect("valid name");
+    let init_meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: placement,
+        array_guid: pool_guid,
+        array_name: init_name.clone(),
+        granule_size: 4096,
+        region_size: 16384,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: if matches!(placement, ConfigPlacement::Host) {
+            n_hosts as u16
+        } else {
+            0
+        },
+        members,
+        lineage: vec![],
+    };
+
+    let disks: Vec<SimDev> = (0..disk_ids.len())
+        .map(|i| SimDev::new(CFG_DEV_BYTES, substream(seed, &format!("d-{i}"))))
+        .collect();
+    let hosts: Vec<SimDev> = (0..n_hosts)
+        .map(|j| SimDev::new(CFG_DEV_BYTES, substream(seed, &format!("h-{j}"))))
+        .collect();
+
+    let tagged = || -> Vec<(SimDev, ReplicaId)> {
+        disks
+            .iter()
+            .zip(&disk_ids)
+            .map(|(d, &id)| (d.clone(), ReplicaId::Disk(id)))
+            .chain(
+                hosts
+                    .iter()
+                    .enumerate()
+                    .map(|(j, h)| (h.clone(), ReplicaId::Host(j))),
+            )
+            .collect()
+    };
+
+    let mut ex = SimExecutor::from_seed(seed);
+    ex.set_reentrant(true);
+    let mut mirror = drive(&mut ex, ConfigMirror::format(tagged(), init_meta))
+        .expect("initial 2pc format succeeds");
+    let mut model: BTreeMap<u64, PoolName> = BTreeMap::new();
+    model.insert(1, init_name);
+    let mut committed_seq = 1u64;
+    let mut saved_hosts = hosts.iter().map(SimDev::snapshot).collect::<Vec<_>>();
+    let mut edit = 1u64;
+
+    let ops = u.int_in_range(1..=12usize).unwrap_or(4);
+    for step in 0..ops {
+        let all_devs: Vec<SimDev> = disks.iter().chain(&hosts).cloned().collect();
+        match u.int_in_range(0..=5u8).unwrap_or(0) {
+            // Clean update.
+            0 => {
+                edit += 1;
+                let name = PoolName::new(format!("u-{step}-{edit}")).expect("valid name");
+                let n = name.clone();
+                let (m_out, res) = drive(&mut ex, async move {
+                    let mut m = mirror;
+                    let r = m.update(|doc| doc.array_name = n).await;
+                    (m, r)
+                });
+                mirror = m_out;
+                let s = res.expect("clean update succeeds");
+                assert!(s > committed_seq, "seqno must advance");
+                committed_seq = s;
+                model.insert(s, name);
+                if u.arbitrary().unwrap_or(false) {
+                    saved_hosts = hosts.iter().map(SimDev::snapshot).collect();
+                }
+            }
+            // Faulted update + clear + re-assemble/roll_forward.
+            1..=2 => {
+                edit += 1;
+                let name = PoolName::new(format!("f-{step}-{edit}")).expect("valid name");
+                let victim = u.int_in_range(0..=(all_devs.len() - 1)).unwrap_or(0);
+                let op_kind = if u.arbitrary().unwrap_or(true) {
+                    OpKind::Write
+                } else {
+                    OpKind::Flush
+                };
+                let transient = u.arbitrary().unwrap_or(true);
+                if u.arbitrary().unwrap_or(false) {
+                    all_devs[victim].push_fault(op_kind, FaultAction::DelaySteps(1));
+                }
+                all_devs[victim].push_fault(op_kind, FaultAction::ErrIo { transient });
+                model.insert(mirror.next_seqno(), name.clone());
+                let n = name.clone();
+                let (mut surv, res) = drive(&mut ex, async move {
+                    let mut m = mirror;
+                    let r = m.update_reporting_failed(|doc| doc.array_name = n).await;
+                    (m, r)
+                });
+                for d in &all_devs {
+                    d.clear_faults();
+                }
+                committed_seq = committed_seq.max(surv.seqno());
+                if let Err((Some(rep), _)) = res
+                    && !transient
+                    && u.arbitrary().unwrap_or(false)
+                    && (surv.disk_count() + surv.host_count()) >= 2
+                {
+                    let drop_idx = rep.index;
+                    let can_drop = if drop_idx < disks.len() {
+                        surv.disk_count() >= 2
+                    } else {
+                        surv.host_count() >= 2
+                    };
+                    if can_drop {
+                        surv.retain_replicas(|i| i != drop_idx);
+                        edit += 1;
+                        let rname = PoolName::new(format!("r-{step}-{edit}")).expect("valid name");
+                        model.insert(surv.next_seqno(), rname.clone());
+                        let rn = rname.clone();
+                        let _ = drive(&mut ex, async move {
+                            let mut m = surv;
+                            m.update_reporting_failed(|doc| doc.array_name = rn).await
+                        });
+                    }
+                }
+                let reps = tagged();
+                let ro = drive(&mut ex, async move {
+                    ConfigMirror::read_agree(reps, Some(&pool_guid)).await
+                })
+                .expect("post-fault read_agree converges");
+                let (m_out, rf) = drive(&mut ex, async move {
+                    let mut m = ro;
+                    let r = m.roll_forward().await;
+                    (m, r)
+                });
+                rf.expect("post-fault roll_forward succeeds");
+                mirror = m_out;
+                committed_seq = committed_seq.max(mirror.seqno());
+            }
+            // Mid-update power cut + optional host OS snapshot rollback.
+            3..=4 => {
+                edit += 1;
+                let name = PoolName::new(format!("c-{step}-{edit}")).expect("valid name");
+                model.insert(mirror.next_seqno(), name.clone());
+                {
+                    let n = name.clone();
+                    let mut m = mirror;
+                    ex.spawn(async move {
+                        let _ = m.update(|doc| doc.array_name = n).await;
+                    });
+                }
+                let steps = u.int_in_range(1..=20usize).unwrap_or(5);
+                for _ in 0..steps {
+                    ex.step();
+                }
+                ex.clear_tasks();
+                for d in &all_devs {
+                    d.power_cut();
+                }
+                if u.arbitrary().unwrap_or(false) && !hosts.is_empty() {
+                    if matches!(placement, ConfigPlacement::Host) {
+                        let victim = u.int_in_range(0..=(hosts.len() - 1)).unwrap_or(0);
+                        hosts[victim].restore(&saved_hosts[victim]);
+                    } else {
+                        for (j, h) in hosts.iter().enumerate() {
+                            h.restore(&saved_hosts[j]);
+                        }
+                    }
+                }
+                let reps = tagged();
+                let (m_out, _) = drive(&mut ex, async move {
+                    ConfigMirror::assemble(reps, Some(&pool_guid)).await
+                })
+                .expect("post-cut assemble converges");
+                mirror = m_out;
+                committed_seq = committed_seq.max(mirror.seqno());
+            }
+            // Converged-state consistency check across every replica.
+            _ => {
+                let reps = tagged();
+                let (m_out, _) = drive(&mut ex, async move {
+                    ConfigMirror::assemble(reps, Some(&pool_guid)).await
+                })
+                .expect("assemble succeeds");
+                mirror = m_out;
+                let seq = mirror.seqno();
+                assert!(
+                    seq >= committed_seq,
+                    "seqno regressed {seq} < {committed_seq}"
+                );
+                if let Some(want) = model.get(&seq) {
+                    assert_eq!(&mirror.current().array_name, want);
+                }
+                for (d, _) in tagged() {
+                    let best = drive(
+                        &mut ex,
+                        async move { read_best(&d, Some(&pool_guid)).await },
+                    )
+                    .expect("read_best ok")
+                    .expect("slot present");
+                    assert_eq!(best.phase, CommitPhase::Committed);
+                    assert_eq!(best.seqno, seq);
+                }
+            }
+        }
+    }
+}
+
+/// `Unstructured`-driven fuzzer for `RangeLockTable` and `AsyncMutex` running
+/// under `SimExecutor` with randomized inline re-entrant waking (`P0-4`).
+/// Verifies strict mutual exclusion / non-overlapping range grants,
+/// cancel-drop safety, and zero `BorrowMutError` panics.
+pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let seed: u64 = u.arbitrary().unwrap_or(0x51C0_0001);
+    let max_granule = u.int_in_range(2..=12u64).unwrap_or(6);
+    let n_tasks = u.int_in_range(2..=10usize).unwrap_or(5);
+
+    let table = Rc::new(RangeLockTable::new());
+    let mutex = Rc::new(AsyncMutex::new());
+    let active_ranges: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mutex_held = Rc::new(RefCell::new(false));
+    let completed = Rc::new(RefCell::new(0usize));
+
+    let mut ex = SimExecutor::from_seed(seed);
+    ex.set_reentrant(true);
+
+    for _ in 0..n_tasks {
+        let mode = u.int_in_range(0..=3u8).unwrap_or(0);
+        let start = u.int_in_range(0..=(max_granule - 1)).unwrap_or(0);
+        let len = u
+            .int_in_range(1..=(max_granule - start).min(4))
+            .unwrap_or(1);
+        let end = start + len;
+        let hold_yields = u.int_in_range(0..=3usize).unwrap_or(1);
+        let drop_early = u.arbitrary().unwrap_or(false);
+
+        let table = table.clone();
+        let mutex = mutex.clone();
+        let active_ranges = active_ranges.clone();
+        let mutex_held = mutex_held.clone();
+        let completed = completed.clone();
+
+        ex.spawn(async move {
+            match mode {
+                0..=1 => {
+                    if drop_early {
+                        let fut = table.lock(start..end);
+                        drop(fut);
+                    }
+                    let _guard = table.lock(start..end).await;
+                    {
+                        let mut cur = active_ranges.borrow_mut();
+                        for &(s, e) in cur.iter() {
+                            assert!(
+                                end <= s || start >= e,
+                                "RangeLockTable overlap: held {s}..{e}, acquired {start}..{end}"
+                            );
+                        }
+                        cur.push((start, end));
+                    }
+                    for _ in 0..hold_yields {
+                        yield_now().await;
+                    }
+                    {
+                        let mut cur = active_ranges.borrow_mut();
+                        if let Some(pos) = cur.iter().position(|&r| r == (start, end)) {
+                            cur.remove(pos);
+                        }
+                    }
+                }
+                2 => {
+                    if drop_early {
+                        let fut = mutex.lock();
+                        drop(fut);
+                    }
+                    let _guard = mutex.lock().await;
+                    assert!(
+                        !*mutex_held.borrow(),
+                        "AsyncMutex mutual exclusion violated!"
+                    );
+                    *mutex_held.borrow_mut() = true;
+                    for _ in 0..hold_yields {
+                        yield_now().await;
+                    }
+                    *mutex_held.borrow_mut() = false;
+                }
+                _ => {
+                    // Acquire RangeLock then AsyncMutex in consistent order.
+                    let _rg = table.lock(start..end).await;
+                    let _mg = mutex.lock().await;
+                    assert!(!*mutex_held.borrow(), "AsyncMutex overlap inside RangeLock");
+                    *mutex_held.borrow_mut() = true;
+                    yield_now().await;
+                    *mutex_held.borrow_mut() = false;
+                }
+            }
+            *completed.borrow_mut() += 1;
+        });
+    }
+
+    let c = completed.clone();
+    let out = ex.run_until(move || *c.borrow() == n_tasks, 100_000);
+    assert_eq!(
+        out,
+        crate::RunOutcome::PredicateMet,
+        "sync reentrant fuzz stalled/deadlocked: {out:?}"
+    );
+    assert!(active_ranges.borrow().is_empty(), "range locks leaked");
+    assert!(!*mutex_held.borrow(), "mutex leaked");
+}
+
+/// `Unstructured`-driven compact `ArrayCore<SimDev>` op interpreter verifying
+/// shadow read-back consistency and durable parity across writes, flushes,
+/// settles, `clear_idle`, degraded failures/absences, power cuts + `recover`,
+/// `scrub`, and `verify`.
+pub fn fuzz_array_core_bytes(data: &[u8]) {
+    const GRANULE: u64 = 4096;
+    const REGION: u64 = 16384;
+    const DISK_LEN: u64 = 2 * REGION;
+    const UUID: [u8; 16] = [0xAC; 16];
+
+    let mut u = Unstructured::new(data);
+    let seed: u64 = u.arbitrary().unwrap_or(0xA44A_0001);
+    let n_data = u.int_in_range(2..=3usize).unwrap_or(2);
+    let n_par = u.int_in_range(1..=2usize).unwrap_or(1);
+    let use_external = u.arbitrary().unwrap_or(false);
+    let params = RigParams::new(GRANULE, REGION, UUID);
+
+    let data_devs: Vec<SimDev> = (0..n_data)
+        .map(|i| SimDev::with_atomic_unit(DISK_LEN, 512, substream(seed, &format!("d-{i}"))))
+        .collect();
+    let par_devs: Vec<SimDev> = (0..n_par)
+        .map(|j| SimDev::with_atomic_unit(DISK_LEN, 512, substream(seed, &format!("p-{j}"))))
+        .collect();
+    let intent_devs: Vec<SimDev> = (0..n_par)
+        .map(|j| {
+            let rc = DISK_LEN.div_ceil(REGION);
+            SimDev::new(
+                ferraid_core::intent::device_len_required(rc),
+                substream(seed, &format!("i-{j}")),
+            )
+        })
+        .collect();
+
+    let build_core = |d_devs: &[SimDev],
+                      p_devs: &[SimDev],
+                      i_devs: &[SimDev],
+                      absent_d: &[usize],
+                      failed_p: &[usize],
+                      init_mode: IntentInitMode| {
+        let d_specs: Vec<DataSlotSpec> = d_devs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                if absent_d.contains(&i) {
+                    DataSlotSpec::absent(DISK_LEN, 512)
+                } else {
+                    DataSlotSpec::healthy(d.clone())
+                }
+            })
+            .collect();
+        let p_specs: Vec<ParitySlotSpec> = p_devs
+            .iter()
+            .zip(i_devs)
+            .enumerate()
+            .map(|(j, (p, i))| {
+                if failed_p.contains(&j) {
+                    ParitySlotSpec::failed(DISK_LEN, 512)
+                } else if use_external {
+                    ParitySlotSpec::healthy_with_mode(
+                        p.clone(),
+                        i.clone(),
+                        init_mode,
+                        SimIntentMode::External(ExternalIntentErrorPolicy::DegradeIntent),
+                    )
+                } else {
+                    ParitySlotSpec::healthy(p.clone(), i.clone(), init_mode)
+                }
+            })
+            .collect();
+        testkit::assemble_sim_core(params, d_specs, p_specs, None)
+    };
+
+    let mut ex = SimExecutor::from_seed(seed);
+    ex.set_reentrant(true);
+    let mut core = drive(
+        &mut ex,
+        build_core(
+            &data_devs,
+            &par_devs,
+            &intent_devs,
+            &[],
+            &[],
+            IntentInitMode::CreateClean,
+        ),
+    )
+    .expect("assemble array core");
+
+    let mut shadow = vec![vec![0u8; DISK_LEN as usize]; n_data];
+    let mut absent_data: Vec<usize> = Vec::new();
+    let mut failed_parity: Vec<usize> = Vec::new();
+    let mut tick = 0u64;
+
+    let ops = u.int_in_range(1..=16usize).unwrap_or(6);
+    for _ in 0..ops {
+        let op = u.int_in_range(0..=8u8).unwrap_or(0);
+        match op {
+            // Write aligned chunk to a healthy data vdev.
+            0..=2 => {
+                let v = u.int_in_range(0..=(n_data - 1)).unwrap_or(0);
+                if absent_data.contains(&v) {
+                    continue;
+                }
+                let max_slots = (DISK_LEN / 512) as usize;
+                let slot = u.int_in_range(0..=(max_slots - 1)).unwrap_or(0);
+                let len_slots = u.int_in_range(1..=(max_slots - slot).min(8)).unwrap_or(1);
+                let off = (slot * 512) as u64;
+                let len = len_slots * 512;
+                let fill: u8 = u.arbitrary().unwrap_or(0x55);
+                let mut payload = vec![fill; len];
+                let raw_take = u.int_in_range(0..=len.min(16).min(u.len())).unwrap_or(0);
+                if let Ok(raw) = u.bytes(raw_take) {
+                    payload[..raw_take].copy_from_slice(raw);
+                }
+                let c = core.clone();
+                let p = payload.clone();
+                let res = drive(&mut ex, async move {
+                    let mut buf = AlignedBuf::new(p.len());
+                    buf.as_mut_slice().copy_from_slice(&p);
+                    c.write(v, off, &buf).await
+                });
+                if res.is_ok() {
+                    shadow[v][off as usize..off as usize + len].copy_from_slice(&payload);
+                }
+            }
+            // Read and verify against shadow.
+            3 => {
+                let v = u.int_in_range(0..=(n_data - 1)).unwrap_or(0);
+                let slot = u
+                    .int_in_range(0..=((DISK_LEN / 512) as usize - 1))
+                    .unwrap_or(0);
+                let off = (slot * 512) as u64;
+                let len = 512usize;
+                let c = core.clone();
+                let got = drive(&mut ex, async move {
+                    let mut buf = AlignedBuf::new(len);
+                    c.read(v, off, &mut buf)
+                        .await
+                        .map(|()| buf.as_slice().to_vec())
+                });
+                if absent_data.contains(&v) && absent_data.len() + failed_parity.len() > n_par {
+                    assert!(got.is_err(), "beyond-tolerance absent read succeeded");
+                } else if let Ok(bytes) = got {
+                    assert_eq!(bytes, &shadow[v][off as usize..off as usize + len]);
+                }
+            }
+            // Flush one vdev.
+            4 => {
+                let v = u.int_in_range(0..=(n_data - 1)).unwrap_or(0);
+                let c = core.clone();
+                let _ = drive(&mut ex, async move { c.flush(v).await });
+            }
+            // Settle + verify shadow + parity audit when healthy.
+            5 => {
+                let c = core.clone();
+                let _ = drive(&mut ex, async move { c.settle().await });
+                if absent_data.is_empty() && failed_parity.is_empty() {
+                    let lens = vec![DISK_LEN; n_data];
+                    let sh = shadow.clone();
+                    let c = core.clone();
+                    drive(&mut ex, async move {
+                        testkit::verify_all(&c, &lens, &sh, GRANULE).await
+                    })
+                    .expect("verify_all ok");
+                    let shadow_refs: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
+                    testkit::check_parity_against_images(
+                        &shadow_refs,
+                        &par_devs,
+                        512,
+                        n_par as u32,
+                        GRANULE,
+                        None,
+                    )
+                    .expect("parity matches shadow after settle");
+                }
+            }
+            // clear_idle.
+            6 => {
+                tick = tick.saturating_add(u.int_in_range(0..=100u64).unwrap_or(0));
+                let dwell = u.int_in_range(0..=50u64).unwrap_or(0);
+                let c = core.clone();
+                let _ = drive(&mut ex, async move { c.clear_idle(tick, dwell).await });
+            }
+            // Power cut + reopen + recover (keeping within-tolerance degraded state).
+            7 => {
+                let c = core.clone();
+                let _ = drive(&mut ex, async move { c.flush_all().await });
+                for d in data_devs.iter().chain(&par_devs).chain(&intent_devs) {
+                    d.power_cut();
+                }
+                core = drive(
+                    &mut ex,
+                    build_core(
+                        &data_devs,
+                        &par_devs,
+                        &intent_devs,
+                        &absent_data,
+                        &failed_parity,
+                        IntentInitMode::OpenOrRecreate,
+                    ),
+                )
+                .expect("reopen after power_cut");
+                let c = core.clone();
+                let rep = drive(&mut ex, async move { c.recover().await }).expect("recover ok");
+                if absent_data.len() + failed_parity.len() <= n_par {
+                    assert_eq!(rep.unrecoverable_granules, 0);
+                }
+            }
+            // Scrub / verify (when all healthy).
+            _ => {
+                if absent_data.is_empty()
+                    && failed_parity.is_empty()
+                    && core.health().iter().all(|(_, h)| *h == DiskHealth::Healthy)
+                {
+                    let c = core.clone();
+                    if u.arbitrary().unwrap_or(true) {
+                        let _ = drive(&mut ex, async move { c.verify_step(4).await });
+                        let _ = core.cancel_verify();
+                    } else {
+                        let _ = drive(&mut ex, async move { c.scrub_step(4).await });
+                        let _ = core.cancel_scrub();
+                    }
+                } else if u.arbitrary().unwrap_or(false) {
+                    // Optionally fail/absent a member while keeping >= 1 healthy parity.
+                    if failed_parity.is_empty() && n_par >= 2 {
+                        core.mark_absent(DiskRef::Parity(0));
+                        failed_parity.push(0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Final settle & verify if all disks healthy.
+    if absent_data.is_empty() && failed_parity.is_empty() {
+        let c = core.clone();
+        drive(&mut ex, async move { c.settle().await }).expect("final settle");
+        let shadow_refs: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
+        testkit::check_parity_against_images(
+            &shadow_refs,
+            &par_devs,
+            512,
+            n_par as u32,
+            GRANULE,
+            None,
+        )
+        .expect("final parity audit");
+    }
+    let _ = &mut absent_data;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_fuzz_drivers_handle_empty_and_seeded_inputs() {
+        for input in [
+            &[][..],
+            &[0u8; 64][..],
+            &[0xFFu8; 64][..],
+            &(0..128u8).collect::<Vec<_>>()[..],
+        ] {
+            fuzz_config_2pc_bytes(input);
+            fuzz_sync_reentrant_bytes(input);
+            fuzz_array_core_bytes(input);
+        }
+    }
+}
