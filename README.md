@@ -1,415 +1,467 @@
 # ferraid
 
-A Linux userspace parity RAID with a twist: **your data disks stay plain
-disks**. ferraid exposes each data disk 1:1 as its own block device
-(`/dev/ublkbN`, via the kernel's [ublk](https://docs.kernel.org/block/ublk.html)
-interface) that you format and mount like any ordinary disk — ferraid writes
-**zero metadata** to data disks. Redundancy lives elsewhere:
+> [!CAUTION]
+> **Experimental software — do NOT use with production or irreplaceable data.**
+> `ferraid` is a greenfield prototype under active development. On-disk metadata
+> formats, CLI flags, and operational semantics may change incompatibly at any
+> time, and the project has not been burn-in tested on production hardware. Use
+> disposable test disks, virtual machines, or backed-up scratch data only.
 
-- **parity disks** (internal to the daemon) hold positional XOR/Reed-Solomon
-  parity — the parity byte at offset X is a codeword over byte X of every
-  data disk, so any P disks in the pool can fail without data loss;
-- each parity disk also reserves a few MiB at its tail for a **write-intent
-  log** (crash recovery with no parity write hole — an unclean shutdown
-  never needs a full-disk scan). No other device or metadata file is needed.
+`ferraid` is a Linux userspace parity RAID built on
+[`ublk`](https://docs.kernel.org/block/ublk.html) and `io_uring` with one core
+design twist: **your data disks stay plain, independently mountable disks**.
+Each data disk (typically GPT Partition 1) is exposed 1:1 as its own block
+device (`/dev/ublkbN`, symlinked at `/dev/disk/by-ferraid/<pool>/<member>`)
+with **zero `ferraid` metadata inside the mounted area**. You format and mount
+each disk with plain XFS or ext4; redundancy and array metadata live outside
+the payload partition.
 
-What that buys you, compared to striped RAID:
+## Feature set
 
-- **Eject-and-mount-anywhere.** Pull a data disk, plug it into any Linux
-  box, mount it. Its bytes are exactly what your filesystem wrote.
-- **Independent filesystems per disk.** Disks can differ in size; each
-  carries its own XFS/ext4. Losing more disks than parity tolerates loses
-  only *those* disks' filesystems — every survivor is still complete.
-- **Fast crash recovery.** The write-intent log means an unclean shutdown
-  recomputes parity only for regions with writes in flight — minutes, not
-  the hours-long full-parity check some systems need.
+- **Plain data disks (1:1 `ublk` passthrough).** Mixed disk sizes and
+  independent XFS/ext4 filesystems per disk. Pull a data disk out, plug it into
+  another Linux machine, and mount its payload partition directly. Losing more
+  disks than parity tolerates loses only *those* disks — every surviving disk
+  remains a complete, intact filesystem.
+- **Positional `GF(2^8)` parity (`P` / `Q` / `R`).** Up to 3 parity disks
+  (`ferraid-parity`, `#![forbid(unsafe_code)]`), SIMD-accelerated via
+  `fearless_simd` and differential-tested against Intel ISA-L C reference
+  routines. Byte `X` on each parity disk is a Reed-Solomon codeword over byte
+  `X` of every data disk, so any `P` whole-disk failures can be tolerated.
+- **Write-intent logs (no parity write hole).** Each parity disk maintains a
+  durable dirty-region bitmap — either in a dedicated `FERRAID_INTENT_TYPE_GUID`
+  GPT partition on the parity disk or off-array at
+  `<intent_dir>/<pool_guid>/intent_<member_id>.img` — so an unclean crash
+  recomputes parity only for regions that had writes in flight.
+- **Replicated two-phase commit (2PC) metadata.** Pool membership and layout
+  live in A/B `SealedPage` (XXH3-128) configuration pages replicated across
+  GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and/or equal host config
+  directories (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
+  repeatable via `--host-config-dir` with no primary/secondary hierarchy),
+  controlled by `--config-placement all|parity|host` (default `all`).
+- **Crash recovery & resumable rebuilds.** Workers recover dirty regions
+  before reattaching quiesced `ublk` devices (`UBLK_F_USER_RECOVERY`). Online
+  rebuilds checkpoint progress off-array (`<intent_dir>/<pool_guid>/rebuild.state`)
+  so interrupted rebuilds resume safely across restarts.
+- **Safe operator controls.** Mutating commands follow a stateless
+  `PreviewPlan -> Execute` confirmation model (`--dry-run`, interactive TTY
+  prompt, `--yes`, plus separated `--keep-existing-data`, `--force`, and
+  `--confirm-pool` flags). Running pools enforce mount-aware shutdown,
+  exclusive `O_DIRECT | O_EXCL` + `flock` device ownership, dual-socket auth
+  (`admin.sock` for root mutations, read-only `mon.sock` for observability),
+  `systemd` (`ferraid@.service`) + `udev` (`90-ferraid.rules`) integration,
+  a live `ratatui` dashboard (`ferraid top`), and `--json` / `--plain` output.
+- **Trust model (UNRAID-style).** **Data disks are always ground truth.**
+  There are no content checksums: `scrub` detects parity mismatches and
+  rewrites parity from data; it cannot determine *which* disk suffered silent
+  bit-rot. Whole-disk failures are reconstructed exactly from survivors.
 
-The trust model is deliberately simple (UNRAID-style): **data disks are
-always ground truth**. Scrub detects stripe inconsistency (parity mismatch)
-and repairs it by rewriting parity from data; it cannot tell *which* member
-was silently corrupted, so a silently-corrupt data disk is adopted as truth.
-Whole-disk failures (the common case) are fully covered: failed members are
-reconstructed exactly from the survivors.
-
-> **Status: experimental.** The full engine (parity, crash
-> recovery, degraded reads, rebuild, scrub) is implemented and heavily
-> tested — see [Testing](#running-the-tests) — but several operational
-> features are still missing. Read
-> [Operational cautions](#operational-cautions) before trusting it with
-> data you care about, and
-> [docs/06-footguns-and-future-work.md](docs/06-footguns-and-future-work.md)
-> for the complete list.
-
-Engineering documentation (architecture, on-disk formats, the simulation
-framework) lives in [docs/](docs/README.md).
-
-## Getting started
+## Requirements, build & system integration
 
 ### Requirements
 
-Running ferraid requires **Linux 6.0+** with the `ublk_drv` kernel module.
-Development works on Linux (with Nix + KVM for ephemeral nested-VM conformance
-testing) driven by [`just`](https://github.com/casey/just).
+- **Linux 6.0+** with the `ublk_drv` kernel module and `io_uring` enabled.
+- Root privileges for live device access, pool creation/administration, and
+  running the daemon.
+- For development: [Nix](https://nixos.org/) (`shell.nix`) and KVM (for the
+  ephemeral nested-VM conformance tests).
 
-### Development shell (Nix)
+### Build
 
-Enter a reproducible development environment from the repository root with:
+Enter the pinned development shell (`rustc` `1.100.1`, `clippy`, `rustfmt`,
+nightly `cargo-fuzz`, `cargo-llvm-cov`, `just`, `liburing`, `clang`, `python3`):
 
 ```sh
 nix-shell
 ```
 
-[`shell.nix`](shell.nix) provides:
-
-- **Rust toolchain**: `rustc`, `cargo`, `clippy`, `rustfmt`, `rust-analyzer`, and `RUST_SRC_PATH`.
-- **Linux / bindgen wiring**: `liburing`, `linuxHeaders`, `glibc.dev`, `clang`, `pkg-config`, `LIBCLANG_PATH`, and `BINDGEN_EXTRA_CLANG_ARGS` for Linux UAPI bindings.
-- **Task & coverage tooling**: `just`, `python3`, `cargo-llvm-cov`, and version-matched `llvm-cov` / `llvm-profdata` (`rustc.llvmPackages.llvm`, exported as `LLVM_COV` and `LLVM_PROFDATA`).
-
-### Ephemeral NixOS conformance VM
-
-Root conformance tests (`ferraid-test`) run inside an ephemeral NixOS QEMU VM
-(`nix/vm.nix`) backed by `/dev/kvm` with `ublk_drv`, `dm-flakey`, `dm-dust`,
-`xfsprogs`, `e2fsprogs`, and `dmsetup` preloaded:
+Build the workspace:
 
 ```sh
-just conformance          # build locally & run conformance tests in ephemeral NixOS VM
-just conformance-faults   # run device-mapper fault conformance tests (dm_*)
-just vm-shell             # boot an interactive root shell in an ephemeral NixOS VM
+cargo build                  # host-only default crates (parity, core, proto, sim)
+just build                   # full workspace (debug) -> target/debug/ferraid
+just build --release         # full workspace (release) -> target/release/ferraid
 ```
 
-The VM mounts the repository read-write at the same path and discards its disk
-image on exit.
+### Systemd, udev & default paths
 
-### Build
+Installable unit and udev templates live in `packaging/`:
+
+- [`packaging/systemd/ferraid@.service`](packaging/systemd/ferraid@.service) —
+  runs `/usr/bin/ferraid serve %i` (where `%i` is the canonical 128-bit pool
+  GUID: 32 hex chars or 36-char UUID) with `Type=notify`, `WatchdogSec=30s`,
+  and `KillMode=process`.
+- [`packaging/udev/90-ferraid.rules`](packaging/udev/90-ferraid.rules) — calls
+  `/usr/bin/ferraid internal udev-link %k` to populate stable
+  `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
+
+Default host directories:
+
+- **Host config store:** `/var/lib/ferraid/pools/<pool_guid>/config.img`
+  (override base with `$FERRAID_VAR_DIR` or pass repeatable
+  `--host-config-dir <DIR>`).
+- **Runtime state, locks & sockets:** `/run/ferraid/pools/<pool_guid>/`
+  (`pool.lock`, `meta.json`, `ublk.json`, `admin.sock`, `mon.sock`; override
+  with `--run-dir` or `$FERRAID_RUN_DIR`).
+- **External write-intent logs & rebuild checkpoints:**
+  `<intent_dir>/<pool_guid>/intent_<member_id>.img` and `rebuild.state`
+  (defaults to the host config directory; override with `--intent-log-dir`).
+
+---
+
+## Operating ferraid
+
+All operations go through the single `ferraid` binary.
+
+### Conventions & safety model
+
+- **Global flags** (accepted before or after any subcommand):
+  - `--run-dir <DIR>` — override `/run/ferraid` (`$FERRAID_RUN_DIR`).
+  - `--host-config-dir <DIR>` — equal host config directory (repeatable;
+    defaults to `$FERRAID_VAR_DIR/pools` or `/var/lib/ferraid/pools`).
+  - `--json` — machine-readable JSON envelope (`"data"` holds the payload).
+  - `--plain` — ASCII-only output with no ANSI escapes or Unicode glyphs.
+  - `--color auto|always|never` — control ANSI colors.
+- **Confirmation flow (`PreviewPlan -> Execute`):** Mutating verbs preview
+  affected devices and required flags before changing anything. Pass
+  `--dry-run` to inspect without modifying disks, confirm interactively on a
+  TTY (`Proceed? [y/N]:`), or pass `--yes` for non-interactive scripts.
+- **Member selectors:** Address pool members by deterministic label
+  (`data-0`, `data-1`, `parity-0`, ...), an unambiguous `>= 8`-char hex
+  PARTUUID prefix, or the exact recorded device path.
+- **Pool selectors:** Daily pool commands take a pool name or unique
+  `>= 4`-char hex GUID prefix (read-only/status commands auto-select when
+  only one pool exists).
+- **Exit codes:** `0` ok / healthy, `1` error, `2` attention needed (degraded,
+  failed member, cancelled/interrupted job, or mismatch/read error), `3`
+  conflict (mounted vdevs, stale plan, foreign pool, or locked pool).
+
+---
+
+### 1. Create a pool
+
+Always pick **stable `/dev/disk/by-id/...` paths** (whole disks recommended;
+kernel names like `/dev/sdX` can shift across boots):
 
 ```sh
-cargo build                  # host: core + simulator crates only
-just build                   # whole workspace, incl. the daemon
-just build --release
+lsblk -o NAME,SIZE,TYPE,MODEL,SERIAL,MOUNTPOINTS
+ls -l /dev/disk/by-id/ | grep -v -- -part
 ```
 
-The daemon binary is `target/debug/ferraidd`.
+- **Data disks** (`--data`, repeatable): order sets deterministic labels
+  (`data-0`, `data-1`, ...). Sizes may differ freely.
+- **Parity disks** (`--parity`, repeatable, up to 3): each parity disk must be
+  at least as large as the **largest** data disk plus metadata overhead.
 
-## Using ferraid
-
-All array operations go through `ferraidd` (run as root). There is **no
-config file of any kind**: every member disk carries its own identity
-(a write-once anchor page) plus a mirrored copy of the array's configuration
-document in a small reserved region at its tail, so the array is
-self-describing from the disks alone — `start`/`status` can find a pool by
-scanning `/dev/disk/by-id` for its anchors. Data disks stay otherwise
-metadata-free (only a small fixed tail reserve, no ferraid bytes in the
-area you mount).
-
-### 1. Pick your devices
-
-A pool is **N data disks + P parity disks** — nothing else. Any
-block device works as a member (a whole disk, a partition, or — mainly for
-testing — a regular file).
-
-First, find the disks and their *stable* identifiers:
+Preview and create a fresh pool:
 
 ```sh
-lsblk -o NAME,SIZE,TYPE,MODEL,SERIAL,MOUNTPOINTS   # what's in the machine
-ls -l /dev/disk/by-id/ | grep -v -- -part          # stable id -> /dev/sdX map
+# Preview without touching disks
+ferraid pool create tank \
+  --data   /dev/disk/by-id/ata-DATA_A \
+  --data   /dev/disk/by-id/ata-DATA_B \
+  --parity /dev/disk/by-id/ata-PARITY_0 \
+  --dry-run
+
+# Create (default --config-placement all)
+ferraid pool create tank \
+  --data   /dev/disk/by-id/ata-DATA_A \
+  --data   /dev/disk/by-id/ata-DATA_B \
+  --parity /dev/disk/by-id/ata-PARITY_0
 ```
 
-Always pass `/dev/disk/by-id/...` paths, never `/dev/sdX`: kernel names can
-shuffle across boots. Unlike earlier designs, a mis-wired disk is no longer
-silent — every member's anchor records which array and role it belongs to,
-so an unexpected disk is rejected at assembly (or excluded, with a warning,
-by a directory scan) instead of serving wrong bytes under a wrong name.
+Common creation options:
 
-Choosing roles:
+- `--keep-existing-data` — adopt pre-populated data disks without touching
+  their existing payload partition/filesystem (conflicts with `--force`).
+- `--force` — overwrite existing foreign signatures on target disks (conflicts
+  with `--keep-existing-data`).
+- `--config-placement all|parity|host` — where to replicate A/B `ConfigPage`
+  slots (default `all`: GPT Partition 2 on disks + equal host config dirs).
+- `--host-config-dir <DIR>` — specify one or more equal host config directories
+  (repeatable).
+- `--intent-log-dir <DIR>` — override directory for off-array
+  `intent_<member_id>.img` files.
+- `--granule-size <BYTES>` — lock / background-step unit (default 64 KiB).
+- `--region-size <BYTES>` — write-intent dirty-region unit (default 1 GiB).
 
-- **Data disks** — the disks whose contents you will mount. Each becomes its
-  own independent vdev; sizes may differ freely. The member `name` (`d0`,
-  `d1`, ...) is your handle for `status`/`fail`/`replace`, and `--data` order
-  at `create` determines it.
-- **Parity disks** — each must be at least as large as the **largest** data
-  disk plus a few MiB of tail metadata (`create` verifies this and refuses
-  otherwise). Tolerance is one whole-disk failure per parity disk: 1 parity
-  ≈ RAID5, 2 ≈ RAID6. Parity disks are wholly owned by ferraid and get
-  overwritten as the array is used; each carries its own write-intent log
-  plus the mirrored config in its tail region.
+All validation and host directory checks run before any GPT headers are
+written, and initial parity sync is marked dirty so it builds on first `up`.
 
-Data disks may be empty or already contain data: the first `start` builds
-parity from whatever the data disks hold (initial sync).
+---
 
-### 2. Create the pool
+### 2. Bring a pool online, format/mount & stop
+
+Start the pool via `systemd` (`ferraid@<guid>.service`), or in-process with
+`--foreground` for development/containers:
 
 ```sh
-ferraidd create tank \
-  --data   /dev/disk/by-id/ata-WDC_WD40EFRX-abc123 \
-  --data   /dev/disk/by-id/ata-WDC_WD40EFRX-def456 \
-  --parity /dev/disk/by-id/ata-WDC_WD40EFRX-ghi789
-#   pool 'tank' created:
-#     array guid: <64 hex chars>
-#     data disk d0 (.../ata-WDC_WD40EFRX-abc123): 4000787030016 usable bytes, 67108864 reserved for tail metadata
-#       guid <64 hex chars>
-#     data disk d1 (.../ata-WDC_WD40EFRX-def456): 4000787030016 usable bytes, 67108864 reserved for tail metadata
-#       guid <64 hex chars>
-#     parity disk p0 (.../ata-WDC_WD40EFRX-ghi789): ... usable bytes, ... reserved for tail metadata
-#       guid <64 hex chars>
-#     parity cover: 4000787030016 bytes
-#     N region(s) marked for initial parity sync (runs on first start)
+ferraid up tank                  # via systemd template unit
+ferraid up tank --foreground     # run directly in the current terminal
 ```
 
-Optional flags: `--granule-size` (lock/step unit, default 64 KiB) and
-`--region-size` (crash-tracking unit, default 1 GiB). See
-[docs/01](docs/01-raid-scheme.md) for what those trade off.
+Useful runtime flags (shared by `up` and `serve`):
 
-`create` stamps every member with an identity anchor and a mirrored config
-document, formats each parity disk's tail intent log with every region
-marked for sync, and **writes nothing to the data area**. The pool name
-(`tank`) lives in the mirrored config, not in any file on the host.
+- `--allow-degraded` — bring the pool online even when data or parity disks are
+  missing or failed.
+- `--read-only` — serve strictly read-only (zero metadata or intent-log writes).
+- `--device <PATH>` — repeatable explicit member paths (skips scanning).
+- `--scan-dir <DIR>` — override device scan directory (default: whole block
+  devices in `/sys/block`).
+- `--intent-log-dir <DIR>` — override external write-intent directory.
+- `--by-ferraid-dir <DIR>` — override `/dev/disk/by-ferraid` symlink base.
+- `--intent-error-policy degrade-log|fail-writes` — behavior when an external
+  `intent_*.img` hits `EIO`/`ENOSPC` (default `degrade-log`).
 
-### 3. Start it and make filesystems
+The **first** start performs the initial parity sync across every data disk.
+Once online, format and mount each data vdev independently:
 
 ```sh
-ferraidd start tank
-#   array 'tank' online (guid ..., config seqno 1, recovery: clean=false regions=N)
-#     d0 -> /dev/ublkb0 (4000787030016 bytes)
-#     d1 -> /dev/ublkb1 (4000787030016 bytes)
-#   control socket: /run/ferraid/tank.sock
+mkfs.xfs /dev/disk/by-ferraid/tank/data-0
+mount /dev/disk/by-ferraid/tank/data-0 /mnt/data-0
+
+mkfs.xfs /dev/disk/by-ferraid/tank/data-1
+mount /dev/disk/by-ferraid/tank/data-1 /mnt/data-1
 ```
 
-With no `--device`, `start` scans `/dev/disk/by-id` (or `--scan-dir`) for
-`tank`'s members by anchor; pass explicit `--device` paths to skip the scan
-(every member must be listed). The control socket defaults to
-`/run/ferraid/tank.sock`, falling back to `/tmp/ferraid-tank.sock` when
-`/run/ferraid` isn't writable (e.g. not root); override with `--socket`.
-
-The **first** start performs the initial parity sync (reads every data disk
-in full — plan for that on big arrays); later starts of a cleanly-stopped
-array boot instantly (`clean=true regions=0`). The control socket comes up
-*before* recovery finishes, so `ferraidd status tank` works right away
-(state `recovering`) and `start` itself prints `recovering: X/Y regions
-(NN%)` every few seconds while the initial sync (or post-crash/post-add
-resync) runs; Ctrl-C during this window stops cleanly and the next start
-resumes where it left off. Admin verbs (`scrub`/`fail`/`replace`) are
-refused until recovery finishes. `start` still runs crash recovery to
-completion before exposing devices, then serves until stopped
-(SIGTERM/SIGINT, or `stop`). Each vdev is an independent block device:
+To stop cleanly, unmount guest filesystems first and run `down`:
 
 ```sh
-mkfs.xfs /dev/ublkb0 && mount /dev/ublkb0 /mnt/d0
-mkfs.xfs /dev/ublkb1 && mount /dev/ublkb1 /mnt/d1
+umount /mnt/data-0 /mnt/data-1
+ferraid down tank
 ```
 
-Every write through a vdev updates parity transparently. Run `ferraidd
-start tank` under your process supervisor of choice.
+`down` is mount-aware and exits `3` if any vdev is still mounted. Pass
+`--force` to override mounted checks or clean up orphaned quiesced `ublk`
+devices after a crash loop (still guarded by `pool.lock`).
 
-### 4. Day-2 operations
+---
+
+### 3. Monitor status, live TUI, events & config
 
 ```sh
-ferraidd status tank           # the full operator view (below)
-ferraidd status tank --json    # the same document as JSON, for scripts
-ferraidd scrub  tank           # full consistency pass, watches until done
-ferraidd stop   tank           # unmount filesystems first!
+ferraid status tank                  # one-shot operator view (alias: st)
+ferraid status tank --json           # structured JSON envelope
+ferraid status tank --plain          # ASCII-only output for logs/scripts
+ferraid status --all                 # summary across all local pools
+ferraid status --all --scan-disks    # also scan /sys/block for foreign pools (root)
+
+ferraid pool list [--scan-disks]     # list local (and optionally foreign) pools
+ferraid events tank --follow         # stream bounded event ring (also --since, --limit)
+ferraid inspect-config <target>      # inspect A/B ConfigPage slots on a device,
+                                     # partition, config.img, or pool name/GUID
 ```
 
-`status <pool>` prints the whole operator view: a header (state, uptime,
-config seqno, layout), a **disks** table (per-member health, size,
-read/write counters, IO errors, guid, device path), a **volumes** table
-(ublk node + mountpoint), an **operations** section (every in-flight
-recovery/rebuild/scrub with a progress bar, average rate, and ETA), the
-lifetime IO/error counters, and a **recent** section with the last
-recovery/scrub/rebuild summaries — including WHERE a scrub repaired parity
-and any error a failed operation recorded. The exit code is a monitoring
-contract: **0** healthy, **2** needs attention (degraded, failed member, or
-a recorded operation error), so `ferraidd status tank || alert` works in
-cron without parsing text.
-
-`scrub` kicks the pass off in the background and the CLI watches it — an
-in-place progress bar with rate and ETA on a terminal, plain periodic
-`scrub: X/Y granules (NN%)` lines when piped — then prints the summary;
-pass `--no-wait` to just start it and return immediately. `replace` and
-`reattach` watch their rebuild the same way (Ctrl-C detaches; the work
-keeps running in the daemon).
-
-`ferraidd status` with **no pool name** scans and lists every pool found
-(members vs. devices present, whether a daemon answers), useful when you
-don't remember what's assembled. Stop is clean: it drains IO, flushes
-everything, and marks a clean shutdown (next start skips recovery).
-
-**When a disk fails:** ferraid notices fatal IO errors on its own (the
-member is marked `failed`; reads of that vdev are served by reconstruction
-from the survivors; writes to that vdev return errors). You can also fail a
-member administratively, addressing it by name or by an unambiguous GUID
-hex prefix (≥ 8 characters, handy when a name collides or you're reading a
-GUID off `status`):
+Interactive full-screen dashboard (replaces the removed `status -w` flag):
 
 ```sh
-ferraidd fail    tank --disk d1
-ferraidd replace tank --old d1 --new /dev/disk/by-id/ata-NEWDISK
-                                 # watches the rebuild: bar, rate, ETA
-ferraidd scrub   tank            # consistency-check the rebuilt array
+ferraid top tank --interval 1        # interval 1..=60s (default 1)
 ```
 
-`replace` swaps in the new device and rebuilds it in the background,
-coexisting with live IO. Works for parity members too.
+Inside `ferraid top`:
 
-**When a disk is missing at start** (physically pulled, cable dropped, dead on
-boot): a plain `start` refuses, because the array would be degraded before it
-is even online. Bring it up degraded with:
+- `Up`/`Down` or `j`/`k` — select member; `Enter` — open drill-down view.
+- `1` / `2` / `3` — switch main views; `e` — toggle events; `Tab` — cycle pools.
+- `s` — start scrub; `v` — start verify-only; `p` — pause/resume job;
+  `c` — cancel job (action keys require `admin.sock` and prompt confirmation;
+  `Enter` in the modal cancels).
+- `q` / `Esc` — back or quit.
+
+---
+
+### 4. Scrub, verify & job control
 
 ```sh
-ferraidd start tank --allow-degraded
+ferraid scrub tank                # repair parity from data; watches until done
+ferraid scrub tank --verify-only  # read-only parity check (does not write parity)
+ferraid scrub tank --no-wait      # start in background and return immediately
+
+ferraid pause  tank scrub         # also works for: verify, rebuild
+ferraid resume tank scrub
+ferraid cancel tank scrub
 ```
 
-The array comes online with the missing/failed data disk held out of service:
-reads of its vdev reconstruct from the survivors (up to P missing at once),
-writes to it are rejected, and the surviving vdevs work normally. Then
-`replace` it with a new disk (or, if the original comes back, stop and `start`
-again normally, or `reattach` it) to rebuild redundancy. Missing **parity**
-disks never need the flag — the array already starts degraded around them.
-(Reconstruction is best-effort: for regions that had writes in flight during a
-crash *and* lost a disk — a genuine double fault — that disk's data in those
-regions is gone. The survivors are unaffected.)
+Scrub/verify/rebuild exit `0` only when clean; cancelled or interrupted jobs,
+mismatches, and read errors exit `2`, and fatal failures exit `1`.
 
-**After a crash** (power loss, daemon killed): just `start tank` again.
-Recovery reports `clean=false regions=N` and recomputes parity for exactly
-the regions that had writes in flight. Data disks are never modified by
-recovery — whatever your filesystems' journals expect to find is there.
+---
 
-### Growing or shrinking a pool (offline)
+### 5. Disk failure, online replacement, reattach & crash recovery
 
-`add` and `remove` are **offline-only**: the daemon must not be serving the
-pool (both refuse with "stop the pool first" if it answers a ping on its
-conventional socket).
+When a member hits fatal runtime I/O errors, `ferraid` marks it `failed`,
+drops its handle, and serves reads via parity reconstruction (writes to a
+failed data vdev fail). You can also fail a member manually:
 
 ```sh
-ferraidd add    tank --data /dev/disk/by-id/ata-NEWDISK4
-ferraidd remove tank --disk p1   # only a parity member, or any failed member
+ferraid disk fail tank data-1
 ```
 
-**Adding or removing a *data* disk changes N** (the data-disk count), and
-because RS parity coefficients depend on N, **that invalidates every byte of
-existing parity**: both commands mark every parity disk's intent log
-ALL-DIRTY before committing the new config, and the next `start` performs a
-full parity resync (reads every data disk in full) before serving IO —
-budget for that on large arrays. `remove` v1 only drops a parity member or an
-already-failed member outright; removing a healthy data member would orphan
-its contents, so `fail` it first if you accept losing them. A removed
-parity disk still carries its old anchor and parity bytes — wipe it before
-reusing it elsewhere (`ferraidd status` with no pool would otherwise still
-list it as a stale member of `tank`).
-
-### Ejecting a disk
-
-Stop the array (or fail the member), then mount the raw disk anywhere:
+Replace a failed data or parity member **online** with a spare (rebuilds in the
+background with periodic `rebuild.state` checkpoints):
 
 ```sh
-mount -o ro /dev/disk/by-id/ata-DISK0 /mnt/inspect   # plain XFS, as written
+ferraid disk replace tank data-1 /dev/disk/by-id/ata-SPARE_1
+# Add --force to overwrite foreign signatures, or --no-wait to detach early
 ```
 
-### Operational cautions
+If a temporarily disconnected/healed member comes back, rebuild it back onto
+its own recorded device:
 
-These are real, current limitations — the full list with reasoning is in
-[docs/06](docs/06-footguns-and-future-work.md):
+```sh
+ferraid disk reattach tank data-1
+```
 
-- **No silent-corruption attribution.** There are no content checksums:
-  scrub can detect that a stripe is inconsistent but not which member is
-  wrong, and it resolves by trusting the data disks (a silently-corrupt
-  data disk is adopted as truth). Use filesystems with their own checksums
-  (or verify backups) if bit-rot detection matters to you.
-- **`replace` is not persisted until it completes.** If the daemon dies
-  mid-rebuild, restart and re-run `replace` — the config still names the old
-  disk until the rebuild finishes, so a crash mid-rebuild is safe, just
-  restarted from scratch.
-- **Ejected parity disks are not plain-anything.** Data disks stay mostly
-  metadata-free (a small fixed tail reserve), but parity disks carry a
-  ferraid tail region (write-intent log + mirrored config) in addition to
-  positional parity — don't repurpose one without wiping it. Losing a
-  parity disk loses only that disk's own log; the replacement is rebuilt in
-  full regardless.
-- **Kill -9 / crash with mounted filesystems**: mounted XFS on the dead
-  vdevs will shut down with IO errors (expected); unmount them, restart the
-  daemon (devices get *new* ublk ids), remount. Array state recovers cleanly.
-- **`add`/`remove` are offline-only (v1)** and a data-disk change always
-  triggers a full parity resync — there is no incremental grow/shrink yet.
-- Discard/TRIM through vdevs is not supported.
+If a disk is missing at boot time, bring the pool up degraded (or strictly
+read-only for inspection):
 
-## Development and testing guide
+```sh
+ferraid up tank --allow-degraded
+ferraid up tank --read-only
+```
 
-### Running the tests
+**After a crash or `kill -9`:** run `ferraid up tank` (or let systemd restart
+`ferraid@<guid>.service`). The worker replays dirty regions from the
+write-intent logs before reattaching quiesced `ublk` devices; data disks are
+never modified by recovery.
 
-Three tiers, from seconds to nightly. The complete inventory and a
-copy-pasteable validation walkthrough live in
-[docs/05-simulation-and-testing.md](docs/05-simulation-and-testing.md).
+---
 
-| Command | Where | What |
+### 6. Growing, shrinking & offline maintenance
+
+Stop the pool first (`umount ... && ferraid down tank`) before running offline
+structural commands:
+
+```sh
+# Add one or more data disks (marks parity intent logs all-dirty;
+# next `ferraid up` performs a full parity resync)
+ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C
+# Use --keep-existing-data for a pre-populated disk or --force to wipe signatures
+
+# Remove a parity member or an already-failed member
+# (cannot remove the last data or last parity member; marks surviving parity
+# dirty so the next `ferraid up` resyncs)
+ferraid disk remove tank parity-1 --wipe-metadata
+
+# Safely erase ferraid metadata from stopped member device(s)
+ferraid disk wipe /dev/disk/by-id/ata-OLD_PARITY --confirm-pool tank
+# Pass --force only if wiping devices from an unregistered/foreign pool
+
+# Import a foreign pool discovered on another host
+ferraid pool import tank
+# Add --trust-existing-parity to keep existing parity epochs instead of resyncing
+
+# Rename a stopped pool
+ferraid pool rename tank archive
+
+# Rebind an HBA-swapped or external member path/identity
+ferraid disk rebind tank data-1 /dev/disk/by-id/ata-DATA_B_NEW
+
+# Attempt offline 2PC ConfigMirror fork / roll-forward repair
+ferraid pool recover tank
+```
+
+To inspect a data disk standalone on any Linux machine, stop the pool (or fail
+the member) and mount its payload partition:
+
+```sh
+mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
+```
+
+---
+
+### Command quick reference
+
+| Command | Mode | Purpose |
 |---|---|---|
-| `cargo test` / `just host-test` | any host, seconds | The whole correctness surface under deterministic simulation: unit + property tests, crash-point sweeps, degraded/rebuild/scrub suites, fuzz smoke |
-| `just test` | Linux host | `cargo test --workspace` (host simulation + daemon crates) |
-| `just ci` | Linux host | fmt + workspace build + test + `clippy --workspace -- -D warnings` |
-| `just conformance` | VM, root | Real filesystems on real ublk devices: mkfs/mount/workload, restart recovery, eject, kill -9 crash recovery, degraded + rebuild, scrub consistency |
-| `just conformance-faults` | VM, root, **nightly** | Device-mapper fault injection (dm-flakey EIO storms, bad-sector tests) |
-| `just fuzz` / `just soak` | host, **nightly** | Deterministic fault-injection fuzzing: random arrays through crash/corrupt/fail-rebuild campaigns with full audits (~200 seeds/s) |
-| `just fuzz-repro <seed>` | host | Bit-identical replay of a failing fuzz seed |
-| `just fuzz-canary` | host | Prove the fuzzer catches a deliberately-introduced write hole |
+| `ferraid pool create <pool> --data ... --parity ...` | offline | Create a new pool (`--config-placement all\|parity\|host`, `--keep-existing-data`, `--force`) |
+| `ferraid pool list [--scan-disks]` | offline / live | List local pools (and foreign pools with `--scan-disks` / `--scan-dir`) |
+| `ferraid pool import <pool_or_guid>` | offline | Import a foreign pool onto this host (`--trust-existing-parity`) |
+| `ferraid pool rename <pool> <new_name>` | offline | Rename a stopped pool |
+| `ferraid pool recover <pool>` | offline | Repair forked / incomplete 2PC `ConfigMirror` state |
+| `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process |
+| `ferraid serve <pool_guid>` | daemon | Systemd template unit worker (canonical 32-hex / UUID GUID) |
+| `ferraid down <pool> [--force]` | lifecycle | Mount-aware phased stop (exits `3` if mounted unless `--force`) |
+| `ferraid status [pool] [--all] [--scan-disks]` | read-only | One-shot status snapshot (alias `st`; exits `0`/`1`/`2`/`3`) |
+| `ferraid top [pool] [--interval N]` | interactive | Live `ratatui` dashboard (graphs, latency, events, jobs) |
+| `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
+| `ferraid scrub [pool] [--verify-only] [--no-wait]` | online | Scrub (rewrite parity from data) or read-only verify |
+| `ferraid pause\|resume\|cancel <pool> <job>` | online | Control running `scrub`, `verify`, or `rebuild` jobs |
+| `ferraid disk fail <pool> <disk>` | online | Administratively fail a member |
+| `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild |
+| `ferraid disk reattach <pool> <disk>` | online | Rebuild failed member onto its own recorded device |
+| `ferraid disk add <pool> --data <dev>` | offline | Grow pool by adding data disk(s) (triggers full resync) |
+| `ferraid disk remove <pool> <disk> [--wipe-metadata]` | offline | Remove a parity or failed member (triggers full resync) |
+| `ferraid disk wipe <dev>... --confirm-pool <pool>` | offline | Safely erase ferraid metadata from stopped member(s) |
+| `ferraid disk rebind <pool> <disk> <dev>` | offline | Rebind a member identity in a stopped pool |
+| `ferraid inspect-config <target>` | read-only | Inspect A/B `ConfigPage` slots on a file, device, partition, or pool |
 
-### Code coverage
+---
 
-Coverage recipes enter [`shell.nix`](shell.nix) automatically so `cargo-llvm-cov`,
-`llvm-cov`, and `llvm-profdata` match the Nix `rustc` LLVM version:
+## Known limitations & operational cautions
 
-```sh
-just coverage                              # fast host summary (cargo llvm-cov --workspace --summary-only)
-just coverage -p ferraid-core              # host coverage for a single crate
-just coverage --html                       # host HTML report via cargo-llvm-cov
-just coverage-full                         # merged Host + Nested-VM (ublk/dm) coverage report
-just coverage-full --html target/cov-html  # merged Host + Nested-VM HTML report
-```
+- **Completely experimental.** Do not store irreplaceable or production data
+  on `ferraid` without full independent backups.
+- **No silent-corruption / bit-rot attribution.** There are no per-block data
+  checksums. Scrub detects parity mismatches and rewrites parity from data, so
+  silently corrupted data is treated as truth.
+- **Offline grow/shrink with full resync.** `ferraid disk add` and
+  `ferraid disk remove` require the pool to be stopped and mark parity intent
+  logs all-dirty before committing, causing a full parity resync on the next
+  `ferraid up`.
+- **No discard/TRIM passthrough** on array `ublk` vdevs.
+- **Removed parity disks retain ferraid metadata** until wiped via
+  `--wipe-metadata` or `ferraid disk wipe`.
+- **Host metadata directories.** If you store config replicas or external
+  intent logs on host paths (`--config-placement host`, default external
+  `intent_*.img`), back those directories up with standard backup tooling (or
+  configure multiple equal `--host-config-dir` locations alongside on-disk GPT
+  Partition 2 replicas).
 
-- `just coverage` runs `nix/run-coverage.sh --host-only`, forwarding extra
-  arguments to `cargo llvm-cov`.
-- `just coverage-full` runs `nix/run-coverage.sh` from your host shell (outside
-  `nix-shell`, so Nix `stdenv` variables do not interfere with `nix-build`/QEMU):
-  it builds an instrumented workspace and `ferraid` binary in `target/cov-target`,
-  runs `cargo test --workspace` on the host, runs every `ferraid-test`
-  conformance binary (`--ignored --test-threads=1`) inside the ephemeral NixOS VM
-  against real kernel `ublk`/`dm` devices, merges the host and VM `.profraw` files
-  with `llvm-profdata`, and prints an `llvm-cov report` across the five
-  production crates (`ferraid-core`, `ferraid-proto`, `ferraid-datapath`,
-  `ferraid-control`, `ferraid-cli`).
-- Pass `--keep` (`just coverage-full --keep`) to preserve `target/cov-target` and
-  `target/cov-data` (including `host.profdata`, `vm.profdata`, and
-  `combined.profdata`); otherwise they are removed on exit.
+---
 
-## Contributing
+## Development, testing & coverage
 
-Start with [docs/README.md](docs/README.md) — it has a reading order.
-Architecture and rationale: [docs/01](docs/01-raid-scheme.md) +
-[docs/02](docs/02-architecture.md). **Before changing anything**, read
-[docs/06-footguns-and-future-work.md](docs/06-footguns-and-future-work.md)
-(load-bearing invariants, plus a ranked list of missing features if you
-want something to pick up).
+All development commands run inside `nix-shell` (`shell.nix`), except
+`just coverage-full` which invokes `./nix/run-coverage.sh` from your host shell
+(it enters `nix-shell` and boots `./nix/run-vm.sh` internally).
 
-House rules (enforced by review and, mostly, by the test suite):
+| Command | Tier | What it runs |
+|---|---|---|
+| `cargo test` / `just host-test` | Host (seconds) | Default crates (`ferraid-parity`, `ferraid-core`, `ferraid-proto`, `ferraid-sim`) under deterministic simulation |
+| `just parity-test` | Host | `ferraid-parity` SIMD kernels validated against Intel ISA-L C oracle |
+| `just ci` | Host | `cargo fmt --check`, workspace build, standalone feature checks, `cargo test --workspace`, `clippy -D warnings` |
+| `just fuzz-smoke` | Host | Fast smoke profile across all deterministic fuzz suites |
+| `just fuzz-all` | Host | Standard fuzz profile + parity fuzzing + 13-target libFuzzer smoke |
+| `just fuzz-deep` | Host | Deep soak fuzzing profile across all suites |
+| `just fuzz-canaries` | Host | All 8 mutation canaries proving the fuzzers catch injected write-hole/2PC bugs |
+| `just libfuzz <target>` | Host (nightly) | Run an individual coverage-guided libFuzzer target |
+| `just conformance` | NixOS VM (root) | Full real-filesystem / `ublk` / `dm-*` conformance suite in ephemeral QEMU VM |
+| `just conformance-faults` | NixOS VM (root) | Device-mapper fault suites (`dm_faults`, `dm_lifecycle`, `dm_soak`) |
+| `just coverage` | Host | `cargo llvm-cov --workspace --summary-only` |
+| `just coverage-full` | Host + VM | Combined Host + Nested-VM LLVM coverage across all 6 production crates (`ferraid-parity`, `ferraid-core`, `ferraid-proto`, `ferraid-datapath`, `ferraid-control`, `ferraid-cli`) |
 
-- Correctness logic lives in `ferraid-common` and must stay simulation-pure:
-  no `dyn Trait`, no spawning, no wall clock, no `HashMap`-order dependence
-  — this is what lets the fuzzer run thousands of deterministic
-  crash/recovery cycles per minute.
-- Core changes ship with a `ferraid-sim` test; daemon changes ship with a
-  conformance test. Write-path or recovery changes must pass the crash-point
-  sweep (including the `--ignored` exhaustive variant) and a fuzz run.
-- `just ci` must be green (`clippy -D warnings` included).
-- Agent/LLM contributors: see [AGENTS.md](AGENTS.md).
+See [`AGENTS.md`](AGENTS.md) for hard coding rules (no `dyn Trait` on the hot
+path, pure `ferraid-core`, centralized `ExclusiveBacking` / `InspectBacking`
+opens, typed error chains) and contributor conventions.
 
 ## Project layout
 
-```
+```text
 ferraid/
-├── Cargo.toml          # workspace (default-members = core + sim → host `cargo test`)
-├── justfile            # build/test/fuzz recipes (host + ephemeral NixOS VM)
-├── docs/               # engineering docs — source of truth
-├── nix/                # ephemeral NixOS nested VM (vm.nix, run-vm.sh, run-conformance.sh)
+├── Cargo.toml            # workspace (8 crates; default-members = host-only crates)
+├── justfile              # build, CI, fuzz, conformance & coverage recipes
+├── shell.nix             # pinned Rust 1.100.1 + nightly cargo-fuzz + llvm-cov + liburing
+├── AGENTS.md             # architecture rules, invariants & crate ownership map
+├── nix/                  # ephemeral NixOS VM (vm.nix, run-vm.sh, run-conformance.sh, run-coverage.sh)
+├── packaging/            # systemd unit (ferraid@.service) & udev rule (90-ferraid.rules)
+├── fuzz/                 # workspace-excluded 13-target libFuzzer crate + seeds/dicts
 └── crates/
-    ├── ferraid-common/ # pure core: parity, intent log, array engine
-    ├── ferraid-sim/    # deterministic simulator + fault-injection fuzzer
-    ├── ferraidd/       # the daemon: ublk devices, io_uring, CLI
-    └── ferraid-test/   # VM conformance harness (real filesystems, root)
+    ├── ferraid-parity/   # safe GF(2^8) P/Q/R positional parity codec + ISA-L oracle tests
+    ├── ferraid-core/     # pure async RAID engine, SealedPage, ConfigMirror, IntentLog, sync/
+    ├── ferraid-proto/    # wire RPC protocol, ActionPlan, StatusInfo, telemetry histograms
+    ├── ferraid-datapath/ # ublk, io_uring, GPT, ExclusiveBacking, assembly, planner, coordinator
+    ├── ferraid-control/  # PoolService, Unix IPC server/client, systemd, pool create/admin
+    ├── ferraid-cli/      # `ferraid` binary, output/JSON envelope, sampler, render, ratatui TUI
+    ├── ferraid-sim/      # deterministic simulator (SimDev/SimExecutor), fuzzers & canary suite
+    └── ferraid-test/     # root NixOS VM conformance harness (ArrayRig, DaemonChild, dm-*/loop)
 ```
