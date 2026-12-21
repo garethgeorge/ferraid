@@ -18,8 +18,8 @@ use ferraid_core::intent::IntentHeaderPage;
 use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
 use crate::disk::device::{
-    DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, lookup_kernel_partition_table,
-    read_aligned_at, resolve_parent_dev_num,
+    DEFAULT_PARTUUID_DIR, DeviceKey, KernelPartVerifyError, device_key_for, read_aligned_at,
+    resolve_parent_dev_num, verified_kernel_partition,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
@@ -105,28 +105,25 @@ pub(crate) fn resolve_by_partuuid_link(
         .then(|| resolve_parent_dev_num(dev_num.0, dev_num.1))
         .flatten();
     if is_block {
-        let Some(id) = parent_dev_num
-            .and_then(|parent| lookup_kernel_partition_table(dev_num.0, dev_num.1, parent))
-        else {
-            bail!(
+        verified_kernel_partition(
+            dev_num,
+            Some(FERRAID_INTENT_TYPE_GUID),
+            Some(intent_uuid.into()),
+        )
+        .map_err(|err| match err {
+            KernelPartVerifyError::MissingParentGpt => anyhow::anyhow!(
                 "parity member '{member_label}' intent partition {intent_uuid} ({}) could not be verified against its parent GPT partition table",
                 canon.display()
-            );
-        };
-        if !guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID) {
-            bail!(
-                "parity member '{member_label}' intent partition {intent_uuid} ({}) has GPT type {}, expected {FERRAID_INTENT_TYPE_GUID}",
-                canon.display(),
-                id.gpt_type_guid
-            );
-        }
-        if id.part_uuid.as_guid() != intent_uuid.as_guid() {
-            bail!(
-                "parity member '{member_label}' intent partition {} has verified PARTUUID {}, expected {intent_uuid}",
-                canon.display(),
-                id.part_uuid
-            );
-        }
+            ),
+            KernelPartVerifyError::TypeMismatch { expected, got } => anyhow::anyhow!(
+                "parity member '{member_label}' intent partition {intent_uuid} ({}) has GPT type {got}, expected {expected}",
+                canon.display()
+            ),
+            KernelPartVerifyError::PartUuidMismatch { expected, got } => anyhow::anyhow!(
+                "parity member '{member_label}' intent partition {} has verified PARTUUID {got}, expected {expected}",
+                canon.display()
+            ),
+        })?;
     }
     let location = owner.classify_location(key, parent_dev_num);
     Ok(Some(ResolvedIntentTarget {

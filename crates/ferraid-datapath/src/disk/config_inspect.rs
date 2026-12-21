@@ -13,9 +13,8 @@ use ferraid_core::meta::Guid;
 use serde::Serialize;
 
 use crate::disk::device::open_inspect_backing;
-use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, try_read_gpt_any_lbs};
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, host_config_path};
-use crate::disk::probe::ProbeOptions;
+use crate::disk::probe::{ProbeOptions, probe_one_path};
 use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 
 /// Kind of 8 KiB A/B `ConfigPage` backing container discovered for inspection.
@@ -96,40 +95,43 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
         return Ok(vec![ConfigReplicaLocation::config_img(cfg)]);
     }
 
-    // Open once and check for UEFI GPT first so a whole disk/image auto-slices Partition 2.
-    let backing = open_inspect_backing(path).with_context(|| format!("open {}", path.display()))?;
-    if let Some(gpt) = try_read_gpt_any_lbs(
-        backing.as_file(),
-        backing.len_bytes(),
-        u64::from(backing.logical_bs()),
-        backing.is_block(),
-    ) {
-        let disk_guid = gpt.disk_guid_str();
-        let tl = gpt.logical_bs;
-        let slices: Vec<ConfigReplicaLocation> = gpt
-            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-            .into_iter()
-            .map(|s| ConfigReplicaLocation {
-                path: path.to_path_buf(),
-                kind: ConfigReplicaKind::GptMetaPartition,
-                disk_guid: Some(disk_guid.clone()),
-                part_uuid: Some(s.part_uuid_guid()),
-                slice_offset: Some(s.start_bytes(tl)),
-                slice_len: Some(s.len_bytes(tl)),
-            })
-            .collect();
-        if slices.is_empty() {
+    // Reuse `probe_one_path` so whole-disk GPT slicing, regular files, and
+    // kernel partition nodes share a single lockless probing implementation.
+    let Some(disk) = probe_one_path(path, false, false)? else {
+        let kind = classify_direct_replica_kind(path, false, 0);
+        return Ok(vec![ConfigReplicaLocation {
+            path: path.to_path_buf(),
+            kind,
+            disk_guid: None,
+            part_uuid: None,
+            slice_offset: None,
+            slice_len: None,
+        }]);
+    };
+    if let Some(ref disk_guid) = disk.disk_guid {
+        if disk.config_slices.is_empty() {
             bail!(
                 "disk '{}' has a UEFI GPT partition table (disk GUID {disk_guid}) \
                  but no ferraid config partition (FERRAID_META_TYPE_GUID)",
                 path.display()
             );
         }
-        return Ok(slices);
+        return Ok(disk
+            .config_slices
+            .into_iter()
+            .map(|s| ConfigReplicaLocation {
+                path: path.to_path_buf(),
+                kind: ConfigReplicaKind::GptMetaPartition,
+                disk_guid: s.disk_guid.or_else(|| Some(disk_guid.clone())),
+                part_uuid: s.part_uuid.map(|u| u.as_guid()),
+                slice_offset: Some(s.slice_off),
+                slice_len: Some(s.slice_len),
+            })
+            .collect());
     }
 
     // Otherwise treat directly as raw `config.img` or a kernel Partition 2 block node.
-    let kind = classify_direct_replica_kind(path, backing.is_block(), backing.len_bytes());
+    let kind = classify_direct_replica_kind(path, disk.is_block, disk.dev_len_bytes);
     Ok(vec![ConfigReplicaLocation {
         path: path.to_path_buf(),
         kind,
@@ -492,7 +494,7 @@ mod tests {
             },
             GptPartition {
                 part_num: 4,
-                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                type_guid: crate::disk::gpt::FERRAID_META_TYPE_GUID_BYTES,
                 part_uuid: meta_uuid,
                 first_lba: (10 << 20) / lbs,
                 last_lba: (11 << 20) / lbs - 1,
@@ -507,7 +509,7 @@ mod tests {
             .unwrap();
         let tbl = write_gpt_layout(&f, dev_len, lbs, generate_gpt_uuid().unwrap(), &specs).unwrap();
         let meta_part = tbl
-            .find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .find_unique_by_type(&crate::disk::gpt::FERRAID_META_TYPE_GUID_BYTES)
             .unwrap();
         let meta_pu = meta_part.meta_part_uuid().unwrap();
         let slice = FileDev::from_file(f)

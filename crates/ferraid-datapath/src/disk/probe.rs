@@ -14,7 +14,7 @@ use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::device::{
-    DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_table,
+    DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_for_dev,
     open_inspect_backing, resolve_parent_dev_num, scan_whole_block_devices,
 };
 use crate::disk::gpt::{
@@ -263,8 +263,7 @@ pub(crate) fn probe_one_path(
     // and do NOT open/lock its parent whole disk.
     if is_partition {
         let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
-        let (part_uuid, gpt_type_guid, disk_guid) = parent_dev_num
-            .and_then(|p| lookup_kernel_partition_table(dev_num.0, dev_num.1, p))
+        let (part_uuid, gpt_type_guid, disk_guid) = lookup_kernel_partition_for_dev(dev_num)
             .map(|id| {
                 (
                     Some(id.part_uuid.as_guid()),
@@ -472,7 +471,12 @@ pub(crate) fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedP
                 epoch: decoded.epoch,
                 member_paths: Vec::new(),
             });
-            if (decoded.seqno, decoded.epoch) > (entry.seqno, entry.epoch) {
+            if crate::disk::select::is_newer_config_version(
+                entry.seqno,
+                entry.epoch,
+                decoded.seqno,
+                decoded.epoch,
+            ) {
                 entry.meta = decoded.meta.clone();
                 entry.seqno = decoded.seqno;
                 entry.epoch = decoded.epoch;

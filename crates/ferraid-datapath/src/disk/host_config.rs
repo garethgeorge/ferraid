@@ -205,7 +205,10 @@ pub fn scan_host_configs_in_dirs(dirs: &[PathBuf]) -> Vec<(PathBuf, DecodedConfi
     let mut consider = |cfg_path: PathBuf, page: DecodedConfigPage| {
         let guid = page.meta.array_guid.as_guid();
         match best_by_guid.get(&guid) {
-            Some((_, prev)) if (prev.seqno, prev.epoch) >= (page.seqno, page.epoch) => {}
+            Some((_, prev))
+                if !crate::disk::select::is_newer_config_version(
+                    prev.seqno, prev.epoch, page.seqno, page.epoch,
+                ) => {}
             _ => {
                 best_by_guid.insert(guid, (cfg_path, page));
             }

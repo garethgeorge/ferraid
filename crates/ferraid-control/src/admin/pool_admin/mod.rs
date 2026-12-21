@@ -112,7 +112,7 @@ pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
     if let Some(k) = d.meta_key
         && seen.insert(k)
     {
-        out.push((k, d.meta_path.clone().unwrap_or_else(|| d.path.clone())));
+        out.push((k, d.path.clone()));
     }
     if let Some(k) = d.intent_key
         && seen.insert(k)

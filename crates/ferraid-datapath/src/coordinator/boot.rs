@@ -28,7 +28,9 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
 use super::MemberRuntime;
-use super::config::{ConfigManager, host_path_or_unknown};
+use super::config::{
+    ConfigManager, MirrorRetryAction, classify_mirror_op_outcome, host_path_or_unknown,
+};
 use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
@@ -446,96 +448,77 @@ where
             );
             boot_degraded_hosts.push((path, format!("{e}")));
         };
-        match res {
-            Ok(val) => return Ok((mirror, Some(val))),
-            Err((failed, e)) if break_on_seqno_advance && mirror.seqno() > prev_seqno => {
-                if let Some(FailedReplica {
-                    id: id @ ReplicaId::Host(_),
-                    ..
-                }) = failed
-                    && mirror.total_replicas() > 1
-                {
-                    drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &e);
+        let new_seqno = mirror.seqno();
+        let total_replicas = mirror.total_replicas();
+        match classify_mirror_op_outcome(
+            res,
+            prev_seqno,
+            new_seqno,
+            total_replicas,
+            break_on_seqno_advance,
+            false,
+            false,
+        ) {
+            MirrorRetryAction::Succeeded(val) => return Ok((mirror, Some(val))),
+            MirrorRetryAction::CommittedWithOptionalHostDrop { failed_host, err } => {
+                if let Some(id) = failed_host {
+                    drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &err);
                 } else {
                     log::warn!(
-                        "{op_label} committed seqno {} despite replica error ({e}); \
-                         continuing without re-running",
-                        mirror.seqno()
+                        "{op_label} committed seqno {new_seqno} despite replica error ({err}); \
+                         continuing without re-running"
                     );
                 }
                 return Ok((mirror, None));
             }
-            Err((
-                Some(FailedReplica {
-                    id: id @ ReplicaId::Host(_),
-                    ..
-                }),
-                ConfigStoreError::Dev(e),
-            )) if mirror.total_replicas() > 1 => {
-                drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &e);
+            MirrorRetryAction::EjectHostAndRetry { id, err } => {
+                drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &err);
             }
-            Err((_, e)) => anyhow::bail!("{op_label}: {e}"),
+            MirrorRetryAction::LastHostReplica(e) | MirrorRetryAction::Fatal(e) => {
+                anyhow::bail!("{op_label}: {e}");
+            }
+            MirrorRetryAction::EjectDiskAndRetry { err, .. }
+            | MirrorRetryAction::LastDiskReplica(err) => {
+                anyhow::bail!("{op_label}: {err}");
+            }
         }
     }
 }
 
-/// Assemble the pool across GPT Partition 2 and host `config.img` replicas,
-/// wrap every member and intent log in [`MeteredUringDev`] sharing one
-/// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`],
-/// [`ConfigManager`], and [`BootContext`].
-///
-/// Leaves `channel`'s eventfd armed on `reactor` with `doorbell_buf` so the
-/// coordinator service loop can enter immediately upon return.
-pub(super) fn assemble_core(
-    devices: &[PathBuf],
-    opts: &StartOptions,
-    reactor: &UringReactor,
+struct OpenedIntents {
+    intents: Vec<Option<IntentLog<Dev>>>,
+    locations: Vec<Option<IntentLocation>>,
+    read_only_was_clean: bool,
+}
+
+struct FenceBootOutcome {
+    mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
+    meta: Option<ArrayMeta>,
+    seqno: Option<u64>,
+}
+
+struct BootMemberInits {
+    data: Vec<DataMemberInit<Dev>>,
+    parity: Vec<ParityMemberInit<Dev>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fence_absent_parity_at_boot(
     exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
-) -> Result<BootAssembly> {
-    let started_at = Instant::now();
-    let boot_id = generate_boot_id()?;
-    let reactor_rc = Rc::new(reactor.clone());
-    let mut assembly = assemble_for_daemon(devices, &opts.to_open_pool_options(), &reactor_rc)?;
-
-    // Arm the coordinator's wakeup eventfd now so offloaded host-config futures
-    // driven during boot wake `UringReactor::submit_and_drain` immediately.
-    reactor.arm_doorbell(
-        channel.eventfd_raw(),
-        &mut **doorbell_buf as *mut u64 as *mut u8,
-    )?;
-
-    let mut meta = assembly.meta.clone();
-    let mut seqno = assembly.seqno;
-    let mut mirror = assembly.mirror;
-    let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
-
-    if !opts.read_only {
-        let (m, _) = drive_boot_mirror_op(
-            exe,
-            reactor,
-            channel,
-            doorbell_buf,
-            mirror,
-            &mut boot_degraded_hosts,
-            "roll forward config",
-            false,
-            |mut mirror| async move {
-                let res = mirror.roll_forward_reporting_failed().await;
-                (mirror, res)
-            },
-        )?;
-        mirror = m;
-    }
-
-    // ---- Pre-write degraded parity fencing ----
+    mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
+    data: &mut [MemberDisk<UringDev>],
+    parity: &mut [MemberDisk<UringDev>],
+    opts: &StartOptions,
+    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+) -> Result<FenceBootOutcome> {
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.
     let absent_ok_parity: Vec<PayloadPartUuid> = if opts.allow_degraded {
-        assembly
-            .parity
+        parity
             .iter()
             .filter(|md| md.absent_ok && md.member.state == MemberState::Ok)
             .map(|md| md.member.part_uuid)
@@ -543,111 +526,91 @@ pub(super) fn assemble_core(
     } else {
         Vec::new()
     };
-    let has_fence = !absent_ok_parity.is_empty();
-
-    let mirror = if !opts.read_only && has_fence {
-        let mut preview = mirror.current();
-        preview
-            .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
-            .context("fence absent parity members")?;
-        let (mirror, _) = drive_boot_mirror_op(
-            exe,
-            reactor,
-            channel,
-            doorbell_buf,
+    if absent_ok_parity.is_empty() {
+        return Ok(FenceBootOutcome {
             mirror,
-            &mut boot_degraded_hosts,
-            "pre-write boot config commit failed",
-            true,
-            |mut mirror| {
-                let fence_guids = absent_ok_parity.clone();
-                async move {
-                    let res = mirror
-                        .try_update_reporting_failed(|m| {
-                            m.fence_absent_parity_for_rw_degraded(&fence_guids)
-                        })
-                        .await
-                        .map(|(s, _)| s);
-                    (mirror, res)
-                }
-            },
-        )?;
-        meta = mirror.current();
-        seqno = mirror.seqno();
-        log::warn!(
-            "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
+            meta: None,
+            seqno: None,
+        });
+    }
+    if opts.read_only {
+        log::info!(
+            "read-only boot: skipping degraded parity fencing ({} absent)",
             absent_ok_parity.len()
         );
-        for md in &mut assembly.data {
-            if let Some(updated) = meta.member(md.member.part_uuid) {
-                md.member = updated.clone();
-            }
-        }
-        for md in &mut assembly.parity {
-            if let Some(updated) = meta.member(md.member.part_uuid) {
-                md.member = updated.clone();
-                if md.member.state == MemberState::Failed {
-                    md.absent_ok = false;
-                }
-            }
-        }
-        mirror
-    } else {
-        if opts.read_only && has_fence {
-            log::info!(
-                "read-only boot: skipping degraded parity fencing ({} absent)",
-                absent_ok_parity.len()
-            );
-        }
-        mirror
-    };
-
-    let layout = meta.to_layout().context("config geometry")?;
-    let array_guid = meta.array_guid.as_guid();
-    let uuid = *array_guid.as_bytes();
-
-    // Per-member lock-free OS latency blocks (keyed by DiskRef, shared across
-    // payload + intent + config handles for each physical disk and peeked by
-    // `ferraid-obs` across threads).
-    let mut dev_telemetry: BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>> = BTreeMap::new();
-
-    // Data members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Data).
-    let mut data_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.data.len());
-    for (i, md) in assembly.data.iter().enumerate() {
-        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
-        dev_telemetry.insert(DiskRef::Data(i as u32), Arc::clone(&telem));
-        let dev = md
-            .dev
-            .as_ref()
-            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Data));
-        data_devs.push(dev);
-    }
-    let vdev_sizes: Vec<u64> = assembly.data.iter().map(|md| md.payload_len).collect();
-
-    // Parity members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Parity).
-    let mut parity_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.parity.len());
-    let mut parity_telems: Vec<Arc<AtomicDiskTelemetry>> =
-        Vec::with_capacity(assembly.parity.len());
-    for (j, md) in assembly.parity.iter().enumerate() {
-        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
-        dev_telemetry.insert(DiskRef::Parity(j as u32), Arc::clone(&telem));
-        parity_telems.push(Arc::clone(&telem));
-        let dev = md
-            .dev
-            .as_ref()
-            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Parity));
-        parity_devs.push(dev);
+        return Ok(FenceBootOutcome {
+            mirror,
+            meta: None,
+            seqno: None,
+        });
     }
 
-    // Derive parity coverage from the persisted `ArrayMeta.io_align` so a
-    // degraded 512 B boot can never shrink coverage below a 4 KiB member's tail.
-    let io_align = meta.io_align;
-    let parity_cover =
-        layout.required_parity_len_aligned(vdev_sizes.iter().copied(), u64::from(io_align));
+    let mut preview = mirror.current();
+    preview
+        .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
+        .context("fence absent parity members")?;
+    let (mirror, _) = drive_boot_mirror_op(
+        exe,
+        reactor,
+        channel,
+        doorbell_buf,
+        mirror,
+        boot_degraded_hosts,
+        "pre-write boot config commit failed",
+        true,
+        |mut mirror| {
+            let fence_guids = absent_ok_parity.clone();
+            async move {
+                let res = mirror
+                    .try_update_reporting_failed(|m| {
+                        m.fence_absent_parity_for_rw_degraded(&fence_guids)
+                    })
+                    .await
+                    .map(|(s, _)| s);
+                (mirror, res)
+            }
+        },
+    )?;
+    let meta = mirror.current();
+    let seqno = mirror.seqno();
+    log::warn!(
+        "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
+        absent_ok_parity.len()
+    );
+    for md in data.iter_mut() {
+        if let Some(updated) = meta.member(md.member.part_uuid) {
+            md.member = updated.clone();
+        }
+    }
+    for md in parity.iter_mut() {
+        if let Some(updated) = meta.member(md.member.part_uuid) {
+            md.member = updated.clone();
+            if md.member.state == MemberState::Failed {
+                md.absent_ok = false;
+            }
+        }
+    }
+    Ok(FenceBootOutcome {
+        mirror,
+        meta: Some(meta),
+        seqno: Some(seqno),
+    })
+}
 
-    let array_guid_hex = array_guid.to_hex();
-    let intent_log_dir = assembly.intent_log_dir.clone();
-
+#[allow(clippy::too_many_arguments)]
+fn open_boot_parity_intents(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    parity: &[MemberDisk<UringDev>],
+    intent_log_dir: &std::path::Path,
+    parity_telems: &[Arc<AtomicDiskTelemetry>],
+    layout: &ferraid_core::layout::ArrayLayout,
+    array_guid: Guid,
+    parity_cover: u64,
+    read_only: bool,
+) -> Result<OpenedIntents> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ParitySkipReason {
         AbsentSlot,
@@ -663,14 +626,6 @@ pub(super) fn assemble_core(
             }
         }
     }
-
-    struct ParityIntentPlan {
-        name: String,
-        expected: IntentParams,
-        telem: Arc<AtomicDiskTelemetry>,
-        target: Option<ParityIntentTarget>,
-        skip_reason: Option<ParitySkipReason>,
-    }
     enum ParityIntentTarget {
         Partition {
             dev: UringDev,
@@ -680,60 +635,12 @@ pub(super) fn assemble_core(
             path: PathBuf,
         },
     }
-
-    let mut plans: Vec<ParityIntentPlan> = Vec::with_capacity(assembly.parity.len());
-    for (j, md) in assembly.parity.iter().enumerate() {
-        let telem = Arc::clone(&parity_telems[j]);
-        let label = md.member.label();
-        let expected = intent_params_with_epoch(
-            uuid,
-            *md.member.part_uuid.as_bytes(),
-            layout.region_size(),
-            parity_cover,
-            md.member.parity_epoch(),
-        );
-        if md.member.state == MemberState::Failed || md.dev.is_none() {
-            plans.push(ParityIntentPlan {
-                name: label,
-                expected,
-                telem,
-                target: None,
-                skip_reason: Some(if md.dev.is_none() {
-                    ParitySkipReason::AbsentSlot
-                } else {
-                    ParitySkipReason::ConfigFailed
-                }),
-            });
-            continue;
-        }
-        let target = if md.member.intent_part_uuid().is_some() {
-            md.intent_part
-                .as_ref()
-                .map(|(dev, loc)| ParityIntentTarget::Partition {
-                    dev: dev.clone(),
-                    location: *loc,
-                })
-        } else {
-            Some(ParityIntentTarget::HostFile {
-                path: pool_intent_path(
-                    &intent_log_dir,
-                    &array_guid_hex,
-                    &md.member.part_uuid.to_hex(),
-                ),
-            })
-        };
-        let skip_reason = if target.is_none() {
-            Some(ParitySkipReason::DedicatedIntentPartitionMissing)
-        } else {
-            None
-        };
-        plans.push(ParityIntentPlan {
-            name: label,
-            expected,
-            telem,
-            target,
-            skip_reason,
-        });
+    struct ParityIntentPlan {
+        name: String,
+        expected: IntentParams,
+        telem: Arc<AtomicDiskTelemetry>,
+        target: Option<ParityIntentTarget>,
+        skip_reason: Option<ParitySkipReason>,
     }
 
     async fn open_or_init_intent_dev(
@@ -776,19 +683,63 @@ pub(super) fn assemble_core(
         }
     }
 
-    struct OpenedIntents {
-        intents: Vec<Option<IntentLog<Dev>>>,
-        locations: Vec<Option<IntentLocation>>,
-        read_only_was_clean: bool,
+    let uuid = *array_guid.as_bytes();
+    let array_guid_hex = array_guid.to_hex();
+    let mut plans: Vec<ParityIntentPlan> = Vec::with_capacity(parity.len());
+    for (j, md) in parity.iter().enumerate() {
+        let telem = Arc::clone(&parity_telems[j]);
+        let label = md.member.label();
+        let expected = intent_params_with_epoch(
+            uuid,
+            *md.member.part_uuid.as_bytes(),
+            layout.region_size(),
+            parity_cover,
+            md.member.parity_epoch(),
+        );
+        if md.member.state == MemberState::Failed || md.dev.is_none() {
+            plans.push(ParityIntentPlan {
+                name: label,
+                expected,
+                telem,
+                target: None,
+                skip_reason: Some(if md.dev.is_none() {
+                    ParitySkipReason::AbsentSlot
+                } else {
+                    ParitySkipReason::ConfigFailed
+                }),
+            });
+            continue;
+        }
+        let target = if md.member.intent_part_uuid().is_some() {
+            md.intent_part
+                .as_ref()
+                .map(|(dev, loc)| ParityIntentTarget::Partition {
+                    dev: dev.clone(),
+                    location: *loc,
+                })
+        } else {
+            Some(ParityIntentTarget::HostFile {
+                path: pool_intent_path(
+                    intent_log_dir,
+                    &array_guid_hex,
+                    &md.member.part_uuid.to_hex(),
+                ),
+            })
+        };
+        let skip_reason = target
+            .is_none()
+            .then_some(ParitySkipReason::DedicatedIntentPartitionMissing);
+        plans.push(ParityIntentPlan {
+            name: label,
+            expected,
+            telem,
+            target,
+            skip_reason,
+        });
     }
 
-    let read_only = opts.read_only;
     let reactor_for_intents = reactor.clone();
-    let OpenedIntents {
-        intents,
-        locations,
-        read_only_was_clean,
-    } = drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
+    drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, async move {
         let mut intents = Vec::with_capacity(plans.len());
         let mut locations = Vec::with_capacity(plans.len());
         let mut ro_clean = true;
@@ -860,11 +811,20 @@ pub(super) fn assemble_core(
             locations,
             read_only_was_clean: ro_clean,
         })
-    })??;
+    })?
+}
 
-    let intent_missing: Vec<bool> = intents.iter().map(Option::is_none).collect();
-    let mut data_inits: Vec<DataMemberInit<Dev>> = Vec::with_capacity(assembly.data.len());
-    for (md, dev) in assembly.data.iter().zip(data_devs) {
+fn build_boot_member_inits(
+    data: &[MemberDisk<UringDev>],
+    parity: &[MemberDisk<UringDev>],
+    data_devs: Vec<Option<Dev>>,
+    parity_devs: Vec<Option<Dev>>,
+    intents: Vec<Option<IntentLog<Dev>>>,
+    io_align: u32,
+    read_only: bool,
+) -> Result<BootMemberInits> {
+    let mut data_inits: Vec<DataMemberInit<Dev>> = Vec::with_capacity(data.len());
+    for (md, dev) in data.iter().zip(data_devs) {
         let slot = DataSlot::new(md.member.slot())
             .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot()))?;
         let init = match dev {
@@ -873,7 +833,7 @@ pub(super) fn assemble_core(
                 len_bytes: md.payload_len,
                 io_align,
             },
-            Some(_) if md.member.state == MemberState::Failed && opts.read_only => {
+            Some(_) if md.member.state == MemberState::Failed && read_only => {
                 DataMemberInit::Failed {
                     slot,
                     len_bytes: md.payload_len,
@@ -888,12 +848,12 @@ pub(super) fn assemble_core(
         data_inits.push(init);
     }
 
-    let mut parity_inits: Vec<ParityMemberInit<Dev>> = Vec::with_capacity(assembly.parity.len());
-    for ((md, dev), intent) in assembly.parity.iter().zip(parity_devs).zip(intents) {
+    let mut parity_inits: Vec<ParityMemberInit<Dev>> = Vec::with_capacity(parity.len());
+    for ((md, dev), intent) in parity.iter().zip(parity_devs).zip(intents) {
         let kind = ParityKind::try_from(md.member.slot())
             .map_err(|e| anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot()))?;
         let is_absent = md.dev.is_none();
-        let init = if is_absent && md.member.state == MemberState::Ok && opts.read_only {
+        let init = if is_absent && md.member.state == MemberState::Ok && read_only {
             ParityMemberInit::Absent {
                 kind,
                 len_bytes: md.payload_len,
@@ -917,6 +877,155 @@ pub(super) fn assemble_core(
         };
         parity_inits.push(init);
     }
+    Ok(BootMemberInits {
+        data: data_inits,
+        parity: parity_inits,
+    })
+}
+
+/// Assemble the pool across GPT Partition 2 and host `config.img` replicas,
+/// wrap every member and intent log in [`MeteredUringDev`] sharing one
+/// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`],
+/// [`ConfigManager`], and [`BootContext`].
+///
+/// Leaves `channel`'s eventfd armed on `reactor` with `doorbell_buf` so the
+/// coordinator service loop can enter immediately upon return.
+pub(super) fn assemble_core(
+    devices: &[PathBuf],
+    opts: &StartOptions,
+    reactor: &UringReactor,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+) -> Result<BootAssembly> {
+    let started_at = Instant::now();
+    let boot_id = generate_boot_id()?;
+    let reactor_rc = Rc::new(reactor.clone());
+    let mut assembly = assemble_for_daemon(devices, &opts.to_open_pool_options(), &reactor_rc)?;
+
+    // Arm the coordinator's wakeup eventfd now so offloaded host-config futures
+    // driven during boot wake `UringReactor::submit_and_drain` immediately.
+    reactor.arm_doorbell(
+        channel.eventfd_raw(),
+        &mut **doorbell_buf as *mut u64 as *mut u8,
+    )?;
+
+    let mut meta = assembly.meta.clone();
+    let mut seqno = assembly.seqno;
+    let mut mirror = assembly.mirror;
+    let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
+
+    if !opts.read_only {
+        let (m, _) = drive_boot_mirror_op(
+            exe,
+            reactor,
+            channel,
+            doorbell_buf,
+            mirror,
+            &mut boot_degraded_hosts,
+            "roll forward config",
+            false,
+            |mut mirror| async move {
+                let res = mirror.roll_forward_reporting_failed().await;
+                (mirror, res)
+            },
+        )?;
+        mirror = m;
+    }
+
+    let FenceBootOutcome {
+        mirror,
+        meta: fenced_meta,
+        seqno: fenced_seqno,
+    } = fence_absent_parity_at_boot(
+        exe,
+        reactor,
+        channel,
+        doorbell_buf,
+        mirror,
+        &mut assembly.data,
+        &mut assembly.parity,
+        opts,
+        &mut boot_degraded_hosts,
+    )?;
+    if let (Some(m), Some(s)) = (fenced_meta, fenced_seqno) {
+        meta = m;
+        seqno = s;
+    }
+
+    let layout = meta.to_layout().context("config geometry")?;
+    let array_guid = meta.array_guid.as_guid();
+
+    // Per-member lock-free OS latency blocks (keyed by DiskRef, shared across
+    // payload + intent + config handles for each physical disk and peeked by
+    // `ferraid-obs` across threads).
+    let mut dev_telemetry: BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>> = BTreeMap::new();
+
+    // Data members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Data).
+    let mut data_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.data.len());
+    for (i, md) in assembly.data.iter().enumerate() {
+        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        dev_telemetry.insert(DiskRef::Data(i as u32), Arc::clone(&telem));
+        let dev = md
+            .dev
+            .as_ref()
+            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Data));
+        data_devs.push(dev);
+    }
+    let vdev_sizes: Vec<u64> = assembly.data.iter().map(|md| md.payload_len).collect();
+
+    // Parity members: pre-sliced payload devices wrapped in MeteredUringDev(IoClass::Parity).
+    let mut parity_devs: Vec<Option<Dev>> = Vec::with_capacity(assembly.parity.len());
+    let mut parity_telems: Vec<Arc<AtomicDiskTelemetry>> =
+        Vec::with_capacity(assembly.parity.len());
+    for (j, md) in assembly.parity.iter().enumerate() {
+        let telem = Arc::new(AtomicDiskTelemetry::new(started_at));
+        dev_telemetry.insert(DiskRef::Parity(j as u32), Arc::clone(&telem));
+        parity_telems.push(Arc::clone(&telem));
+        let dev = md
+            .dev
+            .as_ref()
+            .map(|d| MeteredUringDev::with_telemetry(d.clone(), telem, IoClass::Parity));
+        parity_devs.push(dev);
+    }
+
+    // Derive parity coverage from the persisted `ArrayMeta.io_align` so a
+    // degraded 512 B boot can never shrink coverage below a 4 KiB member's tail.
+    let io_align = meta.io_align;
+    let parity_cover =
+        layout.required_parity_len_aligned(vdev_sizes.iter().copied(), u64::from(io_align));
+
+    let OpenedIntents {
+        intents,
+        locations,
+        read_only_was_clean,
+    } = open_boot_parity_intents(
+        exe,
+        reactor,
+        channel,
+        doorbell_buf,
+        &assembly.parity,
+        &assembly.intent_log_dir,
+        &parity_telems,
+        &layout,
+        array_guid,
+        parity_cover,
+        opts.read_only,
+    )?;
+
+    let intent_missing: Vec<bool> = intents.iter().map(Option::is_none).collect();
+    let BootMemberInits {
+        data: data_inits,
+        parity: parity_inits,
+    } = build_boot_member_inits(
+        &assembly.data,
+        &assembly.parity,
+        data_devs,
+        parity_devs,
+        intents,
+        io_align,
+        opts.read_only,
+    )?;
 
     let core: Rc<Core> = ArrayCore::new(layout, io_align, data_inits, parity_inits)
         .context("array assembly failed")?;
@@ -937,7 +1046,6 @@ pub(super) fn assemble_core(
                 md.member.part_uuid.as_guid(),
                 MemberRuntime {
                     dev_path: md.path.display().to_string(),
-                    meta_path: md.meta_path.clone(),
                     dev_inode: md.dev.as_ref().and_then(UringDev::dev_inode),
                     failure_reason: None,
                 },

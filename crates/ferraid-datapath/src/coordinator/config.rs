@@ -28,6 +28,79 @@ use super::mailbox::{EventfdDoorbell, wake_doorbell};
 use crate::disk::assemble::MirrorReplicaTag;
 use crate::io::uring_dev::UringDev;
 
+/// Shared retry/eject decision table for [`ConfigMirror`] mutations across
+/// boot recovery (`drive_boot_mirror_op`) and live commits
+/// (`ConfigCommitGuard::commit`).
+pub(super) enum MirrorRetryAction<T> {
+    Succeeded(T),
+    CommittedWithOptionalHostDrop {
+        failed_host: Option<ReplicaId>,
+        err: ConfigStoreError,
+    },
+    EjectDiskAndRetry {
+        id: ReplicaId,
+        err: ferraid_core::blockdev::DevError,
+    },
+    EjectHostAndRetry {
+        id: ReplicaId,
+        err: ConfigStoreError,
+    },
+    Fatal(ConfigStoreError),
+    LastDiskReplica(ferraid_core::blockdev::DevError),
+    LastHostReplica(ConfigStoreError),
+}
+
+pub(super) fn classify_mirror_op_outcome<T>(
+    res: Result<T, (Option<FailedReplica>, ConfigStoreError)>,
+    prev_seqno: u64,
+    new_seqno: u64,
+    total_replicas: usize,
+    break_on_seqno_advance: bool,
+    allow_disk_fatal_eject: bool,
+    allow_non_dev_host_eject: bool,
+) -> MirrorRetryAction<T> {
+    match res {
+        Ok(val) => MirrorRetryAction::Succeeded(val),
+        Err((failed, err)) if break_on_seqno_advance && new_seqno > prev_seqno => {
+            let failed_host = match failed {
+                Some(FailedReplica {
+                    id: id @ ReplicaId::Host(_),
+                    ..
+                }) if total_replicas > 1 => Some(id),
+                _ => None,
+            };
+            MirrorRetryAction::CommittedWithOptionalHostDrop { failed_host, err }
+        }
+        Err((
+            Some(FailedReplica {
+                id: id @ ReplicaId::Disk(_),
+                ..
+            }),
+            ConfigStoreError::Dev(e),
+        )) if allow_disk_fatal_eject && e.is_fatal() => {
+            if total_replicas > 1 {
+                MirrorRetryAction::EjectDiskAndRetry { id, err: e }
+            } else {
+                MirrorRetryAction::LastDiskReplica(e)
+            }
+        }
+        Err((
+            Some(FailedReplica {
+                id: id @ ReplicaId::Host(_),
+                ..
+            }),
+            err,
+        )) if allow_non_dev_host_eject || matches!(err, ConfigStoreError::Dev(_)) => {
+            if total_replicas > 1 {
+                MirrorRetryAction::EjectHostAndRetry { id, err }
+            } else {
+                MirrorRetryAction::LastHostReplica(err)
+            }
+        }
+        Err((_, err)) => MirrorRetryAction::Fatal(err),
+    }
+}
+
 /// Coordinator-supplied side-effect hooks for [`ConfigCommitGuard::commit`].
 pub(super) trait CommitHooks {
     fn doorbell(&self) -> Option<&Arc<EventfdDoorbell>> {
@@ -332,22 +405,29 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                 failed_disk_pu.map(PayloadPartUuid::as_guid),
             );
 
-            match res {
-                Ok(seqno) => {
+            let (new_seqno, total_replicas) = {
+                let m = self.mirror_mut();
+                (m.seqno(), m.total_replicas())
+            };
+            match classify_mirror_op_outcome(
+                res,
+                prev_seqno,
+                new_seqno,
+                total_replicas,
+                true,
+                true,
+                true,
+            ) {
+                MirrorRetryAction::Succeeded(seqno) => {
                     let committed = self.mirror_mut().current();
                     self.mgr.refresh_doc_seqno(committed.clone(), seqno);
                     hooks.on_committed(&committed, seqno);
                     return Ok(seqno);
                 }
-                Err((failed, err)) if self.mirror_mut().seqno() > prev_seqno => {
+                MirrorRetryAction::CommittedWithOptionalHostDrop { failed_host, err } => {
                     // Phase 1 succeeded everywhere and RAM already committed
                     // `mirror.seqno()`. Do NOT re-run `edit` or fail the commit.
-                    if let Some(FailedReplica {
-                        id: id @ ReplicaId::Host(_),
-                        ..
-                    }) = failed
-                        && self.mirror_mut().total_replicas() > 1
-                    {
+                    if let Some(id) = failed_host {
                         self.record_failed_host(id, &err, hooks);
                     }
                     let (committed, committed_seqno) = {
@@ -359,36 +439,25 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                     hooks.on_committed(&committed, committed_seqno);
                     return Ok(committed_seqno);
                 }
-                Err((
-                    Some(FailedReplica {
-                        id: id @ ReplicaId::Disk(_),
-                        ..
-                    }),
-                    ConfigStoreError::Dev(e),
-                )) if e.is_fatal() => {
-                    if self.mirror_mut().total_replicas() > 1
-                        && let Some(dead_pu) = failed_disk_pu
-                    {
+                MirrorRetryAction::EjectDiskAndRetry { id, .. } => {
+                    if let Some(dead_pu) = failed_disk_pu {
                         hooks.on_disk_fatal(&doc_before, dead_pu);
                         self.drop_replica(id);
                         continue;
                     }
+                    return Err("config commit failed on disk replica with unknown UUID".into());
+                }
+                MirrorRetryAction::LastDiskReplica(e) => {
                     return Err(format!("config commit failed on last replica: {e}"));
                 }
-                Err((
-                    Some(FailedReplica {
-                        id: id @ ReplicaId::Host(_),
-                        ..
-                    }),
-                    err,
-                )) => {
-                    if self.mirror_mut().total_replicas() > 1 {
-                        self.record_failed_host(id, &err, hooks);
-                        continue;
-                    }
+                MirrorRetryAction::EjectHostAndRetry { id, err } => {
+                    self.record_failed_host(id, &err, hooks);
+                    continue;
+                }
+                MirrorRetryAction::LastHostReplica(err) => {
                     return Err(format!("config commit failed on last host replica: {err}"));
                 }
-                Err((_, err)) => {
+                MirrorRetryAction::Fatal(err) => {
                     return Err(format!("config commit failed: {err}"));
                 }
             }

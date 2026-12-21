@@ -580,7 +580,6 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
         ),
         expected_meta_uuid: Some(MetaPartUuid::from_guid(resumed_meta_uuid.as_guid()).unwrap()),
         array_name: "resumepool".into(),
-        separate_meta_path: None,
     };
     let target = VerifiedTarget::for_existing_member(
         disk.path().to_path_buf(),
@@ -670,7 +669,6 @@ fn prepare_spare_disk_resuming_without_expected_uuid_refuses_reformat() {
         resuming: true,
         expected_payload_uuid: None,
         expected_meta_uuid: None,
-        separate_meta_path: None,
     };
     let err = prepare_spare_disk(&target, &spec)
         .err()
@@ -774,7 +772,6 @@ fn prepare_spare_disk_formats_strictly_through_held_fd_immune_to_path_swap() {
         expected_payload_uuid: None,
         expected_meta_uuid: None,
         array_name: "p05pool".into(),
-        separate_meta_path: None,
     };
     let layout = prepare_spare_disk(&target, &spec).expect("prepare_spare_disk must succeed");
     let payload_pu = match layout {
@@ -1110,4 +1107,14 @@ fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
         probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20).is_none(),
         "raw container matching array_guid must be wiped when allow_unowned_pool_headers=true"
     );
+}
+
+#[test]
+fn partition_spare_refuses_config_even_on_self_replace() {
+    let p = std::path::Path::new("/dev/nvme0n1p3");
+    assert!(super::spare::validate_partition_spare_spec(p, false).is_ok());
+    let err = super::spare::validate_partition_spare_spec(p, true).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("kernel partition node"), "unexpected: {msg}");
+    assert!(msg.contains("--config-placement host"), "unexpected: {msg}");
 }

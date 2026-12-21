@@ -889,16 +889,40 @@ pub fn lookup_kernel_partition_for_dev(dev_num: (u32, u32)) -> Option<KernelPart
     lookup_kernel_partition_table(dev_num.0, dev_num.1, parent)
 }
 
-/// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
-/// device path.
-pub(crate) fn lookup_kernel_partition_table_by_path(
-    path: &Path,
-) -> Option<KernelPartitionIdentity> {
-    let md = fs::metadata(path).ok()?;
-    if !md.file_type().is_block_device() {
-        return None;
+/// Typed failure returned by [`verified_kernel_partition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KernelPartVerifyError {
+    MissingParentGpt,
+    TypeMismatch { expected: String, got: String },
+    PartUuidMismatch { expected: PartUuid, got: PartUuid },
+}
+
+/// Resolve and verify a kernel partition node's parent GPT entry against
+/// optional expected `GPT` type GUID and `PARTUUID`.
+pub(crate) fn verified_kernel_partition(
+    dev_num: (u32, u32),
+    expected_type_guid: Option<&str>,
+    expected_part_uuid: Option<PartUuid>,
+) -> std::result::Result<KernelPartitionIdentity, KernelPartVerifyError> {
+    let id =
+        lookup_kernel_partition_for_dev(dev_num).ok_or(KernelPartVerifyError::MissingParentGpt)?;
+    if let Some(expected) = expected_type_guid
+        && !crate::disk::identity_bind::guid_eq(&id.gpt_type_guid, expected)
+    {
+        return Err(KernelPartVerifyError::TypeMismatch {
+            expected: expected.to_string(),
+            got: id.gpt_type_guid,
+        });
     }
-    lookup_kernel_partition_for_dev(rdev_major_minor(md.rdev()))
+    if let Some(expected) = expected_part_uuid
+        && id.part_uuid != expected
+    {
+        return Err(KernelPartVerifyError::PartUuidMismatch {
+            expected,
+            got: id.part_uuid,
+        });
+    }
+    Ok(id)
 }
 
 /// Acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on an already

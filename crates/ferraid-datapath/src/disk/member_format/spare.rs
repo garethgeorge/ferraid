@@ -1,21 +1,16 @@
-use std::path::PathBuf;
-
 use anyhow::{Context, Result, bail};
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 
-use super::gpt_member::{member_payload_label, probe_zero_touch_member};
-use crate::disk::device::{
-    ExclusiveBacking, ReadWrite, lookup_kernel_partition_table, open_exclusive_backing,
-    resolve_parent_dev_num,
+use super::gpt_member::{
+    MemberGptWrite, member_payload_label, probe_zero_touch_member, write_and_lookup_member_gpt,
 };
+use crate::disk::device::ReadWrite;
 use crate::disk::gpt::{
-    self, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid, plan_member_gpt, reread_partition_table,
-    try_read_gpt_any_lbs, write_gpt_layout,
+    self, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
+    FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid, plan_member_gpt, try_read_gpt_any_lbs,
 };
-use crate::disk::identity_bind::guid_eq;
-use crate::disk::preflight::{VerifiedTarget, check_mounts_and_holders_for_backing};
+use crate::disk::preflight::VerifiedTarget;
 
 /// Specification parameters for single-pass offloaded live spare preparation
 /// ([`prepare_spare_disk`]). Geometry and backing file descriptor come strictly
@@ -37,7 +32,6 @@ pub struct SparePrepSpec {
     /// `old_member.meta_part_uuid` on self-replace; `None` otherwise).
     pub expected_meta_uuid: Option<MetaPartUuid>,
     pub array_name: String,
-    pub separate_meta_path: Option<PathBuf>,
 }
 
 /// Result of single-pass [`prepare_spare_disk`] returned to coordinator replace.
@@ -52,12 +46,10 @@ pub enum PreparedSpareLayout {
         payload_len: u64,
         meta_range: Option<(u64, u64)>,
     },
-    /// Kernel partition node bound directly (+ optional sibling metadata node).
+    /// Payload-only kernel partition node bound directly (external host config & intent).
     PartitionNode {
         part_uuid: PayloadPartUuid,
-        meta_part_uuid: Option<MetaPartUuid>,
         payload_len: u64,
-        separate_meta: Option<(PathBuf, ExclusiveBacking<ReadWrite>)>,
     },
 }
 
@@ -103,6 +95,22 @@ fn reusable_member_gpt(
     Some((payload, Some(meta)))
 }
 
+/// Clean 2-mode disk policy: kernel partition leaves are strictly payload-only
+/// (external host config and intent) and cannot host Ferraid metadata partitions.
+pub(super) fn validate_partition_spare_spec(
+    spare_path: &std::path::Path,
+    has_config: bool,
+) -> Result<()> {
+    if has_config {
+        bail!(
+            "device {} is a kernel partition node; partition leaves cannot host \
+             Ferraid metadata partitions (use whole disks or --config-placement host)",
+            spare_path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Validate AND prepare a replacement / self-reattached / resumed spare disk
 /// in a single blocking pass (called via `smol::unblock`), operating strictly
 /// on the caller's held [`VerifiedTarget<ReadWrite>`] file descriptor (zero
@@ -119,8 +127,9 @@ pub fn prepare_spare_disk(
     let logical_bs = u64::from(backing.logical_bs()).max(512);
     let file = backing.as_file();
 
-    // Case A: kernel partition node (self-reattach with sibling metadata node, or no-config partition).
+    // Case A: kernel partition node (strictly payload-only; external host config & intent).
     if is_part {
+        validate_partition_spare_spec(spare_path, spec.has_config)?;
         let probed = probe_zero_touch_member(spare_path, backing)?;
         if spec.resuming
             && let Some(expected_pu) = spec.expected_payload_uuid
@@ -140,97 +149,9 @@ pub fn prepare_spare_disk(
                 spec.required_len
             );
         }
-
-        if spec.has_config {
-            if !spec.self_replace {
-                bail!(
-                    "replacement device {} is a partition node; this pool requires a whole disk \
-                     to format payload + metadata partitions",
-                    spare_path.display()
-                );
-            }
-            let Some(ref meta_path) = spec.separate_meta_path else {
-                bail!(
-                    "reattach payload partition {} missing separate metadata partition path",
-                    spare_path.display()
-                );
-            };
-            let meta_backing = open_exclusive_backing::<ReadWrite>(meta_path)
-                .with_context(|| format!("open metadata partition {}", meta_path.display()))?;
-            check_mounts_and_holders_for_backing(meta_path, &meta_backing)
-                .with_context(|| format!("preflight metadata partition {}", meta_path.display()))?;
-            if !meta_backing.is_partition() {
-                bail!(
-                    "metadata path {} for reattach payload partition {} is not a kernel partition node",
-                    meta_path.display(),
-                    spare_path.display()
-                );
-            }
-            let payload_parent = resolve_parent_dev_num(backing.dev_num().0, backing.dev_num().1);
-            let meta_parent =
-                resolve_parent_dev_num(meta_backing.dev_num().0, meta_backing.dev_num().1);
-            if payload_parent.is_none() || meta_parent != payload_parent {
-                bail!(
-                    "metadata partition {} does not share a parent whole disk with payload partition {}",
-                    meta_path.display(),
-                    spare_path.display()
-                );
-            }
-            let meta_parent_dev = meta_parent.expect("checked Some above");
-            let meta_id = lookup_kernel_partition_table(
-                meta_backing.dev_num().0,
-                meta_backing.dev_num().1,
-                meta_parent_dev,
-            )
-            .with_context(|| {
-                format!(
-                    "metadata partition {} has no verified parent GPT partition entry",
-                    meta_path.display()
-                )
-            })?;
-            if !guid_eq(&meta_id.gpt_type_guid, FERRAID_META_TYPE_GUID) {
-                bail!(
-                    "metadata partition {} has GPT type {}, expected {FERRAID_META_TYPE_GUID}",
-                    meta_path.display(),
-                    meta_id.gpt_type_guid
-                );
-            }
-            let meta_part_uuid = MetaPartUuid::from_guid(meta_id.part_uuid.as_guid())
-                .with_context(|| {
-                    format!(
-                        "metadata partition {} has all-zero PARTUUID",
-                        meta_path.display()
-                    )
-                })?;
-            if let Some(expected_mu) = spec.expected_meta_uuid
-                && meta_part_uuid != expected_mu
-            {
-                bail!(
-                    "metadata partition {} carries PARTUUID {} != expected {expected_mu}",
-                    meta_path.display(),
-                    meta_part_uuid
-                );
-            }
-            let meta_len = meta_backing.len_bytes();
-            if meta_len < CONFIG_MIN_BYTES {
-                bail!(
-                    "metadata partition {} too small ({meta_len} B < {CONFIG_MIN_BYTES} B)",
-                    meta_path.display()
-                );
-            }
-            return Ok(PreparedSpareLayout::PartitionNode {
-                part_uuid: probed.part_uuid,
-                meta_part_uuid: Some(meta_part_uuid),
-                payload_len: probed.usable_bytes,
-                separate_meta: Some((meta_path.clone(), meta_backing)),
-            });
-        }
-
         return Ok(PreparedSpareLayout::PartitionNode {
             part_uuid: probed.part_uuid,
-            meta_part_uuid: None,
             payload_len: probed.usable_bytes,
-            separate_meta: None,
         });
     }
 
@@ -318,32 +239,22 @@ pub fn prepare_spare_disk(
 
     let disk_guid = generate_gpt_uuid()?;
     let specs = planned.partitions();
-    let table =
-        write_gpt_layout(file, dev_len, logical_bs, disk_guid, &specs).context("write GPT")?;
-    if let Err(e) = reread_partition_table(file) {
-        log::debug!("BLKRRPART on spare {} skipped: {e:#}", spare_path.display());
-    }
-
-    let tl = table.logical_bs;
-    let payload = table
-        .find_by_part_uuid(planned_payload_uuid)
-        .with_context(|| {
-            format!("spare GPT missing written payload partition {planned_payload_uuid}")
-        })?;
-    let meta_opt = match planned_meta_uuid {
-        Some(mu) => Some(
-            table
-                .find_by_part_uuid(mu)
-                .with_context(|| format!("spare GPT missing written metadata partition {mu}"))?,
-        ),
-        None => None,
-    };
+    let written = write_and_lookup_member_gpt(MemberGptWrite {
+        path: spare_path,
+        file,
+        dev_len,
+        logical_bs,
+        disk_guid,
+        specs: &specs,
+        payload_uuid: planned_payload_uuid,
+        meta_uuid: planned_meta_uuid,
+    })?;
     Ok(PreparedSpareLayout::WholeDisk {
         reused_existing: false,
         part_uuid: planned_payload_uuid,
         meta_part_uuid: planned_meta_uuid,
-        payload_start: payload.start_bytes(tl),
-        payload_len: payload.len_bytes(tl),
-        meta_range: meta_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
+        payload_start: written.payload_start,
+        payload_len: written.payload_len,
+        meta_range: written.meta_range,
     })
 }

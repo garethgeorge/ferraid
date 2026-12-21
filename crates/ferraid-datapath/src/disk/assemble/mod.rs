@@ -195,8 +195,6 @@ pub struct MemberDisk<D> {
     pub meta_dev: Option<D>,
     /// Backing payload device path (empty when absent).
     pub path: PathBuf,
-    /// Separate metadata partition path when Partition 2 is a distinct kernel node.
-    pub meta_path: Option<PathBuf>,
     /// Dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition slice when resolved.
     pub intent_part: Option<(D, IntentLocation)>,
     /// True when this member was `MemberState::Ok` in config but absent on disk.
@@ -236,8 +234,6 @@ pub struct OfflineDisk {
     pub meta_dev: Option<FileDev>,
     /// Dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition slice when resolved.
     pub intent_part: Option<(FileDev, IntentLocation)>,
-    /// Separate Partition 2 path when distinct from `path`.
-    pub meta_path: Option<PathBuf>,
     pub payload_len: u64,
     /// Backing `DeviceKey` for payload slice (indexes into [`OfflinePool::locks`]).
     pub payload_key: Option<DeviceKey>,

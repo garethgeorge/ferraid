@@ -23,7 +23,7 @@ use super::{
 };
 use crate::disk::device::{
     AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
-    lookup_kernel_partition_table_by_path, resolve_parent_dev_num,
+    resolve_parent_dev_num,
 };
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{
@@ -43,7 +43,6 @@ struct ResolvedCoords {
     payload_len: u64,
     meta: Option<SliceCoord>,
     path: PathBuf,
-    meta_path: Option<PathBuf>,
     intent_part: Option<(SliceCoord, IntentLocation)>,
     intent_path: Option<PathBuf>,
 }
@@ -115,21 +114,20 @@ fn try_open_partition_leaf_for_member(
     if !is_block_partition(&canon) {
         return Ok(None);
     }
-    let Some(id) = lookup_kernel_partition_table_by_path(&canon) else {
-        return Ok(None);
-    };
-    if id.part_uuid != m.part_uuid.into() {
-        return Ok(None);
-    }
-    if identity_bind::is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
-        return Ok(None);
-    }
     let Ok(md) = std::fs::metadata(&canon) else {
         return Ok(None);
     };
     let Some((key, dev_num, true)) = device_key_for(&md) else {
         return Ok(None);
     };
+    let Ok(id) =
+        crate::disk::device::verified_kernel_partition(dev_num, None, Some(m.part_uuid.into()))
+    else {
+        return Ok(None);
+    };
+    if identity_bind::is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
+        return Ok(None);
+    }
     let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
     store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
@@ -138,6 +136,17 @@ fn try_open_partition_leaf_for_member(
         return Err(AssembleError::InvalidMemberBacking {
             detail: format!(
                 "member '{}' ({}) partition leaf {} too small: need {usable} B, partition has {dev_len} B",
+                m.label(),
+                m.part_uuid,
+                canon.display()
+            ),
+        }
+        .into());
+    }
+    if m.intent_part_uuid().is_some() {
+        return Err(AssembleError::InvalidMemberBacking {
+            detail: format!(
+                "member '{}' ({}) is a kernel partition leaf ({}) and cannot use a dedicated GPT intent partition; use external host intent logs",
                 m.label(),
                 m.part_uuid,
                 canon.display()
@@ -161,7 +170,6 @@ fn try_open_partition_leaf_for_member(
         payload_len: usable,
         meta: None,
         path: canon,
-        meta_path: None,
         intent_part,
         intent_path,
     }))
@@ -331,45 +339,46 @@ fn open_pool_locked(
         .collect();
     let bind_res = bind_array_members(&p1_meta, &all_cands);
 
-    // Compute `rw_keys` strictly from active `p1_meta` (active Ok P2 config
-    // slices + active parity members' resolved dedicated intent partitions).
-    let mut rw_keys: BTreeSet<DeviceKey> = active_disk_reps.iter().map(|r| r.key).collect();
-    for m in p1_meta.members_of(MemberRole::Parity) {
-        let Some(intent_uuid) = m.intent_part_uuid() else {
-            continue;
-        };
-        let anchor = if let Some(binding) = bind_res.binding_for(m.part_uuid.as_guid())
-            && let Some((disk, slice)) =
-                find_slice_for_candidate(&selected.disks, &binding.candidate)
-        {
-            anchor_for_slice(disk, slice)
-        } else {
-            ParityDiskAnchor::default()
-        };
-        if let Ok(Some(resolved)) =
-            resolve_from_probed_disks(&m.label(), intent_uuid, &anchor, &selected.disks)
-        {
-            rw_keys.insert(resolved.key);
+    // Compute `rw_keys` only on offline read-write opens (daemon & RO boots never consult it).
+    let mut rw_keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    if mode == OpenMode::Offline && !read_only {
+        rw_keys.extend(active_disk_reps.iter().map(|r| r.key));
+        for m in p1_meta.members_of(MemberRole::Parity) {
+            let Some(intent_uuid) = m.intent_part_uuid() else {
+                continue;
+            };
+            let anchor = if let Some(binding) = bind_res.binding_for(m.part_uuid.as_guid())
+                && let Some((disk, slice)) =
+                    find_slice_for_candidate(&selected.disks, &binding.candidate)
+            {
+                anchor_for_slice(disk, slice)
+            } else {
+                ParityDiskAnchor::default()
+            };
+            if let Ok(Some(resolved)) =
+                resolve_from_probed_disks(&m.label(), intent_uuid, &anchor, &selected.disks)
+            {
+                rw_keys.insert(resolved.key);
+            }
         }
-    }
-    // Explicit offline RW opt-in (e.g. `remove --wipe-metadata` on `!has_config` targets).
-    if mode == OpenMode::Offline
-        && !read_only
-        && let Some(ref spec) = opts.rw_member_spec
-        && let Ok(target) = p1_meta.resolve_member_spec(spec)
-    {
-        if let Some(binding) = bind_res.binding_for(target.part_uuid.as_guid())
-            && let Some((disk, _)) = find_slice_for_candidate(&selected.disks, &binding.candidate)
+        // Explicit offline RW opt-in (e.g. `remove --wipe-metadata` on `!has_config` targets).
+        if let Some(ref spec) = opts.rw_member_spec
+            && let Ok(target) = p1_meta.resolve_member_spec(spec)
         {
-            rw_keys.insert(disk.key);
-        }
-        if let Some(mpu) = target.meta_part_uuid
-            && let Some(rep) = selected
-                .disk_config_slices
-                .iter()
-                .find(|r| r.part_uuid == Some(mpu))
-        {
-            rw_keys.insert(rep.key);
+            if let Some(binding) = bind_res.binding_for(target.part_uuid.as_guid())
+                && let Some((disk, _)) =
+                    find_slice_for_candidate(&selected.disks, &binding.candidate)
+            {
+                rw_keys.insert(disk.key);
+            }
+            if let Some(mpu) = target.meta_part_uuid
+                && let Some(rep) = selected
+                    .disk_config_slices
+                    .iter()
+                    .find(|r| r.part_uuid == Some(mpu))
+            {
+                rw_keys.insert(rep.key);
+            }
         }
     }
 
@@ -386,6 +395,19 @@ fn open_pool_locked(
         let Some(meta_uuid) = rep.part_uuid else {
             continue;
         };
+        if selected
+            .disks
+            .iter()
+            .any(|d| d.key == rep.key && d.is_partition)
+        {
+            return Err(AssembleError::InvalidMemberBacking {
+                detail: format!(
+                    "standalone metadata partition leaf {} is unsupported; use whole disks or --config-placement host",
+                    rep.path.display()
+                ),
+            }
+            .into());
+        }
         match store.slice_file_dev(
             rep.key,
             &rep.path,
@@ -646,8 +668,6 @@ fn open_pool_locked(
                     })
                 })
             });
-            let meta_path = any_rep
-                .and_then(|r| (r.slice_off == 0 && disk.key != r.key).then(|| r.path.clone()));
             present.insert(
                 m.part_uuid.as_guid(),
                 ResolvedCoords {
@@ -659,7 +679,6 @@ fn open_pool_locked(
                     payload_len: usable,
                     meta: meta_coord,
                     path: slice.path.clone(),
-                    meta_path,
                     intent_part,
                     intent_path,
                 },
@@ -716,7 +735,6 @@ fn open_pool_locked(
                     payload_len: m.usable_bytes,
                     meta: meta_coord,
                     path: r.path.clone(),
-                    meta_path: (r.slice_off == 0).then(|| r.path.clone()),
                     intent_part,
                     intent_path,
                 },
@@ -823,7 +841,6 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
                 dev,
                 meta_dev,
                 intent_part,
-                meta_path: rc.meta_path,
                 payload_len: rc.payload_len,
                 payload_key,
                 meta_key,
@@ -910,7 +927,6 @@ pub fn assemble_for_daemon(
                 payload_len: rc.payload_len,
                 meta_dev,
                 path: rc.path,
-                meta_path: rc.meta_path,
                 intent_part,
                 absent_ok: false,
             })
@@ -922,7 +938,6 @@ pub fn assemble_for_daemon(
         payload_len,
         meta_dev: None,
         path: PathBuf::new(),
-        meta_path: None,
         intent_part: None,
         absent_ok,
     };

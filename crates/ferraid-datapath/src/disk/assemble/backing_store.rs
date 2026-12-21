@@ -8,8 +8,8 @@ use ferraid_core::meta::PartUuid;
 
 use super::AssembleError;
 use crate::disk::device::{
-    AccessMode, AnyExclusiveBacking, BackingOpenError, DeviceKey, lookup_kernel_partition_for_dev,
-    open_exclusive_backing_any, open_inspect_backing,
+    AccessMode, AnyExclusiveBacking, BackingOpenError, DeviceKey, KernelPartVerifyError,
+    open_exclusive_backing_any, open_inspect_backing, verified_kernel_partition,
 };
 use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
 use crate::disk::identity_bind::guid_eq;
@@ -184,111 +184,79 @@ impl BackingStore {
             (b.is_partition(), b.dev_num(), b.len_bytes())
         };
 
+        let drift = |detail: String| -> anyhow::Error {
+            AssembleError::DeviceDrift {
+                path: path.to_path_buf(),
+                detail,
+            }
+            .into()
+        };
+
         if whole_container {
             if is_part {
-                let id = lookup_kernel_partition_for_dev(dev_num).ok_or_else(|| {
-                    AssembleError::DeviceDrift {
-                        path: path.to_path_buf(),
-                        detail: format!(
+                verified_kernel_partition(dev_num, expected_type_guid, Some(expected_part_uuid))
+                    .map_err(|err| match err {
+                        KernelPartVerifyError::MissingParentGpt => drift(format!(
                             "claimed kernel partition {} ({expected_part_uuid}) lost verified parent GPT entry; retry assembly",
                             path.display()
-                        ),
-                    }
-                })?;
-                if id.part_uuid != expected_part_uuid {
-                    return Err(AssembleError::DeviceDrift {
-                        path: path.to_path_buf(),
-                        detail: format!(
-                            "claimed kernel partition {} PARTUUID changed after probe (expected {expected_part_uuid}, got {}); retry assembly",
-                            path.display(),
-                            id.part_uuid
-                        ),
-                    }
-                    .into());
-                }
-                if let Some(ty) = expected_type_guid
-                    && !guid_eq(&id.gpt_type_guid, ty)
-                {
-                    return Err(AssembleError::DeviceDrift {
-                        path: path.to_path_buf(),
-                        detail: format!(
-                            "claimed kernel partition {} GPT type changed after probe (expected {ty}, got {}); retry assembly",
-                            path.display(),
-                            id.gpt_type_guid
-                        ),
-                    }
-                    .into());
-                }
-                if expected_off != 0 || dev_len != expected_len {
-                    return Err(AssembleError::DeviceDrift {
-                        path: path.to_path_buf(),
-                        detail: format!(
-                            "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
+                        )),
+                        KernelPartVerifyError::PartUuidMismatch { expected, got } => drift(format!(
+                            "claimed kernel partition {} PARTUUID changed after probe (expected {expected}, got {got}); retry assembly",
                             path.display()
-                        ),
-                    }
-                    .into());
+                        )),
+                        KernelPartVerifyError::TypeMismatch { expected, got } => drift(format!(
+                            "claimed kernel partition {} GPT type changed after probe (expected {expected}, got {got}); retry assembly",
+                            path.display()
+                        )),
+                    })?;
+                if expected_off != 0 || dev_len != expected_len {
+                    return Err(drift(format!(
+                        "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
+                        path.display()
+                    )));
                 }
             } else if !expected_off
                 .checked_add(expected_len)
                 .is_some_and(|end| end <= dev_len)
             {
-                return Err(AssembleError::DeviceDrift {
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
-                        path.display(),
-                        expected_off.saturating_add(expected_len)
-                    ),
-                }
-                .into());
+                return Err(drift(format!(
+                    "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
+                    path.display(),
+                    expected_off.saturating_add(expected_len)
+                )));
             }
             return Ok(());
         }
 
-        let gpt = self
-            .verified_gpt(key)
-            .ok_or_else(|| AssembleError::DeviceDrift {
-                path: path.to_path_buf(),
-                detail: format!(
-                    "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
-                    path.display()
-                ),
-            })?;
-        let part = gpt
-            .find_by_part_uuid(expected_part_uuid)
-            .ok_or_else(|| AssembleError::DeviceDrift {
-                path: path.to_path_buf(),
-                detail: format!(
-                    "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
-                    path.display()
-                ),
-            })?;
+        let gpt = self.verified_gpt(key).ok_or_else(|| {
+            drift(format!(
+                "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
+                path.display()
+            ))
+        })?;
+        let part = gpt.find_by_part_uuid(expected_part_uuid).ok_or_else(|| {
+            drift(format!(
+                "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
+                path.display()
+            ))
+        })?;
         let actual_off = part.start_bytes(gpt.logical_bs);
         let actual_len = part.len_bytes(gpt.logical_bs);
         if actual_off != expected_off || actual_len != expected_len {
-            return Err(AssembleError::DeviceDrift {
-                path: path.to_path_buf(),
-                detail: format!(
-                    "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
-                     (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
-                    path.display()
-                ),
-            }
-            .into());
+            return Err(drift(format!(
+                "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
+                 (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
+                path.display()
+            )));
         }
         if let Some(ty) = expected_type_guid {
             let actual_ty = part.type_guid_str();
             if !guid_eq(&actual_ty, ty) {
-                return Err(AssembleError::DeviceDrift {
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
-                         (expected {ty}, got {actual_ty}); retry assembly",
-                        path.display()
-                    ),
-                }
-                .into());
+                return Err(drift(format!(
+                    "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
+                     (expected {ty}, got {actual_ty}); retry assembly",
+                    path.display()
+                )));
             }
         }
         Ok(())

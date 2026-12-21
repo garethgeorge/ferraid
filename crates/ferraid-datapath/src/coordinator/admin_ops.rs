@@ -36,9 +36,13 @@ use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::planner::{
-    OnlinePoolContext, PlanError, derive_online_plan, verify_stateless_plan,
+    OnlinePoolContext, PlanError, derive_online_plan, derive_online_plan_with_probed,
+    probe_device_from_locked, verify_stateless_plan,
 };
-use crate::disk::preflight::{PreflightOpts, TargetRole, VerifiedTarget, preflight_locked_backing};
+use crate::disk::preflight::{
+    PreflightOpts, TargetRole, VerifiedTarget, preflight_locked_backing,
+    preflight_locked_with_signatures,
+};
 
 #[derive(Clone, Copy)]
 enum SweepKind {
@@ -200,17 +204,26 @@ impl CoordState {
         }
     }
 
+    fn begin_online_mutation(&self, op: &str, claim_rebuild: bool) -> Result<(), String> {
+        if self.boot.read_only {
+            return Err(format!("array is mounted read-only; `{op}` is disabled"));
+        }
+        if self.jobs.recovery.running() {
+            return Err("array is recovering".into());
+        }
+        if claim_rebuild && !self.jobs.rebuild.try_begin() {
+            return Err("a replace/rebuild is already running".into());
+        }
+        Ok(())
+    }
+
     fn on_disk_fail(
         self: &Rc<Self>,
         disk: String,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
-        if self.boot.read_only {
-            reply(Err("array is mounted read-only; `fail` is disabled".into()));
-            return;
-        }
-        if self.jobs.recovery.running() {
-            reply(Err("array is recovering".into()));
+        if let Err(e) = self.begin_online_mutation("fail", false) {
+            reply(Err(e));
             return;
         }
         let (dref, guid, _role) = match self.resolve(&disk) {
@@ -259,18 +272,19 @@ impl CoordState {
         force: bool,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
-        if self.boot.read_only {
-            reply(Err(
-                "array is mounted read-only; `replace` is disabled".into()
-            ));
-            return;
-        }
-        if self.jobs.recovery.running() {
-            reply(Err("array is recovering".into()));
-            return;
-        }
-        if !self.jobs.rebuild.try_begin() {
-            reply(Err("a replace/rebuild is already running".into()));
+        self.on_replace_with_preverified(disk, path, force, None, reply);
+    }
+
+    fn on_replace_with_preverified(
+        self: &Rc<Self>,
+        disk: String,
+        path: PathBuf,
+        force: bool,
+        pre_verified: Option<VerifiedTarget<ReadWrite>>,
+        reply: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        if let Err(e) = self.begin_online_mutation("replace", true) {
+            reply(Err(e));
             return;
         }
         let resolved = match self.resolve(&disk) {
@@ -281,7 +295,15 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, force, false, reply);
+        self.spawn_replace_with_offloaded_prep(
+            disk,
+            resolved,
+            path,
+            force,
+            false,
+            pre_verified,
+            reply,
+        );
     }
 
     fn on_disk_reattach(
@@ -289,18 +311,8 @@ impl CoordState {
         disk: String,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
-        if self.boot.read_only {
-            reply(Err(
-                "array is mounted read-only; `reattach` is disabled".into()
-            ));
-            return;
-        }
-        if self.jobs.recovery.running() {
-            reply(Err("array is recovering".into()));
-            return;
-        }
-        if !self.jobs.rebuild.try_begin() {
-            reply(Err("a replace/rebuild is already running".into()));
+        if let Err(e) = self.begin_online_mutation("reattach", true) {
+            reply(Err(e));
             return;
         }
         let resolved = match self.resolve(&disk) {
@@ -319,12 +331,13 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, true, reply);
+        self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, true, None, reply);
     }
 
     /// Offload blocking spare preflight, `stat`, and backing-device open +
     /// `flock` via `smol::unblock`, then drive [`ReplaceJob::run`] cleanly on
     /// the coordinator executor.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_replace_with_offloaded_prep(
         self: &Rc<Self>,
         disk: String,
@@ -332,6 +345,7 @@ impl CoordState {
         path: PathBuf,
         force: bool,
         is_reattach: bool,
+        pre_verified: Option<VerifiedTarget<ReadWrite>>,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
         let state = Rc::clone(self);
@@ -350,77 +364,88 @@ impl CoordState {
                 )));
                 return;
             }
-            let old_inode = state.dev_inode(old_guid);
-            let is_self_target = if is_reattach {
-                true
-            } else if old_inode.is_some() {
-                let probe_path = path.clone();
-                state
+            let (target, self_replace) = if let Some(verified) = pre_verified {
+                (verified, false)
+            } else {
+                let old_inode = state.dev_inode(old_guid);
+                let is_self_target = if is_reattach {
+                    true
+                } else if old_inode.is_some() {
+                    let probe_path = path.clone();
+                    state
+                        .run_offload(move || {
+                            std::fs::metadata(&probe_path)
+                                .ok()
+                                .map(|md| (md.dev(), md.ino()))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        == old_inode
+                } else {
+                    false
+                };
+                if is_self_target {
+                    if let Err(e) = state.ensure_member_failed_persisted(&disk, old_guid).await {
+                        state.jobs.rebuild.abort();
+                        reply(Err(e));
+                        return;
+                    }
+                    if let Some(old_pu) = PayloadPartUuid::try_new(old_guid) {
+                        state.config.lock().await.remove_replica(old_pu);
+                    }
+                    state.drain_failed_disk_inflight(dref).await;
+                }
+                let path_bg = path.clone();
+
+                let open_res = state
                     .run_offload(move || {
-                        std::fs::metadata(&probe_path)
+                        let backing = open_exclusive_backing::<ReadWrite>(&path_bg)
+                            .map_err(|e| format!("{e:#}"))?;
+                        let target_inode = backing
+                            .as_file()
+                            .metadata()
                             .ok()
-                            .map(|md| (md.dev(), md.ino()))
+                            .map(|md| (md.dev(), md.ino()));
+                        if is_reattach && old_inode.is_some() && target_inode != old_inode {
+                            return Err(format!(
+                                "reattach target {} changed identity (device/inode drift); \
+                                 refusing replacement",
+                                path_bg.display()
+                            ));
+                        }
+                        let self_replace = target_inode.is_some() && target_inode == old_inode;
+
+                        let verified = if self_replace {
+                            VerifiedTarget::for_existing_member(path_bg, backing)
+                        } else {
+                            let target_role = match role {
+                                MemberRole::Data => TargetRole::DataReplace,
+                                MemberRole::Parity => TargetRole::Parity,
+                            };
+                            preflight_locked_backing(
+                                &path_bg,
+                                backing,
+                                target_role,
+                                PreflightOpts {
+                                    adopt: false,
+                                    force,
+                                },
+                            )
+                        }
+                        .map_err(|e| format!("{e:#}"))?;
+                        Ok::<_, String>((verified, self_replace))
                     })
                     .await
-                    .ok()
-                    .flatten()
-                    == old_inode
-            } else {
-                false
-            };
-            if is_self_target {
-                if let Err(e) = state.ensure_member_failed_persisted(&disk, old_guid).await {
-                    state.jobs.rebuild.abort();
-                    reply(Err(e));
-                    return;
-                }
-                if let Some(old_pu) = PayloadPartUuid::try_new(old_guid) {
-                    state.config.lock().await.remove_replica(old_pu);
-                }
-                state.drain_failed_disk_inflight(dref).await;
-            }
-            let path_bg = path.clone();
+                    .map_err(|e| format!("offload spare preflight failed: {e}"));
 
-            let open_res = state
-                .run_offload(move || {
-                    let backing = open_exclusive_backing::<ReadWrite>(&path_bg)
-                        .map_err(|e| format!("{e:#}"))?;
-                    let target_inode = backing
-                        .as_file()
-                        .metadata()
-                        .ok()
-                        .map(|md| (md.dev(), md.ino()));
-                    let self_replace = target_inode.is_some() && target_inode == old_inode;
-
-                    let verified = if self_replace {
-                        VerifiedTarget::for_existing_member(path_bg, backing)
-                    } else {
-                        let target_role = match role {
-                            MemberRole::Data => TargetRole::DataReplace,
-                            MemberRole::Parity => TargetRole::Parity,
-                        };
-                        preflight_locked_backing(
-                            &path_bg,
-                            backing,
-                            target_role,
-                            PreflightOpts {
-                                adopt: false,
-                                force,
-                            },
-                        )
+                match open_res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) | Err(e) => {
+                        state.jobs.rebuild.abort();
+                        reply(Err(e));
+                        return;
                     }
-                    .map_err(|e| format!("{e:#}"))?;
-                    Ok::<_, String>((verified, self_replace))
-                })
-                .await
-                .map_err(|e| format!("offload spare preflight failed: {e}"));
-
-            let (target, self_replace) = match open_res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) | Err(e) => {
-                    state.jobs.rebuild.abort();
-                    reply(Err(e));
-                    return;
                 }
             };
 
@@ -762,6 +787,14 @@ impl CoordState {
             }
         };
 
+        let replace_target_info = match &action {
+            PlanAction::DiskReplace { disk, new_dev } => self
+                .resolve(disk)
+                .ok()
+                .map(|(_, g, r)| (PathBuf::from(new_dev), self.dev_inode(g), r)),
+            _ => None,
+        };
+
         let state = Rc::clone(self);
         self.spawn(async move {
             let action_bg = action.clone();
@@ -777,20 +810,67 @@ impl CoordState {
                         degraded_member_count: inputs.degraded_member_count,
                         target_member: inputs.target_member,
                     };
+                    let map_plan_err = |err: PlanError| match err {
+                        PlanError::StalePlan(reason) => CoordRpcError::Conflict(reason),
+                        other => {
+                            CoordRpcError::err(RpcErrorCode::InvalidRequest, other.to_string())
+                        }
+                    };
+                    // Reuse a single locked `probe_foreign_signatures` pass on non-self
+                    // `DiskReplace` targets so `Execute` does not double-probe.
+                    if let Some((path, old_inode, role)) = replace_target_info {
+                        let maybe_self = old_inode.is_some()
+                            && std::fs::metadata(&path).ok().map(|md| (md.dev(), md.ino()))
+                                == old_inode;
+                        if !maybe_self
+                            && let Ok(backing) = open_exclusive_backing::<ReadWrite>(&path)
+                            && let Ok((probed, sigs)) = probe_device_from_locked(&path, &backing)
+                        {
+                            let derived =
+                                derive_online_plan_with_probed(&action_bg, &ctx, Some(probed))
+                                    .map_err(|e| {
+                                        CoordRpcError::err(
+                                            RpcErrorCode::InvalidRequest,
+                                            e.to_string(),
+                                        )
+                                    })?;
+                            verify_stateless_plan(
+                                &derived.plan,
+                                &expected_fp_bg,
+                                expected_seqno,
+                                &confirm,
+                            )
+                            .map_err(map_plan_err)?;
+                            let target_role = match role {
+                                MemberRole::Data => TargetRole::DataReplace,
+                                MemberRole::Parity => TargetRole::Parity,
+                            };
+                            let verified = preflight_locked_with_signatures(
+                                &path,
+                                backing,
+                                sigs,
+                                target_role,
+                                PreflightOpts {
+                                    adopt: false,
+                                    force,
+                                },
+                            )
+                            .map_err(|e| {
+                                CoordRpcError::err(RpcErrorCode::InvalidState, format!("{e:#}"))
+                            })?;
+                            return Ok(Some(verified));
+                        }
+                    }
                     let derived = derive_online_plan(&action_bg, &ctx).map_err(|e| {
                         CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
                     })?;
                     verify_stateless_plan(&derived.plan, &expected_fp_bg, expected_seqno, &confirm)
-                        .map_err(|err| match err {
-                            PlanError::StalePlan(reason) => CoordRpcError::Conflict(reason),
-                            other => {
-                                CoordRpcError::err(RpcErrorCode::InvalidRequest, other.to_string())
-                            }
-                        })
+                        .map_err(map_plan_err)?;
+                    Ok(None)
                 })
                 .await;
 
-            match verify_res {
+            let pre_verified = match verify_res {
                 Err(offload_err) => {
                     let _ = done.send(Err(CoordRpcError::err(
                         RpcErrorCode::Internal,
@@ -802,8 +882,8 @@ impl CoordState {
                     let _ = done.send(Err(rpc_err));
                     return;
                 }
-                Ok(Ok(())) => {}
-            }
+                Ok(Ok(pv)) => pv,
+            };
 
             // Re-check preconditions and config_seqno after offload in case
             // coordinator state or topology changed while probing target devices.
@@ -813,6 +893,26 @@ impl CoordState {
             }
             if let Err(err) = state.check_expected_seqno(&expected_fingerprint, expected_seqno) {
                 let _ = done.send(Err(err));
+                return;
+            }
+
+            if let (PlanAction::DiskReplace { disk, new_dev }, Some(verified)) =
+                (&action, pre_verified)
+            {
+                state.on_replace_with_preverified(
+                    disk.clone(),
+                    PathBuf::from(new_dev),
+                    force,
+                    Some(verified),
+                    move |res| {
+                        let _ = done.send(
+                            res.map(|()| ExecuteOutcome::Accepted {
+                                job: Some(OpKind::Rebuild),
+                            })
+                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        );
+                    },
+                );
                 return;
             }
 

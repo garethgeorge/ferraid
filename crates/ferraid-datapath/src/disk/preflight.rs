@@ -422,37 +422,32 @@ pub(crate) fn probe_foreign_signatures(
         });
     }
     if let Some(ref gpt) = gpt_probe.table {
-        for part in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-            let p_base = part.start_bytes(logical_bs);
-            let p_len = part.len_bytes(logical_bs);
-            let (kind, array_guid) = if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len)
-            {
-                probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
-                    .unwrap_or((FerraidMetaKind::MetaPartition, None))
-            } else {
-                (FerraidMetaKind::MetaPartition, None)
-            };
-            sigs.push(ForeignSignature::FerraidMetadata {
-                kind,
-                array_guid,
-                in_gpt_part: Some(part.part_num),
-            });
-        }
-        for part in gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES) {
-            let p_base = part.start_bytes(logical_bs);
-            let p_len = part.len_bytes(logical_bs);
-            let (kind, array_guid) = if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len)
-            {
-                probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
-                    .unwrap_or((FerraidMetaKind::IntentPartition, None))
-            } else {
-                (FerraidMetaKind::IntentPartition, None)
-            };
-            sigs.push(ForeignSignature::FerraidMetadata {
-                kind,
-                array_guid,
-                in_gpt_part: Some(part.part_num),
-            });
+        for (type_guid, fallback_kind) in [
+            (
+                &FERRAID_META_TYPE_GUID_BYTES,
+                FerraidMetaKind::MetaPartition,
+            ),
+            (
+                &FERRAID_INTENT_TYPE_GUID_BYTES,
+                FerraidMetaKind::IntentPartition,
+            ),
+        ] {
+            for part in gpt.find_by_type(type_guid) {
+                let p_base = part.start_bytes(logical_bs);
+                let p_len = part.len_bytes(logical_bs);
+                let (kind, array_guid) =
+                    if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len) {
+                        probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
+                            .unwrap_or((fallback_kind, None))
+                    } else {
+                        (fallback_kind, None)
+                    };
+                sigs.push(ForeignSignature::FerraidMetadata {
+                    kind,
+                    array_guid,
+                    in_gpt_part: Some(part.part_num),
+                });
+            }
         }
         for part in gpt.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES) {
             sigs.push(ForeignSignature::FerraidMetadata {
@@ -860,36 +855,12 @@ fn evaluate_policy(
                 .into())
             }
         }
-        TargetRole::Parity => {
-            if summary.is_blank {
-                Ok(PlannedAction::FormatTarget)
-            } else if summary.has_ferraid {
-                if opts.force {
-                    Ok(PlannedAction::FormatTarget)
-                } else {
-                    Err(PlanError::ForeignMember {
-                        device: path.to_path_buf(),
-                        detail: format!(
-                            "{} contains existing Ferraid member metadata ({}); \
-                             refusing parity target without --force",
-                            path.display(),
-                            sig_summary()
-                        ),
-                    }
-                    .into())
-                }
-            } else if opts.force {
-                Ok(PlannedAction::FormatTarget)
+        TargetRole::Parity | TargetRole::DataReplace => {
+            let target_noun = if matches!(role, TargetRole::Parity) {
+                "parity"
             } else {
-                Err(PlanError::PreFlightFailed(format!(
-                    "{} is not blank (found: {}); refusing parity target without --force",
-                    path.display(),
-                    sig_summary()
-                ))
-                .into())
-            }
-        }
-        TargetRole::DataReplace => {
+                "replacement"
+            };
             if summary.is_blank || opts.force {
                 Ok(PlannedAction::FormatTarget)
             } else if summary.has_ferraid {
@@ -897,7 +868,7 @@ fn evaluate_policy(
                     device: path.to_path_buf(),
                     detail: format!(
                         "{} contains existing Ferraid member metadata ({}); \
-                         refusing replacement target without --force",
+                         refusing {target_noun} target without --force",
                         path.display(),
                         sig_summary()
                     ),
@@ -905,7 +876,7 @@ fn evaluate_policy(
                 .into())
             } else {
                 Err(PlanError::PreFlightFailed(format!(
-                    "{} is not blank (found: {}); refusing replacement target without --force",
+                    "{} is not blank (found: {}); refusing {target_noun} target without --force",
                     path.display(),
                     sig_summary()
                 ))
@@ -915,14 +886,12 @@ fn evaluate_policy(
     }
 }
 
-/// Run the full pre-flight safety pipeline on an already-opened
-/// [`ExclusiveBacking`] token without re-opening `path`:
-/// 1. Unconditional mount & sysfs holder guard via `backing.dev_num()`
-/// 2. Strictly read-only signature & filesystem probe on `backing.as_file()`
-/// 3. Role × signature enforcement matrix via [`classify_signatures`]
-pub(crate) fn preflight_locked_backing<M: AccessKind>(
+/// Run mount/holder verification and policy enforcement on an already-opened
+/// [`ExclusiveBacking`] using previously probed `signatures` from the same fd.
+pub(crate) fn preflight_locked_with_signatures<M: AccessKind>(
     path: &Path,
     backing: ExclusiveBacking<M>,
+    signatures: Vec<ForeignSignature>,
     role: TargetRole,
     opts: PreflightOpts,
 ) -> Result<VerifiedTarget<M>> {
@@ -932,12 +901,9 @@ pub(crate) fn preflight_locked_backing<M: AccessKind>(
     let is_block_device = backing.is_block();
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
-
-    // 2. Strictly read-only signature & filesystem probe on the held fd.
-    let signatures = probe_foreign_signatures(backing.as_file(), dev_len, logical_bs)?;
     let summary = classify_signatures(&signatures);
 
-    // 3. Enforce role x signature safety matrix.
+    // 2. Enforce role x signature safety matrix.
     let action = evaluate_policy(path, role, opts, &signatures, &summary)?;
 
     let report = PreflightReport {
@@ -955,6 +921,23 @@ pub(crate) fn preflight_locked_backing<M: AccessKind>(
         backing,
         report,
     })
+}
+
+/// Run the full pre-flight safety pipeline on an already-opened
+/// [`ExclusiveBacking`] token without re-opening `path`:
+/// 1. Unconditional mount & sysfs holder guard via `backing.dev_num()`
+/// 2. Strictly read-only signature & filesystem probe on `backing.as_file()`
+/// 3. Role × signature enforcement matrix via [`classify_signatures`]
+pub(crate) fn preflight_locked_backing<M: AccessKind>(
+    path: &Path,
+    backing: ExclusiveBacking<M>,
+    role: TargetRole,
+    opts: PreflightOpts,
+) -> Result<VerifiedTarget<M>> {
+    let dev_len = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs());
+    let signatures = probe_foreign_signatures(backing.as_file(), dev_len, logical_bs)?;
+    preflight_locked_with_signatures(path, backing, signatures, role, opts)
 }
 
 /// Single-open pre-flight safety pipeline on `path`:

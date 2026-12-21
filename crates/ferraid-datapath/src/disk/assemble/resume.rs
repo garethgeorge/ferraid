@@ -147,9 +147,7 @@ pub(super) fn collect_resume_candidates(
         if md.dev.is_none() {
             continue;
         }
-        for p in std::iter::once(&md.path).chain(md.meta_path.iter()) {
-            claimed.claim_path_in(sysfs_root, p);
-        }
+        claimed.claim_path_in(sysfs_root, &md.path);
     }
     claimed.claim_probed_parents(disks);
     collect_resume_candidates_with_claimed(&claimed, disks)

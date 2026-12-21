@@ -101,6 +101,16 @@ pub struct SelectedPool {
     pub host_config_paths: Vec<PathBuf>,
 }
 
+/// True when `(cand_seqno, cand_epoch)` is strictly newer than `(prev_seqno, prev_epoch)`.
+pub(crate) const fn is_newer_config_version(
+    prev_seqno: u64,
+    prev_epoch: u64,
+    cand_seqno: u64,
+    cand_epoch: u64,
+) -> bool {
+    cand_seqno > prev_seqno || (cand_seqno == prev_seqno && cand_epoch > prev_epoch)
+}
+
 /// 3-tier pool selector matcher: exact `array_name` -> exact full GUID
 /// (hex or dashed, ASCII case-insensitive) -> `>= 4`-char hex GUID prefix.
 pub fn select_by_pool_selector<'a>(
@@ -164,7 +174,8 @@ pub fn select_pool(
     let mut consider = |page: &DecodedConfigPage| {
         let guid = page.meta.array_guid.as_guid();
         match by_guid.get(&guid) {
-            Some(prev) if (prev.seqno, prev.epoch) >= (page.seqno, page.epoch) => {}
+            Some(prev)
+                if !is_newer_config_version(prev.seqno, prev.epoch, page.seqno, page.epoch) => {}
             _ => {
                 by_guid.insert(guid, page.clone());
             }

@@ -61,7 +61,6 @@ use crate::io::uring_dev::UringDev;
 struct PreparedSpare {
     dev: UringDev,
     fanout_meta: Option<UringDev>,
-    meta_path: Option<PathBuf>,
     new_intent_part_uuid: Option<IntentPartUuid>,
     intent_location: IntentLocation,
     new_intent_path: Option<PathBuf>,
@@ -366,30 +365,15 @@ impl ReplaceJob {
                         (d, 0, len, loc)
                     }
                 };
-                let log = if self.resuming {
-                    let open_win = self.metered_intent(idev.clone(), base, len)?;
-                    match open_parity_intent(
-                        open_win,
-                        *self.state.boot.array_guid.as_bytes(),
-                        Some(member_iparams),
+                let log = self
+                    .open_or_format_intent(
+                        idev,
+                        base,
+                        len,
+                        "parity intent partition",
+                        member_iparams,
                     )
-                    .await
-                    .map_err(|e| format!("open resumed parity intent partition: {e}"))?
-                    {
-                        Some(existing) => existing,
-                        None => {
-                            let fmt_win = self.metered_intent(idev, base, len)?;
-                            format_parity_intent(fmt_win, member_iparams)
-                                .await
-                                .map_err(|e| format!("format parity intent partition: {e}"))?
-                        }
-                    }
-                } else {
-                    let fmt_win = self.metered_intent(idev, base, len)?;
-                    format_parity_intent(fmt_win, member_iparams)
-                        .await
-                        .map_err(|e| format!("format parity intent partition: {e}"))?
-                };
+                    .await?;
                 return Ok((log, Some(desired_uuid), loc, None));
             }
         }
@@ -415,31 +399,37 @@ impl ReplaceJob {
 
         let ilen = backing.len_bytes();
         let idev = UringDev::from_exclusive(backing, self.state.reactor.clone());
-        let log = if self.resuming {
-            let open_win = self.metered_intent(idev.clone(), 0, ilen)?;
-            match open_parity_intent(
+        let log = self
+            .open_or_format_intent(idev, 0, ilen, "host parity intent log", member_iparams)
+            .await?;
+        Ok((log, None, IntentLocation::External, Some(intent_path)))
+    }
+
+    async fn open_or_format_intent(
+        &self,
+        idev: UringDev,
+        base: u64,
+        len: u64,
+        label: &str,
+        member_iparams: &IntentParams,
+    ) -> Result<IntentLog<MeteredUringDev>, String> {
+        if self.resuming {
+            let open_win = self.metered_intent(idev.clone(), base, len)?;
+            if let Some(existing) = open_parity_intent(
                 open_win,
                 *self.state.boot.array_guid.as_bytes(),
                 Some(member_iparams),
             )
             .await
-            .map_err(|e| format!("open resumed host parity intent log: {e}"))?
+            .map_err(|e| format!("open resumed {label}: {e}"))?
             {
-                Some(existing) => existing,
-                None => {
-                    let fmt_win = self.metered_intent(idev, 0, ilen)?;
-                    format_parity_intent(fmt_win, member_iparams)
-                        .await
-                        .map_err(|e| format!("format host parity intent log: {e}"))?
-                }
+                return Ok(existing);
             }
-        } else {
-            let fmt_win = self.metered_intent(idev, 0, ilen)?;
-            format_parity_intent(fmt_win, member_iparams)
-                .await
-                .map_err(|e| format!("format host parity intent log: {e}"))?
-        };
-        Ok((log, None, IntentLocation::External, Some(intent_path)))
+        }
+        let fmt_win = self.metered_intent(idev, base, len)?;
+        format_parity_intent(fmt_win, member_iparams)
+            .await
+            .map_err(|e| format!("format {label}: {e}"))
     }
 
     async fn prep_and_swap(
@@ -470,7 +460,6 @@ impl ReplaceJob {
             expected_payload_uuid,
             expected_meta_uuid,
             array_name: self.array_name.clone(),
-            separate_meta_path: self.state.meta_path(self.old_guid),
         };
         let (target, layout) = self
             .state
@@ -483,7 +472,7 @@ impl ReplaceJob {
 
         let dev = UringDev::from_exclusive(target.into_backing(), self.state.reactor.clone());
 
-        let (member_dev, prepared): (Dev, PreparedSpare) = match layout {
+        let (part_uuid, meta_part_uuid, payload_start, fanout_meta) = match layout {
             PreparedSpareLayout::WholeDisk {
                 reused_existing,
                 part_uuid,
@@ -503,45 +492,22 @@ impl ReplaceJob {
                 } else {
                     None
                 };
-                let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
-                let prepared = PreparedSpare {
-                    dev,
-                    fanout_meta,
-                    meta_path: None,
-                    new_intent_part_uuid: None,
-                    intent_location: IntentLocation::External,
-                    new_intent_path: None,
-                    new_part_uuid: part_uuid,
-                    new_meta_part_uuid: meta_part_uuid,
-                };
-                (member_dev, prepared)
+                (part_uuid, meta_part_uuid, payload_start, fanout_meta)
             }
             PreparedSpareLayout::PartitionNode {
                 part_uuid,
-                meta_part_uuid,
                 payload_len: _,
-                separate_meta,
-            } => {
-                let (fanout_meta, meta_path) = if let Some((m_path, m_backing)) = separate_meta {
-                    let meta_dev = UringDev::from_exclusive(m_backing, self.state.reactor.clone());
-                    self.check_foreign_config_on(&meta_dev).await?;
-                    (Some(meta_dev), Some(m_path))
-                } else {
-                    (None, None)
-                };
-                let member_dev = self.metered_payload(&dev, 0, self.required_len)?;
-                let prepared = PreparedSpare {
-                    dev,
-                    fanout_meta,
-                    meta_path,
-                    new_intent_part_uuid: None,
-                    intent_location: IntentLocation::External,
-                    new_intent_path: None,
-                    new_part_uuid: part_uuid,
-                    new_meta_part_uuid: meta_part_uuid,
-                };
-                (member_dev, prepared)
-            }
+            } => (part_uuid, None, 0, None),
+        };
+        let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
+        let prepared = PreparedSpare {
+            dev,
+            fanout_meta,
+            new_intent_part_uuid: None,
+            intent_location: IntentLocation::External,
+            new_intent_path: None,
+            new_part_uuid: part_uuid,
+            new_meta_part_uuid: meta_part_uuid,
         };
 
         let mut prepared = prepared;
@@ -580,17 +546,12 @@ impl ReplaceJob {
             self.start_granule,
         ) {
             if !self.resuming {
-                let path = self.rebuild_state_file.clone();
-                let ipath = prepared.new_intent_path.clone();
-                let _ = self
-                    .state
-                    .run_offload(move || {
-                        let _ = remove_rebuild_state(&path);
-                        if let Some(ip) = ipath {
-                            let _ = remove_file_synced(&ip);
-                        }
-                    })
-                    .await;
+                cleanup_rebuild_artifacts(
+                    &self.state,
+                    self.rebuild_state_file.clone(),
+                    prepared.new_intent_path.clone(),
+                )
+                .await;
             }
             return Err(e.to_string());
         }
@@ -855,7 +816,6 @@ impl ReplaceJob {
                                     old_guid,
                                     new_part_uuid,
                                     spare_path,
-                                    prepared.meta_path,
                                     spare_inode,
                                 );
                                 let old_intent_file = (role == MemberRole::Parity).then(|| {
@@ -865,18 +825,15 @@ impl ReplaceJob {
                                         &old_guid.to_hex(),
                                     )
                                 });
-                                let new_intent_file = prepared.new_intent_path;
-                                let rstate_rm = rebuild_state_file.clone();
-                                let _ = state
-                                    .run_offload(move || {
-                                        let _ = remove_rebuild_state(&rstate_rm);
-                                        if let Some(old_ip) = old_intent_file
-                                            && new_intent_file.as_ref() != Some(&old_ip)
-                                        {
-                                            let _ = remove_file_synced(&old_ip);
-                                        }
-                                    })
-                                    .await;
+                                let stale_intent = old_intent_file.filter(|old_ip| {
+                                    prepared.new_intent_path.as_ref() != Some(old_ip)
+                                });
+                                cleanup_rebuild_artifacts(
+                                    &state,
+                                    rebuild_state_file.clone(),
+                                    stale_intent,
+                                )
+                                .await;
                                 log::info!("rebuild of {disk} complete (config seqno {seqno})");
                                 None
                             }
@@ -886,15 +843,14 @@ impl ReplaceJob {
                                         old_guid,
                                         new_part_uuid,
                                         spare_path,
-                                        prepared.meta_path,
                                         spare_inode,
                                     );
-                                    let rstate_rm = rebuild_state_file.clone();
-                                    let _ = state
-                                        .run_offload(move || {
-                                            let _ = remove_rebuild_state(&rstate_rm);
-                                        })
-                                        .await;
+                                    cleanup_rebuild_artifacts(
+                                        &state,
+                                        rebuild_state_file.clone(),
+                                        None,
+                                    )
+                                    .await;
                                 }
                                 log::error!(
                                     "rebuild of {disk} complete but the config commit failed: {e}"
@@ -915,14 +871,7 @@ impl ReplaceJob {
             StepJobOutcome::Cancelled(last) => {
                 let ipath = prepared.new_intent_path.clone();
                 drop(prepared);
-                let _ = state
-                    .run_offload(move || {
-                        let _ = remove_rebuild_state(&rebuild_state_file);
-                        if let Some(ip) = ipath {
-                            let _ = remove_file_synced(&ip);
-                        }
-                    })
-                    .await;
+                cleanup_rebuild_artifacts(&state, rebuild_state_file, ipath).await;
                 log::info!("rebuild of {disk} cancelled; member remains failed");
                 (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
@@ -940,14 +889,7 @@ impl ReplaceJob {
             StepJobOutcome::Failed(last, e) => {
                 let ipath = prepared.new_intent_path.clone();
                 drop(prepared);
-                let _ = state
-                    .run_offload(move || {
-                        let _ = remove_rebuild_state(&rebuild_state_file);
-                        if let Some(ip) = ipath {
-                            let _ = remove_file_synced(&ip);
-                        }
-                    })
-                    .await;
+                cleanup_rebuild_artifacts(&state, rebuild_state_file, ipath).await;
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
@@ -971,4 +913,19 @@ impl ReplaceJob {
         };
         state.finish_job(&state.jobs.rebuild, completed);
     }
+}
+
+async fn cleanup_rebuild_artifacts(
+    state: &CoordState,
+    rebuild_state_file: PathBuf,
+    intent_file: Option<PathBuf>,
+) {
+    let _ = state
+        .run_offload(move || {
+            let _ = remove_rebuild_state(&rebuild_state_file);
+            if let Some(ip) = intent_file {
+                let _ = remove_file_synced(&ip);
+            }
+        })
+        .await;
 }

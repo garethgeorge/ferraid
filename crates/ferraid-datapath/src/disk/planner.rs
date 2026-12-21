@@ -88,6 +88,92 @@ fn probe_related_mounts_and_holders_in(
 /// signatures. Never fails on a missing path — records `exists: false`
 /// so appearance/disappearance between Plan and Execute reliably triggers
 /// [`ConflictReason::StalePlan`].
+fn build_probed_device_from_sigs(
+    display_path: String,
+    canonical_key: String,
+    len_bytes: u64,
+    sigs: &[ForeignSignature],
+    mounts: Vec<VdevMount>,
+    holders: Vec<String>,
+) -> ProbedDevice {
+    let sig_summary = classify_signatures(sigs);
+    let mut signatures = Vec::new();
+    let mut non_ptable_signatures = Vec::new();
+    for sig in sigs {
+        let is_ptable_only = matches!(
+            sig,
+            ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
+        );
+        let s = sig.to_string();
+        if !is_ptable_only {
+            non_ptable_signatures.push(s.clone());
+        }
+        signatures.push(s);
+    }
+    signatures.sort();
+    signatures.dedup();
+    non_ptable_signatures.sort();
+    non_ptable_signatures.dedup();
+    let fs_kind = sig_summary
+        .fs_sig
+        .as_ref()
+        .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
+    let has_ferraid_meta = sig_summary.has_ferraid;
+    ProbedDevice {
+        display_path,
+        canonical_key,
+        exists: true,
+        len_bytes,
+        signatures,
+        non_ptable_signatures,
+        fs_kind,
+        has_ferraid_meta,
+        sig_summary,
+        mounts,
+        holders,
+    }
+}
+
+/// Build a [`ProbedDevice`] AND retain the raw [`ForeignSignature`] list from
+/// an already-locked [`ExclusiveBacking<ReadWrite>`] so callers run
+/// `probe_foreign_signatures` only once across plan verification and preflight.
+pub(crate) fn probe_device_from_locked(
+    path: &Path,
+    backing: &crate::disk::device::ExclusiveBacking<crate::disk::device::ReadWrite>,
+) -> anyhow::Result<(ProbedDevice, Vec<ForeignSignature>)> {
+    let display_path = path.display().to_string();
+    let is_block = backing.is_block();
+    let dev_num = backing.dev_num();
+    let canonical_key = if is_block {
+        format!("blk:{}:{}", dev_num.0, dev_num.1)
+    } else {
+        let md = backing.as_file().metadata()?;
+        format!("file:{}:{}", md.dev(), md.ino())
+    };
+    let len_bytes = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs());
+    let sigs = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs)?;
+    let (mounts, holders) = if is_block {
+        probe_related_mounts_and_holders_in(
+            dev_num.0,
+            dev_num.1,
+            Path::new("/sys"),
+            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let probed = build_probed_device_from_sigs(
+        display_path,
+        canonical_key,
+        len_bytes,
+        &sigs,
+        mounts,
+        holders,
+    );
+    Ok((probed, sigs))
+}
+
 pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     let display_path = path.display().to_string();
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -117,38 +203,14 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     };
 
     let mut len_bytes = md.len();
-    let mut signatures = Vec::new();
-    let mut non_ptable_signatures = Vec::new();
-    let mut sig_summary = classify_signatures(&[]);
-
+    let mut sigs = Vec::new();
     if let Ok(backing) = open_inspect_backing(&canon) {
         len_bytes = backing.len_bytes();
         let logical_bs = u64::from(backing.logical_bs());
-        if let Ok(sigs) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
-            sig_summary = classify_signatures(&sigs);
-            for sig in sigs {
-                let is_ptable_only = matches!(
-                    sig,
-                    ForeignSignature::Mbr { .. } | ForeignSignature::Gpt { .. }
-                );
-                let s = sig.to_string();
-                if !is_ptable_only {
-                    non_ptable_signatures.push(s.clone());
-                }
-                signatures.push(s);
-            }
-            signatures.sort();
-            signatures.dedup();
-            non_ptable_signatures.sort();
-            non_ptable_signatures.dedup();
+        if let Ok(s) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
+            sigs = s;
         }
     }
-    let fs_kind = sig_summary
-        .fs_sig
-        .as_ref()
-        .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
-    let has_ferraid_meta = sig_summary.has_ferraid;
-
     let (mounts, holders) = if is_block {
         let (maj, min) = rdev_major_minor(md.rdev());
         probe_related_mounts_and_holders_in(
@@ -160,20 +222,14 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     } else {
         (Vec::new(), Vec::new())
     };
-
-    ProbedDevice {
+    build_probed_device_from_sigs(
         display_path,
         canonical_key,
-        exists: true,
         len_bytes,
-        signatures,
-        non_ptable_signatures,
-        fs_kind,
-        has_ferraid_meta,
-        sig_summary,
+        &sigs,
         mounts,
         holders,
-    }
+    )
 }
 
 /// Compute the deterministic 32-char lowercase hex XXH3-128 `target_fingerprint`
@@ -281,6 +337,14 @@ pub(crate) fn derive_online_plan(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
 ) -> Result<DerivedPlan, PlanError> {
+    derive_online_plan_with_probed(action, ctx, None)
+}
+
+pub(crate) fn derive_online_plan_with_probed(
+    action: &PlanAction,
+    ctx: &OnlinePoolContext<'_>,
+    pre_probed: Option<ProbedDevice>,
+) -> Result<DerivedPlan, PlanError> {
     let mut impacts = Vec::new();
     let mut confirm = ConfirmFlags::default();
     let mut target_paths = Vec::new();
@@ -310,7 +374,7 @@ pub(crate) fn derive_online_plan(
                 .as_ref()
                 .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             let path = PathBuf::from(new_dev);
-            let probed = probe_device(&path);
+            let probed = pre_probed.unwrap_or_else(|| probe_device(&path));
             impacts.push(PlanImpact::DestroysData {
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),

@@ -101,11 +101,6 @@ pub fn add_data_disks_with_cas(
 
     // Reject duplicate devices among `new_data` AND against existing members.
     let mut check_paths: Vec<PathBuf> = lp.disks.values().map(|d| d.path.clone()).collect();
-    for d in lp.disks.values() {
-        if let Some(ref mp) = d.meta_path {
-            check_paths.push(mp.clone());
-        }
-    }
     for p in member_devices {
         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
         if !check_paths.iter().any(|existing| {

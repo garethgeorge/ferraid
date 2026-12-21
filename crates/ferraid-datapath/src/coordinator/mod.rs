@@ -248,7 +248,6 @@ impl ConfigMember {
 #[derive(Clone, Default)]
 pub(super) struct MemberRuntime {
     pub(super) dev_path: String,
-    pub(super) meta_path: Option<PathBuf>,
     pub(super) dev_inode: Option<(u64, u64)>,
     pub(super) failure_reason: Option<FailureReason>,
 }
@@ -394,13 +393,6 @@ impl CoordState {
             .cloned()
     }
 
-    pub(super) fn meta_path(&self, guid: Guid) -> Option<PathBuf> {
-        self.members
-            .borrow()
-            .get(&guid)
-            .and_then(|m| m.meta_path.clone())
-    }
-
     pub(super) fn dev_inode(&self, guid: Guid) -> Option<(u64, u64)> {
         self.members.borrow().get(&guid).and_then(|m| m.dev_inode)
     }
@@ -425,14 +417,12 @@ impl CoordState {
         old: Guid,
         new: Guid,
         dev_path: String,
-        meta_path: Option<PathBuf>,
         dev_inode: Option<(u64, u64)>,
     ) {
         let mut members = self.members.borrow_mut();
         members.remove(&old);
         let entry = members.entry(new).or_default();
         entry.dev_path = dev_path;
-        entry.meta_path = meta_path;
         entry.dev_inode = dev_inode;
         entry.failure_reason = None;
     }
