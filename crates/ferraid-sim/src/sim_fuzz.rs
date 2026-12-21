@@ -754,4 +754,10 @@ mod tests {
             fuzz_array_core_bytes(input);
         }
     }
+
+    #[test]
+    fn sim_bytes_seed_0xc6e6b7ff658eae6a_regression() {
+        fuzz_sim_bytes_one(0xc6e6b7ff658eae6a, 16)
+            .expect("warm-restart roll_forward flush regression must pass");
+    }
 }

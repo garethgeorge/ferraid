@@ -1168,47 +1168,65 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         };
 
         let mut repropagated = Vec::new();
-        if let Some((ref payload, phash)) = encoded {
+        for idx in disk_then_host_indices(&self.replicas) {
+            let (slots, n_slots, mark_repropagated) = match self.replicas[idx].repair {
+                ReplicaRepair::Clean => {
+                    // A warm restart (no intervening power cut) can observe a
+                    // `Committed` page still sitting in volatile cache after a
+                    // prior Phase-2 flush EIO; flush every `Clean` replica here
+                    // so convergence guarantees durability before returning.
+                    self.replicas[idx].dev.flush().await.map_err(|e| {
+                        (
+                            Some(FailedReplica {
+                                index: idx,
+                                id: self.replicas[idx].id,
+                            }),
+                            ConfigStoreError::Dev(e),
+                        )
+                    })?;
+                    continue;
+                }
+                ReplicaRepair::ScrubTentative { target_slot } => ([target_slot, 0], 1, false),
+                ReplicaRepair::Commit { tentative_slot } => match self.replicas[idx].ab {
+                    Some(ab) => ([1 - ab.live_slot(), 0], 1, true),
+                    None => {
+                        // Zero readable `Committed` slots: populate both slots cleanly
+                        // without clobbering any sole `Tentative` slot first.
+                        let (first, second) = tentative_slot.map_or((0, 1), |ts| (1 - ts, ts));
+                        ([first, second], 2, true)
+                    }
+                },
+            };
+            let (payload, phash) = encoded
+                .as_ref()
+                .expect("payload encoded whenever repairs need epochs");
             let spec = PageSpec {
                 array_guid,
                 seqno: adopted_seqno,
                 parent_hash: adopted_parent,
-                payload_hash: phash,
+                payload_hash: *phash,
                 payload,
             };
-            for idx in disk_then_host_indices(&self.replicas) {
-                let (slots, n_slots, mark_repropagated) = match self.replicas[idx].repair {
-                    ReplicaRepair::Clean => continue,
-                    ReplicaRepair::ScrubTentative { target_slot } => ([target_slot, 0], 1, false),
-                    ReplicaRepair::Commit { tentative_slot } => match self.replicas[idx].ab {
-                        Some(ab) => ([1 - ab.live_slot(), 0], 1, true),
-                        None => {
-                            // Zero readable `Committed` slots: populate both slots cleanly
-                            // without clobbering any sole `Tentative` slot first.
-                            let (first, second) = tentative_slot.map_or((0, 1), |ts| (1 - ts, ts));
-                            ([first, second], 2, true)
-                        }
-                    },
-                };
-                for &slot in &slots[..n_slots] {
-                    let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-                    write_replica_page(
-                        idx,
-                        &self.replicas[idx],
-                        slot,
-                        epoch,
-                        CommitPhase::Committed,
-                        &spec,
-                    )
-                    .await
-                    .1?;
-                    self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
-                }
-                self.replicas[idx].repair = ReplicaRepair::Clean;
-                if mark_repropagated {
-                    repropagated.push(idx);
-                }
+            for &slot in &slots[..n_slots] {
+                let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
+                write_replica_page(
+                    idx,
+                    &self.replicas[idx],
+                    slot,
+                    epoch,
+                    CommitPhase::Committed,
+                    &spec,
+                )
+                .await
+                .1?;
+                self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
             }
+            self.replicas[idx].repair = ReplicaRepair::Clean;
+            if mark_repropagated {
+                repropagated.push(idx);
+            }
+        }
+        if let Some((_, phash)) = encoded {
             self.committed_hash = phash;
         }
         repropagated.sort_unstable();

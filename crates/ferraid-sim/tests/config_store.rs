@@ -953,3 +953,81 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
     assert_eq!(d2_doc.seqno, 2);
     assert_eq!(d2_doc.meta.array_name, "degraded-v2");
 }
+
+/// Regression (sim-bytes seed `0xc6e6b7ff658eae6a`): a warm restart after a
+/// Phase-2 `Flush` EIO observes `Committed(S)` in volatile cache, marks the
+/// replica `Clean`, and previously skipped flushing it — losing `S` on a later
+/// power cut + host OS snapshot rollback. `roll_forward` must flush `Clean`
+/// replicas so convergence guarantees durability.
+#[test]
+fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
+    let master = 0xC6E6_B7FF;
+    let disks = make_disks(master, 2);
+    let host = SimDev::new(DEV_LEN, substream(master, "host-0"));
+    let mut ex = SimExecutor::from_seed(master);
+    let init = meta_with_members(2);
+    let pg = init.array_guid;
+
+    let tagged = || {
+        vec![
+            (disks[0].clone(), ReplicaId::Disk(meta_uuid(0x41))),
+            (disks[1].clone(), ReplicaId::Disk(meta_uuid(0x42))),
+            (host.clone(), ReplicaId::Host(0)),
+        ]
+    };
+
+    let mut mirror = run_to(&mut ex, {
+        let set = tagged();
+        async move { ConfigMirror::format(set, init).await }
+    })
+    .expect("format");
+    let host_snap = host.snapshot();
+
+    // Let Phase 1 (`Tentative`) flush succeed, then fail Phase 2 `Flush` on
+    // every replica after `write_at(Committed(2))` lands in volatile cache.
+    for d in disks.iter().chain(std::iter::once(&host)) {
+        d.push_fault(OpKind::Flush, FaultAction::DelaySteps(1));
+        d.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
+    }
+    let (_, res) = run_to(&mut ex, async move {
+        let r = mirror
+            .update_reporting_failed(|doc| {
+                doc.array_name = PoolName::new("warm-v2").expect("valid pool name");
+            })
+            .await;
+        (mirror, r)
+    });
+    assert!(res.is_err(), "expected Phase-2 flush EIO");
+    for d in disks.iter().chain(std::iter::once(&host)) {
+        d.clear_faults();
+    }
+
+    // Warm restart (no power cut): `read_agree` sees `Committed(2)` in cache
+    // and marks all replicas `Clean`. `roll_forward` must still flush them.
+    let mut warm = run_to(&mut ex, {
+        let set = tagged();
+        async move { ConfigMirror::read_agree(set, Some(&pg)).await }
+    })
+    .expect("warm read_agree");
+    assert_eq!(warm.seqno(), 2);
+    let (_warm, report) = run_to(&mut ex, async move {
+        let r = warm.roll_forward().await;
+        (warm, r)
+    });
+    let report = report.expect("warm roll_forward");
+    assert_eq!(report.adopted_seqno, 2);
+
+    // Power cut + host OS snapshot rollback must NOT lose seqno 2.
+    for d in disks.iter().chain(std::iter::once(&host)) {
+        d.power_cut();
+    }
+    host.restore(&host_snap);
+
+    let (after_cut, _) = run_to(&mut ex, {
+        let set = tagged();
+        async move { ConfigMirror::assemble(set, Some(&pg)).await }
+    })
+    .expect("post-cut assemble");
+    assert_eq!(after_cut.seqno(), 2, "seqno 2 must survive power cut");
+    assert_eq!(after_cut.current().array_name, "warm-v2");
+}

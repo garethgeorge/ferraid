@@ -258,18 +258,39 @@ fn matrix_row_01_clean_steady_state() {
     assert_eq!(s2, 2);
     drop(m_rc);
 
+    // Phase 1 (`read_agree`) issues zero writes AND zero flushes.
     for d in &p_devs {
         arm_write_trap(d);
     }
     arm_write_trap(&host);
-    let (assembled, report) = assemble_host(&mut ex, &p_devs, &disk_ids, &host, array_guid)
-        .expect("clean steady assemble must issue zero writes");
+    let _ = read_agree_host(&mut ex, &p_devs, &disk_ids, &host, array_guid)
+        .expect("clean steady read_agree must issue zero writes and zero flushes");
     for d in &p_devs {
         assert_eq!(d.fault_fires().fatal_eio, 0);
         clear_write_trap(d);
     }
     assert_eq!(host.fault_fires().fatal_eio, 0);
     clear_write_trap(&host);
+
+    // Full `assemble` (`read_agree` + `roll_forward`) issues zero page writes
+    // and leaves durable snapshots byte-identical while allowing the
+    // warm-restart durability `flush()` barrier.
+    let disk_snaps: Vec<Vec<u8>> = p_devs.iter().map(SimDev::durable_snapshot).collect();
+    let host_snap = host.durable_snapshot();
+    for d in &p_devs {
+        d.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    }
+    host.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let (assembled, report) = assemble_host(&mut ex, &p_devs, &disk_ids, &host, array_guid)
+        .expect("clean steady assemble must issue zero writes");
+    for (d, snap) in p_devs.iter().zip(&disk_snaps) {
+        assert_eq!(d.fault_fires().fatal_eio, 0);
+        assert_eq!(&d.durable_snapshot(), snap);
+        d.clear_fault_all(OpKind::Write);
+    }
+    assert_eq!(host.fault_fires().fatal_eio, 0);
+    assert_eq!(host.durable_snapshot(), host_snap);
+    host.clear_fault_all(OpKind::Write);
 
     assert_eq!(report.adopted_seqno, 2);
     assert!(report.repropagated.is_empty());
