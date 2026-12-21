@@ -355,19 +355,21 @@ pub fn find_host_pool<'a>(
                     .map(|(_, p)| p));
             }
             if many.iter().all(|(_, name)| name == query) {
-                bail!(
+                return Err(crate::disk::select::PoolSelectError::Ambiguous(format!(
                     "multiple host-registered pools named '{query}'; disambiguate by GUID prefix"
-                );
+                ))
+                .into());
             }
             let cands: Vec<String> = many
                 .iter()
                 .map(|(g, name)| format!("{name} ({})", &g.to_hex()[..12]))
                 .collect();
-            bail!(
+            Err(crate::disk::select::PoolSelectError::Ambiguous(format!(
                 "ambiguous pool GUID prefix '{query}' matches {} pools: {}",
                 many.len(),
                 cands.join(", ")
-            );
+            ))
+            .into())
         }
     }
 }

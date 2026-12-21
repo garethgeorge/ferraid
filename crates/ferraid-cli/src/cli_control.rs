@@ -495,34 +495,21 @@ fn cmd_top_with_io<W: Write>(
     run_watch_plain_with_io(&target.admin_sock, &target.mon_sock, interval_ms, json, out)
 }
 
-/// `ferraid status [pool] [-w|--watch] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
+/// `ferraid status [pool] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_status(
     pool: Option<&str>,
-    watch: bool,
     all: bool,
     scan_disks: bool,
     plain: bool,
     color: ColorMode,
     json: bool,
-    interval_ms: u64,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
 ) -> Result<u8> {
     ensure_scan_disks_root(scan_disks)?;
     let style = RenderStyle::resolve(color, plain);
-    if watch {
-        return cmd_top(
-            pool,
-            interval_ms,
-            plain,
-            color,
-            json,
-            run_dir,
-            host_config_dirs,
-        );
-    }
 
     let resolved_run_dir = resolve_run_dir(run_dir);
     if all || (pool.is_none() && (scan_dir.is_some() || scan_disks)) {
@@ -1466,11 +1453,9 @@ mod tests {
             None,
             false,
             false,
-            false,
             true,
             ColorMode::Never,
             true,
-            1_000,
             None,
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
@@ -1484,11 +1469,9 @@ mod tests {
             Some("7777"),
             false,
             false,
-            false,
             true,
             ColorMode::Never,
             true,
-            1_000,
             None,
             Some(&run_dir),
             std::slice::from_ref(&var_dir),

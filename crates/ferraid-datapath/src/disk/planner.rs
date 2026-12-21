@@ -24,7 +24,9 @@ use ferraid_proto::rpc::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::disk::device::{open_inspect_backing, rdev_major_minor, read_sysfs_holders};
+use crate::disk::device::{
+    collect_related_block_devs_in, open_inspect_backing, rdev_major_minor, read_sysfs_holders_in,
+};
 use crate::disk::host_config::resolve_host_config_dirs;
 use crate::disk::mountinfo;
 use crate::disk::pool_lock::validate_safe_name;
@@ -50,6 +52,37 @@ pub struct ProbedDevice {
     pub holders: Vec<String>,
 }
 
+/// Collect active mounts and sysfs kernel holders across the full
+/// parent-whole-disk / child-partition closure of `(major, minor)` (`F-14`),
+/// matching [`crate::disk::preflight`].
+fn probe_related_mounts_and_holders_in(
+    major: u32,
+    minor: u32,
+    sysfs_root: &Path,
+    mountinfo_path: &Path,
+) -> (Vec<VdevMount>, Vec<String>) {
+    let related = collect_related_block_devs_in(sysfs_root, major, minor);
+    let mounts: Vec<VdevMount> = mountinfo::find_mounts_for_devs(mountinfo_path, &related)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| VdevMount {
+            mountpoint: m.entry.mountpoint,
+            fstype: m.entry.fstype,
+            read_only: m.entry.read_only,
+            source: m.entry.source,
+        })
+        .collect();
+
+    let mut holders = Vec::new();
+    for &(r_maj, r_min) in &related {
+        for h in read_sysfs_holders_in(sysfs_root, r_maj, r_min) {
+            holders.push(format!("{r_maj}:{r_min}:{h}"));
+        }
+    }
+    holders.sort();
+    holders.dedup();
+    (mounts, holders)
+}
 /// Probe `path` strictly read-only to capture its device identity (`st_rdev` or
 /// `st_dev+st_ino`), byte length, mounts, sysfs holders, and foreign
 /// signatures. Never fails on a missing path — records `exists: false`
@@ -116,26 +149,16 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
         .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
     let has_ferraid_meta = sig_summary.has_ferraid;
 
-    let mounts = if is_block {
-        mountinfo::mounts_for_bdev(&canon)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| VdevMount {
-                mountpoint: m.mountpoint,
-                fstype: m.fstype,
-                read_only: m.read_only,
-                source: m.source,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let holders = if is_block {
+    let (mounts, holders) = if is_block {
         let (maj, min) = rdev_major_minor(md.rdev());
-        read_sysfs_holders(maj, min)
+        probe_related_mounts_and_holders_in(
+            maj,
+            min,
+            Path::new("/sys"),
+            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     ProbedDevice {
@@ -463,7 +486,20 @@ pub fn derive_offline_plan(
         }
         PlanAction::DiskRebind { pool, disk, dev } => {
             let p = PathBuf::from(dev);
-            probed_devs.push(probe_device(&p));
+            let probed = probe_device(&p);
+            if !probed.exists {
+                return Err(PlanError::InvalidAction(format!(
+                    "rebind target '{}' does not exist",
+                    p.display()
+                )));
+            }
+            if !probed.mounts.is_empty() {
+                impacts.push(PlanImpact::MountedVdev {
+                    vdev: dev.clone(),
+                    mounts: probed.mounts.clone(),
+                });
+            }
+            probed_devs.push(probed);
             target_paths.push(p);
             format!("rebind disk '{disk}' in pool '{pool}' to '{dev}'")
         }
@@ -593,6 +629,71 @@ pub fn verify_stateless_plan(
         }));
     }
     check_confirmations(&current.required_confirmations, provided)
+}
+
+/// Anti-TOCTOU compare-and-swap token captured from an offline [`ActionPlan`]
+/// preview and verified strictly under [`crate::disk::pool_lock::PoolLockGuard`]
+/// (or exclusive member locks) before applying any offline mutation (`P2-K7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanCas {
+    /// Pool GUID observed during planning (`None` for brand-new pools or
+    /// unregistered `disk wipe`).
+    pub pool_guid: Option<Guid>,
+    /// Committed config `seqno` observed during planning.
+    pub seqno: u64,
+    /// Deterministic 32-char lowercase hex XXH3-128 plan hash (`target_fingerprint`).
+    pub plan_hash: String,
+    /// Exact action, extra paths, and caller confirmations re-verified under lock.
+    pub action: PlanAction,
+    pub extra_paths: Vec<PathBuf>,
+    pub confirm: ConfirmFlags,
+}
+
+impl PlanCas {
+    /// Capture a [`PlanCas`] token from a previewed offline [`ActionPlan`].
+    pub fn from_plan(
+        action: PlanAction,
+        extra_paths: Vec<PathBuf>,
+        pool_guid: Option<Guid>,
+        plan: &ActionPlan,
+        confirm: ConfirmFlags,
+    ) -> Self {
+        Self {
+            pool_guid,
+            seqno: plan.config_seqno,
+            plan_hash: plan.target_fingerprint.clone(),
+            action,
+            extra_paths,
+            confirm,
+        }
+    }
+
+    /// Re-derive the live offline plan under a held lock and verify
+    /// `(pool_guid, seqno, plan_hash, confirm)` atomically. Returns
+    /// [`PlanError::StalePlan`] on any GUID, seqno, or target device drift.
+    pub fn verify_under_lock(
+        &self,
+        live_guid: Option<Guid>,
+        live_seqno: u64,
+        live_parity_cover: u64,
+    ) -> Result<(), PlanError> {
+        if let (Some(exp), Some(got)) = (self.pool_guid, live_guid)
+            && exp != got
+        {
+            return Err(PlanError::StalePlan(ConflictReason::StalePlan {
+                expected: format!("guid:{exp}"),
+                current: format!("guid:{got}"),
+            }));
+        }
+        let live = derive_offline_plan(
+            &self.action,
+            &self.extra_paths,
+            live_seqno,
+            live_guid,
+            live_parity_cover,
+        )?;
+        verify_stateless_plan(&live.plan, &self.plan_hash, self.seqno, &self.confirm)
+    }
 }
 
 fn hash_str(hasher: &mut Xxh3, s: &str) {
@@ -934,5 +1035,105 @@ mod tests {
             .plan;
         assert!(!mbr_plan.required_confirmations.adopt);
         assert!(mbr_plan.required_confirmations.force);
+    }
+
+    #[test]
+    fn probe_related_mounts_and_holders_catches_child_partition_mount_and_holder() {
+        let dir = crate::test_support::tempdir();
+        let sysfs = dir.path().join("sys");
+
+        // Build synthetic /sys layout matching Linux sysfs:
+        // /sys/devices/block/sda (8:0) with child sda1 (8:1) + /sys/dev/block/{8:0,8:1} symlinks.
+        let sda_dir = sysfs.join("devices/block/sda");
+        let sda1_dir = sda_dir.join("sda1");
+        std::fs::create_dir_all(sda_dir.join("holders")).unwrap();
+        std::fs::create_dir_all(sda1_dir.join("holders")).unwrap();
+        std::fs::write(sda_dir.join("dev"), "8:0\n").unwrap();
+        std::fs::write(sda1_dir.join("dev"), "8:1\n").unwrap();
+        std::fs::write(sda1_dir.join("partition"), "1\n").unwrap();
+        std::fs::write(sda1_dir.join("holders/dm-0"), "").unwrap();
+
+        let dev_block = sysfs.join("dev/block");
+        std::fs::create_dir_all(&dev_block).unwrap();
+        std::os::unix::fs::symlink(&sda_dir, dev_block.join("8:0")).unwrap();
+        std::os::unix::fs::symlink(&sda1_dir, dev_block.join("8:1")).unwrap();
+
+        let mountinfo = dir.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            "101 22 8:1 / /mnt/child_part rw,noatime - xfs /dev/sda1 rw\n",
+        )
+        .unwrap();
+
+        // Probing whole disk 8:0 MUST detect BOTH the child partition's mount AND holder (`F-14`).
+        let (mounts, holders) = probe_related_mounts_and_holders_in(8, 0, &sysfs, &mountinfo);
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mountpoint, "/mnt/child_part");
+        assert_eq!(holders, vec!["8:1:dm-0".to_string()]);
+
+        // Probing child partition 8:1 also sees its mount and holder (and parent 8:0 if held).
+        std::fs::write(sda_dir.join("holders/dm-parent"), "").unwrap();
+        let (child_mounts, child_holders) =
+            probe_related_mounts_and_holders_in(8, 1, &sysfs, &mountinfo);
+        assert_eq!(child_mounts.len(), 1);
+        assert_eq!(
+            child_holders,
+            vec!["8:0:dm-parent".to_string(), "8:1:dm-0".to_string()]
+        );
+    }
+
+    #[test]
+    fn plan_cas_detects_guid_seqno_and_device_drift_under_lock() {
+        let img = temp_disk(65536);
+        let guid = Guid([0x33; 16]);
+        let action = PlanAction::DiskRebind {
+            pool: "tank".into(),
+            disk: "data-0".into(),
+            dev: img.path().display().to_string(),
+        };
+        let derived = derive_offline_plan(&action, &[], 4, Some(guid), 65536).unwrap();
+        let cas = PlanCas::from_plan(
+            action,
+            Vec::new(),
+            Some(guid),
+            &derived.plan,
+            ConfirmFlags::default(),
+        );
+
+        // Matching live state passes.
+        assert!(cas.verify_under_lock(Some(guid), 4, 65536).is_ok());
+
+        // Seqno drift -> PlanError::StalePlan.
+        assert!(matches!(
+            cas.verify_under_lock(Some(guid), 5, 65536),
+            Err(PlanError::StalePlan(_))
+        ));
+
+        // Pool GUID drift -> PlanError::StalePlan.
+        assert!(matches!(
+            cas.verify_under_lock(Some(Guid([0x44; 16])), 4, 65536),
+            Err(PlanError::StalePlan(_))
+        ));
+
+        // Device content/signature drift -> PlanError::StalePlan.
+        {
+            let f = OpenOptions::new().write(true).open(img.path()).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+        }
+        assert!(matches!(
+            cas.verify_under_lock(Some(guid), 4, 65536),
+            Err(PlanError::StalePlan(_))
+        ));
+
+        // Rebind on a nonexistent path fails fast with PlanError::InvalidAction.
+        let missing = PlanAction::DiskRebind {
+            pool: "tank".into(),
+            disk: "data-0".into(),
+            dev: "/nonexistent/ferraid/rebind/target".into(),
+        };
+        assert!(matches!(
+            derive_offline_plan(&missing, &[], 4, Some(guid), 0),
+            Err(PlanError::InvalidAction(_))
+        ));
     }
 }

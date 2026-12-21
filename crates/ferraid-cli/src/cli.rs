@@ -8,139 +8,86 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use clap::{Args, Parser, Subcommand};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 
+use crate::output::CommandOutcome;
 use crate::render::{self, ColorMode, RenderStyle};
 use ferraid_control::admin::pool_create::DataInitMode;
 use ferraid_control::control::pool_service::{self, EXIT_OK, PoolServiceConfig};
 use ferraid_datapath::disk::planner::check_confirmations;
 
-// ---- Value enums -----------------------------------------------------------
+// ---- Clap value parsers (direct domain types, zero mirror enums; `S8`) ----
 
-/// CLI value enum for `pool create --config-placement`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliConfigPlacement {
-    /// On-disk GPT Partition 2 `ConfigPage` replica on every member + host `config.img` (default).
-    #[value(name = "all")]
-    All,
-    /// On-disk GPT Partition 2 `ConfigPage` replica on parity members only + host `config.img` (1 MiB tail headroom on fresh data disks).
-    #[value(name = "parity")]
-    Parity,
-    /// Host-only `config.img` + `intent_p*.img` replicas (zero ferraid metadata partitions added on member disks).
-    #[value(name = "host")]
-    Host,
+fn config_placement_parser() -> impl clap::builder::TypedValueParser<Value = ConfigPlacement> {
+    PossibleValuesParser::new(["all", "parity", "host"]).map(|s| match s.as_str() {
+        "all" => ConfigPlacement::All,
+        "parity" => ConfigPlacement::Parity,
+        "host" => ConfigPlacement::Host,
+        _ => unreachable!(),
+    })
 }
 
-impl From<CliConfigPlacement> for ConfigPlacement {
-    fn from(p: CliConfigPlacement) -> Self {
-        match p {
-            CliConfigPlacement::All => ConfigPlacement::All,
-            CliConfigPlacement::Parity => ConfigPlacement::Parity,
-            CliConfigPlacement::Host => ConfigPlacement::Host,
-        }
-    }
+fn job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
+    PossibleValuesParser::new(["scrub", "verify", "rebuild"]).map(|s| match s.as_str() {
+        "scrub" => OpKind::Scrub,
+        "verify" => OpKind::Verify,
+        "rebuild" => OpKind::Rebuild,
+        _ => unreachable!(),
+    })
 }
 
-/// CLI value enum for `--color <auto|always|never>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum CliColorMode {
-    #[default]
-    Auto,
-    Always,
-    Never,
-}
-
-impl From<CliColorMode> for ColorMode {
-    fn from(c: CliColorMode) -> Self {
-        match c {
-            CliColorMode::Auto => ColorMode::Auto,
-            CliColorMode::Always => ColorMode::Always,
-            CliColorMode::Never => ColorMode::Never,
-        }
-    }
-}
-
-/// CLI value enum for `cancel|pause|resume <pool> <scrub|verify|rebuild>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliJobKind {
-    Scrub,
-    Verify,
-    Rebuild,
-}
-
-impl From<CliJobKind> for OpKind {
-    fn from(j: CliJobKind) -> Self {
-        match j {
-            CliJobKind::Scrub => OpKind::Scrub,
-            CliJobKind::Verify => OpKind::Verify,
-            CliJobKind::Rebuild => OpKind::Rebuild,
-        }
-    }
-}
-
-/// CLI value enum for `up|serve --intent-error-policy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliIntentErrorPolicy {
-    /// Latch `intent_degraded` on external intent IO errors and continue
-    /// serving writes (default; crash triggers full parity resync).
-    #[value(name = "degrade-log")]
-    DegradeLog,
-    /// Fail writes whose region is not yet durable-dirty in `intent_p*.img`
-    /// while keeping the healthy parity HDD online (`FailClosed`).
-    #[value(name = "fail-writes")]
-    FailWrites,
-}
-
-impl From<CliIntentErrorPolicy> for ExternalIntentErrorPolicy {
-    fn from(p: CliIntentErrorPolicy) -> Self {
-        match p {
-            CliIntentErrorPolicy::DegradeLog => ExternalIntentErrorPolicy::DegradeIntent,
-            CliIntentErrorPolicy::FailWrites => ExternalIntentErrorPolicy::FailClosed,
-        }
-    }
+fn intent_error_policy_parser()
+-> impl clap::builder::TypedValueParser<Value = ExternalIntentErrorPolicy> {
+    PossibleValuesParser::new(["degrade-log", "fail-writes"]).map(|s| match s.as_str() {
+        "degrade-log" => ExternalIntentErrorPolicy::DegradeIntent,
+        "fail-writes" => ExternalIntentErrorPolicy::FailClosed,
+        _ => unreachable!(),
+    })
 }
 
 // ---- Shared clap argument groups -----------------------------------------
 
-/// Common output-formatting options (`--json`, `--plain`, `--color`).
+/// Global output-formatting options (`--json`, `--plain`, `--color`),
+/// accepted before or after any subcommand (`P1-15`).
 #[derive(Args, Debug, Clone, Copy, Default)]
 pub struct OutputArgs {
     /// Emit machine-readable JSON output.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
     /// Plain ASCII output with zero ANSI escape sequences or Unicode glyphs.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub plain: bool,
     /// ANSI color mode (`auto`, `always`, `never`).
-    #[arg(long, value_enum, default_value_t = CliColorMode::Auto)]
-    pub color: CliColorMode,
+    #[arg(long, global = true, value_enum, default_value_t = ColorMode::Auto)]
+    pub color: ColorMode,
 }
 
 impl OutputArgs {
     pub fn style(&self) -> RenderStyle {
-        RenderStyle::resolve(self.color.into(), self.plain)
+        RenderStyle::resolve(self.color, self.plain)
     }
 }
 
-/// Common `PreviewPlan -> Execute` confirmation options (`--dry-run`, `--yes`, `--force`).
+/// Common `PreviewPlan -> Execute` confirmation options (`--dry-run`, `--yes`).
+///
+/// Destructive `--force` is intentionally separated and attached ONLY to verbs
+/// that actually consume it (`P2-K7`).
 #[derive(Args, Debug, Clone, Copy, Default)]
-pub struct PlanArgs {
+pub struct ConfirmArgs {
     /// Preview the ActionPlan without modifying disks or pool state.
     #[arg(long)]
     pub dry_run: bool,
     /// Skip interactive confirmation prompt (required for non-TTY scripts).
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Override safety confirmations (e.g. foreign signatures or unregistered wipe).
-    #[arg(long)]
-    pub force: bool,
 }
 
-impl PlanArgs {
+impl ConfirmArgs {
     pub fn into_confirm(self, output: OutputArgs) -> PlanConfirmArgs {
         PlanConfirmArgs {
             dry_run: self.dry_run,
@@ -173,8 +120,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub by_ferraid_dir: Option<PathBuf>,
     /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
-    #[arg(long, value_enum, default_value_t = CliIntentErrorPolicy::DegradeLog)]
-    pub intent_error_policy: CliIntentErrorPolicy,
+    #[arg(long, value_parser = intent_error_policy_parser(), default_value = "degrade-log")]
+    pub intent_error_policy: ExternalIntentErrorPolicy,
 }
 
 impl ServeArgs {
@@ -195,7 +142,7 @@ impl ServeArgs {
             intent_log_dir: self.intent_log_dir,
             allow_degraded: self.allow_degraded,
             read_only: self.read_only,
-            external_intent_policy: self.intent_error_policy.into(),
+            external_intent_policy: self.intent_error_policy,
         }
     }
 }
@@ -226,35 +173,29 @@ pub struct Cli {
     #[arg(long = "host-config-dir", global = true)]
     pub host_config_dirs: Vec<PathBuf>,
 
+    #[command(flatten)]
+    pub output: OutputArgs,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Print pool status (one-shot, `--all` overview, or `-w`/`--watch` live TUI).
+    /// Print pool status (one-shot or `--all` overview; use `ferraid top` for live watch).
     #[command(alias = "st")]
     Status {
         /// Pool name or unique >=4-char hex GUID prefix (auto-selects sole pool when omitted).
         pool: Option<String>,
-        /// Stream live updates (launches interactive TUI on a TTY, or plain
-        /// single-line metrics when piped / `--plain`).
-        #[arg(short = 'w', long)]
-        watch: bool,
         /// Show all known pools in a summary table.
         #[arg(long)]
         all: bool,
         /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
         #[arg(long)]
         scan_disks: bool,
-        /// Telemetry tick cadence in seconds for `--watch` (1..=60, default 1).
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=60))]
-        interval: u64,
         /// Optional device directory to scan for foreign/unregistered pools.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Interactive full-screen live dashboard (real-time IO graphs, latency, jobs, drill-down).
@@ -264,8 +205,6 @@ pub enum Command {
         /// Telemetry tick cadence in seconds (1..=60, default 1).
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval: u64,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Display or tail a live pool's bounded event ring.
@@ -281,8 +220,6 @@ pub enum Command {
         /// Maximum number of historical events to display.
         #[arg(long)]
         limit: Option<usize>,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Bring a local pool online (via `ferraid@<guid>.service` or `--foreground`).
@@ -292,9 +229,6 @@ pub enum Command {
         /// Run `PoolService` in-process without systemd (dev, containers, tests).
         #[arg(long)]
         foreground: bool,
-        /// Emit machine-readable JSON (non-foreground mode).
-        #[arg(long)]
-        json: bool,
         #[command(flatten)]
         serve: ServeArgs,
     },
@@ -312,8 +246,6 @@ pub enum Command {
         /// Override base directory for `/dev/disk/by-ferraid` symlink cleanup.
         #[arg(long)]
         by_ferraid_dir: Option<PathBuf>,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Start a background parity scrub (or read-only `--verify-only` check).
@@ -326,8 +258,6 @@ pub enum Command {
         /// Return immediately after starting the job.
         #[arg(long)]
         no_wait: bool,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Cooperatively cancel a running background job (`scrub`, `verify`, or `rebuild`).
@@ -335,10 +265,8 @@ pub enum Command {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
         /// Background job to cancel.
-        #[arg(value_enum)]
-        job: CliJobKind,
-        #[command(flatten)]
-        output: OutputArgs,
+        #[arg(value_parser = job_kind_parser())]
+        job: OpKind,
     },
 
     /// Cooperatively pause a running background job (`scrub`, `verify`, or `rebuild`).
@@ -346,10 +274,8 @@ pub enum Command {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
         /// Background job to pause.
-        #[arg(value_enum)]
-        job: CliJobKind,
-        #[command(flatten)]
-        output: OutputArgs,
+        #[arg(value_parser = job_kind_parser())]
+        job: OpKind,
     },
 
     /// Resume a paused background job (`scrub`, `verify`, or `rebuild`).
@@ -357,10 +283,8 @@ pub enum Command {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
         /// Background job to resume.
-        #[arg(value_enum)]
-        job: CliJobKind,
-        #[command(flatten)]
-        output: OutputArgs,
+        #[arg(value_parser = job_kind_parser())]
+        job: OpKind,
     },
 
     /// Systemd template unit (`ferraid@.service`) worker entrypoint.
@@ -394,8 +318,6 @@ pub enum Command {
         /// Directory to scan for GPT Partition 2 replicas when resolving a pool target.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Internal udev helper (`udev-link`).
@@ -430,8 +352,6 @@ pub enum PoolCommand {
         /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
         #[arg(long)]
         scan_disks: bool,
-        #[command(flatten)]
-        output: OutputArgs,
     },
 
     /// Initialize a new pool (defaults to `--config-placement all`).
@@ -445,8 +365,8 @@ pub enum PoolCommand {
         #[arg(long, required = true)]
         parity: Vec<PathBuf>,
         /// Config replica placement policy (`all`, `parity`, or `host`; default: `all`).
-        #[arg(long, value_enum, default_value_t = CliConfigPlacement::All)]
-        config_placement: CliConfigPlacement,
+        #[arg(long, value_parser = config_placement_parser(), default_value = "all")]
+        config_placement: ConfigPlacement,
         /// Directory for external write-intent logs (`intent_p*.img`).
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
@@ -457,12 +377,13 @@ pub enum PoolCommand {
         #[arg(long, default_value_t = DEFAULT_REGION_SIZE)]
         region_size: u64,
         /// Keep existing data on pre-populated data disks.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force")]
         keep_existing_data: bool,
+        /// Overwrite existing foreign signatures on target disks.
+        #[arg(long, conflicts_with = "keep_existing_data")]
+        force: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Explicitly import a foreign pool discovered on disk onto this host.
@@ -479,9 +400,7 @@ pub enum PoolCommand {
         #[arg(long)]
         trust_existing_parity: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Rename a stopped pool (offline only).
@@ -497,9 +416,7 @@ pub enum PoolCommand {
         #[arg(long)]
         scan_dir: Option<PathBuf>,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Offline 2PC `ConfigMirror` fork / roll-forward repair helper.
@@ -513,9 +430,7 @@ pub enum PoolCommand {
         #[arg(long)]
         scan_dir: Option<PathBuf>,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 }
 
@@ -527,9 +442,7 @@ pub enum DiskCommand {
         /// Member name or GUID prefix.
         disk: String,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Replace a failed member disk with a new device and start checkpointed rebuild.
@@ -542,10 +455,11 @@ pub enum DiskCommand {
         /// Return immediately after starting the rebuild.
         #[arg(long)]
         no_wait: bool,
+        /// Overwrite existing foreign signatures on the replacement device.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Rebuild a failed member onto its own recorded device.
@@ -557,9 +471,7 @@ pub enum DiskCommand {
         #[arg(long)]
         no_wait: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Offline: grow a stopped pool by adding one or more data disks.
@@ -575,15 +487,16 @@ pub enum DiskCommand {
         #[arg(long)]
         scan_dir: Option<PathBuf>,
         /// Keep existing data on pre-populated new data disks.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force")]
         keep_existing_data: bool,
+        /// Overwrite existing foreign signatures on new data disks.
+        #[arg(long, conflicts_with = "keep_existing_data")]
+        force: bool,
         /// Override directory for external write-intent logs.
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Offline: remove a parity or failed member from a stopped pool.
@@ -604,9 +517,7 @@ pub enum DiskCommand {
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Offline: safely erase ferraid metadata from stopped member device(s).
@@ -617,10 +528,11 @@ pub enum DiskCommand {
         /// Owning pool name or GUID prefix (safety confirmation).
         #[arg(long, required = true)]
         confirm_pool: String,
+        /// Allow wiping devices belonging to an unregistered/foreign pool.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 
     /// Offline: rebind an external or HBA-swapped member identity in a stopped pool.
@@ -633,10 +545,11 @@ pub enum DiskCommand {
         /// Optional existing member/parity device paths (for GPT Partition 2 commit).
         #[arg(long)]
         device: Vec<PathBuf>,
+        /// Bypass non-blank/foreign signature checks on the rebind target.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
-        plan: PlanArgs,
-        #[command(flatten)]
-        output: OutputArgs,
+        confirm: ConfirmArgs,
     },
 }
 
@@ -684,10 +597,11 @@ pub struct PlanConfirmArgs {
 }
 
 /// Evaluate [`ActionPlan`] confirmation rules:
-/// - `--dry-run`: render the plan (human or JSON) and return `Ok(false)`.
+/// - `--dry-run`: render the plan (human or JSON) to `stdout` and return `Ok(false)`.
 /// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`).
 /// - `--yes`: return `Ok(true)` immediately.
-/// - Interactive TTY: render plan + prompt `Proceed? [y/N]: `.
+/// - Interactive TTY: render plan + prompt `Proceed? [y/N]: ` strictly to `stderr`
+///   so `stdout` remains clean for pipes and `--json` (`P2-K15`).
 /// - Non-TTY without `--yes`: refuse cleanly with exit `1`.
 pub fn confirm_action_plan(
     plan: &ActionPlan,
@@ -697,29 +611,39 @@ pub fn confirm_action_plan(
     let stdin_is_tty = io::stdin().is_terminal();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    confirm_action_plan_with_io(plan, provided, args, stdin_is_tty, &mut stdin, &mut stdout)
+    let mut stderr = io::stderr().lock();
+    confirm_action_plan_with_io(
+        plan,
+        provided,
+        args,
+        stdin_is_tty,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
-pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
+pub fn confirm_action_plan_with_io<R: BufRead, W1: Write, W2: Write>(
     plan: &ActionPlan,
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
     stdin_is_tty: bool,
     reader: &mut R,
-    writer: &mut W,
+    out: &mut W1,
+    err: &mut W2,
 ) -> Result<bool> {
     if args.dry_run {
         if args.json {
-            crate::cli_control::write_json(writer, plan)?;
+            crate::cli_control::write_json(out, plan)?;
         } else {
-            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
+            write!(out, "{}", render::format_action_plan(plan, args.style))?;
         }
         return Ok(false);
     }
 
     if let Err(msg) = check_confirmations(&plan.required_confirmations, provided) {
         if !args.json {
-            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
+            write!(err, "{}", render::format_action_plan(plan, args.style))?;
         }
         bail!("{msg}");
     }
@@ -730,7 +654,7 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
 
     if !stdin_is_tty {
         if !args.json {
-            write!(writer, "{}", render::format_action_plan(plan, args.style))?;
+            write!(err, "{}", render::format_action_plan(plan, args.style))?;
         }
         bail!(
             "confirmation required: re-run with `--yes` for non-interactive execution \
@@ -738,16 +662,16 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
         );
     }
 
-    write!(writer, "{}", render::format_action_plan(plan, args.style))?;
-    write!(writer, "Proceed? [y/N]: ")?;
-    writer.flush()?;
+    write!(err, "{}", render::format_action_plan(plan, args.style))?;
+    write!(err, "Proceed? [y/N]: ")?;
+    err.flush()?;
     let mut answer = String::new();
     reader.read_line(&mut answer)?;
     let trimmed = answer.trim();
     if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
         Ok(true)
     } else {
-        writeln!(writer, "aborted")?;
+        writeln!(err, "aborted")?;
         Ok(false)
     }
 }
@@ -756,124 +680,129 @@ pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
 
 fn dispatch_job_control(
     pool: &str,
-    job: CliJobKind,
+    job: OpKind,
     action: JobAction,
     output: OutputArgs,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
-    crate::cli_control::cmd_job_control(
+) -> Result<CommandOutcome> {
+    let code = crate::cli_control::cmd_job_control(
         pool,
-        job.into(),
+        job,
         action,
         output.json,
         output.style(),
         run_dir,
         host_config_dirs,
-    )
+    )?;
+    Ok(CommandOutcome::from_exit_code(code))
 }
 
-/// Route a parsed `ferraid` command line and return the exact process exit code
-/// (`0`, `1`, `2`, or `3`).
-pub fn dispatch(cli: Cli) -> Result<u8> {
+/// Route a parsed `ferraid` command line and return a structured
+/// [`CommandOutcome`] for central rendering and exit-code reporting in
+/// `main.rs` (`P1-15`).
+pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
     let run_dir = cli.run_dir;
     let host_config_dirs = cli.host_config_dirs;
+    let output = cli.output;
 
     match cli.command {
         Command::Status {
             pool,
-            watch,
             all,
             scan_disks,
-            interval,
             scan_dir,
-            output,
-        } => crate::cli_control::cmd_status(
-            pool.as_deref(),
-            watch,
-            all,
-            scan_disks,
-            output.plain,
-            output.color.into(),
-            output.json,
-            interval.saturating_mul(1_000),
-            scan_dir.as_deref(),
-            run_dir.as_deref(),
-            &host_config_dirs,
-        ),
-        Command::Top {
-            pool,
-            interval,
-            output,
-        } => crate::cli_control::cmd_top(
-            pool.as_deref(),
-            interval.saturating_mul(1_000),
-            output.plain,
-            output.color.into(),
-            output.json,
-            run_dir.as_deref(),
-            &host_config_dirs,
-        ),
+        } => {
+            let code = crate::cli_control::cmd_status(
+                pool.as_deref(),
+                all,
+                scan_disks,
+                output.plain,
+                output.color,
+                output.json,
+                scan_dir.as_deref(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
+        Command::Top { pool, interval } => {
+            let code = crate::cli_control::cmd_top(
+                pool.as_deref(),
+                interval.saturating_mul(1_000),
+                output.plain,
+                output.color,
+                output.json,
+                run_dir.as_deref(),
+                &host_config_dirs,
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
         Command::Events {
             pool,
             follow,
             since,
             limit,
-            output,
-        } => crate::cli_control::cmd_events(
-            pool.as_deref(),
-            follow,
-            since,
-            limit,
-            output.json,
-            output.style(),
-            run_dir.as_deref(),
-            &host_config_dirs,
-        ),
+        } => {
+            let code = crate::cli_control::cmd_events(
+                pool.as_deref(),
+                follow,
+                since,
+                limit,
+                output.json,
+                output.style(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
         Command::Up {
             pool,
             foreground,
-            json,
             serve,
         } => {
             crate::cli_daemon::cmd_up(
                 serve.into_service_config(pool, run_dir, host_config_dirs),
                 foreground,
-                json,
+                output.json,
             )?;
-            Ok(EXIT_OK)
+            Ok(CommandOutcome::from_exit_code(EXIT_OK))
         }
         Command::Down {
             pool,
             force,
             timeout,
             by_ferraid_dir,
-            output,
-        } => crate::cli_control::cmd_down(
-            &pool,
-            force,
-            timeout,
-            run_dir.as_deref(),
-            &host_config_dirs,
-            by_ferraid_dir.as_deref(),
-            output.json,
-            output.style(),
-        ),
+        } => {
+            let code = crate::cli_control::cmd_down(
+                &pool,
+                force,
+                timeout,
+                run_dir.as_deref(),
+                &host_config_dirs,
+                by_ferraid_dir.as_deref(),
+                output.json,
+                output.style(),
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
         Command::Scrub {
             pool,
             verify_only,
             no_wait,
-            output,
-        } => crate::cli_control::cmd_scrub(
-            pool.as_deref(),
-            verify_only,
-            no_wait,
-            output.json,
-            output.style(),
-            run_dir.as_deref(),
-            &host_config_dirs,
-        ),
-        Command::Cancel { pool, job, output } => dispatch_job_control(
+        } => {
+            let code = crate::cli_control::cmd_scrub(
+                pool.as_deref(),
+                verify_only,
+                no_wait,
+                output.json,
+                output.style(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
+        Command::Cancel { pool, job } => dispatch_job_control(
             &pool,
             job,
             JobAction::Cancel,
@@ -881,7 +810,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             run_dir.as_deref(),
             &host_config_dirs,
         ),
-        Command::Pause { pool, job, output } => dispatch_job_control(
+        Command::Pause { pool, job } => dispatch_job_control(
             &pool,
             job,
             JobAction::Pause,
@@ -889,7 +818,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             run_dir.as_deref(),
             &host_config_dirs,
         ),
-        Command::Resume { pool, job, output } => dispatch_job_control(
+        Command::Resume { pool, job } => dispatch_job_control(
             &pool,
             job,
             JobAction::Resume,
@@ -902,21 +831,23 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 pool_guid,
                 serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dirs),
             )?;
-            Ok(EXIT_OK)
+            Ok(CommandOutcome::from_exit_code(EXIT_OK))
         }
         Command::Pool { action } => match action {
             PoolCommand::List {
                 scan_dir,
                 scan_disks,
-                output,
-            } => crate::cli_control::cmd_pool_list(
-                scan_dir.as_deref(),
-                run_dir.as_deref(),
-                &host_config_dirs,
-                scan_disks,
-                output.json,
-                output.style(),
-            ),
+            } => {
+                let code = crate::cli_control::cmd_pool_list(
+                    scan_dir.as_deref(),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    scan_disks,
+                    output.json,
+                    output.style(),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             PoolCommand::Create {
                 pool,
                 data,
@@ -926,8 +857,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 granule_size,
                 region_size,
                 keep_existing_data,
-                plan,
-                output,
+                force,
+                confirm,
             } => {
                 let data_init = if keep_existing_data {
                     DataInitMode::Adopt
@@ -935,123 +866,137 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     DataInitMode::Fresh
                 };
                 let opts = ferraid_control::admin::pool_create::CreateOptions {
-                    config_placement: config_placement.into(),
+                    config_placement,
                     data_init,
-                    force: plan.force,
+                    force,
                     host_config_dirs,
                     intent_log_dir,
                     ..Default::default()
                 };
-                crate::cli_offline::cmd_pool_create(
+                let code = crate::cli_offline::cmd_pool_create(
                     &pool,
                     &data,
                     &parity,
                     granule_size,
                     region_size,
                     &opts,
-                    plan.into_confirm(output),
-                )
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
             }
             PoolCommand::Import {
                 pool_or_guid,
                 device,
                 scan_dir,
                 trust_existing_parity,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_pool_import(
-                &pool_or_guid,
-                &device,
-                scan_dir,
-                trust_existing_parity,
-                &host_config_dirs,
-                run_dir.as_deref(),
-                plan.into_confirm(output),
-            ),
+                confirm,
+            } => {
+                let code = crate::cli_offline::cmd_pool_import(
+                    &pool_or_guid,
+                    &device,
+                    scan_dir,
+                    trust_existing_parity,
+                    &host_config_dirs,
+                    run_dir.as_deref(),
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             PoolCommand::Rename {
                 pool,
                 new_name,
                 device,
                 scan_dir,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_pool_rename(
-                &pool,
-                &new_name,
-                &device,
-                scan_dir,
-                run_dir.as_deref(),
-                &host_config_dirs,
-                plan.into_confirm(output),
-            ),
+                confirm,
+            } => {
+                let code = crate::cli_offline::cmd_pool_rename(
+                    &pool,
+                    &new_name,
+                    &device,
+                    scan_dir,
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             PoolCommand::Recover {
                 pool,
                 device,
                 scan_dir,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_pool_recover(
-                &pool,
-                &device,
-                scan_dir,
-                run_dir.as_deref(),
-                &host_config_dirs,
-                plan.into_confirm(output),
-            ),
+                confirm,
+            } => {
+                let code = crate::cli_offline::cmd_pool_recover(
+                    &pool,
+                    &device,
+                    scan_dir,
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
         },
         Command::Disk { action } => match action {
             DiskCommand::Fail {
                 pool,
                 disk,
-                plan,
-                output,
-            } => crate::cli_control::cmd_disk_fail(
-                &pool,
-                &disk,
-                plan.into_confirm(output),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            ),
+                confirm,
+            } => {
+                let code = crate::cli_control::cmd_disk_fail(
+                    &pool,
+                    &disk,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             DiskCommand::Replace {
                 pool,
                 old,
                 new_dev,
                 no_wait,
-                plan,
-                output,
-            } => crate::cli_control::cmd_disk_replace(
-                &pool,
-                &old,
-                &new_dev,
-                no_wait,
-                plan.force,
-                plan.into_confirm(output),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            ),
+                force,
+                confirm,
+            } => {
+                let code = crate::cli_control::cmd_disk_replace(
+                    &pool,
+                    &old,
+                    &new_dev,
+                    no_wait,
+                    force,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             DiskCommand::Reattach {
                 pool,
                 disk,
                 no_wait,
-                plan,
-                output,
-            } => crate::cli_control::cmd_disk_reattach(
-                &pool,
-                &disk,
-                no_wait,
-                plan.into_confirm(output),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            ),
+                confirm,
+            } => {
+                let code = crate::cli_control::cmd_disk_reattach(
+                    &pool,
+                    &disk,
+                    no_wait,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             DiskCommand::Add {
                 pool,
                 data,
                 device,
                 scan_dir,
                 keep_existing_data,
+                force,
                 intent_log_dir,
-                plan,
-                output,
+                confirm,
             } => {
                 let data_init = if keep_existing_data {
                     DataInitMode::Adopt
@@ -1060,20 +1005,21 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 };
                 let opts = ferraid_control::admin::pool_admin::AddOptions {
                     data_init,
-                    force: plan.force,
+                    force,
                     host_config_dirs,
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
-                crate::cli_offline::cmd_disk_add(
+                let code = crate::cli_offline::cmd_disk_add(
                     &pool,
                     &data,
                     &device,
                     scan_dir,
                     run_dir.as_deref(),
                     &opts,
-                    plan.into_confirm(output),
-                )
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
             }
             DiskCommand::Remove {
                 pool,
@@ -1082,83 +1028,90 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 scan_dir,
                 wipe_metadata,
                 intent_log_dir,
-                plan,
-                output,
+                confirm,
             } => {
                 let opts = ferraid_control::admin::pool_admin::RemoveOptions {
                     host_config_dirs,
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
-                crate::cli_offline::cmd_disk_remove(
+                let code = crate::cli_offline::cmd_disk_remove(
                     &pool,
                     &disk,
                     &device,
                     scan_dir,
                     wipe_metadata,
-                    plan.force,
                     run_dir.as_deref(),
                     &opts,
-                    plan.into_confirm(output),
-                )
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
             }
             DiskCommand::Wipe {
                 devices,
                 confirm_pool,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_disk_wipe(
-                &devices,
-                &confirm_pool,
-                plan.force,
-                run_dir.as_deref(),
-                &host_config_dirs,
-                plan.into_confirm(output),
-            ),
+                force,
+                confirm,
+            } => {
+                let code = crate::cli_offline::cmd_disk_wipe(
+                    &devices,
+                    &confirm_pool,
+                    force,
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
             DiskCommand::Rebind {
                 pool,
                 disk,
                 dev,
                 device,
-                plan,
-                output,
-            } => crate::cli_offline::cmd_disk_rebind(
-                &pool,
-                &disk,
-                &dev,
-                &device,
-                plan.force,
-                run_dir.as_deref(),
-                &host_config_dirs,
-                plan.into_confirm(output),
-            ),
+                force,
+                confirm,
+            } => {
+                let code = crate::cli_offline::cmd_disk_rebind(
+                    &pool,
+                    &disk,
+                    &dev,
+                    &device,
+                    force,
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    confirm.into_confirm(output),
+                )?;
+                Ok(CommandOutcome::from_exit_code(code))
+            }
         },
         Command::InspectConfig {
             target,
             device,
             scan_dir,
-            output,
-        } => crate::inspect_config::cmd_inspect_config(
-            &target,
-            &device,
-            scan_dir.as_deref(),
-            &host_config_dirs,
-            output.json,
-            output.style(),
-        ),
+        } => {
+            let code = crate::inspect_config::cmd_inspect_config(
+                &target,
+                &device,
+                scan_dir.as_deref(),
+                &host_config_dirs,
+                output.json,
+                output.style(),
+            )?;
+            Ok(CommandOutcome::from_exit_code(code))
+        }
         Command::Internal { action } => match action {
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;
-                Ok(EXIT_OK)
+                Ok(CommandOutcome::from_exit_code(EXIT_OK))
             }
         },
         Command::TestRamdisk { action } => {
             crate::cli_test::cmd_test_ramdisk(action)?;
-            Ok(EXIT_OK)
+            Ok(CommandOutcome::from_exit_code(EXIT_OK))
         }
         Command::TestPassthrough { action } => {
             crate::cli_test::cmd_test_passthrough(action)?;
-            Ok(EXIT_OK)
+            Ok(CommandOutcome::from_exit_code(EXIT_OK))
         }
     }
 }
@@ -1225,18 +1178,49 @@ mod tests {
                         pool,
                         config_placement,
                         keep_existing_data,
+                        force,
                         intent_log_dir,
-                        plan: PlanArgs { dry_run, yes, .. },
+                        confirm: ConfirmArgs { dry_run, yes },
                         ..
                     },
             } => {
                 assert_eq!(pool, "tank");
-                assert_eq!(config_placement, CliConfigPlacement::All);
-                assert!(keep_existing_data && dry_run && yes);
+                assert_eq!(config_placement, ConfigPlacement::All);
+                assert!(keep_existing_data && !force && dry_run && yes);
                 assert_eq!(intent_log_dir, Some(PathBuf::from("/mnt/nvme/intents")));
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // `--keep-existing-data` and `--force` conflict directly in clap (`S8`).
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "pool",
+                "create",
+                "tank",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+                "--keep-existing-data",
+                "--force",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sdc",
+                "--keep-existing-data",
+                "--force",
+            ])
+            .is_err()
+        );
 
         // `--config-placement parity` and `--config-placement host` parse cleanly.
         let par = Cli::try_parse_from([
@@ -1256,7 +1240,7 @@ mod tests {
             par.command,
             Command::Pool {
                 action: PoolCommand::Create {
-                    config_placement: CliConfigPlacement::Parity,
+                    config_placement: ConfigPlacement::Parity,
                     ..
                 }
             }
@@ -1281,7 +1265,7 @@ mod tests {
             host.command,
             Command::Pool {
                 action: PoolCommand::Create {
-                    config_placement: CliConfigPlacement::Host,
+                    config_placement: ConfigPlacement::Host,
                     ..
                 }
             }
@@ -1341,21 +1325,27 @@ mod tests {
     #[test]
     fn parse_top_level_verbs_and_single_pool_optionality() {
         // Read-only / safe verbs allow omitting <pool>.
-        assert!(Cli::try_parse_from(["ferraid", "st", "-w", "--plain"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "st", "--plain"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "status", "--all", "--json"]).is_ok());
+        // Global OutputArgs accepted before OR after subcommand (`P1-15`).
+        let pre_json = Cli::try_parse_from(["ferraid", "--json", "status", "--all"]).unwrap();
+        assert!(pre_json.output.json);
         assert!(Cli::try_parse_from(["ferraid", "status", "--scan-disks"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--scan-disks"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--all"]).is_err());
 
-        // Interval is in seconds (1..=60); 0 and >60 are rejected.
+        // `status -w` / `--watch` is dropped (use `ferraid top`; `P2-K15`).
+        assert!(Cli::try_parse_from(["ferraid", "st", "-w"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "status", "--watch"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "status", "--interval", "5"]).is_err());
+
+        // Interval is in seconds (1..=60) on `top`; 0 and >60 are rejected.
         assert!(
             Cli::try_parse_from(["ferraid", "top", "--interval", "1", "--color", "never"]).is_ok()
         );
         assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "60"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "0"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "top", "--interval", "61"]).is_err());
-        assert!(Cli::try_parse_from(["ferraid", "status", "-w", "--interval", "0"]).is_err());
-        assert!(Cli::try_parse_from(["ferraid", "status", "-w", "--interval", "5"]).is_ok());
 
         assert!(Cli::try_parse_from(["ferraid", "events", "-f", "--since", "10"]).is_ok());
         assert!(
@@ -1393,13 +1383,13 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ic.host_config_dirs, vec![PathBuf::from("/mnt/usb")]);
+        assert!(ic.output.json);
         assert!(matches!(
             ic.command,
             Command::InspectConfig {
                 ref target,
                 ref device,
                 scan_dir: Some(_),
-                output: OutputArgs { json: true, .. },
             } if target == "/dev/sda" && device == &[PathBuf::from("/dev/sdb")]
         ));
         assert!(Cli::try_parse_from(["ferraid", "inspect-config"]).is_err());
@@ -1428,12 +1418,13 @@ mod tests {
             up_cli.host_config_dirs,
             vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
         );
+        assert!(up_cli.output.json);
         assert!(matches!(
             up_cli.command,
             Command::Up {
-                json: true,
+                foreground: true,
                 serve: ServeArgs {
-                    intent_error_policy: CliIntentErrorPolicy::FailWrites,
+                    intent_error_policy: ExternalIntentErrorPolicy::FailClosed,
                     ..
                 },
                 ..
@@ -1458,7 +1449,7 @@ mod tests {
             Command::Serve {
                 pool_guid,
                 serve: ServeArgs {
-                    intent_error_policy: CliIntentErrorPolicy::DegradeLog,
+                    intent_error_policy: ExternalIntentErrorPolicy::DegradeIntent,
                     ..
                 },
             } if pool_guid.to_hex() == sample_guid
@@ -1592,11 +1583,8 @@ mod tests {
             wipe_default.command,
             Command::Disk {
                 action: DiskCommand::Wipe {
-                    plan: PlanArgs {
-                        force: false,
-                        dry_run: true,
-                        ..
-                    },
+                    force: false,
+                    confirm: ConfirmArgs { dry_run: true, .. },
                     ..
                 }
             }
@@ -1616,15 +1604,26 @@ mod tests {
             wipe_force.command,
             Command::Disk {
                 action: DiskCommand::Wipe {
-                    plan: PlanArgs {
-                        force: true,
-                        yes: true,
-                        ..
-                    },
+                    force: true,
+                    confirm: ConfirmArgs { yes: true, .. },
                     ..
                 }
             }
         ));
+        // Verbs that do NOT consume `--force` must reject it at parse time (`P2-K7`).
+        for bad_force in [
+            vec!["ferraid", "pool", "import", "tank", "--force"],
+            vec!["ferraid", "pool", "rename", "tank", "vault", "--force"],
+            vec!["ferraid", "pool", "recover", "tank", "--force"],
+            vec!["ferraid", "disk", "fail", "tank", "d0", "--force"],
+            vec!["ferraid", "disk", "reattach", "tank", "d0", "--force"],
+            vec!["ferraid", "disk", "remove", "tank", "p1", "--force"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad_force).is_err(),
+                "verb must reject unused --force: {bad_force:?}"
+            );
+        }
         assert!(
             Cli::try_parse_from(["ferraid", "disk", "rebind", "tank", "d0", "/dev/sdx"]).is_ok()
         );
@@ -1655,8 +1654,9 @@ mod tests {
             },
         };
 
-        // 1. --dry-run renders plan and returns Ok(false) even without --keep-existing-data/--yes.
+        // 1. --dry-run renders plan to stdout (leaving stderr empty) and returns Ok(false).
         let mut out = Vec::new();
+        let mut err_buf = Vec::new();
         let mut input = Cursor::new(b"" as &[u8]);
         let go = confirm_action_plan_with_io(
             &plan,
@@ -1670,15 +1670,19 @@ mod tests {
             false,
             &mut input,
             &mut out,
+            &mut err_buf,
         )
         .unwrap();
         assert!(!go);
+        assert!(err_buf.is_empty(), "dry-run must not write to stderr");
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("PLAN  create pool 'tank'"));
         assert!(txt.contains("--keep-existing-data"));
 
-        // 2. Missing required --keep-existing-data (and --force) fails even with --yes.
+        // 2. Missing required --keep-existing-data (and --force) fails even with --yes,
+        //    writing the human plan preview to stderr and leaving stdout empty.
         let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
         let err = confirm_action_plan_with_io(
             &plan,
             &ConfirmFlags::default(),
@@ -1691,12 +1695,15 @@ mod tests {
             false,
             &mut input,
             &mut out2,
+            &mut err2,
         )
         .unwrap_err();
+        assert!(out2.is_empty());
         assert!(format!("{err:#}").contains("--keep-existing-data"));
 
         // 2b. Explicit `--force` satisfies populated-disk confirmation for overwrite.
         let mut out_force = Vec::new();
+        let mut err_force = Vec::new();
         assert!(
             confirm_action_plan_with_io(
                 &plan,
@@ -1713,16 +1720,20 @@ mod tests {
                 false,
                 &mut input,
                 &mut out_force,
+                &mut err_force,
             )
             .unwrap()
         );
+        assert!(out_force.is_empty());
+        assert!(err_force.is_empty());
 
-        // 3. Non-TTY without --yes refuses cleanly.
+        // 3. Non-TTY without --yes refuses cleanly (plan preview on stderr, stdout empty).
         let adopt_ok = ConfirmFlags {
             adopt: true,
             ..Default::default()
         };
         let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
         let err_ntty = confirm_action_plan_with_io(
             &plan,
             &adopt_ok,
@@ -1735,12 +1746,15 @@ mod tests {
             false,
             &mut input,
             &mut out3,
+            &mut err3,
         )
         .unwrap_err();
+        assert!(out3.is_empty());
         assert!(format!("{err_ntty:#}").contains("--yes"));
 
-        // 4. Interactive TTY with "y" proceeds; "n" aborts cleanly.
+        // 4. Interactive TTY prompts strictly to stderr (stdout stays 100% empty; `P2-K15`).
         let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
         let mut yes_in = Cursor::new(b"y\n" as &[u8]);
         assert!(
             confirm_action_plan_with_io(
@@ -1755,11 +1769,19 @@ mod tests {
                 true,
                 &mut yes_in,
                 &mut out4,
+                &mut err4,
             )
             .unwrap()
         );
+        assert!(
+            out4.is_empty(),
+            "interactive prompt must never write to stdout"
+        );
+        let err4_s = String::from_utf8(err4).unwrap();
+        assert!(err4_s.contains("Proceed? [y/N]: "), "got stderr:\n{err4_s}");
 
         let mut out5 = Vec::new();
+        let mut err5 = Vec::new();
         let mut no_in = Cursor::new(b"n\n" as &[u8]);
         assert!(
             !confirm_action_plan_with_io(
@@ -1774,8 +1796,12 @@ mod tests {
                 true,
                 &mut no_in,
                 &mut out5,
+                &mut err5,
             )
             .unwrap()
         );
+        assert!(out5.is_empty(), "aborted prompt must never write to stdout");
+        let err5_s = String::from_utf8(err5).unwrap();
+        assert!(err5_s.contains("aborted"), "got stderr:\n{err5_s}");
     }
 }

@@ -26,7 +26,7 @@ use serde::Serialize;
 // ---- Color & ASCII fallback discipline -------------------------------------
 
 /// CLI `--color` setting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ColorMode {
     #[default]
     Auto,

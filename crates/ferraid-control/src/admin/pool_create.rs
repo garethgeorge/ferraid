@@ -45,6 +45,7 @@ use ferraid_datapath::disk::member_format::{
     format_parity_intent, generate_guid, intent_params_with_epoch, placement_tail_policy,
     plan_gpt_member, probe_zero_touch_member,
 };
+use ferraid_datapath::disk::planner::PlanCas;
 use ferraid_datapath::disk::pool_lock::validate_safe_name;
 use ferraid_datapath::disk::preflight::{
     PreflightOpts, TargetRole, VerifiedTarget, dedup_canonical_devices, preflight_and_lock,
@@ -385,6 +386,21 @@ pub fn format_pool_with_options(
     region_size: u64,
     opts: &CreateOptions,
 ) -> Result<FormatReport> {
+    format_pool_with_cas(name, data, parity, granule_size, region_size, opts, None)
+}
+
+/// Like [`format_pool_with_options`], additionally verifying `cas` strictly
+/// after exclusive target locks (`preflight_and_lock`) are acquired and before
+/// writing any GPT or host file (`P2-K7`).
+pub fn format_pool_with_cas(
+    name: &str,
+    data: &[PathBuf],
+    parity: &[PathBuf],
+    granule_size: u64,
+    region_size: u64,
+    opts: &CreateOptions,
+    cas: Option<&PlanCas>,
+) -> Result<FormatReport> {
     ensure!(!data.is_empty(), "at least one data disk is required");
     ensure!(!parity.is_empty(), "at least one parity disk is required");
     ensure!(
@@ -488,6 +504,12 @@ pub fn format_pool_with_options(
             };
             locked_targets.push((role, idx, path.clone(), lt));
         }
+    }
+
+    // Verify offline PlanCas strictly AFTER locking all target disks and BEFORE
+    // planning/writing any byte (`P2-K7`).
+    if let Some(cas) = cas {
+        cas.verify_under_lock(None, 0, 0)?;
     }
 
     let max_logical_bs = locked_targets

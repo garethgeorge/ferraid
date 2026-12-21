@@ -54,6 +54,7 @@ use ferraid_datapath::disk::member_format::{
     WipeScope, format_host_intent_file, format_parity_intent, intent_params_with_epoch,
     placement_tail_policy, probe_zero_touch_member, wipe_member_slices_locked,
 };
+use ferraid_datapath::disk::planner::PlanCas;
 use ferraid_datapath::disk::preflight::{
     PreflightOpts, TargetRole, check_mounts_and_holders_for_backing, dedup_canonical_devices,
     preflight_and_lock,
@@ -189,30 +190,21 @@ struct LockedPool {
     _pool_lock: ferraid_datapath::disk::pool_lock::PoolLockGuard,
 }
 
-fn open_pool_locked(
-    pool: &str,
-    member_devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
-    run_dir: Option<&Path>,
-    allow_bind_errors: bool,
-) -> Result<LockedPool> {
-    open_pool_locked_with_rw_spec(
-        pool,
-        member_devices,
-        host_config_dirs,
-        run_dir,
-        allow_bind_errors,
-        None,
-    )
+fn data_parity_cover_hint(meta: &ArrayMeta) -> u64 {
+    meta.members_of(MemberRole::Data)
+        .map(|m| m.usable_bytes)
+        .max()
+        .unwrap_or(0)
 }
 
-fn open_pool_locked_with_rw_spec(
+fn open_pool_locked_with_cas(
     pool: &str,
     member_devices: &[PathBuf],
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     allow_bind_errors: bool,
     rw_member_spec: Option<&str>,
+    cas: Option<&PlanCas>,
 ) -> Result<LockedPool> {
     // Global lock order: lockless select -> PoolLockGuard by GUID -> open (device flocks + 2PC).
     let selected = select_pool(
@@ -243,6 +235,11 @@ fn open_pool_locked_with_rw_spec(
         "pool GUID changed between select ({expected_guid}) and open ({})",
         lp.meta.array_guid
     );
+    // Verify offline PlanCas strictly under `PoolLockGuard` + device `flock`s (`P2-K7`).
+    if let Some(cas) = cas {
+        let live_pcover = data_parity_cover_hint(&lp.meta);
+        cas.verify_under_lock(Some(lp.meta.array_guid.as_guid()), lp.seqno, live_pcover)?;
+    }
     Ok(LockedPool {
         lp,
         _pool_lock: pool_lock,
@@ -376,18 +373,32 @@ pub fn add_data_disks_with_options(
     new_data: &[PathBuf],
     opts: &AddOptions,
 ) -> Result<AddReport> {
+    add_data_disks_with_cas(pool, member_devices, new_data, opts, None)
+}
+
+/// Like [`add_data_disks_with_options`], verifying `cas` strictly under
+/// `PoolLockGuard` before mutating (`P2-K7`).
+pub fn add_data_disks_with_cas(
+    pool: &str,
+    member_devices: &[PathBuf],
+    new_data: &[PathBuf],
+    opts: &AddOptions,
+    cas: Option<&PlanCas>,
+) -> Result<AddReport> {
     ensure!(!new_data.is_empty(), "no data disks given to add");
     ensure!(
         !(opts.data_init == DataInitMode::Adopt && opts.force),
         "--keep-existing-data and --force are mutually exclusive"
     );
 
-    let mut locked = open_pool_locked(
+    let mut locked = open_pool_locked_with_cas(
         pool,
         member_devices,
         &opts.host_config_dirs,
         opts.run_dir.as_deref(),
         false,
+        None,
+        cas,
     )?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
@@ -642,6 +653,27 @@ pub fn remove_disk_with_options(
     remove_disk_inner(pool, member_devices, spec, false, opts)
 }
 
+/// Like [`remove_disk_with_wipe`], verifying `cas` strictly under
+/// `PoolLockGuard` before mutating (`P2-K7`).
+pub fn remove_disk_with_cas(
+    pool: &str,
+    member_devices: &[PathBuf],
+    spec: &str,
+    wipe: bool,
+    opts: &RemoveOptions,
+    cas: Option<&PlanCas>,
+) -> Result<RemoveReport> {
+    remove_disk_inner_with_wiper(
+        pool,
+        member_devices,
+        spec,
+        wipe,
+        opts,
+        cas,
+        wipe_member_slices_locked,
+    )
+}
+
 fn remove_disk_inner(
     pool: &str,
     member_devices: &[PathBuf],
@@ -655,6 +687,7 @@ fn remove_disk_inner(
         spec,
         wipe,
         opts,
+        None,
         wipe_member_slices_locked,
     )
 }
@@ -665,15 +698,17 @@ fn remove_disk_inner_with_wiper(
     spec: &str,
     wipe: bool,
     opts: &RemoveOptions,
+    cas: Option<&PlanCas>,
     wiper: impl Fn(&ExclusiveBacking<ReadWrite>, &WipeScope) -> Result<bool>,
 ) -> Result<RemoveReport> {
-    let mut locked = open_pool_locked_with_rw_spec(
+    let mut locked = open_pool_locked_with_cas(
         pool,
         member_devices,
         &opts.host_config_dirs,
         opts.run_dir.as_deref(),
         false,
         wipe.then_some(spec),
+        cas,
     )?;
     let lp = &mut locked.lp;
     let target = lp
@@ -930,6 +965,28 @@ pub fn import_pool(
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
 ) -> Result<ImportReport> {
+    import_pool_with_cas(
+        pool,
+        devices,
+        scan_dir,
+        assume_clean,
+        host_config_dirs,
+        run_dir,
+        None,
+    )
+}
+
+/// Like [`import_pool`], verifying `cas` strictly under `PoolLockGuard` and
+/// locked on-disk replicas before creating host config files or committing (`P2-K7`).
+pub fn import_pool_with_cas(
+    pool: &str,
+    devices: &[PathBuf],
+    scan_dir: Option<&Path>,
+    assume_clean: bool,
+    host_config_dirs: &[PathBuf],
+    run_dir: Option<&Path>,
+    cas: Option<&PlanCas>,
+) -> Result<ImportReport> {
     let pool = pool.trim();
     ensure!(!pool.is_empty(), "pool name or GUID prefix is required");
 
@@ -1028,6 +1085,12 @@ pub fn import_pool(
         .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
 
     let agreed = mirror.current();
+    // Verify offline PlanCas strictly under `PoolLockGuard` + locked replicas BEFORE
+    // committing `try_update` (`P2-K7`).
+    if let Some(cas) = cas {
+        let live_pcover = data_parity_cover_hint(&agreed);
+        cas.verify_under_lock(Some(array_guid), mirror.seqno(), live_pcover)?;
+    }
     let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
         .members
         .iter()
@@ -1132,6 +1195,28 @@ pub fn rebind_disks_with_devices(
     force: bool,
     run_dir: Option<&Path>,
 ) -> Result<RebindReport> {
+    rebind_disks_with_cas(
+        pool,
+        member_devices,
+        maps,
+        host_config_dirs,
+        force,
+        run_dir,
+        None,
+    )
+}
+
+/// Like [`rebind_disks_with_devices`], verifying `cas` strictly under
+/// `PoolLockGuard` before mutating (`P2-K7`).
+pub fn rebind_disks_with_cas(
+    pool: &str,
+    member_devices: &[PathBuf],
+    maps: &[(String, PathBuf)],
+    host_config_dirs: &[PathBuf],
+    force: bool,
+    run_dir: Option<&Path>,
+    cas: Option<&PlanCas>,
+) -> Result<RebindReport> {
     ensure!(
         !maps.is_empty(),
         "at least one --map LABEL=PATH is required"
@@ -1140,7 +1225,15 @@ pub fn rebind_disks_with_devices(
     let map_paths: Vec<PathBuf> = maps.iter().map(|(_, p)| p.clone()).collect();
     dedup_canonical_devices(&map_paths)?;
 
-    let mut locked = open_pool_locked(pool, member_devices, host_config_dirs, run_dir, true)?;
+    let mut locked = open_pool_locked_with_cas(
+        pool,
+        member_devices,
+        host_config_dirs,
+        run_dir,
+        true,
+        None,
+        cas,
+    )?;
     let lp = &mut locked.lp;
 
     let mut seen_guids = BTreeSet::new();
@@ -1262,9 +1355,37 @@ pub fn rename_pool_offline(
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
 ) -> Result<RenamePoolReport> {
+    rename_pool_offline_with_cas(
+        pool,
+        new_name,
+        member_devices,
+        host_config_dirs,
+        run_dir,
+        None,
+    )
+}
+
+/// Like [`rename_pool_offline`], verifying `cas` strictly under `PoolLockGuard`
+/// before committing (`P2-K7`).
+pub fn rename_pool_offline_with_cas(
+    pool: &str,
+    new_name: &str,
+    member_devices: &[PathBuf],
+    host_config_dirs: &[PathBuf],
+    run_dir: Option<&Path>,
+    cas: Option<&PlanCas>,
+) -> Result<RenamePoolReport> {
     ferraid_datapath::disk::pool_lock::validate_safe_name(new_name)
         .context("invalid new pool name")?;
-    let mut locked = open_pool_locked(pool, member_devices, host_config_dirs, run_dir, false)?;
+    let mut locked = open_pool_locked_with_cas(
+        pool,
+        member_devices,
+        host_config_dirs,
+        run_dir,
+        false,
+        None,
+        cas,
+    )?;
     let lp = &mut locked.lp;
     require_ok_members_present(lp, None)?;
     let old_name = lp.meta.array_name.to_string();
@@ -1320,7 +1441,27 @@ pub fn recover_pool_offline(
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
 ) -> Result<RecoverPoolReport> {
-    let mut locked = open_pool_locked(pool, member_devices, host_config_dirs, run_dir, false)?;
+    recover_pool_offline_with_cas(pool, member_devices, host_config_dirs, run_dir, None)
+}
+
+/// Like [`recover_pool_offline`], verifying `cas` strictly under `PoolLockGuard`
+/// before committing (`P2-K7`).
+pub fn recover_pool_offline_with_cas(
+    pool: &str,
+    member_devices: &[PathBuf],
+    host_config_dirs: &[PathBuf],
+    run_dir: Option<&Path>,
+    cas: Option<&PlanCas>,
+) -> Result<RecoverPoolReport> {
+    let mut locked = open_pool_locked_with_cas(
+        pool,
+        member_devices,
+        host_config_dirs,
+        run_dir,
+        false,
+        None,
+        cas,
+    )?;
     let lp = &mut locked.lp;
     let prev_seqno = lp.seqno;
     let (new_seqno, replicas_synced) = sync_and_commit_offline_update(
@@ -1428,6 +1569,18 @@ pub fn wipe_devices_for_pool(
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
 ) -> Result<WipeReport> {
+    wipe_devices_for_pool_with_cas(devices, confirm_pool, host_config_dirs, run_dir, None)
+}
+
+/// Like [`wipe_devices_for_pool`], verifying `cas` strictly under
+/// `PoolLockGuard` + exclusive RW device locks before wiping any byte (`P2-K7`).
+pub fn wipe_devices_for_pool_with_cas(
+    devices: &[PathBuf],
+    confirm_pool: &str,
+    host_config_dirs: &[PathBuf],
+    run_dir: Option<&Path>,
+    cas: Option<&PlanCas>,
+) -> Result<WipeReport> {
     ensure!(!devices.is_empty(), "at least one device path is required");
     ensure!(
         !confirm_pool.trim().is_empty(),
@@ -1534,6 +1687,18 @@ pub fn wipe_devices_for_pool(
             "on-disk pool identity on {} changed after locking; refusing wipe",
             d.display()
         );
+    }
+
+    // Verify offline PlanCas strictly under `PoolLockGuard` + RW locks BEFORE erasing (`P2-K7`).
+    if let Some(cas) = cas {
+        let live_host = scan_host_configs_in_dirs(&host_dirs)
+            .into_iter()
+            .find(|(_, page)| page.meta.array_guid.as_guid() == pool_guid);
+        let (live_guid, live_seqno) = match live_host {
+            Some((_, page)) => (Some(pool_guid), page.seqno),
+            None => (None, 0),
+        };
+        cas.verify_under_lock(live_guid, live_seqno, 0)?;
     }
 
     let scope = WipeScope {
@@ -3265,6 +3430,7 @@ mod tests {
                 intent_log_dir: Some(intent_dir),
                 run_dir: Some(run_dir),
             },
+            None,
             |_rw, _scope| bail!("simulated wipe EIO"),
         )
         .expect("post-commit wipe failure must still return Ok(RemoveReport)");
@@ -3573,5 +3739,82 @@ mod tests {
             classify_pool_locality(created.array_guid, &[pools_ok]),
             PoolLocality::Foreign
         );
+    }
+
+    #[test]
+    fn offline_plan_cas_rejects_stale_seqno_under_pool_lock() {
+        use crate::control::errors::{ExitClass, classify_error};
+        use ferraid_datapath::disk::planner::{PlanCas, PlanError, derive_offline_plan};
+        use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, 20 << 20);
+        make_disk(&p0, 20 << 20);
+        let created = format_pool_with_options(
+            "caspool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            64 << 10,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let devs = vec![d0.clone(), p0.clone()];
+        let action = PlanAction::PoolRename {
+            pool: "caspool".into(),
+            new_name: "caspool2".into(),
+        };
+        let derived = derive_offline_plan(&action, &devs, 1, Some(created.array_guid), 0).unwrap();
+        let cas = PlanCas::from_plan(
+            action,
+            devs.clone(),
+            Some(created.array_guid),
+            &derived.plan,
+            ConfirmFlags::default(),
+        );
+
+        // Concurrent offline mutation bumps seqno 1 -> 2 before our rename acquires PoolLockGuard.
+        recover_pool_offline(
+            "caspool",
+            &devs,
+            std::slice::from_ref(&host_dir),
+            Some(&run_dir),
+        )
+        .unwrap();
+
+        let err = rename_pool_offline_with_cas(
+            "caspool",
+            "caspool2",
+            &devs,
+            std::slice::from_ref(&host_dir),
+            Some(&run_dir),
+            Some(&cas),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<PlanError>(),
+                Some(PlanError::StalePlan(_))
+            ),
+            "expected PlanError::StalePlan under lock, got: {err:#}"
+        );
+        assert_eq!(classify_error(&err).exit_class, ExitClass::Conflict);
+
+        // Pool name remained unchanged (`caspool`) at seqno 2.
+        let lp = open_pool_in("caspool", &devs, std::slice::from_ref(&host_dir)).unwrap();
+        assert_eq!(lp.meta.array_name, "caspool");
+        assert_eq!(lp.seqno, 2);
     }
 }

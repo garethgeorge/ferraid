@@ -7,11 +7,12 @@
 //! - `3`: Busy / Conflict (mounted vdevs, flock held, stale/expired plan,
 //!   unimported foreign pool)
 
+use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
 use ferraid_cli::cli::{Cli, dispatch};
-use ferraid_control::control::pool_service::classify_error_exit;
+use ferraid_cli::output::{emit_error, emit_outcome};
 
 fn main() -> ExitCode {
     env_logger::builder()
@@ -19,14 +20,17 @@ fn main() -> ExitCode {
         .format_timestamp(None)
         .init();
 
-    match dispatch(Cli::parse()) {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            let (code, already_printed) = classify_error_exit(&e);
-            if !already_printed {
-                eprintln!("Error: {e:#}");
-            }
-            ExitCode::from(code)
-        }
-    }
+    let cli = Cli::parse();
+    let json = cli.output.json;
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+
+    let code = match dispatch(cli) {
+        Ok(outcome) => match emit_outcome(&outcome, json, &mut stdout) {
+            Ok(code) => code,
+            Err(e) => emit_error(&e, json, &mut stdout, &mut stderr),
+        },
+        Err(e) => emit_error(&e, json, &mut stdout, &mut stderr),
+    };
+    ExitCode::from(code)
 }
