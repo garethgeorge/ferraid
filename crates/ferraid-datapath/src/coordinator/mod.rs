@@ -29,6 +29,8 @@ use crate::io::uring_dev::{UringDev, UringReactor};
 mod admin_ops;
 mod boot;
 mod config;
+#[cfg(test)]
+mod fuzz_tests;
 mod guest_io;
 mod jobs;
 mod mailbox;

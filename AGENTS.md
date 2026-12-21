@@ -119,7 +119,7 @@ crate.
   `SimExecutor`, `FuzzProfile`, `sim_test_seed` / `FERRAID_TEST_SEED` for
   randomized reproducible tests, `fuzz/`, `summary.rs` `define_fuzz_summary!`,
   `sim_fuzz.rs`, `ferraid-fuzz` CLI, `emit_host_seeds`, oracle, canary tests),
-  paired with the workspace-excluded 13-target `fuzz/` libFuzzer crate.
+  paired with the workspace-excluded 14-target `fuzz/` libFuzzer crate.
 - `ferraid-test` — VM conformance harness (`ArrayRig`, `DaemonChild`/
   `DaemonOpts`, `DmDevice`, `LoopDev`) and real-filesystem / `dm-*` / `ublk`
   suites split across `conformance` and `conformance-faults` (`dm-dust`

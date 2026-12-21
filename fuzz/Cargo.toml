@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = "1"
 libfuzzer-sys = "0.4"
+ferraid-core = { path = "../crates/ferraid-core" }
 ferraid-datapath = { path = "../crates/ferraid-datapath" }
 ferraid-sim = { path = "../crates/ferraid-sim" }
 
@@ -104,6 +105,13 @@ bench = false
 [[bin]]
 name = "fuzz_array_core"
 path = "fuzz_targets/fuzz_array_core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_assemble"
+path = "fuzz_targets/fuzz_assemble.rs"
 test = false
 doc = false
 bench = false

@@ -386,6 +386,7 @@ name = "ferraid-fuzz-targets"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "ferraid-core",
  "ferraid-datapath",
  "ferraid-sim",
  "libfuzzer-sys",

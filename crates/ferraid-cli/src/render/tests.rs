@@ -2,11 +2,11 @@ use std::path::Path;
 
 use super::*;
 use crate::test_support::{sample_array_status, sample_mounted_vdev, status_info_from_array};
-use ferraid_core::array::ArrayStats;
+use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::array::{OpKind, OpUnit, Progress};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta};
+use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, MemberMeta, MemberRole};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberState};
 use ferraid_datapath::disk::select::PoolLocality;
 use ferraid_proto::rpc::{
@@ -782,4 +782,448 @@ fn plain_status_is_strictly_ascii_with_full_content() {
         plain.contains("420ms ago"),
         "expected sub-second age:\n{plain}"
     );
+}
+
+#[test]
+fn format_errs_compact_covers_all_combinations() {
+    use super::status::format_errs_compact;
+    assert_eq!(format_errs_compact(0, 0, 0, RenderStyle::PLAIN), "0");
+    assert_eq!(format_errs_compact(1, 0, 0, RenderStyle::PLAIN), "1R");
+    assert_eq!(format_errs_compact(0, 2, 0, RenderStyle::PLAIN), "2W");
+    assert_eq!(format_errs_compact(0, 0, 3, RenderStyle::PLAIN), "3I");
+    assert_eq!(format_errs_compact(1, 2, 0, RenderStyle::PLAIN), "1R/2W");
+    assert_eq!(format_errs_compact(1, 0, 3, RenderStyle::PLAIN), "1R/3I");
+    assert_eq!(format_errs_compact(0, 2, 3, RenderStyle::PLAIN), "2W/3I");
+    assert_eq!(format_errs_compact(1, 2, 3, RenderStyle::PLAIN), "1R/2W/3I");
+    let fancy = format_errs_compact(1, 2, 3, RenderStyle::FANCY);
+    assert!(fancy.contains("\x1b["));
+    assert_eq!(strip_ansi(&fancy), "1R/2W/3I");
+}
+
+#[test]
+fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
+    use ferraid_core::array::{
+        BoundedSample, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
+    };
+    use ferraid_core::disk::metrics::{CoreDiskError, DevErrorClass, IoOpKind};
+    use ferraid_proto::status::LiveJobSnapshot;
+
+    // 1. Degraded / Rebuilding (degraded) / Recovering + IdleClear/Verify box states.
+    for (state, failed_member, expected_hdr) in [
+        (ArrayState::Degraded, true, "degraded"),
+        (ArrayState::Rebuilding, true, "rebuilding (degraded)"),
+        (ArrayState::Rebuilding, false, "rebuilding"),
+        (ArrayState::Recovering, false, "recovering"),
+    ] {
+        let mut st = base_status();
+        st.state = state;
+        st.metadata.intent_dir = Some("/var/lib/ferraid/intents".into());
+        if failed_member {
+            st.members[0].health = DiskHealth::Failed;
+            st.members[0].failure_reason = Some(FailureReason::IoError);
+        } else {
+            st.members[0].health = DiskHealth::Rebuilding;
+        }
+        st.ops.push(OpProgress {
+            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 2,
+                    total: 8,
+                    done: false,
+                },
+                granules_rewritten: 4,
+                unrecoverable_granules: 1,
+                was_clean: false,
+            }),
+            elapsed_ms: 2_000,
+            rate: ferraid_proto::telemetry::WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None,
+            },
+            paused: true,
+            cancellable: true,
+        });
+        st.ops.push(OpProgress {
+            snapshot: LiveJobSnapshot::Verify(VerifyReport {
+                progress: Progress {
+                    kind: OpKind::Verify,
+                    unit: OpUnit::Granules,
+                    cursor: 3,
+                    total: 10,
+                    done: false,
+                },
+                clean_granules: 2,
+                mismatched_granules: 1,
+                mismatches: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 1_500,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+        st.ops.push(OpProgress {
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor: 4,
+                    total: 10,
+                    done: false,
+                },
+                clean: 3,
+                repaired_parity: 1,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 1_500,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+        st.recent_jobs = vec![
+            CompletedJob {
+                outcome: JobOutcome::IdleClear { cleared_regions: 5 },
+                terminal: JobTerminalState::Succeeded,
+                duration_ms: 100,
+                finished_at_unix_ms: 0,
+            },
+            CompletedJob {
+                outcome: JobOutcome::Verify {
+                    report: VerifyReport {
+                        progress: Progress {
+                            kind: OpKind::Verify,
+                            unit: OpUnit::Granules,
+                            cursor: 10,
+                            total: 10,
+                            done: true,
+                        },
+                        clean_granules: 8,
+                        mismatched_granules: 2,
+                        mismatches: Default::default(),
+                        aborted: false,
+                    },
+                },
+                terminal: JobTerminalState::Succeeded,
+                duration_ms: 500,
+                finished_at_unix_ms: 0,
+            },
+        ];
+        let (out, _) = format_status_styled(
+            &wrap_info(st),
+            Path::new("/run/a/mon.sock"),
+            RenderStyle::PLAIN,
+        );
+        assert!(out.contains(expected_hdr), "missing {expected_hdr}:\n{out}");
+        assert!(out.contains("[PAUSED]"), "missing [PAUSED]:\n{out}");
+        assert!(out.contains("regions"), "missing regions unit:\n{out}");
+        assert!(out.contains("intent"), "missing intent dir:\n{out}");
+    }
+
+    // 2. All FailureReason variants, parity-Q/R/parity, [config: failed], size=0,
+    //    empty dev_path, last_error without errno, vdevs empty, and multi-mounts.
+    let mut st = base_status();
+    st.members.push(ferraid_proto::status::MemberStatus {
+        guid: Guid([0xB1; 16]),
+        role: MemberRole::Parity,
+        state: MemberState::Failed,
+        dref: DiskRef::Parity(1),
+        dev_path: String::new(),
+        health: DiskHealth::Healthy,
+        size_bytes: 0,
+        metrics: DiskMetrics {
+            last_error: Some(CoreDiskError {
+                op: IoOpKind::Write,
+                offset: 0,
+                errno: None,
+                class: DevErrorClass::Fatal,
+            }),
+            ..Default::default()
+        },
+        slot: 1,
+        failure_reason: Some(FailureReason::ConfigFailed),
+    });
+    st.members.push(ferraid_proto::status::MemberStatus {
+        guid: Guid([0xB2; 16]),
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        dref: DiskRef::Parity(2),
+        dev_path: "/dev/sdq".into(),
+        health: DiskHealth::Failed,
+        size_bytes: 1 << 30,
+        metrics: Default::default(),
+        slot: 2,
+        failure_reason: Some(FailureReason::AdminFail),
+    });
+    st.members.push(ferraid_proto::status::MemberStatus {
+        guid: Guid([0xB3; 16]),
+        role: MemberRole::Parity,
+        state: MemberState::Ok,
+        dref: DiskRef::Parity(3),
+        dev_path: "/dev/sdr".into(),
+        health: DiskHealth::Absent,
+        size_bytes: 1 << 30,
+        metrics: Default::default(),
+        slot: 3,
+        failure_reason: Some(FailureReason::AbsentOnBoot),
+    });
+    st.members[0].health = DiskHealth::Failed;
+    st.members[0].failure_reason = None;
+    st.recent_jobs = vec![
+        CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 2,
+                        total: 4,
+                        done: false,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 0,
+                    was_clean: false,
+                },
+            },
+            terminal: JobTerminalState::Failed {
+                message: "rec boom".into(),
+            },
+            duration_ms: 200,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 0,
+                        total: 0,
+                        done: true,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 0,
+                    was_clean: true,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 10,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 4,
+                        total: 4,
+                        done: true,
+                    },
+                    granules_rewritten: 3,
+                    unrecoverable_granules: 2,
+                    was_clean: false,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 300,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 1,
+                        total: 4,
+                        done: false,
+                    },
+                    clean: 1,
+                    repaired_parity: 0,
+                    repairs: BoundedSample::default(),
+                    aborted: true,
+                },
+            },
+            terminal: JobTerminalState::Cancelled,
+            duration_ms: 50,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 1,
+                        total: 4,
+                        done: false,
+                    },
+                    clean: 0,
+                    repaired_parity: 0,
+                    repairs: BoundedSample::default(),
+                    aborted: false,
+                },
+            },
+            terminal: JobTerminalState::Failed {
+                message: "scrub boom".into(),
+            },
+            duration_ms: 60,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Verify {
+                report: VerifyReport {
+                    progress: Progress {
+                        kind: OpKind::Verify,
+                        unit: OpUnit::Granules,
+                        cursor: 1,
+                        total: 4,
+                        done: false,
+                    },
+                    clean_granules: 0,
+                    mismatched_granules: 0,
+                    mismatches: BoundedSample::default(),
+                    aborted: false,
+                },
+            },
+            terminal: JobTerminalState::Failed {
+                message: "ver boom".into(),
+            },
+            duration_ms: 70,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                dev_path: "/dev/sdy".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 1,
+                        total: 4,
+                        done: false,
+                    },
+                    read_errors: 2,
+                },
+            },
+            terminal: JobTerminalState::Failed {
+                message: "rb boom".into(),
+            },
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                dev_path: "/dev/sdy".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 2,
+                        total: 4,
+                        done: false,
+                    },
+                    read_errors: 0,
+                },
+            },
+            terminal: JobTerminalState::Cancelled,
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                dev_path: "/dev/sdy".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 2,
+                        total: 4,
+                        done: false,
+                    },
+                    read_errors: 0,
+                },
+            },
+            terminal: JobTerminalState::Interrupted,
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                dev_path: "/dev/sdy".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 4,
+                        total: 4,
+                        done: true,
+                    },
+                    read_errors: 1,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 400,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+            terminal: JobTerminalState::Failed {
+                message: "idle boom".into(),
+            },
+            duration_ms: 40,
+            finished_at_unix_ms: 0,
+        },
+    ];
+    let mut info = wrap_info(st);
+    info.vdevs = vec![
+        sample_mounted_vdev("data-0", "tank", 1 << 30, "/mnt/a"),
+        sample_mounted_vdev("data-1", "tank", 1 << 30, "/mnt/b"),
+    ];
+    info.vdevs[0].mounts.push(VdevMount {
+        mountpoint: "/mnt/a_ro".into(),
+        fstype: "xfs".into(),
+        read_only: true,
+        source: "/dev/ublkb0".into(),
+    });
+    info.vdevs[1].mounts.clear();
+    let (out, _) = format_status_styled(&info, Path::new("/run/a/mon.sock"), RenderStyle::PLAIN);
+    for needle in [
+        "parity-Q",
+        "parity-R",
+        "[config: failed]",
+        "(no device)",
+        "re-run replace with a fresh device",
+        "(not mounted)",
+        "/mnt/a_ro",
+        "idle boom",
+        "rb boom",
+        "rec boom",
+        "scrub boom",
+        "ver boom",
+        "UNRECOVERABLE",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+
+    // 3. Empty vdevs placeholder.
+    let mut empty_info = wrap_info(base_status());
+    empty_info.vdevs.clear();
+    let (empty_out, _) = format_status_styled(
+        &empty_info,
+        Path::new("/run/a/mon.sock"),
+        RenderStyle::PLAIN,
+    );
+    assert!(empty_out.contains("none published"));
 }

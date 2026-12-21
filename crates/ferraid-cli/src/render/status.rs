@@ -30,7 +30,7 @@ pub fn status_outcome(st: &ArrayStatus) -> StatusOutcome {
 
 // ---- Modern one-shot status view -------------------------------------------
 
-fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) -> String {
+pub(super) fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) -> String {
     if r == 0 && w == 0 && i == 0 {
         return "0".to_string();
     }

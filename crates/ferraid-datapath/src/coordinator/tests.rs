@@ -60,13 +60,18 @@ fn send_io(handle: &CoordHandle, vdev: usize, op: VdevOp) -> IoReply {
     bridge.drain().pop().expect("one IoReply")
 }
 
-fn write_vdev(handle: &CoordHandle, vdev: usize, off: u64, fill: u8, len: usize) -> i32 {
+pub(super) fn write_vdev(handle: &CoordHandle, vdev: usize, off: u64, fill: u8, len: usize) -> i32 {
     let mut buf = AlignedBuf::new(len);
     buf.as_mut_slice().fill(fill);
     send_io(handle, vdev, VdevOp::Write { off, data: buf }).result
 }
 
-fn read_vdev(handle: &CoordHandle, vdev: usize, off: u64, len: u32) -> (i32, Option<Vec<u8>>) {
+pub(super) fn read_vdev(
+    handle: &CoordHandle,
+    vdev: usize,
+    off: u64,
+    len: u32,
+) -> (i32, Option<Vec<u8>>) {
     let reply = send_io(
         handle,
         vdev,
@@ -81,11 +86,11 @@ fn read_vdev(handle: &CoordHandle, vdev: usize, off: u64, len: u32) -> (i32, Opt
     (reply.result, bytes)
 }
 
-fn flush_vdev(handle: &CoordHandle, vdev: usize) -> i32 {
+pub(super) fn flush_vdev(handle: &CoordHandle, vdev: usize) -> i32 {
     send_io(handle, vdev, VdevOp::Flush).result
 }
 
-fn stop_clean(boot: CoordinatorBoot) {
+pub(super) fn stop_clean(boot: CoordinatorBoot) {
     boot.handle.settle().unwrap();
     boot.handle.shutdown();
     boot.join.join().unwrap().unwrap();
@@ -96,7 +101,7 @@ fn stop_unclean(boot: CoordinatorBoot) {
     boot.join.join().unwrap().unwrap();
 }
 
-fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
+pub(super) fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
     for _ in 0..6000 {
         let st = handle.status().unwrap();
         if st.op(OpKind::Rebuild).is_none()
@@ -109,21 +114,26 @@ fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
     panic!("rebuild did not finish in time");
 }
 
-struct GptFixture {
-    _dir: TempDir,
-    pools_dir: PathBuf,
-    cfg_img: PathBuf,
-    d0: PathBuf,
-    d1: PathBuf,
-    p0: PathBuf,
-    array_guid: Guid,
-    p0_guid: Guid,
-    p1_start: u64,
-    p1_len: u64,
-    region_size: u64,
+pub(super) struct GptFixture {
+    pub(super) _dir: TempDir,
+    pub(super) pools_dir: PathBuf,
+    pub(super) cfg_img: PathBuf,
+    pub(super) d0: PathBuf,
+    pub(super) d1: PathBuf,
+    pub(super) p0: PathBuf,
+    pub(super) array_guid: Guid,
+    pub(super) p0_guid: Guid,
+    pub(super) p1_start: u64,
+    pub(super) p1_len: u64,
+    pub(super) region_size: u64,
 }
 
-fn create_gpt_fixture_sized(_tag: &str, name: &str, disk_len: u64, region: u64) -> GptFixture {
+pub(super) fn create_gpt_fixture_sized(
+    _tag: &str,
+    name: &str,
+    disk_len: u64,
+    region: u64,
+) -> GptFixture {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let d0 = dir.path().join("d0.img");
@@ -792,7 +802,7 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
     }
 }
 
-fn create_sealable_memfd(name: &str) -> OwnedFd {
+pub(super) fn create_sealable_memfd(name: &str) -> OwnedFd {
     let cname = std::ffi::CString::new(name).unwrap();
     let fd = unsafe {
         libc::syscall(

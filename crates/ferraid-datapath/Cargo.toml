@@ -25,4 +25,6 @@ event-listener = { workspace = true }
 [dev-dependencies]
 ferraid-core = { workspace = true, features = ["test-utils"] }
 ferraid-proto = { workspace = true, features = ["test-utils"] }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
 tempfile = { workspace = true }

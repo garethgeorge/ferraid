@@ -104,7 +104,7 @@ libfuzz-smoke parser_runs="10000" sim_runs="2000":
         if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \
         cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- $args || exit 1; \
     done
-    for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core; do \
+    for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core fuzz_assemble; do \
         mkdir -p "fuzz/corpus/$t"; \
         args="-runs={{sim_runs}}"; \
         if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \

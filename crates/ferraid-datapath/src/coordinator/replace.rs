@@ -929,3 +929,297 @@ async fn cleanup_rebuild_artifacts(
         })
         .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use ferraid_core::format::config_page::{CommitPhase, ConfigPage};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Hash128,
+        MemberMeta, MemberState, PoolGuid, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+    use ferraid_proto::status::ArrayState;
+
+    use crate::coordinator::boot::{StartOptions, assemble_core};
+    use crate::coordinator::config;
+    use crate::coordinator::jobs::JobRegistry;
+    use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+    use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
+    use crate::coordinator::tests::create_gpt_fixture_sized;
+    use crate::disk::member_format::generate_guid;
+    use crate::io::uring_dev::UringReactor;
+    use crate::test_support::make_sparse;
+
+    type TestCoordHarness = (
+        Rc<CoordState>,
+        Rc<smol::LocalExecutor<'static>>,
+        UringReactor,
+        Arc<DoorbellChannel<CoordMsg>>,
+        Box<u64>,
+    );
+
+    fn make_state(fx: &crate::coordinator::tests::GptFixture) -> TestCoordHarness {
+        let mut opts = StartOptions::for_pool("reppool");
+        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot = assemble_core(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        )
+        .unwrap();
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let g = boot.core.layout().granule_size();
+        let r = boot.core.layout().region_size();
+        let hp = boot.config.host_paths();
+        let md = config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            &hp,
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot.boot_ctx.boot_id,
+            boot.boot_ctx.started_at,
+            &boot.info.meta,
+            boot.info.seqno,
+            boot.core.stats(),
+            g,
+            r,
+            boot.boot_ctx.parity_cover,
+            md,
+            boot.boot_ctx.read_only,
+        ));
+        let transitions = TransitionTracker::new(
+            ArrayState::Healthy,
+            boot.core.failed_disk_count(),
+            n_parity,
+            boot.core.intent_degraded_count(),
+        );
+        let jobs = JobRegistry::new(g, r);
+        jobs.recovery.abort();
+        let state = Rc::new(CoordState {
+            core: boot.core,
+            exe: Rc::clone(&exe),
+            reactor: reactor.clone(),
+            doorbell: channel.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+        });
+        (state, exe, reactor, channel, doorbell_buf)
+    }
+
+    fn drive_local<T: 'static>(
+        exe: &Rc<smol::LocalExecutor<'static>>,
+        reactor: &UringReactor,
+        channel: &Arc<DoorbellChannel<CoordMsg>>,
+        doorbell_buf: &mut Box<u64>,
+        fut: impl std::future::Future<Output = T> + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        exe.spawn(async move {
+            let _ = tx.send(fut.await);
+        })
+        .detach();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "local future timed out");
+            while exe.try_tick() {}
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            if reactor.submit_and_drain().unwrap() {
+                reactor
+                    .arm_doorbell(
+                        channel.eventfd_raw(),
+                        &mut **doorbell_buf as *mut u64 as *mut u8,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn replace_job_new_clamps_start_granule_and_rejects_missing_member() {
+        let fx = create_gpt_fixture_sized("rep_new", "reppool", 4 << 20, 16 << 10);
+        let (state, _exe, reactor, _channel, _buf) = make_state(&fx);
+        let spare = fx._dir.path().join("sp.img");
+
+        // Missing old_guid -> Err.
+        let missing = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "data-0".into(),
+                resolved: (DiskRef::Data(0), generate_guid().unwrap(), MemberRole::Data),
+                spare_path_buf: spare.clone(),
+                self_replace: false,
+                start_granule: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        );
+        assert!(missing.is_err());
+
+        // Huge start_granule clamps to total_granules.
+        let resolved = state.resolve("data-0").unwrap();
+        let job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "data-0".into(),
+                resolved,
+                spare_path_buf: spare,
+                self_replace: false,
+                start_granule: u64::MAX,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(job.start_granule, job.total_granules);
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn check_foreign_config_on_accepts_blank_and_same_pool_rejects_foreign() {
+        let fx = create_gpt_fixture_sized("rep_foreign", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let spare = fx._dir.path().join("cfg_sp.img");
+        make_sparse(&spare, 8192);
+        let resolved = state.resolve("data-0").unwrap();
+        let make_job = || {
+            ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "data-0".into(),
+                    resolved,
+                    spare_path_buf: spare.clone(),
+                    self_replace: false,
+                    start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: None,
+                    resuming: false,
+                },
+            )
+            .unwrap()
+        };
+
+        let dev = UringDev::open(&spare, reactor.clone()).unwrap();
+
+        // 1. Blank -> Ok.
+        let r_blank = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job();
+            let d = dev.clone();
+            async move { job.check_foreign_config_on(&d).await }
+        });
+        assert!(r_blank.is_ok());
+
+        // 2. Same pool -> Ok.
+        let (same_doc, _) = state.config.current();
+        let page = ConfigPage::encode_page(&same_doc, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+            .unwrap();
+        let mut ab = [0u8; 8192];
+        ab[..4096].copy_from_slice(&page);
+        std::fs::write(&spare, ab).unwrap();
+        let r_same = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job();
+            let d = dev.clone();
+            async move { job.check_foreign_config_on(&d).await }
+        });
+        assert!(r_same.is_ok(), "unexpected error: {r_same:?}");
+
+        // 3. Foreign pool -> Err.
+        let foreign_doc = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: PoolGuid::try_from(generate_guid().unwrap()).unwrap(),
+            array_name: PoolName::new("otherpool").unwrap(),
+            granule_size: 4096,
+            region_size: 16384,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    4096,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    4096,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+        let fpage =
+            ConfigPage::encode_page(&foreign_doc, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap();
+        let mut fab = [0u8; 8192];
+        fab[..4096].copy_from_slice(&fpage);
+        std::fs::write(&spare, fab).unwrap();
+        let r_foreign = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job();
+            async move { job.check_foreign_config_on(&dev).await }
+        });
+        assert!(
+            r_foreign
+                .unwrap_err()
+                .contains("already carries ferraid config metadata")
+        );
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn cleanup_rebuild_artifacts_removes_state_and_intent_file() {
+        let fx = create_gpt_fixture_sized("rep_clean", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let rstate = fx._dir.path().join("rebuild.state");
+        let intent = fx._dir.path().join("intent_test.img");
+        std::fs::write(&rstate, b"state").unwrap();
+        std::fs::write(&intent, b"intent").unwrap();
+
+        drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let st = Rc::clone(&state);
+            let rs = rstate.clone();
+            let ip = intent.clone();
+            async move { cleanup_rebuild_artifacts(&st, rs, Some(ip)).await }
+        });
+        assert!(!rstate.exists());
+        assert!(!intent.exists());
+        reactor.cancel_and_drain();
+    }
+}

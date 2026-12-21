@@ -1087,3 +1087,212 @@ fn f2_and_f4_backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
     );
     let _ = DEFAULT_META_PARTITION_BYTES;
 }
+
+#[test]
+fn phase1_backing_store_and_resolve_edge_branches() {
+    use super::backing_store::{BackingStore, SliceCoord, slice_uring};
+    use super::phase1::{check_phase_drift, phase1_lockless_consensus};
+    use crate::disk::device::{AccessMode, open_exclusive_backing};
+    use crate::disk::member_format::{commit_gpt_member, placement_tail_policy, plan_gpt_member};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberState,
+        PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+
+    let dir = tempdir();
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let host_dir = dir.path().join("pools");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    for p in [&d0, &p0] {
+        let f = std::fs::File::create(p).unwrap();
+        f.set_len(16 << 20).unwrap();
+    }
+
+    let fmt_one = |path: &Path, role: MemberRole| {
+        let b = open_exclusive_backing::<crate::disk::device::ReadWrite>(path).unwrap();
+        let (has_c, res) = placement_tail_policy(ConfigPlacement::All, role);
+        let plan = plan_gpt_member(path, &b, role, false, has_c, res, "edgepool").unwrap();
+        commit_gpt_member(path, &b, &plan).unwrap()
+    };
+    let fmt_d0 = fmt_one(&d0, MemberRole::Data);
+    let fmt_p0 = fmt_one(&p0, MemberRole::Parity);
+    let usable = fmt_d0.usable_bytes.min(fmt_p0.usable_bytes);
+    let array_guid = PoolGuid::from_bytes([0xE5; 16]).unwrap();
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid,
+        array_name: PoolName::new("edgepool").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members: vec![
+            MemberMeta::new_data(
+                fmt_d0.part_uuid,
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                usable,
+                fmt_d0.meta_part_uuid,
+            ),
+            MemberMeta::new_parity(
+                fmt_p0.part_uuid,
+                ParityKind::P,
+                MemberState::Ok,
+                usable,
+                0,
+                fmt_p0.meta_part_uuid,
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let cfg_path = host_dir.join(array_guid.to_hex()).join(CONFIG_IMG_FILENAME);
+    create_or_ensure_config_img(&cfg_path).unwrap();
+    let m_d0 = fmt_d0.meta_part_uuid.unwrap();
+    let m_p0 = fmt_p0.meta_part_uuid.unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (fmt_d0.meta_slice.unwrap(), ReplicaId::Disk(m_d0)),
+            (fmt_p0.meta_slice.unwrap(), ReplicaId::Disk(m_p0)),
+            (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta.clone(),
+    ))
+    .unwrap();
+
+    // 1. check_phase_drift detects same seqno with mutated metadata.
+    let mut drifted = meta.clone();
+    drifted.array_name = PoolName::new("mutated").unwrap();
+    let err = check_phase_drift(1, &meta, 1, &drifted).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::ConfigDrift { .. })
+    ));
+
+    // 2. phase1_lockless_consensus: empty replicas -> NoConfigReplicas.
+    let decoded = smol::block_on(ferraid_core::config_store::read_best(
+        &FileDev::open(&cfg_path, false).unwrap(),
+        None,
+    ))
+    .unwrap()
+    .unwrap();
+    let err =
+        phase1_lockless_consensus(array_guid.as_guid(), &decoded, &[], &[], false).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::NoConfigReplicas { .. })
+    ));
+
+    // 3. phase1_lockless_consensus: disk replica with part_uuid == None errors
+    //    when !allow_degraded and skips cleanly when allow_degraded.
+    let bad_slice = crate::disk::probe::ProbedConfigSlice {
+        key: crate::disk::device::device_key_for(&std::fs::metadata(&d0).unwrap())
+            .unwrap()
+            .0,
+        path: d0.clone(),
+        slice_off: 0,
+        slice_len: 8192,
+        dev_len_bytes: 16 << 20,
+        part_uuid: None,
+        disk_guid: None,
+        decoded: Some(decoded.clone()),
+    };
+    let err = phase1_lockless_consensus(
+        array_guid.as_guid(),
+        &decoded,
+        std::slice::from_ref(&bad_slice),
+        std::slice::from_ref(&cfg_path),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::InvalidMemberBacking { .. })
+    ));
+    let (ok_meta, ok_seq) = phase1_lockless_consensus(
+        array_guid.as_guid(),
+        &decoded,
+        &[bad_slice],
+        std::slice::from_ref(&cfg_path),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ok_meta.array_guid, array_guid);
+    assert_eq!(ok_seq, 1);
+
+    // 4. BackingStore refuses upgrading cached inspect handle to exclusive, and
+    //    verify_claimed_slice rejects missing exclusive key.
+    let mut store = BackingStore::new();
+    let key0 = crate::disk::device::device_key_for(&std::fs::metadata(&d0).unwrap())
+        .unwrap()
+        .0;
+    store
+        .open_file_dev(key0, &d0, AccessMode::ReadOnly, false)
+        .unwrap();
+    assert!(
+        store
+            .open_file_dev(key0, &d0, AccessMode::ReadWrite, true)
+            .is_err()
+    );
+    assert!(
+        store
+            .verify_claimed_slice(
+                key0,
+                &d0,
+                fmt_d0.part_uuid.into(),
+                fmt_d0.payload_start,
+                fmt_d0.payload_len,
+                None,
+                false,
+            )
+            .is_err()
+    );
+
+    // 5. slice_uring reports missing key.
+    let empty_uring = BTreeMap::new();
+    assert!(
+        slice_uring(
+            &empty_uring,
+            SliceCoord {
+                key: key0,
+                off: 0,
+                len: 4096
+            }
+        )
+        .is_err()
+    );
+
+    // 6. assemble_for_daemon degraded matrix: missing data/parity require allow_degraded.
+    let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let mut opts = OpenPoolOptions::for_pool("edgepool");
+    opts.host_config_dirs = vec![host_dir.clone()];
+    opts.allow_degraded = false;
+    let Err(err) = assemble_for_daemon(std::slice::from_ref(&d0), &opts, &reactor) else {
+        panic!("expected missing parity error");
+    };
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DegradedRequiresFlag { role: "parity", .. })
+    ));
+    let Err(err) = assemble_for_daemon(std::slice::from_ref(&p0), &opts, &reactor) else {
+        panic!("expected missing data error");
+    };
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DegradedRequiresFlag { role: "data", .. })
+    ));
+
+    // Offline allow_missing_payloads + read_only opens cleanly with just host config.
+    let mut off_opts = OpenPoolOptions::for_pool("edgepool");
+    off_opts.host_config_dirs = vec![host_dir];
+    off_opts.auto_scan_when_empty = false;
+    off_opts.read_only = true;
+    off_opts.allow_missing_payloads = true;
+    let offline = open_offline_pool(&[], &off_opts).unwrap();
+    assert_eq!(offline.meta.array_guid, array_guid);
+    assert!(offline.disks.is_empty());
+    reactor.cancel_and_drain();
+}

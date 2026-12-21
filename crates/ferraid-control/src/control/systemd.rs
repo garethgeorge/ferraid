@@ -127,6 +127,7 @@ pub(crate) fn sd_notify_ready(status: &str) -> Result<bool> {
 }
 
 /// Notify systemd with `WATCHDOG=1`.
+#[cfg(test)]
 pub(crate) fn sd_notify_watchdog() -> Result<bool> {
     sd_notify("WATCHDOG=1")
 }

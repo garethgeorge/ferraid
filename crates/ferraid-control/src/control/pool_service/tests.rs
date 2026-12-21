@@ -1178,3 +1178,580 @@ fn collect_vdev_mounts_single_pass_maps_multiple_devices() {
     assert!(got[1].is_empty());
     assert_eq!(got[2].len(), 2);
 }
+
+#[test]
+fn watchdog_probe_interval_edge_cases() {
+    let sock = Some(OsStr::new("/run/systemd/notify"));
+    // Lower clamp: usec < 300_000 -> 100ms.
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("1"), None, 42),
+        Some(Duration::from_millis(100))
+    );
+    // Whitespace-padded values and empty WATCHDOG_PID treated as unset.
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("  900000  "), Some("   "), 42),
+        Some(Duration::from_millis(300))
+    );
+    assert_eq!(
+        watchdog_probe_interval_from(sock, Some("900000"), Some("  42 "), 42),
+        Some(Duration::from_millis(300))
+    );
+}
+
+#[test]
+fn watchdog_guard_emits_when_live_withholds_when_wedged_and_stops_promptly() {
+    use super::watchdog::WatchdogGuard;
+    use std::os::unix::net::UnixDatagram;
+
+    let tmp = short_tempdir();
+    let host_dir = tmp.path().join("var");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 16 << 20);
+    }
+    pool_create::format_pool_with_options(
+        "wdpool",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let notify_sock = tmp.path().join("notify.sock");
+    let srv = UnixDatagram::bind(&notify_sock).unwrap();
+    srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    let mut opts = StartOptions::for_pool("wdpool");
+    opts.host_config_dirs = vec![host_dir];
+    let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+    boot.waiter.wait().unwrap();
+    let dead_handle = boot.handle.clone();
+
+    // 1. Live coordinator replies to Heartbeat -> WATCHDOG=1 arrives.
+    let guard = WatchdogGuard::spawn_with_notify_socket(
+        boot.handle.clone(),
+        Duration::from_millis(100),
+        Some(notify_sock.as_os_str().to_os_string()),
+    );
+    let mut buf = [0u8; 64];
+    let n = srv.recv(&mut buf).expect("expected WATCHDOG=1 datagram");
+    assert_eq!(&buf[..n], b"WATCHDOG=1");
+    let t0 = Instant::now();
+    guard.stop();
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    // 2. Bad socket path does not panic and Drop stops promptly.
+    let bad_guard = WatchdogGuard::spawn_with_notify_socket(
+        boot.handle.clone(),
+        Duration::from_millis(100),
+        Some(tmp.path().join("no_such_notify.sock").into_os_string()),
+    );
+    std::thread::sleep(Duration::from_millis(180));
+    let t1 = Instant::now();
+    drop(bad_guard);
+    assert!(t1.elapsed() < Duration::from_secs(1));
+
+    // 3. Stopped/wedged coordinator fails heartbeat -> WATCHDOG=1 withheld.
+    boot.handle.shutdown();
+    boot.join.join().unwrap().unwrap();
+    srv.set_read_timeout(Some(Duration::from_millis(450)))
+        .unwrap();
+    let wedged_guard = WatchdogGuard::spawn_with_notify_socket(
+        dead_handle,
+        Duration::from_millis(100),
+        Some(notify_sock.into_os_string()),
+    );
+    let res = srv.recv(&mut buf);
+    assert!(
+        matches!(
+            res,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        ),
+        "WATCHDOG=1 must be withheld when coordinator is wedged, got {res:?}"
+    );
+    wedged_guard.stop();
+}
+
+#[test]
+fn pool_ipc_handler_covers_stopping_gate_mutations_and_dead_coord() {
+    use ferraid_core::array::OpKind;
+    use ferraid_proto::rpc::JobAction;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir();
+    let host_dir = tmp.path().join("var");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    for p in [&d0, &p0] {
+        make_disk(p, 16 << 20);
+    }
+    pool_create::format_pool_with_options(
+        "ipcpool",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut opts = StartOptions::for_pool("ipcpool");
+    opts.host_config_dirs = vec![host_dir];
+    let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+    boot.waiter.wait().unwrap();
+
+    let stop_req = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let handler = PoolIpcHandler {
+        coord: boot.handle.clone(),
+        peek: boot.peek.clone(),
+        stop_requested: Arc::clone(&stop_req),
+        stopping: Arc::clone(&stopping),
+    };
+
+    assert!(matches!(
+        handler.handle(SocketRole::Observer, RpcRequest::Ping),
+        HandlerAction::Reply(RpcResponse::Pong)
+    ));
+    assert!(matches!(
+        handler.handle(
+            SocketRole::Observer,
+            RpcRequest::Events {
+                since_seq: None,
+                limit: Some(5),
+                wait_ms: Some(0),
+            },
+        ),
+        HandlerAction::Reply(RpcResponse::Events { .. })
+    ));
+    assert!(matches!(
+        handler.handle(SocketRole::Admin, RpcRequest::Scrub { verify_only: true }),
+        HandlerAction::Reply(RpcResponse::Accepted {
+            job: Some(OpKind::Verify)
+        })
+    ));
+    let _ = handler.handle(
+        SocketRole::Admin,
+        RpcRequest::JobControl {
+            op: OpKind::Verify,
+            action: JobAction::Cancel,
+        },
+    );
+
+    // Stop latches stopping & stop_requested.
+    assert!(matches!(
+        handler.handle(
+            SocketRole::Admin,
+            RpcRequest::Stop {
+                force: false,
+                timeout_ms: 5_000,
+            }
+        ),
+        HandlerAction::Reply(RpcResponse::Accepted { job: None })
+    ));
+    assert!(stopping.load(Ordering::Acquire));
+    assert!(stop_req.load(Ordering::Acquire));
+
+    // While stopping, mutations return InvalidState while read-only requests succeed.
+    for req in [
+        RpcRequest::Scrub { verify_only: false },
+        RpcRequest::JobControl {
+            op: OpKind::Scrub,
+            action: JobAction::Pause,
+        },
+        RpcRequest::PreviewPlan {
+            action: PlanAction::DiskFail {
+                disk: "data-0".into(),
+            },
+        },
+        RpcRequest::Execute {
+            action: PlanAction::DiskFail {
+                disk: "data-0".into(),
+            },
+            expected_fingerprint: "0".into(),
+            expected_seqno: 1,
+            confirm: ConfirmFlags::default(),
+        },
+    ] {
+        assert!(matches!(
+            handler.handle(SocketRole::Admin, req),
+            HandlerAction::Reply(RpcResponse::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        handler.handle(SocketRole::Admin, RpcRequest::Ping),
+        HandlerAction::Reply(RpcResponse::Pong)
+    ));
+
+    // Clear stopping and shut down coordinator -> coordinator-gone error paths.
+    stopping.store(false, Ordering::Release);
+    boot.handle.shutdown();
+    boot.join.join().unwrap().unwrap();
+    for req in [
+        RpcRequest::Scrub { verify_only: true },
+        RpcRequest::JobControl {
+            op: OpKind::Scrub,
+            action: JobAction::Cancel,
+        },
+        RpcRequest::PreviewPlan {
+            action: PlanAction::DiskFail {
+                disk: "data-0".into(),
+            },
+        },
+        RpcRequest::Execute {
+            action: PlanAction::DiskFail {
+                disk: "data-0".into(),
+            },
+            expected_fingerprint: "0".into(),
+            expected_seqno: 1,
+            confirm: ConfirmFlags::default(),
+        },
+    ] {
+        assert!(matches!(
+            handler.handle(SocketRole::Admin, req),
+            HandlerAction::Reply(RpcResponse::Error { .. })
+        ));
+    }
+}
+
+#[test]
+fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
+    use ferraid_proto::rpc::ArrayEvent;
+    use ferraid_proto::status::{EventKind, Severity};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = short_tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("pools");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let guid = Guid([0x71; 16]);
+    seed_external_host_pool(&host_dir, "downpool", guid);
+
+    // 1. Not live (force=false and force=true without ublk.json) -> NotRunning.
+    for force in [false, true] {
+        let err = down_pool(
+            "downpool",
+            force,
+            1,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::control::ipc::RpcClientError>(),
+                Some(crate::control::ipc::RpcClientError::NotRunning { .. })
+            ),
+            "force={force} expected NotRunning, got {err:#}"
+        );
+    }
+
+    write_test_runtime_meta(&run_dir, guid, "downpool", std::process::id());
+    let admin_sock = admin_sock_path(&run_dir, guid);
+
+    // 2. MountedVdevs conflict -> Ok(DownOutcome::MountedVdevs).
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Conflict(ConflictReason::MountedVdevs {
+            vdevs: vec![("data-0".into(), Vec::new())],
+        }),
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let out = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(matches!(out, DownOutcome::MountedVdevs { .. }));
+    srv.shutdown().unwrap();
+
+    // 3. Other Conflict -> Conflict exit class.
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Conflict(ConflictReason::PoolLocked {
+            holder_pid: Some(1234),
+        }),
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let err = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert_eq!(classify_error(&err).exit_class, ExitClass::Conflict);
+    srv.shutdown().unwrap();
+
+    // 4. Error reply and unexpected Pong reply.
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Error {
+            code: RpcErrorCode::Internal,
+            message: "stop err".into(),
+        },
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    assert!(
+        down_pool(
+            "downpool",
+            false,
+            2,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .is_err()
+    );
+    srv.shutdown().unwrap();
+
+    let srv = ipc::serve_fn(&admin_sock, |_| RpcResponse::Pong).unwrap();
+    assert!(
+        down_pool(
+            "downpool",
+            false,
+            2,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .is_err()
+    );
+    srv.shutdown().unwrap();
+
+    // 5. Accepted -> StopPhase(DrainingUblk) -> StopPhase(Complete) -> Ok(Stopped).
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let srv = ipc::serve_fn(&admin_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+        RpcRequest::Events {
+            since_seq: None, ..
+        } => RpcResponse::Events {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 1,
+        },
+        RpcRequest::Events { .. } => {
+            let n = step_bg.fetch_add(1, Ordering::AcqRel);
+            let kind = if n == 0 {
+                EventKind::StopPhase {
+                    phase: StopPhaseKind::DrainingUblk,
+                    detail: "drain".into(),
+                }
+            } else {
+                EventKind::StopPhase {
+                    phase: StopPhaseKind::Complete,
+                    detail: "done".into(),
+                }
+            };
+            RpcResponse::Events {
+                events: vec![ArrayEvent {
+                    seq: (n + 2) as u64,
+                    boot_id: 1,
+                    timestamp_unix_ms: 1_700_000_000_000,
+                    uptime_ms: 100,
+                    severity: Severity::Info,
+                    kind,
+                }],
+                latest_seq: (n + 2) as u64,
+                missed: 0,
+                boot_id: 1,
+            }
+        }
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let mut phases = Vec::new();
+    let out = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |p, _| phases.push(p),
+    )
+    .unwrap();
+    assert!(matches!(out, DownOutcome::Stopped { .. }));
+    assert_eq!(
+        phases,
+        vec![StopPhaseKind::DrainingUblk, StopPhaseKind::Complete]
+    );
+    srv.shutdown().unwrap();
+
+    // 6. Accepted -> StopFailed -> Err.
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+        RpcRequest::Events {
+            since_seq: None, ..
+        } => RpcResponse::Events {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 1,
+        },
+        RpcRequest::Events { .. } => RpcResponse::Events {
+            events: vec![ArrayEvent {
+                seq: 2,
+                boot_id: 1,
+                timestamp_unix_ms: 1_700_000_000_000,
+                uptime_ms: 100,
+                severity: Severity::Error,
+                kind: EventKind::StopFailed {
+                    error: "boom".into(),
+                },
+            }],
+            latest_seq: 2,
+            missed: 0,
+            boot_id: 1,
+        },
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    assert!(
+        down_pool(
+            "downpool",
+            false,
+            2,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .is_err()
+    );
+    srv.shutdown().unwrap();
+
+    // 7. Accepted -> timeout (timeout_secs=0 clamps to 1s).
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+        RpcRequest::Events { .. } => RpcResponse::Events {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 1,
+        },
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    assert!(
+        down_pool(
+            "downpool",
+            false,
+            0,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .is_err()
+    );
+    srv.shutdown().unwrap();
+}
+
+#[test]
+fn cmd_up_with_outcome_refuses_runtime_overrides_and_unknown_pool() {
+    use ferraid_core::array::ExternalIntentErrorPolicy;
+
+    let tmp = tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("pools");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let guid = Guid([0x72; 16]);
+    seed_external_host_pool(&host_dir, "uppool", guid);
+
+    // Unknown pool -> NotFound.
+    let mut missing = PoolServiceConfig::for_pool("nope");
+    missing.run_dir = Some(run_dir.clone());
+    missing.host_config_dirs = vec![host_dir.clone()];
+    assert!(cmd_up_with_outcome(missing, |_, _| {}).is_err());
+
+    type ConfigMutator = Box<dyn FnOnce(&mut PoolServiceConfig)>;
+    let cases: Vec<ConfigMutator> = vec![
+        Box::new(|c| c.allow_degraded = true),
+        Box::new(|c| c.read_only = true),
+        Box::new(|c| c.devices = vec![PathBuf::from("/dev/null")]),
+        Box::new(|c| c.intent_log_dir = Some(PathBuf::from("/tmp/i"))),
+        Box::new(|c| c.by_ferraid_dir = Some(PathBuf::from("/tmp/b"))),
+        Box::new(|c| c.external_intent_policy = ExternalIntentErrorPolicy::FailClosed),
+    ];
+    for mutate in cases {
+        let mut cfg = PoolServiceConfig::for_pool("uppool");
+        cfg.run_dir = Some(run_dir.clone());
+        cfg.host_config_dirs = vec![host_dir.clone()];
+        mutate(&mut cfg);
+        let mut started = false;
+        let res = cmd_up_with_outcome(cfg, |_, _| started = true);
+        assert!(res.is_err(), "expected runtime override refusal");
+        assert!(!started, "on_starting must not run on refused override");
+    }
+}
+
+#[test]
+fn udev_link_lookup_skips_invalid_dev_ids_and_names() {
+    let tmp = tempdir();
+    let run_dir = tmp.path().join("run");
+    let guid = Guid([0x73; 16]);
+    std::fs::create_dir_all(run_dir.join("pools").join(guid.to_hex())).unwrap();
+    assert_eq!(udev_link_lookup("ublkbabc", &run_dir).unwrap(), None);
+    assert_eq!(udev_link_lookup("ublkb-1", &run_dir).unwrap(), None);
+
+    write_test_runtime_meta(&run_dir, guid, "../bad", std::process::id());
+    write_ublk_table(
+        &ublk_json_path(&run_dir, guid),
+        &UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: guid.to_hex(),
+            recovery_reissue: true,
+            devices: vec![UblkDeviceEntry {
+                member_guid: Guid([0x74; 16]).to_hex(),
+                dev_id: 7,
+                label: "data-0".into(),
+                size_bytes: 4096,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(udev_link_lookup("ublkb7", &run_dir).unwrap(), None);
+}

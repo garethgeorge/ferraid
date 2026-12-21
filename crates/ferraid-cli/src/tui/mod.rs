@@ -1178,4 +1178,323 @@ mod tests {
             assert_eq!(cell.bg, ratatui::style::Color::Reset);
         }
     }
+
+    #[test]
+    fn perform_tui_action_covers_all_reply_and_error_arms() {
+        use crate::test_support::short_tempdir;
+        use ferraid_proto::rpc::{ConflictReason, JobAction};
+
+        let tmp = short_tempdir();
+
+        let run_with_reply =
+            |name: &str, reply: RpcResponse, action_fn: fn(PathBuf) -> TuiAction| {
+                let sock = tmp.path().join(name);
+                let srv = ipc::serve_fn(&sock, move |_| reply.clone()).unwrap();
+                let out = perform_tui_action(action_fn(sock));
+                srv.shutdown().unwrap();
+                out
+            };
+
+        let scrub_action = |sock| TuiAction::Scrub {
+            pool_idx: 2,
+            admin_sock: sock,
+            verify_only: false,
+        };
+        let jc_action = |sock| TuiAction::JobControl {
+            pool_idx: 1,
+            admin_sock: sock,
+            op: OpKind::Scrub,
+            action: JobAction::Pause,
+        };
+
+        // 1. Ok / Accepted.
+        let ok = run_with_reply("ok.sock", RpcResponse::Ok, jc_action);
+        assert_eq!(ok.pool_idx, 1);
+        assert!(!ok.read_only);
+        assert!(ok.notice.as_ref().unwrap().text.contains("accepted"));
+
+        let acc = run_with_reply(
+            "acc.sock",
+            RpcResponse::Accepted {
+                job: Some(OpKind::Scrub),
+            },
+            scrub_action,
+        );
+        assert_eq!(acc.pool_idx, 2);
+        assert!(!acc.read_only);
+        assert!(acc.notice.as_ref().unwrap().text.contains("accepted"));
+
+        // 2. PermissionDenied RPC reply -> read_only latch, no notice.
+        let perm = run_with_reply(
+            "perm.sock",
+            RpcResponse::Error {
+                code: RpcErrorCode::PermissionDenied,
+                message: "nope".into(),
+            },
+            scrub_action,
+        );
+        assert!(perm.read_only);
+        assert!(perm.notice.is_none());
+
+        // 3. Other RPC error -> rejected notice.
+        let rej = run_with_reply(
+            "rej.sock",
+            RpcResponse::Error {
+                code: RpcErrorCode::InvalidState,
+                message: "busy".into(),
+            },
+            scrub_action,
+        );
+        assert!(!rej.read_only);
+        assert!(rej.notice.as_ref().unwrap().text.contains("rejected: busy"));
+
+        // 4. Conflict -> warn notice.
+        let cf = run_with_reply(
+            "cf.sock",
+            RpcResponse::Conflict(ConflictReason::PoolLocked {
+                holder_pid: Some(42),
+            }),
+            scrub_action,
+        );
+        assert!(!cf.read_only);
+        assert!(cf.notice.as_ref().unwrap().text.contains("conflict"));
+
+        // 5. Unexpected variant (Pong) -> error notice.
+        let unexp = run_with_reply("pong.sock", RpcResponse::Pong, scrub_action);
+        assert!(!unexp.read_only);
+        assert!(
+            unexp
+                .notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("unexpected reply")
+        );
+
+        // 6. Connect PermissionDenied (non-root only).
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap()) != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let psock = tmp.path().join("noperm.sock");
+            let srv = ipc::serve_fn(&psock, |_| RpcResponse::Ok).unwrap();
+            std::fs::set_permissions(&psock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let out = perform_tui_action(scrub_action(psock.clone()));
+            let _ = std::fs::set_permissions(&psock, std::fs::Permissions::from_mode(0o600));
+            srv.shutdown().unwrap();
+            assert!(out.read_only);
+            assert!(out.notice.is_none());
+        }
+
+        // 7. Missing socket -> NotRunning error notice.
+        let missing = perform_tui_action(scrub_action(tmp.path().join("missing.sock")));
+        assert!(!missing.read_only);
+        assert!(missing.notice.as_ref().unwrap().text.contains("failed:"));
+    }
+
+    #[test]
+    fn spawn_poller_thread_covers_admin_mon_fallback_events_reboot_and_disconnect() {
+        use crate::test_support::{sample_array_status, short_tempdir, status_info_from_array};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = short_tempdir();
+        let make_status = |boot_id: u64| {
+            let mut info = status_info_from_array(sample_array_status("tank", Guid([0x44; 16])));
+            info.boot_id = boot_id;
+            info
+        };
+
+        // A. admin_sock live -> read_only=false, Events with missed>0, boot_id change re-fetches Status.
+        let admin_sock = tmp.path().join("admin.sock");
+        let mon_sock = tmp.path().join("mon.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let st_count = Arc::new(AtomicUsize::new(0));
+        let st_bg = Arc::clone(&st_count);
+        let srv = ipc::serve_fn(&admin_sock, move |req| match req {
+            RpcRequest::Status => {
+                let n = st_bg.fetch_add(1, Ordering::AcqRel);
+                RpcResponse::Status(make_status(if n == 0 { 10 } else { 11 }))
+            }
+            RpcRequest::Events { .. } => {
+                let n = calls_bg.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    RpcResponse::Events {
+                        events: vec![ArrayEvent {
+                            seq: 5,
+                            boot_id: 10,
+                            timestamp_unix_ms: 1_700_000_000_000,
+                            uptime_ms: 1_000,
+                            severity: Severity::Info,
+                            kind: EventKind::JobStarted { op: OpKind::Verify },
+                        }],
+                        latest_seq: 5,
+                        missed: 2,
+                        boot_id: 10,
+                    }
+                } else if n == 1 {
+                    // Simulate reboot (boot_id 10 -> 11) -> breaks loop to re-fetch Status.
+                    RpcResponse::Events {
+                        events: Vec::new(),
+                        latest_seq: 1,
+                        missed: 0,
+                        boot_id: 11,
+                    }
+                } else {
+                    RpcResponse::Error {
+                        code: RpcErrorCode::Internal,
+                        message: "boom".into(),
+                    }
+                }
+            }
+            _ => RpcResponse::Pong,
+        })
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jh = spawn_poller_thread(0, admin_sock, mon_sock, 100, tx, Arc::clone(&stop)).unwrap();
+
+        let mut saw_status_ro_false = false;
+        let mut saw_missed_events = false;
+        let mut saw_reboot_status = false;
+        let mut saw_disconnect = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !(saw_status_ro_false && saw_missed_events && saw_reboot_status && saw_disconnect)
+        {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+                match msg {
+                    PollMsg::Status {
+                        read_only, info, ..
+                    } => {
+                        if !read_only && info.boot_id == 10 {
+                            saw_status_ro_false = true;
+                        } else if info.boot_id == 11 {
+                            saw_reboot_status = true;
+                        }
+                    }
+                    PollMsg::Events { missed, events, .. } => {
+                        if missed == 2 && events.len() == 1 {
+                            saw_missed_events = true;
+                        }
+                    }
+                    PollMsg::Disconnected(0) => saw_disconnect = true,
+                    _ => {}
+                }
+            }
+        }
+        stop.store(true, Ordering::Release);
+        jh.join().unwrap();
+        srv.shutdown().unwrap();
+        assert!(saw_status_ro_false);
+        assert!(saw_missed_events);
+        assert!(saw_reboot_status);
+        assert!(saw_disconnect);
+
+        // B. mon_sock fallback when admin_sock missing -> read_only=true.
+        let mon_only = tmp.path().join("only.mon.sock");
+        let srv_mon = ipc::serve_fn(&mon_only, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_status(7)),
+            RpcRequest::Events { .. } => RpcResponse::Events {
+                events: Vec::new(),
+                latest_seq: 0,
+                missed: 0,
+                boot_id: 7,
+            },
+            _ => RpcResponse::Pong,
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jh = spawn_poller_thread(
+            1,
+            tmp.path().join("no-admin.sock"),
+            mon_only,
+            100,
+            tx,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        let msg = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            msg,
+            PollMsg::Status {
+                pool_idx: 1,
+                read_only: true,
+                ..
+            }
+        ));
+        stop.store(true, Ordering::Release);
+        jh.join().unwrap();
+        srv_mon.shutdown().unwrap();
+
+        // C. Neither socket exists -> Disconnected.
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jh = spawn_poller_thread(
+            2,
+            tmp.path().join("absent.admin.sock"),
+            tmp.path().join("absent.mon.sock"),
+            100,
+            tx,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PollMsg::Disconnected(2)
+        ));
+        stop.store(true, Ordering::Release);
+        jh.join().unwrap();
+
+        // D. status() error -> Disconnected.
+        let bad_sock = tmp.path().join("bad_status.sock");
+        let srv_bad = ipc::serve_fn(&bad_sock, |_| RpcResponse::Error {
+            code: RpcErrorCode::Internal,
+            message: "status boom".into(),
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jh =
+            spawn_poller_thread(3, bad_sock.clone(), bad_sock, 100, tx, Arc::clone(&stop)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PollMsg::Disconnected(3)
+        ));
+        stop.store(true, Ordering::Release);
+        jh.join().unwrap();
+        srv_bad.shutdown().unwrap();
+    }
+
+    #[test]
+    fn action_worker_poller_group_and_empty_run_tui() {
+        use crate::test_support::short_tempdir;
+
+        // run_tui rejects empty pool list before touching terminal raw mode.
+        let err = run_tui(&[], 0, 1_000, false).unwrap_err();
+        assert!(err.to_string().contains("no live pools"));
+
+        let tmp = short_tempdir();
+        let sock = tmp.path().join("act.sock");
+        let srv = ipc::serve_fn(&sock, |_| RpcResponse::Ok).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (action_tx, action_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let mut group = PollerGroup::new(Arc::clone(&stop), action_tx);
+        group.push(spawn_action_worker(action_rx, msg_tx, Arc::clone(&stop)).unwrap());
+        group.send_action(TuiAction::Scrub {
+            pool_idx: 0,
+            admin_sock: sock,
+            verify_only: true,
+        });
+        match msg_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            PollMsg::ActionResult(out) => {
+                assert_eq!(out.pool_idx, 0);
+                assert!(out.notice.as_ref().unwrap().text.contains("accepted"));
+            }
+            _ => panic!("expected ActionResult"),
+        }
+        group.shutdown();
+        srv.shutdown().unwrap();
+    }
 }

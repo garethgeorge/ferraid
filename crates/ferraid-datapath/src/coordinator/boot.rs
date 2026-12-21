@@ -1441,4 +1441,384 @@ mod tests {
             assert!(seen.insert(id), "random 64-bit boot_ids must not collide");
         }
     }
+
+    #[test]
+    fn boot_waiter_covers_ready_err_disconnect_timeout_and_wake_fd() {
+        // 1. wait() Ok(Ok), Ok(Err), and sender-dropped Disconnected.
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        tx.send(Ok(RecoveryOutcome {
+            was_clean: true,
+            recovered_regions: 0,
+        }));
+        assert!(waiter.wait().unwrap().was_clean);
+
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        tx.send(Err(BootError::new(
+            BootPhase::Recovery,
+            anyhow::anyhow!("rec fail"),
+        )));
+        assert!(waiter.wait().is_err());
+
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        drop(tx);
+        assert!(waiter.wait().is_err());
+
+        // 2. wait_timeout_or_wake(): fast-path Ready & Disconnected, Timeout,
+        //    poll Ready, poll Woken via pipe, bad wake_fd POLLNVAL.
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        tx.send(Ok(RecoveryOutcome {
+            was_clean: true,
+            recovered_regions: 0,
+        }));
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_millis(50), -1),
+            BootWaitEvent::Ready(Ok(_))
+        ));
+
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        drop(tx);
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_millis(50), -1),
+            BootWaitEvent::Ready(Err(_))
+        ));
+
+        let (_tx, waiter) = test_boot_waiter_pair().unwrap();
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_millis(20), -1),
+            BootWaitEvent::Timeout
+        ));
+
+        // Pipe wake_fd triggers Woken.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        assert_eq!(
+            unsafe { libc::write(fds[1], [1u8].as_ptr() as *const libc::c_void, 1) },
+            1
+        );
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_secs(1), fds[0]),
+            BootWaitEvent::Woken
+        ));
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+
+        // Delayed sender wakes poll(2) on doorbell.
+        let (tx, waiter) = test_boot_waiter_pair().unwrap();
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            tx.send(Ok(RecoveryOutcome {
+                was_clean: false,
+                recovered_regions: 1,
+            }));
+        });
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_secs(2), -1),
+            BootWaitEvent::Ready(Ok(out)) if !out.was_clean
+        ));
+        bg.join().unwrap();
+
+        // Closed/bad wake_fd returns Timeout rather than looping forever.
+        let (_tx, waiter) = test_boot_waiter_pair().unwrap();
+        assert!(matches!(
+            waiter.wait_timeout_or_wake(Duration::from_millis(20), 9999),
+            BootWaitEvent::Timeout
+        ));
+    }
+
+    #[test]
+    fn drive_boot_mirror_op_handles_host_eject_seqno_advance_and_fatal() {
+        use crate::disk::member_format::generate_guid;
+        use ferraid_core::config_store::ConfigMirror;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+            PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+
+        let dir = crate::test_support::tempdir();
+        let d0_cfg = dir.path().join("d0_cfg.img");
+        let h0_cfg = dir.path().join("h0_cfg.img");
+        let h1_cfg = dir.path().join("h1_cfg.img");
+        for p in [&d0_cfg, &h0_cfg, &h1_cfg] {
+            crate::test_support::make_sparse(p, 8192);
+        }
+
+        let reactor = UringReactor::new(16).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+
+        let array_guid = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let d0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let p0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let d0_mu = ferraid_core::meta::MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid,
+            array_name: PoolName::new("bootmir").unwrap(),
+            granule_size: 4096,
+            region_size: 16384,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 2,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    4096,
+                    Some(d0_mu),
+                ),
+                MemberMeta::new_parity(p0_pu, ParityKind::P, MemberState::Ok, 4096, 0, None, None),
+            ],
+            lineage: Vec::new(),
+        };
+
+        let open_u = |p: &std::path::Path| UringDev::open(p, reactor.clone()).unwrap();
+        drive_to_completion_with_doorbell(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            ConfigMirror::format(
+                vec![
+                    (open_u(&d0_cfg), ReplicaId::Disk(d0_mu)),
+                    (open_u(&h0_cfg), ReplicaId::Host(0)),
+                    (open_u(&h1_cfg), ReplicaId::Host(1)),
+                ],
+                meta,
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        let d0_dev = open_u(&d0_cfg);
+        let h0_dev = open_u(&h0_cfg);
+        let h1_dev = open_u(&h1_cfg);
+        let h0_tag = h0_cfg.clone();
+        let h1_tag = h1_cfg.clone();
+        let (mirror, _rep) = drive_to_completion_with_doorbell(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            async move {
+                ConfigMirror::assemble_tagged(
+                    vec![
+                        (
+                            d0_dev,
+                            ReplicaId::Disk(d0_mu),
+                            MirrorReplicaTag::Disk(d0_pu),
+                        ),
+                        (h0_dev, ReplicaId::Host(0), MirrorReplicaTag::Host(h0_tag)),
+                        (h1_dev, ReplicaId::Host(1), MirrorReplicaTag::Host(h1_tag)),
+                    ],
+                    Some(&array_guid),
+                )
+                .await
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // 1. EjectHostAndRetry drops h0 and succeeds on retry.
+        let mut degraded = Vec::new();
+        let mut attempts = 0usize;
+        let (mirror, val) = drive_boot_mirror_op(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror,
+            &mut degraded,
+            "eject-test",
+            false,
+            move |m| {
+                attempts += 1;
+                let a = attempts;
+                async move {
+                    if a == 1 {
+                        (
+                            m,
+                            Err((
+                                Some(FailedReplica {
+                                    index: 1,
+                                    id: ReplicaId::Host(0),
+                                }),
+                                ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                                    errno: libc::EIO,
+                                    transient: false,
+                                }),
+                            )),
+                        )
+                    } else {
+                        (m, Ok(42u32))
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(val, Some(42));
+        assert_eq!(degraded.len(), 1);
+        assert_eq!(degraded[0].0, h0_cfg);
+
+        // 2. CommittedWithOptionalHostDrop (with failed_host: Some and None).
+        let (mirror, val) = drive_boot_mirror_op::<u32, _, _>(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror,
+            &mut degraded,
+            "committed-drop",
+            true,
+            move |mut m| async move {
+                let _ = m
+                    .update(|doc| doc.array_name = PoolName::new("bootmir2").unwrap())
+                    .await;
+                (
+                    m,
+                    Err((
+                        Some(FailedReplica {
+                            index: 1,
+                            id: ReplicaId::Host(1),
+                        }),
+                        ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                            errno: libc::EIO,
+                            transient: false,
+                        }),
+                    )),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(val, None);
+        assert_eq!(degraded.len(), 2);
+
+        // 3. Fatal error bails cleanly with op_label.
+        let Err(err) = drive_boot_mirror_op::<u32, _, _>(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror,
+            &mut degraded,
+            "fatal-op",
+            false,
+            |m| async move { (m, Err((None, ConfigStoreError::NoValidConfig))) },
+        ) else {
+            panic!("expected fatal-op error");
+        };
+        assert!(err.to_string().contains("fatal-op"));
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn resolve_resume_plan_handles_missing_mismatch_invalid_and_missing_spare() {
+        use crate::disk::member_format::generate_guid;
+        use crate::disk::rebuild_state::write_rebuild_state;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+            PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use ferraid_core::rebuild_state::RebuildState;
+
+        let dir = crate::test_support::tempdir();
+        let intent_dir = dir.path().join("intents");
+        let array_guid = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let other_guid = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let d0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let sp_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid,
+            array_name: PoolName::new("respool").unwrap(),
+            granule_size: 4096,
+            region_size: 16384,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    4096,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    4096,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+        let rpath = rebuild_state_path(&intent_dir, &array_guid.to_hex());
+
+        // 1. No rebuild.state -> Ok(None).
+        assert!(
+            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Mismatched array_guid -> unlinks rebuild.state.
+        let mut st = RebuildState {
+            array_guid: other_guid,
+            member_role: MemberRole::Data,
+            clean_pause: false,
+            old_part_uuid: d0_pu,
+            new_part_uuid: sp_pu,
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_granule: 0,
+            parity_epoch: 0,
+        };
+        write_rebuild_state(&rpath, &st).unwrap();
+        assert!(
+            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(!rpath.exists());
+
+        // 3. Missing old_part_uuid -> unlinks rebuild.state.
+        st.array_guid = array_guid;
+        st.old_part_uuid = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        write_rebuild_state(&rpath, &st).unwrap();
+        assert!(
+            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(!rpath.exists());
+
+        // 4. Target member is Ok (Invalid) -> unlinks rebuild.state.
+        st.old_part_uuid = d0_pu;
+        write_rebuild_state(&rpath, &st).unwrap();
+        assert!(
+            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(!rpath.exists());
+
+        // 5. Failed target with missing spare candidate -> retains rebuild.state.
+        let mut failed_meta = meta.clone();
+        failed_meta.members[0].state = MemberState::Failed;
+        write_rebuild_state(&rpath, &st).unwrap();
+        assert!(
+            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(rpath.exists(), "missing spare must keep rebuild.state");
+    }
 }

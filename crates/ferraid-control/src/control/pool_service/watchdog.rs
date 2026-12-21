@@ -1,8 +1,8 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::control::systemd::{NOTIFY_SOCKET_ENV, sd_notify_watchdog};
+use crate::control::systemd::{NOTIFY_SOCKET_ENV, sd_notify_to};
 use ferraid_datapath::coordinator::CoordHandle;
 
 /// Meaningful systemd watchdog thread (`ferraid-watchdog`).
@@ -10,7 +10,7 @@ use ferraid_datapath::coordinator::CoordHandle;
 /// Rather than blindly ticking, this thread wakes every `interval`
 /// (`$WATCHDOG_USEC / 3`, clamped to `100ms..=10s`), submits a lightweight
 /// `CoordMsg::Heartbeat` probe through the coordinator mailbox
-/// (`CoordHandle::heartbeat`), and sends `WATCHDOG=1` (`sd_notify_watchdog()`)
+/// (`CoordHandle::heartbeat`), and sends `WATCHDOG=1` (`sd_notify_to()`)
 /// ONLY when the coordinator replies cleanly within the probe timeout.
 ///
 /// If the coordinator thread wedges or stops draining its mailbox, the probe
@@ -25,6 +25,14 @@ pub(super) struct WatchdogGuard {
 
 impl WatchdogGuard {
     pub(super) fn spawn(coord: CoordHandle, interval: Duration) -> Self {
+        Self::spawn_with_notify_socket(coord, interval, std::env::var_os(NOTIFY_SOCKET_ENV))
+    }
+
+    pub(super) fn spawn_with_notify_socket(
+        coord: CoordHandle,
+        interval: Duration,
+        notify_socket: Option<OsString>,
+    ) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let probe_timeout = interval.min(Duration::from_secs(5));
@@ -45,7 +53,7 @@ impl WatchdogGuard {
                     }
                     match coord.heartbeat(probe_timeout) {
                         Ok(()) => {
-                            if let Err(e) = sd_notify_watchdog() {
+                            if let Err(e) = sd_notify_to(notify_socket.as_deref(), "WATCHDOG=1") {
                                 log::warn!("sd_notify WATCHDOG=1 failed: {e:#}");
                             }
                         }
